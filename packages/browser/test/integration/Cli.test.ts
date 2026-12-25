@@ -2409,25 +2409,46 @@ describe("strider", () => {
   for (const backend of ["chromium", "firefox", "webkit"] as const) {
     for (const capture of ["strict", "local"]) {
       it.live(
-        `masks all of an editable field's content with ${capture} capture on ${backend}`,
+        `keeps editable content masked and out of other nodes' names with ${capture} capture on ${backend}`,
         () =>
           Effect.scoped(Effect.gen(function*() {
             if (backend === "webkit") yield* useXvfb()
-            const server = http.createServer((_, response) => {
+            const pixel = "data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw=="
+            // Each private string reaches the name of a node other than the field itself: an ancestor named from
+            // its content, a clickable element, an empty field named from the field before it, an image's alt. A
+            // field inside another name gives the text it shows, not the label of an element in it.
+            const namesHtml = `<title>probe</title>
+<h2><span contenteditable="true">heading-descendant-private</span></h2>
+<a href="#x"><span contenteditable="plaintext-only">link-descendant-private</span></a>
+<table><tr><td><input aria-label="Card" value="cell-value-private"></td></tr></table>
+<input id="referenced" aria-label="Referenced" value="reference-value-private"><button aria-labelledby="referenced"></button>
+<div onclick="void 0"><span contenteditable="true">clickable-descendant-private</span></div>
+<p contenteditable="true">nearby-private</p><div contenteditable="true"></div>
+<div contenteditable="true"><img alt="image-alt-private" src="${pixel}"></div>
+<select aria-label="Plan"><option id="chosen-option" selected>option-private</option></select><button aria-labelledby="chosen-option"></button>
+<div role="textbox" aria-label="Rich"><span id="inside-aria">aria-descendant-private</span></div><button aria-labelledby="inside-aria"></button>
+<div onclick="void 0"><div role="textbox" aria-label="Inner"><img alt="aria-image-private" src="${pixel}"></div></div>
+<h4><span contenteditable="true"><b aria-label="child-label">labelled-descendant-private</b></span></h4>
+<h5><span contenteditable="true"><b title="descendant-title-private"></b></span></h5>
+<h6><span contenteditable="true" aria-label="public-field-label">field-root-private</span></h6>
+<h3>public-heading</h3>
+<div>public-nearby</div><div contenteditable="true"></div>`
+            const formHtml =
+              `<div role="textbox" aria-label="Rich" contenteditable="true"><h1>rich-heading<a href="#x">rich-link</a></h1><button onclick="document.getElementById('status').textContent = 'clicked'">rich-button</button><img alt="rich-image" src="data:,"></div><div contenteditable="true">roleless-field</div><div role="textbox" contenteditable="true" aria-label="Labeled">labeled-private</div><article contenteditable="true" aria-label="Article">article-private</article><h2 contenteditable="true">heading-private</h2><p contenteditable="plaintext-only">paragraph-private</p><input aria-label="Native" value="native-private"><button onclick="const error = new Error('exception-private'); error.name = 'exception-name-private'; error.stack = 'exception-stack-private'; throw error">Throw</button><p id="status">ready</p>`
+            const server = http.createServer((request, response) => {
               response.writeHead(200, { "content-type": "text/html; charset=utf-8" })
-              response.end(
-                `<div role="textbox" aria-label="Rich" contenteditable="true"><h1>rich-heading<a href="#x">rich-link</a></h1><button onclick="document.getElementById('status').textContent = 'clicked'">rich-button</button><img alt="rich-image" src="data:,"></div><div contenteditable="true">roleless-field</div><div role="textbox" contenteditable="true" aria-label="Labeled">labeled-private</div><article contenteditable="true" aria-label="Article">article-private</article><h2 contenteditable="true">heading-private</h2><p contenteditable="plaintext-only">paragraph-private</p><input aria-label="Native" value="native-private"><button onclick="const error = new Error('exception-private'); error.name = 'exception-name-private'; error.stack = 'exception-stack-private'; throw error">Throw</button><p id="status">ready</p>`
-              )
+              response.end(request.url === "/names" ? namesHtml : formHtml)
             })
             yield* Effect.acquireRelease(
               Effect.callback<void>((resume) => void server.listen(0, "127.0.0.1", () => resume(Effect.void))),
               () => Effect.promise(() => new Promise<void>((resolve) => server.close(() => resolve())))
             )
             const { port } = server.address() as { readonly port: number }
-            const url = `http://127.0.0.1:${port}/form`
+            const origin = `http://127.0.0.1:${port}`
             const env = environment()
             const run = (...args: ReadonlyArray<string>) => strider(env, "-s", capture, ...args)
             const page = (...args: ReadonlyArray<string>) => run("-p", "form", ...args)
+            const names = (...args: ReadonlyArray<string>) => run("-p", "names", ...args)
             const started = yield* strider(
               env,
               "start",
@@ -2444,7 +2465,61 @@ describe("strider", () => {
             )
             assert.strictEqual(started.code, 0, started.err)
             try {
-              const opened = yield* run("page", "new", "--name", "form", url)
+              // Other nodes' names first, before anything here throws: a command's output also carries the digest of
+              // every page's events since the last one
+              {
+                const opened = yield* run("page", "new", "--name", "names", `${origin}/names`)
+                assert.strictEqual(opened.code, 0, opened.err)
+                const snapshot = yield* names("snapshot")
+                assert.strictEqual(snapshot.code, 0, snapshot.err)
+                const shown: Array<string> = []
+                const matched: Array<string> = []
+                const contents = [
+                  "heading-descendant-private",
+                  "link-descendant-private",
+                  "cell-value-private",
+                  "reference-value-private",
+                  "clickable-descendant-private",
+                  "nearby-private",
+                  "image-alt-private",
+                  "option-private",
+                  "aria-descendant-private",
+                  "aria-image-private",
+                  "labelled-descendant-private",
+                  "descendant-title-private",
+                  "field-root-private"
+                ]
+                for (const content of [...contents, "public-field-label", "public-heading", "public-nearby"]) {
+                  if (snapshot.out.includes(content)) shown.push(content)
+                  const found = yield* names("--json", "find", content)
+                  assert.strictEqual(found.code, 0, found.err)
+                  if (JSON.parse(found.out).outcome.value.length > 0) matched.push(content)
+                }
+                const expected = capture === "strict"
+                  ? ["public-field-label", "public-heading", "public-nearby"]
+                  : [...contents, "public-field-label", "public-heading", "public-nearby"]
+                const queries = [...contents, "public-field-label", "public-heading", "public-nearby"]
+                const [snapshotAnswer, ...findAnswers] = yield* mcpTools(env, ["-s", capture, "mcp"], [
+                  { name: "snapshot", arguments: { page: "names" } },
+                  ...queries.map((query) => ({ name: "find", arguments: { page: "names", query } }))
+                ])
+                const mcpSnapshot = snapshotAnswer?.result
+                assert.isNotTrue(mcpSnapshot?.isError, JSON.stringify(snapshotAnswer))
+                const mcpShown = queries.filter((query) => JSON.stringify(mcpSnapshot).includes(query))
+                const mcpMatched = queries.filter((_, index) => {
+                  const result = findAnswers[index]?.result
+                  assert.isNotTrue(result?.isError, JSON.stringify(findAnswers[index]))
+                  return result.structuredContent.outcome.length > 0
+                })
+                assert.deepStrictEqual(
+                  { shown, matched, mcpShown, mcpMatched },
+                  { shown: expected, matched: expected, mcpShown: expected, mcpMatched: expected },
+                  snapshot.out
+                )
+              }
+
+              // Then the fields themselves
+              const opened = yield* run("page", "new", "--name", "form", `${origin}/form`)
               assert.strictEqual(opened.code, 0, opened.err)
               const snapshot = yield* page("snapshot")
               assert.strictEqual(snapshot.code, 0, snapshot.err)
@@ -2567,119 +2642,6 @@ describe("strider", () => {
                   assert.match(link.ref, /^e\d+$/)
                 }
               }
-            } finally {
-              const stopped = yield* run("stop")
-              assert.strictEqual(stopped.code, 0, stopped.err)
-            }
-          })).pipe(Effect.provide(NodeServices.layer)),
-        timeout
-      )
-    }
-  }
-
-  for (const backend of ["chromium", "firefox", "webkit"] as const) {
-    for (const capture of ["strict", "local"]) {
-      it.live(
-        `keeps editable content out of other nodes' names with ${capture} capture on ${backend}`,
-        () =>
-          Effect.scoped(Effect.gen(function*() {
-            if (backend === "webkit") yield* useXvfb()
-            const pixel = "data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw=="
-            // Each private string reaches the name of a node other than the field itself: an ancestor named from
-            // its content, a clickable element, an empty field named from the field before it, an image's alt. A
-            // field inside another name gives the text it shows, not the label of an element in it.
-            const html = `<title>probe</title>
-<h2><span contenteditable="true">heading-descendant-private</span></h2>
-<a href="#x"><span contenteditable="plaintext-only">link-descendant-private</span></a>
-<table><tr><td><input aria-label="Card" value="cell-value-private"></td></tr></table>
-<input id="referenced" aria-label="Referenced" value="reference-value-private"><button aria-labelledby="referenced"></button>
-<div onclick="void 0"><span contenteditable="true">clickable-descendant-private</span></div>
-<p contenteditable="true">nearby-private</p><div contenteditable="true"></div>
-<div contenteditable="true"><img alt="image-alt-private" src="${pixel}"></div>
-<select aria-label="Plan"><option id="chosen-option" selected>option-private</option></select><button aria-labelledby="chosen-option"></button>
-<div role="textbox" aria-label="Rich"><span id="inside-aria">aria-descendant-private</span></div><button aria-labelledby="inside-aria"></button>
-<div onclick="void 0"><div role="textbox" aria-label="Inner"><img alt="aria-image-private" src="${pixel}"></div></div>
-<h4><span contenteditable="true"><b aria-label="child-label">labelled-descendant-private</b></span></h4>
-<h5><span contenteditable="true"><b title="descendant-title-private"></b></span></h5>
-<h6><span contenteditable="true" aria-label="public-field-label">field-root-private</span></h6>
-<h3>public-heading</h3>
-<div>public-nearby</div><div contenteditable="true"></div>`
-            const server = http.createServer((_, response) => {
-              response.writeHead(200, { "content-type": "text/html; charset=utf-8" })
-              response.end(html)
-            })
-            yield* Effect.acquireRelease(
-              Effect.callback<void>((resume) => void server.listen(0, "127.0.0.1", () => resume(Effect.void))),
-              () => Effect.promise(() => new Promise<void>((resolve) => server.close(() => resolve())))
-            )
-            const { port } = server.address() as { readonly port: number }
-            const env = environment()
-            const run = (...args: ReadonlyArray<string>) => strider(env, "-s", capture, ...args)
-            const page = (...args: ReadonlyArray<string>) => run("-p", "form", ...args)
-            const started = yield* strider(
-              env,
-              "start",
-              "--name",
-              capture,
-              "--capture",
-              capture,
-              `--${backend}`,
-              backend === "chromium"
-                ? chromium.executable
-                : backend === "firefox"
-                ? firefox.executable
-                : webkitgtk.executable
-            )
-            assert.strictEqual(started.code, 0, started.err)
-            try {
-              const opened = yield* run("page", "new", "--name", "form", `http://127.0.0.1:${port}/form`)
-              assert.strictEqual(opened.code, 0, opened.err)
-              const snapshot = yield* page("snapshot")
-              assert.strictEqual(snapshot.code, 0, snapshot.err)
-              const shown: Array<string> = []
-              const matched: Array<string> = []
-              const contents = [
-                "heading-descendant-private",
-                "link-descendant-private",
-                "cell-value-private",
-                "reference-value-private",
-                "clickable-descendant-private",
-                "nearby-private",
-                "image-alt-private",
-                "option-private",
-                "aria-descendant-private",
-                "aria-image-private",
-                "labelled-descendant-private",
-                "descendant-title-private",
-                "field-root-private"
-              ]
-              for (const content of [...contents, "public-field-label", "public-heading", "public-nearby"]) {
-                if (snapshot.out.includes(content)) shown.push(content)
-                const found = yield* page("--json", "find", content)
-                assert.strictEqual(found.code, 0, found.err)
-                if (JSON.parse(found.out).outcome.value.length > 0) matched.push(content)
-              }
-              const expected = capture === "strict"
-                ? ["public-field-label", "public-heading", "public-nearby"]
-                : [...contents, "public-field-label", "public-heading", "public-nearby"]
-              const queries = [...contents, "public-field-label", "public-heading", "public-nearby"]
-              const [snapshotAnswer, ...findAnswers] = yield* mcpTools(env, ["-s", capture, "mcp"], [
-                { name: "snapshot", arguments: { page: "form" } },
-                ...queries.map((query) => ({ name: "find", arguments: { page: "form", query } }))
-              ])
-              const mcpSnapshot = snapshotAnswer?.result
-              assert.isNotTrue(mcpSnapshot?.isError, JSON.stringify(snapshotAnswer))
-              const mcpShown = queries.filter((query) => JSON.stringify(mcpSnapshot).includes(query))
-              const mcpMatched = queries.filter((_, index) => {
-                const result = findAnswers[index]?.result
-                assert.isNotTrue(result?.isError, JSON.stringify(findAnswers[index]))
-                return result.structuredContent.outcome.length > 0
-              })
-              assert.deepStrictEqual(
-                { shown, matched, mcpShown, mcpMatched },
-                { shown: expected, matched: expected, mcpShown: expected, mcpMatched: expected },
-                snapshot.out
-              )
             } finally {
               const stopped = yield* run("stop")
               assert.strictEqual(stopped.code, 0, stopped.err)
