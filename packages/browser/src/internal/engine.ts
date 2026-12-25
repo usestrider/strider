@@ -4157,12 +4157,13 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
    * `aria-invalid` other than blank or exactly `false` in any ASCII case, or its own failed constraint validation;
    * else empty.
    */
-  const accessibleErrorMessage = (element: Element): string => {
+  const accessibleErrorMessage = (element: Element, shown: FrameShown | undefined): string => {
     const invalid = dom.getAttribute(element, "aria-invalid")
     const ariaInvalid = invalid !== null && invalid.trim() !== "" && asciiLowercase(invalid) !== "false"
     const validity = "validity" in element ? (element as { readonly validity?: ValidityState }).validity : undefined
     if (!ariaInvalid && validity?.valid !== false) return ""
-    return flatString(referencedText(element, "aria-errormessage", false) ?? "")
+    // In an iframe with no box the reference is hidden, so its hidden content counts
+    return flatString(referencedText(element, "aria-errormessage", shown === "boxless") ?? "")
   }
 
   /**
@@ -7642,7 +7643,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       case "AccessibleErrorMessage": {
         const text = expectation._tag === "AccessibleDescription"
           ? shown === "boxless" ? "" : accessibleDescription(element, false)
-          : accessibleErrorMessage(element)
+          : accessibleErrorMessage(element, shown)
         const matches = accessibleTextMatches(text, expectation.expected, expectation.ignoreCase)
         return { passed: expectation.not ? !matches : matches, observed: text }
       }
