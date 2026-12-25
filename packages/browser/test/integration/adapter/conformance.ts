@@ -1129,10 +1129,14 @@ export const conformance = (backend: Backend) =>
               return yield* world.adapter.contentFrame(element.value.node)
             })
             if (!(yield* supports(world, "frames.contentFrame"))) return
+            const capability = (yield* SubscriptionRef.get(world.adapter.capabilities)).entries.find((entry) =>
+              entry.name === "frames.contentFrame"
+            )?.status
             for (const [, name] of cases) {
               const exit = yield* Effect.result(contentFrame(name))
               if (Result.isFailure(exit)) {
                 // A backend that names some frames only may refuse another site's embed, and says so
+                assert.strictEqual(capability, "partial", String(exit.failure))
                 assert.strictEqual(name, "crossEmbed", String(exit.failure))
                 assert.deepInclude(exit.failure.reason, { _tag: "Unsupported", capability: "frames.contentFrame" })
                 continue

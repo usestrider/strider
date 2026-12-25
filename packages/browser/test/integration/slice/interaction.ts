@@ -4385,6 +4385,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             else field.select()
             report()
           })
+          report()
         </script>`
 
       const shown = (tag: string, documentName: string, url: string) => {
@@ -4398,11 +4399,12 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
 
       const report = `<script>
         window.fields = {}
-        addEventListener("message", (event) => { window.fields[event.data.name] = event.data })
-        window.send = (name, action, frame = window) => {
-          frame.postMessage({ name, action }, "*")
-          for (let i = 0; i < frame.length; i++) window.send(name, action, frame[i])
-        }
+        const sources = {}
+        addEventListener("message", (event) => {
+          window.fields[event.data.name] = event.data
+          sources[event.data.name] = event.source
+        })
+        window.send = (name, action) => sources[name].postMessage({ name, action }, "*")
       </script>`
 
       const readFields = (page: Page.Page) =>
@@ -4429,6 +4431,8 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
       // Focuses the field a frame element shows: a gesture, since stock WebKit gives a cross-site frame's script no
       // focus, or on Firefox, which delivers no click into a cross-site frame, its document's own `focus()`
       const focusShown = Effect.fnUntraced(function*(page: Page.Page, documentName: string, locator: Locator.Locator) {
+        // The document says it has loaded, after which it can be posted to
+        yield* whenShown(page, documentName, () => true)
         if (name === "Firefox") {
           yield* page.evaluateInMainWorld(
             (documentName) =>
@@ -4441,50 +4445,65 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         yield* whenShown(page, documentName, (field) => field.focused)
       })
 
-      it.effect(
-        "inserts text into a field in an object or embed document, as in an iframe's",
-        () =>
-          Effect.scoped(Effect.gen(function*() {
-            const { origin, crossSite } = yield* site
-            const page = yield* newPage
-            const cases = [
-              ["iframe", "iframe", origin],
-              ["object", "sameObject", origin],
-              ["object", "crossObject", crossSite],
-              ["embed", "sameEmbed", origin],
-              ["embed", "crossEmbed", crossSite],
-              ["embed", "otherCrossEmbed", crossSite]
-            ] as const
-            const html = cases.map(([tag, documentName, from]) =>
-              shown(tag, documentName, fixtureUrl(from, shownField("input", documentName)))
-            ).join("")
-            yield* page.goto(fixtureUrl(origin, report + html), { waitUntil: "load" })
-            const inserted: Record<string, string> = {}
-            const replaced: Record<string, string> = {}
-            for (const [, documentName] of cases) {
-              yield* focusShown(page, documentName, page.locator(`#${documentName}`))
-              assert.strictEqual(yield* page.evaluateInMainWorld(() => document.activeElement?.id), documentName)
-              yield* page.keyboard.insertText("x")
-              inserted[documentName] = yield* whenShown(page, documentName, (field) => field.value !== "")
-              yield* page.evaluateInMainWorld(
-                (documentName) =>
-                  (window as unknown as { send: (name: string, action: string) => void }).send(documentName, "select"),
-                documentName
+      for (const tree of ["document", "open shadow root"] as const) {
+        it.effect(
+          `inserts text into a field in an object or embed document in the ${tree}, as in an iframe's`,
+          () =>
+            Effect.scoped(Effect.gen(function*() {
+              const { origin, crossSite } = yield* site
+              const page = yield* newPage
+              const cases = [
+                ["iframe", "iframe", origin],
+                ["object", "sameObject", origin],
+                ["object", "crossObject", crossSite],
+                ["embed", "sameEmbed", origin],
+                ["embed", "crossEmbed", crossSite],
+                ["embed", "otherCrossEmbed", crossSite]
+              ] as const
+              const html = cases.map(([tag, documentName, from]) =>
+                shown(tag, documentName, fixtureUrl(from, shownField("input", documentName)))
+              ).join("")
+              const content = tree === "document"
+                ? html
+                : `<div id="host"></div><script>document.getElementById("host").attachShadow({ mode: "open" }).innerHTML = ${
+                  JSON.stringify(html)
+                }</script>`
+              yield* page.goto(fixtureUrl(origin, report + content), { waitUntil: "load" })
+              const inserted: Record<string, string> = {}
+              const replaced: Record<string, string> = {}
+              for (const [, documentName] of cases) {
+                yield* focusShown(page, documentName, page.locator(`#${documentName}`))
+                assert.strictEqual(
+                  yield* page.evaluateInMainWorld(() =>
+                    (document.getElementById("host")?.shadowRoot ?? document).activeElement?.id
+                  ),
+                  documentName
+                )
+                yield* page.keyboard.insertText("x")
+                inserted[documentName] = yield* whenShown(page, documentName, (field) => field.value !== "")
+                yield* page.evaluateInMainWorld(
+                  (documentName) =>
+                    (window as unknown as { send: (name: string, action: string) => void }).send(
+                      documentName,
+                      "select"
+                    ),
+                  documentName
+                )
+                yield* whenShown(page, documentName, (field) => field.selected > 0)
+                yield* page.keyboard.insertText("\n")
+                replaced[documentName] = yield* whenShown(page, documentName, (field) => field.selected === 0)
+              }
+              assert.deepStrictEqual(inserted, Object.fromEntries(cases.map(([, documentName]) => [documentName, "x"])))
+              // What a line break leaves of a selected value is the browser's, so the iframe's field says what it is
+              assert.notStrictEqual(replaced.iframe, "x")
+              assert.deepStrictEqual(
+                replaced,
+                Object.fromEntries(cases.map(([, documentName]) => [documentName, replaced.iframe]))
               )
-              yield* whenShown(page, documentName, (field) => field.selected > 0)
-              yield* page.keyboard.insertText("\n")
-              replaced[documentName] = yield* whenShown(page, documentName, (field) => field.selected === 0)
-            }
-            assert.deepStrictEqual(inserted, Object.fromEntries(cases.map(([, documentName]) => [documentName, "x"])))
-            // What a line break leaves of a selected value is the browser's, so the iframe's field says what it is
-            assert.notStrictEqual(replaced.iframe, "x")
-            assert.deepStrictEqual(
-              replaced,
-              Object.fromEntries(cases.map(([, documentName]) => [documentName, replaced.iframe]))
-            )
-          })),
-        timeout
-      )
+            })),
+          timeout
+        )
+      }
 
       it.effect(
         "inserts text into a field in an object document inside an iframe",
@@ -4518,9 +4537,11 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               fixtureUrl(origin, `${report}<object id="empty" tabindex="0"></object><iframe src="${child}"></iframe>`),
               { waitUntil: "load" }
             )
+            yield* whenShown(page, "other", () => true)
             yield* page.locator("#empty").focus()
             assert.strictEqual(yield* page.evaluateInMainWorld(() => document.activeElement?.id), "empty")
             yield* page.keyboard.insertText("x")
+            assert.strictEqual(yield* whenShown(page, "other", () => true), "")
           })),
         timeout
       )
