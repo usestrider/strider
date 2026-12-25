@@ -3310,3 +3310,12 @@ the partitioned one as `Unsupported`. Chromium and stock WebKit reported `SameSi
 stored nothing. So refusing them is
 the one outcome every backend can share, and a test can't pass against a state real users never reach. Rejected:
 handing them to the browser as they are and documenting each browser's outcome, as Playwright does.
+
+## Release labels are `@see` links to their explanation
+
+The open-output and unstable-Effect-types labels are written as
+`@see [Open output](https://usestrider.dev/docs/versioning#open-outputs)` and its counterpart, and the reference and
+`INDEX.md` render those two links as labels. The JSDoc checker is vendored from Effect and accepts only its own tags,
+so a custom tag such as `@open` would fail it, and editing it would leave Effect's contract. It refuses a `{@link}` to
+a URL but accepts a Markdown link, and a label that is its own link can't lose its explanation. Rejected: custom tags
+with a patched checker, and a list of labelled declarations kept beside the source, which drifts from it.

@@ -1,0 +1,26 @@
+---
+// A declaration's stability, deprecation and release labels, as tags beside its name, each linked to what it means
+import type { DeclarationView } from "../features/reference/view.ts"
+import { versioningPage } from "../../../packages/tools/docs/src/labels.ts"
+
+interface Props {
+  readonly declaration: DeclarationView
+}
+
+const { declaration: d } = Astro.props
+---
+
+{d.stability !== undefined && <a class="tag" href={`${versioningPage}#stability`} title="Stability">{d.stability}</a>}
+{d.deprecated !== undefined && <a class="tag" href={`${versioningPage}#deprecation`}>deprecated</a>}
+{
+  d.openOutput !== undefined && (
+    <a class="tag" href={`${versioningPage}#open-outputs`} title="A minor release may add a case">open output</a>
+  )
+}
+{
+  d.effectTypes !== undefined && (
+    <a class="tag" href={`${versioningPage}#unstable-effect-types`} title="Uses types Effect marks unstable">
+      unstable Effect types
+    </a>
+  )
+}

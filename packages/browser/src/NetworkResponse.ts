@@ -288,6 +288,7 @@ export class NetworkResponse extends Schema.Class<NetworkResponse>("@usestrider/
  * })
  * ```
  *
+ * @see [Uses unstable Effect types](https://usestrider.dev/docs/versioning#unstable-effect-types): `effect/http/HttpIncomingMessage`
  * @stability unstable
  * @category models
  * @since 0.1.0
@@ -364,6 +365,7 @@ export interface StreamedResponse extends NetworkResponse {
  * the server sent; a response a route fulfilled gives the exact bytes the route sent (see `CapturedResponse`,
  * `network.responseBody.textBytes`).
  *
+ * @see [Uses unstable Effect types](https://usestrider.dev/docs/versioning#unstable-effect-types): `effect/http/HttpIncomingMessage`
  * @stability unstable
  * @category models
  * @since 0.1.0
@@ -375,6 +377,7 @@ export type BodyDecoder<B, DE, DR> = (
 /**
  * Which responses to match.
  *
+ * @see [Uses unstable Effect types](https://usestrider.dev/docs/versioning#unstable-effect-types): `effect/http/HttpMethod`
  * @stability unstable
  * @category models
  * @since 0.1.0
@@ -415,6 +418,7 @@ export interface Filter {
  * fulfilled is measured as the bytes the route sent.
  * Effect's `HttpIncomingMessage.MaxBodySize` bounds what this program reads, and is a separate setting.
  *
+ * @see [Uses unstable Effect types](https://usestrider.dev/docs/versioning#unstable-effect-types): `effect/ByteSize`
  * @stability unstable
  * @category references
  * @since 0.1.0
@@ -446,6 +450,7 @@ export const BodyLimit: Context.Reference<ByteSize.ByteSize> = Context.Reference
  *
  * @see {@link BodyLimit} for the reference it sets
  *
+ * @see [Uses unstable Effect types](https://usestrider.dev/docs/versioning#unstable-effect-types): `effect/ByteSize`
  * @stability unstable
  * @category combinators
  * @since 0.1.0
@@ -712,6 +717,7 @@ export const history = (
  * - `released`: a streamed body's subscription scope closed, or its borrowed access was released, before or while
  *   it was read.
  *
+ * @see [Open output](https://usestrider.dev/docs/versioning#open-outputs): `why`
  * @stability unstable
  * @category reasons
  * @since 0.1.0
@@ -763,6 +769,7 @@ export const ResponseErrorReason = Schema.Union([
 /**
  * The reasons reading a response can fail.
  *
+ * @see [Open output](https://usestrider.dev/docs/versioning#open-outputs)
  * @stability unstable
  * @category models
  * @since 0.1.0

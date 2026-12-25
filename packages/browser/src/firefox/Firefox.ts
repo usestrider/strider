@@ -176,6 +176,7 @@ export interface LaunchOptions extends Browser.LaunchOptions {
  * })).pipe(Effect.provide(FirefoxLive))
  * ```
  *
+ * @see [Uses unstable Effect types](https://usestrider.dev/docs/versioning#unstable-effect-types): `effect/FileSystem`, `effect/process/ChildProcessSpawner`, `effect/socket/Socket`
  * @stability unstable
  * @category layers
  * @since 0.1.0
@@ -243,6 +244,7 @@ export const layer = (
  *
  * @see {@link layer}
  *
+ * @see [Uses unstable Effect types](https://usestrider.dev/docs/versioning#unstable-effect-types): `effect/FileSystem`, `effect/process/ChildProcessSpawner`, `effect/socket/Socket`
  * @stability unstable
  * @category layers
  * @since 0.1.0
@@ -291,6 +293,7 @@ export const layerConfig = (
  * })).pipe(Effect.provide(Attached))
  * ```
  *
+ * @see [Uses unstable Effect types](https://usestrider.dev/docs/versioning#unstable-effect-types): `effect/socket/Socket`
  * @stability unstable
  * @category layers
  * @since 0.1.0

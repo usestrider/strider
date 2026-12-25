@@ -64,6 +64,7 @@ export interface Endpoint {
 /**
  * TLS settings for a connection.
  *
+ * @see [Uses unstable Effect types](https://usestrider.dev/docs/versioning#unstable-effect-types): `effect/socket/Socket`
  * @stability experimental
  * @category models
  * @since 0.1.0
@@ -73,6 +74,7 @@ export type TlsOptions = Socket.TlsUpgradeOptions
 /**
  * One connection: its reader and writer, and `close`, which ends it.
  *
+ * @see [Uses unstable Effect types](https://usestrider.dev/docs/versioning#unstable-effect-types): `effect/socket/Socket`
  * @stability experimental
  * @category models
  * @since 0.1.0
@@ -103,6 +105,7 @@ export interface Connection extends Socket.Reader, Socket.Writer {
 /**
  * The service that opens connections, each for the scope it's opened in.
  *
+ * @see [Uses unstable Effect types](https://usestrider.dev/docs/versioning#unstable-effect-types): `effect/socket/Socket`
  * @stability experimental
  * @category models
  * @since 0.1.0
@@ -162,6 +165,7 @@ export const SocketConnector: Context.Service<SocketConnector, SocketConnector> 
  * })
  * ```
  *
+ * @see [Uses unstable Effect types](https://usestrider.dev/docs/versioning#unstable-effect-types): `effect/socket/Socket`
  * @stability experimental
  * @category constructors
  * @since 0.1.0
@@ -201,6 +205,7 @@ export const fromSocket: (socket: Socket.Socket) => Effect.Effect<Connection, So
  * )
  * ```
  *
+ * @see [Uses unstable Effect types](https://usestrider.dev/docs/versioning#unstable-effect-types): `effect/socket/Socket`
  * @stability experimental
  * @category layers
  * @since 0.1.0
