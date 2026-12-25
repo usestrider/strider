@@ -50,6 +50,7 @@ import * as GVariant from "../src/internal/gvariant.ts"
 import * as Launch from "../src/internal/launch.ts"
 import * as LaunchOptions from "../src/internal/launchOptions.ts"
 import * as Operation from "../src/internal/operation.ts"
+import * as WebKitAdapter from "../src/internal/webkitAdapter.ts"
 import * as WebKitAutomation from "../src/internal/webkitAutomation.ts"
 import * as Protocol from "../src/protocol/Protocol.ts"
 import * as SocketConnector from "../src/protocol/SocketConnector.ts"
@@ -3576,6 +3577,7 @@ describe("WebKit launcher", () => {
         readonly held: boolean
         readonly silentSession?: boolean | undefined
         readonly completeHandshake?: boolean | undefined
+        readonly firstWindowIsAnchor?: boolean | undefined
         /** Each of the completed handshake's replies comes this long after its command. */
         readonly replyAfterMillis?: number | undefined
         /** Which command the browser leaves unanswered, claiming the first window or hiding the anchor. */
@@ -3603,9 +3605,9 @@ describe("WebKit launcher", () => {
       },
       connect: Effect.Effect<void, never, Scope.Scope> = Effect.void,
       timeout = "200 millis",
-      around: <A, E, R>(
+      around: <A extends WebKitAutomation.Group, E, R>(
         start: Effect.Effect<A, E, R>
-      ) => Effect.Effect<unknown, E | Browser.BrowserError | Deadline.Timeout, R> = (
+      ) => Effect.Effect<unknown, E | Browser.BrowserError | Deadline.Timeout, R | Scope.Scope> = (
         start
       ) => start
     ) {
@@ -3768,6 +3770,8 @@ describe("WebKit launcher", () => {
               { handle: "window-3", presentation: "Window" },
               {}
             ]
+            // Later processes keep their first window as the anchor, so they need no second window or announcement.
+            const later = spawnBehavior.firstWindowIsAnchor === true
             let command = 0
             let read = 0
             const frame = (label: string, type: string, values: GVariant.Value) => {
@@ -3781,6 +3785,7 @@ describe("WebKit launcher", () => {
               return [bytes] as const
             }
             const pull = Deferred.await(sent).pipe(Effect.andThen(Effect.suspend(() => {
+              if (later && read === 4) read = 6
               const step = read++
               if (handshake !== "before session reply" && step === 0) {
                 return Effect.succeed(frame("DidStartAutomationSession", "(ss)", ["MiniBrowser", "2.54.1"]))
@@ -3856,6 +3861,7 @@ describe("WebKit launcher", () => {
                     GVariant.Value
                   >
                   const message = JSON.parse(values[2] as string)
+                  if (later && command === 2) command++
                   assert.strictEqual(message.method, methods[command])
                   Deferred.doneUnsafe(commands[command++]!, Effect.succeed(message.id))
                 }
@@ -3930,6 +3936,36 @@ describe("WebKit launcher", () => {
           asLaunch("300 millis")
         )
         assertUnanswered(result.exit, "Automation.createBrowsingContext")
+      }))
+
+    it.effect("names the unanswered command of a later process and lets the next context start", () =>
+      Effect.gen(function*() {
+        const result = yield* scriptedLaunch(
+          (spawn) => ({
+            held: true,
+            completeHandshake: true,
+            firstWindowIsAnchor: spawn > 0,
+            unanswered: spawn === 1 ? "claim" : undefined
+          }),
+          undefined,
+          "5 seconds",
+          (start) =>
+            Effect.gen(function*() {
+              const layer = BrowserImpl.layerLaunched("WebKit", undefined, () =>
+                undefined, (sink) =>
+                Effect.flatMap(start, (automation) =>
+                  WebKitAdapter.connect(automation.transport, { ownership: "launched", automation, sink })))
+              const browser = yield* Effect.provide(Browser.Browser, yield* Layer.build(layer).pipe(Effect.orDie))
+              const create = browser.newContext()
+              const first = yield* create.pipe(Deadline.within("300 millis"), Effect.exit)
+              yield* create.pipe(Deadline.within("5 seconds"), Effect.orDie)
+              const error = Option.getOrThrow(Exit.findErrorOption(first))
+              assert(Deadline.isTimeout(error), inspect(first))
+              assert.strictEqual(error.operation, "Browser.newContext")
+              assert.include(error.message, "Automation.createBrowsingContext")
+            })
+        )
+        yield* result.exit
       }))
 
     // Without `Launch.bound`, whose timer can end the launch before it goes on past the ignored command
