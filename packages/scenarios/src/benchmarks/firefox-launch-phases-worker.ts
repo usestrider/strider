@@ -129,8 +129,6 @@ process.on("message", async (message: { log: boolean } | { prepare: string } | "
   if (message === "exit") return process.exit(0)
   if ("prepare" in message) {
     const started = performance.now()
-    // The socket wrapper marks into the round in progress, so preparing is one too
-    current = { started, log: false, marks: {}, messages: [] }
     try {
       await prepare(message.prepare)
       process.send!({ prepared: performance.now() - started })
