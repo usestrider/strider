@@ -11,6 +11,7 @@ import * as FileSystem from "effect/FileSystem"
 import * as Option from "effect/Option"
 import * as ChildProcess from "effect/process/ChildProcess"
 import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner"
+import type * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
 import { readFileSync } from "node:fs"
 import * as Browser from "../Browser.ts"
@@ -19,14 +20,17 @@ import * as Diagnostics from "../Diagnostics.ts"
 import * as Ledger from "../Ledger.ts"
 import type * as MonotonicInstant from "../MonotonicInstant.ts"
 import type * as Protocol from "../protocol/Protocol.ts"
+import type * as Transport from "../protocol/Transport.ts"
 import * as Reason from "../Reason.ts"
 import * as Target from "../Target.ts"
 import { now } from "./adapter.ts"
+import type * as Adapter from "./adapter.ts"
 import type * as Kit from "./adapterKit.ts"
 import * as BrowserClock from "./browserClock.ts"
 import * as EndpointSource from "./endpointSource.ts"
 import * as Operation from "./operation.ts"
 import * as Paths from "./paths.ts"
+import * as ProtocolClient from "./protocolClient.ts"
 import * as Spans from "./spans.ts"
 
 /** A browser process, started. */
@@ -68,6 +72,22 @@ export const diagnostics = (step: string): Diagnostics.Diagnostics =>
 
 /** What a launch fails with. */
 export type LaunchError = Browser.BrowserError
+
+/**
+ * A backend's `connect`. Only a launched browser's connection runs under its operation's deadline
+ * (`byCommandDeadline`), so only it can time out.
+ */
+export interface Connect<Options> {
+  (transport: Transport.Transport, options: Options & { readonly ownership: "attached" }): Effect.Effect<
+    Adapter.AdapterConnection,
+    Browser.BrowserError,
+    Scope.Scope
+  >
+  (
+    transport: Transport.Transport,
+    options: Options
+  ): Effect.Effect<Adapter.AdapterConnection, Browser.BrowserError | Deadline.Timeout, Scope.Scope>
+}
 
 /** What a launch fails with for a reason. */
 export const failure = (reason: Browser.BrowserErrorReason, step: string): LaunchError =>
@@ -685,6 +705,66 @@ export const waiting = (what: string): Effect.Effect<void> =>
     record.value.observeValue(`Waiting for ${what}`)
   })
 
+/** The command each launch operation's browser left unanswered at its deadline. */
+const unanswering = new WeakMap<Operation.Record, string>()
+
+/** Where a launch stopped, for its `Timeout`: what it was waiting for, and the command its browser never answered. */
+const stoppedIn = (record: Operation.Record): Option.Option<string> => {
+  const what = waits.get(record)
+  const method = unanswering.get(record)
+  const parts = [
+    ...(what === undefined ? [] : [`The launch was waiting for ${what}`]),
+    ...(method === undefined ? [] : [`The browser didn't answer ${method} before the deadline`])
+  ]
+  return parts.length === 0 ? Option.none() : Option.some(parts.join(". "))
+}
+
+/**
+ * Runs `self`, the commands that connect a browser an operation starts, such as a protocol handshake: each waits for
+ * its reply until the operation's deadline, in place of `Protocol.CommandTimeout`. Outside an operation, as when
+ * attaching, `self` runs as it is.
+ *
+ * Once a command goes unanswered by then, no other is sent, and `self` fails with the operation's `Timeout`, naming
+ * that command, even where it ignores the command's failure or goes on to succeed. A browser's exit, and a failure
+ * noted through `decide`, still win.
+ *
+ * A finalizer `self` registers, or a fiber it forks, keeps the deadline unless it provides
+ * `ProtocolClient.CommandDeadline` itself, and one that outlives the operation must.
+ */
+export const byCommandDeadline = <A, E, R>(
+  self: Effect.Effect<A, E, R>
+): Effect.Effect<A, E | LaunchError | Deadline.Timeout, R> =>
+  Effect.flatMap(Operation.current, (current): Effect.Effect<A, E | LaunchError | Deadline.Timeout, R> => {
+    if (Option.isNone(current)) return self
+    const record = current.value
+    // What `self` leaves running has the client fail no command once `self` has ended
+    let running = true
+    const timedOut = Effect.suspend((): Effect.Effect<never, LaunchError | Deadline.Timeout> => {
+      const known = decided.get(record)
+      return known === undefined ? Effect.fail(record.timeout(stoppedIn(record))) : Effect.flatMap(known, Effect.fail)
+    })
+    return self.pipe(
+      Effect.provideService(ProtocolClient.CommandDeadline, Option.some(record.budget.at)),
+      Effect.provideService(ProtocolClient.Unanswered, {
+        first: () => running ? unanswering.get(record) : undefined,
+        note: (method) => {
+          if (running && !unanswering.has(record)) unanswering.set(record, method)
+        }
+      }),
+      Effect.matchEffect({
+        onFailure: (error): Effect.Effect<never, E | LaunchError | Deadline.Timeout> =>
+          unanswering.has(record) && error instanceof Browser.BrowserError && error.reason._tag !== "ProcessExited"
+            ? timedOut
+            : Effect.fail(error),
+        onSuccess: (value): Effect.Effect<A, LaunchError | Deadline.Timeout> =>
+          unanswering.has(record) ? timedOut : Effect.succeed(value)
+      }),
+      Effect.ensuring(Effect.sync(() => {
+        running = false
+      }))
+    )
+  })
+
 /**
  * Runs `self`, a launch, as the operation `record` until its deadline. If the launch noted a known failure through
  * `decide` before the deadline passes — such as a browser exit still collecting its stderr, or an ownership or access
@@ -695,10 +775,7 @@ export const bound = <A, E, R>(
   record: Operation.Record,
   self: Effect.Effect<A, E, R>
 ): Effect.Effect<A, E | LaunchError | Deadline.Timeout, R> =>
-  record.bound(
-    self,
-    () => Option.map(Option.fromUndefinedOr(waits.get(record)), (what) => `The launch was waiting for ${what}`)
-  ).pipe(
+  record.bound(self, () => stoppedIn(record)).pipe(
     Effect.catchIf(
       (error): error is Deadline.Timeout =>
         Deadline.isTimeout(error) && error.diagnostics.operationId === record.id && decided.has(record),

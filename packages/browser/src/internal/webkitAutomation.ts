@@ -699,6 +699,8 @@ const startProcess = Effect.fnUntraced(function*(
     ),
     Effect.matchEffect({ onFailure: (error) => inspectorEnded(lossOf(error)), onSuccess: () => lose(scopeClosed()) }),
     Effect.onInterrupt(() => lose(scopeClosed())),
+    // It lives as long as the process, past the deadline of the operation that starts it
+    Effect.provideService(ProtocolClient.CommandDeadline, Option.none()),
     Effect.forkScoped
   )
 
@@ -857,6 +859,7 @@ export const start: (
       startup,
       () => released || closing
     ).pipe(
+      Launch.byCommandDeadline,
       Effect.mapError((error) => startup.failure(error)),
       Scope.provide(own),
       Effect.provide(context),
