@@ -6037,6 +6037,17 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   const fire = (element: Element, type: "input" | "change") =>
     dom.dispatchEvent(element, new Event(type, { bubbles: true, composed: type === "input" }))
 
+  /** The outermost editable element around an editable one, in its own tree; else the element itself. */
+  const editingHost = <A extends Element>(element: A): A | HTMLElement => {
+    let host: A | HTMLElement = element
+    for (
+      let parent = dom.parentElement(host);
+      isHTMLElement(parent) && dom.isContentEditable(parent);
+      parent = dom.parentElement(host)
+    ) host = parent
+    return host
+  }
+
   /** Focuses an element and selects its contents, so text inserted next replaces them. */
   const selectContents = (element: HTMLElement) => {
     if (isHTML(element, "input") || isHTML(element, "textarea")) {
@@ -6047,13 +6058,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     if (dom.designMode(document) === "on") {
       window.focus()
     } else {
-      let host = element
-      for (
-        let parent = dom.parentElement(host);
-        isHTMLElement(parent) && dom.isContentEditable(parent);
-        parent = dom.parentElement(host)
-      ) host = parent
-      focus(host)
+      focus(editingHost(element))
     }
     const selection = getSelection()
     if (selection === null) return
@@ -6324,6 +6329,14 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     }
     const beforeInputs: Array<Event> = []
     const beforeCanceled = (): boolean => beforeInputs.some((event) => defaultPrevented(event))
+    // What else than the document's `body` or root may get the input, noted as the guard is set: a `window` listener the
+    // page added before the fill may have moved the target out of these by the time the guard sees an event. A `body`
+    // isn't noted, as any counts: in a design-mode document the page may replace it on a key
+    const focused = deepActive()
+    const hosts: ReadonlyArray<EventTarget> = element === null ? [] : [
+      editingHost(element),
+      ...(focused !== null && flatContains(focused, element) ? [focused] : [])
+    ]
     let changes: MutationObserver | undefined
     let unobserve: (() => void) | undefined
     const took = (event: Event) => {
@@ -6332,6 +6345,12 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       settleFill()
     }
     const noteInput = (event: Event) => current.noteInput(event)
+    // Whether an event was aimed at the target. Its path is fixed as it's dispatched, so it still holds the target
+    // where a listener has since removed the child that got the event. A field is never the target, even one inside it
+    const aimedAtTarget = (event: Event, recipient: Element, target: Element): boolean =>
+      !isHTML(recipient, "input") && !isHTML(recipient, "textarea") &&
+      (isHTML(recipient, "body") || isHTML(recipient, "html") || event.composedPath().includes(target) ||
+        hosts.includes(recipient) || flatContains(recipient, target))
     const handler = (event: Event) => {
       if (!event.isTrusted) return
       if (event.type === "keyup" && current.blocked === null) {
@@ -6342,11 +6361,12 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       const recipient = event.composedPath()[0]
       const elsewhere = ancestor ?
         (isElement(recipient) ? describe(recipient) : "another document")
-        : isElement(recipient) && element !== null &&
-            !flatContains(recipient, element) && !flatContains(element, recipient)
+        : isElement(recipient) && element !== null && !aimedAtTarget(event, recipient, element)
         ? describe(recipient) :
         null
-      const blocked = current.blocked ?? elsewhere ?? blocker()
+      // The page may have canceled this event and moved the focus or selection before the guard ran. A canceled event
+      // edits nothing, so where they are now says nothing of it
+      const blocked = current.blocked ?? elsewhere ?? (defaultPrevented(event) ? null : blocker())
       if (blocked === null) {
         current.accepted = true
         if (event.type === "beforeinput") {
