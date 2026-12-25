@@ -1,7 +1,7 @@
 import { assert, describe, it } from "@effect/vitest"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
-import type * as Exit from "effect/Exit"
+import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as Option from "effect/Option"
 import * as Semaphore from "effect/Semaphore"
@@ -170,10 +170,10 @@ const unpairedCreationFixture = Effect.fnUntraced(function*(
       switch (command.method) {
         case "Automation.createBrowsingContext":
           if (overlapping) {
-            const page = made++ === 0 ? f.first : f.second
+            const page: State.PageEntry = made++ === 0 ? f.first : f.second
             state.pages.set(page.id, page)
             state.creating.set("context", 0)
-            return { handle: page === f.first ? "first" : "second" }
+            return { handle: made === 1 ? "first" : "second" }
           }
           if (another) state.pages.set(f.first.id, f.first)
           state.pages.set(f.second.id, f.second)

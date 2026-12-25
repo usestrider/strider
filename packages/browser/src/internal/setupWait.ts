@@ -9,6 +9,9 @@
  * - a page or worker a launched browser already had: the launch's deadline;
  * - anything else, such as a popup: `Protocol.CommandTimeout` alone. No operation asked for it, and its events are
  *   held in memory while its setup runs, so something has to end that.
+ *
+ * A page not known to be a popup may wait as long as a `newPage` in flight, as one opened with `noopener`, which may
+ * name no opener, does.
  */
 import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"

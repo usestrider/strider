@@ -664,6 +664,26 @@ export const closeFailedPage = Effect.fnUntraced(function*(
   return known !== undefined || ![...state.pages.values()].some(unpaired)
 })
 
+/**
+ * `wait`, for a page's setup, ended when the creation is abandoned (`ProtocolClient.CreationAbandoned`): a setup that
+ * fails leaves its page unfinished, so only the creation's cleanup, which follows, closes it.
+ */
+const untilAbandoned = <A, E, R>(wait: Effect.Effect<A, E, R>): Effect.Effect<A, E | Adapter.AdapterError, R> =>
+  Effect.flatMap(
+    ProtocolClient.CreationAbandoned,
+    (abandoned): Effect.Effect<A, E | Adapter.AdapterError, R> =>
+      Option.isNone(abandoned) ? wait : Effect.raceFirst(
+        wait,
+        Deferred.await(abandoned.value).pipe(
+          Effect.andThen(Effect.fail(Kit.protocolError(
+            new Protocol.ProtocolError({
+              reason: new Protocol.NoReply({ method: "WebKit page setup", timeout: Duration.zero })
+            })
+          )))
+        )
+      )
+  )
+
 export const createPageLaunched = (state: State, id: UserContext.Id) =>
   state.setupWait.creating(id)(newPageLaunched(state, id))
 
@@ -700,7 +720,11 @@ const newPageLaunched = Effect.fnUntraced(function*(state: State, id: UserContex
           if (state.pageHandles.get(page) === handle) return Option.some(page.id)
           continue
         }
-        yield* Deferred.await(page.ready)
+        // A page closed while waited on, as by its own creation giving up on it, is passed over
+        yield* untilAbandoned(Deferred.await(page.ready)).pipe(
+          Effect.catch((error) => page.ended ? Effect.void : Effect.fail(error))
+        )
+        if (page.ended) continue
         // A page that isn't this creation's is set up in the background, so this one's deadline never cuts it short
         const paired = yield* pairStep(state, page, (found) => found !== handle)
         if (Option.isSome(paired) && paired.value === handle) return Option.some(page.id)

@@ -621,9 +621,9 @@ export interface State extends Kit.Ending {
   >
   /** Contexts reported now existed before the connection: they are adopted. */
   adopting: boolean
-  /** Firefox's privileged channel, found at connect when the launch named `allowSystemAccess`. */
   /** Who waits for new pages, which their setup waits for. */
   readonly setupWait: SetupWait.SetupWait
+  /** Firefox's privileged channel, found at connect when the launch named `allowSystemAccess`. */
   systemAccess: SystemAccess.Status
   /** Firefox's privileged channel for canceling downloads, checked apart from the scripts switch's. */
   downloadAccess: SystemAccess.Status

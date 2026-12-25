@@ -323,15 +323,6 @@ its request and its reply would leave untrue. It runs to its end in work the con
 reply even then is kept as unconfirmed and sent again by the next write, on CDP and BiDi alike. On CDP the browser's
 "not found" answer settles any removal as done; on BiDi, only an unconfirmed identifier's.
 
-The commands that set up a new page or worker are sent by the connection, since a browser announces a page before it
-answers the command that asked for it. Each waits for `Protocol.CommandTimeout`, or until whoever waits for the page
-stops if that is later (`src/internal/setupWait.ts`): the latest deadline of the `newPage` calls in flight in its
-context, or the launch's for a page or worker the launched browser already had. The wait runs a second past that
-deadline, so the operation ends with its own `Timeout` rather than with the page's end, and on Chromium `newPage` then
-closes the tab. A popup, which no operation asked for, waits for `CommandTimeout` alone: its events are held in memory while its
-setup runs, so something has to end it. Rejected: giving setup the operation's deadline in place of
-`CommandTimeout`, which would give a first tab less time after a short launch than it has otherwise.
-
 - **Why.** Each operation bounded its own calls by hand, and 32 of 44 didn't: a cookie read, a declaration, or a
   page's creation waited for the protocol's 30 seconds whatever the deadline, then failed as a `BackendFailure` the
   browser never sent, and under `TestClock` waited forever. A command a backend sends where it can't be interrupted
@@ -341,6 +332,16 @@ setup runs, so something has to end it. Rejected: giving setup the operation's d
   marking a read as sent, which would tell the caller something may have changed when nothing did. For the script
   write: forgetting an identifier before its removal is sent, which loses track of a script the browser never
   removed, and ignoring every "not found", which would hide a record that went wrong some other way.
+
+The commands that set up a new page or worker are sent by the connection, since a browser announces a page before it
+answers the command that asked for it. Each waits for `Protocol.CommandTimeout`, or until whoever waits for the page
+stops if that is later (`src/internal/setupWait.ts`): the latest deadline of the `newPage` calls in flight in its
+context, or the launch's for a page or worker the launched browser already had. The wait runs a second past that
+deadline, so the operation ends with its own `Timeout` rather than with the page's end. A tab left unfinished is closed
+at `newPage`'s deadline on Chromium and stock WebKit, and on Firefox once its setup gives up. A popup, which no
+operation asked for, waits for `CommandTimeout` alone: its events are held in memory while its setup runs, so something
+has to end it. Rejected: giving setup the operation's deadline in place of `CommandTimeout`, which would give a first
+tab less time after a short launch than it has otherwise.
 
 **Late resources are released.** When a caller stops waiting for a resource-producing protocol command, the
 library uses the protocol client's default late handler to release any resource the reply returns. BiDi script
