@@ -576,13 +576,6 @@ export const launch = Effect.fnUntraced(function*(options: Options) {
   let ready = false
   const userJsPath = `${profile}/user.js`
   if (options.userDataDir === undefined) {
-    // Temporary, for a benchmark: fill the new profile from a prepared one
-    const prepared = process.env["STRIDER_FIREFOX_PREPARED"]
-    if (prepared !== undefined) {
-      const started = performance.now()
-      yield* fs.copy(prepared, profile, { overwrite: true, preserveTimestamps: true }).pipe(Effect.orDie)
-      Object.assign(globalThis, { striderCopyMs: performance.now() - started })
-    }
     const launchDefaults: Prefs = { ...untaggedPdfPrefs, ...startupPagePrefs }
     yield* Effect.annotateCurrentSpan("browser.launch.prefs", JSON.stringify({ ...launchDefaults, ...prefs }))
     yield* fs.writeFileString(userJsPath, profileUserJs("", prefs, launchDefaults)).pipe(

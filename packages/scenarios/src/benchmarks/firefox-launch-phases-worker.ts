@@ -25,8 +25,6 @@ const described = (direction: "send" | "receive", data: unknown): WireMessage =>
   return { at: now(), direction, id, method, type }
 }
 
-let prepare: (userDataDir: string) => Promise<void>
-
 const strider = async (): Promise<() => Promise<string>> => {
   const NodeServices = await import("@effect/platform-node/NodeServices")
   const NodeSocket = await import("@effect/platform-node/NodeSocket")
@@ -57,31 +55,13 @@ const strider = async (): Promise<() => Promise<string>> => {
       return socket
     })
   ).pipe(Layer.provide(NodeSocket.layerWebSocketConstructor))
-  const layerWith = (userDataDir: string | undefined) =>
-    Firefox.layer({ executablePath, userDataDir }).pipe(
-      Layer.provide(sockets),
-      Layer.provideMerge(NodeServices.layer)
-    )
-
-  // Temporary: one launch and one page on a directory that stays, quit by Firefox itself
-  prepare = async (userDataDir) => {
-    const runtime = ManagedRuntime.make(layerWith(userDataDir))
-    try {
-      await runtime.runPromise(Effect.scoped(Effect.asVoid(Browser.newPage())))
-    } finally {
-      await runtime.dispose()
-    }
-  }
-  const layer = layerWith(undefined)
+  const layer = Firefox.layer({ executablePath }).pipe(Layer.provide(sockets), Layer.provideMerge(NodeServices.layer))
 
   return async () => {
-    Object.assign(globalThis, { striderCopyMs: undefined })
     const runtime = ManagedRuntime.make(layer)
     try {
       await runtime.runPromise(Effect.void)
       mark("available")
-      const copied = (globalThis as { striderCopyMs?: number }).striderCopyMs
-      if (copied !== undefined) current.marks.copy = copied
       const value = await runtime.runPromise(Effect.scoped(Effect.gen(function*() {
         const page = yield* Browser.newPage()
         mark("pageOpen")
@@ -125,18 +105,8 @@ const playwright = async (): Promise<() => Promise<string>> => {
 
 const run = await (library === "strider" ? strider() : playwright())
 
-process.on("message", async (message: { log: boolean } | { prepare: string } | "exit") => {
+process.on("message", async (message: { log: boolean } | "exit") => {
   if (message === "exit") return process.exit(0)
-  if ("prepare" in message) {
-    const started = performance.now()
-    try {
-      await prepare(message.prepare)
-      process.send!({ prepared: performance.now() - started })
-    } catch (error) {
-      process.send!({ error: error instanceof Error ? error.stack : String(error) })
-    }
-    return
-  }
   current = { started: performance.now(), log: message.log, marks: {}, messages: [] }
   try {
     const value = await run()

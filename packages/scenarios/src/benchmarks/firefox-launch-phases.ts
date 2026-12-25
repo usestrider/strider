@@ -6,7 +6,6 @@
 import { execFileSync, fork } from "node:child_process"
 import { createHash } from "node:crypto"
 import * as fs from "node:fs"
-import * as os from "node:os"
 import * as path from "node:path"
 import { start } from "../site.ts"
 import { tCritical } from "./paired.ts"
@@ -19,8 +18,6 @@ export interface Marks {
   read?: number
   pageClosed?: number
   browserClosed?: number
-  /** Temporary: how long copying the prepared profile took, a duration and not a boundary */
-  copy?: number
 }
 
 export interface WireMessage {
@@ -31,31 +28,8 @@ export interface WireMessage {
   readonly type?: string | undefined
 }
 
-/** Temporary: the head checkout with its new profile filled from a part of a prepared one */
-const copyArms = ["whole", "cache", "cache-state", "no-cache"] as const
-export const arms = ["base", "head", "playwright", ...copyArms] as const
+export const arms = ["base", "head", "playwright"] as const
 export type Arm = typeof arms[number]
-
-const cacheEntries = ["startupCache", "compatibility.ini"]
-const stateEntries = [
-  "prefs.js",
-  "extensions.json",
-  "addonStartup.json.lz4",
-  "extension-preferences.json",
-  "extension-store"
-]
-const parts: Record<typeof copyArms[number], (all: ReadonlyArray<string>) => ReadonlyArray<string>> = {
-  whole: (all) => all,
-  cache: () => cacheEntries,
-  "cache-state": () => [...cacheEntries, ...stateEntries],
-  "no-cache": (all) => all.filter((entry) => entry !== "startupCache")
-}
-
-const listing = (directory: string): Array<{ file: string; bytes: number }> =>
-  fs.readdirSync(directory, { recursive: true, encoding: "utf8" }).sort().flatMap((file) => {
-    const stat = fs.lstatSync(path.join(directory, file))
-    return stat.isDirectory() ? [] : [{ file, bytes: stat.size }]
-  })
 
 export interface Sample {
   readonly arm: Arm
@@ -63,15 +37,10 @@ export interface Sample {
   readonly marks: Marks
 }
 
-/**
- * A Williams design: over every 14 rounds each arm follows each other one equally often and holds each position
- * equally often
- */
+/** Every order of the three arms, so each follows each other one equally often */
 export const order = (round: number): ReadonlyArray<Arm> => {
-  const n = arms.length
-  const first = Array.from({ length: n }, (_, i) => i % 2 === 1 ? (i + 1) / 2 : (n - i / 2) % n)
-  const row = first.map((i) => (i + round) % n)
-  return (round % (2 * n) < n ? row : row.reverse()).map((i) => arms[i]!)
+  const orders = [[0, 1, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0], [1, 0, 2], [0, 2, 1]]
+  return orders[round % orders.length]!.map((i) => arms[i]!)
 }
 
 const phases = [
@@ -109,38 +78,33 @@ export const difference = (after: ReadonlyArray<number>, before: ReadonlyArray<n
 
 export const summarize = (samples: ReadonlyArray<Sample>): string => {
   const signed = (value: number) => `${value >= 0 ? "+" : ""}${value.toFixed(1)}`
-  const times = (arm: Arm, from: keyof Marks | undefined, to: keyof Marks) =>
-    samples.filter((sample) => sample.arm === arm).sort((a, b) => a.round - b.round)
-      .map((sample) => duration(sample.marks, from, to)!)
-  const paired = (after: Array<number>, before: Array<number>) => {
-    if ([...after, ...before].some((value) => value === undefined)) return "–"
-    const { high, low, mean } = difference(after, before)
-    return `${signed(mean)} [${signed(low)}, ${signed(high)}]`
-  }
-  const rows = phases.flatMap(([name, from, to]) =>
-    arms.map((arm) => {
-      const own = times(arm, from, to)
-      const middle = own.some((value) => value === undefined) ? "–" : median(own).toFixed(1)
-      return `| ${name} | ${arm} | ${middle} | ${paired(own, times("base", from, to))} | ${
-        paired(own, times("playwright", from, to))
-      } |`
-    })
-  )
-  const copies = copyArms.map((arm) => {
-    const values = times(arm, undefined, "copy")
-    const { high, low, mean } = difference(values, values.map(() => 0))
-    return `| ${arm} | ${median(values).toFixed(1)} | ${mean.toFixed(1)} [${low.toFixed(1)}, ${high.toFixed(1)}] |`
+  const rows = phases.map(([name, from, to]) => {
+    const times = (arm: Arm) =>
+      samples.filter((sample) => sample.arm === arm).sort((a, b) => a.round - b.round)
+        .map((sample) => duration(sample.marks, from, to))
+    const [base, head, playwright] = arms.map(times) as [
+      Array<number | undefined>,
+      Array<number | undefined>,
+      Array<number | undefined>
+    ]
+    const known = (values: Array<number | undefined>): values is Array<number> =>
+      values.length > 0 && values.every((value) => value !== undefined)
+    const middle = (values: Array<number | undefined>) => known(values) ? median(values).toFixed(1) : "–"
+    const paired = (after: Array<number | undefined>, before: Array<number | undefined>) => {
+      if (!known(after) || !known(before)) return "–"
+      const { high, low, mean } = difference(after, before)
+      return `${signed(mean)} [${signed(low)}, ${signed(high)}]`
+    }
+    return `| ${name} | ${middle(base)} | ${middle(head)} | ${middle(playwright)} | ${paired(head, base)} | ${
+      paired(head, playwright)
+    } |`
   })
   return [
     "Median milliseconds per phase. Differences are the mean of the paired differences with its 95% interval.",
     "",
-    "| Phase | Arm | Median | Arm − base | Arm − Playwright |",
-    "|---|---|---|---|---|",
+    "| Phase | Base | Head | Playwright | Head − base | Head − Playwright |",
+    "|---|---|---|---|---|---|",
     ...rows,
-    "",
-    "| Arm | Copy, median ms | Copy, mean ms |",
-    "|---|---|---|",
-    ...copies,
     ""
   ].join("\n")
 }
@@ -230,8 +194,6 @@ const patchedFirefox = (driver: string) => {
 const warmups = 3
 const logRounds = 5
 const workerFile = "firefox-launch-phases-worker.ts"
-const traceFile = "firefox-launch-trace.ts"
-const traced = ["base", "cache", "whole"] as const
 
 export const firefoxLaunchPhases = async (options: {
   readonly roots: Record<"driver" | "base" | "head", string>
@@ -255,25 +217,19 @@ export const firefoxLaunchPhases = async (options: {
       2
     )
   )
-  for (const file of [workerFile, "firefox-launch-phases.ts", traceFile]) {
+  for (const file of [workerFile, "firefox-launch-phases.ts"]) {
     fs.copyFileSync(path.join(import.meta.dirname, file), path.join(output, "driver/benchmarks", file))
   }
 
   const site = await start()
-  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "prepared-"))
-  const profiles = path.join(scratch, "all")
-  const part = (arm: typeof copyArms[number]) => path.join(scratch, arm)
   const worker = (arm: Arm) => {
-    const root = arm === "playwright" ? roots.driver : arm === "base" ? roots.base : roots.head
-    const prepared = copyArms.find((each) => each === arm)
+    const root = arm === "playwright" ? roots.driver : roots[arm]
     const file = path.join(root, "packages/scenarios/src/benchmarks", workerFile)
     // Read first: a checkout may be the driver itself
     if (arm !== "playwright") fs.writeFileSync(file, fs.readFileSync(path.join(import.meta.dirname, workerFile)))
     const log = fs.openSync(path.join(output, `${arm}.log`), "w")
     const library = arm === "playwright" ? "playwright" : "strider"
-    const executable = arm === "playwright" ? executables.playwright : stock
-    const child = fork(file, [library, site.origin, executable], {
-      env: { ...process.env, ...(prepared && { STRIDER_FIREFOX_PREPARED: part(prepared) }) },
+    const child = fork(file, [library, site.origin, executables[arm]], {
       cwd: root,
       stdio: ["ignore", log, log, "ipc"]
     })
@@ -296,28 +252,9 @@ export const firefoxLaunchPhases = async (options: {
       })
     return { child, reply, ready: reply() }
   }
-  const workers = Object.fromEntries(arms.map((arm) => [arm, worker(arm)])) as Record<Arm, ReturnType<typeof worker>>
+  const workers = { base: worker("base"), head: worker("head"), playwright: worker("playwright") }
   try {
     await Promise.all(Object.values(workers).map((each) => each.ready))
-    const answer = workers.head.reply()
-    workers.head.child.send({ prepare: profiles })
-    const { prepared: preparedMs } = await answer
-    const entries = fs.readdirSync(profiles).filter((entry) => entry !== "lock")
-    const sizes = copyArms.map((arm) => {
-      fs.mkdirSync(part(arm))
-      for (const entry of parts[arm](entries)) {
-        fs.cpSync(path.join(profiles, entry), path.join(part(arm), entry), {
-          recursive: true,
-          preserveTimestamps: true
-        })
-      }
-      const files = listing(part(arm))
-      return { arm, files: files.length, bytes: files.reduce((sum, file) => sum + file.bytes, 0) }
-    })
-    fs.writeFileSync(
-      path.join(output, "prepared.json"),
-      JSON.stringify({ preparedMs, sizes, files: listing(profiles) }, null, 2)
-    )
     const attempt = async (arm: Arm, log: boolean) => {
       const answer = workers[arm].reply()
       workers[arm].child.send({ log })
@@ -327,7 +264,7 @@ export const firefoxLaunchPhases = async (options: {
     }
     const samples: Array<Sample> = []
     for (let round = -warmups; round < runs; round++) {
-      for (const arm of order(round < 0 ? round + 2 * arms.length : round)) {
+      for (const arm of order(round < 0 ? round + 6 : round)) {
         const { marks } = await attempt(arm, false)
         const sample = { arm, round, marks }
         fs.appendFileSync(path.join(output, "samples.ndjson"), `${JSON.stringify(sample)}\n`)
@@ -342,39 +279,7 @@ export const firefoxLaunchPhases = async (options: {
         logged.push(result)
       }
     }
-    const prepareSummary = [
-      `Preparing the profile (one launch, one page, quit) took ${preparedMs.toFixed(0)} ms.`,
-      "",
-      "| Arm | Files copied | Bytes copied |",
-      "|---|---|---|",
-      ...sizes.map((size) => `| ${size.arm} | ${size.files} | ${size.bytes} |`),
-      ""
-    ].join("\n")
-    fs.writeFileSync(
-      path.join(output, "phases-summary.md"),
-      `${summarize(samples)}\n${prepareSummary}\n${stallSummary(logged)}`
-    )
-    // Temporary: Gecko profiles, after everything timed
-    fs.mkdirSync(path.join(output, "gecko"))
-    for (const round of [1, 2]) {
-      for (const arm of traced) {
-        const directory = path.join(scratch, `trace-${arm}-${round}`)
-        if (arm === "base") fs.mkdirSync(directory)
-        else fs.cpSync(part(arm), directory, { recursive: true, preserveTimestamps: true })
-        const file = path.join(output, "gecko", `${arm}-${round}.json`)
-        const marks = execFileSync(process.execPath, [
-          path.join(import.meta.dirname, traceFile),
-          stock,
-          directory,
-          file
-        ], {
-          cwd: roots.head,
-          encoding: "utf8",
-          timeout: 120_000
-        })
-        fs.appendFileSync(path.join(output, "gecko", "marks.ndjson"), `${JSON.stringify({ arm, round })} ${marks}`)
-      }
-    }
+    fs.writeFileSync(path.join(output, "phases-summary.md"), `${summarize(samples)}\n${stallSummary(logged)}`)
   } finally {
     for (const { child } of Object.values(workers)) child.kill()
     await site.close()
