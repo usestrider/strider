@@ -17,6 +17,7 @@ import type * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as ProtocolClient from "../protocolClient.ts"
 import * as Urls from "../urls.ts"
+import * as WorldNames from "../worldNames.ts"
 import * as Cleanup from "./cleanup.ts"
 import { applyCache } from "./declare.ts"
 import { errorPage, errorText, intended, originOf } from "./mapping.ts"
@@ -290,8 +291,18 @@ const failed = (
   // Firefox fails the old navigation before it starts the one replacing it, unless its document request had failed
   // on its own
   const replacement = navigation.fetchFailed === undefined && !navigation.sameDocument
-    ? Kit.replacement(waiting, navigation.id)
+    ? navigation.interrupted?.by?.id ?? Kit.replacement(waiting, navigation.id)
     : undefined
+  // With no cause and no command to replace it, another navigation may be about to start, such as the page's own
+  if (
+    replacement === undefined && !aborted && !navigation.ended && !navigation.sameDocument &&
+    navigation.fetchFailed === undefined && !navigation.documentAborted
+  ) {
+    if (navigation.interrupted !== undefined) return
+    navigation.interrupted = { by: undefined }
+    state.buffer.later(askReplaced(state, navigable, navigation, navigation.interrupted))
+    return
+  }
   endNavigation(
     state,
     navigation,
@@ -306,6 +317,41 @@ const failed = (
   )
 }
 
+/**
+ * Ends an interrupted navigation as failed if nothing replaced it. The page answers an evaluation after any start it
+ * had already sent, so an answer, or a failure, folded with no new start means none is coming.
+ */
+const askReplaced = (
+  state: State,
+  navigable: NavigableEntry,
+  navigation: NavigationEntry,
+  interrupted: NonNullable<NavigationEntry["interrupted"]>
+) =>
+  state.send(Script.evaluate({
+    expression: "0",
+    target: { context: navigable.bidi, sandbox: WorldNames.wire(state.worlds, "__strider_utility__") },
+    awaitPromise: false,
+    resultOwnership: "none"
+  })).pipe(
+    Effect.exit,
+    Effect.andThen(Effect.suspend(() => state.root().drainObserved)),
+    Effect.andThen(state.buffer.run(() => {
+      if (navigable.removed || navigation.interrupted !== interrupted || interrupted.by !== undefined) return
+      endInterrupted(state, navigation, "bidi:browsingContext.navigationFailed")
+    }))
+  )
+
+/** Ends an interrupted navigation now: superseded by the one that started after it, or else failed. */
+const endInterrupted = (state: State, navigation: NavigationEntry, evidence: string) =>
+  endNavigation(
+    state,
+    navigation,
+    navigation.interrupted?.by !== undefined
+      ? { _tag: "Superseded", by: navigation.interrupted.by.id }
+      : { _tag: "Failed", error: "navigation failed", errorDocument: Option.none() },
+    evidence
+  )
+
 const started = (state: State, navigable: NavigableEntry, params: BrowsingContext.NavigationInfo) => {
   if (params.navigation === null || state.navigations.has(params.navigation)) return
   const pending = [...new Set(navigable.navigations.values())].filter((entry) => !entry.ended && !entry.sameDocument)
@@ -318,6 +364,27 @@ const started = (state: State, navigable: NavigableEntry, params: BrowsingContex
   // pending navigation to the same URL, which would otherwise take this start as its restart
   const early = navigable.earlyDocumentRequests.get(params.navigation)
   navigable.earlyDocumentRequests.delete(params.navigation)
+  // An interrupted navigation whose URL starts again, after the one that interrupted it was interrupted too, is
+  // that navigation restarted, unless a document request of its own says it is another
+  const url = Kit.normalize(intended(params.url ?? ""))
+  const restarted = pending.find((entry) =>
+    entry.interrupted?.by?.interrupted !== undefined && !entry.interrupted.by.ended &&
+    Kit.normalize(entry.url) === url
+  )
+  if (
+    restarted !== undefined && !early?.urls.has(url) && navigable.expected.list.length === 0 &&
+    navigable.commandNavigations.size === 0 && navigable.navigationCommands.size <= 1 &&
+    (navigable.navigationCommands.size === 0 || navigable.navigationCommands.has(restarted.id))
+  ) {
+    const by = restarted.interrupted!.by!
+    restarted.interrupted = undefined
+    restarted.starts.set(params.navigation, params.timestamp)
+    navigable.navigations.set(params.navigation, restarted)
+    state.navigations.set(params.navigation, restarted)
+    if (early !== undefined) early.request.navigation = by
+    endNavigation(state, by, { _tag: "Superseded", by: restarted.id }, "bidi:browsingContext.navigationStarted")
+    return
+  }
   const previous = pending.length === 1 ? pending[0] : undefined
   if (
     early === undefined &&
@@ -586,6 +653,10 @@ const sendNavigation = (
         state.buffer.run(() => {
           Kit.unexpect(navigable.expected, id)
           markNavigationAmbiguous()
+          const navigation = [...navigable.navigations.values()].find((entry) => entry.id === id)
+          if (navigation?.interrupted !== undefined) {
+            endInterrupted(state, navigation, "bidi:browsingContext.navigate")
+          }
         })
       ),
       Effect.ensuring(state.buffer.run(() => {

@@ -7220,7 +7220,7 @@ describe("BidiAdapter state", () => {
       yield* state.buffer.flush
       return facts.filter((fact) => fact._tag === "NavigationEnded").filter((fact) => fact.navigation === reserved)
     })
-    return { url, slow, event, info, request, response, reply, ends, page, state }
+    return { url, slow, event, facts, info, request, response, reply, ends, page, state }
   })
 
   for (
@@ -7287,6 +7287,108 @@ describe("BidiAdapter state", () => {
       event("network.beforeRequestSent", request("N", "slow", 1796508684786, slow))
       const ended = yield* ends
       assert.deepStrictEqual(ended.map((fact) => fact.outcome), [{ _tag: "Superseded", by: first }])
+    }))
+
+  it.effect("fails a goto Firefox fails with no start after it, once the page has answered", () =>
+    Effect.gen(function*() {
+      const { ends, event, info, reply, request, url } = yield* overtakenGoto()
+      event("browsingContext.navigationStarted", info("A", 100, url))
+      event("network.beforeRequestSent", request("A", "goto", 100, url))
+      event("browsingContext.navigationFailed", info("A", 110, url))
+      yield* reply
+      let ended = yield* ends
+      while (ended.length === 0) {
+        yield* Effect.yieldNow
+        ended = yield* ends
+      }
+      assert.deepStrictEqual(ended.map((fact) => fact.outcome), [
+        { _tag: "Failed", error: "navigation failed", errorDocument: Option.none() }
+      ])
+    }))
+
+  for (
+    const { how, method } of [
+      { how: "commits", method: "browsingContext.navigationCommitted" },
+      { how: "fails for its own cause", method: "network.fetchError" }
+    ] as const
+  ) {
+    it.effect(`supersedes a held goto when the load that started after it ${how}`, () =>
+      Effect.gen(function*() {
+        const { ends, event, info, reply, request, slow, state, url } = yield* overtakenGoto()
+        event("browsingContext.navigationStarted", info("A", 100, url))
+        event("network.beforeRequestSent", request("A", "goto", 100, url))
+        event("browsingContext.navigationFailed", info("A", 110, url))
+        event("browsingContext.navigationStarted", info("N", 110, slow))
+        const first = state.navigations.get("N")!.id
+        event("network.beforeRequestSent", request("N", "slow", 111, slow))
+        yield* reply
+        assert.isEmpty(yield* ends)
+        event(
+          method,
+          method === "network.fetchError"
+            ? { ...request("N", "slow", 112, slow), errorText: "NS_ERROR_CONNECTION_REFUSED" }
+            : info("N", 112, slow)
+        )
+        // A failed request's navigation ends at its command's reply or here, with none
+        const ended = yield* ends
+        assert.deepStrictEqual(ended.map((fact) => fact.outcome), [{ _tag: "Superseded", by: first }])
+      }))
+  }
+
+  it.effect("keeps each request of a goto Firefox drops before sending it, whichever identity labels it", () =>
+    Effect.gen(function*() {
+      const { ends, event, facts, info, page, reply, request, response, slow, state, url } = yield* overtakenGoto()
+      event("browsingContext.navigationStarted", info("A", 100, url))
+      yield* reply
+      event("browsingContext.navigationFailed", info("A", 101, url))
+      event("browsingContext.navigationStarted", info("N", 101, slow))
+      const first = state.navigations.get("N")!.id
+      event("network.beforeRequestSent", request("N", "slow", 102, slow))
+      event("network.beforeRequestSent", request("N", "goto", 102, url))
+      event("network.fetchError", { ...request("N", "goto", 103, url), errorText: "NS_BINDING_ABORTED" })
+      event("network.responseStarted", {
+        ...request("N", "slow", 104, slow),
+        response: { ...response, url: slow }
+      })
+      event("browsingContext.navigationCommitted", info("N", 105, slow))
+      const ended = yield* ends
+      assert.deepStrictEqual(ended.map((fact) => fact.outcome), [{ _tag: "Superseded", by: first }])
+      const committed = facts.find((fact) => fact._tag === "NavigationEnded" && fact.navigation === first)
+      assert(committed?._tag === "NavigationEnded" && committed.outcome._tag === "Committed")
+      assert.deepStrictEqual(committed.outcome.response, Option.some(state.requests.get("slow")!.hop))
+      assert.strictEqual(page.document!.url, slow)
+    }))
+
+  it.effect("supersedes a page's own navigation that Firefox fails for another of its own", () =>
+    Effect.gen(function*() {
+      const first = "http://example.test/first"
+      const second = "http://example.test/second"
+      const { facts, state } = yield* withPage()
+      const handlers = Contexts.register(Network.register(Navigation.register(Kit.handlers<State.Event>())))
+      const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+      const info = (navigation: string, timestamp: number, url: string) => ({
+        context: "C1",
+        navigation,
+        url,
+        timestamp
+      })
+      event("browsingContext.navigationStarted", info("A", 100, first))
+      event("network.beforeRequestSent", {
+        ...info("A", 100, first),
+        redirectCount: 0,
+        isBlocked: false,
+        request: { request: "r", url: first, method: "GET", headers: [], destination: "document", bodySize: 0 }
+      })
+      const a = state.navigations.get("A")!.id
+      event("browsingContext.navigationFailed", info("A", 101, first))
+      event("browsingContext.navigationStarted", info("N", 101, second))
+      const n = state.navigations.get("N")!.id
+      event("browsingContext.navigationCommitted", info("N", 110, second))
+      yield* state.buffer.flush
+      assert.deepStrictEqual(
+        facts.filter((fact) => fact._tag === "NavigationEnded").map((fact) => [fact.navigation, fact.outcome._tag]),
+        [[n, "Committed"], [a, "Superseded"]]
+      )
     }))
 
   // Firefox 158 over BiDi: a goto overlapping the certificate error page the previous goto is still loading. Firefox

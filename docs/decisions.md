@@ -746,6 +746,14 @@ A load stamped no later than a start of the identity it names belongs to the doc
 Firefox's timestamps are whole milliseconds. Starts older than an observed start or commit cannot supersede it.
 Release live aliases with their navigation's terminal correlation; document readiness keeps the correlated start
 bounds for the document's lifetime, and the retained completed failure keeps its identities until attribution.
+A `navigationFailed` with no cause of its own (no fetch error, 204 or 205, download, or navigate command waiting) is
+not by itself the end of a navigation, since Firefox also sends it just before it names the navigation that
+interrupted this one. The navigation stays open while one evaluation is asked of the page, whose answer comes after
+any start the page had already sent: with none, it failed. One that started supersedes it at once if a command
+started it or the first sent no document request, and otherwise once the first's request is aborted or the second
+commits or ends. Until then the first may restart, as its URL starting again after the second was interrupted too,
+which supersedes the second. While two overlap, Firefox can label one's document request with the other's identity,
+so a request for the other's destination and not its own is the other's.
 Rejected: treating every new wire identity as
 supersession, matching destinations alone, requiring one trigger of the restart (a delayed load) as evidence for it,
 and using response status, retries or longer deadlines to hide the error.

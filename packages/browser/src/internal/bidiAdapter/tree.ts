@@ -323,6 +323,12 @@ export const endNavigation = (
       if (state.navigations.get(bidi) === navigation) state.navigations.delete(bidi)
     }
   })
+  // One interrupted by this navigation was replaced by it, however it ended, unless the interrupted one took over
+  const interrupted = navigation.overlaps
+  if (
+    ended && interrupted?.interrupted?.by === navigation &&
+    !(outcome._tag === "Superseded" && outcome.by === interrupted.id)
+  ) endNavigation(state, interrupted, { _tag: "Superseded", by: navigation.id }, evidence)
   if (ended) reclaimPendingSandboxes(state, navigation.navigable)
 }
 
@@ -736,14 +742,26 @@ export const startNavigation = (
     releaseCacheHold(state, navigable, (hold) => hold.navigation !== navigation.id)
     // A navigable has one cross-document navigation at a time: a new one replaces the one in flight
     for (const pending of Array.from(navigable.navigations.values())) {
-      if (!pending.sameDocument) {
-        endNavigation(
-          state,
-          pending,
-          { _tag: "Superseded", by: navigation.id },
-          "bidi:browsingContext.navigationStarted"
-        )
+      if (pending.sameDocument || pending.ended) continue
+      const held = pending.interrupted
+      if (held !== undefined) {
+        pending.overlaps = navigation
+        navigation.overlaps = pending
+        // Firefox may still restart an interrupted one whose document request it sent, unless a command replaced it
+        if (
+          held.by === undefined && (expected === null || expected === undefined) &&
+          pending.documentHop !== undefined && !pending.documentAborted
+        ) {
+          held.by = navigation
+          continue
+        }
       }
+      endNavigation(
+        state,
+        pending,
+        { _tag: "Superseded", by: held?.by?.id ?? navigation.id },
+        "bidi:browsingContext.navigationStarted"
+      )
     }
   }
   if (!sameDocument) navigable.crossDocumentStarts++
