@@ -15317,6 +15317,7 @@ const paused = Effect.fnUntraced(function*(
       readonly id?: string
       readonly redirectCount?: number
       readonly status?: number
+      readonly method?: string
     } = {}
   ) =>
     handlers.apply(method, {
@@ -15330,7 +15331,7 @@ const paused = Effect.fnUntraced(function*(
       request: {
         request: options.id ?? "request",
         url: "http://site.test/send",
-        method: bodySize === 0 ? "GET" : "POST",
+        method: options.method ?? (bodySize === 0 ? "GET" : "POST"),
         headers: [],
         destination: "",
         bodySize
@@ -15341,7 +15342,9 @@ const paused = Effect.fnUntraced(function*(
         status: options.status ?? 200,
         statusText: "OK",
         fromCache: false,
-        headers: [],
+        headers: options.status === 401
+          ? [{ name: "www-authenticate", value: { type: "string", value: "Basic realm=\"strider\"" } }]
+          : [],
         mimeType: "text/plain",
         bytesReceived: 0,
         headersSize: null,
@@ -15464,6 +15467,32 @@ describe("BidiAdapter request bodies", () => {
       event("network.beforeRequestSent", 3, { blockedBy: ["intercept-1"], redirectCount: 1 })
       yield* answer()
       assert.deepStrictEqual(givenUp(), ["collector-1", "collector-1"])
+    }))
+
+  it.effect("reads the body added to a GET when Firefox pauses its retry with credentials", () =>
+    Effect.gen(function*() {
+      const { answer, event, intercept, state } = yield* paused({
+        "network.getData": { bytes: { type: "string", value: "abc" } }
+      })
+      // A HAR's collector keeps the retry's body even if the auth answer gives it up for the route.
+      yield* Declare.declare(state, { _tag: "Browser" }, {
+        _tag: "BodyCollection",
+        bodies: ["request"],
+        maxBytes: 1024
+      })
+      yield* intercept({ _tag: "Browser" }, "request", "auth")
+      const blockedBy = ["intercept-1"]
+      const body = new TextEncoder().encode("abc")
+      event("network.beforeRequestSent", 0, { blockedBy })
+      yield* answer({ _tag: "Continue", overrides: Option.some({ body }) })
+      event("network.responseStarted", 3, { method: "GET", status: 401 })
+      event("network.authRequired", 3, { method: "GET", status: 401, blockedBy })
+      yield* answer({ _tag: "ProvideCredentials", username: "strider", password: "secret" })
+      // Firefox sends the same request id and redirect count again, this time with the three bytes.
+      event("network.beforeRequestSent", 3, { method: "GET", blockedBy })
+      yield* state.buffer.flush
+      const [obligation] = state.obligations.keys()
+      assert.deepStrictEqual(yield* Obligations.pausedRequestBody(state, obligation!), Option.some(body))
     }))
 
   it.effect("keeps a body to give up when its answer is refused", () =>
