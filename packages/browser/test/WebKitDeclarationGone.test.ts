@@ -101,4 +101,21 @@ describe("WebKit declarations on a page or context that has gone", () => {
         if (scope === "context") assert.strictEqual(answered, 1)
       }).pipe(Effect.scoped))
   }
+
+  it.effect("fails a context's declaration that a live page refuses", () =>
+    Effect.gen(function*() {
+      const { state, context, page } = make()
+      page(() => Effect.succeed({}))
+      page((method) =>
+        Effect.fail(
+          new Protocol.ProtocolError({
+            reason: new Protocol.Rejected({ method, reason: "InvalidArgument", code: -32000, description: "no" })
+          })
+        )
+      )
+      const exit = yield* Declare.declare(state, { _tag: "UserContext", context: context.id }, headers).pipe(
+        Effect.exit
+      )
+      assert.strictEqual(reason(exit), "Protocol")
+    }).pipe(Effect.scoped))
 })
