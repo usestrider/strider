@@ -227,16 +227,16 @@ const openOrders = Effect.fn("openOrders")(function*(page: Page.Page) {
 })
 ```
 
-Use an accessible-name expectation to check what assistive technology calls a control, including names from labels
-and ARIA references. Strings match the whole name with whitespace normalized; `ignoreCase` overrides a regular
-expression's case flag, and folds a string's case whatever the browser's locale. A hidden element has an empty name, while a hidden label can still name a visible control.
-Roles that prohibit naming, such as paragraph and code, have an empty name even with an ARIA label, except an
-element made editable by its own `contenteditable` attribute, which is named by its `aria-placeholder` alone. An
-explicit `role="generic"` prohibits a name too, with the same exception for an editable element's hint, while a plain
-element such as a `div`, a `span`, or an `a` without `href` keeps its `aria-label`, `aria-labelledby`, or `title`.
-Their content can still name another element, and an explicit nameable role overrides the implicit role. Role
-locators use this same name computation. Missing or multiple matches retry until the deadline and report their
-count on failure.
+Use an accessible-name expectation to check what assistive technology calls a control, including names from labels and
+ARIA references. Strings match the whole name with whitespace normalized; `ignoreCase` overrides a regular expression's
+case flag, and folds a string's case whatever the browser's locale. A hidden element has an empty name, while a hidden
+label can still name a visible control. Roles that prohibit naming, such as paragraph and code, have an empty name even
+with an ARIA label, except an element made editable by its own `contenteditable` attribute that has a non-empty
+`aria-placeholder`, which is named by its `aria-labelledby`, `aria-label`, or `<label>`, or else by that hint. An
+explicit `role="generic"` prohibits a name too, with the same exception, while a plain element such as a `div`, a
+`span`, or an `a` without `href` keeps its `aria-label`, `aria-labelledby`, or `title`. Their content can still name
+another element, and an explicit nameable role overrides the implicit role. Role locators use this same name
+computation. Missing or multiple matches retry until the deadline and report their count on failure.
 
 ```ts
 import { Expect, Page } from "@usestrider/browser"
