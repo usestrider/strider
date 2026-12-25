@@ -310,7 +310,8 @@ describe("A context removed with the scope that released its pages", () => {
   const setup = Effect.fnUntraced(function*(
     removes: () => boolean,
     count = 2,
-    removeUserContext: Adapter.AdapterConnection["removeUserContext"] = () => Effect.void
+    removeUserContext: Adapter.AdapterConnection["removeUserContext"] = () => Effect.void,
+    closePage: () => Effect.Effect<void> = () => Effect.void
   ) {
     const owner = yield* Scope.make()
     const context = yield* openContext([])
@@ -328,7 +329,8 @@ describe("A context removed with the scope that released its pages", () => {
       }))
     const ownership = yield* Ownership.make()
     yield* ownership.attach({
-      closePage: (page: string) => Effect.sync(() => void sent.push(`closePage ${page}`)),
+      closePage: (page: string) =>
+        Effect.sync(() => void sent.push(`closePage ${page}`)).pipe(Effect.andThen(closePage())),
       removeUserContext: (...args: Parameters<Adapter.AdapterConnection["removeUserContext"]>) =>
         Effect.sync(() => void sent.push("removeUserContext")).pipe(Effect.andThen(removeUserContext(...args)))
     } as unknown as Adapter.AdapterConnection)
@@ -376,7 +378,7 @@ describe("A context removed with the scope that released its pages", () => {
       }
     }).pipe(Effect.scoped, withClock))
 
-  it.effect("closes the pages it left to the removal one by one when the browser refuses it, leaving the context usable", () =>
+  it.effect("closes the pages it left to the removal together when the browser refuses it, leaving the context usable", () =>
     Effect.gen(function*() {
       const { owner, context, pages, ownership, sent } = yield* setup(() => true, 2, () => Effect.fail(refusal))
       for (const page of pages) yield* ownership.release(page, owner)
@@ -408,6 +410,29 @@ describe("A context removed with the scope that released its pages", () => {
       yield* Fiber.join(removal)
       assert.isFalse(yield* Deferred.isDone(interrupted))
       assert.isFalse(yield* Deferred.isDone(context.closed))
+    }).pipe(Effect.scoped, withClock))
+
+  it.effect("closes the pages of a removal never answered all under one budget, not one after another", () =>
+    Effect.gen(function*() {
+      const { owner, context, pages, ownership, sent } = yield* setup(
+        () => true,
+        3,
+        () => Effect.never,
+        () => Effect.never
+      )
+      for (const page of pages) yield* ownership.release(page, owner)
+      const removal = yield* ownership.remove(context).pipe(Effect.forkChild({ startImmediately: true }))
+      yield* TestClock.adjust("30 seconds")
+      yield* settle
+      assert.deepStrictEqual(sent, [
+        "removeUserContext",
+        "closePage page-0",
+        "closePage page-1",
+        "closePage page-2"
+      ])
+      yield* TestClock.adjust("30 seconds")
+      yield* settle
+      assert.isDefined(removal.pollUnsafe(), "the removal and its pages' closes take 60s in all")
     }).pipe(Effect.scoped, withClock))
 })
 

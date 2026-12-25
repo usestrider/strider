@@ -904,21 +904,28 @@ export const placement = (navigable: NavigableEntry): Declarations.Placement => 
   context: navigable.context.id
 })
 
-/** The contexts or user contexts a scope names, as BiDi's commands take them; the browser's names neither. */
+/**
+ * The contexts or user contexts a scope names, as BiDi's commands take them; the browser's names neither. `undefined`
+ * where the scope's page or context has gone: nothing else may be named in its place.
+ */
 export const scopeParams = (
   state: State,
   scope: Adapter.DeclarationScope
 ): {
   readonly userContexts?: ReadonlyArray<BrowserBidi.UserContext>
   readonly contexts?: ReadonlyArray<BrowsingContext.BrowsingContext>
-} => {
+} | undefined => {
   switch (scope._tag) {
     case "Browser":
       return {}
-    case "UserContext":
-      return { userContexts: [state.contexts.get(scope.context)?.bidi ?? ("default" as BrowserBidi.UserContext)] }
-    case "Page":
-      return { contexts: [state.navigablesById.get(scope.page)?.bidi ?? ("" as BrowsingContext.BrowsingContext)] }
+    case "UserContext": {
+      const context = state.contexts.get(scope.context)
+      return context === undefined ? undefined : { userContexts: [context.bidi] }
+    }
+    case "Page": {
+      const page = state.navigablesById.get(scope.page)
+      return page === undefined ? undefined : { contexts: [page.bidi] }
+    }
   }
 }
 

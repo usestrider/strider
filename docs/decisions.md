@@ -382,7 +382,9 @@ about two budgets, however many pages the scope releases.
 
 The shared wait has limits. It is per browser, so a scope with pages of two frozen browsers can take two budgets for
 each. Pages in separate nested scopes share nothing, since each scope closes on its own. A
-context's removal, with the closes of the pages a failed one leaves open, waits on its own too.
+context's removal, with the closes of the pages a failed one leaves open, waits on its own too. Those pages are
+closed all at once, which is safe there: the removal runs after the scope's page releases, so a program's cleanups
+between them have already run.
 
 `Page.close` and a context's removal wait the same way. `Page.close` sends its close in a fiber of the model's
 scope and is done once the page ends, whether or not the browser has answered; being an operation, it keeps its own
@@ -1126,7 +1128,7 @@ modelUnavailable instead of returning Gone for a known live tab. Native absence 
 snapshots exist only for issued page/context claims; unclaimed pages have no claim-bound recovery record. The
 separate, scoped identity WebSocket per candidate tab is unchanged; no performance improvement is claimed here.
 
-## CDP declaration cleanup lifetime and caller wait
+## Declaration cleanup lifetime and caller wait
 
 Removing a declaration updates the registry synchronously, then starts the browser reapplication in a
 connection-owned fiber with its own cleanup budget. Its lifetime must outlast the operation that registered it:
@@ -1134,11 +1136,22 @@ an expired registration deadline must not prevent restoration. Its caller's wait
 operation doing the cleanup. A caller timing out stops waiting without canceling that connection-owned work.
 Borrowed-context rollback explicitly requests confirmation, so prior settings are not reported restored before
 its setup registrations have been released. Finalizers preserve their registration environment for browser work,
-but read the closing caller's deadline and confirmation policy before entering that environment.
+but read the closing caller's deadline and confirmation policy before entering that environment. Firefox's
+releases follow the same rule, each under five seconds of its own, a viewport's for each target: its caller usually
+has no deadline to stop waiting at, so a silent browser would otherwise hold it for `CommandTimeout` per
+declaration.
 
 Rejected: retaining an expired protocol deadline for release; waiting for a fresh full cleanup budget inside
 every ordinary operation; cancelling restoration when the caller stops waiting; discarding release failures;
 and returning borrowed-context rollback as confirmed while browser restoration is still pending.
+
+## A CLI session's close is limited in all
+
+`strider stop` gives closing the session's context, pages, and registrations 10 seconds together, then closes the
+browser under it. The daemon launched that browser, so it can end it, and nothing of the session outlives it: `stop`
+succeeds. An attached browser is only disconnected from, so `stop` fails, as what the session made there may remain.
+The browser has a scope of its own, closed after the session's, so that the limit can end it. Rejected: a limit per
+release, which adds up with the pages open; raising the limit for a slow browser; and succeeding for an attached one.
 
 ## Stability determines release bumps
 

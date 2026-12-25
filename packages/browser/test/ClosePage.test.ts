@@ -800,6 +800,71 @@ describe("BiDi closePage", () => {
 
   const settle = Effect.forEach(Array.from({ length: 20 }), () => Effect.yieldNow, { discard: true })
 
+  it.effect("closes the other pages of a refused context removal while one page's blank tab is never answered", () =>
+    Effect.gen(function*() {
+      const ended = new Map<string, Deferred.Deferred<Target.CloseReason>>()
+      const { sent, state } = yield* makeBidi(({ method, params }) => {
+        if (method === "browser.removeUserContext") return Effect.fail(refused(method))
+        if (method === "browsingContext.create") {
+          return params.referenceContext === "R1"
+            ? Effect.never
+            : Effect.succeed({ context: `blank-${String(params.referenceContext)}` })
+        }
+        if (method === "browsingContext.close") {
+          return Effect.as(
+            Deferred.succeed(ended.get(String(params.context))!, new Target.PageClosed({ by: "command" })),
+            {}
+          )
+        }
+        return Effect.succeed({})
+      })
+      const tabs = ["R1", "R2", "R3"].map((context) =>
+        BidiTree.addNavigable(state, {
+          context: context as BrowsingContext.BrowsingContext,
+          userContext: "removed" as BrowserBidi.UserContext,
+          originalOpener: null,
+          url: "about:blank"
+        }, false)!
+      )
+      const context = {
+        id: tabs[0]!.context.id,
+        state: Readable.of(yield* SubscriptionRef.make({ pages: [] })),
+        closed: yield* Deferred.make<Target.CloseReason>()
+      } as unknown as Model.ContextEntry
+      const owner = yield* Scope.make()
+      const ownership = yield* Ownership.make()
+      yield* ownership.attach({
+        closePage: (id: Target.NavigableId, options: Adapter.ClosePage) => BidiContexts.closePage(state, id, options),
+        removeUserContext: (id: Parameters<Adapter.AdapterConnection["removeUserContext"]>[0]) =>
+          BidiContexts.removeUserContext(state, id)
+      } as unknown as Adapter.AdapterConnection)
+      ownership.removedWith(context, owner, () => true)
+      for (const tab of tabs) {
+        // Alone in a window Strider opened, which gets a blank tab before the page closes
+        Windows.of(state).pages.set(tab.bidi, undefined)
+        const closed = yield* Deferred.make<Target.CloseReason>()
+        ended.set(tab.bidi, closed)
+        yield* ownership.release({
+          id: tab.id,
+          state: Readable.of(yield* SubscriptionRef.make({ status: { _tag: "Open" }, owner: Option.some(owner) })),
+          closed,
+          contextEntry: context
+        } as unknown as Model.PageEntry, owner)
+      }
+      const removal = yield* ownership.remove(context).pipe(
+        Effect.provideService(BrowserClock.CurrentClock, BrowserClock.fromClock(yield* Clock.Clock)),
+        Effect.forkChild({ startImmediately: true })
+      )
+      yield* settle
+      for (const page of ["R2", "R3"]) {
+        assert.isTrue(yield* Deferred.isDone(ended.get(page)!), `${page} waits for another page's blank tab`)
+      }
+      assert.isFalse(closeSent(sent, "R1"))
+      assert.isUndefined(removal.pollUnsafe(), "the unanswered page is still waited for")
+      yield* TestClock.adjust("30 seconds")
+      yield* Fiber.join(removal)
+    }))
+
   it.effect("clears the blank tab reservation when interrupted before creation starts", () =>
     Effect.gen(function*() {
       const { page, sent, state } = yield* makeBidi(({ method }) =>

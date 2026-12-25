@@ -77,6 +77,7 @@ import * as ToolkitImpl from "../toolkit.ts"
 import * as Tools from "../tools.ts"
 import * as Attach from "./attach.ts"
 import * as Client from "./client.ts"
+import { closeSession, type Overrun, stopOutcome } from "./closeSession.ts"
 import * as ExportTest from "./exportTest.ts"
 import * as Node from "./node.ts"
 import * as Protocol from "./protocol.ts"
@@ -157,11 +158,17 @@ interface Daemon {
   /** The steps `export test` writes, and how the session came to know the pages no command opened. */
   readonly recorder: Recorder.Recorder
   /** Waits for session cleanup; the first stop chooses whether to retain the directory. */
-  readonly stop: (keep: boolean, request: Request) => Effect.Effect<boolean, CommandFailed>
+  readonly stop: (keep: boolean, request: Request) => Effect.Effect<Stopped, CommandFailed>
   readonly lastActivity: () => number
   readonly idleTimeout: string
   readonly owner: number | undefined
   shots: number
+}
+
+/** How a session's cleanup ended: whether its directory stays, and whether its browser ran out of time. */
+interface Stopped {
+  readonly keep: boolean
+  readonly overrun: Overrun | undefined
 }
 
 /**
@@ -1015,18 +1022,19 @@ ${expressionSource}
         const daemon = getDaemon()
         const fs = yield* FileSystem.FileSystem
         const stopped = yield* Effect.result(daemon.stop(keep, yield* CurrentRequest))
+        const overrun = Result.isSuccess(stopped) ? stopped.success.overrun : undefined
         if (Result.isSuccess(stopped)) {
           yield* Console.log(
-            stopped.success
+            stopped.success.keep
               ? `stopping ${daemon.name}; its directory stays at ${daemon.paths.dir}`
               : `stopping ${daemon.name}`
           )
         }
-        const failures = Result.isFailure(stopped) ? [stopped.failure.message] : []
+        const videos: Array<string> = []
         // What the stop finished, or a closed page left: a file in the session's directory went with it
         for (const { exit, name, path } of daemon.videos.finished) {
           const deleted = path.startsWith(`${daemon.realDir}/`) && (Result.isSuccess(stopped)
-            ? !stopped.success
+            ? !stopped.success.keep
             : !(yield* fs.exists(path).pipe(Effect.orElseSucceed(() => false))))
           if (Exit.isFailure(exit)) {
             const error = Cause.squash(exit.cause)
@@ -1037,19 +1045,14 @@ ${expressionSource}
               : undefined
             const gone = unmoved !== undefined &&
               !(yield* fs.exists(unmoved.file).pipe(Effect.orElseSucceed(() => false)))
-            failures.push(`the video of ${name} failed: ${gone ? unmoved.hint : failedWith(error).message}`)
+            videos.push(`the video of ${name} failed: ${gone ? unmoved.hint : failedWith(error).message}`)
           } else if (deleted) {
             yield* Console.error(`the video of ${name} was deleted with the session's directory`)
           } else yield* Console.log(`recorded ${name}\n  ${path}`)
         }
-        if (failures.length > 0) {
-          return yield* Effect.fail(
-            new CommandFailed({
-              error: Result.isFailure(stopped) ? stopped.failure.error : "VideoFailed",
-              message: failures.join("\n")
-            })
-          )
-        }
+        const outcome = stopOutcome(Result.isFailure(stopped) ? stopped.failure : undefined, overrun, videos)
+        if (outcome.warning !== undefined) yield* Console.error(outcome.warning)
+        if (outcome.failure !== undefined) return yield* Effect.fail(new CommandFailed(outcome.failure))
       })
   )
 
@@ -2194,11 +2197,17 @@ const serve = Effect.fnUntraced(
       : undefined
     // What the session launches and makes is in the CLI's ledger, which strider prune reads if it dies
     const os = yield* Effect.promise(() => Node.os())
+    // The browser's scope closes apart from, and after, the one holding what the session made in it, so a browser that
+    // stops answering can be ended without waiting for that. Forked first, it is also closed last if the start fails
+    const browserScope = yield* Scope.fork(yield* Effect.scope)
     const scope = yield* Scope.fork(yield* Effect.scope)
-    const ledger = yield* Layer.buildWithScope(Ledger.layer(Session.ledgerRoot(process.env, os.homedir())), scope)
+    const ledger = yield* Layer.buildWithScope(
+      Ledger.layer(Session.ledgerRoot(process.env, os.homedir())),
+      browserScope
+    )
     const services = yield* Layer.buildWithScope(
       layerOf(browser, explicitUserDataDir, paths.profile, connectionEndpoint, ffmpeg, paths.artifacts),
-      scope
+      browserScope
     ).pipe(
       Effect.provideContext(ledger),
       Effect.provideService(EndpointSource.Variable, browser._tag === "Attach" ? browser.variable : undefined),
@@ -2245,7 +2254,7 @@ const serve = Effect.fnUntraced(
           : recorder.popup({ id: seen.page.id, name: seen.name, opener: seen.opener.id, openerName: seen.openerName })
     }).pipe(Scope.provide(scope))
     const stopped = yield* Deferred.make<boolean>()
-    const cleaned = yield* Deferred.make<boolean, CommandFailed>()
+    const cleaned = yield* Deferred.make<Stopped, CommandFailed>()
     const answered = yield* Queue.make<void>()
     const pending = new Map<string, Request>()
     const key = (request: Request) => `${request.client}:${request.id}`
@@ -2337,7 +2346,8 @@ const serve = Effect.fnUntraced(
     const cleanup = yield* Effect.gen(function*() {
       // A video's file is whole only once its recording has ended, while the browser and the directory are there
       yield* daemon.videos.finish
-      yield* Scope.close(scope, Exit.void)
+      const overrun = yield* closeSession(scope, browserScope, browser._tag === "Launch" ? "launched" : "attached")
+      if (overrun !== undefined) yield* Effect.logWarning(overrun.message)
       // Stop accepting before releasing the name. Closing the listener unlinks its own socket now;
       // accepted RPC connections remain open for their responses, and a later close owns no path.
       yield* Effect.sync(() => listener.abort())
@@ -2357,8 +2367,9 @@ const serve = Effect.fnUntraced(
           new CommandFailed({ error: "SessionFailed", message: "The session's ledger record could not be removed" })
         )
       }
+      return { keep, overrun } satisfies Stopped
     }).pipe(Effect.catchCause((cause) => Effect.fail(failedWith(Cause.pretty(cause)))), Effect.exit)
-    yield* Deferred.done(cleaned, Exit.map(cleanup, () => keep))
+    yield* Deferred.done(cleaned, cleanup)
     while (pending.size > 0) yield* Queue.take(answered)
     yield* cleanup
     return keep
