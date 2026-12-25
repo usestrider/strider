@@ -80,10 +80,19 @@ const outcomeText = (outcome: Outcome | undefined, expected: string) =>
 export const report = (m: Measurements): string => {
   const code = regions(m.source)
   const out: Array<string> = []
+  // Playwright drives its own patched build of Firefox, which may be of another version than the stock one
+  const stock = m.metadata?.["stockVersion"]
+  const patched = m.metadata?.["playwrightVersion"]
+  const same = stock === undefined || patched === undefined || stock === patched
+  const drivers = same
+    ? `${m.browser}, the integration environment's, driven headless by Strider at \`${m.striderCommit}\` and by Playwright ${m.playwright} through \`playwright-core\``
+    : `headless, Strider at \`${m.striderCommit}\` driving ${m.browser}, the integration environment's, and Playwright ${m.playwright} through \`playwright-core\` driving its patched build, ${
+      String(patched)
+    }`
   out.push("# Strider and Playwright, side by side")
   out.push("")
   out.push(
-    `*Written by \`pnpm scenarios\` on ${m.date}: ${m.browser}, the integration environment's, driven headless by Strider at \`${m.striderCommit}\` and by Playwright ${m.playwright} through \`playwright-core\`; Node ${m.node}; ${m.machine}. Timings are each scenario's wall time over ${m.runs} scheduled runs after one that warms it up, which libraries take turns going first in; so they move with whatever else the machine runs. Regenerate from saved measurements with \`pnpm scenarios:report\`.*`
+    `*Written by \`pnpm scenarios\` on ${m.date}: ${drivers}; Node ${m.node}; ${m.machine}. Timings are each scenario's wall time over ${m.runs} scheduled runs after one that warms it up, which libraries take turns going first in; so they move with whatever else the machine runs. Regenerate from saved measurements with \`pnpm scenarios:report\`.*`
   )
   out.push("")
   if (m.metadata !== undefined) out.push("```json", JSON.stringify(m.metadata, null, 2), "```", "")

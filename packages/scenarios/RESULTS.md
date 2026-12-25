@@ -31,7 +31,8 @@ Times are milliseconds; each cell is **p50 / p90**. Gaps use `(Strider / Playwri
 - All inputs ran on GitHub-hosted runners through the benchmarks workflow, 20 repetitions, one job per browser and order. With fca7e7c1's harness first: Chromium https://github.com/usestrider/strider/actions/runs/51749082137, Firefox https://github.com/usestrider/strider/actions/runs/51749103764. With 21e345cf's first: Chromium https://github.com/usestrider/strider/actions/runs/51769350707, Firefox https://github.com/usestrider/strider/actions/runs/51761091930. The workflow keeps their artifacts for 30 days. Gaps in the tables are from the runs with fca7e7c1 first.
 - Firefox launch regressed: its gap to Playwright grew in both orders. With fca7e7c1 first it went from +47.2% [+43.3%, +51.3%] to +70.4% [+65.1%, +75.8%], a change of +15.8% [+11.2%, +20.5%]; with 21e345cf first, from +37.8% [+28.0%, +48.4%] to +54.8% [+46.0%, +64.1%], a change of +12.3% [+2.6%, +22.9%]. Playwright's own p50 launch was 1180 ms in the first job and 1593 ms in the second.
 - Chromium's navigation scenario changed by +5.0% [+0.6%, +9.6%] with fca7e7c1 first and +3.8% [-0.2%, +8.0%] with 21e345cf first, so it is not confirmed as a regression. Its HAR scenario changed by +2.3% [-1.9%, +6.7%] and +5.0% [+0.6%, +9.5%]: higher in one order only, so not confirmed as a regression either. With 21e345cf first, Chromium's launch gap on 21e345cf was +18.5% [+0.1%, +40.2%], inconclusive, against +7.7% [+5.2%, +10.2%] in the other job.
-- On Firefox, Strider logged one rejected route decision during the SauceDemo scenario: network.provideResponse for checkmark-VLWQafip.png answered that the blocked request was not found. The request had already ended when the route's answer arrived, and every attempt passed.
+- On Chromium, fca7e7c1 logged warnings in the parallel-tests scenario for rejected Browser.setDownloadBehavior releases, because the context no longer existed: 24 in run 51749082137 and 8 in run 51769350707. Every attempt passed, and the timings include them. 21e345cf logged none.
+- On Firefox, Strider logged one rejected route decision during the SauceDemo scenario: network.provideResponse for checkmark-VLWQafip.png answered that the blocked request was not found. Firefox no longer held the request when the route's answer arrived, and every attempt passed.
 
 ## Before and after
 
@@ -92,8 +93,8 @@ Run a second time in the opposite order: chromium, firefox.
 
 ### Failures at either commit
 
-- firefox, `fca7e7c1`, The Internet's login, strider, initial check: Expected page.getByText("You logged into a secure area!") to be visible
-- firefox, `fca7e7c1`, The Internet's login, strider, timed repetitions 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20: Expected page.getByText("You logged into a secure area!") to be visible
+- firefox, `fca7e7c1`, The Internet's login, strider, initial check: Expected page.getByText("You logged into a secure area!") to be visible (both orders)
+- firefox, `fca7e7c1`, The Internet's login, strider, timed repetitions 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20: Expected page.getByText("You logged into a secure area!") to be visible (both orders)
 
 ## Paired workflow results
 
@@ -1342,7 +1343,7 @@ const theInternetTablesPlaywright = async (browser: Playwright.Browser, _: strin
 
 ## firefox detailed report
 
-*Written by `pnpm scenarios` on 2026-12-25: firefox 158.0, the integration environment's, driven headless by Strider at `21e345c` and by Playwright 1.64.1 through `playwright-core`; Node v24.21.0; Intel(R) Xeon(R) 6975P-C, 4 threads, 15 GiB, Linux 7.0.0-1018-aws, load 1.5 1.9 1.9 at the end. Timings are each scenario's wall time over 20 scheduled runs after one that warms it up, which libraries take turns going first in; so they move with whatever else the machine runs. Regenerate from saved measurements with `pnpm scenarios:report`.*
+*Written by `pnpm scenarios` on 2026-12-25: headless, Strider at `21e345c` driving firefox 158.0, the integration environment's, and Playwright 1.64.1 through `playwright-core` driving its patched build, 157.0; Node v24.21.0; Intel(R) Xeon(R) 6975P-C, 4 threads, 15 GiB, Linux 7.0.0-1018-aws, load 1.5 1.9 1.9 at the end. Timings are each scenario's wall time over 20 scheduled runs after one that warms it up, which libraries take turns going first in; so they move with whatever else the machine runs. Regenerate from saved measurements with `pnpm scenarios:report`.*
 
 ```json
 {
