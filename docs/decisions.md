@@ -3334,3 +3334,11 @@ The open-output and unstable-Effect-types labels are written as
 so a custom tag such as `@open` would fail it, and editing it would leave Effect's contract. It refuses a `{@link}` to
 a URL but accepts a Markdown link, and a label that is its own link can't lose its explanation. Rejected: custom tags
 with a patched checker, and a list of labelled declarations kept beside the source, which drifts from it.
+
+## Accessibility hiding stops at the frame the caller named
+
+A role query or a snapshot inside a frame judges what's hidden from accessibility in the frame's own document, as
+Playwright does: the caller chose to look inside that iframe. The exception is an iframe with no layout box, which
+exposes nothing on any browser, though stock WebKit, and Firefox cross-site, lay its document out as if it were shown.
+Rejected: following the iframe's `aria-hidden`, `inert`, or `visibility`, which would break roles moved from
+Playwright and answer a click in a `visibility: hidden` iframe with "nothing matched" rather than "not visible".

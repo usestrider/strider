@@ -8,7 +8,8 @@
  *
  * A snapshot leaves out hidden elements, inert ones, and, while modal dialogs opened with `showModal()` are
  * open, everything outside the topmost one, the one last in the document. That dialog is kept even inside an
- * inert subtree.
+ * inert subtree. A snapshot taken inside a frame judges this in the frame's own document, whatever hides the
+ * iframe, except that an iframe with no layout box, as under `display: none`, shows nothing of its frame.
  *
  * An element with no role gives its children to its parent. By default, a snapshot keeps a `generic` node, with its
  * ref, for one that has a name, such as a `title`, or holds text of its own, so separate blocks of text stay
