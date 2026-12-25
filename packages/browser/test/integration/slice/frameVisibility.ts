@@ -52,7 +52,8 @@ export const frameVisibility = <R>(it: ReturnType<typeof SharedContext.guard<R>>
     Effect.gen(function*() {
       const { crossSite, origin } = yield* site
       const page = yield* newPage
-      const button = `<button aria-describedby="d">b</button><p id="d">d</p>`
+      const button = `<button aria-describedby="d">b</button><p id="d">d</p>
+<input aria-invalid="true" aria-errormessage="error"><p id="error">Required <span hidden>field</span></p>`
       const iframe = (id: string, attributes: string, src: string) =>
         `<iframe id="${id}" ${attributes} src="${src}"></iframe>`
       yield* page.goto(
@@ -84,6 +85,11 @@ export const frameVisibility = <R>(it: ReturnType<typeof SharedContext.guard<R>>
         )
         yield* frame.locator("button").pipe(
           Expect.toHaveAccessibleDescription(boxless ? "" : "d"),
+          Deadline.within("1 second")
+        )
+        // A hidden error reference contributes even its hidden descendants.
+        yield* frame.locator("input").pipe(
+          Expect.toHaveAccessibleErrorMessage(boxless ? "Required field" : "Required"),
           Deadline.within("1 second")
         )
         const body = yield* frame.locator("body").snapshot({ sources: "aria" })
