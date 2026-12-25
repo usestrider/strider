@@ -9,11 +9,13 @@ import {
   AutoResolution,
   Browser,
   Condition,
+  ConsoleMessage,
   Deadline,
   Declaration,
   Device,
   Diagnostics,
   Expect,
+  Har,
   NetworkRequest,
   NetworkRequestEnd,
   NetworkResponse,
@@ -22,6 +24,7 @@ import {
   Pixels,
   Popup,
   Route,
+  Trace,
   UncaughtException,
   Url,
   UserContext
@@ -40,7 +43,9 @@ import type * as Layer from "effect/Layer"
 import * as Logger from "effect/Logger"
 import * as Option from "effect/Option"
 import * as Redacted from "effect/Redacted"
+import * as Schema from "effect/Schema"
 import * as Scope from "effect/Scope"
+import * as Stream from "effect/Stream"
 import { execFileSync } from "node:child_process"
 import * as fs from "node:fs"
 import * as http from "node:http"
@@ -199,6 +204,44 @@ const popupSize = (
   context: [number, number]
 ): [number, number] => name === "Chromium" ? asked : context
 
+const goneDeclarations = (target: Page.Page | UserContext.UserContext) => {
+  // Subscribes and, where that succeeds, reports what reading the stream gives
+  const read = <A, E, E2, R>(subscribe: Effect.Effect<Stream.Stream<A, E>, E2, R>) =>
+    subscribe.pipe(
+      Effect.flatMap((stream) =>
+        stream.pipe(Stream.take(1), Stream.runCollect, Effect.timeout("2 seconds"), Effect.exit)
+      ),
+      Effect.map((exit) =>
+        Exit.isSuccess(exit)
+          ? `subscribed; read ${exit.value.length} values and ended`
+          : `subscribed; reading failed: ${String(Cause.squash(exit.cause))}`
+      )
+    )
+  return [
+    ["route", target.route("**/*", () => Route.continue)],
+    ["emulate", target.emulate({ media: { colorScheme: "dark" } })],
+    ["addInitScript", target.addInitScript({ source: "1" })],
+    [
+      "exposeBinding",
+      target.exposeBinding("gone", { arguments: Schema.Tuple([]), result: Schema.Number }, () => Effect.succeed(1))
+    ],
+    [
+      "routeWebSocket",
+      target.routeWebSocket("**/*", () => Effect.never, { implementation: "script", timing: "bestEffort" })
+    ],
+    ["observeWebSockets", target.observeWebSockets({ implementation: "script", timing: "bestEffort" })],
+    ["clock.install", target.clock.install({ mode: "fixed", at: "2027-01-01T08:00:00Z" })],
+    ["ConsoleMessage.streamCalls", ConsoleMessage.streamCalls(target)],
+    ["Har.record embed", Har.record(target, { content: "embed" })],
+    ["Trace.record network", Trace.record(target, { network: true })],
+    ["NetworkRequest.stream decoder", read(NetworkRequest.stream(target, { body: (message) => message.text }))],
+    [
+      "NetworkResponse.stream decoder",
+      read(NetworkResponse.stream(target, { url: "**/*", body: (message) => message.text }))
+    ]
+  ] as ReadonlyArray<readonly [string, Effect.Effect<unknown, unknown, Scope.Scope>]>
+}
+
 export const declarations = (
   name: "Chromium" | "Firefox" | "WebKit",
   backend: Layer.Layer<Browser.Browser, unknown>
@@ -284,6 +327,56 @@ export const declarations = (
           yield* page.close()
           const gone = yield* read.viewportSize.pipe(Effect.flip)
           assert.strictEqual(gone._tag, "TargetGone")
+        })), timeout)
+
+      it.effect("refuses every declaration on a closed page and on a removed context", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const context = yield* Browser.newContext()
+          const page = yield* context.newPage
+          yield* page.close()
+          const scope = yield* Scope.make()
+          const removed = yield* Scope.provide(Browser.newContext(), scope)
+          yield* Scope.close(scope, Exit.void)
+          yield* removed.closed
+
+          const wrong: Array<string> = []
+          // A step on a clock installed before its page closed declares the new time, which has nowhere to go
+          const timed = yield* context.newPage
+          yield* timed.clock.install({ mode: "fixed", at: "2027-01-01T08:00:00Z" })
+          yield* timed.close()
+          const stepped = yield* timed.clock.setTime("2027-01-02T08:00:00Z").pipe(Effect.flip)
+          if (stepped._tag !== "TargetGone" || stepped.reason._tag !== "PageClosed") {
+            wrong.push(`closed page | clock.setTime | ${stepped._tag}: ${stepped.message}`)
+          }
+          for (
+            const [label, target, reason] of [
+              ["closed page", page, "PageClosed"],
+              ["removed context", removed, "UserContextRemoved"]
+            ] as const
+          ) {
+            for (const [member, declare] of goneDeclarations(target)) {
+              const outcome = yield* declare.pipe(Effect.scoped, Effect.timeout("10 seconds"), Effect.exit)
+              let found = "succeeded"
+              if (Exit.isSuccess(outcome)) {
+                if (typeof outcome.value === "string") {
+                  found = outcome.value
+                }
+              } else {
+                const error: any = Cause.squash(outcome.cause)
+                if (error._tag === "TargetGone" && error.reason._tag === reason) {
+                  continue
+                }
+                // A setting the backend can't apply at all is refused before the target is looked at
+                const capability = error.reason?._tag === "Unsupported" ? error.reason.capability : undefined
+                if (capability !== undefined && !(yield* supports(capability))) {
+                  continue
+                }
+                found = `${error._tag} ${error.reason?._tag}: ${error.message}`
+              }
+              wrong.push(`${label} | ${member} | ${found}`)
+            }
+          }
+          assert.deepStrictEqual(wrong, [])
         })), timeout)
 
       it.effect("gives the screen a declared viewport's size", () =>

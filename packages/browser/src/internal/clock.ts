@@ -50,6 +50,7 @@ import * as Scope from "effect/Scope"
 import * as Semaphore from "effect/Semaphore"
 import * as Deadline from "../Deadline.ts"
 import * as Declaration from "../Declaration.ts"
+import type * as Diagnostics from "../Diagnostics.ts"
 import * as PageClock from "../PageClock.ts"
 import * as Reason from "../Reason.ts"
 import type * as Adapter from "./adapter.ts"
@@ -882,6 +883,16 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
         : Effect.failCause(failed.cause)
     }))
 
+  /** A declaration's failure as this clock's operation reports it, with `failed` making its own error of a reason. */
+  const declareFailure = <E>(
+    id: Diagnostics.OperationId,
+    failed: (reason: Extract<Operation.Failure, { _tag: "Reason" }>["reason"]) => E
+  ) =>
+  (error: Adapter.AdapterError | Deadline.Timeout) => {
+    const mapped = Operation.fromAdapter(error, id, owner.runtime.backend)
+    return mapped._tag === "Reason" ? failed(mapped.reason) : mapped.error
+  }
+
   const declare = Effect.fnUntraced(function*(installed: Installed) {
     const script = yield* Scope.fork(installed.scope)
     yield* adapter.declare(owner.scope, {
@@ -947,11 +958,11 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
         )
       )
       const previous = installed.script
+      const { id } = yield* Operation.record
       const declared = yield* Effect.exit(
         declare(installed).pipe(
-          Effect.mapError((error) =>
-            Deadline.isTimeout(error) ? error : clockError(operation, backendFailure("declare", error.message))
-          )
+          Effect.mapError(declareFailure(id, (reason) =>
+            clockError(operation, reason._tag === "Unsupported" ? backendFailure("declare", reason.hint) : reason, id)))
         )
       )
       if (Exit.isSuccess(declared)) {
@@ -1003,9 +1014,7 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
         const scope = yield* Scope.fork(yield* Effect.scope)
         const installed: Installed = { state, version: ++latest, workers, scope, script: scope }
         installed.script = yield* declare(installed).pipe(
-          Effect.mapError((error) =>
-            Deadline.isTimeout(error) ? error : fail(backendFailure("declare", error.message))
-          ),
+          Effect.mapError(declareFailure(id, fail)),
           Effect.onError(() => Scope.close(scope, Exit.void))
         )
         // The documents loaded already get it now; what their scripts captured before keeps real time
