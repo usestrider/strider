@@ -731,6 +731,29 @@ partial per-case estimates in JSON must not be used as a successful comparison. 
 retained in `<base|head>/run/attempts.jsonl` and the worker log. They are not successful timing samples and are
 absent from the parent’s `samples.ndjson`. Setup errors also write a failed JSON report and summary.
 
+### Hosted comparison with Playwright at two commits
+
+To see how Strider's gap to Playwright moved between two commits, dispatch `workload=scenarios` with
+`only=playwright-comparison-chromium` or `only=playwright-comparison-firefox` (the `browser` input stays `chromium`):
+
+```sh
+gh workflow run benchmarks.yml --ref <driver-branch> -f base=<sha> -f head=<sha> -f workload=scenarios \
+  -f only=playwright-comparison-firefox -f runs=20
+```
+
+Unlike the paired comparisons, each ref runs its own harness, unmodified and whole: every scenario and, on Chromium,
+the diagnostics. Base's runs first, then head's, on one runner, so the two are not interleaved and no ratio of
+Strider to Strider is taken. Compare each commit's gap to Playwright, and read it against how far Playwright's own
+times moved between the two. The driver's `recordings.ts` fetches the pinned recordings into both checkouts, and
+neither harness gets the bucket's credentials. Firefox runs use the driver's `.#scenario-firefox`.
+
+`flake.lock`, the Chromium and Firefox versions and the `playwright-core` version must match across driver, base and
+head; other differences among the pinned files, such as `flake.nix`, are recorded in `comparison-pins.json`. A failed
+scenario leaves its harness's measurements in place: the other ref still runs, and the job fails at the end. Each
+harness has 45 minutes, after which it and everything it started are killed, keeping what it had written. The
+artifact holds each ref's `run/` (`measurements.json`, `attempts.jsonl`) and `worker.log`, `comparison-halves.json`
+with each ref's exit and duration, and `comparison-summary.md`, which the job summary shows.
+
 ### Hosted repeatability, 2026-11-09
 
 Three serial `ubuntu-24.04` jobs compared the same main commit
