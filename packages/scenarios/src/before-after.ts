@@ -55,7 +55,7 @@ const change = (now: Interval, before: Interval) => {
 
 const grew = (now: Interval, before: Interval) => (change(now, before)?.low ?? 0) > 1
 
-const failures = (m: Measurements) =>
+const failureLines = (m: Measurements) =>
   m.scenarios.flatMap((result) =>
     (["strider", "playwright"] as const).flatMap((library) => {
       const prefix = `- ${engine(m)}, \`${short(m)}\`, ${result.scenario.title}, ${library}`
@@ -72,6 +72,16 @@ const failures = (m: Measurements) =>
     })
   ).map((line) => line.replace(/\n/g, " "))
 
+/** One commit's failures in either order, each saying which it was seen in; a line seen in both is listed once */
+const failures = (first: Measurements, again: ReadonlyArray<Measurements>) => {
+  if (again.length === 0) return failureLines(first)
+  const seen = new Map<string, Set<string>>()
+  for (const [order, runs] of [["baseline first", [first]], ["main first", again]] as const) {
+    for (const line of runs.flatMap(failureLines)) seen.set(line, (seen.get(line) ?? new Set()).add(order))
+  }
+  return [...seen].map(([line, orders]) => `${line} (${orders.size > 1 ? "both orders" : [...orders][0]})`)
+}
+
 const program = (m: Measurements, name: string) =>
   ["strider", "playwright"].map((library) =>
     m.source.split(`// #region ${name}/${library}\n`)[1]?.split("// #endregion")[0]?.trimEnd()
@@ -85,11 +95,22 @@ export const beforeAfter = (runs: {
 }): Array<string> => {
   const rows: Array<string> = []
   const listed: Array<string> = []
+  const unmatched = runs.swapped?.find((of) => !runs.main.some((m) => engine(m) === engine(of)))
+  if (unmatched !== undefined) throw new Error(`A swapped run for ${engine(unmatched)}, which isn't compared`)
   for (const main of runs.main) {
     const baseline = runs.baseline.find((m) => engine(m) === engine(main))
     if (baseline === undefined) throw new Error(`No baseline run for ${engine(main)}`)
     const byName = (m: Measurements | undefined) => new Map(m?.scenarios.map((r) => [r.scenario.name, r]))
-    const again = (of: Measurements) => runs.swapped?.find((m) => engine(m) === engine(of) && commit(m) === commit(of))
+    const opposite = runs.swapped?.filter((m) => engine(m) === engine(main)) ?? []
+    const compared = [commit(baseline), commit(main)].toSorted()
+    if (opposite.length > 0 && opposite.map(commit).toSorted().join() !== compared.join()) {
+      throw new Error(
+        `The swapped runs for ${engine(main)} must be one at each of ${compared.join(" and ")}, not at ${
+          opposite.map(commit).join(" and ")
+        }`
+      )
+    }
+    const again = (of: Measurements) => opposite.find((m) => commit(m) === commit(of))
     const [swappedMain, swappedBaseline] = [again(main), again(baseline)]
     const [now, then, nowAgain, thenAgain] = [main, baseline, swappedMain, swappedBaseline].map(byName)
     for (const name of new Set([...then!.keys(), ...now!.keys()])) {
@@ -119,7 +140,9 @@ export const beforeAfter = (runs: {
         } | ${moved === undefined ? "–" : bounds(moved)} | ${drift} | ${statuses.join("; ") || "–"} |`
       )
     }
-    listed.push(...failures(baseline), ...failures(main))
+    for (const side of [baseline, main]) {
+      listed.push(...failures(side, opposite.filter((m) => commit(m) === commit(side))))
+    }
   }
   const commits = (of: ReadonlyArray<Measurements>) => [...new Set(of.map((m) => `\`${short(m)}\``))].join(", ")
   return [

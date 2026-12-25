@@ -179,3 +179,29 @@ it("does not claim a second run when only one half matches the compared commits"
     })
   ).toThrow()
 })
+
+it("says which order each failure was seen in, listing one seen in both once", () => {
+  const login = (error?: string) => [{ name: "login", ratio: 1, ...(error === undefined ? {} : { error }) }]
+  const written = beforeAfter({
+    main: [run("new", login("first only"))],
+    baseline: [run("old", login("every time"))],
+    swapped: [run("new", login("second only")), run("old", login("every time"))]
+  })
+  const failures = written.filter((line) => line.startsWith("- "))
+  expect(failures).toEqual([
+    "- chromium, `old`, login, strider, timed repetitions 1, 2: every time (both orders)",
+    "- chromium, `new`, login, strider, timed repetitions 1, 2: first only (baseline first)",
+    "- chromium, `new`, login, strider, timed repetitions 1, 2: second only (main first)"
+  ])
+})
+
+it("refuses a swapped run of a browser that isn't compared", () => {
+  const login = [{ name: "login", ratio: 1 }]
+  expect(() =>
+    beforeAfter({
+      main: [run("new", login)],
+      baseline: [run("old", login)],
+      swapped: [run("new", login, "one", "firefox"), run("old", login, "one", "firefox")]
+    })
+  ).toThrow("firefox")
+})

@@ -87,7 +87,9 @@ mean of the paired Strider / Playwright ratios with its 95% interval, the change
 drift, scenarios at only one commit, and failures at either. A scenario is behind Playwright when the whole interval is
 above +10%, and inconclusive when only its middle is. The change is the new commit's ratio over the baseline's, with
 Welch's 95% interval on the logs of the paired ratios. A scenario has regressed when that interval is wholly above zero
-in two runs, one with the commits in each order: pass both measurements of the second with `--swapped`. The checked-in
+in two runs, one with the commits in each order: pass both measurements of the second with `--swapped`, which refuses a
+browser's second run unless it has one at each of the two compared commits. The failures then say which order each was
+seen in. The checked-in
 report's inputs come from the [hosted comparison](BENCHMARKS.md#hosted-comparison-with-playwright-at-two-commits):
 
 ```sh
