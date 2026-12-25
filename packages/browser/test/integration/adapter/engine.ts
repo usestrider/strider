@@ -5399,7 +5399,7 @@ src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">`
 <img data-t alt=""><ul role="none"><li data-t>e</li></ul>
 <span contenteditable="false"><a data-t href="#f" role="none">f</a><p data-t contenteditable role="none">g</p></span>
 <div><template shadowrootmode="open"><p data-t contenteditable role="none">h</p></template></div></div>
-<div><template shadowrootmode="open"><div contenteditable><slot></slot></div></template><p data-t role="none">i</p></div>
+<div contenteditable><div><template shadowrootmode="open"><slot></slot></template><p data-t role="none">i</p></div></div>
 <div data-t contenteditable role="none">j</div><a data-t href="#k" contenteditable role="none">k</a>
 <details data-t role="none"><summary>l</summary></details>
 <svg><a data-t href="#chart" role="none"><text y="20">Chart</text></a></svg>`
@@ -5428,13 +5428,14 @@ src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">`
             const { send } = yield* open(
               backend,
               `<body data-t role="none"><p data-t role="none">a</p><p data-t contenteditable role="none">b</p>
-<a data-t href="#c" role="none">c</a><img data-t alt=""><ul role="none"><li data-t>d</li></ul>
+<a data-t href="#c" role="none">c</a><svg><a data-t href="#chart" role="none"><text y="20">Chart</text></a></svg><img data-t alt=""><ul role="none"><li data-t>d</li></ul>
 <div contenteditable="false"><a data-t href="#e" role="none">e</a><p data-t contenteditable role="none">f</p></div>`,
               `() => { document.designMode = "on" }`
             )
             // The body keeps its own implicit role, which is none at all
             assert.deepStrictEqual(rolesOf(yield* send(marked)), [
               null,
+              "none",
               "none",
               "none",
               "none",
