@@ -5749,6 +5749,19 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                 if (left !== "old") wrong.push(`${name} ${action}: left ${left}`)
               }
             }
+            // A button inside the target can take the focus without taking the deletion.
+            const nested = yield* fixture(() =>
+              `<div id="field" contenteditable>old<span contenteditable="false"><button>b</button></span></div>
+                <script>document.addEventListener("keydown", () => document.querySelector("button").focus(),
+                  { once: true })</script>`
+            )
+            yield* page.goto(nested.url, { waitUntil: "load" })
+            const editor = page.locator("#field")
+            const cleared = yield* editor.clear().pipe(Effect.result)
+            const remaining = yield* editor.readText
+            if (cleared._tag === "Success" ? remaining !== "" : !isUndeleted(cleared.failure) || remaining !== "oldb") {
+              wrong.push(`nested button: ${cleared._tag}, left ${remaining}`)
+            }
             // Text too, where the focus leaves once the contents are selected
             for (const [name, html] of Object.entries(framedOnSelection)) {
               const { url } = yield* fixture(() =>
