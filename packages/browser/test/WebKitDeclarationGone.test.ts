@@ -10,7 +10,7 @@ import type * as Adapter from "../src/internal/adapter.ts"
 import * as Kit from "../src/internal/adapterKit.ts"
 import * as Declarations from "../src/internal/declarations.ts"
 import * as Declare from "../src/internal/webkitAdapter/declare.ts"
-import type * as State from "../src/internal/webkitAdapter/state.ts"
+import * as State from "../src/internal/webkitAdapter/state.ts"
 import * as Protocol from "../src/protocol/Protocol.ts"
 import * as Target from "../src/Target.ts"
 
@@ -41,6 +41,7 @@ const make = () => {
     }
     const target = { session, ended: false } as unknown as State.TargetEntry
     const entry = { id: ids.navigable(), context, target, ended: false } as unknown as State.PageEntry
+    Object.assign(target, { page: entry, intercepts: [] })
     state.pages.set(entry.id, entry)
     return entry
   }
@@ -117,5 +118,88 @@ describe("WebKit declarations on a page or context that has gone", () => {
         Effect.exit
       )
       assert.strictEqual(reason(exit), "Protocol")
+    }).pipe(Effect.scoped))
+
+  it.effect("fails a browser declaration when the connection ends its page session", () =>
+    Effect.gen(function*() {
+      const { state, page } = make()
+      const started = yield* Deferred.make<void>()
+      const reply = yield* Deferred.make<unknown, Protocol.ProtocolError>()
+      const current = page(() => Deferred.succeed(started, undefined).pipe(Effect.andThen(Deferred.await(reply))))
+      const declaring = yield* Declare.declare(state, { _tag: "Browser" }, headers).pipe(Effect.forkChild)
+      yield* Deferred.await(started)
+      current.target!.ended = true
+      current.ended = true
+      state.pages.delete(current.id)
+      state.endedPages.set(current.id, new Target.ConnectionLost({}))
+      yield* Deferred.fail(
+        reply,
+        new Protocol.ProtocolError({ reason: new Protocol.SessionEnded({ why: "connectionLost" }) })
+      )
+      const result = yield* Fiber.await(declaring)
+      assert.isTrue(Exit.isFailure(result), "the connection ended before the browser confirmed the write")
+    }).pipe(Effect.scoped))
+
+  for (const ended of [true, false]) {
+    it.effect(`declares on a page whose provisional target ${ended ? "ends" : "refuses while live"}`, () =>
+      Effect.gen(function*() {
+        const { state, page, sent } = make()
+        const current = page(() => Effect.succeed({}))
+        const provisional = {
+          ...current.target!,
+          provisional: true,
+          session: {
+            send: (command: { readonly method: string }) =>
+              Effect.suspend(() => {
+                if (ended) {
+                  provisional.ended = true
+                  current.provisional = undefined
+                }
+                return Effect.fail(
+                  new Protocol.ProtocolError({
+                    reason: ended ?
+                      new Protocol.SessionEnded({ why: "targetDestroyed" }) :
+                      new Protocol.Rejected({
+                        method: command.method,
+                        reason: "InvalidArgument",
+                        code: -32000,
+                        description: "no"
+                      })
+                  })
+                )
+              })
+          }
+        } as unknown as State.TargetEntry
+        current.provisional = provisional
+        const exit = yield* Declare.declare(state, { _tag: "Page", page: current.id }, headers).pipe(Effect.exit)
+        assert.deepStrictEqual(sent, ["Network.setExtraHTTPHeaders"])
+        assert.strictEqual(reason(exit), ended ? "none" : "Protocol")
+      }).pipe(Effect.scoped))
+  }
+
+  it.effect("reports a crashed committed target as PageCrashed when declaring on its page", () =>
+    Effect.gen(function*() {
+      const { state, page } = make()
+      const current = page(() => Effect.succeed({}))
+      current.target!.ended = true
+      const expected = yield* State.targetOf(current).pipe(Effect.flip)
+      assert.strictEqual(expected.reason._tag === "Gone" && expected.reason.reason._tag, "PageCrashed")
+      const exit = yield* Declare.declare(state, { _tag: "Page", page: current.id }, headers).pipe(Effect.exit)
+      assert.deepStrictEqual(
+        Exit.isFailure(exit) && (Cause.squash(exit.cause) as Adapter.AdapterError).reason,
+        expected.reason
+      )
+    }).pipe(Effect.scoped))
+
+  it.effect("configures a replacement target with headers declared on its context after a crash", () =>
+    Effect.gen(function*() {
+      const { state, page, context, sent } = make()
+      const current = page(() => Effect.succeed({}))
+      current.target!.ended = true
+      yield* Declare.declare(state, { _tag: "UserContext", context: context.id }, headers)
+      assert.deepStrictEqual(sent, [])
+      current.target = { ...current.target!, ended: false }
+      yield* Declare.configureTarget(state, current.target)
+      assert.include(sent, "Network.setExtraHTTPHeaders")
     }).pipe(Effect.scoped))
 })

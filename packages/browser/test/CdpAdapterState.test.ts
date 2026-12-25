@@ -2549,9 +2549,11 @@ describe("CDP crash session cleanup", () => {
       ).pipe(Effect.scoped))
   }
 
-  for (const ending of ["refusal", "late", "concurrent"] as const) {
+  for (const ending of ["refusal", "context refusal", "late", "concurrent"] as const) {
     it.effect(
-      ending === "refusal"
+      ending === "context refusal"
+        ? "fails a context route when its second session is refused on a live page"
+        : ending === "refusal"
         ? "reports a refused route attach as a detached session and clears the pending count"
         : `keeps a route's late session attach from creating a second page after the deadline (${ending})`,
       () =>
@@ -2569,22 +2571,32 @@ describe("CDP crash session cleanup", () => {
             const at = yield* BrowserClock.after(100).pipe(
               Effect.provideService(BrowserClock.CurrentClock, BrowserClock.fromClock(clock))
             )
-            const declaring = yield* Declare.declare(state, { _tag: "Page", page: page.id }, {
-              _tag: "Intercept",
-              patterns: ["https://page.test/*"],
-              phases: ["request"]
-            }).pipe(Effect.provideService(ProtocolClient.CommandDeadline, Option.some(at)), Effect.forkScoped)
+            const declaring = yield* Declare.declare(
+              state,
+              ending === "context refusal"
+                ? { _tag: "UserContext", context: page.context.id }
+                : { _tag: "Page", page: page.id },
+              {
+                _tag: "Intercept",
+                patterns: ["https://page.test/*"],
+                phases: ["request"]
+              }
+            ).pipe(Effect.provideService(ProtocolClient.CommandDeadline, Option.some(at)), Effect.forkScoped)
             const attach = yield* browser.next
             assert.strictEqual(attach.method, "Target.attachToTarget")
             yield* drain
             assert.strictEqual(state.sidesAttaching.get("T1"), 1)
-            if (ending === "refusal") {
+            if (ending === "refusal" || ending === "context refusal") {
               yield* browser.receive({
                 id: attach.id,
                 error: { code: -32602, message: "No target with given id found" }
               })
               yield* drain
-              const error = yield* Effect.flip(Fiber.join(declaring))
+              assert.isFalse(target.ended)
+              assert.isFalse(page.ended)
+              const result = yield* Fiber.await(declaring)
+              assert.isTrue(Exit.isFailure(result), "the refused second session must fail the declaration")
+              const error = Option.getOrThrow(Exit.findErrorOption(result))
               assert.strictEqual(error.reason._tag, "Protocol")
               if (error.reason._tag === "Protocol") {
                 assert.deepStrictEqual(error.reason.error.reason, new Protocol.SessionEnded({ why: "detached" }))
@@ -12428,6 +12440,73 @@ describe("CDP restoration cleanup", () => {
       })))
   }
 
+  for (const scope of ["Browser", "UserContext"] as const) {
+    it.effect(`settles a ${scope} downloads declaration queued behind a successful context removal`, () =>
+      Effect.gen(function*() {
+        const disposing = yield* Deferred.make<void>()
+        const disposed = yield* Deferred.make<void>()
+        const writes: Array<string> = []
+        const mock = {
+          ...session,
+          send: (command: { readonly method: string; readonly params: { readonly browserContextId?: string } }) =>
+            command.method === "Target.disposeBrowserContext"
+              ? Deferred.succeed(disposing, undefined).pipe(Effect.andThen(Deferred.await(disposed)), Effect.as({}))
+              : Effect.sync(() => {
+                writes.push(command.params.browserContextId ?? "default")
+                return {}
+              })
+        } as unknown as ProtocolClient.Session
+        const { state } = yield* withPage(mock)
+        const first = new State.ContextEntry(state.ids.userContext(), "first", false)
+        const second = new State.ContextEntry(state.ids.userContext(), "second", false)
+        state.contexts.set(first.id, first)
+        state.contextsByCdp.set("first", first)
+        state.contexts.set(second.id, second)
+        const removing = yield* Contexts.removeUserContext(state, first.id).pipe(Effect.forkScoped)
+        yield* Deferred.await(disposing)
+        const declaring = yield* Declare.declare(
+          state,
+          scope === "Browser" ? { _tag: scope } : { _tag: scope, context: first.id },
+          { _tag: "Downloads", behavior: { _tag: "Deny" } }
+        ).pipe(Effect.forkChild({ startImmediately: true }))
+        assert.lengthOf(state.registry.all(), 1)
+        yield* Deferred.succeed(disposed, undefined)
+        yield* Fiber.join(removing)
+        const result = yield* Fiber.await(declaring)
+        assert.isTrue(first.disposed)
+        if (scope === "Browser") {
+          assert.isTrue(Exit.isSuccess(result))
+          assert.deepStrictEqual(writes, ["default", "second"])
+        } else {
+          assert.strictEqual(Option.getOrUndefined(Exit.findErrorOption(result))?.reason._tag, "Gone")
+        }
+      }).pipe(Effect.scoped))
+  }
+
+  it.effect("fails a browser downloads declaration refused by a live context", () =>
+    Effect.gen(function*() {
+      const mock = {
+        ...session,
+        send: (command: { readonly method: string }) =>
+          Effect.fail(
+            new Protocol.ProtocolError({
+              reason: new Protocol.Rejected({
+                method: command.method,
+                reason: "InvalidArgument",
+                code: -32602,
+                description: "refused"
+              })
+            })
+          )
+      } as unknown as ProtocolClient.Session
+      const { state } = yield* withPage(mock)
+      const result = yield* Declare.declare(state, { _tag: "Browser" }, {
+        _tag: "Downloads",
+        behavior: { _tag: "Deny" }
+      }).pipe(Effect.exit)
+      assert.strictEqual(Option.getOrUndefined(Exit.findErrorOption(result))?.reason._tag, "Protocol")
+    }).pipe(Effect.scoped))
+
   it.effect("ends a context only once its downloads have ended, which Chromium reports after the disposal's reply", () =>
     Effect.scoped(Effect.gen(function*() {
       const sent: Array<string> = []
@@ -21159,6 +21238,27 @@ describe("CDP declarations on a page or context that has gone", () => {
         )
       }).pipe(Effect.scoped))
   }
+
+  it.effect("fails a browser declaration when the connection ends its page session", () =>
+    Effect.gen(function*() {
+      const started = yield* Deferred.make<void>()
+      const reply = yield* Deferred.make<unknown, Protocol.ProtocolError>()
+      const wire = {
+        ...session,
+        send: () => Deferred.succeed(started, undefined).pipe(Effect.andThen(Deferred.await(reply)))
+      } as unknown as ProtocolClient.Session
+      const { state, page, target } = yield* withPage(wire)
+      Object.assign(target, { page, configured: true })
+      state.targets.set(wire, target)
+      const declaring = yield* Declare.declare(state, { _tag: "Browser" }, headers).pipe(Effect.forkChild)
+      yield* Deferred.await(started)
+      const reason = new Protocol.SessionEnded({ why: "connectionLost" })
+      Targets.ended(state, wire, reason)
+      yield* Deferred.fail(reply, new Protocol.ProtocolError({ reason }))
+      const result = yield* Fiber.await(declaring)
+      assert.isTrue(page.ended)
+      assert.isTrue(Exit.isFailure(result), "the connection ended before the browser confirmed the write")
+    }).pipe(Effect.scoped))
 
   // The page's session ends while the declaration's command to it is unanswered
   for (const scope of ["page", "context"] as const) {
