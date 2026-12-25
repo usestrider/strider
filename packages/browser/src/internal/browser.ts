@@ -207,6 +207,7 @@ const makeContext = (
     newPage: Effect.gen(function*() {
       const { id } = yield* Operation.record
       const scope = yield* Effect.scope
+      yield* runtime.model.closesIn(scope)
       const created = yield* Effect.acquireRelease(
         adapter.createPage(entry.id).pipe(Effect.mapError((error) => {
           const mapped = Operation.fromViewportAdapter(error, id, runtime.backend)

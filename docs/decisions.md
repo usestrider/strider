@@ -364,6 +364,28 @@ still open, and when the browser refused the close.
   with the release; a setting of its own for the warning, a second knob for one wait; and waiting out the budget
   after a refused close, which waits for nothing.
 
+A scope releases its pages one after another, so their budgets added up. Once a release stops with its page still
+open for want of an answer, its budget out or its close without a reply, the scope's later releases send their closes
+and hand their waits on, to a finalizer the scope got before its first page's release, which runs after all of them
+and waits for those pages at once, each under a full budget from then. A browser that answers nothing keeps the close
+about two budgets, however many pages the scope releases.
+
+- **Why.** A browser stopped with its connection open made a scope's close wait a whole budget for each page,
+  each release finding out again. A healthy page after a hung one is still waited for, and the scope is not closed
+  until each page has ended or had its full budget. A refused close is an answer, so it changes nothing, and a
+  healthy browser's releases run as ever. Past the first page left open, a finalizer added between two pages may run
+  before the later page has ended; the closes are still sent in order, so it never finds an earlier page closed.
+- **Rejected:** one budget for the whole scope, which a hung page would use up, leaving the healthy pages after it
+  unwaited for; closing all the pages at once, which would end a page before a program's own cleanup between two pages
+  had used it; and always waiting at the end, which would take one budget rather than two, but let such a cleanup run
+  on a healthy browser while the later page is still closing.
+
+The shared wait has limits. It is per browser, so a scope with pages of two frozen browsers can take two budgets for
+each. Pages in separate nested scopes share nothing, since each scope closes on its own. A
+context's removal, with the closes of the pages a failed one leaves open, waits on its own too. Those pages are
+closed all at once, which is safe there: the removal runs after the scope's page releases, so a program's cleanups
+between them have already run.
+
 `Page.close` and a context's removal wait the same way. `Page.close` sends its close in a fiber of the model's
 scope and is done once the page ends, whether or not the browser has answered; being an operation, it keeps its own
 deadline, and fails with `Timeout` only when the page hasn't ended by then, with the browser's refusal, or with

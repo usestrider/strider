@@ -4300,6 +4300,9 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             if (!(yield* supports("input.topLevelDesignMode"))) context.skip()
             const { url } = yield* fixture(() =>
               `<input id="other" value="other"><p id="target">old</p><p id="alternate">safe</p><script>document.designMode="on";
+            window.addEventListener("beforeinput", e => {
+              if (document.body.dataset.cancel === "yes" && e.target.id === "other") e.preventDefault();
+            }, true);
             document.addEventListener("beforeinput", e => {
               if (e.target.id === "other") document.body.dataset.wrong = "yes";
             });</script>`
@@ -4312,11 +4315,20 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               assert(target instanceof LocatorImpl)
               const adapter = target.owner.runtime.model.adapter
               const original = adapter.dispatchInput
-              for (const [value, change] of [["new", "focus"], ["", "focus"], ["new", "selection"]] as const) {
-                yield* page.evaluateInMainWorld(() => {
+              for (
+                const [value, change, cancel] of [
+                  ["new", "focus", false],
+                  ["", "focus", false],
+                  ["new", "selection", false],
+                  // The page cancels the input aimed at the other field, which says nothing of the target's
+                  ["new", "focus", true]
+                ] as const
+              ) {
+                yield* page.evaluateInMainWorld((cancel) => {
                   document.getElementById("target")!.textContent = "old"
                   delete document.body.dataset.wrong
-                })
+                  document.body.dataset.cancel = cancel ? "yes" : "no"
+                }, cancel)
                 let changed = false
                 const dispatchInput: typeof original = Effect.fnUntraced(
                   function*(...args: Parameters<typeof original>) {
@@ -4346,6 +4358,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                 assert.strictEqual(yield* page.evaluateInMainWorld(() => document.body.dataset.wrong), undefined)
               }
               yield* page.evaluateInMainWorld(() => {
+                delete document.body.dataset.cancel
                 const other = document.getElementById("other") as HTMLInputElement
                 other.focus()
                 other.setSelectionRange(5, 5)
@@ -5008,6 +5021,104 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         return { page, target: page.locator("#target") }
       })
 
+      // Move focus after preparation, just before the browser gets Delete. The span is part of the
+      // paragraph. The input is a separate field, and the wrapper no longer contains the paragraph.
+      const clearAfterFocusMoves = Effect.fnUntraced(function*(recipient: "input" | "span" | "div") {
+        const { page, target } = yield* designModePage(`
+          const target = document.getElementById("target")
+          const other = document.createElement("${recipient}")
+          other.tabIndex = 0
+          other.id = "other"
+          if (other.tagName === "SPAN") {
+            other.contentEditable = "true"
+            other.textContent = "child"
+          }
+          if (other.tagName === "DIV") {
+            target.replaceWith(other)
+            other.append(target)
+          } else {
+            target.append(other)
+          }
+          window.addEventListener("keydown", event => {
+            if (event.target !== other) return
+            document.body.dataset.canceled = "yes"
+            event.preventDefault()
+            if (other.tagName === "SPAN") target.textContent = "written"
+          }, true)
+        `)
+        assert(target instanceof LocatorImpl)
+        const adapter = target.owner.runtime.model.adapter
+        const original = adapter.dispatchInput
+        let moved = false
+        const dispatchInput: typeof original = Effect.fnUntraced(function*(...args: Parameters<typeof original>) {
+          if (!moved) {
+            moved = true
+            yield* page.evaluateInMainWorld(() => {
+              const target = document.getElementById("target")!
+              const other = document.getElementById("other")!
+              if (other.tagName === "DIV") {
+                other.after(target)
+                other.textContent = "another editor"
+              }
+              other.focus()
+            }).pipe(Effect.orDie)
+          }
+          return yield* original(...args)
+        })
+        yield* Effect.acquireUseRelease(
+          Effect.sync(() => Object.assign(adapter, { dispatchInput })),
+          () => target.clear().pipe(Deadline.within("2 seconds")),
+          () => Effect.sync(() => Object.assign(adapter, { dispatchInput: original }))
+        )
+        assert.strictEqual(yield* page.evaluateInMainWorld(() => document.body.dataset.canceled), "yes")
+        assert.strictEqual(yield* target.readText, recipient === "span" ? "written" : "")
+      })
+
+      it.effect(
+        "keeps the text a design-mode editor writes when canceling Delete and removing its focused child",
+        (context) =>
+          Effect.gen(function*() {
+            if (!(yield* supports("input.topLevelDesignMode"))) context.skip()
+            yield* clearAfterFocusMoves("span")
+          }),
+        timeout
+      )
+
+      it.effect(
+        "retries a design-mode clear when a nested input cancels its own Delete",
+        (context) =>
+          Effect.gen(function*() {
+            if (!(yield* supports("input.topLevelDesignMode"))) context.skip()
+            yield* clearAfterFocusMoves("input")
+          }),
+        timeout
+      )
+
+      it.effect(
+        "retries a design-mode clear when a former ancestor cancels its own Delete",
+        (context) =>
+          Effect.gen(function*() {
+            if (!(yield* supports("input.topLevelDesignMode"))) context.skip()
+            yield* clearAfterFocusMoves("div")
+          }),
+        timeout
+      )
+
+      it.effect(
+        "clears a design-mode paragraph when the page focuses a button after the selection is made",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { target } = yield* designModePage(
+              `const button = document.createElement("button")
+              document.body.append(button)
+              document.addEventListener("selectionchange", () => setTimeout(() => button.focus()), { once: true })`
+            )
+            yield* target.clear()
+            assert.strictEqual(yield* target.readText, "")
+          })),
+        timeout
+      )
+
       const offInBeforeInput =
         `document.addEventListener("beforeinput", () => { document.designMode = "off" }, { capture: true, once: true })`
 
@@ -5151,6 +5262,189 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             yield* page.evaluateInMainWorld(() => (window as unknown as { written: Promise<void> }).written)
             assert.strictEqual(yield* target.readText, "new")
           })),
+        timeout
+      )
+
+      /**
+       * Fills each design-mode page, whose own `window` listener, added before the fill, cancels the first event of a
+       * type and writes `written` itself. Asserts that every fill succeeds, keeps that text, and sends one such event.
+       */
+      const handledByPage = Effect.fnUntraced(function*(
+        pages: ReadonlyArray<{
+          readonly value: "clear" | "" | "new"
+          readonly type: "beforeinput" | "keydown"
+          readonly write: string
+          /** What the page does before that: how it lays itself out, or another listener. */
+          readonly setup?: string
+        }>
+      ) {
+        const outcomes = []
+        for (const entry of pages) {
+          const { setup = "", type, value, write } = entry
+          outcomes.push(
+            yield* Effect.scoped(Effect.gen(function*() {
+              const { page, target } = yield* designModePage(
+                `${setup}
+                window.events = 0
+                window.addEventListener("${type}", () => { window.events++ }, true)
+                window.addEventListener("${type}", (event) => {
+                  event.preventDefault()
+                  ${write}
+                }, { capture: true, once: true })`
+              )
+              const result = yield* (value === "clear" ? target.clear() : target.fill(value)).pipe(Effect.result)
+              return {
+                ...entry,
+                failure: result._tag === "Failure" ? String(result.failure) : undefined,
+                text: yield* target.readText,
+                events: yield* page.evaluateInMainWorld(() => (window as unknown as { events: number }).events)
+              }
+            }))
+          )
+        }
+        assert.deepStrictEqual(
+          outcomes,
+          pages.map((page) => ({ ...page, failure: undefined, text: "written", events: 1 }))
+        )
+      })
+
+      const writeInNewBody = `const target = document.getElementById("target")
+        target.textContent = "written"
+        const body = document.createElement("body")
+        body.append(target)
+        document.body = body`
+
+      const writeInPlace = `document.getElementById("target").textContent = "written"`
+      const writeReplacement = `const written = document.createElement("p")
+        written.id = "target"
+        written.textContent = "written"
+        document.getElementById("target").replaceWith(written)`
+
+      const savePreviousBody = `const previous = document.body
+        ${writeInNewBody}
+        window.snapshot = document.implementation.createHTMLDocument()
+        window.snapshot.body = previous`
+
+      // The paragraph in an editable island, itself inside content that isn't editable
+      const inIsland = `const outer = document.createElement("div")
+        outer.contentEditable = "false"
+        const island = document.createElement("div")
+        island.contentEditable = "true"
+        island.append(document.getElementById("target"))
+        outer.append(island)
+        document.body.prepend(outer)`
+
+      it.effect(
+        "rejects a design-mode clear when Delete leaves an editable island and the body cancels its own input",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { page, target } = yield* designModePage(`
+              ${inIsland}
+              const other = document.createElement("p")
+              other.id = "other"
+              other.textContent = "other"
+              document.body.append(other)
+              document.addEventListener("keydown", () => {
+                document.body.focus()
+                getSelection().selectAllChildren(other)
+              }, true)
+              window.addEventListener("beforeinput", event => {
+                if (event.target !== document.body || getSelection().toString() !== "other") return
+                event.preventDefault()
+                document.body.dataset.canceled = "yes"
+              }, true)
+            `)
+            const result = yield* target.clear().pipe(Effect.result)
+            assert.strictEqual(yield* page.evaluateInMainWorld(() => document.body.dataset.canceled), "yes")
+            assert.strictEqual(yield* target.readText, "old")
+            assert.strictEqual(yield* page.locator("#other").readText, "other")
+            assert(result._tag === "Failure", String(result))
+            assert(Locator.isLocatorError(result.failure) && result.failure.reason._tag === "BackendFailure")
+            assert.strictEqual(result.failure.reason.kind, "Rejected")
+          })),
+        timeout
+      )
+
+      // Renders again on the Delete key, without canceling it, so another body receives the input that follows
+      // A window capture listener runs before the guard, a document capture listener after it.
+      const newBodyOnKeydown = (on: "window" | "document") =>
+        `${on}.addEventListener("keydown", () => {
+          const target = document.getElementById("target")
+          const body = document.createElement("body")
+          body.append(target)
+          document.body = body
+          getSelection().selectAllChildren(target)
+        }, { capture: true, once: true })`
+
+      // Renders the editable island again on the Delete key, without canceling it
+      const newIslandOnKeydown = `${inIsland}
+        document.addEventListener("keydown", () => {
+          const target = document.getElementById("target")
+          const next = document.createElement("div")
+          next.contentEditable = "true"
+          next.append(target)
+          island.replaceWith(next)
+          getSelection().selectAllChildren(target)
+        }, { capture: true, once: true })`
+
+      it.effect(
+        "keeps a design-mode edit when the page moves what received the input or the paragraph",
+        () =>
+          handledByPage([
+            { value: "clear", type: "keydown", write: savePreviousBody },
+            { value: "new", type: "beforeinput", write: savePreviousBody },
+            { value: "clear", type: "beforeinput", write: writeReplacement, setup: inIsland },
+            { value: "clear", type: "beforeinput", write: writeReplacement, setup: newBodyOnKeydown("window") },
+            { value: "clear", type: "beforeinput", write: writeReplacement, setup: newBodyOnKeydown("document") },
+            { value: "clear", type: "beforeinput", write: writeInPlace, setup: newIslandOnKeydown }
+          ]),
+        timeout
+      )
+
+      it.effect(
+        "keeps a design-mode clear the page handles after switching to contenteditable on Delete",
+        () =>
+          handledByPage([
+            {
+              value: "clear",
+              type: "beforeinput",
+              write:
+                `if (event.target === editor && getSelection().toString() === "old") target.textContent = "written"`,
+              setup: `const target = document.getElementById("target")
+                const editor = document.createElement("div")
+                editor.contentEditable = "true"
+                target.replaceWith(editor)
+                editor.append(target)
+                document.addEventListener("keydown", () => {
+                  document.designMode = "off"
+                  editor.focus()
+                  getSelection().selectAllChildren(target)
+                }, { capture: true, once: true })`
+            }
+          ]),
+        timeout
+      )
+
+      it.effect(
+        "accepts a design-mode fill or clear the page's window listener cancels and writes itself",
+        () =>
+          handledByPage([
+            { value: "clear", type: "beforeinput", write: writeInPlace },
+            { value: "clear", type: "keydown", write: writeInPlace },
+            { value: "", type: "beforeinput", write: writeInPlace },
+            { value: "new", type: "beforeinput", write: writeInPlace }
+          ]),
+        timeout
+      )
+
+      it.effect(
+        "accepts a canceled design-mode fill or clear when the page replaces the element or turns design mode off",
+        () =>
+          handledByPage([
+            { value: "clear", type: "keydown", write: writeReplacement },
+            { value: "new", type: "beforeinput", write: writeReplacement },
+            { value: "new", type: "beforeinput", write: `${writeInPlace}\n document.designMode = "off"` }
+          ]),
         timeout
       )
 
