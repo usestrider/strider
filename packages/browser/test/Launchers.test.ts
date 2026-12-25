@@ -303,11 +303,13 @@ const assertUnanswered = (exit: Exit.Exit<unknown, unknown>, method: string) => 
 
 /**
  * A browser that answers each command with `results`' entry for its method, `{}` otherwise, after `delay`
- * milliseconds, and never answers `unanswered`.
+ * milliseconds, and never answers `unanswered`. With `firstPageDelay`, attach an existing tab before the root
+ * auto-attach reply and delay only its `Page.enable` by that many milliseconds.
  */
 const scriptedBrowser = Effect.fnUntraced(function*(options: {
   readonly frame?: ((id: number, result: unknown) => unknown) | undefined
   readonly results: Record<string, unknown>
+  readonly firstPageDelay?: number | undefined
   readonly delay: number
   readonly unanswered?: string | undefined
 }) {
@@ -316,19 +318,33 @@ const scriptedBrowser = Effect.fnUntraced(function*(options: {
   const answered: Array<string> = []
   const transport: Transport.Transport = {
     send: (text) => {
-      const { id, method } = JSON.parse(text) as { id: number; method: string }
+      const { id, method, sessionId } = JSON.parse(text) as { id: number; method: string; sessionId?: string }
+      if (options.firstPageDelay !== undefined && method === "Target.setAutoAttach" && sessionId === undefined) {
+        Queue.offerUnsafe(
+          replies,
+          JSON.stringify({
+            method: "Target.attachedToTarget",
+            params: {
+              sessionId: "S1",
+              targetInfo: { targetId: "T1", type: "page", title: "", url: "about:blank", attached: true },
+              waitingForDebugger: false
+            }
+          })
+        )
+      }
       sent.push(method)
       if (method === options.unanswered) return Effect.void
       const result = options.results[method] ?? {}
-      const reply = JSON.stringify(options.frame === undefined ? { id, result } : options.frame(id, result))
-      return BrowserClock.live.sleep(options.delay).pipe(
-        Effect.andThen(Effect.sync(() => {
-          answered.push(method)
-          Queue.offerUnsafe(replies, reply)
-        })),
-        Effect.forkDetach,
-        Effect.asVoid
-      )
+      const reply = JSON.stringify(options.frame === undefined ? { id, sessionId, result } : options.frame(id, result))
+      return BrowserClock.live.sleep(method === "Page.enable" ? options.firstPageDelay ?? options.delay : options.delay)
+        .pipe(
+          Effect.andThen(Effect.sync(() => {
+            answered.push(method)
+            Queue.offerUnsafe(replies, reply)
+          })),
+          Effect.forkDetach,
+          Effect.asVoid
+        )
     },
     messages: Stream.fromQueue(replies),
     closed: Effect.never
@@ -389,6 +405,32 @@ describe("A launch's handshake", () => {
       Deadline.within(deadline),
       Protocol.withCommandTimeout("5 millis")
     )
+
+  it.live("CDP: keeps the first page when its setup replies past the command timeout", () =>
+    Effect.gen(function*() {
+      const browser = yield* scriptedBrowser({
+        results: {
+          ...cdpResults,
+          "Page.getFrameTree": {
+            frameTree: {
+              frame: { id: "T1", loaderId: "L1", url: "about:blank", securityOrigin: "://", mimeType: "text/html" }
+            }
+          },
+          "Page.addScriptToEvaluateOnNewDocument": { identifier: "script" }
+        },
+        firstPageDelay: 80,
+        delay: 0
+      })
+      const outcome = yield* Deferred.make<"PageReady" | "NavigableRemoved">()
+      yield* launching("5 seconds")(CdpAdapter.connect(browser.transport, {
+        ownership: "launched",
+        sink: (fact) =>
+          fact._tag === "PageReady" || fact._tag === "NavigableRemoved"
+            ? Deferred.succeed(outcome, fact._tag).pipe(Effect.asVoid)
+            : Effect.void
+      }))
+      assert.strictEqual(yield* Deferred.await(outcome), "PageReady")
+    }).pipe(Effect.scoped))
 
   for (const backend of backends) {
     it.live(`${backend.name}: waits for a reply past the command timeout, until the launch's deadline`, () =>
