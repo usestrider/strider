@@ -9,7 +9,7 @@ import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
-import type * as Scope from "effect/Scope"
+import * as Scope from "effect/Scope"
 import { TestClock } from "effect/testing"
 import type { TestContext } from "vitest"
 import type * as Adapter from "../src/internal/adapter.ts"
@@ -21,7 +21,8 @@ import * as SharedContext from "./integration/slice/sharedContext.ts"
 
 const guarded = <A, E>(
   name: string,
-  self: (context: TestContext) => Effect.Effect<A, E, SharedContext.Shared | Scope.Scope>
+  self: (context: TestContext) => Effect.Effect<A, E, SharedContext.Shared | Scope.Scope>,
+  context = {} as TestContext
 ) => {
   let run!: Effect.Effect<A, E, SharedContext.Shared | Scope.Scope>
   SharedContext.guard({
@@ -29,10 +30,23 @@ const guarded = <A, E>(
       _name: string,
       fn: (context: TestContext) => Effect.Effect<A, E, SharedContext.Shared | Scope.Scope>
     ) => {
-      run = fn({} as TestContext)
+      run = fn(context)
     }) as unknown as Vitest.Tester<SharedContext.Shared | Scope.Scope>
   }).effect(name, self)
   return run
+}
+
+/** A case's context as Vitest's: `skip` marks the result pending, which reports the case skipped, then throws. */
+const skippable = () => {
+  const result = { state: "run", pending: false }
+  const context = {
+    task: { result },
+    skip: () => {
+      result.pending = true
+      throw Object.assign(new Error("test is skipped; abort execution"), { code: "VITEST_PENDING" })
+    }
+  } as unknown as TestContext
+  return { context, result }
 }
 
 const modelOf = (context: UserContext.UserContext) => {
@@ -42,6 +56,44 @@ const modelOf = (context: UserContext.UserContext) => {
 }
 
 describe("SharedContext", () => {
+  it.effect("keeps the shared context across a case that skips, and still reports it skipped", () =>
+    Effect.gen(function*() {
+      const shared = yield* SharedContext.Shared
+      const original = yield* shared.current
+      const { context, result } = skippable()
+
+      const exit = yield* Effect.exit(guarded("skipped", (context) =>
+        Effect.gen(function*() {
+          yield* SharedContext.newPage
+          context.skip()
+        }), context))
+
+      assert.isTrue(Exit.isFailure(exit))
+      assert.isTrue(result.pending)
+      assert.strictEqual(yield* shared.current, original)
+    }).pipe(Effect.scoped, Effect.provide(SharedContext.layer(Browser.layerTest("")))))
+
+  it.effect("fails a case that skips after leaving something in the shared context", () =>
+    Effect.gen(function*() {
+      const shared = yield* SharedContext.Shared
+      const original = yield* shared.current
+      const { context, result } = skippable()
+
+      const exit = yield* Effect.exit(guarded("skipped, leaving a page", (context) =>
+        Effect.gen(function*() {
+          const current = yield* SharedContext.current
+          // Opened on the suite's scope, so it outlives the case
+          yield* current.newPage.pipe(Scope.provide(shared.owner))
+          context.skip()
+        }), context))
+
+      assert.isTrue(Exit.isFailure(exit))
+      if (Exit.isFailure(exit)) assert.include(Cause.pretty(exit.cause), "1 page(s) open")
+      // A result still pending is reported skipped, whatever was thrown
+      assert.isFalse(result.pending)
+      assert.notStrictEqual(yield* shared.current, original)
+    }).pipe(Effect.scoped, Effect.provide(SharedContext.layer(Browser.layerTest("")))))
+
   it.effect(
     "replaces the shared context and clears notes and committed origins when a case is interrupted during finalization",
     () =>
