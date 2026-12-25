@@ -2,11 +2,14 @@
 import { assert, describe, it } from "@effect/vitest"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
+import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as Option from "effect/Option"
 import * as Queue from "effect/Queue"
 import * as Stream from "effect/Stream"
+import * as Deadline from "../src/Deadline.ts"
 import type * as Adapter from "../src/internal/adapter.ts"
+import * as BoundedAdapter from "../src/internal/boundedAdapter.ts"
 import * as BrowserClock from "../src/internal/browserClock.ts"
 import * as Operation from "../src/internal/operation.ts"
 import * as ProtocolClient from "../src/internal/protocolClient.ts"
@@ -117,6 +120,8 @@ const makeHarness = Effect.fnUntraced(function*(options: {
     sent: Sent,
     reply: (message: object) => Effect.Effect<void>
   ) => Effect.Effect<void> | undefined
+  /** A method the page's target never answers. With it, the harness doesn't wait for the page to be ready. */
+  readonly unanswered?: string | undefined
   /** A method the page's target answers 80 ms late. */
   readonly delayed?: string | undefined
   /** A launched browser whose Automation session makes the first page, in place of an attached one's. */
@@ -145,6 +150,7 @@ const makeHarness = Effect.fnUntraced(function*(options: {
     reply: (message: object) => Effect.Effect<void>
   ): Effect.Effect<void> => {
     commands.push({ id: sent.id, targetId, method: sent.method, params: sent.params })
+    if (sent.method === options.unanswered) return Effect.void
     if (sent.method === options.delayed) {
       return BrowserClock.live.sleep(80).pipe(
         Effect.andThen(reply({ id: sent.id, result: {} })),
@@ -247,6 +253,8 @@ const makeHarness = Effect.fnUntraced(function*(options: {
     method: "Target.targetCreated",
     params: { targetInfo: { targetId: "t1", type: "page" } }
   })))
+  const closed = yield* Deferred.make<void>()
+  const created = yield* Deferred.make<Exit.Exit<unknown, unknown>>()
   const process = {
     browserName: "MiniBrowser",
     browserVersion: "1.0",
@@ -257,9 +265,9 @@ const makeHarness = Effect.fnUntraced(function*(options: {
       subscribe: () => Effect.succeed(Stream.never),
       send: (command: { readonly method: string }) =>
         command.method === "Automation.closeBrowsingContext"
-          ? Effect.as(
-            browser.receive({ method: "Envelope.pageProxyDestroyed", params: { pageProxyId: "5" } }),
-            {}
+          ? Deferred.succeed(closed, undefined).pipe(
+            Effect.andThen(browser.receive({ method: "Envelope.pageProxyDestroyed", params: { pageProxyId: "5" } })),
+            Effect.as({})
           )
           : command.method === "Automation.createBrowsingContext"
           ? Effect.as(report, { handle: "h1" })
@@ -277,19 +285,18 @@ const makeHarness = Effect.fnUntraced(function*(options: {
   })
 
   if (options.launched === true) {
-    yield* connection.createPage(connection.defaultContext).pipe(
+    yield* BoundedAdapter.make(connection).createPage(connection.defaultContext).pipe(
       Operation.named("UserContext.newPage"),
-      Effect.provideService(
-        ProtocolClient.CommandDeadline,
-        Option.some(yield* BrowserClock.after(5000))
-      ),
+      Deadline.within(options.unanswered === undefined ? "5 seconds" : "300 millis"),
+      Effect.exit,
+      Effect.flatMap((exit) => Deferred.succeed(created, exit)),
       Effect.forkScoped
     )
   } else {
     yield* report
   }
   let ready: Extract<Adapter.Fact, { _tag: "PageReady" }> | undefined
-  while (ready === undefined) {
+  while (ready === undefined && options.unanswered === undefined) {
     const next = yield* Queue.take(facts).pipe(BrowserClock.timeoutOn(BrowserClock.live, 2000))
     assert(Option.isSome(next), "the new page was never ready")
     const fact = next.value
@@ -303,7 +310,9 @@ const makeHarness = Effect.fnUntraced(function*(options: {
   return {
     browser,
     connection,
-    pageId: ready.page,
+    pageId: ready?.page as Extract<Adapter.Fact, { _tag: "PageReady" }>["page"],
+    closed,
+    created,
     contextId: connection.defaultContext,
     fromTarget: (message: object, targetId = "t1") => fromTarget(targetId, message),
     treeRequests,
@@ -321,6 +330,16 @@ describe("A new stock WebKit page's setup", () => {
     Effect.gen(function*() {
       const h = yield* makeHarness({ launched: true, delayed: "Page.enable" })
       assert.isDefined(h.pageId)
+    }).pipe(Protocol.withCommandTimeout("20 millis"), Effect.scoped))
+
+  it.live("closes the page at newPage's deadline when its setup is never answered", () =>
+    Effect.gen(function*() {
+      const h = yield* makeHarness({ launched: true, unanswered: "Page.enable" })
+      const exit = yield* Deferred.await(h.created)
+      const error = Exit.findErrorOption(exit)
+      assert(Option.isSome(error) && Deadline.isTimeout(error.value), "newPage didn't time out")
+      const closed = yield* Deferred.await(h.closed).pipe(BrowserClock.timeoutOn(BrowserClock.live, 1000))
+      assert(Option.isSome(closed), "the unfinished page was never closed")
     }).pipe(Protocol.withCommandTimeout("20 millis"), Effect.scoped))
 })
 

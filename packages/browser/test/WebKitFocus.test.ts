@@ -151,8 +151,15 @@ const creationFixture = Effect.fnUntraced(function*(
 // A created page whose handle the creation has yet to pair, in a context that emulates focus or keeps the system's.
 // With `another`, the first page is another creation's in the same context, which this one's search comes to first.
 const unpairedCreationFixture = Effect.fnUntraced(function*(
-  { another = false, emulated = true }: { readonly another?: boolean; readonly emulated?: boolean } = {}
+  { another = false, emulated = true, overlapping = false }: {
+    readonly another?: boolean
+    readonly emulated?: boolean
+    /** Two creations in turn make the two pages, and the first's never finishes its setup. */
+    readonly overlapping?: boolean
+  } = {}
 ) {
+  const unfinished = yield* Deferred.make<void, Adapter.AdapterError>()
+  let made = 0
   const sent: Array<string> = []
   let markedHandle: string | undefined
   const f = yield* fixture((command) =>
@@ -162,6 +169,12 @@ const unpairedCreationFixture = Effect.fnUntraced(function*(
       sent.push(`${command.method} ${handle ?? ""}`.trim())
       switch (command.method) {
         case "Automation.createBrowsingContext":
+          if (overlapping) {
+            const page = made++ === 0 ? f.first : f.second
+            state.pages.set(page.id, page)
+            state.creating.set("context", 0)
+            return { handle: page === f.first ? "first" : "second" }
+          }
           if (another) state.pages.set(f.first.id, f.first)
           state.pages.set(f.second.id, f.second)
           state.creating.set("context", 0)
@@ -176,6 +189,15 @@ const unpairedCreationFixture = Effect.fnUntraced(function*(
               : JSON.stringify(handle === markedHandle)
           }
         case "Automation.closeBrowsingContext":
+          // Closing the unfinished page ends it, which fails the wait for its setup
+          if (overlapping && handle === "first") {
+            f.first.ended = true
+            Deferred.doneUnsafe(
+              unfinished,
+              Effect.fail(Kit.gone({ _tag: "Page", id: f.first.id }, new L1Target.Vanished({})))
+            )
+            return {}
+          }
           f.second.ended = true
           return {}
         default:
@@ -200,6 +222,7 @@ const unpairedCreationFixture = Effect.fnUntraced(function*(
       }
     })
   }
+  if (overlapping) Object.assign(f.first, { ready: unfinished })
   const state = {
     ...f.state,
     contexts: new Map([[f.second.context.id, f.second.context]]),
@@ -420,6 +443,26 @@ const crossContextOrderings = Effect.fnUntraced(function*(movesFocus: boolean, a
 })
 
 describe("WebKit focus confirmation", () => {
+  it.live("finishes a creation whose search waited on another's page, closed as its own creation timed out", () =>
+    Effect.gen(function*() {
+      const f = yield* unpairedCreationFixture({ overlapping: true })
+      const create = (deadline: "100 millis" | "2 seconds") =>
+        BoundedAdapter.make({
+          createPage: () => Focus.createPageLaunched(f.state, f.second.context.id),
+          closePage: () => Effect.void
+        } as unknown as Adapter.AdapterConnection).createPage(f.second.context.id).pipe(
+          Operation.named("UserContext.newPage"),
+          Deadline.within(deadline),
+          Effect.exit
+        )
+      const unanswered = yield* Effect.forkChild(create("100 millis"), { startImmediately: true })
+      const other = yield* create("2 seconds")
+      const first = Exit.findErrorOption(yield* Fiber.join(unanswered))
+      assert(Option.isSome(first) && Deadline.isTimeout(first.value), "the unanswered creation didn't time out")
+      assert.include(f.sent, "Automation.closeBrowsingContext first")
+      assert.deepStrictEqual(other, Exit.succeed(f.second.id))
+    }).pipe(Effect.scoped))
+
   it.effect("closes a created page and preserves its activation rejection", () =>
     Effect.gen(function*() {
       const error = new Protocol.ProtocolError({
