@@ -27,6 +27,7 @@ import * as DeclarationCleanup from "../src/internal/declarationCleanup.ts"
 import * as Operation from "../src/internal/operation.ts"
 import * as ProtocolClient from "../src/internal/protocolClient.ts"
 import * as Protocol from "../src/protocol/Protocol.ts"
+import * as Target from "../src/Target.ts"
 import type * as UserContext from "../src/UserContext.ts"
 
 interface Sent {
@@ -123,6 +124,125 @@ const widthsFor = (sent: ReadonlyArray<Sent>, target: (params: Sent["params"]) =
   sent
     .filter((entry) => entry.method === "browsingContext.setViewport" && target(entry.params))
     .map((entry) => entry.params.viewport?.width ?? null)
+
+it.effect("releases a locale quietly when its page has already closed", () =>
+  Effect.gen(function*() {
+    const { page, session, state } = yield* make()
+    const target = page("P1")
+    const lifetime = yield* Scope.make()
+    yield* Declare.declare(state, { _tag: "Page", page: target.id }, {
+      _tag: "Override",
+      override: { _tag: "Locale", locale: "fr" }
+    }).pipe(Scope.provide(lifetime))
+    Tree.removeNavigable(state, target, new Target.PageClosed({ by: "command" }), "test")
+    // Firefox rejects a locale reset for a tab it no longer has with "no such frame".
+    session.rejects = (entry) => entry.method === "emulation.setLocaleOverride"
+    let unconfirmed = false
+    yield* Scope.close(lifetime, Exit.void).pipe(
+      Effect.provideService(DeclarationCleanup.Unconfirmed, () => {
+        unconfirmed = true
+      })
+    )
+    assert.isFalse(unconfirmed)
+  }))
+
+it.effect("does not reset the default context's locale when releasing a removed context's locale", () =>
+  Effect.gen(function*() {
+    const { state, sent } = yield* make()
+    const context = yield* Contexts.createUserContext(state, options)
+    yield* Declare.declare(state, { _tag: "UserContext", context: state.defaultContext }, {
+      _tag: "Override",
+      override: { _tag: "Locale", locale: "de-DE" }
+    })
+    const lifetime = yield* Scope.make()
+    yield* Declare.declare(state, { _tag: "UserContext", context }, {
+      _tag: "Override",
+      override: { _tag: "Locale", locale: "fr" }
+    }).pipe(Scope.provide(lifetime))
+    yield* Contexts.removeUserContext(state, context)
+    sent.length = 0
+    yield* Scope.close(lifetime, Exit.void)
+    assert.deepStrictEqual(sent.filter((entry) => entry.method === "emulation.setLocaleOverride"), [])
+  }))
+
+/** A context removed while what was declared for it is still held. */
+const removedWith = Effect.fnUntraced(function*(declaration: Adapter.Declaration) {
+  const made = yield* make()
+  const context = yield* Contexts.createUserContext(made.state, options)
+  const scope: Adapter.DeclarationScope = { _tag: "UserContext", context }
+  const lifetime = yield* Scope.make()
+  yield* Declare.declare(made.state, scope, declaration).pipe(Scope.provide(lifetime))
+  yield* Contexts.removeUserContext(made.state, context)
+  made.sent.length = 0
+  return { ...made, scope, lifetime }
+})
+
+const downloads: Adapter.Declaration = {
+  _tag: "Downloads",
+  behavior: { _tag: "Allow", directory: "/downloads" }
+}
+
+const script: Extract<Adapter.Declaration, { _tag: "InitScript" }> = {
+  _tag: "InitScript",
+  source: "globalThis.fromRemoved = true",
+  world: { _tag: "Main" },
+  phase: "user",
+  workers: false,
+  timing: "beforeAuthorScript",
+  after: []
+}
+
+it.effect("does not reset the default context's download folder when releasing a removed context's", () =>
+  Effect.gen(function*() {
+    const { lifetime, sent } = yield* removedWith(downloads)
+    yield* Scope.close(lifetime, Exit.void)
+    assert.deepStrictEqual(sent, [])
+  }))
+
+it.effect("adds no script of a removed context's to the default one at the next write", () =>
+  Effect.gen(function*() {
+    const { sent, state } = yield* removedWith(script)
+    yield* Declare.declare(state, { _tag: "Browser" }, { ...script, source: "globalThis.fromBrowser = true" })
+    const added = sent.filter((entry) => entry.method === "script.addPreloadScript")
+    assert.lengthOf(added, 1)
+    assert.isUndefined(added[0]!.params.userContexts)
+  }))
+
+it.effect("fails a declaration for a removed context as Gone, sending nothing", () =>
+  Effect.gen(function*() {
+    const { scope, sent, state } = yield* removedWith(script)
+    for (const declaration of [downloads, script, { _tag: "Challenges" } as const]) {
+      const error = yield* Effect.flip(Declare.declare(state, scope, declaration))
+      assert.strictEqual(error.reason._tag, "Gone")
+    }
+    assert.deepStrictEqual(sent, [])
+  }))
+
+it.effect("releases quietly a setting whose context goes while the reset is in flight", () =>
+  Effect.gen(function*() {
+    const { session, state } = yield* make()
+    const context = yield* Contexts.createUserContext(state, options)
+    const lifetime = yield* Scope.make()
+    yield* Declare.declare(state, { _tag: "UserContext", context }, downloads).pipe(Scope.provide(lifetime))
+    session.around = () =>
+      Effect.fail(
+        new Protocol.ProtocolError({
+          reason: new Protocol.Rejected({
+            method: "browser.setDownloadBehavior",
+            reason: "Unrecognized",
+            code: "no such user context",
+            description: "gone"
+          })
+        })
+      )
+    let unconfirmed = false
+    yield* Scope.close(lifetime, Exit.void).pipe(
+      Effect.provideService(DeclarationCleanup.Unconfirmed, () => {
+        unconfirmed = true
+      })
+    )
+    assert.isFalse(unconfirmed)
+  }))
 
 describe("BidiAdapter viewports", () => {
   it.effect("restores a page override on release when another page rejects its command", () =>
@@ -445,6 +565,101 @@ describe("BidiAdapter viewports", () => {
       assert.isTrue(Exit.hasInterrupts(result))
       assert.isFalse(state.contexts.get(context)!.removing)
       assert.deepStrictEqual(widthsFor(sent, (params) => params.userContexts?.includes("U1") === true), [null])
+    }))
+
+  it.effect("resets a released viewport when Firefox refuses removal as the connection closes", () =>
+    Effect.gen(function*() {
+      const made = yield* make()
+      const { sent, session } = made
+      const connection = yield* Scope.make()
+      const state = {
+        ...made.state,
+        options: { ...made.state.options, ownership: "attached" as const },
+        cleanupScope: connection
+      }
+      const context = yield* Contexts.createUserContext(state, options)
+      made.page("P1", "U1" as BrowserBidi.UserContext)
+      const lifetime = yield* Scope.make()
+      yield* declare(state, { _tag: "UserContext", context }, 1100, lifetime)
+      const removing = yield* Deferred.make<void>()
+      const answer = yield* Deferred.make<void>()
+      session.rejects = (entry) => entry.method === "browser.removeUserContext"
+      session.around = (entry, next) =>
+        entry.method === "browser.removeUserContext"
+          ? Deferred.succeed(removing, undefined).pipe(Effect.andThen(Deferred.await(answer)), Effect.andThen(next))
+          : next
+      const removal = yield* Contexts.removeUserContext(state, context).pipe(Effect.exit, Effect.forkChild)
+      yield* Deferred.await(removing)
+      // Released while the context is being removed, so its write is skipped
+      yield* Scope.close(lifetime, Exit.void)
+      sent.length = 0
+      // The connection is closing but its transport still answers until the session ends.
+      yield* Scope.addFinalizer(
+        connection,
+        Deferred.succeed(answer, undefined).pipe(Effect.andThen(Fiber.await(removal)))
+      )
+      yield* Scope.close(connection, Exit.void)
+      assert.isTrue(Exit.isFailure(yield* Fiber.join(removal)))
+      // The context lives on, and must not keep the viewport nothing declares any more
+      assert.deepStrictEqual(widthsFor(sent, (params) => params.userContexts?.includes("U1") === true), [null])
+    }))
+
+  it.effect("sends nothing more for a removal interrupted by the connection closing", () =>
+    Effect.gen(function*() {
+      const made = yield* make()
+      const { sent, session } = made
+      const connection = yield* Scope.make()
+      const state = { ...made.state, cleanupScope: connection }
+      const context = yield* Contexts.createUserContext(state, options)
+      const removing = yield* Deferred.make<void>()
+      session.around = (entry, next) =>
+        entry.method === "browser.removeUserContext"
+          ? Deferred.succeed(removing, undefined).pipe(Effect.andThen(Effect.never)) :
+          next
+      const removal = yield* Contexts.removeUserContext(state, context).pipe(Effect.forkChild)
+      yield* Deferred.await(removing)
+      sent.length = 0
+      // As the connection's scope closes: closed first, then what was forked in it is interrupted
+      yield* Scope.close(connection, Exit.void)
+      yield* Fiber.interrupt(removal)
+      assert.deepStrictEqual(sent, [])
+    }))
+
+  it.effect("closes a context's declarations on a silent browser within five seconds each", () =>
+    Effect.gen(function*() {
+      const { sent, session, state } = yield* make()
+      const context = yield* Contexts.createUserContext(state, options)
+      const scope: Adapter.DeclarationScope = { _tag: "UserContext", context }
+      const declarations: ReadonlyArray<Adapter.Declaration> = [
+        { _tag: "Challenges" },
+        { _tag: "Downloads", behavior: { _tag: "Allow", directory: "/downloads" } },
+        {
+          _tag: "Override",
+          override: { _tag: "UserAgent", userAgent: "quiet", platform: Option.none(), clientHints: Option.none() }
+        },
+        { _tag: "Override", override: { _tag: "Locale", locale: "fr" } },
+        viewport(800)
+      ]
+      const lifetime = yield* Scope.make()
+      for (const declaration of declarations) {
+        yield* Declare.declare(state, scope, declaration).pipe(Scope.provide(lifetime))
+      }
+      session.around = () => Effect.never
+      sent.length = 0
+      const clock = BrowserClock.fromClock(yield* Clock.Clock)
+      const closing = yield* Scope.close(lifetime, Exit.void).pipe(
+        Effect.provideService(BrowserClock.CurrentClock, clock),
+        Effect.forkChild({ startImmediately: true })
+      )
+      yield* TestClock.adjust(Duration.seconds(5 * declarations.length))
+      assert.isDefined(closing.pollUnsafe(), "the context's declarations are still closing")
+      assert.sameMembers(sent.map((entry) => entry.method), [
+        "network.removeIntercept",
+        "browser.setDownloadBehavior",
+        "emulation.setUserAgentOverride",
+        "emulation.setLocaleOverride",
+        "browsingContext.setViewport"
+      ])
     }))
 
   for (const failure of ["rejected", "timeout"] as const) {

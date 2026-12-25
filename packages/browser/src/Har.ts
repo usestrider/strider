@@ -38,7 +38,7 @@ import * as WebSocketObservations from "./internal/webSocketObservations.ts"
 import * as NetworkResponse from "./NetworkResponse.ts"
 import type * as Page from "./Page.ts"
 import * as Reason from "./Reason.ts"
-import type * as Target from "./Target.ts"
+import * as Target from "./Target.ts"
 import type * as Url from "./Url.ts"
 import type * as UserContext from "./UserContext.ts"
 import type * as WatchableApi from "./Watchable.ts"
@@ -422,7 +422,7 @@ export const record = (
       options.content === "omit" ? ["request"] : ["request", "response"],
       responseBodyLimit,
       id
-    ).pipe(Effect.mapError((error) => Deadline.isTimeout(error) ? error : fail(error)))
+    ).pipe(Effect.mapError((error) => Deadline.isTimeout(error) || Target.isTargetGone(error) ? error : fail(error)))
     const { recorder, stop } = yield* HarImpl.start(runtime, found.behind.entry, {
       content: options.content,
       responseBodyLimit,

@@ -7,7 +7,6 @@ import * as Inspectable from "effect/Inspectable"
 import * as Redactable from "effect/Redactable"
 import type * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
-import * as Reason from "../Reason.ts"
 import * as Subscription from "../Subscription.ts"
 import type * as Url from "../Url.ts"
 import * as Access from "./access.ts"
@@ -365,15 +364,9 @@ const collect = (found: ReturnType<typeof Handles.target>, limit: number, operat
     Effect.asVoid,
     Effect.mapError((error) => {
       const mapped = Operation.fromAdapter(error, Operation.idNow(), runtime.backend)
-      return mapped._tag === "Timeout" ? mapped.error : new Subscription.SubscriptionError({
+      return mapped._tag === "Timeout" || mapped._tag === "Gone" ? mapped.error : new Subscription.SubscriptionError({
         operation,
-        reason: mapped._tag === "Gone"
-          ? new Reason.BackendFailure({
-            kind: "Rejected",
-            method: "BodyCollection",
-            hint: "The collection target closed"
-          })
-          : mapped.reason,
+        reason: mapped.reason,
         diagnostics: Operation.diagnosticsNow()
       })
     })

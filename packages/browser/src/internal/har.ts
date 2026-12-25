@@ -75,7 +75,7 @@ import type * as NetworkConnection from "../NetworkConnection.ts"
 import * as NetworkRequest from "../NetworkRequest.ts"
 import * as NetworkResponse from "../NetworkResponse.ts"
 import type * as PageNavigation from "../PageNavigation.ts"
-import * as Reason from "../Reason.ts"
+import type * as Reason from "../Reason.ts"
 import type * as Target from "../Target.ts"
 import type * as Adapter from "./adapter.ts"
 import * as BrowserClock from "./browserClock.ts"
@@ -186,7 +186,11 @@ export const collect = (
   limit: ByteSize.ByteSize,
   id: Diagnostics.OperationId,
   skipResponses?: ReadonlyArray<NetworkRequest.ResourceType> | undefined
-): Effect.Effect<void, Reason.BackendFailure | Reason.Unsupported | Deadline.Timeout, Scope.Scope> => {
+): Effect.Effect<
+  void,
+  Reason.BackendFailure | Reason.Unsupported | Target.TargetGone | Deadline.Timeout,
+  Scope.Scope
+> => {
   const scope: Adapter.DeclarationScope = found._tag === "Page"
     ? { _tag: "Page", page: (found.behind.entry as Model.PageEntry).id }
     : { _tag: "UserContext", context: (found.behind.entry as Model.ContextEntry).id }
@@ -200,15 +204,7 @@ export const collect = (
       Effect.asVoid,
       Effect.mapError((error) => {
         const mapped = Operation.fromAdapter(error, id, runtime.backend)
-        return mapped._tag === "Timeout"
-          ? mapped.error
-          : mapped._tag === "Gone"
-          ? new Reason.BackendFailure({
-            kind: "Rejected",
-            method: "BodyCollection",
-            hint: mapped.error.message
-          })
-          : mapped.reason
+        return mapped._tag === "Timeout" || mapped._tag === "Gone" ? mapped.error : mapped.reason
       })
     )
 }
