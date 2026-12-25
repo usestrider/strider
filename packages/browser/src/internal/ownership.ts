@@ -16,11 +16,16 @@
  * stops waiting with the target still open. A target that has ended already, as everything has once the connection
  * is lost, is never waited for.
  *
- * A scope releases its pages one after another, so a browser that answers nothing would cost each its whole budget.
- * Once a page's release stops with the page still open for want of an answer, its budget out or its close without a
- * reply, the scope's later releases send their closes and hand their waits on, to a finalizer the scope got before
- * its first page's release (`closesIn`), which so runs after all of them and waits for those pages at once, each
- * under a full budget from then. A release that comes once that finalizer has started waits alone.
+ * A scope releases its pages and removes its contexts one after another, so a browser that answers nothing would cost
+ * each its whole budget. Once one stops with its target still open for want of an answer, its budget out or its
+ * command without a reply, the scope's later ones start and hand their waits on, to a finalizer the scope got before
+ * the first of them (`closesIn`), which so runs after all of them and waits for those at once, each under full budgets
+ * from then. One that comes once that finalizer has started waits alone.
+ *
+ * A context a scope creates has more to clean up than its removal: its settings, its certificate proxy, and its
+ * download folder, which go after the removal. They are added to a scope of the context's own (`holdContext`), which
+ * one finalizer of the creator's scope closes, so they keep their order and their waits however the wait for the whole
+ * is handed on. The removal, or the close of a page it left open, says when it has given up.
  */
 import * as Deferred from "effect/Deferred"
 import * as Duration from "effect/Duration"
@@ -54,8 +59,9 @@ export interface Ownership {
     options: Adapter.ClosePage
   ) => Effect.Effect<Fiber.Fiber<void, Adapter.AdapterError>>
   /**
-   * Readies `scope` to release pages; to run before its first page's release is added to it, which every page's
-   * owner gets through `UserContext.newPage` or a transfer. A popup's owner is its opener's.
+   * Readies `scope` to release pages and remove contexts; to run before the first of either is added to it, which every
+   * page's owner gets through `UserContext.newPage` or a transfer, and a context's through `holdContext`. A popup's
+   * owner is its opener's.
    */
   readonly closesIn: (scope: Scope.Scope) => Effect.Effect<void>
   /**
@@ -65,10 +71,19 @@ export interface Ownership {
    */
   readonly release: (page: Model.PageEntry, by?: Scope.Scope) => Effect.Effect<void>
   /**
-   * Removes a context its creator's scope released, unless it already ended, and waits for its end, which follows
-   * its pages', under the default budget.
+   * A scope for the finalizers of a context `scope` creates, which `scope` closes with its own exit, in its place
+   * among `scope`'s finalizers. `scope` waits for it, or, once a release or a removal of `scope`'s has given up,
+   * waits for it with the others at the end. `gaveUp` is for the context's removal to call.
    */
-  readonly remove: (context: Model.ContextEntry) => Effect.Effect<void>
+  readonly holdContext: (
+    scope: Scope.Scope
+  ) => Effect.Effect<{ readonly scope: Scope.Closeable; readonly gaveUp: () => void }>
+  /**
+   * Removes a context its creator's scope released, unless it already ended, and waits for its end, which follows
+   * its pages', under the default budget. Calls `gaveUp` once the removal, or the close of a page it left open, stops
+   * with its target still open for want of an answer.
+   */
+  readonly remove: (context: Model.ContextEntry, gaveUp?: () => void) => Effect.Effect<void>
   /**
    * Says that `scope` removes the context when it closes, if `removes` still says so then, and so the pages it
    * releases in that context needn't be closed one by one: the removal ends them, and the browser closes them
@@ -92,13 +107,13 @@ export interface Ownership {
   ) => Effect.Effect<boolean, E, R>
 }
 
-/** What the page releases of one closing scope share. */
+/** What the page releases and context removals of one closing scope share. */
 interface Releases {
-  /** Whether one of them stopped with its page still open for want of an answer. */
+  /** Whether one of them stopped with its target still open for want of an answer. */
   gaveUp: boolean
-  /** Whether the finalizer that waits for those handed on has started: a release from then on waits alone. */
+  /** Whether the finalizer that waits for those handed on has started: one from then on waits alone. */
   waiting: boolean
-  readonly handedOn: Array<Effect.Effect<boolean>>
+  readonly handedOn: Array<Effect.Effect<unknown>>
 }
 
 /** How a wait's warnings name its target and what the browser was asked to do to it. */
@@ -232,6 +247,28 @@ export const make = Effect.fnUntraced(function*() {
   /** Closes a page and waits for its end, under the default budget. */
   const closing = (adapter: Adapter.AdapterConnection, page: Model.PageEntry) =>
     Effect.flatMap(sendClose(adapter, page), (sent) => awaitPage(sent, page))
+  /** What `scope`'s releases and removals share, adding the finalizer that waits for those handed on, once. */
+  const sharedIn = (scope: Scope.Scope): Effect.Effect<Releases> =>
+    Effect.suspend(() => {
+      const known = releases.get(scope)
+      if (known !== undefined) return Effect.succeed(known)
+      const shared: Releases = { gaveUp: false, waiting: false, handedOn: [] }
+      releases.set(scope, shared)
+      return Effect.as(
+        Scope.addFinalizer(
+          scope,
+          Effect.suspend(() => {
+            shared.waiting = true
+            // Every one is waited for, whichever of them fails
+            return Effect.flatMap(
+              Effect.forEach(shared.handedOn, Effect.exit, { concurrency: "unbounded" }),
+              Exit.asVoidAll
+            )
+          })
+        ),
+        shared
+      )
+    })
   const connected = yield* Deferred.make<Adapter.AdapterConnection>()
   let handoffClaims: BoundedAdapter.Bounded["claims"]
   const isClosing = (page: Model.PageEntry): boolean => {
@@ -269,19 +306,35 @@ export const make = Effect.fnUntraced(function*() {
         Deferred.await(connected),
         (adapter) => Effect.forkIn(adapter.closePage(page, options), modelScope)
       ),
-    closesIn: (scope) =>
-      Effect.suspend(() => {
-        if (releases.has(scope)) return Effect.void
-        const shared: Releases = { gaveUp: false, waiting: false, handedOn: [] }
-        releases.set(scope, shared)
-        return Scope.addFinalizer(
-          scope,
-          Effect.suspend(() => {
-            shared.waiting = true
-            return Effect.all(shared.handedOn, { concurrency: "unbounded", discard: true })
-          })
-        )
-      }),
+    closesIn: (scope) => Effect.asVoid(sharedIn(scope)),
+    holdContext: Effect.fnUntraced(function*(scope: Scope.Scope) {
+      // Before anything of the context's, so the wait for those handed on runs after it
+      const shared = yield* sharedIn(scope)
+      const held = yield* Scope.fork(scope)
+      // Done once the context's scope has closed, or its removal has given up
+      const moved = yield* Deferred.make<void>()
+      // Added after the fork, so it runs before the fork's own finalizer, which then finds the scope closed
+      yield* Scope.addFinalizerExit(
+        scope,
+        Effect.fnUntraced(function*(exit) {
+          // In a fiber of its own, which carries on with what follows the removal once its wait is handed on
+          const closing = yield* Scope.close(held, exit).pipe(
+            Effect.ensuring(Deferred.succeed(moved, undefined)),
+            Effect.forkDetach({ startImmediately: true, uninterruptible: true })
+          )
+          if (!shared.gaveUp) yield* Deferred.await(moved)
+          if (shared.gaveUp && !shared.waiting) shared.handedOn.push(Fiber.join(closing))
+          else yield* Fiber.join(closing)
+        })
+      )
+      return {
+        scope: held,
+        gaveUp: () => {
+          shared.gaveUp = true
+          Deferred.doneUnsafe(moved, Effect.void)
+        }
+      }
+    }),
     release: Effect.fnUntraced(
       function*(page: Model.PageEntry, by?: Scope.Scope) {
         const state = yield* page.state.get
@@ -318,11 +371,11 @@ export const make = Effect.fnUntraced(function*() {
       Operation.detached
     ),
     remove: Effect.fnUntraced(
-      function*(context: Model.ContextEntry) {
+      function*(context: Model.ContextEntry, gaveUp: () => void = () => {}) {
         if (Option.isSome(yield* Deferred.poll(context.closed))) return
         const adapter = yield* Deferred.await(connected)
         const sent = yield* Effect.forkIn(adapter.removeUserContext(context.id), modelScope)
-        yield* awaitEnd(sent, context.closed, {
+        const unheard = yield* awaitEnd(sent, context.closed, {
           target: `Context ${context.id}`,
           annotation: ["browser.context.id", context.id],
           doing: "is still being removed",
@@ -340,6 +393,7 @@ export const make = Effect.fnUntraced(function*() {
               : `its pages ${listed(open)} haven't ended`
           }
         })
+        if (unheard) gaveUp()
         // The removal didn't end the context: its pages, left for it to close, are closed as ever, all at once so that
         // a browser that answers nothing holds this for one budget, not one per page
         if (Option.isNone(yield* Deferred.poll(context.closed))) {
@@ -348,7 +402,12 @@ export const make = Effect.fnUntraced(function*() {
             (page) =>
               Effect.flatMap(
                 page.state.get,
-                (state) => state.status._tag === "Closed" ? Effect.void : closing(adapter, page)
+                (state) =>
+                  state.status._tag === "Closed"
+                    ? Effect.void
+                    : Effect.map(closing(adapter, page), (unheard) => {
+                      if (unheard) gaveUp()
+                    })
               ),
             { concurrency: "unbounded", discard: true }
           )
