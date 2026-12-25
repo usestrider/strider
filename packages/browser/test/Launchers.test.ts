@@ -390,15 +390,23 @@ describe("A launch's handshake", () => {
       Protocol.withCommandTimeout("5 millis")
     )
 
+  // Without `Launch.bound`, whose timer can end the launch before the handshake goes on past the ignored command
   it.live("CDP: names the unanswered context lookup even though a refused lookup is optional", () =>
     Effect.gen(function*() {
       const method = "Target.getBrowserContexts"
       const browser = yield* scriptedBrowser({ results: cdpResults, delay: 0, unanswered: method })
-      const exit = yield* launching("300 millis")(CdpAdapter.connect(browser.transport, {
+      const exit = yield* CdpAdapter.connect(browser.transport, {
         ownership: "launched",
         sink: () => Effect.void
-      })).pipe(Effect.scoped, Effect.exit)
+      }).pipe(
+        Operation.named("Browser.launch"),
+        Deadline.within("300 millis"),
+        Protocol.withCommandTimeout("5 millis"),
+        Effect.scoped,
+        Effect.exit
+      )
       assertUnanswered(exit, method)
+      assert.strictEqual(browser.sent.at(-1), method, browser.sent.join(" "))
     }))
 
   for (const backend of backends) {
@@ -3924,13 +3932,20 @@ describe("WebKit launcher", () => {
         assertUnanswered(result.exit, "Automation.createBrowsingContext")
       }))
 
+    // Without `Launch.bound`, whose timer can end the launch before it goes on past the ignored command
     it.effect("times out when hiding the anchor uses up the launch deadline", () =>
       Effect.gen(function*() {
         const result = yield* scriptedLaunch(
           () => ({ held: true, completeHandshake: true, unanswered: "hide" }),
           undefined,
           "5 seconds",
-          asLaunch("300 millis")
+          (start) =>
+            start.pipe(
+              Operation.named("Browser.launch"),
+              Deadline.within("300 millis"),
+              Protocol.withCommandTimeout("5 millis"),
+              Effect.catchTag("InvalidInput", Effect.die)
+            )
         )
         assertUnanswered(result.exit, "Automation.hideWindowOfBrowsingContext")
       }))
