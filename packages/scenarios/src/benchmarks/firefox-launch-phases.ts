@@ -6,6 +6,7 @@
 import { execFileSync, fork } from "node:child_process"
 import { createHash } from "node:crypto"
 import * as fs from "node:fs"
+import * as os from "node:os"
 import * as path from "node:path"
 import { start } from "../site.ts"
 import { tCritical } from "./paired.ts"
@@ -33,40 +34,23 @@ export type Arm = typeof arms[number] | keyof typeof extraArms
 
 interface ExtraArm {
   readonly prefs?: Readonly<Record<string, string | boolean>>
-  readonly env?: Readonly<Record<string, string>>
+  readonly userDataDir?: string
 }
 
-/** Temporary: the head checkout launched with more preferences or environment, one arm per group of work */
-const provider = (id: string) => JSON.stringify({ id, enabled: false })
-const issue = { "browser.newtabpage.enabled": false, "app.normandy.enabled": false }
-const nimbus = {
-  "nimbus.telemetry.targetingContextEnabled": false,
-  "nimbus.validation.enabled": false,
-  "nimbus.rollouts.enabled": false,
-  "app.shield.optoutstudies.enabled": false,
+/** Temporary: the head checkout launched with more preferences, or on one profile directory kept for every round */
+const targeting = { "nimbus.telemetry.targetingContextEnabled": false }
+const validation = { ...targeting, "nimbus.validation.enabled": false }
+const datastore = {
+  ...validation,
   "nimbus.profilesdatastoreservice.enabled": false,
   "nimbus.profilesdatastoreservice.read.enabled": false,
   "nimbus.profilesdatastoreservice.sync.enabled": false
 }
-const messaging = Object.fromEntries(
-  ["message-groups", "onboarding", "cfr", "messaging-experiments"].map((
-    id
-  ) => [`browser.newtabpage.activity-stream.asrouter.providers.${id}`, provider(id)])
-)
-const ai = {
-  "browser.ml.chat.enabled": false,
-  "browser.ml.linkPreview.enabled": false,
-  "browser.tabs.groups.smart.enabled": false
-}
-const serp = { "browser.search.serpEventTelemetryCategorization.enabled": false }
 const extraArms = {
-  issue: { prefs: issue },
-  nimbus: { prefs: nimbus },
-  messaging: { prefs: messaging },
-  ai: { prefs: ai },
-  serp: { prefs: serp },
-  all: { prefs: { ...issue, ...nimbus, ...messaging, ...ai, ...serp } },
-  "remote-devtools": { env: { MOZ_REMOTE_SETTINGS_DEVTOOLS: "1" } }
+  targeting: { prefs: targeting },
+  validation: { prefs: validation },
+  datastore: { prefs: datastore },
+  reused: { userDataDir: fs.mkdtempSync(path.join(os.tmpdir(), "reused-profile-")) }
 } satisfies Record<string, ExtraArm>
 
 export interface Sample {
@@ -309,8 +293,7 @@ export const firefoxLaunchPhases = async (options: {
     if (arm !== "playwright") fs.writeFileSync(file, fs.readFileSync(path.join(import.meta.dirname, workerFile)))
     const log = fs.openSync(path.join(output, `${arm}.log`), "w")
     const library = arm === "playwright" ? "playwright" : "strider"
-    const child = fork(file, [library, site.origin, executables[arm]!, JSON.stringify(extra?.prefs ?? {})], {
-      env: { ...process.env, ...extra?.env },
+    const child = fork(file, [library, site.origin, executables[arm]!, JSON.stringify(extra ?? {})], {
       cwd: root,
       stdio: ["ignore", log, log, "ipc"]
     })
