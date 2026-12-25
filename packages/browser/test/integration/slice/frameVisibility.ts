@@ -943,4 +943,78 @@ export const frameVisibility = <R>(
       assert.isTrue(yield* input.isEnabled)
       assert.strictEqual(yield* input.readValue, "")
     }).pipe(Effect.scoped))
+
+  it.effect("rechecks the iframe when a focus handler delays applying a fill until a modal opens", () =>
+    Effect.gen(function*() {
+      const { origin } = yield* site
+      const page = yield* newPage
+      const field = `<input type="date"><script>
+        const input = document.querySelector("input")
+        input.addEventListener("focus", () => {
+          input.disabled = true
+          setTimeout(() => {
+            parent.document.querySelector("dialog").showModal()
+            input.disabled = false
+          }, 100)
+        }, { once: true })
+      </script>`
+      yield* page.goto(fixtureUrl(origin, `<iframe src="${fixtureUrl(origin, field)}"></iframe><dialog>Pay</dialog>`), {
+        waitUntil: "load"
+      })
+      const input = page.frame(page.locator("iframe")).locator("input")
+      const result = yield* input.fill("2026-12-25").pipe(Deadline.within("2 seconds"), Effect.result)
+      assert.isTrue(yield* page.locator("dialog").isVisible)
+      assert.isTrue(yield* input.isEnabled)
+      assert.strictEqual(yield* input.readValue, "")
+      assert(result._tag === "Failure")
+      assert.strictEqual(lastReason(result.failure)._tag, "BlockedByModal", String(result.failure))
+    }).pipe(Effect.scoped))
+
+  it.effect("does not blame a different inert iframe for a missed click", () =>
+    Effect.gen(function*() {
+      const { origin } = yield* site
+      const page = yield* newPage
+      yield* page.goto(
+        fixtureUrl(
+          origin,
+          `<iframe id="f" src="${fixtureUrl(origin, counter("Add"))}"></iframe>
+        <iframe id="other" inert src="${fixtureUrl(origin, "<p>No button</p>")}"></iframe>
+        <div style="position:fixed;inset:0">Cover</div>`
+        ),
+        { waitUntil: "load" }
+      )
+      const locator = page.locator("#f")
+      assert(locator instanceof LocatorImpl)
+      const adapter = locator.owner.runtime.model.adapter
+      const evaluate = adapter.evaluate
+      let changed = false
+      const evaluateAndSwap: typeof evaluate = (realm, call) => {
+        const argument = call.arguments[0]
+        const request = call.functionDeclaration === Engine.run && argument?._tag === "Value" &&
+            argument.value.type === "string"
+          ? JSON.parse(argument.value.value) as Engine.Request
+          : undefined
+        if (changed || request?.op !== "frame" || request.point === null) return evaluate(realm, call)
+        changed = true
+        return evaluate(realm, {
+          ...call,
+          functionDeclaration: `function(request) {
+            const answer = (${Engine.run})(request);
+            document.querySelector("#f").id = "original";
+            document.querySelector("#other").id = "f";
+            return answer;
+          }`
+        })
+      }
+      yield* Effect.acquireRelease(
+        Effect.sync(() => Object.assign(adapter, { evaluate: evaluateAndSwap })),
+        () => Effect.sync(() => Object.assign(adapter, { evaluate }))
+      )
+      const error = yield* page.frame(locator).locator("button").click().pipe(Deadline.within("1 second"), Effect.flip)
+      assert(changed)
+      assert(Deadline.isTimeout(error), String(error))
+      const tags = error.history.map((entry) => (entry.value as { _tag: string })._tag)
+      assert.include(tags, "NoMatch", JSON.stringify(error.history))
+      assert.notInclude(tags, "Inert", JSON.stringify(error.history))
+    }).pipe(Effect.scoped))
 }
