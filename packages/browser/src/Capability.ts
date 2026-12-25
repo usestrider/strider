@@ -308,8 +308,10 @@ export const Screencast: Capability<ScreencastControl> = make("Screencast")
  * for a started writer to finish, for up to `Deadline.DefaultBudget` (30 seconds unless set) on the browser
  * clock, as read when the capability is acquired: wrap the acquisition in `Deadline.withDefaultBudget` to give a
  * slow encoder longer. On Chromium and WebKit, a recording closed before its first image, as of a static page,
- * still writes a file: it takes the page's picture within the same budget, shown from start to stop. It fails with
- * `BackendFailure` when none arrives in time or the page closed first, and a capture that fails keeps its error.
+ * still writes a file: it takes the page's picture within the same budget, shown from start to stop. On Chromium that
+ * picture is a screenshot, preferred to a screencast frame that arrives while it is taken, which can show the page
+ * before it painted and is used only if there is no screenshot. It fails with `BackendFailure` when no picture
+ * arrives in time or the page closed first, and a capture that fails with none keeps its error.
  * Firefox finishes its file itself when the recording stops: when its scope closes, its page closes, or Strider
  * closes the browser, whichever comes first. Firefox leaves the file's duration at zero, so Strider writes it in
  * then; the file has no seek index. A Firefox recording that stopped before its first frame fails with

@@ -28,7 +28,8 @@ export interface Source {
   readonly ended: Effect.Effect<void, Adapter.AdapterError>
   /**
    * A picture of the page now, for a recording that ends before `frames` sent one, or `undefined` when the source
-   * has ended; without it, `frames` is awaited.
+   * has ended. It is then the recording's only picture: a frame from `frames` that arrives while it is being taken
+   * can be an older one, and is written only if there is no still. Without it, `frames` is awaited.
    */
   readonly still?: Effect.Effect<VideoWriter.Frame | undefined, Adapter.AdapterError> | undefined
 }
@@ -71,16 +72,31 @@ export const record = Effect.fnUntraced(function*(
       stopping = true
       stopped = clock.now()
     }
+    useSpare()
     Deferred.doneUnsafe(first, Effect.succeed(undefined))
     Deferred.doneUnsafe(ended, Effect.void)
   })
   let latest: VideoWriter.Frame | undefined
-  const deliver = Effect.fnUntraced(function*(delivery: Delivery) {
-    const accepted = Deferred.makeUnsafe<void>()
-    const at = Math.max(latest?.at ?? 0, delivery.frame.at - started)
+  /** Whether the recording stopped with no frame and its source's still is to be its picture. */
+  let awaitingStill = false
+  /** The newest frame received since then, written only if there is no still. */
+  let spare: VideoWriter.Frame | undefined
+  const timed = (frame: VideoWriter.Frame): VideoWriter.Frame => {
+    const at = Math.max(latest?.at ?? 0, frame.at - started)
     // An image obtained after the recording stopped, while waiting for its first, shows the page at stop: the
     // capture's latency is not recording time.
-    latest = { ...delivery.frame, at: stopping ? Math.min(at, stopped - started) : at }
+    return { ...frame, at: stopping ? Math.min(at, stopped - started) : at }
+  }
+  // Without a still, the spare frame is the first picture, ahead of whatever the caller would settle `first` with.
+  const useSpare = () => {
+    if (spare === undefined || latest !== undefined || Deferred.isDoneUnsafe(first)) return
+    latest = timed(spare)
+    Queue.offerUnsafe(input, { frame: latest, accept: Effect.void })
+    Deferred.doneUnsafe(first, Effect.succeed(spare))
+  }
+  const deliver = Effect.fnUntraced(function*(delivery: Delivery) {
+    const accepted = Deferred.makeUnsafe<void>()
+    latest = timed(delivery.frame)
     yield* Queue.offer(input, {
       frame: latest,
       accept: delivery.take.pipe(Effect.andThen(Deferred.succeed(accepted, undefined)), Effect.asVoid)
@@ -89,7 +105,14 @@ export const record = Effect.fnUntraced(function*(
     yield* Deferred.await(accepted)
   })
   yield* frames.pipe(
-    Stream.runForEach(deliver),
+    // Once the still is awaited, a frame is taken at once, so it holds up no other consumer of the source.
+    Stream.runForEach((delivery) =>
+      Effect.suspend(() => {
+        if (!awaitingStill) return deliver(delivery)
+        spare = delivery.frame
+        return delivery.take
+      })
+    ),
     Effect.catch((error) =>
       Effect.sync(() => {
         Deferred.doneUnsafe(first, Effect.fail(error))
@@ -182,24 +205,33 @@ export const record = Effect.fnUntraced(function*(
   )
   // A recording that ends before its first image while its source is still live gets one before it gives up: a
   // static page paints none on its own, and a capture already in flight completes. The source's still, where it has
-  // one, is taken now, and the wait is bounded by the finish budget. Only a source that ended has no picture to give.
+  // one, is taken now and is the picture: it draws the page, while a frame arriving meanwhile can be a copy of what
+  // was on screen before the page painted. The wait is bounded by the finish budget, and such a frame is used only
+  // when there's no still.
   const firstImage = Effect.suspend(() => {
     if (stopping) return Effect.void
     stopping = true
     stopped = clock.now()
     return Effect.gen(function*() {
       if (still !== undefined && latest === undefined) {
+        awaitingStill = true
         yield* still.pipe(
           Effect.flatMap((frame) =>
-            Effect.suspend(() =>
-              frame === undefined
-                ? Effect.sync(() => Deferred.doneUnsafe(first, Effect.succeed(undefined)))
-                : latest === undefined
-                ? deliver({ frame, take: Effect.void })
-                : Effect.void
-            )
+            Effect.suspend(() => {
+              if (frame === undefined) {
+                useSpare()
+                Deferred.doneUnsafe(first, Effect.succeed(undefined))
+                return Effect.void
+              }
+              return latest === undefined ? deliver({ frame, take: Effect.void }) : Effect.void
+            })
           ),
-          Effect.catch((error) => Effect.sync(() => Deferred.doneUnsafe(first, Effect.fail(error)))),
+          Effect.catch((error) =>
+            Effect.sync(() => {
+              useSpare()
+              Deferred.doneUnsafe(first, Effect.fail(error))
+            })
+          ),
           Operation.detached,
           Effect.forkIn(sourceScope)
         )
@@ -208,7 +240,8 @@ export const record = Effect.fnUntraced(function*(
         Effect.ignore,
         Effect.raceFirst(
           clock.sleep(Duration.toMillis(finishBudget)).pipe(
-            Effect.andThen(Effect.sync(() =>
+            Effect.andThen(Effect.sync(() => {
+              useSpare()
               Deferred.doneUnsafe(
                 first,
                 Effect.fail(
@@ -219,7 +252,7 @@ export const record = Effect.fnUntraced(function*(
                   )
                 )
               )
-            ))
+            }))
           )
         )
       )
