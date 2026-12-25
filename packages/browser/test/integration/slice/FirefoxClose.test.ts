@@ -46,10 +46,13 @@ const observed = (options?: { readonly userDataDir?: string }) => {
     )
   ).pipe(Layer.provide(NodeSocket.layerWebSocketConstructor))
   const spawner = Layer.effect(ChildProcessSpawner.ChildProcessSpawner)(
-    Effect.map(ChildProcessSpawner.ChildProcessSpawner, (real) =>
-      ChildProcessSpawner.make((command) =>
-        Effect.tap(real.spawn(command), (handle) => Effect.sync(() => processes.push(handle)))
-      ))
+    Effect.map(
+      ChildProcessSpawner.ChildProcessSpawner,
+      (real) =>
+        ChildProcessSpawner.make((command) =>
+          Effect.tap(real.spawn(command), (handle) => Effect.sync(() => processes.push(handle)))
+        )
+    )
   ).pipe(Layer.provideMerge(NodeServices.layer))
   const layer = Firefox.layer({ executablePath: firefox.executable, ...options }).pipe(
     Layer.provide(Layer.mergeAll(spawner, sockets))
@@ -68,14 +71,18 @@ const reasonOf = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
   Effect.map(Effect.flip(effect), (error) => (error as Target.TargetGone).reason)
 
 describe("Closing a launched Firefox's layer", () => {
-  it.live("signals a Firefox on a temporary profile, sending neither browser.close nor session.end", () =>
-    Effect.gen(function*() {
-      const { exit, layer, sent } = observed()
-      yield* Browser.newPage().pipe(Effect.scoped, Effect.provide(layer))
-      assert.notInclude(sent, "browser.close")
-      assert.notInclude(sent, "session.end")
-      assert.include(yield* exit, "SIGTERM")
-    }), timeout)
+  it.live(
+    "signals a Firefox on a temporary profile, sending neither browser.close nor session.end",
+    () =>
+      Effect.gen(function*() {
+        const { exit, layer, sent } = observed()
+        yield* Browser.newPage().pipe(Effect.scoped, Effect.provide(layer))
+        assert.notInclude(sent, "browser.close")
+        assert.notInclude(sent, "session.end")
+        assert.include(yield* exit, "SIGTERM")
+      }),
+    timeout
+  )
 
   it.live("asks a Firefox on a kept profile to quit, and waits for it to exit by itself", () =>
     Effect.gen(function*() {

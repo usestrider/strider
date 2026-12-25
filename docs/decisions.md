@@ -1731,16 +1731,19 @@ would have dropped that page's early events.
 
 ## Owned Chromium and Firefox attempt graceful close before termination
 
-A successfully connected, owned Chromium or Firefox launch sends its protocol's close command (CDP's Browser.close,
-BiDi's browser.close, before session.end, which it ends itself) while the protocol client is alive and waits for
-actual process exit for up to five seconds on the browser clock, independently of the caller's deadline. Both
-adapters share the one finalizer. The wait is on the exit, not the reply: Firefox 158.0 answers browser.close
-before it writes the profile's cookies and localStorage. The existing signal termination and five-second force-kill
-fallback follow, so a hung process can take roughly ten seconds plus process-group cleanup. This best effort helps
-preserve recent supplied-profile storage without promising durability on crashes or forced termination. Signal-only
-teardown was rejected because the reproduced normal shutdown lost a recent write on both browsers; an unbounded
-wait could hang scope closure, and a caller-configurable budget would add public configuration for a bounded
-internal cleanup policy. Attached browsers and failed connections retain their existing release behavior.
+A successfully connected, owned Chromium launch, or Firefox launch on a `userDataDir`, sends its protocol's close
+command (CDP's Browser.close, BiDi's browser.close, before session.end, which it ends itself) while the protocol
+client is alive and waits for actual process exit for up to five seconds on the browser clock, independently of the
+caller's deadline. Both adapters share the one finalizer. The wait is on the exit, not the reply: Firefox 158.0
+answers browser.close before it writes the profile's cookies and localStorage. The existing signal termination and
+five-second force-kill fallback follow, so a hung process can take roughly ten seconds plus process-group cleanup.
+This best effort helps preserve recent supplied-profile storage without promising durability on crashes or forced
+termination. A Firefox on a temporary profile is signaled in place of being asked, under the same five seconds: the
+profile is deleted once it exits, so quitting saves nothing, and takes about 300 ms longer than the signal does;
+`browser.close` still asks it, for a program that wants its shutdown. Signal-only teardown of every profile was
+rejected because the reproduced normal shutdown lost a recent write on both browsers; an unbounded wait could hang
+scope closure, and a caller-configurable budget would add public configuration for a bounded internal cleanup policy.
+Attached browsers and failed connections retain their existing release behavior.
 
 On Linux, Chromium's crash handler, which runs outside the browser's process group, can deadlock with a renderer that
 exits while the handler attaches to it, and signals to the group end neither. When a cleanly exited browser's group

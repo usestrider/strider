@@ -219,4 +219,29 @@ describe("Firefox video file", () => {
       }).pipe(Effect.scoped),
     60_000
   )
+
+  it.live(
+    "leaves a whole file of a recording running as the layer closes",
+    () =>
+      Effect.gen(function*() {
+        const target = path.join(yield* directory, "layer-closed.webm")
+        const layerScope = yield* Scope.make()
+        // The recording's scope is the case's, which outlives the layer's
+        const own = yield* Effect.scope
+        const context = yield* Layer.buildWithScope(launched, layerScope)
+        const recording = yield* Effect.gen(function*() {
+          const page = yield* Browser.newPage()
+          yield* page.goto(drawing, { waitUntil: "load" })
+          const recording = yield* page.capability(Capability.Video, { path: target })
+          yield* Effect.sleep("800 millis")
+          return recording
+        }).pipe(Effect.provide(context), Scope.provide(own))
+        yield* Scope.close(layerScope, Exit.void)
+        const read = probe(yield* recording.file)
+        assert.isUndefined(read.unreadable, `the file handed back is unreadable: ${read.unreadable}`)
+        assert.isAtLeast(read.streams?.length ?? 0, 1, "the file handed back has no video stream")
+        assert.isAbove(Number(read.format?.duration ?? 0), 0)
+      }).pipe(Effect.scoped),
+    60_000
+  )
 })
