@@ -94,6 +94,29 @@ describe("SharedContext", () => {
       assert.notStrictEqual(yield* shared.current, original)
     }).pipe(Effect.scoped, Effect.provide(SharedContext.layer(Browser.layerTest("")))))
 
+  it.effect("reports a failed cleanup that leaves a page open when the case skips", () =>
+    Effect.gen(function*() {
+      const shared = yield* SharedContext.Shared
+      const original = yield* shared.current
+      const { context, result } = skippable()
+
+      const exit = yield* Effect.exit(guarded("skipped with failed cleanup", (context) =>
+        Effect.gen(function*() {
+          const current = yield* SharedContext.current
+          yield* current.newPage.pipe(Scope.provide(shared.owner))
+          yield* Effect.addFinalizer(() => Effect.die(new Error("page cleanup failed")))
+          context.skip()
+        }), context))
+
+      assert.notStrictEqual(yield* shared.current, original)
+      assert.isTrue(Exit.isFailure(exit))
+      if (Exit.isFailure(exit)) {
+        assert.include(Cause.pretty(exit.cause), "page cleanup failed")
+        assert.isFalse(result.pending)
+        assert.include(String(Cause.squash(exit.cause)), "page cleanup failed")
+      }
+    }).pipe(Effect.scoped, Effect.provide(SharedContext.layer(Browser.layerTest("")))))
+
   it.effect(
     "replaces the shared context and clears notes and committed origins when a case is interrupted during finalization",
     () =>
