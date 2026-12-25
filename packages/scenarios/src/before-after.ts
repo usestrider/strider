@@ -100,14 +100,12 @@ export const beforeAfter = (runs: {
       if (after === undefined) statuses.push("baseline only")
       if (a !== undefined && a.ratio > behind) statuses.push(a.low > behind ? "behind" : "inconclusive")
       const moved = change(a, b)
-      if (grew(a, b)) {
-        statuses.push(
-          swappedMain === undefined || swappedBaseline === undefined
-            ? "higher, one order only"
-            : grew(interval(nowAgain!.get(name)), interval(thenAgain!.get(name)))
-            ? "regressed"
-            : "not confirmed swapped"
-        )
+      if (swappedMain === undefined || swappedBaseline === undefined) {
+        if (grew(a, b)) statuses.push("higher, not run swapped")
+      } else {
+        const orders = [grew(a, b), grew(interval(nowAgain!.get(name)), interval(thenAgain!.get(name)))]
+        if (orders.every(Boolean)) statuses.push("regressed")
+        else if (orders.some(Boolean)) statuses.push("higher in one order only")
       }
       const drift = before === undefined || after === undefined || before.outcome.playwright === undefined
         ? "–"
@@ -131,7 +129,7 @@ export const beforeAfter = (runs: {
       commits(runs.main)
     }, each running its own harness. For each browser both ran on one hosted runner, the baseline first. A gap is the geometric mean of the paired Strider / Playwright ratios, minus one, with its two-sided 95% Student t interval. Change is main's Strider / Playwright ratio over the baseline's, minus one, with Welch's 95% interval on the logs of the paired ratios. Drift is Playwright's own time on main over its time at the baseline, p50 / p90.`,
     "",
-    `**behind**: the interval on main lies wholly above +10%. **inconclusive**: only its middle does, so it isn't a pass. **regressed**: the change's interval lies wholly above zero, also with the two commits run in the opposite order; **not confirmed swapped** and **higher, one order only** are not regressions.`,
+    `**behind**: the interval on main lies wholly above +10%. **inconclusive**: only its middle does, so it isn't a pass. **regressed**: the change's interval lies wholly above zero, also with the two commits run in the opposite order; **higher in one order only** and **higher, not run swapped** mark a rise that is not confirmed as a regression.`,
     "",
     ...(runs.swapped === undefined || runs.swapped.length === 0 ? [] : [
       `Run a second time in the opposite order: ${[...new Set(runs.swapped.map(engine))].join(", ")}.`,

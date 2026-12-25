@@ -30,14 +30,14 @@ Times are milliseconds; each cell is **p50 / p90**. Gaps use `(Strider / Playwri
 
 - All inputs ran on GitHub-hosted runners through the benchmarks workflow, 20 repetitions, one job per browser and order. With fca7e7c1's harness first: Chromium https://github.com/usestrider/strider/actions/runs/51749082137, Firefox https://github.com/usestrider/strider/actions/runs/51749103764. With 21e345cf's first: Chromium https://github.com/usestrider/strider/actions/runs/51769350707, Firefox https://github.com/usestrider/strider/actions/runs/51761091930. The workflow keeps their artifacts for 30 days. Gaps in the tables are from the runs with fca7e7c1 first.
 - Firefox launch regressed: its gap to Playwright grew in both orders. With fca7e7c1 first it went from +47.2% [+43.3%, +51.3%] to +70.4% [+65.1%, +75.8%], a change of +15.8% [+11.2%, +20.5%]; with 21e345cf first, from +37.8% [+28.0%, +48.4%] to +54.8% [+46.0%, +64.1%], a change of +12.3% [+2.6%, +22.9%]. Playwright's own p50 launch was 1180 ms in the first job and 1593 ms in the second.
-- Chromium's navigation scenario changed by +5.0% [+0.6%, +9.6%] with fca7e7c1 first and +3.8% [-0.2%, +8.0%] with 21e345cf first, so it is not a regression. Its HAR scenario changed by +2.3% [-1.9%, +6.7%] and +5.0% [+0.6%, +9.5%]: higher in one order only. With 21e345cf first, Chromium's launch gap on 21e345cf was +18.5% [+0.1%, +40.2%], inconclusive, against +7.7% [+5.2%, +10.2%] in the other job.
+- Chromium's navigation scenario changed by +5.0% [+0.6%, +9.6%] with fca7e7c1 first and +3.8% [-0.2%, +8.0%] with 21e345cf first, so it is not confirmed as a regression. Its HAR scenario changed by +2.3% [-1.9%, +6.7%] and +5.0% [+0.6%, +9.5%]: higher in one order only, so not confirmed as a regression either. With 21e345cf first, Chromium's launch gap on 21e345cf was +18.5% [+0.1%, +40.2%], inconclusive, against +7.7% [+5.2%, +10.2%] in the other job.
 - On Firefox, Strider logged one rejected route decision during the SauceDemo scenario: network.provideResponse for checkmark-VLWQafip.png answered that the blocked request was not found. The request had already ended when the route's answer arrived, and every attempt passed.
 
 ## Before and after
 
 Baseline `fca7e7c1` against main `21e345cf`, each running its own harness. For each browser both ran on one hosted runner, the baseline first. A gap is the geometric mean of the paired Strider / Playwright ratios, minus one, with its two-sided 95% Student t interval. Change is main's Strider / Playwright ratio over the baseline's, minus one, with Welch's 95% interval on the logs of the paired ratios. Drift is Playwright's own time on main over its time at the baseline, p50 / p90.
 
-**behind**: the interval on main lies wholly above +10%. **inconclusive**: only its middle does, so it isn't a pass. **regressed**: the change's interval lies wholly above zero, also with the two commits run in the opposite order; **not confirmed swapped** and **higher, one order only** are not regressions.
+**behind**: the interval on main lies wholly above +10%. **inconclusive**: only its middle does, so it isn't a pass. **regressed**: the change's interval lies wholly above zero, also with the two commits run in the opposite order; **higher in one order only** and **higher, not run swapped** mark a rise that is not confirmed as a regression.
 
 Run a second time in the opposite order: chromium, firefox.
 
@@ -55,8 +55,8 @@ Run a second time in the opposite order: chromium, firefox.
 | chromium | A route that blocks analytics | +5.1% [+2.1%, +8.1%] | +1.7% [-2.3%, +5.9%] | -3.2% [-7.7%, +1.5%] | -2.1% / -1.6% | – |
 | chromium | A file upload, from bytes | +26.0% [+20.0%, +32.3%] | +7.0% [+4.1%, +10.0%] | -15.1% [-19.6%, -10.4%] | -1.2% / -5.5% | – |
 | chromium | A response's body, from a click | +6.0% [+3.1%, +9.0%] | +6.0% [+2.1%, +10.1%] | -0.0% [-4.4%, +4.6%] | -5.8% / -2.2% | – |
-| chromium | Waiting for the navigation a click causes | +0.8% [-2.1%, +3.7%] | +5.8% [+2.3%, +9.5%] | +5.0% [+0.6%, +9.6%] | -6.2% / -10.9% | not confirmed swapped |
-| chromium | A HAR recorded, then replayed | +8.4% [+6.3%, +10.6%] | +10.9% [+6.8%, +15.2%] | +2.3% [-1.9%, +6.7%] | -4.7% / -6.1% | inconclusive |
+| chromium | Waiting for the navigation a click causes | +0.8% [-2.1%, +3.7%] | +5.8% [+2.3%, +9.5%] | +5.0% [+0.6%, +9.6%] | -6.2% / -10.9% | higher in one order only |
+| chromium | A HAR recorded, then replayed | +8.4% [+6.3%, +10.6%] | +10.9% [+6.8%, +15.2%] | +2.3% [-1.9%, +6.7%] | -4.7% / -6.1% | inconclusive; higher in one order only |
 | chromium | The Internet's login † | +1.8% [-1.6%, +5.3%] | -6.1% [-12.6%, +0.8%] | -7.8% [-14.7%, -0.3%] | -3.8% / +17.4% | – |
 | chromium | The Internet's dynamic controls † | -5.8% [-6.5%, -5.0%] | -7.5% [-8.3%, -6.8%] | -1.9% [-2.9%, -0.8%] | -0.1% / +1.2% | – |
 | chromium | A video of a run | – | – | – | – | baseline only |

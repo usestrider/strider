@@ -81,14 +81,13 @@ artifact-local script or saved Markdown report is required. From the repository 
 pnpm scenarios:report --output packages/scenarios/RESULTS.md --context packages/scenarios/report-context.json /absolute/evidence/chromium/measurements.json /absolute/evidence/firefox/measurements.json
 ```
 
-To set a run beside an earlier commit's, pass that commit's saved measurements with `--baseline`, one file a
-browser. The report then has a **Before and after** table: each scenario's gap to Playwright at both commits, as the
-geometric mean of the paired Strider / Playwright ratios with its 95% interval, the change between the two,
-Playwright's own drift, scenarios at only one commit, and failures at either. A scenario is behind Playwright when the
-whole interval is above +10%, and inconclusive when only its middle is. The change is the new commit's ratio over the
-baseline's, with Welch's 95% interval on the logs of the paired ratios. A scenario has regressed when that interval is
-wholly above zero in two runs, one with the commits in each order: pass both measurements of the second with
-`--swapped`. The checked-in
+To set a run beside an earlier commit's, pass that commit's saved measurements with `--baseline`, one file a browser.
+The report then has a **Before and after** table: each scenario's gap to Playwright at both commits, as the geometric
+mean of the paired Strider / Playwright ratios with its 95% interval, the change between the two, Playwright's own
+drift, scenarios at only one commit, and failures at either. A scenario is behind Playwright when the whole interval is
+above +10%, and inconclusive when only its middle is. The change is the new commit's ratio over the baseline's, with
+Welch's 95% interval on the logs of the paired ratios. A scenario has regressed when that interval is wholly above zero
+in two runs, one with the commits in each order: pass both measurements of the second with `--swapped`. The checked-in
 report's inputs come from the [hosted comparison](BENCHMARKS.md#hosted-comparison-with-playwright-at-two-commits):
 
 ```sh
