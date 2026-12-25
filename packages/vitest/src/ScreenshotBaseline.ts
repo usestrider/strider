@@ -415,6 +415,7 @@ const ScreenshotBaselineErrorTypeId = "~@usestrider/vitest/ScreenshotBaseline/Sc
  * })
  * ```
  *
+ * @see [Open output](https://usestrider.dev/docs/versioning#open-outputs): `reason`
  * @stability unstable
  * @category errors
  * @since 0.1.0

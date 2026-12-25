@@ -638,6 +638,13 @@ export const make = Effect.fnUntraced(function*(model: Model.Model, launchedNetw
       return model.touchContexts
     })
 
+  /**
+   * Sets up a context. One Strider creates has a scope of its own, which the caller's closes (`Model.holdContext`),
+   * from a finalizer added once the browser has made the context. For a context acquired while the caller's scope is
+   * open, that is the finalizer's place, so what the caller adds to its scope while the context is being made is
+   * released after the context is removed. One it recovers, and a launch's default, add their finalizers to the
+   * caller's scope as they are.
+   */
   const setupContext = (
     options?: UserContext.Options,
     mode?: { readonly reclaimable: true } | {
@@ -648,6 +655,20 @@ export const make = Effect.fnUntraced(function*(model: Model.Model, launchedNetw
       readonly launch?: true
       readonly networkRefusal?: "proxy" | "tls" | undefined
     }
+  ): Effect.Effect<UserContext.UserContext, UserContext.UserContextError | Deadline.Timeout, Scope.Scope> =>
+    mode !== undefined && "context" in mode
+      ? setUp(options, mode)
+      : Effect.gen(function*() {
+        const ownerScope = yield* Effect.scope
+        const { scope, ...held } = yield* model.holdContext(ownerScope)
+        return yield* setUp(options, mode, { ...held, ownerScope }).pipe(Scope.provide(scope))
+      })
+
+  /** `setupContext`, adding its finalizers to the scope it runs in. */
+  const setUp = (
+    options: UserContext.Options | undefined,
+    mode: Parameters<typeof setupContext>[1],
+    held?: { readonly ownerScope: Scope.Scope; readonly acquired: Effect.Effect<void>; readonly gaveUp: () => void }
   ): Effect.Effect<UserContext.UserContext, UserContext.UserContextError | Deadline.Timeout, Scope.Scope> => {
     const operation = mode === undefined || !("context" in mode)
       ? "Browser.newContext"
@@ -770,7 +791,8 @@ export const make = Effect.fnUntraced(function*(model: Model.Model, launchedNetw
       if (emulationFields instanceof Reason.InvalidInput) {
         return yield* Effect.fail(contextError(operation, emulationFields, id))
       }
-      const ownerScope = yield* Effect.scope
+      // The scope that owns the context: the caller's, not the one a created context's finalizers go to
+      const ownerScope = held?.ownerScope ?? (yield* Effect.scope)
       const reclaimable = mode !== undefined
       const adopt = mode !== undefined && "context" in mode && mode.adopt === true
       const ownership = mode !== undefined && "context" in mode ? mode.ownership : undefined
@@ -943,13 +965,19 @@ export const make = Effect.fnUntraced(function*(model: Model.Model, launchedNetw
             Effect.tap((entry) => Effect.sync(() => void (awaiting.entry = entry)))
           ),
         (entry) =>
-          (!committed() || (reclaimable && Handoff.leavesOpen(ownerScope)) ? Effect.void : model.remove(entry)).pipe(
-            Effect.ensuring(Effect.sync(() => {
-              if (handle === undefined || contexts.get(entry.id) !== handle) return
-              if (!committed() && previous !== undefined) contexts.set(entry.id, previous)
-              else contexts.delete(entry.id)
-            }))
-          )
+          (!committed() || (reclaimable && Handoff.leavesOpen(ownerScope))
+            ? Effect.void
+            : model.remove(entry, held?.gaveUp)).pipe(
+              Effect.ensuring(Effect.sync(() => {
+                if (handle === undefined || contexts.get(entry.id) !== handle) return
+                if (!committed() && previous !== undefined) contexts.set(entry.id, previous)
+                else contexts.delete(entry.id)
+              }))
+            )
+      ).pipe(
+        // With the acquisition, so the context never exists without what removes it
+        Effect.tap(() => held?.acquired ?? Effect.void),
+        Effect.uninterruptible
       )
       // A context this scope created is removed with it, which closes the pages it released in it
       if (mode === undefined || !("context" in mode)) {

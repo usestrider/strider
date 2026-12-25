@@ -509,6 +509,7 @@ export const DownloadErrorReason = Schema.Union([
 /**
  * The reasons a download operation can fail.
  *
+ * @see [Open output](https://usestrider.dev/docs/versioning#open-outputs)
  * @stability unstable
  * @category models
  * @since 0.1.0

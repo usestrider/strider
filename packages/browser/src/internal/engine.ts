@@ -2239,18 +2239,36 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   // Trailing text is ignored; Number/trim accept different inputs (notably non-ASCII whitespace).
   const HTML_INTEGER_PREFIX = /^[\t\n\f\r ]*[+-]?[0-9]/
   const DISABLABLE_TAGS = new Set(["button", "fieldset", "input", "optgroup", "option", "select", "textarea"])
-  const NATIVE_FOCUSABLE_TAGS = new Set(["button", "details", "select", "textarea"])
+  const NATIVE_FOCUSABLE_TAGS = new Set(["button", "select", "textarea"])
   const focusable = (element: Element): boolean => {
     const tag = dom.localName(element)
     // Custom-element definitions live in the main world. A hyphen conservatively includes form-associated hosts.
     // Keep the native selector for these and built-in controls: it includes disabled fieldsets and legend exceptions.
     if ((DISABLABLE_TAGS.has(tag) || tag.includes("-")) && dom.matches(element, ":disabled")) return false
     const tabindex = dom.getAttribute(element, "tabindex")
-    return (tabindex !== null && HTML_INTEGER_PREFIX.test(tabindex)) ||
-      ((tag === "a" || tag === "area") && dom.hasAttribute(element, "href")) ||
+    if (
+      (tabindex !== null && HTML_INTEGER_PREFIX.test(tabindex)) ||
       NATIVE_FOCUSABLE_TAGS.has(tag) ||
-      (isHTML(element, "input") && element.type !== "hidden") ||
-      (isHTMLElement(element) && dom.isContentEditable(element))
+      (isHTML(element, "input") && element.type !== "hidden")
+    ) return true
+    const link = (tag === "a" || tag === "area") && dom.hasAttribute(element, "href")
+    // Only an HTML element has `isContentEditable`, so another link, as in SVG, is judged by what is declared alone
+    if (!isHTMLElement(element)) return link && !declaredEditable(element)
+    if (!dom.isContentEditable(element) || !declaredEditable(element)) return link
+    // In an editor only the editing host takes focus, not even a link does; an editable page's body has it by default
+    return designHost(element) === element || element === dom.body(document)
+  }
+
+  /**
+   * Whether the nearest declared `contenteditable`, or else design mode, makes an element editable. Chromium says all
+   * content of a design-mode document `isContentEditable`, so this reads what each element declares.
+   */
+  const declaredEditable = (element: Element): boolean => {
+    for (let node: Element | null = element; node !== null; node = dom.parentElement(node)) {
+      const declared = isHTMLElement(node) ? dom.contentEditable(node) : "inherit"
+      if (declared !== "inherit") return declared !== "false"
+    }
+    return dom.designMode(document) === "on" && !isShadowRoot(dom.getRootNode(element))
   }
 
   // ARIA 1.2 global properties; deprecated globals follow the pinned role-query contract.
@@ -6044,10 +6062,11 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     dom.dispatchEvent(element, new Event(type, { bubbles: true, composed: type === "input" }))
 
   /**
-   * The editing host of an element in a document a fill found in design mode: `null` for the document itself, which is
-   * the host while design mode is on, unless content that isn't editable or a shadow tree lies between. Else the
-   * outermost editable element around the element. Chromium says all content of a design-mode document
-   * `isContentEditable`, so this reads what each element declares.
+   * The editing host of an element, among those declared by `contenteditable`: the outermost element declared editable,
+   * from the element itself up through its tree, short of any declared not editable. `null` when there is none, and in a
+   * design-mode document also when nothing declared not editable and no shadow tree lies above the element, since the
+   * document is then the host. Chromium says all content of a design-mode document `isContentEditable`, so this reads
+   * what each element declares.
    */
   const designHost = (element: Element): Element | null => {
     let host: Element | null = null

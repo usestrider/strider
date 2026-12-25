@@ -205,7 +205,7 @@ body {
     }
   }
 
-  /* UNSTABLE, DEPRECATED: ink filled */
+  /* UNSTABLE, DEPRECATED, OPEN OUTPUT: ink filled; a link to what it means */
   .tag {
     font-family: var(--sans);
     font-size: 0.65rem;
@@ -287,6 +287,31 @@ body {
   border-left: 2px solid transparent;
   color: var(--ink);
   line-height: 1.35;
+}
+
+/* A module's name, which wraps rather than being cut off: after a `/` first, where the markup offers a break */
+.side-name {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* A module's stability after its name, as a filter's results show it */
+.side-link:has(.side-note) {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.side-note {
+  flex-shrink: 0;
+  font-family: var(--sans);
+  font-size: 0.62rem;
+  font-weight: 500;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--labels);
+  line-height: 1.9;
 }
 
 .side-link:hover {
@@ -379,6 +404,15 @@ body {
   font-family: var(--mono);
   font-size: 0.82em;
   font-weight: 400;
+  background: var(--ground);
+  padding: 0.1em 0.35em;
+}
+
+/* The names in a declaration's release notices, which sit outside the prose, set as its inline code is so that
+   each reads as an item of its own */
+.release-notice code {
+  font-family: var(--mono);
+  font-size: 0.82em;
   background: var(--ground);
   padding: 0.1em 0.35em;
 }

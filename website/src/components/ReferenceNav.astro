@@ -2,7 +2,7 @@
 // The reference's sidebar: every module, by section, the generated protocol domains closed until opened
 import { getCollection } from "astro:content"
 import { sectionOrder, sections } from "../features/reference/sections.ts"
-import { routeOf } from "../features/reference/view.ts"
+import { moduleStabilityOf, routeOf } from "../features/reference/view.ts"
 import SideFilter from "./SideFilter.astro"
 import SideNav from "./SideNav.astro"
 
@@ -12,6 +12,7 @@ interface Props {
 
 const { current } = Astro.props
 const entries = await getCollection("reference")
+const experimental = (entry: (typeof entries)[number]) => moduleStabilityOf(entry) === "experimental"
 const bySection = sectionOrder.map((key) => ({
   key,
   ...sections[key],
@@ -24,12 +25,17 @@ const bySection = sectionOrder.map((key) => ({
   bySection.map((section) => (
     <SideNav
       label={section.title}
+      labelNote={section.entries.every(experimental) ? "experimental" : undefined}
       collapsed={section.collapsed}
       mono
       links={section.entries.map((entry) => ({
         label: section.key === "core" || section.key === "testing" ? entry.data.name : entry.data.path,
         href: routeOf(entry),
-        current: entry.id === current
+        current: entry.id === current,
+        // Unstable before 1.0 and stable after are the norm, which each page states; experimental stands out, in a
+        // compact mark that stays on the module in the filter's results, and once in a section's heading when it
+        // holds only experimental modules
+        note: experimental(entry) ? { short: "exp", full: "Experimental" } : undefined
       }))}
     />
   ))

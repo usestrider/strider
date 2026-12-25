@@ -179,6 +179,7 @@ export const WebAuthnErrorReason = Schema.Union([Reason.InvalidInput, Reason.Bac
 /**
  * The reasons using a virtual authenticator can fail.
  *
+ * @see [Open output](https://usestrider.dev/docs/versioning#open-outputs)
  * @stability unstable
  * @category models
  * @since 0.1.0

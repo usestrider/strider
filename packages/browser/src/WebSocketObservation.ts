@@ -78,6 +78,7 @@ export const WebSocketObservationErrorReason = Schema.Union([
 /**
  * The reasons watching WebSockets can fail.
  *
+ * @see [Open output](https://usestrider.dev/docs/versioning#open-outputs)
  * @stability unstable
  * @category models
  * @since 0.1.0

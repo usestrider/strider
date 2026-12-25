@@ -361,6 +361,7 @@ export class NetworkRequest extends Schema.Class<NetworkRequest>("@usestrider/br
 /**
  * Which requests to match.
  *
+ * @see [Uses unstable Effect types](https://usestrider.dev/docs/versioning#unstable-effect-types): `effect/http/HttpMethod`
  * @stability unstable
  * @category models
  * @since 0.1.0
@@ -608,6 +609,7 @@ export const frame = (request: NetworkRequest): Option.Option<Target.NavigableId
  * })
  * ```
  *
+ * @see [Uses unstable Effect types](https://usestrider.dev/docs/versioning#unstable-effect-types): `effect/http/HttpClientRequest`
  * @stability unstable
  * @category converting
  * @since 0.1.0
@@ -667,6 +669,7 @@ export const toHttpClientRequest = (request: NetworkRequest): HttpClientRequest.
  * })
  * ```
  *
+ * @see [Uses unstable Effect types](https://usestrider.dev/docs/versioning#unstable-effect-types): `effect/http/Headers`
  * @stability unstable
  * @category getters
  * @since 0.1.0
@@ -797,6 +800,7 @@ export interface CapturedRequest<B> extends NetworkRequest {
  * Stock WebKit supplies reported text only: exact-byte reads (`arrayBuffer` and `stream`) fail. Multipart bodies
  * whose completeness cannot be established fail before decoding. URL-encoded forms retain duplicate keys.
  *
+ * @see [Uses unstable Effect types](https://usestrider.dev/docs/versioning#unstable-effect-types): `effect/http/HttpIncomingMessage`
  * @stability unstable
  * @category models
  * @since 0.1.0
@@ -813,6 +817,7 @@ export type BodyDecoder<B, DE, DR> = (
  * Read when a subscription with `body` starts. Each subscription enforces its own limit. For stock WebKit's
  * reported text, the limit counts its UTF-8 representation; the protocol does not expose the original bytes.
  *
+ * @see [Uses unstable Effect types](https://usestrider.dev/docs/versioning#unstable-effect-types): `effect/ByteSize`
  * @stability unstable
  * @category references
  * @since 0.1.0
@@ -839,6 +844,7 @@ export const BodyLimit: Context.Reference<ByteSize.ByteSize> = Context.Reference
  * ```
  *
  * @see {@link BodyLimit} for the reference it sets
+ * @see [Uses unstable Effect types](https://usestrider.dev/docs/versioning#unstable-effect-types): `effect/ByteSize`
  * @stability unstable
  * @category combinators
  * @since 0.1.0
@@ -855,6 +861,7 @@ export const withBodyLimit: {
 /**
  * Reason for a body the browser cannot supply, including a redirect hop whose data has been replaced.
  *
+ * @see [Open output](https://usestrider.dev/docs/versioning#open-outputs): `why`
  * @stability unstable
  * @category reasons
  * @since 0.1.0
@@ -1173,6 +1180,7 @@ export const RequestErrorReason = Schema.Union([
 /**
  * The reasons reading a request body, timing, sizes, failure, response association, or redirect links can fail.
  *
+ * @see [Open output](https://usestrider.dev/docs/versioning#open-outputs)
  * @stability unstable
  * @category models
  * @since 0.1.0

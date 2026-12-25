@@ -11,6 +11,7 @@ import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
+import * as FileSystem from "effect/FileSystem"
 import * as Layer from "effect/Layer"
 import * as Logger from "effect/Logger"
 import * as Option from "effect/Option"
@@ -26,7 +27,8 @@ import * as Handles from "../src/internal/handles.ts"
 /** The fake browser, on Effect's clock as `Browser.layerTest`'s is, with `replace`'s methods in place of its own. */
 const layer = (
   replace: (fake: Adapter.AdapterConnection, sink: Adapter.Sink) => Partial<Adapter.AdapterConnection>,
-  timeline = ""
+  timeline = "",
+  capabilities = Fake.capabilities
 ): Layer.Layer<Browser.Browser> =>
   Layer.unwrap(Clock.clockWith((clock) =>
     Effect.sync(() =>
@@ -35,7 +37,7 @@ const layer = (
           Effect.map(
             Fake.connect(Fake.parse(timeline), {
               info: new Browser.Info(Fake.info),
-              capabilities: new Browser.CapabilitySet({ entries: Fake.capabilities })
+              capabilities: new Browser.CapabilitySet({ entries: capabilities })
             })(sink),
             (fake) => ({ ...fake, ...replace(fake, sink) })
           )
@@ -313,16 +315,16 @@ describe("A page and the context created with it", () => {
     }))
 })
 
-describe("A scope with several pages, closing", () => {
-  /** Closes `scope`, and asserts that it is done `seconds` later and not before. */
-  const closesAfter = Effect.fnUntraced(function*(scope: Scope.Closeable, seconds: number) {
-    const closing = yield* Scope.close(scope, Exit.void).pipe(Effect.forkChild({ startImmediately: true }))
-    yield* TestClock.adjust(`${seconds - 1} seconds`)
-    assert.isUndefined(closing.pollUnsafe(), `done before ${seconds} s`)
-    yield* TestClock.adjust("1 second")
-    assert.isDefined(closing.pollUnsafe(), `not done after ${seconds} s`)
-  })
+/** Closes `scope`, and asserts that it is done `seconds` later and not before. */
+const closesAfter = Effect.fnUntraced(function*(scope: Scope.Closeable, seconds: number) {
+  const closing = yield* Scope.close(scope, Exit.void).pipe(Effect.forkChild({ startImmediately: true }))
+  yield* TestClock.adjust(`${seconds - 1} seconds`)
+  assert.isUndefined(closing.pollUnsafe(), `done before ${seconds} s`)
+  yield* TestClock.adjust("1 second")
+  assert.isDefined(closing.pollUnsafe(), `not done after ${seconds} s`)
+})
 
+describe("A scope with several pages, closing", () => {
   const unanswered = layer(() => ({ closePage: () => Effect.never }))
 
   it.effect("waits 60 s for three pages whose closes are never answered", () =>
@@ -382,4 +384,345 @@ describe("A scope with several pages, closing", () => {
       })))
     )
   })
+})
+
+describe("A scope with several contexts, closing", () => {
+  const silent = () => ({ removeUserContext: () => Effect.never, closePage: () => Effect.never })
+
+  it.effect("removes a context before a page and finalizer added while the browser was still creating it", () => {
+    const steps: Array<string> = []
+    const creating = Deferred.makeUnsafe<void>()
+    const reply = Deferred.makeUnsafe<void>()
+    let first = true
+    return Effect.gen(function*() {
+      const browser = yield* Browser.Browser
+      const kept = yield* browser.newContext()
+      const scope = yield* Scope.make()
+      const opening = yield* browser.newContext().pipe(Scope.provide(scope), Effect.forkChild)
+      yield* Deferred.await(creating)
+      yield* Scope.addFinalizer(scope, Effect.sync(() => void steps.push("finalizer")))
+      yield* kept.newPage.pipe(Scope.provide(scope))
+      yield* Deferred.succeed(reply, undefined)
+      const context = yield* Fiber.join(opening)
+      yield* Scope.close(scope, Exit.void)
+      assert.deepStrictEqual([...steps], [`remove ${context.id}`, "page", "finalizer"])
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(layer((fake) => ({
+        closePage: (id, options) =>
+          Effect.suspend(() => {
+            steps.push("page")
+            return fake.closePage(id, options)
+          }),
+        createUserContext: (options) => {
+          if (first) {
+            first = false
+            return fake.createUserContext(options)
+          }
+          return Deferred.succeed(creating, undefined).pipe(
+            Effect.andThen(Deferred.await(reply)),
+            Effect.andThen(fake.createUserContext(options))
+          )
+        },
+        removeUserContext: (id) =>
+          Effect.suspend(() => {
+            steps.push(`remove ${id}`)
+            return fake.removeUserContext(id)
+          })
+      })))
+    )
+  })
+
+  /** A file system whose temporary folders are `/downloads/0` and on, each deleted by `deleted`. */
+  const folders = (deleted: (folder: string) => Effect.Effect<void>) => {
+    let made = 0
+    return FileSystem.layerNoop({
+      makeTempDirectoryScoped: () => Effect.acquireRelease(Effect.sync(() => `/downloads/${made++}`), deleted)
+    })
+  }
+
+  /** The fake's capabilities but for downloads, so a context gets a temporary folder. */
+  const downloading = Fake.capabilities.filter((entry) => entry.name !== "downloads")
+
+  /** A scope of `count` contexts with one page each. */
+  const contextsWithAPage = Effect.fnUntraced(function*(count: number, strategy?: "sequential" | "parallel") {
+    const browser = yield* Browser.Browser
+    const scope = yield* Scope.make(strategy)
+    for (let index = 0; index < count; index++) {
+      const context = yield* browser.newContext().pipe(Scope.provide(scope))
+      yield* context.newPage.pipe(Scope.provide(scope))
+    }
+    return scope
+  })
+
+  /** The same, but for the context `kept` names, made outside the scope under test and removed as ever. */
+  const silentBut = (kept: () => string) =>
+    layer((fake) => ({
+      removeUserContext: (id) => id === kept() ? fake.removeUserContext(id) : Effect.never,
+      closePage: () => Effect.never
+    }))
+
+  /**
+   * A browser whose first context is made only once `reply` is done, `creating` saying it was asked for; `steps`
+   * lists the removals and deleted folders.
+   */
+  const holdingTheFirst = (
+    steps: Array<string>,
+    creating: Deferred.Deferred<void>,
+    reply: Deferred.Deferred<void>
+  ) => {
+    let first = true
+    return layer(
+      (fake) => ({
+        createUserContext: (options) => {
+          if (!first) return fake.createUserContext(options)
+          first = false
+          return Deferred.succeed(creating, undefined).pipe(
+            Effect.andThen(Deferred.await(reply)),
+            Effect.andThen(fake.createUserContext(options))
+          )
+        },
+        removeUserContext: (id) =>
+          Effect.suspend(() => {
+            steps.push(`remove ${id}`)
+            return fake.removeUserContext(id)
+          })
+      }),
+      "",
+      downloading
+    ).pipe(Layer.provide(folders((folder) => Effect.sync(() => void steps.push(`deleted ${folder}`)))))
+  }
+
+  it.effect("removes contexts created at once in the reverse of the order the browser made them", () => {
+    const steps: Array<string> = []
+    const creating = Deferred.makeUnsafe<void>()
+    const reply = Deferred.makeUnsafe<void>()
+    return Effect.gen(function*() {
+      const browser = yield* Browser.Browser
+      const scope = yield* Scope.make()
+      const create = browser.newContext().pipe(Scope.provide(scope))
+      const first = yield* create.pipe(Effect.forkChild)
+      yield* Deferred.await(creating)
+      const second = yield* create
+      yield* Deferred.succeed(reply, undefined)
+      const context = yield* Fiber.join(first)
+      yield* Scope.close(scope, Exit.void)
+      assert.deepStrictEqual(steps.filter((step) => step.startsWith("remove ")), [
+        `remove ${context.id}`,
+        `remove ${second.id}`
+      ])
+    }).pipe(Effect.provide(holdingTheFirst(steps, creating, reply)))
+  })
+
+  it.effect("removes a context, and its folder, made after its caller's scope closed", () => {
+    const steps: Array<string> = []
+    const creating = Deferred.makeUnsafe<void>()
+    const reply = Deferred.makeUnsafe<void>()
+    return Effect.gen(function*() {
+      const browser = yield* Browser.Browser
+      const scope = yield* Scope.make()
+      const opening = yield* browser.newContext().pipe(Scope.provide(scope), Effect.forkChild)
+      yield* Deferred.await(creating)
+      yield* Scope.close(scope, Exit.void)
+      yield* Deferred.succeed(reply, undefined)
+      const context = yield* Fiber.join(opening)
+      assert.sameMembers(steps, ["deleted /downloads/0", `remove ${context.id}`])
+    }).pipe(Effect.provide(holdingTheFirst(steps, creating, reply)))
+  })
+
+  it.effect("deletes the folder of a context the browser didn't create, as the scope closes", () => {
+    const steps: Array<string> = []
+    return Effect.gen(function*() {
+      const browser = yield* Browser.Browser
+      const scope = yield* Scope.make()
+      yield* browser.newContext().pipe(Scope.provide(scope), Effect.flip)
+      assert.deepStrictEqual(steps, [])
+      yield* Scope.close(scope, Exit.void)
+      assert.deepStrictEqual(steps, ["deleted /downloads/0"])
+    }).pipe(
+      Effect.provide(
+        layer(
+          () => ({
+            createUserContext: () =>
+              Effect.fail(
+                new Adapter.AdapterError({
+                  reason: { _tag: "Unsupported", capability: "userContexts", hint: "in the test" }
+                })
+              )
+          }),
+          "",
+          downloading
+        ).pipe(Layer.provide(folders((folder) => Effect.sync(() => void steps.push(`deleted ${folder}`)))))
+      )
+    )
+  })
+
+  for (const count of [3, 6]) {
+    it.effect(`waits 90 s for ${count} contexts when the browser answers nothing`, () =>
+      Effect.gen(function*() {
+        yield* closesAfter(yield* contextsWithAPage(count), 90)
+      }).pipe(Effect.provide(layer(silent))))
+  }
+
+  it.effect("waits 90 s for three pages opened with their contexts when the browser answers nothing", () =>
+    Effect.gen(function*() {
+      const scope = yield* Scope.make()
+      for (let index = 0; index < 3; index++) yield* Browser.newPage().pipe(Scope.provide(scope))
+      yield* closesAfter(scope, 90)
+    }).pipe(Effect.provide(layer(silent))))
+
+  it.effect("waits for a healthy context after a hung one before deleting its download folder", () => {
+    const steps: Array<string> = []
+    let hung = ""
+    const step = (name: string) =>
+      Effect.flatMap(Clock.currentTimeMillis, (now) => Effect.sync(() => void steps.push(`${now / 1000} s: ${name}`)))
+    return Effect.gen(function*() {
+      const browser = yield* Browser.Browser
+      const scope = yield* Scope.make()
+      // Closed last to first: the hung one comes first
+      const healthy = yield* browser.newContext().pipe(Scope.provide(scope))
+      const stuck = yield* browser.newContext().pipe(Scope.provide(scope))
+      hung = stuck.id
+      yield* stuck.newPage.pipe(Scope.provide(scope))
+      const closing = yield* Scope.close(scope, Exit.void).pipe(
+        Effect.andThen(step("closed")),
+        Effect.forkChild({ startImmediately: true })
+      )
+      yield* TestClock.adjust("60 seconds")
+      yield* Fiber.join(closing)
+      assert.deepStrictEqual(steps, [
+        `33 s: ${healthy.id} ended`,
+        "33 s: deleted /downloads/0",
+        "60 s: deleted /downloads/1",
+        "60 s: closed"
+      ])
+    }).pipe(
+      Effect.provide(
+        layer(
+          (fake) => ({
+            removeUserContext: (id) =>
+              id === hung
+                ? Effect.never
+                : Effect.sleep("3 seconds").pipe(
+                  Effect.andThen(step(`${id} ended`)),
+                  Effect.andThen(fake.removeUserContext(id))
+                ),
+            closePage: () => Effect.never
+          }),
+          "",
+          downloading
+        ).pipe(Layer.provide(folders((folder) => step(`deleted ${folder}`))))
+      )
+    )
+  })
+
+  it.effect("runs a finalizer added between two contexts once the later one ended and its folder is gone", () => {
+    const steps: Array<string> = []
+    return Effect.gen(function*() {
+      const browser = yield* Browser.Browser
+      const scope = yield* Scope.make()
+      const first = yield* browser.newContext().pipe(Scope.provide(scope))
+      yield* Scope.addFinalizer(scope, Effect.sync(() => void steps.push("finalizer")))
+      const second = yield* browser.newContext().pipe(Scope.provide(scope))
+      yield* Scope.close(scope, Exit.void)
+      assert.deepStrictEqual(steps, [
+        `remove ${second.id}`,
+        "deleted /downloads/1",
+        "finalizer",
+        `remove ${first.id}`,
+        "deleted /downloads/0"
+      ])
+    }).pipe(
+      Effect.provide(
+        layer(
+          (fake) => ({
+            removeUserContext: (id) =>
+              Effect.suspend(() => {
+                steps.push(`remove ${id}`)
+                return fake.removeUserContext(id)
+              })
+          }),
+          "",
+          downloading
+        ).pipe(Layer.provide(folders((folder) => Effect.sync(() => void steps.push(`deleted ${folder}`)))))
+      )
+    )
+  })
+
+  it.effect("doesn't count a refused removal as giving up", () => {
+    const removals: Array<number> = []
+    return Effect.gen(function*() {
+      yield* closesAfter(yield* contextsWithAPage(2), 6)
+      // The second removal is sent once the first context's page has closed, 3 s after its refusal
+      assert.deepStrictEqual(removals, [0, 3000])
+    }).pipe(Effect.provide(layer((fake) => ({
+      removeUserContext: () =>
+        Effect.flatMap(Clock.currentTimeMillis, (now) => {
+          removals.push(now)
+          return Effect.fail(
+            new Adapter.AdapterError({ reason: { _tag: "Unsupported", capability: "close", hint: "in the test" } })
+          )
+        }),
+      closePage: (page, options) => Effect.sleep("3 seconds").pipe(Effect.andThen(fake.closePage(page, options)))
+    }))))
+  })
+
+  it.effect("shares the wait a page gave up with the contexts after it", () => {
+    let keptId = ""
+    return Effect.gen(function*() {
+      const browser = yield* Browser.Browser
+      const kept = yield* browser.newContext()
+      keptId = kept.id
+      const scope = yield* Scope.make()
+      for (let index = 0; index < 2; index++) yield* browser.newContext().pipe(Scope.provide(scope))
+      yield* kept.newPage.pipe(Scope.provide(scope))
+      yield* closesAfter(scope, 60)
+    }).pipe(Effect.scoped, Effect.provide(silentBut(() => keptId)))
+  })
+
+  it.effect("shares the wait a context gave up with the pages after it", () => {
+    let keptId = ""
+    return Effect.gen(function*() {
+      const browser = yield* Browser.Browser
+      const kept = yield* browser.newContext()
+      keptId = kept.id
+      const scope = yield* Scope.make()
+      for (let index = 0; index < 2; index++) yield* kept.newPage.pipe(Scope.provide(scope))
+      yield* browser.newContext().pipe(Scope.provide(scope))
+      yield* closesAfter(scope, 60)
+    }).pipe(Effect.scoped, Effect.provide(silentBut(() => keptId)))
+  })
+
+  it.effect("waits for each context of a parallel scope", () =>
+    Effect.gen(function*() {
+      yield* closesAfter(yield* contextsWithAPage(3, "parallel"), 60)
+    }).pipe(Effect.provide(layer(silent))))
+
+  it.effect("still waits for the others, and fails, when one context's cleanup has a defect", () =>
+    Effect.gen(function*() {
+      const browser = yield* Browser.Browser
+      const scope = yield* Scope.make()
+      // Its folder, the first, can't be deleted; it closes after the hung one
+      yield* browser.newContext().pipe(Scope.provide(scope))
+      const stuck = yield* browser.newContext().pipe(Scope.provide(scope))
+      yield* stuck.newPage.pipe(Scope.provide(scope))
+      const closing = yield* Scope.close(scope, Exit.void).pipe(
+        Effect.exit,
+        Effect.forkChild({ startImmediately: true })
+      )
+      yield* TestClock.adjust("59 seconds")
+      assert.isUndefined(closing.pollUnsafe(), "done before the hung context's cleanup")
+      yield* TestClock.adjust("1 second")
+      const exit = yield* Fiber.join(closing)
+      assert(Exit.isFailure(exit))
+      assert.deepStrictEqual(exit.cause.reasons.map((reason) => reason._tag === "Die" ? reason.defect : reason._tag), [
+        "can't delete"
+      ])
+    }).pipe(
+      Effect.provide(
+        layer(silent, "", downloading).pipe(
+          Layer.provide(folders((folder) => folder === "/downloads/0" ? Effect.die("can't delete") : Effect.void))
+        )
+      )
+    ))
 })

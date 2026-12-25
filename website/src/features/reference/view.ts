@@ -3,6 +3,7 @@
 // examples, `@see` links and import line. A module the JSDoc checker skips (the generated protocol domains) falls
 // back on TypeDoc's comments.
 import type { CollectionEntry } from "astro:content"
+import { readDeprecated, readLabels, stabilityOf } from "../../../../packages/tools/docs/src/labels.ts"
 import type { JsdocsApi } from "./dataset.ts"
 import { loadJsdocs, loadModule } from "./dataset.ts"
 import { layout } from "./doc.ts"
@@ -11,7 +12,7 @@ import type { Block, Resolve } from "./markdown.ts"
 import { renderBlocks, renderInline } from "./markdown.ts"
 import type { Context } from "./signature.ts"
 import { declaration, memberDeclaration, sortBySource } from "./signature.ts"
-import type { Comment, DisplayPart, ReferenceTarget, Reflection } from "./typedoc.ts"
+import type { Comment, DisplayPart, ReferenceTarget, Reflection, Type } from "./typedoc.ts"
 import { Kind } from "./typedoc.ts"
 
 export type Entry = CollectionEntry<"reference">
@@ -36,15 +37,22 @@ export interface DeclarationView {
   readonly description: Description
   readonly examples: ReadonlyArray<{ readonly title: string | undefined; readonly code: string }>
   readonly see: ReadonlyArray<string>
-  /** Stated only where it differs from the module's */
+  /** Its own `@stability`, or else its module's; a member's only where it carries its own */
   readonly stability: string | undefined
   readonly since: string | undefined
-  readonly deprecated: string | undefined
+  /** Its `@deprecated` tag: the version that deprecated it, and the rest as HTML */
+  readonly deprecated: { readonly since: string | undefined; readonly html: string } | undefined
+  /** Labelled an open output, a minor release may add a case to: `""` for the declaration, or the fields, as HTML */
+  readonly openOutput: string | undefined
+  /** Labelled as using Effect's unstable types: the types it names, as HTML */
+  readonly effectTypes: string | undefined
   readonly defaultValue: string | undefined
   readonly sourceUrl: string | undefined
   /** The value that shares a type's name: its Schema, or a service's tag */
   readonly companion: DeclarationView | undefined
   readonly members: ReadonlyArray<DeclarationView>
+  /** A function's inline options that carry a stability, deprecation or label of their own, each at its anchor */
+  readonly options: ReadonlyArray<DeclarationView>
 }
 
 export interface CategoryView {
@@ -147,6 +155,10 @@ export const openingOf = (entry: Entry) => {
     : { ...parseModuleJSDoc(file.moduleJSDoc.raw), file }
 }
 
+/** A module's stability, as its opening JSDoc states it */
+export const moduleStabilityOf = (entry: Entry) =>
+  openingOf(entry).tags.get("stability") ?? tagOf(moduleReflection(entry).comment, "@stability") ?? "stable"
+
 /** The first paragraph of a module's opening text, as Markdown */
 export const summaryOf = (entry: Entry) => {
   const first = openingOf(entry).text.split(/\n\s*\n/)[0] ?? ""
@@ -234,7 +246,7 @@ export const moduleView = async (entry: Entry, entries: ReadonlyArray<Entry>): P
 
   // ── The module ─────────────────────────────────────────────────────────────────
   const opening = openingOf(entry)
-  const moduleStability = opening.tags.get("stability") ?? tagOf(module.comment, "@stability")
+  const moduleStability = moduleStabilityOf(entry)
   const moduleSince = opening.tags.get("since") ?? tagOf(module.comment, "@since")
   const barrel = opening.file?.imports?.barrel
   const importLine = barrel !== null && barrel !== undefined
@@ -261,6 +273,31 @@ export const moduleView = async (entry: Entry, entries: ReadonlyArray<Entry>): P
       gotchas: renderBlocks(sections.gotchas, resolve)
     }
   }
+  // The properties of a function's inline option objects, `options?: { … } | undefined`, that carry a tag of their
+  // own; the rest are read in the signature
+  const labelTags = new Set(["@stability", "@deprecated", "@see"])
+  const taggedOptions = (declared: Reflection): ReadonlyArray<Reflection> => {
+    const signatures = declared.signatures
+      ?? (declared.type?.type === "reflection" ? declared.type.declaration.signatures : undefined)
+      ?? []
+    const literals = (type: Type | undefined): ReadonlyArray<Reflection> =>
+      type === undefined
+        ? []
+        : type.type === "reflection"
+        ? [type.declaration]
+        : type.type === "union"
+        ? type.types.flatMap(literals)
+        : []
+    return signatures.flatMap((signature) =>
+      (signature.parameters ?? []).flatMap((parameter) =>
+        literals(parameter.type).flatMap((literal) =>
+          (literal.children ?? []).filter((child) =>
+            (commentOf(child)?.blockTags ?? []).some((tag) => labelTags.has(tag.tag))
+          )
+        )
+      )
+    )
+  }
   const differs = (value: string | null | undefined, from: string | undefined) =>
     value === null || value === undefined || value === from ? undefined : value
 
@@ -278,11 +315,20 @@ export const moduleView = async (entry: Entry, entries: ReadonlyArray<Entry>): P
     // Members listed apart are left out of the signature
     const listed = listsMembers.has(declared.id)
     const members = listed ? await Promise.all(ownMembers.map((member) => view(member, declared))) : []
+    const options = parent === undefined
+      ? await Promise.all(taggedOptions(declared).map((option) => view(option, declared)))
+      : []
     const docs = parent === undefined
       ? declaration(declared, context, { elideBody: listed })
       : memberDeclaration(declared, context)
     const signatures = await Promise.all(docs.map((doc) => signatureHtml(layout(doc))))
     const source = declared.sources?.[0] ?? declared.signatures?.[0]?.sources?.[0]
+    const labels = readLabels(
+      api === undefined
+        ? (comment?.blockTags ?? []).filter((t) => t.tag === "@see").map((t) => partsToMarkdown(t.content).trim())
+        : api.see.map((see) => see.text)
+    )
+    const deprecated = readDeprecated(api?.tags.deprecated ?? tagOf(comment, "@deprecated"))
     return {
       anchor: name,
       name,
@@ -291,16 +337,24 @@ export const moduleView = async (entry: Entry, entries: ReadonlyArray<Entry>): P
       signatures,
       description: describe(api, declared),
       examples: (api?.examples ?? []).map((example) => ({ title: example.title ?? undefined, code: example.code })),
-      see: (api?.see ?? []).map((see) => renderInline(see.text, resolve)),
-      stability: parent === undefined
-        ? differs(api?.tags.stability ?? tagOf(comment, "@stability"), moduleStability)
-        : undefined,
+      see: labels.see.map((see) => renderInline(see, resolve)),
+      // The JSDoc model reads a member without a tag as stable, so a member's comes from its own tag only
+      stability: stabilityOf({
+        own: parent === undefined ? api?.tags.stability ?? tagOf(comment, "@stability") : tagOf(comment, "@stability"),
+        module: moduleStability,
+        member: parent !== undefined
+      }),
       since: parent === undefined ? differs(api?.tags.since ?? tagOf(comment, "@since"), moduleSince) : undefined,
-      deprecated: api?.tags.deprecated ?? tagOf(comment, "@deprecated"),
+      deprecated: deprecated === undefined
+        ? undefined
+        : { since: deprecated.since, html: renderInline(deprecated.message, resolve) },
+      openOutput: labels.openOutput === undefined ? undefined : renderInline(labels.openOutput, resolve),
+      effectTypes: labels.effectTypes === undefined ? undefined : renderInline(labels.effectTypes, resolve),
       defaultValue: api?.tags.default ?? tagOf(comment, "@default"),
       sourceUrl: source === undefined ? undefined : sourceUrl(source.fileName, source.line),
       companion: undefined,
-      members
+      members,
+      options
     }
   }
 
@@ -312,7 +366,11 @@ export const moduleView = async (entry: Entry, entries: ReadonlyArray<Entry>): P
     const primary = reflections.find((r) => isType(r.kind)) ?? reflections[0]!
     const companion = reflections.find((r) => r !== primary)
     const declared = await view(primary, undefined)
-    const entryView = companion === undefined ? declared : { ...declared, companion: await view(companion, undefined) }
+    const folded = companion === undefined ? undefined : await view(companion, undefined)
+    // The entry lists the tagged options of both, so a function folded beneath a type keeps its options' anchors
+    const entryView = folded === undefined
+      ? declared
+      : { ...declared, companion: folded, options: [...declared.options, ...folded.options] }
     const api = jsdocs.apis.get(`${data.module}.${primary.name}#${isType(primary.kind) ? "type" : "value"}`)
     const category = api?.tags.category ?? tagOf(commentOf(primary), "@category") ?? "other"
     groups.set(category, [...(groups.get(category) ?? []), entryView])

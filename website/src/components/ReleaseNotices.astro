@@ -1,0 +1,36 @@
+---
+// What a declaration's deprecation and release labels say: the version and replacement, the open fields, and the Effect types
+import type { DeclarationView } from "../features/reference/view.ts"
+import { versioningPage } from "../../../packages/tools/docs/src/labels.ts"
+
+interface Props {
+  readonly declaration: DeclarationView
+}
+
+const { declaration: d } = Astro.props
+---
+
+{
+  d.deprecated !== undefined && (
+    <p class="release-notice mt-2 font-sans text-[0.9rem]">
+      <span class="label mr-2">Deprecated{d.deprecated.since !== undefined && ` since ${d.deprecated.since}`}</span>
+      <Fragment set:html={d.deprecated.html} />
+    </p>
+  )
+}
+{
+  d.openOutput !== undefined && d.openOutput !== "" && (
+    <p class="release-notice mt-2 font-sans text-[0.9rem]">
+      <a class="label mr-2" href={`${versioningPage}#open-outputs`}>Open output</a>
+      <Fragment set:html={d.openOutput} />
+    </p>
+  )
+}
+{
+  d.effectTypes !== undefined && d.effectTypes !== "" && (
+    <p class="release-notice mt-2 font-sans text-[0.9rem]">
+      <a class="label mr-2" href={`${versioningPage}#unstable-effect-types`}>Unstable Effect types</a>
+      <Fragment set:html={d.effectTypes} />
+    </p>
+  )
+}

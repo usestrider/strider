@@ -805,6 +805,7 @@ const storeResponseCookies = Effect.fnUntraced(function*(
  * ```
  *
  * @see {@link CookieJar.CookieJar} for the context's cookie operations
+ * @see [Uses unstable Effect types](https://usestrider.dev/docs/versioning#unstable-effect-types): `effect/http/HttpClient`
  * @stability unstable
  * @category combinators
  * @since 0.1.0
@@ -1276,6 +1277,7 @@ export const UserContextErrorReason = Schema.Union([
 /**
  * The reasons a context operation can fail.
  *
+ * @see [Open output](https://usestrider.dev/docs/versioning#open-outputs)
  * @stability unstable
  * @category models
  * @since 0.1.0

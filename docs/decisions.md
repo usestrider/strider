@@ -364,27 +364,42 @@ still open, and when the browser refused the close.
   with the release; a setting of its own for the warning, a second knob for one wait; and waiting out the budget
   after a refused close, which waits for nothing.
 
-A scope releases its pages one after another, so their budgets added up. Once a release stops with its page still
-open for want of an answer, its budget out or its close without a reply, the scope's later releases send their closes
-and hand their waits on, to a finalizer the scope got before its first page's release, which runs after all of them
-and waits for those pages at once, each under a full budget from then. A browser that answers nothing keeps the close
-about two budgets, however many pages the scope releases.
+A scope releases its pages and removes its contexts one after another, so their budgets added up. Once one stops with
+its target still open for want of an answer, its budget out or its command without a reply, the scope's later releases
+and removals start and hand their waits on, to a finalizer the scope got before the first of them, which runs after all
+of them and waits for those at once. A page handed on gets a full budget from then; a context handed on keeps the
+budgets of its own cleanup's steps, each from when that step starts. A browser that answers nothing keeps the close
+about two budgets for its pages, and three for its contexts with pages (the first removal, then the others' removals and
+the closes of the pages they leave open), however many the scope holds. A context the library creates has its
+finalizers, those of its settings, its removal, its certificate proxy, and its download folder, in a scope of its own,
+which one finalizer of the creator's scope closes. Handing on the wait hands on that whole close, so the folder and
+proxy of a context made before its scope closes still go only after the context's own removal has ended or used up its
+wait. If the scope closes while the browser is still making the context, they go first, and the context is removed once
+it exists. The finalizer is added once the browser has made the context, so what a program adds to the scope while the
+context is being made, such as a page of another context or a finalizer of its own, is released after the context is
+removed, since the context may still use it.
 
-- **Why.** A browser stopped with its connection open made a scope's close wait a whole budget for each page,
-  each release finding out again. A healthy page after a hung one is still waited for, and the scope is not closed
-  until each page has ended or had its full budget. A refused close is an answer, so it changes nothing, and a
-  healthy browser's releases run as ever. Past the first page left open, a finalizer added between two pages may run
-  before the later page has ended; the closes are still sent in order, so it never finds an earlier page closed.
-- **Rejected:** one budget for the whole scope, which a hung page would use up, leaving the healthy pages after it
-  unwaited for; closing all the pages at once, which would end a page before a program's own cleanup between two pages
-  had used it; and always waiting at the end, which would take one budget rather than two, but let such a cleanup run
-  on a healthy browser while the later page is still closing.
+- **Why.** A browser stopped with its connection open made a scope's close wait a whole budget for each page, and two
+  for each context, each finding out again. A healthy page or context after a hung one is still waited for, and the
+  scope is not closed until each has ended or had its full budgets. A refused command is an answer, so it changes
+  nothing, and on a healthy browser a sequential scope's page releases and context removals keep their order. A
+  context's folder, proxy, and settings go with its removal, since they are closed as one, so their order relative to
+  something the program added while the context was being set up can differ. Past the first target left open, a
+  finalizer the program added between two of them may run before the later one has ended. The cleanups still start in
+  order, though their commands may not be sent in order (a context's settings are reset before its removal), so a
+  program's finalizer never finds a context or page created before it already closed.
+- **Rejected:** one budget for the whole scope, which a hung page or context would use up, leaving the healthy ones
+  after it unwaited for; closing everything at once, which would end a page before a program's own cleanup between
+  two had used it; always waiting at the end, which would take one budget less, but let such a cleanup run on a healthy
+  browser while the later page or context is still closing; moving only the removal's wait to the end, which would
+  delete the download folder of a context still finishing a download; and moving the folder and proxy there too but
+  not the settings, which would still wait to reset each context's settings in turn.
 
-The shared wait has limits. It is per browser, so a scope with pages of two frozen browsers can take two budgets for
-each. Pages in separate nested scopes share nothing, since each scope closes on its own. A
-context's removal, with the closes of the pages a failed one leaves open, waits on its own too. Those pages are
-closed all at once, which is safe there: the removal runs after the scope's page releases, so a program's cleanups
-between them have already run.
+The shared wait has limits. It is per browser, so a scope with targets of two frozen browsers can take those budgets
+for each. Pages and contexts in separate nested scopes share nothing, since each scope closes on its own, and neither
+does a context reclaimed through `browser.claims`, which has a scope of its own. The pages a context's removal left
+open are closed all at once, which is safe there: the removal runs after the scope's page releases, so a program's
+cleanups between them have already run.
 
 `Page.close` and a context's removal wait the same way. `Page.close` sends its close in a fiber of the model's
 scope and is done once the page ends, whether or not the browser has answered; being an operation, it keeps its own
@@ -2262,7 +2277,7 @@ backend; `FileInput.remote` paths therefore can't be dropped.
 
 ## Shared DOM roles
 
-Role assertions, role locators, and snapshots use one DOM role computation, retaining HTML-AAM `generic` roles for plain elements such as `div`. This keeps existing locator and snapshot meaning consistent even where Playwright omits generic roles. An implicit `generic` is only HTML-AAM's fallback for an element with no role of its own, such as a bare `a`, a `span`, or an element whose role token is unknown, so it takes the name its author gives it with `aria-label`, `aria-labelledby`, or `title`, as in the browsers and Playwright; only an explicit `role="generic"` prohibits a name (an editor with a non-empty `aria-placeholder` is still named, as under any role that prohibits a name), and a presentation conflict on an element whose implicit role is `generic` is resolved as for an element with no role. Presentation conflicts and required-child inheritance are resolved in that shared computation, including inherited-role exceptions on the child and cancellation on its parent. Tabindex focusability uses HTML integer parsing: skip ASCII whitespace, accept an optional sign and leading ASCII digits, and ignore trailing text. This agrees with native focus behavior for `0.5` and `2abc`; copying Playwright’s JavaScript number conversion would reject `2abc` and accept non-ASCII leading whitespace. Rejected: a matcher-specific role model that changes the meaning of the same element between querying, asserting, and inspecting it; copying upstream inheritance where it conflicts with ARIA's focusability or global-property exceptions; dropping the implicit `generic` role to match Playwright, which would change what role locators and snapshots find; and prohibiting a name on an implicit `generic`, which drops labels the browsers and Playwright keep.
+Role assertions, role locators, and snapshots use one DOM role computation, retaining HTML-AAM `generic` roles for plain elements such as `div`. This keeps existing locator and snapshot meaning consistent even where Playwright omits generic roles. An implicit `generic` is only HTML-AAM's fallback for an element with no role of its own, such as a bare `a`, a `span`, or an element whose role token is unknown, so it takes the name its author gives it with `aria-label`, `aria-labelledby`, or `title`, as in the browsers and Playwright; only an explicit `role="generic"` prohibits a name (an editor with a non-empty `aria-placeholder` is still named, as under any role that prohibits a name), and a presentation conflict on an element whose implicit role is `generic` is resolved as for an element with no role. Presentation conflicts and required-child inheritance are resolved in that shared computation, including inherited-role exceptions on the child and cancellation on its parent. Tabindex focusability uses HTML integer parsing: skip ASCII whitespace, accept an optional sign and leading ASCII digits, and ignore trailing text. This agrees with native focus behavior for `0.5` and `2abc`; copying Playwright’s JavaScript number conversion would reject `2abc` and accept non-ASCII leading whitespace. Focusable, for that conflict, means what takes focus: an element that isn't disabled and is one of these: an element with an integer `tabindex`; a button, select, textarea, or input other than `hidden`; an `a` or `area` with `href` outside an editor; and an editing host or the body of an editable page. Inheriting editability, having its own `contenteditable` inside another editor, being a link (HTML or SVG) there, or being a `details` doesn't by itself make an element focusable. So unlike Playwright's, a link in an editor and a `details` element with no `tabindex` or global ARIA attribute keep `role="none"`, as in Chromium. Rejected: a matcher-specific role model that changes the meaning of the same element between querying, asserting, and inspecting it; copying upstream inheritance where it conflicts with ARIA's focusability or global-property exceptions; dropping the implicit `generic` role to match Playwright, which would change what role locators and snapshots find; and prohibiting a name on an implicit `generic`, which drops labels the browsers and Playwright keep.
 
 ## Retrying CSS assertion cardinality
 
@@ -3310,3 +3325,12 @@ the partitioned one as `Unsupported`. Chromium and stock WebKit reported `SameSi
 stored nothing. So refusing them is
 the one outcome every backend can share, and a test can't pass against a state real users never reach. Rejected:
 handing them to the browser as they are and documenting each browser's outcome, as Playwright does.
+
+## Release labels are `@see` links to their explanation
+
+The open-output and unstable-Effect-types labels are written as
+`@see [Open output](https://usestrider.dev/docs/versioning#open-outputs)` and its counterpart, and the reference and
+`INDEX.md` render those two links as labels. The JSDoc checker is vendored from Effect and accepts only its own tags,
+so a custom tag such as `@open` would fail it, and editing it would leave Effect's contract. It refuses a `{@link}` to
+a URL but accepts a Markdown link, and a label that is its own link can't lose its explanation. Rejected: custom tags
+with a patched checker, and a list of labelled declarations kept beside the source, which drifts from it.
