@@ -649,3 +649,15 @@ describe("BidiAdapter viewports", () => {
       }).pipe(Effect.provideService(BrowserClock.CurrentClock, clock))
     }))
 })
+
+it.effect("fails a page's declaration as gone when Firefox refuses its command because the page closed", () =>
+  Effect.gen(function*() {
+    const { state, session, page } = yield* make()
+    const closing = page("closing")
+    session.rejects = (entry) => entry.method === "network.setExtraHeaders"
+    const failure = yield* Declare.declare(state, { _tag: "Page", page: closing.id }, {
+      _tag: "Override",
+      override: { _tag: "ExtraHeaders", headers: { "x-gone": "yes" } }
+    }).pipe(Effect.flip)
+    assert.strictEqual((failure as Adapter.AdapterError).reason?._tag, "Gone", String(failure))
+  }).pipe(Effect.scoped))

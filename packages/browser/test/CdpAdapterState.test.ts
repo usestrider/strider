@@ -21001,3 +21001,114 @@ describe("CDP element and page commands on an ending session", () => {
       assert.deepStrictEqual(error.reason.reason, new Target.DocumentReplaced({}))
     }).pipe(Effect.scoped))
 })
+
+describe("CDP declarations on a page or context that has gone", () => {
+  const headers: Adapter.Declaration = {
+    _tag: "Override",
+    override: { _tag: "ExtraHeaders", headers: { "x-gone": "yes" } }
+  }
+
+  for (const scope of ["page", "context"] as const) {
+    it.effect(`refuses a declaration on a ${scope} that has gone, registering and sending nothing`, () =>
+      Effect.gen(function*() {
+        const sent: Array<string> = []
+        const recording = {
+          ...session,
+          send: (command: Protocol.Command<string, unknown, unknown>) =>
+            Effect.sync(() => {
+              sent.push(command.method)
+              return {}
+            })
+        } as unknown as ProtocolClient.Session
+        const { state, page, target } = yield* withPage(recording)
+        target.ended = true
+        Tree.endPage(state, page, new Target.PageClosed({ by: "command" }), "test")
+        state.pages.delete(page.id)
+        if (scope === "context") state.contexts.delete(page.context.id)
+        const exit = yield* Declare.declare(
+          state,
+          scope === "page" ? { _tag: "Page", page: page.id } : { _tag: "UserContext", context: page.context.id },
+          headers
+        ).pipe(Effect.exit)
+        const registered = state.registry.all().length
+        assert.deepStrictEqual(
+          {
+            failure: Exit.isFailure(exit) ? (Cause.squash(exit.cause) as Adapter.AdapterError).reason?._tag : "none",
+            registered,
+            sent
+          },
+          { failure: "Gone", registered: 0, sent: [] }
+        )
+      }).pipe(Effect.scoped))
+  }
+
+  // The page's session ends while the declaration's command to it is unanswered
+  for (const scope of ["page", "context"] as const) {
+    it.effect(`settles a ${scope}'s declaration when a page closes before answering it`, () =>
+      Effect.gen(function*() {
+        const started = yield* Deferred.make<void>()
+        const reply = yield* Deferred.make<unknown, Protocol.ProtocolError>()
+        const closing = {
+          ...session,
+          send: (command: Protocol.Command<string, unknown, unknown>) =>
+            command.method === "Network.setExtraHTTPHeaders"
+              ? Deferred.succeed(started, undefined).pipe(Effect.andThen(Deferred.await(reply)))
+              : Effect.succeed({})
+        } as unknown as ProtocolClient.Session
+        const { state, page, target } = yield* withPage(closing)
+        target.configured = true
+        Object.assign(target, { page })
+        const otherSent: Array<string> = []
+        if (scope === "context") {
+          const otherSession = {
+            ...session,
+            key: "S2",
+            send: (command: Protocol.Command<string, unknown, unknown>) =>
+              Effect.sync(() => {
+                otherSent.push(command.method)
+                return {}
+              })
+          } as unknown as ProtocolClient.Session
+          const otherTarget: State.TargetEntry = {
+            ...target,
+            targetId: "T2",
+            session: otherSession,
+            scripts: new Map()
+          }
+          state.targets.set(otherSession, otherTarget)
+          const other: State.PageEntry = { ...page, id: state.ids.navigable(), targetId: "T2", target: otherTarget }
+          Object.assign(otherTarget, { page: other })
+          state.pages.set(other.id, other)
+          const main = Tree.newFrame({
+            frameId: "T2",
+            id: other.id,
+            page: other,
+            parent: undefined,
+            owner: otherTarget
+          })
+          state.frames.set("T2", main)
+          state.navigables.set(other.id, main)
+        }
+        state.targets.set(closing, target)
+        const declaring = yield* Declare.declare(
+          state,
+          scope === "page" ? { _tag: "Page", page: page.id } : { _tag: "UserContext", context: page.context.id },
+          headers
+        ).pipe(Effect.exit, Effect.forkChild)
+        yield* Deferred.await(started)
+        target.ended = true
+        Tree.endPage(state, page, new Target.PageClosed({ by: "command" }), "test")
+        yield* Deferred.fail(
+          reply,
+          new Protocol.ProtocolError({ reason: new Protocol.SessionEnded({ why: "detached" }) })
+        )
+        const exit = yield* Fiber.join(declaring)
+        const failure = Exit.isFailure(exit) ? Cause.squash(exit.cause) as Adapter.AdapterError : undefined
+        if (scope === "page") assert.strictEqual(failure?.reason?._tag, "Gone", String(failure))
+        else {
+          assert.strictEqual(failure, undefined, String(failure))
+          assert.include(otherSent, "Network.setExtraHTTPHeaders")
+        }
+      }).pipe(Effect.scoped))
+  }
+})
