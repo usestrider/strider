@@ -233,6 +233,8 @@ describe("Firefox video file", () => {
           const page = yield* Browser.newPage()
           yield* page.goto(drawing, { waitUntil: "load" })
           const recording = yield* page.capability(Capability.Video, { path: target })
+          // Time for a frame: BiDi reports none, and the file Firefox writes can stay empty for seconds as it
+          // records, so there is nothing to wait for
           yield* Effect.sleep("800 millis")
           return recording
         }).pipe(Effect.provide(context), Scope.provide(own))
