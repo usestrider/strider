@@ -55,8 +55,11 @@ const change = (now: Interval, before: Interval) => {
 
 const grew = (now: Interval, before: Interval) => (change(now, before)?.low ?? 0) > 1
 
-const failureLines = (m: Measurements) =>
-  m.scenarios.flatMap((result) =>
+const failureLines = (m: Measurements) => {
+  const diagnostics = m.metadata?.["diagnosticFailures"] as
+    | ReadonlyArray<{ section: string; error: string }>
+    | undefined
+  const scenarios = m.scenarios.flatMap((result) =>
     (["strider", "playwright"] as const).flatMap((library) => {
       const prefix = `- ${engine(m)}, \`${short(m)}\`, ${result.scenario.title}, ${library}`
       const outcome = result.outcome[library]
@@ -70,7 +73,14 @@ const failureLines = (m: Measurements) =>
         ...[...errors].map(([error, repetitions]) => `${prefix}, timed repetitions ${repetitions.join(", ")}: ${error}`)
       ]
     })
-  ).map((line) => line.replace(/\n/g, " "))
+  )
+  return [
+    ...scenarios,
+    ...(diagnostics ?? []).map(({ error, section }) =>
+      `- ${engine(m)}, \`${short(m)}\`, diagnostic ${section}: ${error}`
+    )
+  ].map((line) => line.replace(/\n/g, " "))
+}
 
 /** One commit's failures in either order, each saying which it was seen in; a line seen in both is listed once */
 const failures = (first: Measurements, again: ReadonlyArray<Measurements>) => {
