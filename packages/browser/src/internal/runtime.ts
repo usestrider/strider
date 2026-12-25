@@ -1944,7 +1944,8 @@ const sendRoutedImpl = (
                         if (!waitForNavigation) {
                           return { response, routed }
                         }
-                        const leftCap = Math.min(waitCap, Math.max(0, yield* BrowserClock.left(at)))
+                        // The answer is held until the watch ends, so it ends as a round does, ahead of the deadline
+                        const leftCap = Math.min(waitCap, roundCap(yield* BrowserClock.left(at)))
                         if (leftCap <= 0) {
                           return { response, routed }
                         }
