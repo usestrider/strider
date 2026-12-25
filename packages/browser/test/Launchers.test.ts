@@ -432,6 +432,17 @@ describe("A launch's handshake", () => {
       assert.strictEqual(yield* Deferred.await(outcome), "PageReady")
     }).pipe(Effect.scoped))
 
+  it.live("CDP: names the unanswered context lookup even though a refused lookup is optional", () =>
+    Effect.gen(function*() {
+      const method = "Target.getBrowserContexts"
+      const browser = yield* scriptedBrowser({ results: cdpResults, delay: 0, unanswered: method })
+      const exit = yield* launching("300 millis")(CdpAdapter.connect(browser.transport, {
+        ownership: "launched",
+        sink: () => Effect.void
+      })).pipe(Effect.scoped, Effect.exit)
+      assertUnanswered(exit, method)
+    }))
+
   for (const backend of backends) {
     it.live(`${backend.name}: waits for a reply past the command timeout, until the launch's deadline`, () =>
       Effect.gen(function*() {
@@ -3601,8 +3612,8 @@ describe("WebKit launcher", () => {
         readonly completeHandshake?: boolean | undefined
         /** Each of the completed handshake's replies comes this long after its command. */
         readonly replyAfterMillis?: number | undefined
-        /** The command claiming the first window is never answered. */
-        readonly unansweredClaim?: boolean | undefined
+        /** Which command the browser leaves unanswered, claiming the first window or hiding the anchor. */
+        readonly unanswered?: "claim" | "hide" | undefined
         readonly closeHandshake?:
           | "before session reply"
           | "before automation target"
@@ -3815,7 +3826,7 @@ describe("WebKit launcher", () => {
                     [[1n, "Automation", "", "", false], [2n, "WebPage", "", "", false]]
                   ]))
                 }
-                if (step === 3 && spawnBehavior.unansweredClaim === true) return Effect.never
+                if (step === 3 && spawnBehavior.unanswered === "claim") return Effect.never
                 if (step >= 2 && step <= 4) {
                   return Deferred.await(commands[step - 2]!).pipe(
                     Effect.delay(spawnBehavior.replyAfterMillis ?? 0),
@@ -3841,6 +3852,7 @@ describe("WebKit launcher", () => {
                   ]))
                 }
                 if (step === 6) {
+                  if (spawnBehavior.unanswered === "hide") return Effect.never
                   return Deferred.await(commands[3]!).pipe(
                     Effect.delay(spawnBehavior.replyAfterMillis ?? 0),
                     Effect.map((id) =>
@@ -3946,12 +3958,23 @@ describe("WebKit launcher", () => {
     it.effect("fails with the launch's Timeout, naming the command its browser never answered", () =>
       Effect.gen(function*() {
         const result = yield* scriptedLaunch(
-          () => ({ held: true, completeHandshake: true, unansweredClaim: true }),
+          () => ({ held: true, completeHandshake: true, unanswered: "claim" }),
           undefined,
           "5 seconds",
           asLaunch("300 millis")
         )
         assertUnanswered(result.exit, "Automation.createBrowsingContext")
+      }))
+
+    it.effect("times out when hiding the anchor uses up the launch deadline", () =>
+      Effect.gen(function*() {
+        const result = yield* scriptedLaunch(
+          () => ({ held: true, completeHandshake: true, unanswered: "hide" }),
+          undefined,
+          "5 seconds",
+          asLaunch("300 millis")
+        )
+        assertUnanswered(result.exit, "Automation.hideWindowOfBrowsingContext")
       }))
 
     for (const stage of ["before session reply", "before automation target", "before anchor announcement"] as const) {
