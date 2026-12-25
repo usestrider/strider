@@ -5728,10 +5728,9 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               editorBlurOnKeyDown: `<div id="field" contenteditable>old</div>${
                 focusOnDelete("document.activeElement.blur()")
               }`,
-              editorOwnButtonOnKeyDown:
-                `<div contenteditable><p id="field">old</p><span contenteditable="false">${
-                  focusOnDelete("button.focus()")
-                }</span></div>`
+              editorOwnButtonOnKeyDown: `<div contenteditable><p id="field">old</p><span contenteditable="false">${
+                focusOnDelete("button.focus()")
+              }</span></div>`
             }
             const page = yield* newPage
             const wrong: Array<string> = []
@@ -5771,12 +5770,12 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             // A design-mode document takes keys on some backends wherever its selection is: it succeeds only if it did
             for (const framed of [false, true]) {
               const button = framed ? "parent.document.querySelector('button')" : "document.querySelector('button')"
-              const document = `<p id="field">old</p><script>document.designMode = "on"
+              const markup = `<p id="field">old</p><script>document.designMode = "on"
                 document.addEventListener("keydown", () => ${button}.focus(), { once: true })</script>`
               const { url } = yield* fixture(() =>
                 framed
-                  ? `<button>b</button><iframe srcdoc="${document.replaceAll('"', "&quot;")}"></iframe>`
-                  : `<button>b</button>${document}`
+                  ? `<button>b</button><iframe srcdoc="${markup.replaceAll("\"", "&quot;")}"></iframe>`
+                  : `<button>b</button>${markup}`
               )
               const root = framed ? page.frame(page.locator("iframe")) : page
               for (const [action, run] of [["clear", "clear"], ["fill", "fill"]] as const) {

@@ -147,7 +147,7 @@ const closePanel = Effect.fn("closePanel")(function*(page: Page.Page) {
 
 `fill` also fails with `BackendFailure` (`method: "insertText"`) when none of its text went in because the element
 stopped taking it, as when the page replaces the field or makes it read-only as it takes focus, or turns off design
-mode in its `beforeinput` handler. The page canceling
+mode in its `beforeinput` handler, or moves the focus to something that takes no text, such as a button. The page canceling
 `beforeinput` to write the text itself isn't a failure; [`Locator.fill`'s reference](/docs/api/browser/Locator#Locator.fill)
 says where Chromium can't see that it did. An empty `fill`, and `clear`, fail the same way, with `method: "input"`, when
 nothing was deleted; canceling the Delete key's `keydown` on the field isn't a failure either. Locate the field the

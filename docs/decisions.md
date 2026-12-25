@@ -2645,7 +2645,12 @@ document already open at attach or rewritten by `document.open()`, an unseen can
 unable to take text still fails. On stock WebKit, whose editing command sends `input` only when `beforeinput` wasn't
 canceled, that `input` stands in for a `beforeinput` the watch didn't see; where earlier window listeners stop both in a
 rewritten document, a fill that inserted nothing succeeds. Rejected: failing only after a seen `beforeinput`, which
-would pass a field replaced as it takes focus. An empty fill, and `clear`, follow the same rule on every backend, where
+would pass a field replaced as it takes focus. Where the focus is comes from the focused element as well as the editing
+command's answer: that answer is the selection's, which Chromium and Firefox leave in an editor after the page focuses a
+button, while keys go by the focus. A frame's document whose focus left for another has it on its body, as one in design
+mode does that kept it, so `hasFocus` tells them apart there; the top document's is false whenever its window lacks the
+system's focus, so it isn't asked. Rejected: the command's answer alone, which reports success with nothing deleted.
+An empty fill, and `clear`, follow the same rule on every backend, where
 the content should become empty: stock WebKit's `input`, which fires where nothing was deleted too, counts only where
 the content changed or is no longer selected, and a `keydown` the page cancels on the field counts as a canceled
 `beforeinput` does. One canceled elsewhere doesn't, since a replaced field's key lands on the `body`, where an
