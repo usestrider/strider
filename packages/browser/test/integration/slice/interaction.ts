@@ -5699,6 +5699,8 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             const focusOnDelete = (move: string) =>
               `<button>b</button><iframe></iframe><script>{ const button = document.querySelector("button")
                 document.addEventListener("keydown", () => { ${move} }, { once: true }) }</script>`
+            const saysUnchanged = (failure: unknown) =>
+              isUndeleted(failure) && String(failure).includes("stopped taking text or lost the focus")
             const framedOnSelection = {
               input: `<input id="field" value="old">`,
               editor: `<div id="field" contenteditable>old</div>`
@@ -5739,7 +5741,6 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               const field = page.locator("#field")
               for (const [action, run] of [["clear", field.clear()], ["fill", field.fill("")]] as const) {
                 yield* page.goto(url, { waitUntil: "load" })
-                yield* page.activate
                 const result = yield* run.pipe(Effect.result)
                 const left = /^editor|^editingOff|^formatted/.test(name)
                   ? yield* field.readText
@@ -5762,6 +5763,22 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             if (cleared._tag === "Success" ? remaining !== "" : !isUndeleted(cleared.failure) || remaining !== "oldb") {
               wrong.push(`nested button: ${cleared._tag}, left ${remaining}`)
             }
+            // The watch can't see into a frame's document, so it fails wherever the target is unchanged
+            const inFrame = yield* fixture(() =>
+              `<div id="field" contenteditable>old</div><iframe srcdoc="<input value=other>"></iframe>
+                <script>document.addEventListener("keydown",
+                  () => document.querySelector("iframe").contentDocument.querySelector("input").focus(),
+                  { once: true })</script>`
+            )
+            yield* page.goto(inFrame.url, { waitUntil: "load" })
+            const outer = page.locator("#field")
+            const moved = yield* outer.clear().pipe(Effect.result)
+            const kept = yield* outer.readText
+            if (moved._tag === "Success" ? kept !== "" : !saysUnchanged(moved.failure) || kept !== "old") {
+              wrong.push(
+                `input in a frame: ${moved._tag === "Success" ? "Success" : String(moved.failure)}, left ${kept}`
+              )
+            }
             // Text too, where the focus leaves once the contents are selected
             for (const [name, html] of Object.entries(framedOnSelection)) {
               const { url } = yield* fixture(() =>
@@ -5769,7 +5786,6 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                   () => document.querySelector("iframe").focus(), { once: true })</script>`
               )
               yield* page.goto(url, { waitUntil: "load" })
-              yield* page.activate
               const field = page.locator("#field")
               const result = yield* field.fill("new").pipe(Effect.result)
               const left = name === "editor" ? yield* field.readText : yield* field.readValue
@@ -5791,11 +5807,10 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                   : `<button>b</button>${markup}`
               )
               const root = framed ? page.frame(page.locator("iframe")) : page
-              for (const [action, run] of [["clear", "clear"], ["fill", "fill"]] as const) {
+              for (const action of ["clear", "fill"] as const) {
                 yield* page.goto(url, { waitUntil: "load" })
-                yield* page.activate
                 const field = root.locator("#field")
-                const result = yield* (run === "clear" ? field.clear() : field.fill("")).pipe(Effect.result)
+                const result = yield* (action === "clear" ? field.clear() : field.fill("")).pipe(Effect.result)
                 const left = yield* field.readText
                 if ((result._tag === "Success") !== (left === "")) {
                   wrong.push(`design mode${framed ? " in a frame" : ""} ${action}: ${result._tag}, left ${left}`)
@@ -5865,7 +5880,6 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             for (const [name, [html, left]] of Object.entries(pages)) {
               const { url } = yield* fixture(() => html)
               yield* page.goto(url, { waitUntil: "load" })
-              yield* page.activate
               const field = page.locator("#field")
               const result = yield* field.clear().pipe(Effect.result)
               assert(result._tag === "Success", `${name}: ${result._tag === "Failure" ? String(result.failure) : ""}`)

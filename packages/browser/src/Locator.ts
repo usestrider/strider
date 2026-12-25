@@ -2065,14 +2065,16 @@ export interface Locator extends ReadonlyLocator {
    * taking text first, as when the page replaces it or makes it read-only as it takes focus or in its `beforeinput`
    * handler, or turns design mode off there, or when the page moves the focus off it to something that takes no text,
    * as to a button on the key's `keydown`. Where the focus moves to another field, the key goes to that field and
-   * `clear` succeeds. Clearing a field that's already empty succeeds, as does a page canceling the key's `keydown` on
-   * the field or its `beforeinput`.
+   * `clear` succeeds, except that a field in a frame's document can't be seen: `clear` can fail although that field
+   * changed. Clearing a field that's already empty succeeds, as does a page canceling the key's `keydown` on the field
+   * or its `beforeinput`.
    *
    * **Gotchas**
    *
    * The failure goes unseen on a `contenteditable` element whose content has no text, such as only an image. A
    * canceled `keydown` or `beforeinput` that an earlier listener of the page's stops can go unseen, and if the element
-   * also stops taking text or loses the focus, `clear` fails: on Chromium only where Strider couldn't listen first, as `fill` describes.
+   * also stops taking text, or loses the focus to something that takes no text, `clear` fails: on Chromium only where
+   * Strider couldn't listen first, as `fill` describes.
    * `clear` also fails when an earlier window listener of the page's stops the deletion's `beforeinput` or `input`
    * while the page puts the contents back and locks the field: on Firefox in any document, and on Chromium and stock
    * WebKit only where Strider couldn't listen first.
@@ -2155,8 +2157,9 @@ export interface Locator extends ReadonlyLocator {
    *   button or a frame: the element is unchanged, the focus is nowhere that takes text, and the page didn't cancel
    *   `beforeinput`. A field that keeps the focus and refuses the text, as with
    *   `maxlength="0"`, isn't a failure. Where the page moves the focus to another field before the text is inserted,
-   *   the text goes into that field and the fill succeeds. On Firefox and stock WebKit, whose text the page's
-   *   editing command inserts, a fill also fails when that command reports that it inserted nothing.
+   *   the text goes into that field and the fill succeeds, except that a field in a frame's document can't be seen:
+   *   the fill can fail although that field changed. On Firefox and stock WebKit, whose text the page's editing
+   *   command inserts, a fill also fails when that command reports that it inserted nothing.
    * - An empty value fails with `BackendFailure` (`method: "input"`) when nothing was deleted because the element
    *   stopped taking text first, or lost the focus; see `clear`.
    * - A fill with text can fail although it went in, where the page puts the old value back and locks the field: on
@@ -2169,7 +2172,8 @@ export interface Locator extends ReadonlyLocator {
    * - On Chromium, a page's canceled `beforeinput` goes unseen when an earlier window listener stops it in a
    *   document where Strider couldn't listen first: one already open when Strider attached, a new page's or popup's
    *   first blank document, or one `document.open()` rewrote, as `Page.setContent` does. Where that handler also
-   *   leaves the element unable to take text, to write the text itself later, the fill fails.
+   *   leaves the element unable to take text, or loses the focus to something that takes no text, to write the text
+   *   itself later, the fill fails.
    * - On stock WebKit, for a guarded fill (a non-input, non-textarea element in a `designMode` document) in an
    *   unbootstrapped initial document (such as an initial `window.open()` popup before navigation) that already has
    *   undo history, if earlier capture listeners hide both `beforeinput` and `input` via a saved or

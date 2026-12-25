@@ -6471,9 +6471,10 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
    * Whether the focus is somewhere that takes the input meant for `target`. The editing command answers for the
    * selection, which Chromium and Firefox leave in an editor when the focus moves to a button, a frame or nowhere,
    * while keys go by the focus. So the focus is also on a text field, on the target or what edits it, or on another
-   * editor. A frame's document that lost the focus to another has it on its body, as design mode does that kept it,
-   * so there `hasFocus` tells them apart. It isn't asked of the top document, where it's false whenever the window
-   * lacks the system's focus.
+   * editor. Inside the target, only editable content takes it, not a button the page keeps out of the editing. An edit
+   * in another document, as in a field in a frame, can't be seen. A frame's document that lost the focus to another
+   * has it on its body, as design mode does that kept it, so there `hasFocus` tells them apart. It isn't asked of the
+   * top document, where it's false whenever the window lacks the system's focus.
    */
   const takesInput = (target: Element): boolean => {
     if (!dom.queryCommandEnabled(document, "insertText")) return false
@@ -6481,6 +6482,9 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     const active = deepActive()
     if (active === null) return false
     if (isHTML(active, "textarea") || (isHTML(active, "input") && TYPED_TYPES.includes(active.type))) return true
+    if (active !== target && flatContains(target, active)) {
+      return isHTMLElement(active) && dom.isContentEditable(active)
+    }
     // Design mode makes a button editable too, so another editor is one the page made so itself
     return focusElsewhere(target) === null ||
       (isHTMLElement(active) && dom.isContentEditable(active) && active.contentEditable !== "inherit")
@@ -6508,13 +6512,14 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
    * listened on too.
    *
    * `nothing` says that none of the text went in, or that nothing was deleted: the content is as it was and isn't the
-   * text already, the focus is nowhere that takes it (`takesInput`), and the page didn't cancel the input. An `input` that counts
-   * calls `onTaken`. For `command`, which WebKit follows with `input` even when nothing went in, only one that finds
-   * the content changed counts. WebKit also always dispatches `beforeinput` first, so a command whose `beforeinput`
-   * never got here may have been canceled, unless its `input`, of type `insertText`, did: WebKit sends none for a
-   * canceled one. The command's `input` arrives on `target` or an editable element around it, as the `body` in design
-   * mode: one elsewhere is the page's own edit of another field. A canceled insertion has no `input`: for the
-   * browser's, a task after its `beforeinput`, when every listener has run, calls `onTaken` unless nothing went in.
+   * text already, the focus is nowhere that takes it (`takesInput`), and the page didn't cancel the input. It says
+   * nothing of another document, whose edits the watch can't see. An `input` that counts calls `onTaken`. For
+   * `command`, which WebKit follows with `input` even when nothing went in, only one that finds the content changed
+   * counts. WebKit also always dispatches `beforeinput` first, so a command whose `beforeinput` never got here may
+   * have been canceled, unless its `input`, of type `insertText`, did: WebKit sends none for a canceled one. The
+   * command's `input` arrives on `target` or an editable element around it, as the `body` in design mode: one
+   * elsewhere is the page's own edit of another field. A canceled insertion has no `input`: for the browser's, a task
+   * after its `beforeinput`, when every listener has run, calls `onTaken` unless nothing went in.
    */
   const watchInsertion = (
     target: Element,

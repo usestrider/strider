@@ -2649,7 +2649,8 @@ would pass a field replaced as it takes focus. Where the focus is comes from the
 command's answer: that answer is the selection's, which Chromium and Firefox leave in an editor after the page focuses a
 button, while keys go by the focus. A frame's document whose focus left for another has it on its body, as one in design
 mode does that kept it, so `hasFocus` tells them apart there; the top document's is false whenever its window lacks the
-system's focus, so it isn't asked. Rejected: the command's answer alone, which reports success with nothing deleted.
+system's focus, so it isn't asked. The watch can't see an edit in another document, so a fill whose focus moved to a
+field in a frame fails where its own element is unchanged. Rejected: the command's answer alone, which reports success with nothing deleted.
 An empty fill, and `clear`, follow the same rule on every backend, where
 the content should become empty: stock WebKit's `input`, which fires where nothing was deleted too, counts only where
 the content changed or is no longer selected, and a `keydown` the page cancels on the field counts as a canceled
