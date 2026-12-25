@@ -3047,6 +3047,11 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       let at = { ...point }
       // Each iframe's origin in its parent's viewport, by hop
       const origins: Array<{ readonly x: number; readonly y: number }> = []
+      // Why the hop that missed, or is inert, isn't ready, and the outermost reason an iframe is inert. One that turned
+      // inert since the round answers as inert, not as covered, and a document inside an inert iframe is hit by
+      // nothing, so from there on the iframes further out are asked only whether they are the same and inert
+      let missed: Engine.NotReady | undefined
+      let inert: Engine.NotReady | undefined
       for (const [index, hop] of [...routed.hops.entries()].reverse()) {
         if (Runtime.pendingNavigation(page.state.getUnsafe(), page.id, targetFrame) !== undefined) {
           return { _tag: "Navigating", frame: targetFrame } as const
@@ -3056,10 +3061,10 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
             Runtime.sendToDocument(runtime, page, hop.document, {
               op: "frame",
               steps: hop.steps,
-              scroll: checks.inViewport,
+              scroll: missed === undefined && checks.inViewport,
               visible: checks.visible,
               cap: Runtime.roundCap((yield* Operation.record).left()),
-              point: checks.receivesPointer ? at : null,
+              point: missed === undefined && checks.receivesPointer ? at : null,
               identity: hop.identity,
               ...(checks.notInert ? { inert: true } : {}),
               ...Runtime.shownAt(routed.hops, index)
@@ -3074,33 +3079,22 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           return { _tag: "NotReady", reason: { _tag: "NoMatch" } } as const
         }
         const frame = answer.value.value
+        inert = frame.inert ?? inert
+        if (missed !== undefined) continue
         if (frame.shown === "boxless" || (checks.visible && frame.shown === "hidden")) {
           return { _tag: "NotReady", reason: { _tag: "NotVisible" } } as const
         }
-        // One that turned inert since the round: inert, not covered, naming the outermost, since that's the one a
-        // round watches. A document inside an inert iframe is hit by nothing, so a miss asks the outer ones too
-        if (checks.notInert && (frame.inert !== undefined || frame.covered !== null)) {
-          for (const [outer, each] of routed.hops.entries()) {
-            const read = yield* Runtime.sendToDocument(runtime, page, each.document, {
-              op: "frame",
-              steps: each.steps,
-              scroll: false,
-              point: null,
-              inert: true,
-              ...Runtime.shownAt(routed.hops, outer)
-            }, id)
-            if (Option.isSome(read) && read.value._tag === "Frame" && read.value.inert !== undefined) {
-              return { _tag: "NotReady", reason: read.value.inert } as const
-            }
-          }
-          if (frame.inert !== undefined) return { _tag: "NotReady", reason: frame.inert } as const
-        }
         // The iframe moved into view: the point inside it is right, but the next round reads it again
-        if (frame.scrolled) return { _tag: "NotReady", reason: { _tag: "OutsideViewport" } } as const
-        if (frame.covered !== null) return { _tag: "NotReady", reason: frame.covered } as const
+        const reason = frame.inert ?? (frame.scrolled ? { _tag: "OutsideViewport" } as const : frame.covered)
+        if (reason !== null) {
+          if (!checks.notInert) return { _tag: "NotReady", reason } as const
+          missed = reason
+          continue
+        }
         at = { x: at.x + frame.origin.x, y: at.y + frame.origin.y }
         origins[index] = frame.origin
       }
+      if (missed !== undefined) return { _tag: "NotReady", reason: inert ?? missed } as const
       const path: Array<Adapter.InputFrame["path"][number]> = []
       for (const [index, hop] of routed.hops.entries()) {
         const outer = path.at(-1)?.origin ?? { x: 0, y: 0 }
