@@ -28,66 +28,67 @@ Times are milliseconds; each cell is **p50 / p90**. Gaps use `(Strider / Playwri
 
 ## Retained correctness observations
 
-- All inputs ran on GitHub-hosted runners through the benchmarks workflow, 20 repetitions, one job per browser with fca7e7c1's harness first: Chromium https://github.com/usestrider/strider/actions/runs/51749082137, Firefox https://github.com/usestrider/strider/actions/runs/51749103764. The workflow keeps their artifacts for 30 days.
-- Firefox launch was higher on 21e345cf than on fca7e7c1 in that job, so Firefox ran again with the two commits in the opposite order (https://github.com/usestrider/strider/actions/runs/51761091930). There the paired gap was +54.8% [+46.0%, +64.1%] on 21e345cf and +37.8% [+28.0%, +48.4%] on fca7e7c1. The intervals overlap, so this is not called a regression, though 21e345cf was higher in both orders. Playwright's own p50 launch was 1180 ms in the first job and 1593 ms in the second.
-- On Firefox, Strider logged one rejected route decision during the SauceDemo scenario: network.provideResponse for checkmark-VLWQafip.png answered that the blocked request was not found. The request was left to continue and every attempt passed. The cause is not established.
+- All inputs ran on GitHub-hosted runners through the benchmarks workflow, 20 repetitions, one job per browser and order. With fca7e7c1's harness first: Chromium https://github.com/usestrider/strider/actions/runs/51749082137, Firefox https://github.com/usestrider/strider/actions/runs/51749103764. With 21e345cf's first: Chromium https://github.com/usestrider/strider/actions/runs/51769350707, Firefox https://github.com/usestrider/strider/actions/runs/51761091930. The workflow keeps their artifacts for 30 days. Gaps in the tables are from the runs with fca7e7c1 first.
+- Firefox launch regressed: its gap to Playwright grew in both orders. With fca7e7c1 first it went from +47.2% [+43.3%, +51.3%] to +70.4% [+65.1%, +75.8%], a change of +15.8% [+11.2%, +20.5%]; with 21e345cf first, from +37.8% [+28.0%, +48.4%] to +54.8% [+46.0%, +64.1%], a change of +12.3% [+2.6%, +22.9%]. Playwright's own p50 launch was 1180 ms in the first job and 1593 ms in the second.
+- Chromium's navigation scenario changed by +5.0% [+0.6%, +9.6%] with fca7e7c1 first and +3.8% [-0.2%, +8.0%] with 21e345cf first, so it is not a regression. Its HAR scenario changed by +2.3% [-1.9%, +6.7%] and +5.0% [+0.6%, +9.5%]: higher in one order only. With 21e345cf first, Chromium's launch gap on 21e345cf was +18.5% [+0.1%, +40.2%], inconclusive, against +7.7% [+5.2%, +10.2%] in the other job.
+- On Firefox, Strider logged one rejected route decision during the SauceDemo scenario: network.provideResponse for checkmark-VLWQafip.png answered that the blocked request was not found. The request had already ended when the route's answer arrived, and every attempt passed.
 
 ## Before and after
 
-Baseline `fca7e7c1` against main `21e345cf`, each running its own harness. For each browser both ran on one hosted runner, the baseline first. A gap is the geometric mean of the paired Strider / Playwright ratios, minus one, with its two-sided 95% Student t interval. Drift is Playwright's own time on main over its time at the baseline, p50 / p90.
+Baseline `fca7e7c1` against main `21e345cf`, each running its own harness. For each browser both ran on one hosted runner, the baseline first. A gap is the geometric mean of the paired Strider / Playwright ratios, minus one, with its two-sided 95% Student t interval. Change is main's Strider / Playwright ratio over the baseline's, minus one, with Welch's 95% interval on the logs of the paired ratios. Drift is Playwright's own time on main over its time at the baseline, p50 / p90.
 
-**behind**: the interval on main lies wholly above +10%. **inconclusive**: only its middle does, so it isn't a pass. **regressed**: the interval on main lies wholly above the baseline's, also with the two commits run in the opposite order; **not confirmed swapped** and **higher, one order only** are not regressions.
+**behind**: the interval on main lies wholly above +10%. **inconclusive**: only its middle does, so it isn't a pass. **regressed**: the change's interval lies wholly above zero, also with the two commits run in the opposite order; **not confirmed swapped** and **higher, one order only** are not regressions.
 
-Run a second time in the opposite order: firefox.
+Run a second time in the opposite order: chromium, firefox.
 
 † The scenario's program differs between the two commits, so its change includes the program's.
 
-| Browser | Scenario | Baseline gap | Main gap | Playwright drift | Status |
-|---|---|---:|---:|---:|---|
-| chromium | Launch, first page, and shutdown | +39.4% [+29.4%, +50.1%] | +7.7% [+5.2%, +10.2%] | -3.3% / -9.4% | – |
-| chromium | 20 pages in one context | +61.2% [+59.2%, +63.2%] | -7.7% [-9.0%, -6.4%] | -3.5% / -5.5% | – |
-| chromium | 300 actions in one session | +95.2% [+95.0%, +95.4%] | -0.0% [-0.2%, +0.2%] | -0.0% / -0.0% | – |
-| chromium | 4 parallel tests sharing one browser | +33.8% [+31.8%, +35.8%] | -4.9% [-7.1%, -2.6%] | -3.2% / -3.0% | – |
-| chromium | The README's program | +9.2% [+5.1%, +13.5%] | +3.4% [-0.6%, +7.6%] | -1.4% / -1.9% | – |
-| chromium | A login reused through storage state | +6.3% [+4.1%, +8.6%] | +1.3% [-1.2%, +3.8%] | -5.7% / -5.1% | – |
-| chromium | A popup with a dialog inside it | +7.6% [+4.9%, +10.3%] | -1.6% [-4.6%, +1.5%] | -3.2% / -5.1% | – |
-| chromium | A route that blocks analytics | +5.1% [+2.1%, +8.1%] | +1.7% [-2.3%, +5.9%] | -2.1% / -1.6% | – |
-| chromium | A file upload, from bytes | +26.0% [+20.0%, +32.3%] | +7.0% [+4.1%, +10.0%] | -1.2% / -5.5% | – |
-| chromium | A response's body, from a click | +6.0% [+3.1%, +9.0%] | +6.0% [+2.1%, +10.1%] | -5.8% / -2.2% | – |
-| chromium | Waiting for the navigation a click causes | +0.8% [-2.1%, +3.7%] | +5.8% [+2.3%, +9.5%] | -6.2% / -10.9% | – |
-| chromium | A HAR recorded, then replayed | +8.4% [+6.3%, +10.6%] | +10.9% [+6.8%, +15.2%] | -4.7% / -6.1% | inconclusive |
-| chromium | The Internet's login † | +1.8% [-1.6%, +5.3%] | -6.1% [-12.6%, +0.8%] | -3.8% / +17.4% | – |
-| chromium | The Internet's dynamic controls † | -5.8% [-6.5%, -5.0%] | -7.5% [-8.3%, -6.8%] | -0.1% / +1.2% | – |
-| chromium | A video of a run | – | – | – | baseline only |
-| chromium | A video of a run, on Firefox | – | – | – | baseline only |
-| chromium | 20 pages in one context, emulating focus | – | -7.4% [-8.5%, -6.3%] | – | main only |
-| chromium | SauceDemo checkout workflow | – | -7.7% [-9.8%, -5.5%] | – | main only |
-| chromium | Books to Scrape paginated catalog | – | +1.8% [-1.8%, +5.4%] | – | main only |
-| chromium | TodoMVC React session | – | -1.9% [-3.3%, -0.4%] | – | main only |
-| chromium | The Internet's TinyMCE iframe editor | – | +9.1% [+3.5%, +15.0%] | – | main only |
-| chromium | The Internet's HTML drag and drop | – | -5.3% [-10.6%, +0.3%] | – | main only |
-| chromium | The Internet's infinite scroll | – | +6.8% [+0.2%, +13.9%] | – | main only |
-| chromium | The Internet's sortable data tables | – | -7.2% [-13.1%, -0.8%] | – | main only |
-| firefox | Launch, first page, and shutdown | +47.2% [+43.3%, +51.3%] | +70.4% [+65.1%, +75.8%] | +0.9% / +0.5% | behind; not confirmed swapped |
-| firefox | 20 pages in one context | +11.8% [+8.1%, +15.7%] | +7.4% [+3.3%, +11.7%] | +0.9% / +1.1% | – |
-| firefox | 300 actions in one session | +32.5% [+31.7%, +33.3%] | -30.6% [-31.0%, -30.3%] | -0.1% / -0.7% | – |
-| firefox | 4 parallel tests sharing one browser | +6.4% [+0.5%, +12.7%] | -15.0% [-19.3%, -10.4%] | -1.4% / -1.5% | – |
-| firefox | The README's program | +5.8% [-12.7%, +28.4%] | -0.8% [-17.4%, +19.0%] | +2.3% / -4.1% | – |
-| firefox | A login reused through storage state | +38.5% [+18.6%, +61.6%] | +15.3% [-0.3%, +33.2%] | -6.9% / -4.4% | inconclusive |
-| firefox | A popup with a dialog inside it | +56.3% [+28.3%, +90.4%] | +15.1% [-2.7%, +36.1%] | -1.7% / -9.5% | inconclusive |
-| firefox | A route that blocks analytics | +38.2% [+7.8%, +77.2%] | +19.4% [-4.0%, +48.6%] | -14.6% / -11.8% | inconclusive |
-| firefox | A file upload, from bytes | +30.9% [+6.2%, +61.3%] | +2.7% [-18.4%, +29.3%] | -16.5% / -11.0% | – |
-| firefox | A response's body, from a click | +38.6% [+12.3%, +71.1%] | +12.4% [-7.7%, +36.9%] | -0.5% / -12.2% | inconclusive |
-| firefox | Waiting for the navigation a click causes | +15.8% [+2.9%, +30.4%] | +1.9% [-12.6%, +18.8%] | -3.3% / +14.8% | – |
-| firefox | A HAR recorded, then replayed | +42.4% [+14.8%, +76.7%] | +15.6% [-3.9%, +39.0%] | -5.1% / -8.2% | inconclusive |
-| firefox | The Internet's login † | incomplete | +40.7% [+23.9%, +59.8%] | +0.3% / +33.1% | behind |
-| firefox | The Internet's dynamic controls † | -3.1% [-4.3%, -1.9%] | -5.3% [-6.6%, -4.0%] | -0.3% / -1.2% | – |
-| firefox | SauceDemo checkout workflow | – | +11.4% [+3.0%, +20.6%] | – | main only; inconclusive |
-| firefox | Books to Scrape paginated catalog | – | +46.7% [+38.0%, +56.0%] | – | main only; behind |
-| firefox | TodoMVC React session | – | -5.5% [-9.6%, -1.2%] | – | main only |
-| firefox | The Internet's TinyMCE iframe editor | – | +28.2% [+14.8%, +43.2%] | – | main only; behind |
-| firefox | The Internet's infinite scroll | – | +12.8% [-0.6%, +28.1%] | – | main only; inconclusive |
-| firefox | The Internet's sortable data tables | – | -1.9% [-15.2%, +13.5%] | – | main only |
+| Browser | Scenario | Baseline gap | Main gap | Change | Playwright drift | Status |
+|---|---|---:|---:|---:|---:|---|
+| chromium | Launch, first page, and shutdown | +39.4% [+29.4%, +50.1%] | +7.7% [+5.2%, +10.2%] | -22.8% [-28.4%, -16.7%] | -3.3% / -9.4% | – |
+| chromium | 20 pages in one context | +61.2% [+59.2%, +63.2%] | -7.7% [-9.0%, -6.4%] | -42.7% [-43.8%, -41.7%] | -3.5% / -5.5% | – |
+| chromium | 300 actions in one session | +95.2% [+95.0%, +95.4%] | -0.0% [-0.2%, +0.2%] | -48.8% [-48.9%, -48.7%] | -0.0% / -0.0% | – |
+| chromium | 4 parallel tests sharing one browser | +33.8% [+31.8%, +35.8%] | -4.9% [-7.1%, -2.6%] | -28.9% [-30.7%, -27.0%] | -3.2% / -3.0% | – |
+| chromium | The README's program | +9.2% [+5.1%, +13.5%] | +3.4% [-0.6%, +7.6%] | -5.3% [-10.2%, -0.2%] | -1.4% / -1.9% | – |
+| chromium | A login reused through storage state | +6.3% [+4.1%, +8.6%] | +1.3% [-1.2%, +3.8%] | -4.7% [-7.7%, -1.7%] | -5.7% / -5.1% | – |
+| chromium | A popup with a dialog inside it | +7.6% [+4.9%, +10.3%] | -1.6% [-4.6%, +1.5%] | -8.5% [-11.9%, -5.0%] | -3.2% / -5.1% | – |
+| chromium | A route that blocks analytics | +5.1% [+2.1%, +8.1%] | +1.7% [-2.3%, +5.9%] | -3.2% [-7.7%, +1.5%] | -2.1% / -1.6% | – |
+| chromium | A file upload, from bytes | +26.0% [+20.0%, +32.3%] | +7.0% [+4.1%, +10.0%] | -15.1% [-19.6%, -10.4%] | -1.2% / -5.5% | – |
+| chromium | A response's body, from a click | +6.0% [+3.1%, +9.0%] | +6.0% [+2.1%, +10.1%] | -0.0% [-4.4%, +4.6%] | -5.8% / -2.2% | – |
+| chromium | Waiting for the navigation a click causes | +0.8% [-2.1%, +3.7%] | +5.8% [+2.3%, +9.5%] | +5.0% [+0.6%, +9.6%] | -6.2% / -10.9% | not confirmed swapped |
+| chromium | A HAR recorded, then replayed | +8.4% [+6.3%, +10.6%] | +10.9% [+6.8%, +15.2%] | +2.3% [-1.9%, +6.7%] | -4.7% / -6.1% | inconclusive |
+| chromium | The Internet's login † | +1.8% [-1.6%, +5.3%] | -6.1% [-12.6%, +0.8%] | -7.8% [-14.7%, -0.3%] | -3.8% / +17.4% | – |
+| chromium | The Internet's dynamic controls † | -5.8% [-6.5%, -5.0%] | -7.5% [-8.3%, -6.8%] | -1.9% [-2.9%, -0.8%] | -0.1% / +1.2% | – |
+| chromium | A video of a run | – | – | – | – | baseline only |
+| chromium | A video of a run, on Firefox | – | – | – | – | baseline only |
+| chromium | 20 pages in one context, emulating focus | – | -7.4% [-8.5%, -6.3%] | – | – | main only |
+| chromium | SauceDemo checkout workflow | – | -7.7% [-9.8%, -5.5%] | – | – | main only |
+| chromium | Books to Scrape paginated catalog | – | +1.8% [-1.8%, +5.4%] | – | – | main only |
+| chromium | TodoMVC React session | – | -1.9% [-3.3%, -0.4%] | – | – | main only |
+| chromium | The Internet's TinyMCE iframe editor | – | +9.1% [+3.5%, +15.0%] | – | – | main only |
+| chromium | The Internet's HTML drag and drop | – | -5.3% [-10.6%, +0.3%] | – | – | main only |
+| chromium | The Internet's infinite scroll | – | +6.8% [+0.2%, +13.9%] | – | – | main only |
+| chromium | The Internet's sortable data tables | – | -7.2% [-13.1%, -0.8%] | – | – | main only |
+| firefox | Launch, first page, and shutdown | +47.2% [+43.3%, +51.3%] | +70.4% [+65.1%, +75.8%] | +15.8% [+11.2%, +20.5%] | +0.9% / +0.5% | behind; regressed |
+| firefox | 20 pages in one context | +11.8% [+8.1%, +15.7%] | +7.4% [+3.3%, +11.7%] | -4.0% [-8.6%, +0.9%] | +0.9% / +1.1% | – |
+| firefox | 300 actions in one session | +32.5% [+31.7%, +33.3%] | -30.6% [-31.0%, -30.3%] | -47.6% [-48.0%, -47.2%] | -0.1% / -0.7% | – |
+| firefox | 4 parallel tests sharing one browser | +6.4% [+0.5%, +12.7%] | -15.0% [-19.3%, -10.4%] | -20.1% [-25.8%, -13.9%] | -1.4% / -1.5% | – |
+| firefox | The README's program | +5.8% [-12.7%, +28.4%] | -0.8% [-17.4%, +19.0%] | -6.3% [-27.4%, +20.8%] | +2.3% / -4.1% | – |
+| firefox | A login reused through storage state | +38.5% [+18.6%, +61.6%] | +15.3% [-0.3%, +33.2%] | -16.8% [-32.0%, +2.0%] | -6.9% / -4.4% | inconclusive |
+| firefox | A popup with a dialog inside it | +56.3% [+28.3%, +90.4%] | +15.1% [-2.7%, +36.1%] | -26.4% [-42.5%, -5.6%] | -1.7% / -9.5% | inconclusive |
+| firefox | A route that blocks analytics | +38.2% [+7.8%, +77.2%] | +19.4% [-4.0%, +48.6%] | -13.6% [-37.1%, +18.7%] | -14.6% / -11.8% | inconclusive |
+| firefox | A file upload, from bytes | +30.9% [+6.2%, +61.3%] | +2.7% [-18.4%, +29.3%] | -21.5% [-41.7%, +5.7%] | -16.5% / -11.0% | – |
+| firefox | A response's body, from a click | +38.6% [+12.3%, +71.1%] | +12.4% [-7.7%, +36.9%] | -18.9% [-38.5%, +6.9%] | -0.5% / -12.2% | inconclusive |
+| firefox | Waiting for the navigation a click causes | +15.8% [+2.9%, +30.4%] | +1.9% [-12.6%, +18.8%] | -12.1% [-27.0%, +5.9%] | -3.3% / +14.8% | – |
+| firefox | A HAR recorded, then replayed | +42.4% [+14.8%, +76.7%] | +15.6% [-3.9%, +39.0%] | -18.8% [-38.2%, +6.5%] | -5.1% / -8.2% | inconclusive |
+| firefox | The Internet's login † | incomplete | +40.7% [+23.9%, +59.8%] | – | +0.3% / +33.1% | behind |
+| firefox | The Internet's dynamic controls † | -3.1% [-4.3%, -1.9%] | -5.3% [-6.6%, -4.0%] | -2.3% [-4.0%, -0.5%] | -0.3% / -1.2% | – |
+| firefox | SauceDemo checkout workflow | – | +11.4% [+3.0%, +20.6%] | – | – | main only; inconclusive |
+| firefox | Books to Scrape paginated catalog | – | +46.7% [+38.0%, +56.0%] | – | – | main only; behind |
+| firefox | TodoMVC React session | – | -5.5% [-9.6%, -1.2%] | – | – | main only |
+| firefox | The Internet's TinyMCE iframe editor | – | +28.2% [+14.8%, +43.2%] | – | – | main only; behind |
+| firefox | The Internet's infinite scroll | – | +12.8% [-0.6%, +28.1%] | – | – | main only; inconclusive |
+| firefox | The Internet's sortable data tables | – | -1.9% [-15.2%, +13.5%] | – | – | main only |
 
 ### Failures at either commit
 
