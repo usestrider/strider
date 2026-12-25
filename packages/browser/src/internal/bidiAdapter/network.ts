@@ -139,6 +139,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           })
         } else if (early.request === request) early.urls.add(Kit.normalize(data.url))
       }
+      if (data.bodySize !== 0) request.heldBody = data
       // A hop keeps the frame its first event named, so a retry sent after its frame was removed keeps it too
       if (newHop) request.hopNavigable = navigableOf(state, params.context)
       const navigable = request.hopNavigable

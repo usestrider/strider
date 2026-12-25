@@ -81,6 +81,21 @@ artifact-local script or saved Markdown report is required. From the repository 
 pnpm scenarios:report --output packages/scenarios/RESULTS.md --context packages/scenarios/report-context.json /absolute/evidence/chromium/measurements.json /absolute/evidence/firefox/measurements.json
 ```
 
+To set a run beside an earlier commit's, pass that commit's saved measurements with `--baseline`, one file a browser.
+The report then has a **Before and after** table: each scenario's gap to Playwright at both commits, as the geometric
+mean of the paired Strider / Playwright ratios with its 95% interval, the change between the two, Playwright's own
+drift, scenarios at only one commit, and failures at either. A scenario is behind Playwright when the whole interval is
+above +10%, and inconclusive when only its middle is. The change is the new commit's ratio over the baseline's, with
+Welch's 95% interval on the logs of the paired ratios. A scenario has regressed when that interval is wholly above zero
+in two runs, one with the commits in each order: pass both measurements of the second with `--swapped`, which refuses a
+browser's second run unless it has one at each of the two compared commits. The failures then say which order each was
+seen in. The checked-in
+report's inputs come from the [hosted comparison](BENCHMARKS.md#hosted-comparison-with-playwright-at-two-commits):
+
+```sh
+pnpm scenarios:report --output packages/scenarios/RESULTS.md --context packages/scenarios/report-context.json --baseline /absolute/evidence/chromium/base.json --baseline /absolute/evidence/firefox/base.json --swapped /absolute/evidence/chromium-swapped/base.json --swapped /absolute/evidence/chromium-swapped/head.json --swapped /absolute/evidence/firefox-swapped/base.json --swapped /absolute/evidence/firefox-swapped/head.json /absolute/evidence/chromium/head.json /absolute/evidence/firefox/head.json
+```
+
 `report-context.json` preserves the reviewed correctness observations for the source commit named in that file.
 The command rejects context from a different commit. For new measurements, omit `--context` until observations
 for those measurements have been reviewed, or provide a new context file with its own source commit and observations.
@@ -89,7 +104,7 @@ Do not attach the existing observations to new measurements.
 To verify regeneration, write a second copy and compare it byte for byte:
 
 ```sh
-pnpm scenarios:report --output /absolute/evidence/regenerated.md --context packages/scenarios/report-context.json /absolute/evidence/chromium/measurements.json /absolute/evidence/firefox/measurements.json
+pnpm scenarios:report --output /absolute/evidence/regenerated.md --context packages/scenarios/report-context.json --baseline /absolute/evidence/chromium/base.json --baseline /absolute/evidence/firefox/base.json --swapped /absolute/evidence/chromium-swapped/base.json --swapped /absolute/evidence/chromium-swapped/head.json --swapped /absolute/evidence/firefox-swapped/base.json --swapped /absolute/evidence/firefox-swapped/head.json /absolute/evidence/chromium/head.json /absolute/evidence/firefox/head.json
 cmp packages/scenarios/RESULTS.md /absolute/evidence/regenerated.md
 ```
 
@@ -116,7 +131,7 @@ retain their own default launch settings, waits and schedulers; this run changes
 
 The report gives p50 and p90 gaps as `(Strider / Playwright - 1) × 100`; positive is slower. Statistics use the
 existing upper median and sorted sample at `floor(0.9 × n)`, without interpolation. Ten repetitions provide only a
-small p90 sample, and the desktop's other work can affect timings. Raw samples allow independent recalculation.
+small p90 sample, and whatever else the machine runs can affect timings. Raw samples allow independent recalculation.
 Firefox omits Chromium's renderer CPU, Fetch interception and automation-tell diagnostics. It never substitutes different work to create a timing twin.
 
 ## Sites

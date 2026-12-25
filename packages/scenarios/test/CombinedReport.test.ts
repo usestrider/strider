@@ -142,3 +142,16 @@ it("prints both implementations of the emulated-focus scenario", async () => {
   expect(printed).toContain("Browser.newContext({ focus: \"emulated\" })")
   expect(printed).toContain("await browser.newContext()")
 })
+
+it("names the different Firefox builds in the detailed report's introduction", async () => {
+  const firefox = await measurements("firefox")
+  const detailed = Report.report({
+    ...firefox,
+    browser: "firefox 158.0",
+    playwright: "1.64.1",
+    metadata: { ...firefox.metadata, stockVersion: "158.0", playwrightVersion: "157.0" }
+  })
+  const introduction = detailed.split("```json")[0]!
+  expect(introduction).toContain("158.0")
+  expect(introduction).toContain("157.0")
+})
