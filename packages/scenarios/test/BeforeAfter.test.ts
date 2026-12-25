@@ -72,20 +72,25 @@ it("calls a gap behind only when its whole interval is above 1.10", () => {
 
 it("calls a regression only when it shows with the commits run in both orders", () => {
   const runs = {
-    main: [run("new", [{ name: "slower", ratio: 1.08 }, { name: "once", ratio: 1.08 }])],
-    baseline: [run("old", [{ name: "slower", ratio: 1 }, { name: "once", ratio: 1 }])]
+    main: [
+      run("new", [{ name: "slower", ratio: 1.08 }, { name: "once", ratio: 1.08 }, { name: "only-swapped", ratio: 1 }])
+    ],
+    baseline: [
+      run("old", [{ name: "slower", ratio: 1 }, { name: "once", ratio: 1 }, { name: "only-swapped", ratio: 1 }])
+    ]
   }
-  expect(row(beforeAfter(runs).join("\n"), "slower")).toContain("| higher, one order only |")
+  expect(row(beforeAfter(runs).join("\n"), "slower")).toContain("| higher, not run swapped |")
   const written = beforeAfter({
     ...runs,
     swapped: [
-      run("new", [{ name: "slower", ratio: 1.08 }, { name: "once", ratio: 1 }]),
-      run("old", [{ name: "slower", ratio: 1 }, { name: "once", ratio: 1 }])
+      run("new", [{ name: "slower", ratio: 1.08 }, { name: "once", ratio: 1 }, { name: "only-swapped", ratio: 1.08 }]),
+      run("old", [{ name: "slower", ratio: 1 }, { name: "once", ratio: 1 }, { name: "only-swapped", ratio: 1 }])
     ]
   }).join("\n")
   expect(written).toContain("Run a second time in the opposite order: chromium.")
   expect(row(written, "slower")).toContain("| regressed |")
-  expect(row(written, "once")).toContain("| not confirmed swapped |")
+  expect(row(written, "once")).toContain("| higher in one order only |")
+  expect(row(written, "only-swapped")).toContain("| higher in one order only |")
 })
 
 // Firefox launch with the commits swapped: each gap's interval reaches into the other's, yet the gap clearly grew
