@@ -84,8 +84,8 @@ const harness = Effect.fnUntraced(function*(iframe: {
       }
     }))
   )
-  const run = <A, E>(operation: (page: Effect.Success<ReturnType<typeof Browser.newPage>>) => Effect.Effect<A, E>) =>
-    Effect.gen(function*() {
+  const run = Effect.fnUntraced(
+    function*<A, E>(operation: (page: Effect.Success<ReturnType<typeof Browser.newPage>>) => Effect.Effect<A, E>) {
       const page = yield* Browser.newPage()
       const child = Target.NavigableId.make("child")
       yield* emit({ _tag: "FrameAdded", frame: child, parent: page.id, page: page.id })
@@ -111,7 +111,11 @@ const harness = Effect.fnUntraced(function*(iframe: {
       yield* Deferred.await(asked)
       yield* TestClock.adjust("2 seconds")
       return yield* Fiber.join(fiber)
-    }).pipe(Effect.scoped, Effect.provide(layer), Effect.provideService(BrowserClock.CurrentClock, clock))
+    },
+    Effect.scoped,
+    Effect.provide(layer),
+    Effect.provideService(BrowserClock.CurrentClock, clock)
+  )
   return run
 })
 
