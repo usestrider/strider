@@ -364,27 +364,34 @@ still open, and when the browser refused the close.
   with the release; a setting of its own for the warning, a second knob for one wait; and waiting out the budget
   after a refused close, which waits for nothing.
 
-A scope releases its pages one after another, so their budgets added up. Once a release stops with its page still
-open for want of an answer, its budget out or its close without a reply, the scope's later releases send their closes
-and hand their waits on, to a finalizer the scope got before its first page's release, which runs after all of them
-and waits for those pages at once, each under a full budget from then. A browser that answers nothing keeps the close
-about two budgets, however many pages the scope releases.
+A scope releases its pages and removes its contexts one after another, so their budgets added up. Once one stops
+with its target still open for want of an answer, its budget out or its command without a reply, the scope's later
+releases and removals start and hand their waits on, to a finalizer the scope got before the first of them, which runs
+after all of them and waits for those at once, each under full budgets from then. A browser that answers nothing keeps
+the close about two budgets for its pages, and three for its contexts (the first removal, then the others' removals and
+the closes of the pages they leave open), however many the scope holds. A context the library creates has its
+finalizers, those of its settings, its removal, its certificate proxy, and its download folder, in a scope of its own,
+which one finalizer of the creator's scope closes. Handing on the wait hands on that whole close, so the folder and
+proxy still go only after the context's own removal has ended or used up its wait.
 
-- **Why.** A browser stopped with its connection open made a scope's close wait a whole budget for each page,
-  each release finding out again. A healthy page after a hung one is still waited for, and the scope is not closed
-  until each page has ended or had its full budget. A refused close is an answer, so it changes nothing, and a
-  healthy browser's releases run as ever. Past the first page left open, a finalizer added between two pages may run
-  before the later page has ended; the closes are still sent in order, so it never finds an earlier page closed.
-- **Rejected:** one budget for the whole scope, which a hung page would use up, leaving the healthy pages after it
-  unwaited for; closing all the pages at once, which would end a page before a program's own cleanup between two pages
-  had used it; and always waiting at the end, which would take one budget rather than two, but let such a cleanup run
-  on a healthy browser while the later page is still closing.
+- **Why.** A browser stopped with its connection open made a scope's close wait a whole budget for each page, and two
+  for each context, each finding out again. A healthy page or context after a hung one is still waited for, and the
+  scope is not closed until each has ended or had its full budgets. A refused command is an answer, so it changes
+  nothing, and a healthy browser's scope closes in the same order as ever. Past the first target left open, a
+  finalizer the program added between two of them may run before the later one has ended; the commands are still sent
+  in order, so it never finds an earlier one closed.
+- **Rejected:** one budget for the whole scope, which a hung page or context would use up, leaving the healthy ones
+  after it unwaited for; closing everything at once, which would end a page before a program's own cleanup between
+  two had used it; always waiting at the end, which would take one budget less, but let such a cleanup run on a healthy
+  browser while the later page or context is still closing; moving only the removal's wait to the end, which would
+  delete the download folder of a context still finishing a download; and moving the folder and proxy there too but
+  not the settings, which would still wait to reset each context's settings in turn.
 
-The shared wait has limits. It is per browser, so a scope with pages of two frozen browsers can take two budgets for
-each. Pages in separate nested scopes share nothing, since each scope closes on its own. A
-context's removal, with the closes of the pages a failed one leaves open, waits on its own too. Those pages are
-closed all at once, which is safe there: the removal runs after the scope's page releases, so a program's cleanups
-between them have already run.
+The shared wait has limits. It is per browser, so a scope with targets of two frozen browsers can take those budgets
+for each. Pages and contexts in separate nested scopes share nothing, since each scope closes on its own, and neither
+does a context reclaimed through `browser.claims`, which has a scope of its own. The pages a context's removal left
+open are closed all at once, which is safe there: the removal runs after the scope's page releases, so a program's
+cleanups between them have already run.
 
 `Page.close` and a context's removal wait the same way. `Page.close` sends its close in a fiber of the model's
 scope and is done once the page ends, whether or not the browser has answered; being an operation, it keeps its own
