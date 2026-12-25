@@ -12545,6 +12545,70 @@ describe("CDP restoration cleanup", () => {
         assert.isUndefined(context.retiredFrames)
       })).pipe(Effect.provideService(BrowserClock.CurrentClock, BrowserClock.fromClock(clock)))))
 
+  it.effect("sends nothing more for a removal interrupted by the connection closing", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const sent: Array<string> = []
+      const disposing = yield* Deferred.make<void>()
+      const mock = {
+        ...session,
+        ended: Effect.void,
+        send: (command: { readonly method: string }) =>
+          Effect.suspend(() => {
+            sent.push(command.method)
+            return command.method === "Target.disposeBrowserContext"
+              ? Deferred.succeed(disposing, undefined).pipe(Effect.andThen(Effect.never))
+              : Effect.succeed({})
+          })
+      } as unknown as ProtocolClient.Session
+      const connection = yield* Scope.make()
+      const state = { ...(yield* withPage(mock)).state, cleanupScope: connection }
+      const context = new State.ContextEntry(state.ids.userContext(), "silent", false)
+      state.contexts.set(context.id, context)
+      state.contextsByCdp.set("silent", context)
+      const removing = yield* Contexts.removeUserContext(state, context.id).pipe(
+        Effect.forkChild({ startImmediately: true })
+      )
+      yield* Deferred.await(disposing)
+      sent.length = 0
+      // As the connection's scope closes: closed first, then what was forked in it is interrupted
+      yield* Scope.close(connection, Exit.void)
+      yield* Fiber.interrupt(removing)
+      assert.deepStrictEqual(sent, [])
+    })))
+
+  it.effect("rolls back a removal Chromium refuses as the connection closes", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const sent: Array<string> = []
+      const mock = {
+        ...session,
+        ended: Effect.void,
+        send: (command: { readonly method: string }) =>
+          Effect.suspend(() => {
+            sent.push(command.method)
+            return command.method === "Target.disposeBrowserContext"
+              ? Effect.fail(
+                new Protocol.ProtocolError({
+                  reason: new Protocol.Rejected({
+                    method: command.method,
+                    reason: "Unrecognized",
+                    code: -32000,
+                    description: "refused"
+                  })
+                })
+              )
+              : Effect.succeed({})
+          })
+      } as unknown as ProtocolClient.Session
+      const connection = yield* Scope.make()
+      const state = { ...(yield* withPage(mock)).state, cleanupScope: connection }
+      const context = new State.ContextEntry(state.ids.userContext(), "refused", false)
+      state.contexts.set(context.id, context)
+      state.contextsByCdp.set("refused", context)
+      yield* Scope.close(connection, Exit.void)
+      assert.isTrue(Exit.isFailure(yield* Effect.exit(Contexts.removeUserContext(state, context.id))))
+      assert.deepStrictEqual(sent, ["Target.disposeBrowserContext", "Browser.setDownloadBehavior"])
+    })))
+
   it.effect("denies a retiring context's downloads before disposing it, its declaration already released", () =>
     Effect.scoped(Effect.gen(function*() {
       const sent: Array<string> = []

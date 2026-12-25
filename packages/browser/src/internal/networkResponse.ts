@@ -410,7 +410,7 @@ const collect = (
   operation: string,
   limit: number,
   streamed = false
-): Effect.Effect<void, Subscription.SubscriptionError | Deadline.Timeout, Scope.Scope> => {
+): Effect.Effect<void, Subscription.SubscriptionError | Target.TargetGone | Deadline.Timeout, Scope.Scope> => {
   const { runtime, entry } = found.behind
   const scope: Adapter.DeclarationScope = found._tag === "Page"
     ? { _tag: "Page", page: (entry as Model.PageEntry).id }
@@ -425,15 +425,9 @@ const collect = (
     Effect.mapError((error) => {
       const id = Operation.idNow()
       const mapped = Operation.fromAdapter(error, id, runtime.backend)
-      return mapped._tag === "Timeout" ? mapped.error : new Subscription.SubscriptionError({
+      return mapped._tag === "Timeout" || mapped._tag === "Gone" ? mapped.error : new Subscription.SubscriptionError({
         operation,
-        reason: mapped._tag === "Gone"
-          ? new Reason.BackendFailure({
-            kind: "Rejected",
-            method: "BodyCollection",
-            hint: mapped.error.message
-          })
-          : mapped.reason,
+        reason: mapped.reason,
         diagnostics: Operation.diagnostics(id)
       })
     })

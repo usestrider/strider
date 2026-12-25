@@ -382,7 +382,9 @@ about two budgets, however many pages the scope releases.
 
 The shared wait has limits. It is per browser, so a scope with pages of two frozen browsers can take two budgets for
 each. Pages in separate nested scopes share nothing, since each scope closes on its own. A
-context's removal, with the closes of the pages a failed one leaves open, waits on its own too.
+context's removal, with the closes of the pages a failed one leaves open, waits on its own too. Those pages are
+closed all at once, which is safe there: the removal runs after the scope's page releases, so a program's cleanups
+between them have already run.
 
 `Page.close` and a context's removal wait the same way. `Page.close` sends its close in a fiber of the model's
 scope and is done once the page ends, whether or not the browser has answered; being an operation, it keeps its own
@@ -1126,7 +1128,7 @@ modelUnavailable instead of returning Gone for a known live tab. Native absence 
 snapshots exist only for issued page/context claims; unclaimed pages have no claim-bound recovery record. The
 separate, scoped identity WebSocket per candidate tab is unchanged; no performance improvement is claimed here.
 
-## CDP declaration cleanup lifetime and caller wait
+## Declaration cleanup lifetime and caller wait
 
 Removing a declaration updates the registry synchronously, then starts the browser reapplication in a
 connection-owned fiber with its own cleanup budget. Its lifetime must outlast the operation that registered it:
@@ -1134,11 +1136,22 @@ an expired registration deadline must not prevent restoration. Its caller's wait
 operation doing the cleanup. A caller timing out stops waiting without canceling that connection-owned work.
 Borrowed-context rollback explicitly requests confirmation, so prior settings are not reported restored before
 its setup registrations have been released. Finalizers preserve their registration environment for browser work,
-but read the closing caller's deadline and confirmation policy before entering that environment.
+but read the closing caller's deadline and confirmation policy before entering that environment. Firefox's
+releases follow the same rule, each under five seconds of its own, a viewport's for each target: its caller usually
+has no deadline to stop waiting at, so a silent browser would otherwise hold it for `CommandTimeout` per
+declaration.
 
 Rejected: retaining an expired protocol deadline for release; waiting for a fresh full cleanup budget inside
 every ordinary operation; cancelling restoration when the caller stops waiting; discarding release failures;
 and returning borrowed-context rollback as confirmed while browser restoration is still pending.
+
+## A CLI session's close is limited in all
+
+`strider stop` gives closing the session's context, pages, and registrations 10 seconds together, then closes the
+browser under it. The daemon launched that browser, so it can end it, and nothing of the session outlives it: `stop`
+succeeds. An attached browser is only disconnected from, so `stop` fails, as what the session made there may remain.
+The browser has a scope of its own, closed after the session's, so that the limit can end it. Rejected: a limit per
+release, which adds up with the pages open; raising the limit for a slow browser; and succeeding for an attached one.
 
 ## Stability determines release bumps
 
@@ -2249,7 +2262,7 @@ backend; `FileInput.remote` paths therefore can't be dropped.
 
 ## Shared DOM roles
 
-Role assertions, role locators, and snapshots use one DOM role computation, retaining HTML-AAM `generic` roles for plain elements such as `div`. This keeps existing locator and snapshot meaning consistent even where Playwright omits generic roles. An implicit `generic` is only HTML-AAM's fallback for an element with no role of its own, such as a bare `a`, a `span`, or an element whose role token is unknown, so it takes the name its author gives it with `aria-label`, `aria-labelledby`, or `title`, as in the browsers and Playwright; only an explicit `role="generic"` prohibits a name (an element made editable by its own `contenteditable` attribute is still named by its `aria-placeholder`, as under any role that prohibits a name), and a presentation conflict on an element whose implicit role is `generic` is resolved as for an element with no role. Presentation conflicts and required-child inheritance are resolved in that shared computation, including inherited-role exceptions on the child and cancellation on its parent. Tabindex focusability uses HTML integer parsing: skip ASCII whitespace, accept an optional sign and leading ASCII digits, and ignore trailing text. This agrees with native focus behavior for `0.5` and `2abc`; copying Playwright’s JavaScript number conversion would reject `2abc` and accept non-ASCII leading whitespace. Rejected: a matcher-specific role model that changes the meaning of the same element between querying, asserting, and inspecting it; copying upstream inheritance where it conflicts with ARIA's focusability or global-property exceptions; dropping the implicit `generic` role to match Playwright, which would change what role locators and snapshots find; and prohibiting a name on an implicit `generic`, which drops labels the browsers and Playwright keep.
+Role assertions, role locators, and snapshots use one DOM role computation, retaining HTML-AAM `generic` roles for plain elements such as `div`. This keeps existing locator and snapshot meaning consistent even where Playwright omits generic roles. An implicit `generic` is only HTML-AAM's fallback for an element with no role of its own, such as a bare `a`, a `span`, or an element whose role token is unknown, so it takes the name its author gives it with `aria-label`, `aria-labelledby`, or `title`, as in the browsers and Playwright; only an explicit `role="generic"` prohibits a name (an editor with a non-empty `aria-placeholder` is still named, as under any role that prohibits a name), and a presentation conflict on an element whose implicit role is `generic` is resolved as for an element with no role. Presentation conflicts and required-child inheritance are resolved in that shared computation, including inherited-role exceptions on the child and cancellation on its parent. Tabindex focusability uses HTML integer parsing: skip ASCII whitespace, accept an optional sign and leading ASCII digits, and ignore trailing text. This agrees with native focus behavior for `0.5` and `2abc`; copying Playwright’s JavaScript number conversion would reject `2abc` and accept non-ASCII leading whitespace. Rejected: a matcher-specific role model that changes the meaning of the same element between querying, asserting, and inspecting it; copying upstream inheritance where it conflicts with ARIA's focusability or global-property exceptions; dropping the implicit `generic` role to match Playwright, which would change what role locators and snapshots find; and prohibiting a name on an implicit `generic`, which drops labels the browsers and Playwright keep.
 
 ## Retrying CSS assertion cardinality
 
@@ -2563,18 +2576,28 @@ email, or url input, or a `textarea`) with nothing else to name it is named by i
 its `aria-placeholder`, as HTML-AAM and Chromium name it, where Playwright reads no `aria-placeholder`; a native `input`
 keeps that order even with an explicit `textbox` role. A field with a label, even an empty one, takes neither
 placeholder, as Chromium names it, while its `title` still names it. Rich text editors go past this rule: accname and
-Playwright agree on giving an editor no name from `aria-placeholder`, but an element other than an `input` or
-`textarea` with a `textbox` or `searchbox` role, or made editable by its own `contenteditable` attribute
-(`contenteditable="false"` makes none), is named by its `aria-placeholder` before its content and its `title`, even
-under a role that otherwise has no name, because that is the name Chromium gives assistive technology, and a role
-query is how a test finds an editor by the hint it shows. The `title` stays its description, as in Chromium, and the
-hint is only the editor's own name: an element that contains or references the editor takes the text the editor
-renders (all its text when the editor itself isn't rendered), ahead of the editor's own label or range value, as Chromium gives it. Rejected for editors:
-accname and Playwright's omission, under which `getByRole("textbox", { name })` can't find an editor known only by
-its hint; and keeping `title` ahead of the hint, which matches no browser. Rejected: the HTML-AAM draft as written,
-which leaves out names the browser gives, such as a table's summary and an image input's value; and Playwright's
-`roleUtils`, which reads no label on a submit, reset, or button input and names one with a blank value `Submit` or
-`Reset`.
+Playwright agree on giving an editor no name from `aria-placeholder`, but an element other than an `input` or `textarea`
+with a `textbox` or `searchbox` role, or made editable by its own `contenteditable` attribute (`contenteditable="false"`
+makes none), is named by its `aria-placeholder` after `aria-labelledby`, `aria-label`, and a `<label>`, and before any
+other native name, its content, and its `title`, even under a role that otherwise has no name, because that is the name
+Chromium gives assistive technology, and a role query is how a test finds an editor by the hint it shows. The `title`
+stays its description, as in Chromium, and the hint is only the editor's own name: an element that contains or
+references the editor takes the text the editor renders (all its text when the editor itself isn't rendered), ahead of
+the editor's own label or range value, as Chromium gives it. Rejected for editors: accname and Playwright's omission,
+under which `getByRole("textbox", { name })` can't find an editor known only by its hint; and keeping `title` ahead of
+the hint, which matches no browser. Rejected: the HTML-AAM draft as written, which leaves out names the browser gives,
+such as a table's summary and an image input's value; and Playwright's `roleUtils`, which reads no label on a submit,
+reset, or button input and names one with a blank value `Submit` or `Reset`.
+
+## A role that prohibits a name gives none
+
+An element whose role prohibits a name, such as `paragraph`, `code`, or an explicit `generic`, has none, focusable or
+not, as accname 1.2 and Playwright have it, although Chromium, Firefox, and WebKit name such an element from
+`aria-label` and `aria-labelledby`, and from `title` (Chromium only when the element is focusable). The specification
+and Playwright agree, so tests and snapshots carried over from Playwright keep their results. The exception is an editor
+with a non-empty `aria-placeholder`, which is named in Chromium's order: `aria-labelledby`, `aria-label`, a `<label>`,
+then the hint. Rejected: naming only focusable elements, which matches neither the browsers nor Playwright; and
+following Chromium in full, which changes role queries, `toHaveAccessibleName`, and snapshots away from Playwright's.
 
 ## A timer that throws fails the page clock's operation
 

@@ -5098,6 +5098,37 @@ i::before {
             assert.deepStrictEqual(namesOf(yield* send(marked)), ["H", "H", "H", ""])
           }), timeout)
 
+        it.effect("a text box's hint comes after its author's name and label, even under a prohibited role", () =>
+          Effect.gen(function*() {
+            const editor = `data-t contenteditable role="paragraph" aria-placeholder="H"`
+            const { send } = yield* open(
+              backend,
+              `<div ${editor} aria-label="L"></div><div ${editor} aria-labelledby="ref" aria-label="L"></div>
+<span id="ref">R</span><div ${editor} aria-label=" "></div><div ${editor} title="T"></div>
+<label for="labelled">Label</label><button id="labelled" ${editor}></button>`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["L", "R", "H", "H", "Label"])
+          }), timeout)
+
+        it.effect("a text box's hint comes before a native name other than a label element", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<figure data-t contenteditable aria-placeholder="H"><figcaption>Caption</figcaption></figure>`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["H"])
+          }), timeout)
+
+        it.effect("a role that prohibits a name gives none without a hint, focusable or not", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<div data-t role="paragraph" aria-label="L"></div><div data-t role="paragraph" tabindex="0" title="T"></div>
+<div data-t contenteditable role="paragraph" aria-label="L"></div>`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["", "", ""])
+          }), timeout)
+
         it.effect("a whitespace-only aria-placeholder leaves a text box's title for its description", () =>
           Effect.gen(function*() {
             const { send } = yield* open(backend, `<div data-t role="textbox" aria-placeholder=" " title="T"></div>`)

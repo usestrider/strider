@@ -3853,19 +3853,24 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       nameSource(context, element, "label")
       return label
     }
-    // 2D: the host language's label
-    if (role !== "none" && role !== "presentation") {
-      const native = nativeName(element, context)
-      if (native !== null) {
-        nameSource(context, element, "native")
-        return native
-      }
+    // 2D: the host language's label, `label` elements first
+    const presentational = role === "none" || role === "presentation"
+    const labelled = presentational ? null : labelElementsName(element, context)
+    if (labelled !== null) {
+      nameSource(context, element, "native")
+      return labelled
     }
     // A text box that isn't a native field, such as a rich text editor, is named by its aria-placeholder, even one of
-    // whitespace, before its content and title, as Chromium names it. Only its own name: inside another element's
-    // name, it has given the text it renders. It records no source, so the title stays the description.
+    // whitespace, after its `label` elements and before any other native name, its content and its title, as
+    // Chromium names it. Only its own name: inside another element's name, it has given the text it renders. It
+    // records no source, so the title stays the description.
     const hint = dom.getAttribute(element, "aria-placeholder") ?? ""
     if (hint !== "" && element === nameRoot && hintNamesFirst(element)) return hint
+    const native = presentational ? null : nativeName(element, context)
+    if (native !== null) {
+      nameSource(context, element, "native")
+      return native
+    }
     // 2F: name from content. In the target's own content, only a descendant whose role allows it.
     // A table with a caption element, even an empty one, gives its cells to another element only when the innermost
     // traversal is an ARIA reference, not through that element's content or a native label, legend or caption, even
@@ -3940,18 +3945,21 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     referent: element
   })
 
+  /** The text of an element's `label` elements, else `null` where they give none. */
+  const labelElementsName = (element: Element, context: NameContext): string | null => {
+    const labels = labelsOf(element)
+    if (labels.length === 0) return null
+    const name = labels.map((label) => nameOfElement(label, reference(context, label))).join(" ")
+    return name.trim() === "" ? null : name
+  }
+
   /**
-   * The host language's name, as Chromium computes it: the text of the first native source that gives one, else
-   * `null`, which leaves the computation to go on to content and the title. A button-like or image input's value
-   * attribute ends it there when it isn't empty, even when it's only whitespace.
+   * The host language's name from a source other than `label` elements, as Chromium computes it: the text of the
+   * first one that gives it, else `null`, which leaves the computation to go on to content and the title. A
+   * button-like or image input's value attribute ends it there when it isn't empty, even when it's only whitespace.
    */
   const nativeName = (element: Element, context: NameContext): string | null => {
     const given = (text: string): string | null => text.trim() === "" ? null : text
-    const labels = labelsOf(element)
-    if (labels.length > 0) {
-      const name = labels.map((label) => nameOfElement(label, reference(context, label))).join(" ")
-      if (name.trim() !== "") return name
-    }
     const image = isHTML(element, "input") && element.type === "image"
     if (image || buttonLikeInput(element)) {
       const alt = image ? given(dom.getAttribute(element, "alt") ?? "") : null
@@ -4017,16 +4025,6 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   const prohibitsName = (element: Element, role: string | null): boolean =>
     role !== null && NAME_PROHIBITED.has(role) && (role !== "generic" || explicitRole(element) === "generic")
 
-  /**
-   * The name of an element whose role prohibits one: a text box that isn't a native field, such as an editable
-   * paragraph, is still named by a non-empty aria-placeholder, as Chromium names it, and by nothing else.
-   */
-  const prohibitedName = (element: Element, includeHidden: boolean): string => {
-    if (!includeHidden && hiddenFromAccessibility(element)) return ""
-    const hint = dom.getAttribute(element, "aria-placeholder") ?? ""
-    return hint !== "" && hintNamesFirst(element) ? flatString(hint) : ""
-  }
-
   /** An element's accessible name, as a flat string. With `includeHidden`, hidden descendants count too. */
   const accessibleName = (element: Element, includeHidden: boolean): string => {
     const cache = includeHidden ? hiddenNameCache : nameCache
@@ -4038,8 +4036,12 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     nameRoot = element
     let name: string
     try {
-      // This restriction is on the root, not on descendants or references contributing to another element's name.
-      name = prohibitsName(element, role) ? prohibitedName(element, includeHidden) : flatString(
+      // This restriction is on the root, not on descendants or references contributing to another element's name. A
+      // text box that isn't a native field and has a non-empty aria-placeholder is exempt, as Chromium names it: it
+      // takes the ordinary order, which reaches the hint if nothing ahead of it names the element.
+      const prohibited = prohibitsName(element, role) &&
+        ((dom.getAttribute(element, "aria-placeholder") ?? "") === "" || !hintNamesFirst(element))
+      name = prohibited ? "" : flatString(
         nameOfElement(element, {
           visited: new Set(),
           labelledBy: false,

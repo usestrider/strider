@@ -29,7 +29,7 @@ import * as TraceImpl from "./internal/trace.ts"
 import * as NetworkResponse from "./NetworkResponse.ts"
 import type * as Page from "./Page.ts"
 import * as Reason from "./Reason.ts"
-import type * as Target from "./Target.ts"
+import * as Target from "./Target.ts"
 import type * as UserContext from "./UserContext.ts"
 
 /**
@@ -323,7 +323,7 @@ export const record = (
     if (responseBodyLimit !== undefined) {
       const skip = options?.includeScriptBodies === true ? undefined : TraceImpl.scriptResources
       yield* HarImpl.collect(runtime, found, ["response"], responseBodyLimit, id, skip).pipe(
-        Effect.mapError((error) => Deadline.isTimeout(error) ? error : fail(error))
+        Effect.mapError((error) => Deadline.isTimeout(error) || Target.isTargetGone(error) ? error : fail(error))
       )
     }
     const { exportTrace, stop } = yield* TraceImpl.start(

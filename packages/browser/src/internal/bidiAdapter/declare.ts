@@ -27,13 +27,29 @@ import * as WorldNames from "../worldNames.ts"
 import * as Cleanup from "./cleanup.ts"
 import * as HostBridge from "./hostBridge.ts"
 import { bidiHeaders, coveringPattern } from "./mapping.ts"
-import { placement, scopeParams, type State } from "./state.ts"
+import { contextOf, navigableById, placement, scopeParams, type State } from "./state.ts"
 import * as SystemAccess from "./systemAccess.ts"
 
 /** Where a document's preload scripts keep which of them ran. */
 const ranKey = "@usestrider/browser/initScripts/ran"
 
 let scriptLocks: WeakMap<State, Semaphore.Semaphore> | undefined
+
+/** The params of a new declaration's scope: one whose page or context has gone fails as `Gone`. */
+const declaredParams = Effect.fnUntraced(function*(state: State, scope: Adapter.DeclarationScope) {
+  if (scope._tag === "UserContext") yield* contextOf(state, scope.context)
+  if (scope._tag === "Page") yield* navigableById(state, scope.page)
+  return scopeParams(state, scope)!
+})
+
+/** Whether Firefox refused a command because the page or context it names has gone. */
+const targetGone = (error: unknown): boolean =>
+  error instanceof Protocol.ProtocolError && error.reason._tag === "Rejected" &&
+  (error.reason.code === "no such frame" || error.reason.code === "no such user context")
+
+/** A release's command for a target that went while it was in flight had nothing left to restore. */
+const unlessGone = <A, E, R>(command: Effect.Effect<A, E, R>) =>
+  command.pipe(Effect.catchIf(targetGone, () => Effect.void))
 
 /** Whether a removal failed without an answer, so may still have taken effect. */
 const unanswered = (cause: Cause.Cause<Protocol.ProtocolError>) =>
@@ -111,6 +127,9 @@ const addRoutingScripts = Effect.fnUntraced(function*(
   )
   for (const routes of groups.values()) {
     const scope = routes[0]!.scope
+    // Its page or context may have gone before the declaration is released
+    const where = scopeParams(state, scope)
+    if (where === undefined) continue
     const routing = routes.some((route) => Shim.isRoute(route.declaration.source))
     const bridges = routes.map((route) => route.declaration.hostBridge!)
     const bindings = bridges.map((bridge, index) => `globalThis[${JSON.stringify(bridge.name)}] = sends[${index}];`)
@@ -121,7 +140,7 @@ const addRoutingScripts = Effect.fnUntraced(function*(
     const { script } = yield* state.send(Script.addPreloadScript({
       functionDeclaration: `(...sends) => { ${prologue} ${bindings} ${body} ${epilogue} }`,
       arguments: bridges.map(HostBridge.channel),
-      ...scopeParams(state, scope)
+      ...where
     }))
     next.push({ script, declaration: routes[0]!.id, owners: routes.map((route) => route.id) })
   }
@@ -162,6 +181,9 @@ const reconcileScripts = Effect.fnUntraced(function*(state: State) {
         yield* addRoutingScripts(state, entries, next)
         continue
       }
+      // Its page or context may have gone before the declaration is released
+      const where = scopeParams(state, entry.scope)
+      if (where === undefined) continue
       // Each script is a preload of its own, so what ran is kept where the next can look: a script runs only
       // after what it comes after ran without throwing
       const ran = `(globalThis[Symbol.for(${JSON.stringify(ranKey)})] ??= new Set())`
@@ -175,7 +197,7 @@ const reconcileScripts = Effect.fnUntraced(function*(state: State) {
         ...(entry.declaration.world._tag === "Isolated"
           ? { sandbox: WorldNames.wire(state.worlds, entry.declaration.world.name) }
           : {}),
-        ...scopeParams(state, entry.scope)
+        ...where
       }))
       next.push({ script, declaration: entry.id })
     }
@@ -376,6 +398,7 @@ export const applyKind = (
     )
   const override = latest?.declaration._tag === "Override" ? latest.declaration.override : undefined
   const where = scopeParams(state, scope)
+  if (where === undefined) return Effect.void
   switch (kind) {
     case "Viewport":
       return applyViewport(state, scope, (command) => command)
@@ -511,13 +534,14 @@ const addIntercept = Effect.fnUntraced(function*(
 ) {
   const patterns = declaration.patterns.map(coveringPattern)
   const covering = patterns.length > 0 && patterns.every((pattern) => pattern !== undefined) ? patterns : undefined
-  const { intercept } = yield* state.send(Network.addIntercept({
+  const where = yield* declaredParams(state, scope)
+  const { intercept } = yield* Kit.protocol(state.send(Network.addIntercept({
     phases: declaration.phases.map((phase) =>
       phase === "request" ? "beforeRequestSent" : phase === "response" ? "responseStarted" : "authRequired"
     ),
     ...(covering === undefined ? {} : { urlPatterns: covering }),
-    ...(scope._tag === "Page" ? { contexts: scopeParams(state, scope).contexts } : {})
-  }))
+    ...(scope._tag === "Page" ? { contexts: where.contexts } : {})
+  })))
   state.intercepts.set(registration, {
     registration,
     bidi: intercept,
@@ -567,15 +591,21 @@ const refusal = (state: State, declaration: Adapter.Declaration): Adapter.Adapte
 export const applyDownloads = (state: State, scope: Adapter.DeclarationScope) => {
   const context = scope._tag === "UserContext" ? scope.context : state.defaultContext
   const behavior = state.registry.downloads(context)
+  const where = scope._tag === "UserContext" ? scopeParams(state, scope) : {}
+  if (where === undefined) return Effect.void
   return state.send(BrowserBidi.setDownloadBehavior({
     downloadBehavior: Option.isNone(behavior)
       ? null
       : behavior.value._tag === "Allow"
       ? { type: "allowed", destinationFolder: behavior.value.directory }
       : { type: "denied" },
-    ...(scope._tag === "UserContext" ? scopeParams(state, scope) : {})
+    ...where
   }))
 }
+
+/** A release's command that fails is logged, and leaves the release's other commands to be sent. */
+const released = <A, E, R>(command: Effect.Effect<A, E, R>) =>
+  Cleanup.report(unlessGone(command), "BiDi declaration release could not confirm a command")
 
 /** Removes what a declaration added, once its scope closes. */
 const releaseDeclaration = (
@@ -587,18 +617,13 @@ const releaseDeclaration = (
   Effect.suspend(() => {
     switch (declaration._tag) {
       case "InitScript":
-        return applyScripts(state).pipe(Effect.ignore)
+        // A script whose addition is cut off isn't left behind: the protocol client removes it if its reply comes
+        return released(applyScripts(state))
       case "Override":
-        return declaration.override._tag === "Viewport"
-          ? applyViewport(state, scope, (command, target) =>
-            Cleanup.report(
-              Cleanup.bounded(command),
-              `BiDi viewport release could not restore ${JSON.stringify(target)}`
-            ))
-          : applyKind(state, declaration.override._tag, scope).pipe(Effect.ignore)
+        return released(applyKind(state, declaration.override._tag, scope))
       case "Intercept":
       case "Challenges": {
-        const cache = declaration._tag === "Intercept" ? applyCache(state).pipe(Effect.ignore) : Effect.void
+        const cache = declaration._tag === "Intercept" ? released(applyCache(state)) : Effect.void
         const intercept = state.intercepts.get(id)
         state.intercepts.delete(id)
         const collector = state.requestCollectors.get(id)
@@ -606,10 +631,10 @@ const releaseDeclaration = (
         return Effect.all([
           intercept === undefined
             ? Effect.void
-            : state.send(Network.removeIntercept({ intercept: intercept.bidi })).pipe(Effect.ignore),
+            : released(state.send(Network.removeIntercept({ intercept: intercept.bidi }))),
           collector === undefined
             ? Effect.void
-            : state.send(Network.removeDataCollector({ collector })).pipe(Effect.ignore),
+            : released(state.send(Network.removeDataCollector({ collector }))),
           cache
         ], { discard: true })
       }
@@ -618,20 +643,41 @@ const releaseDeclaration = (
         state.collectors.delete(id)
         return collector === undefined
           ? Effect.void
-          : state.send(Network.removeDataCollector({ collector })).pipe(Effect.ignore)
+          : released(state.send(Network.removeDataCollector({ collector })))
       }
       case "Downloads":
-        return applyDownloads(state, scope).pipe(Effect.ignore)
+        return released(applyDownloads(state, scope))
       case "FileChooser":
       case "ConsoleArguments":
         return Effect.void
     }
   })
 
+/** A release under its five-second budget; a viewport's has that budget for each target it restores. */
+const boundedRelease = (
+  state: State,
+  id: Adapter.RegistrationId,
+  scope: Adapter.DeclarationScope,
+  declaration: Adapter.Declaration
+): Effect.Effect<void> =>
+  declaration._tag === "Override" && declaration.override._tag === "Viewport"
+    ? Effect.suspend(() =>
+      applyViewport(state, scope, (command, target) =>
+        Cleanup.report(
+          Cleanup.bounded(unlessGone(command)),
+          `BiDi viewport release could not restore ${JSON.stringify(target)}`
+        ))
+    )
+    : Cleanup.report(
+      Cleanup.bounded(releaseDeclaration(state, id, scope, declaration)),
+      `BiDi ${declaration._tag} release could not confirm in time`
+    )
+
 export const declare = Effect.fnUntraced(
   function*(state: State, scope: Adapter.DeclarationScope, declaration: Adapter.Declaration) {
     const refused = refusal(state, declaration)
     if (refused !== undefined) return yield* Effect.fail(refused)
+    yield* declaredParams(state, scope)
     if (declaration._tag === "InitScript" && declaration.hostBridge !== undefined) {
       yield* HostBridge.prepare(state, scope, declaration.hostBridge)
     }
@@ -643,12 +689,9 @@ export const declare = Effect.fnUntraced(
       Effect.gen(function*() {
         // Recompute from the registry immediately, even if the caller cannot wait for native cleanup.
         state.registry.remove(id)
-        const release = releaseDeclaration(state, id, scope, declaration)
-        if (declaration._tag !== "Override" || declaration.override._tag !== "Viewport") {
-          return yield* release.pipe(Effect.provideContext(registrationContext))
-        }
         const unconfirmed = yield* DeclarationCleanup.Unconfirmed
-        const work = release.pipe(
+        // Five seconds of its own, not what's left of the declaring call's deadline
+        const work = boundedRelease(state, id, scope, declaration).pipe(
           Operation.detached,
           Effect.provideContext(registrationContext),
           Effect.provideService(DeclarationCleanup.Unconfirmed, unconfirmed),
@@ -669,18 +712,18 @@ export const declare = Effect.fnUntraced(
           const { collector } = yield* Kit.protocol(state.send(Network.addDataCollector({
             dataTypes: ["request"],
             maxEncodedDataSize: 10 * 1024 * 1024,
-            ...scopeParams(state, scope)
+            ...yield* declaredParams(state, scope)
           })))
           state.requestCollectors.set(id, collector)
         }
-        yield* Kit.protocol(addIntercept(state, id, scope, declaration))
+        yield* addIntercept(state, id, scope, declaration)
         yield* Kit.protocol(applyCache(state))
         break
       case "Challenges":
         // An intercept at the challenge alone, for every URL, which pauses nothing else. WebDriver BiDi can't
         // scope one to a user context, so a context's is the session's, and a challenge in another context
         // goes on as the browser answers it
-        yield* Kit.protocol(addIntercept(state, id, scope, { _tag: "Intercept", patterns: [], phases: ["auth"] }))
+        yield* addIntercept(state, id, scope, { _tag: "Intercept", patterns: [], phases: ["auth"] })
         break
       case "BodyCollection": {
         const { collector } = yield* Kit.protocol(state.send(Network.addDataCollector({
@@ -689,7 +732,7 @@ export const declare = Effect.fnUntraced(
           maxEncodedDataSize: declaration.decodedRequestBytes === true
             ? Math.ceil(declaration.maxBytes / 3) * 4
             : declaration.maxBytes,
-          ...scopeParams(state, scope)
+          ...yield* declaredParams(state, scope)
         })))
         state.collectors.set(id, collector)
         break
