@@ -11,7 +11,7 @@ import * as Kit from "../src/internal/adapterKit.ts"
 import * as Declarations from "../src/internal/declarations.ts"
 import * as Declare from "../src/internal/webkitAdapter/declare.ts"
 import type * as State from "../src/internal/webkitAdapter/state.ts"
-import * as Protocol from "../src/protocol/Protocol.ts"
+import type * as Protocol from "../src/protocol/Protocol.ts"
 
 type Send = (method: string) => Effect.Effect<unknown, Protocol.ProtocolError>
 

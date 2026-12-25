@@ -4,6 +4,7 @@
  * refused as it's declared, never ignored.
  */
 import * as Effect from "effect/Effect"
+import * as Fiber from "effect/Fiber"
 import * as Option from "effect/Option"
 import * as Semaphore from "effect/Semaphore"
 import * as SubscriptionRef from "effect/SubscriptionRef"
@@ -317,6 +318,36 @@ const writing =
       })
     )
 
+/**
+ * Sends a release's commands for a page and waits for their replies. On a page that is closing, only until a dialog
+ * is open on it: the page answers nothing while one is, and its close, which ends the dialog, comes after the
+ * releases. The commands run on in the connection's scope.
+ */
+const releaseOn = <E extends Protocol.ProtocolError | Adapter.AdapterError>(
+  state: State,
+  page: PageEntry,
+  release: Effect.Effect<void, E>
+): Effect.Effect<void, E> =>
+  Effect.suspend(() => {
+    if (state.pageClosing?.(page.id) !== true || state.cleanupScope.state._tag === "Closed") return release
+    // Once no one waits for it, the release reports its own failure
+    let abandoned = false
+    const running = release.pipe(
+      Effect.tapError((error) => abandoned && !Viewport.isGone(error) ? reportRelease(error) : Effect.void)
+    )
+    return Effect.flatMap(Effect.forkIn(running, state.cleanupScope), (fiber) =>
+      Effect.raceFirst(
+        Fiber.join(fiber),
+        state.buffer.waitFor(() => page.dialog !== undefined || undefined).pipe(
+          Effect.map(() => {
+            abandoned = true
+          })
+        )
+      ))
+  })
+
+const reportRelease = (error: unknown) => Effect.logWarning("A stock WebKit declaration release failed", error)
+
 const applyDeclaration = (
   state: State,
   declaration: Adapter.Declaration,
@@ -337,11 +368,13 @@ const applyDeclaration = (
     ) =>
       Effect.forEach(
         pagesInScope(state, scope),
-        (page) =>
-          Effect.forEach(targetsOf(page), (target) => written(page, write(target), target), {
+        (page) => {
+          const writes = Effect.forEach(targetsOf(page), (target) => written(page, write(target), target), {
             concurrency: "unbounded",
             discard: true
-          }),
+          })
+          return restoring ? releaseOn(state, page, writes) : writes
+        },
         { concurrency: "unbounded", discard: true }
       )
     const apply = (): Effect.Effect<void, Protocol.ProtocolError | Adapter.AdapterError> => {
@@ -359,7 +392,7 @@ const applyDeclaration = (
                 { discard: true }
               )
             return restoring ?
-              applying.pipe(
+              releaseOn(state, page, applying).pipe(
                 Effect.catch((error) => page.ended || Viewport.isGone(error) ? Effect.void : Effect.fail(error))
               ) :
               applying

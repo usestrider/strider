@@ -42,6 +42,7 @@ const fixture = Effect.fnUntraced(function*() {
     handlers,
     ids,
     buffer,
+    cleanupScope: yield* Effect.scope,
     control: {} as never,
     root: () => ({ key: "root", ended: Effect.void }) as never,
     capabilities,

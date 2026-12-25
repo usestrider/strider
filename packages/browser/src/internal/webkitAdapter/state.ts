@@ -387,6 +387,10 @@ export interface State extends Kit.Ending {
   readonly options: Adapter.ConnectOptions
   readonly ids: Kit.Ids
   readonly buffer: Kit.FactBuffer
+  /** Whether a page is closing, as the model says (`AdapterConnection.closingPages`). */
+  pageClosing?: ((page: L1Target.NavigableId) => boolean) | undefined
+  /** The connection's scope, which runs what a closing page's release leaves waiting. */
+  readonly cleanupScope: Scope.Scope
   readonly control: ProtocolClient.FoldControl
   /** The browser's session, once the client is made: the fold never needs it. */
   readonly root: () => ProtocolClient.Session
@@ -471,6 +475,7 @@ export const make = (options: {
   readonly handlers: Kit.Handlers<Event>
   readonly ids: Kit.Ids
   readonly buffer: Kit.FactBuffer
+  readonly cleanupScope: Scope.Scope
   readonly control: ProtocolClient.FoldControl
   readonly root: () => ProtocolClient.Session
   readonly capabilities: SubscriptionRef.SubscriptionRef<Browser.CapabilitySet>
@@ -487,6 +492,7 @@ export const make = (options: {
     options: options.connect,
     ids: options.ids,
     buffer: options.buffer,
+    cleanupScope: options.cleanupScope,
     control: options.control,
     root: options.root,
     capabilities: options.capabilities,
