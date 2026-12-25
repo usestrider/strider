@@ -33,6 +33,7 @@ if (!values.base || !values.head || !values.output) {
 const manyPagesMode = values.workload === "scenarios" && values.only === "many-pages-diagnostic"
 const traceMode = values.workload === "scenarios" && values.only === "many-pages-trace"
 if (manyPagesMode || traceMode) values.only = "many-pages"
+const firefoxPhaseMode = values.workload === "bench" && values.only === "firefox-launch-phases"
 const launchMode = values.workload === "bench" && values.only === "launch-diagnostic"
 const phaseMode = values.workload === "bench" && values.only === "phase-diagnostic"
 const roleMode = values.workload === "bench" && values.only === "role-engine-diagnostic"
@@ -116,7 +117,8 @@ try {
     })
   )
   report.provenance = provenance
-  for (const role of ["base", "head"] as const) {
+  // The Firefox launch phases run every arm in the driver's environment, and have their own rule for what may differ
+  for (const role of firefoxPhaseMode ? [] : ["base", "head"] as const) {
     for (const file of ["flake.lock", "flake.nix", "packages/browser/test/integration/browsers.json"]) {
       if (hash(path.join(roots[role], file)) !== hash(path.join(roots.driver, file))) {
         throw new Error(`Environment pin mismatch: ${role} ${file} differs from driver`)
@@ -142,6 +144,9 @@ try {
   if (values.workload === "bench" && values.only === "navigation-diagnostic") {
     const { navigationDiagnostic } = await import("./navigation-diagnostic.ts")
     navigationDiagnostic({ roots, output, runs })
+  } else if (firefoxPhaseMode) {
+    const { firefoxLaunchPhases } = await import("./firefox-launch-phases.ts")
+    await firefoxLaunchPhases({ roots, output, runs })
   } else if (launchMode) {
     const { launchDiagnostic } = await import("./launch-diagnostic.ts")
     launchDiagnostic({ roots, output, runs })
@@ -317,6 +322,8 @@ try {
     path.join(output, "summary.md"),
     values.only === "navigation-diagnostic" && fs.existsSync(path.join(output, "navigation-summary.md"))
       ? fs.readFileSync(path.join(output, "navigation-summary.md"), "utf8")
+      : firefoxPhaseMode && report.status === "complete"
+      ? fs.readFileSync(path.join(output, "phases-summary.md"), "utf8")
       : launchMode && fs.existsSync(path.join(output, "launch-summary.md"))
       ? fs.readFileSync(path.join(output, "launch-summary.md"), "utf8")
       : phaseMode && fs.existsSync(path.join(output, "phase-summary.md"))

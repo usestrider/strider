@@ -1015,6 +1015,23 @@ twenty windows taking about 22 ms each, serially inside the browser, so that clo
 (release 430.5 ms against 427.3 ms). The default path measured 1.578× Playwright [1.560, 1.597] and the emulated
 variant 0.907× [0.898, 0.916], head against base main (32 rounds, one job).
 
+## Firefox launch phases
+
+`workload=bench`, `only=firefox-launch-phases` times the parts of the `launch` scenario on Firefox: two Strider
+refs on the pinned stock Firefox and `playwright-core` on its patched one, one attempt of each per round in rotated
+order, after 3 warmup rounds. Leave `browser` at `chromium`. The boundaries are the endpoint Firefox is ready on
+(Strider only), the browser available, the page open, loaded and read, the page closed, and the browser closed.
+
+The refs may differ in `flake.nix` and `browsers.json`, since every arm runs in the driver's environment, but not in
+`flake.lock` or the Firefox version. The summary gives each phase's medians and paired differences in milliseconds.
+Five further untimed rounds per ref log every WebSocket message (`messages.ndjson`) and count the ones Firefox held
+for about 40 ms behind the one before.
+
+```sh
+gh workflow run benchmarks.yml --ref <branch> -f base=<sha> -f head=<sha> -f workload=bench \
+  -f only=firefox-launch-phases -f runs=40
+```
+
 ## Transfer scaling and retention diagnostics
 
 `--only transfer` selects the five response-body transfer cases while leaving `--only network` unchanged:
