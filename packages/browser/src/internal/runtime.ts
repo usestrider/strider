@@ -1613,7 +1613,7 @@ const positiveExpectation = (expectation: Engine.Expectation): boolean => {
 }
 
 /**
- * The outermost ancestor hop whose frozen `shown` state prevents `request` from passing in the child document,
+ * The outermost ancestor hop whose frozen `shown` or `inert` state prevents `request` from passing in the child document,
  * or `undefined` when no ancestor hop blocks the round.
  */
 const blockingHopIndex = (
