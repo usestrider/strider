@@ -95,9 +95,28 @@ const connectAccount = Effect.fn("connectAccount")(function*(page: Page.Page) {
 })
 ```
 
-Here [`Dialog.handle`](#dialogs-and-file-choosers) accepts every dialog the popup opens. The popup is reported
-before its first document loads, so a handler or route registered on it applies to that document; a Chromium you
-attached to doesn't hold a popup back, so there its first document may load before either.
+Here [`Dialog.handle`](#dialogs-and-file-choosers) accepts every dialog the popup opens. Without a `url` filter,
+the popup is reported before its first document loads, so a handler or route registered on it applies to that
+document; a Chromium you attached to doesn't hold a popup back, so there its first document may load before either.
+
+To send a popup that loads a page of its own somewhere else, pass `url` to `Popup.next`. The popup is then given
+once its first navigation has started:
+
+```ts
+import { Page, Popup } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const skipToCart = Effect.fn("skipToCart")(function*(page: Page.Page) {
+  const popups = yield* Popup.next(page, { url: "https://shop.example.com/checkout" })
+  yield* page.getByRole("link", { name: "Checkout" }).click()
+  const popup = yield* popups
+  yield* popup.goto("https://shop.example.com/cart")
+})
+```
+
+On Firefox, a `goto` sent before a popup's first load starts can be dropped for that load and fail with
+`NavigationSuperseded`. With `url`, the popup's first request may already be sent, so put a route or handler meant
+for its first document on the context, before the click. A popup that never navigates never matches.
 
 The popup's initial `about:blank` document can already be `interactive` or `complete` before the requested URL
 commits. To wait until the destination document has been parsed, match its URL and readiness together in

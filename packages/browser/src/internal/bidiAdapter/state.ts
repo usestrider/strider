@@ -300,6 +300,18 @@ export interface NavigationEntry extends Kit.NavigationNode {
   keptDocument?: boolean | undefined
   /** Its identity committed the error page of an earlier navigation, whose document it is. */
   committedOthersErrorPage?: boolean | undefined
+  /**
+   * Firefox failed it without a cause, as it does just before naming the navigation that interrupted it, so it
+   * stays open: until the page answers with none started, or, once one has (`by`), until it is seen which of the
+   * two goes on.
+   */
+  interrupted?: {
+    by: NavigationEntry | undefined
+    /** `by` restarted, so this one goes when that one ends. */
+    lost?: boolean | undefined
+  } | undefined
+  /** The navigation it overlapped, either way round: Firefox can label one's document request as the other's. */
+  overlaps?: NavigationEntry | undefined
 }
 
 export interface HeldChallenge {

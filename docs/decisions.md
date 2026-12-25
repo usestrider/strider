@@ -740,16 +740,26 @@ commit supersedes it after outstanding correlation finishes. No public operation
 
 BiDi wire navigation identities do not alone prove logical supersession. Firefox can restart a navigation under
 another identity that sends no document request of its own and commits the first identity's response, as after a
-delayed load of the current document or over an interrupted load. A later start for the same destination, while
-one navigation is active with its document request and no competing reservation, is that navigation restarted:
-correlate it with the active logical navigation. A distinct document request for the new identity separates the
-navigations, since a real second navigation fetches its own document, even when Firefox sends that request before
-the identity's start; command reservations always retain their
-separate ownership. This keeps request, commit and terminal outcome consistent without delaying observations.
-A load stamped no later than a start of the identity it names belongs to the document before that start, since
-Firefox's timestamps are whole milliseconds. Starts older than an observed start or commit cannot supersede it.
-Release live aliases with their navigation's terminal correlation; document readiness keeps the correlated start
-bounds for the document's lifetime, and the retained completed failure keeps its identities until attribution.
+delayed load of the current document or over an interrupted load. A later start for the same destination, while one
+navigation is active with its document request, not aborted, and no competing reservation, is that navigation
+restarted: correlate it with the active logical navigation. A distinct document request for the new identity
+separates the navigations, since a real second navigation fetches its own document, even when Firefox sends that
+request before the identity's start; command reservations always retain their separate ownership. This keeps
+request, commit and terminal outcome consistent without delaying observations. A load stamped no later than a start
+of the identity it names belongs to the document before that start, since Firefox's timestamps are whole
+milliseconds. Starts older than an observed start or commit cannot supersede it. Release live aliases with their
+navigation's terminal correlation; document readiness keeps the correlated start bounds for the document's lifetime,
+and the retained completed failure keeps its identities until attribution. A `navigationFailed` with no cause of its
+own (no fetch error but an abort, 204 or 205, download, or navigate command waiting) is not by itself the end of a
+navigation, since Firefox also sends it just before it names the navigation that interrupted this one. The
+navigation stays open while one evaluation is asked of the page, whose answer comes after any start the page had
+already sent: with none, it failed. One that started supersedes it at once if a command started it or the first sent
+no document request or had it aborted, and otherwise once the first's request is aborted or the second commits or
+ends. Until then the first may restart, as its URL starting again after the second was interrupted too, which
+supersedes the second once the first ends. The restart is provisional: a distinct document request for the new
+identity undoes it. An abort is no cause, since Firefox can send it before the failure of a navigation that another
+replaces; it only rules out a restart, which would reuse the request. While two overlap, Firefox can label one's
+document request with the other's identity, so a request for the other's destination and not its own is the other's.
 Rejected: treating every new wire identity as
 supersession, matching destinations alone, requiring one trigger of the restart (a delayed load) as evidence for it,
 and using response status, retries or longer deadlines to hide the error.
