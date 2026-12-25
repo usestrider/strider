@@ -5376,6 +5376,17 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           getSelection().selectAllChildren(target)
         }, { capture: true, once: true })`
 
+      // Renders the editable island again on the Delete key, without canceling it
+      const newIslandOnKeydown = `${inIsland}
+        document.addEventListener("keydown", () => {
+          const target = document.getElementById("target")
+          const next = document.createElement("div")
+          next.contentEditable = "true"
+          next.append(target)
+          island.replaceWith(next)
+          getSelection().selectAllChildren(target)
+        }, { capture: true, once: true })`
+
       it.effect(
         "keeps a design-mode edit when the page moves what received the input or the paragraph",
         () =>
@@ -5384,7 +5395,8 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             { value: "new", type: "beforeinput", write: savePreviousBody },
             { value: "clear", type: "beforeinput", write: writeReplacement, setup: inIsland },
             { value: "clear", type: "beforeinput", write: writeReplacement, setup: newBodyOnKeydown("window") },
-            { value: "clear", type: "beforeinput", write: writeReplacement, setup: newBodyOnKeydown("document") }
+            { value: "clear", type: "beforeinput", write: writeReplacement, setup: newBodyOnKeydown("document") },
+            { value: "clear", type: "beforeinput", write: writeInPlace, setup: newIslandOnKeydown }
           ]),
         timeout
       )
