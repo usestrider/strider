@@ -14,6 +14,7 @@ import * as Fiber from "effect/Fiber"
 import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import * as Redacted from "effect/Redacted"
+import * as Result from "effect/Result"
 import * as Schedule from "effect/Schedule"
 import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
@@ -1075,6 +1076,78 @@ export const conformance = (backend: Backend) =>
                   : Effect.fail("iframe button clicked message was not received")
             )
             yield* clicked.pipe(Effect.retry({ times: 30, schedule: Schedule.spaced("100 millis") }))
+          }), timeout)
+
+        it.effect("names the frame an object or embed element holds", () =>
+          Effect.gen(function*() {
+            const world = yield* setup(backend)
+            const { page } = yield* newPage(world)
+            const fixture = (origin: string, html: string) => `${origin}/fixture?html=${encodeURIComponent(html)}`
+            const child = (name: string) =>
+              `<body data-name="${name}"><script>top.postMessage('${name}', '*')</script></body>`
+            const cases = [
+              ["object", "sameObject", world.site.origin],
+              ["object", "crossObject", world.site.crossSite],
+              ["embed", "sameEmbed", world.site.origin],
+              ["embed", "crossEmbed", world.site.crossSite]
+            ] as const
+            const elements = cases.map(([tag, name, from]) => {
+              const attribute = tag === "object" ? "data" : "src"
+              return `<${tag} id="${name}" type="text/html" ${attribute}="${fixture(from, child(name))}">${
+                tag === "object" ? "</object>" : ""
+              }`
+            }).join("")
+            yield* goto(
+              world,
+              page,
+              fixture(
+                world.site.origin,
+                `<script>window.got = []; addEventListener('message', (e) => got.push(e.data))</script>${elements}<object id="empty"></object>`
+              )
+            )
+            const realm = yield* mainRealm(world, page)
+            const run = (functionDeclaration: string) =>
+              world.adapter.evaluate(realm, {
+                functionDeclaration,
+                arguments: [],
+                awaitPromise: false,
+                result: "value",
+                userActivation: false
+              })
+            yield* run(`() => window.got.length === ${cases.length}`).pipe(
+              Effect.filterOrFail(
+                (result) => result._tag === "Value" && json(result.value) === true,
+                () => "a child document did not load"
+              ),
+              Effect.retry({ times: 50, schedule: Schedule.spaced("100 millis") })
+            )
+            const contentFrame = Effect.fnUntraced(function*(id: string) {
+              const element = yield* run(`() => document.getElementById('${id}')`)
+              assert(element._tag === "Value" && element.value.type === "node" && element.value.node !== undefined)
+              return yield* world.adapter.contentFrame(element.value.node)
+            })
+            if (!(yield* supports(world, "frames.contentFrame"))) return
+            for (const [, name] of cases) {
+              const exit = yield* Effect.result(contentFrame(name))
+              if (Result.isFailure(exit)) {
+                // A backend that names some frames only may refuse another site's embed, and says so
+                assert.strictEqual(name, "crossEmbed", String(exit.failure))
+                assert.deepInclude(exit.failure.reason, { _tag: "Unsupported", capability: "frames.contentFrame" })
+                continue
+              }
+              assert(Option.isSome(exit.success), `${name} holds a frame`)
+              const held = yield* mainRealm(world, exit.success.value)
+              const shown = yield* world.adapter.evaluate(held, {
+                functionDeclaration: "() => document.body.dataset.name",
+                arguments: [],
+                awaitPromise: false,
+                result: "value",
+                userActivation: false
+              })
+              assert.deepStrictEqual(shown, { _tag: "Value", value: { type: "string", value: name } })
+            }
+            // An object that shows no document holds no frame
+            assert.deepStrictEqual(yield* contentFrame("empty"), Option.none())
           }), timeout)
 
         // The pointer crossing a cross-site frame's edge, either way or straight into another, updates both sides: the
