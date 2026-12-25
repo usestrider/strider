@@ -262,12 +262,16 @@ export const firefoxLaunchPhases = async (options: {
   }
 
   const caches = fs.mkdtempSync(path.join(os.tmpdir(), "strider-launch-cache-"))
+  // Once per checkout, before any worker starts: two arms share head's, and a rewrite under a starting one empties it
+  for (const root of [roots.base, roots.head]) {
+    const file = path.join(root, "packages/scenarios/src/benchmarks", workerFile)
+    // Read first: a checkout may be the driver itself
+    fs.writeFileSync(file, fs.readFileSync(path.join(import.meta.dirname, workerFile)))
+  }
   const site = await start()
   const worker = (arm: Arm) => {
     const root = arm === "playwright" ? roots.driver : roots[arm === "cached" ? "head" : arm]
     const file = path.join(root, "packages/scenarios/src/benchmarks", workerFile)
-    // Read first: a checkout may be the driver itself
-    if (arm !== "playwright") fs.writeFileSync(file, fs.readFileSync(path.join(import.meta.dirname, workerFile)))
     const log = fs.openSync(path.join(output, `${arm}.log`), "w")
     const library = arm === "playwright" ? "playwright" : "strider"
     const child = fork(file, [library, site.origin, executables[arm]], {
