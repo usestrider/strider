@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
@@ -124,6 +125,14 @@ const run = async (base: string, head: string, deadlineMs = 30_000) => {
   return { output, halves }
 }
 
+const state = (pid: number) => {
+  try {
+    return fs.readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1]![0]
+  } catch {
+    return "gone"
+  }
+}
+
 describe("halves", () => {
   it("runs each checkout's own harness in turn, whole, without the bucket's credentials", async () => {
     const base = harness(measured)
@@ -167,14 +176,7 @@ await new Promise((resolve) => setTimeout(resolve, 600_000))`
     expect(halvesProblem(halves)).toBe("base harness exceeded its deadline and was killed, without measurements")
     const pid = Number(fs.readFileSync(path.join(output, "base/run/attempts.jsonl"), "utf8"))
     // Killed, though perhaps not yet reaped by the process that inherited it
-    const state = () => {
-      try {
-        return fs.readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1]![0]
-      } catch {
-        return "gone"
-      }
-    }
-    await expect.poll(state).toMatch(/^(gone|Z)$/)
+    await expect.poll(() => state(pid)).toMatch(/^(gone|Z)$/)
   }, 20_000)
 })
 
@@ -253,4 +255,41 @@ ${measured}`)
     const { halves } = await run(base, head)
     expect(halves[1]?.code).toBe(0)
   }
+)
+
+it("says why a half's measurements don't parse", async () => {
+  const cut = harness(`fs.writeFileSync(path.join(out, "measurements.json"), "{")`)
+  const { halves, output } = await run(cut, harness(measured))
+  expect(halvesProblem(halves)).toMatch(/^base harness wrote an unreadable measurements\.json: SyntaxError/)
+  expect(fs.readFileSync(path.join(output, "base/run/measurements.json"), "utf8")).toBe("{")
+})
+
+it.runIf(process.platform === "linux")(
+  "ends what a half left behind, whatever became of its parent or environment, and nothing else",
+  async () => {
+    const sleep = `["-e", "setInterval(() => {}, 1000)"]`
+    // A browser in a session of its own whose helper has no environment to read, both orphaned by a clean exit
+    const browser = `const { spawn } = require("node:child_process")
+const helper = spawn(process.execPath, ${sleep}, { stdio: "ignore", env: {} })
+require("node:fs").writeFileSync(process.argv[1], process.pid + " " + helper.pid)
+setInterval(() => {}, 1000)`
+    const base = harness(`const pids = path.join(out, "pids")
+spawn(process.execPath, ["-e", ${JSON.stringify(browser)}, pids], { detached: true, stdio: "ignore" }).unref()
+while (!fs.existsSync(pids) || fs.readFileSync(pids, "utf8") === "") {
+  await new Promise((resolve) => setTimeout(resolve, 10))
+}
+${measured}`)
+    const bystander = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" })
+    try {
+      const { halves, output } = await run(base, harness(measured))
+      expect(halvesProblem(halves)).toBeUndefined()
+      const pids = fs.readFileSync(path.join(output, "base/run/pids"), "utf8").split(" ").map(Number)
+      expect(pids).toHaveLength(2)
+      for (const pid of pids) await expect.poll(() => state(pid)).toMatch(/^(gone|Z)$/)
+      expect(state(bystander.pid!)).toMatch(/^[RSD]$/)
+    } finally {
+      bystander.kill("SIGKILL")
+    }
+  },
+  20_000
 )

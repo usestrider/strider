@@ -4,10 +4,9 @@
  * the two is how far the runner moved.
  */
 import { execFileSync, spawn } from "node:child_process"
-import { createHash } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import * as fs from "node:fs"
 import * as path from "node:path"
-import { descendants } from "../measure.ts"
 import * as Recordings from "../recordings.ts"
 import { gap, type Measurements } from "../report.ts"
 
@@ -66,8 +65,10 @@ export interface Half {
   readonly signal: string | null
   readonly timedOut: boolean
   readonly ms: number
-  /** Absent when the harness never wrote them */
+  /** Absent when the harness never wrote them, or what it wrote doesn't parse */
   readonly measurements: Measurements | undefined
+  /** Why the `measurements.json` the harness left doesn't parse */
+  readonly unreadable?: string | undefined
 }
 
 interface Options {
@@ -84,7 +85,64 @@ const kill = (pid: number) => {
   try {
     process.kill(pid, "SIGKILL")
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error
+    // What it may not signal stays among the half's processes, which `end` gives up on
+    if (!["ESRCH", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error
+  }
+}
+
+/** The variable a half's processes inherit, which still finds them once their parents have exited */
+const mark = "STRIDER_COMPARISON_HALF"
+
+const read = (file: string) => {
+  try {
+    return fs.readFileSync(file, "utf8")
+  } catch {
+    // Exited since it was listed, or not ours to read
+    return ""
+  }
+}
+
+/** Every process still running, where there is a `/proc` to list them */
+const running = () =>
+  (fs.existsSync("/proc/self/stat") ? fs.readdirSync("/proc") : []).filter((name) => /^\d+$/.test(name)).flatMap(
+    (name) => {
+      const stat = read(`/proc/${name}/stat`)
+      // The fields after the command, which may itself hold spaces and parentheses
+      const [state, parent, , session] = stat.slice(stat.lastIndexOf(")") + 2).split(" ")
+      return stat === "" || state === "Z"
+        ? []
+        : [{ pid: Number(name), parent: Number(parent), session: Number(session) }]
+    }
+  )
+
+/**
+ * The half's processes: those carrying its mark, what they started, and whatever shares a session with any of them.
+ * The harness leads a session of its own, so every such session was started by the half. A browser's helpers can
+ * overwrite or hide their environment, which the last two cover. `sessions` collects across calls, so a process stays
+ * found after the one that led to it has gone.
+ */
+const halfProcesses = (value: string, sessions: Set<number>): Array<number> => {
+  const all = running()
+  const found = new Set(
+    all.filter(({ pid }) => read(`/proc/${pid}/environ`).split("\0").includes(`${mark}=${value}`)).map(({ pid }) => pid)
+  )
+  for (let size = -1; size !== found.size;) {
+    size = found.size
+    for (const { parent, pid, session } of all) {
+      if (found.has(pid)) sessions.add(session)
+      else if (found.has(parent) || sessions.has(session)) found.add(pid)
+    }
+  }
+  return [...found]
+}
+
+/** Kills the half's processes until none are left running */
+const end = async (value: string, sessions: Set<number>) => {
+  const giveUp = performance.now() + 10_000
+  for (let left = halfProcesses(value, sessions); left.length > 0; left = halfProcesses(value, sessions)) {
+    if (performance.now() > giveUp) throw new Error(`Could not end the harness's processes: ${left.join(", ")}`)
+    for (const pid of left) kill(pid)
+    await new Promise((resolve) => setTimeout(resolve, 10))
   }
 }
 
@@ -93,9 +151,15 @@ const runHalf = async (role: Role, options: Options): Promise<Half> => {
   fs.mkdirSync(directory, { recursive: true })
   const run = path.join(directory, "run")
   // The harness keeps its environment among its artifacts, and older ones keep the bucket's keys with it
-  const env = Object.fromEntries(
-    Object.entries(options.env).filter(([name]) => !name.startsWith("STRIDER_RECORDINGS_") && name !== "STRIDER_PAIRED")
-  )
+  const value = randomUUID()
+  const env = {
+    ...Object.fromEntries(
+      Object.entries(options.env).filter(([name]) =>
+        !name.startsWith("STRIDER_RECORDINGS_") && name !== "STRIDER_PAIRED"
+      )
+    ),
+    [mark]: value
+  }
   const args = [
     path.join(options.roots[role], "packages/scenarios/src/bin.ts"),
     "--runs",
@@ -108,7 +172,7 @@ const runHalf = async (role: Role, options: Options): Promise<Half> => {
   ]
   const log = fs.openSync(path.join(directory, "worker.log"), "w")
   const started = performance.now()
-  // A process group of its own, so the deadline can end everything in it
+  // A session of its own, which tells what it starts apart from everything else
   const child = spawn(process.execPath, args, {
     cwd: options.roots[role],
     env,
@@ -116,28 +180,39 @@ const runHalf = async (role: Role, options: Options): Promise<Half> => {
     stdio: ["ignore", log, log]
   })
   fs.closeSync(log)
+  const sessions = new Set<number>()
   let timedOut = false
   const deadline = setTimeout(() => {
     timedOut = true
-    // Playwright starts its browser in a group of its own, so end each descendant too
-    const started = descendants()
+    // Playwright starts its browser in a group of its own: find everything while the harness still leads to it
+    const started = halfProcesses(value, sessions)
     kill(-child.pid!)
-    for (const { pid } of started) kill(pid)
+    for (const pid of started) kill(pid)
   }, options.deadlineMs)
-  const [code, signal] = await new Promise<[number | null, string | null]>((resolve, reject) => {
-    child.on("error", reject)
-    child.on("exit", (code, signal) => resolve([code, signal]))
-  }).finally(() => clearTimeout(deadline))
-  // Whatever the harness left in its group would run under the next one's timings
-  kill(-child.pid!)
+  let code: number | null
+  let signal: string | null
+  try {
+    ;[code, signal] = await new Promise<[number | null, string | null]>((resolve, reject) => {
+      child.on("error", reject)
+      child.on("exit", (code, signal) => resolve([code, signal]))
+    })
+  } finally {
+    clearTimeout(deadline)
+    // Whatever the harness left running would run under the next one's timings
+    if (child.pid !== undefined) {
+      kill(-child.pid)
+      await end(value, sessions)
+    }
+  }
   const measurements = path.join(run, "measurements.json")
-  return {
-    role,
-    code,
-    signal,
-    timedOut,
-    ms: performance.now() - started,
-    measurements: fs.existsSync(measurements) ? json(measurements) : undefined
+  const ms = performance.now() - started
+  const half = { role, code, signal, timedOut, ms }
+  if (!fs.existsSync(measurements)) return { ...half, measurements: undefined }
+  try {
+    return { ...half, measurements: json(measurements) }
+  } catch (error) {
+    // Cut short as the harness died: the file stays among the artifacts, and the next half still runs
+    return { ...half, measurements: undefined, unreadable: String(error) }
   }
 }
 
@@ -147,10 +222,15 @@ export const runHalves = async (options: Options): Promise<Array<Half>> => [
   await runHalf("head", options)
 ]
 
-const problem = ({ code, measurements, role, signal, timedOut }: Half) => {
-  const without = measurements === undefined ? ", without measurements" : ""
+const problem = ({ code, measurements, role, signal, timedOut, unreadable }: Half) => {
+  const without = unreadable !== undefined
+    ? `, with an unreadable measurements.json: ${unreadable}`
+    : measurements === undefined
+    ? ", without measurements"
+    : ""
   if (timedOut) return `${role} harness exceeded its deadline and was killed${without}`
   if (code !== 0) return `${role} harness exited with ${code ?? signal}${without}`
+  if (unreadable !== undefined) return `${role} harness wrote an unreadable measurements.json: ${unreadable}`
   return measurements === undefined ? `${role} harness wrote no measurements` : undefined
 }
 

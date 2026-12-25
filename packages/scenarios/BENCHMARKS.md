@@ -701,11 +701,13 @@ gh run watch <run-id>
 
 For a scenario use `-f workload=scenarios -f only=login`. Scenarios requiring demo HAR recordings fail clearly
 when recordings are absent; this workflow never records from live sites or silently replaces recordings.
-Currently only pinned stock Chromium is supported. Different `flake.lock`, `flake.nix` or browser version pins
+The ordinary paired modes, described here, are every mode but the two
+[comparisons with Playwright](#hosted-comparison-with-playwright-at-two-commits), which have their own pins and run
+each ref's own harness. In the ordinary paired modes only pinned stock Chromium is supported. Different `flake.lock`, `flake.nix` or browser version pins
 in the driver, base or head are rejected so the browser and system environment remain common. Before workers start, the driver records its executable path, SHA-256 and
 version output and checks the version against its pins. Dependencies and builds are separate for each ref.
-The dispatched branch supplies the measurement driver, overlaid onto both checkouts, so a base predating this driver works.
-Both refs use the dispatched driver’s workload definitions (`cases.ts` / `scenarios.ts` and supporting runner files; for
+In these modes the dispatched branch supplies the measurement driver, overlaid onto both checkouts, so a base predating
+this driver works. Both refs use the dispatched driver’s workload definitions (`cases.ts` / `scenarios.ts` and supporting runner files; for
 `workload=scenarios`, `packages/scenarios/recordings.json` is also overlaid into both checkouts and copied to
 `driver/recordings.json` so a base predating new recordings can fetch them from the bucket),
 including when head names a different branch. Changes to head’s own workloads are therefore not measured; dispatch
@@ -749,8 +751,10 @@ neither harness gets the bucket's credentials. Firefox runs use the driver's `.#
 
 `flake.lock`, the Chromium and Firefox versions and the `playwright-core` version must match across driver, base and
 head; other differences among the pinned files, such as `flake.nix`, are recorded in `comparison-pins.json`. A failed
-scenario leaves its harness's measurements in place: the other ref still runs, and the job fails at the end. Each
-harness has 45 minutes, after which it and everything it started are killed, keeping what it had written. The
+scenario leaves its harness's measurements in place: the other ref still runs, and the job fails at the end. So does a
+`measurements.json` that doesn't parse, which is kept and reported with its parse error. Each harness has 45 minutes,
+after which it is killed, keeping what it had written. However a harness ends, whatever it started and left running is
+killed before the next one starts. The
 artifact holds each ref's `run/` (`measurements.json`, `attempts.jsonl`) and `worker.log`, `comparison-halves.json`
 with each ref's exit and duration, and `comparison-summary.md`, which the job summary shows.
 
