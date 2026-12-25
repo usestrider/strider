@@ -15288,3 +15288,245 @@ describe("BidiAdapter refusals overlapping a close that fails", () => {
       assert.deepStrictEqual(error.reason.error.reason, refusal)
     }).pipe(Effect.scoped))
 })
+
+// ── A paused request's collected body is given up only where Firefox kept one ─────────────────────────────
+
+/** A page with an intercept declared at each of `intercepts`' scopes and phases, and its network events. */
+const paused = Effect.fnUntraced(function*(
+  replies: Readonly<Record<string, unknown>> = {}
+) {
+  let collectors = 0
+  let intercepts = 0
+  const fixture = yield* withPage({
+    "network.addDataCollector": Effect.sync(() => ({ collector: `collector-${++collectors}` })),
+    "network.addIntercept": Effect.sync(() => ({ intercept: `intercept-${++intercepts}` })),
+    "script.evaluate": { type: "success", realm: "R2", result: { type: "string", value: "loading" } },
+    ...replies
+  })
+  const { state, commands } = fixture
+  const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+  const intercept = (scope: Adapter.DeclarationScope, ...phases: Array<"request" | "response" | "auth">) =>
+    Declare.declare(state, scope, { _tag: "Intercept", patterns: [], phases })
+  const event = (
+    method: "network.beforeRequestSent" | "network.responseStarted" | "network.authRequired",
+    bodySize: number | null,
+    options: {
+      readonly blockedBy?: ReadonlyArray<string>
+      readonly context?: string
+      readonly userContext?: string
+      readonly id?: string
+      readonly redirectCount?: number
+      readonly status?: number
+      readonly method?: string
+    } = {}
+  ) =>
+    handlers.apply(method, {
+      context: options.context ?? "C1",
+      userContext: options.userContext ?? "default",
+      navigation: null,
+      timestamp: 1,
+      redirectCount: options.redirectCount ?? 0,
+      isBlocked: options.blockedBy !== undefined,
+      intercepts: options.blockedBy,
+      request: {
+        request: options.id ?? "request",
+        url: "http://site.test/send",
+        method: options.method ?? (bodySize === 0 ? "GET" : "POST"),
+        headers: [],
+        destination: "",
+        bodySize
+      },
+      response: {
+        url: "http://site.test/send",
+        protocol: "http/1.1",
+        status: options.status ?? 200,
+        statusText: "OK",
+        fromCache: false,
+        headers: options.status === 401
+          ? [{ name: "www-authenticate", value: { type: "string", value: "Basic realm=\"strider\"" } }]
+          : [],
+        mimeType: "text/plain",
+        bytesReceived: 0,
+        headersSize: null,
+        bodySize: null,
+        content: { size: 0 }
+      }
+    }, { state })
+  /** Answers the one request paused now. */
+  const answer = Effect.fnUntraced(function*(decision?: Adapter.Decision) {
+    yield* state.buffer.flush
+    assert.strictEqual(state.obligations.size, 1, "one request is paused")
+    const [obligation] = state.obligations.keys()
+    yield* Obligations.resolve(state, obligation!, decision ?? { _tag: "Continue", overrides: Option.none() })
+    yield* state.buffer.flush
+  })
+  const givenUp = () =>
+    commands.filter((command) => command.method === "network.disownData").map((command) =>
+      (command.params as { collector: string }).collector
+    )
+  return { ...fixture, intercept, event, answer, givenUp }
+})
+
+describe("BidiAdapter request bodies", () => {
+  it.effect("gives up nothing for a request without a body", () =>
+    Effect.gen(function*() {
+      const { answer, event, givenUp, intercept } = yield* paused()
+      yield* intercept({ _tag: "Browser" }, "request")
+      event("network.beforeRequestSent", 0, { blockedBy: ["intercept-1"] })
+      yield* answer()
+      assert.deepStrictEqual(givenUp(), [])
+    }))
+
+  it.effect("gives a body up once, to the collectors that cover its request", () =>
+    Effect.gen(function*() {
+      const { answer, event, givenUp, intercept, page, state } = yield* paused()
+      const other = Tree.addNavigable(state, {
+        context: "C2" as BrowsingContext.BrowsingContext,
+        userContext: "second",
+        originalOpener: null,
+        url: "about:blank"
+      }, false)!
+      yield* intercept({ _tag: "Page", page: page.id }, "request") // collector-1
+      yield* intercept({ _tag: "UserContext", context: page.context.id }, "request") // collector-2
+      yield* intercept({ _tag: "Browser" }, "request") // collector-3
+      yield* intercept({ _tag: "UserContext", context: other.context.id }, "request") // collector-4
+      yield* intercept({ _tag: "Page", page: other.id }, "request") // collector-5
+      event("network.beforeRequestSent", 3, { blockedBy: ["intercept-1"] })
+      yield* answer()
+      assert.deepStrictEqual(givenUp(), ["collector-1", "collector-2", "collector-3"])
+    }))
+
+  it.effect("gives up a body whose size Firefox doesn't say", () =>
+    Effect.gen(function*() {
+      const { answer, event, givenUp, intercept } = yield* paused()
+      yield* intercept({ _tag: "Browser" }, "request")
+      event("network.beforeRequestSent", null, { blockedBy: ["intercept-1"] })
+      yield* answer()
+      assert.deepStrictEqual(givenUp(), ["collector-1"])
+    }))
+
+  it.effect("gives a body up once for a request paused at both phases", () =>
+    Effect.gen(function*() {
+      const { answer, event, givenUp, intercept } = yield* paused()
+      yield* intercept({ _tag: "Browser" }, "request", "response")
+      event("network.beforeRequestSent", 3, { blockedBy: ["intercept-1"] })
+      yield* answer()
+      event("network.responseStarted", 3, { blockedBy: ["intercept-1"] })
+      yield* answer()
+      assert.deepStrictEqual(givenUp(), ["collector-1"])
+    }))
+
+  it.effect("gives up the body of a request first paused at its response", () =>
+    Effect.gen(function*() {
+      const { answer, event, givenUp, intercept } = yield* paused()
+      yield* intercept({ _tag: "Browser" }, "request")
+      yield* intercept({ _tag: "Browser" }, "response")
+      // The request-phase route's intercept doesn't pause this one, though its collector keeps the body
+      event("network.beforeRequestSent", 3)
+      event("network.responseStarted", 3, { blockedBy: ["intercept-2"] })
+      yield* answer()
+      assert.deepStrictEqual(givenUp(), ["collector-1"])
+    }))
+
+  it.effect("gives up nothing more for a redirect's hop without a body", () =>
+    Effect.gen(function*() {
+      const { answer, event, givenUp, intercept } = yield* paused()
+      yield* intercept({ _tag: "Browser" }, "request")
+      event("network.beforeRequestSent", 3, { blockedBy: ["intercept-1"] })
+      yield* answer()
+      event("network.beforeRequestSent", 0, { blockedBy: ["intercept-1"], redirectCount: 1 })
+      yield* answer()
+      assert.deepStrictEqual(givenUp(), ["collector-1"])
+    }))
+
+  it.effect("gives a body up again when a redirect sends it again", () =>
+    Effect.gen(function*() {
+      const { answer, event, givenUp, intercept } = yield* paused()
+      yield* intercept({ _tag: "Browser" }, "request")
+      event("network.beforeRequestSent", 3, { blockedBy: ["intercept-1"] })
+      yield* answer()
+      event("network.beforeRequestSent", 3, { blockedBy: ["intercept-1"], redirectCount: 1 })
+      yield* answer()
+      assert.deepStrictEqual(givenUp(), ["collector-1", "collector-1"])
+    }))
+
+  it.effect("gives a body up again when a retry with credentials arrives before the answer's reply", () =>
+    Effect.gen(function*() {
+      let retry = () => {}
+      const { answer, event, givenUp, intercept } = yield* paused({
+        "network.continueWithAuth": Effect.sync(() => retry())
+      })
+      yield* intercept({ _tag: "Browser" }, "request", "auth")
+      event("network.beforeRequestSent", 3, { blockedBy: ["intercept-1"] })
+      yield* answer()
+      event("network.authRequired", 3, { blockedBy: ["intercept-1"], status: 401 })
+      retry = () => event("network.beforeRequestSent", 3, { blockedBy: ["intercept-1"] })
+      yield* answer({ _tag: "ProvideCredentials", username: "strider", password: "secret" })
+      assert.deepStrictEqual(givenUp(), ["collector-1"])
+      yield* answer()
+      assert.deepStrictEqual(givenUp(), ["collector-1", "collector-1"])
+    }))
+
+  it.effect("reads the body added to a GET when Firefox pauses its retry with credentials", () =>
+    Effect.gen(function*() {
+      const { answer, event, intercept, state } = yield* paused({
+        "network.getData": { bytes: { type: "string", value: "abc" } }
+      })
+      // A HAR's collector keeps the retry's body even if the auth answer gives it up for the route.
+      yield* Declare.declare(state, { _tag: "Browser" }, {
+        _tag: "BodyCollection",
+        bodies: ["request"],
+        maxBytes: 1024
+      })
+      yield* intercept({ _tag: "Browser" }, "request", "auth")
+      const blockedBy = ["intercept-1"]
+      const body = new TextEncoder().encode("abc")
+      event("network.beforeRequestSent", 0, { blockedBy })
+      yield* answer({ _tag: "Continue", overrides: Option.some({ body }) })
+      event("network.responseStarted", 3, { method: "GET", status: 401 })
+      event("network.authRequired", 3, { method: "GET", status: 401, blockedBy })
+      yield* answer({ _tag: "ProvideCredentials", username: "strider", password: "secret" })
+      // Firefox sends the same request id and redirect count again, this time with the three bytes.
+      event("network.beforeRequestSent", 3, { method: "GET", blockedBy })
+      yield* state.buffer.flush
+      const [obligation] = state.obligations.keys()
+      assert.deepStrictEqual(yield* Obligations.pausedRequestBody(state, obligation!), Option.some(body))
+    }))
+
+  it.effect("keeps a body to give up when its answer is refused", () =>
+    Effect.gen(function*() {
+      let refusals = 1
+      const rejected = new Protocol.ProtocolError({
+        reason: new Protocol.Rejected({
+          method: "network.continueRequest",
+          reason: "InvalidArgument",
+          code: "invalid argument",
+          description: "refused"
+        })
+      })
+      const { answer, event, givenUp, intercept } = yield* paused({
+        "network.continueRequest": Effect.suspend(() => refusals-- > 0 ? Effect.fail(rejected) : Effect.succeed({}))
+      })
+      yield* intercept({ _tag: "Browser" }, "request")
+      event("network.beforeRequestSent", 3, { blockedBy: ["intercept-1"] })
+      yield* Effect.flip(answer())
+      assert.deepStrictEqual(givenUp(), [])
+      yield* answer()
+      assert.deepStrictEqual(givenUp(), ["collector-1"])
+    }))
+
+  it.effect("reads no body from Firefox for a paused request without one", () =>
+    Effect.gen(function*() {
+      // A redirect's hop without a body would get the first hop's
+      const { commands, event, intercept, state } = yield* paused({
+        "network.getData": { bytes: { type: "string", value: "abc" } }
+      })
+      yield* intercept({ _tag: "Browser" }, "request")
+      event("network.beforeRequestSent", 3)
+      event("network.beforeRequestSent", 0, { blockedBy: ["intercept-1"], redirectCount: 1 })
+      yield* state.buffer.flush
+      const [obligation] = state.obligations.keys()
+      assert.deepStrictEqual(yield* Obligations.pausedRequestBody(state, obligation!), Option.none())
+      assert.isFalse(commands.some((command) => command.method === "network.getData"))
+    }))
+})

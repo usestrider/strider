@@ -681,7 +681,7 @@ const releaseDeclaration = (
         const cache = declaration._tag === "Intercept" ? released(applyCache(state)) : Effect.void
         const intercept = state.intercepts.get(id)
         state.intercepts.delete(id)
-        const collector = state.requestCollectors.get(id)
+        const collector = state.requestCollectors.get(id)?.collector
         state.requestCollectors.delete(id)
         return Effect.all([
           intercept === undefined
@@ -770,7 +770,7 @@ export const declare = Effect.fnUntraced(
               maxEncodedDataSize: 10 * 1024 * 1024,
               ...yield* declaredParams(state, scope)
             })))
-            state.requestCollectors.set(id, collector)
+            state.requestCollectors.set(id, { collector, scope })
           }
           yield* addIntercept(state, id, scope, declaration)
           yield* Kit.protocol(applyCache(state, scope))

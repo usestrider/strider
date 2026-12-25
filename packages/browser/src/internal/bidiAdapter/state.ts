@@ -369,6 +369,11 @@ export interface RequestEntry {
    * hop that sent none still answers with (QUIRKS.md, Q183).
    */
   readonly bodySizes: Array<number | null>
+  /**
+   * The last send that carried a body, or one of a size Firefox doesn't say, until that body is given up: Firefox
+   * keeps data for a request only then. A redirect or a retry that carries one sets it again.
+   */
+  heldBody?: Network.RequestData | undefined
 }
 
 export type Phase = "request" | "response" | "auth"
@@ -420,6 +425,8 @@ export type ObligationEntry =
     readonly phase: Phase
     /** The headers it was sent with, which a new body's `Content-Length` replaces one of. */
     readonly headers: ReadonlyArray<Network.Header>
+    /** The body size it was sent with, `null` where Firefox doesn't say. */
+    readonly bodySize: number | null
     /** For a later hop of a redirect chain: the header change an earlier hop's continue made, which it carries. */
     readonly carried: Kit.HeaderChange | undefined
     /** The URL it was paused at. */
@@ -584,8 +591,14 @@ export interface State extends Kit.Ending {
   readonly carryLock: Semaphore.Semaphore
   /** Body collections' data collectors. */
   readonly collectors: Map<Adapter.RegistrationId, Network.Collector>
-  /** A request data collector for each intercept with a request phase, so a route can read a body. */
-  readonly requestCollectors: Map<Adapter.RegistrationId, Network.Collector>
+  /**
+   * A request data collector for each intercept with a request phase, so a route can read a body, and the scope whose
+   * requests it keeps.
+   */
+  readonly requestCollectors: Map<
+    Adapter.RegistrationId,
+    { readonly collector: Network.Collector; readonly scope: Adapter.DeclarationScope }
+  >
   /** The screencasts recording, until each is stopped: closing the browser stops them first. */
   readonly screencasts: Set<ScreencastEntry>
   /** What a launched browser's files, such as a recording's, are read through. */
