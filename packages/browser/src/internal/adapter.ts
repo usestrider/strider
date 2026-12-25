@@ -1482,7 +1482,8 @@ export interface AdapterConnection {
   /**
    * Registers a declaration for the scope: applied to every target in scope before this returns, and to new targets
    * before their scripts run. Fails as `Gone` for a page or context that has ended, or ends while its own declaration
-   * is applied. A context's or the browser's skips what ends while being written to and applies the rest.
+   * is applied. A write is skipped only where what it was for has ended on its own, as a page of a context's or the
+   * browser's declaration, or a frame or worker, and the rest are still applied. A lost connection or model fails it.
    */
   readonly declare: (
     scope: DeclarationScope,

@@ -129,15 +129,18 @@ export const isTargetGone = (error: Protocol.ProtocolError): boolean =>
   error.reason._tag === "SessionEnded" ||
   (error.reason._tag === "Rejected" && error.reason.reason === "NoSuchTarget")
 
+/** Whether the connection or the model was lost, which is never one target's own end. */
+export const isLost = (error: Protocol.ProtocolError): boolean =>
+  error.reason._tag === "SessionEnded" &&
+  (error.reason.why === "connectionLost" || error.reason.why === "modelUnavailable")
+
 /**
  * Whether a command failed because what it was sent to had ended on its own: its session, but neither its renderer's
  * crash, which it can be reloaded from, nor the connection or the model, which are everything's loss.
  */
 export const endedAlone = (error: Protocol.ProtocolError): boolean =>
-  isTargetGone(error) &&
-  !(error.reason._tag === "SessionEnded" &&
-    (error.reason.why === "crashed" || error.reason.why === "connectionLost" ||
-      error.reason.why === "modelUnavailable"))
+  isTargetGone(error) && !isLost(error) &&
+  !(error.reason._tag === "SessionEnded" && error.reason.why === "crashed")
 
 /** Marks the browser closing, for `reason`: what ends from then on, as it shuts down, ends with it. */
 export const closing = (ending: Ending) => (reason: Target.CloseReason): Effect.Effect<void> =>

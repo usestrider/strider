@@ -5,6 +5,7 @@
  * declarations; if the removal is refused, `restoreContext` reconciles its targets with the declarations that remain.
  */
 import * as Cause from "effect/Cause"
+import * as Data from "effect/Data"
 import * as Deferred from "effect/Deferred"
 import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
@@ -23,6 +24,7 @@ import * as Runtime from "../../cdp/Runtime.ts"
 import * as Target from "../../cdp/Target.ts"
 import type * as Deadline from "../../Deadline.ts"
 import * as Protocol from "../../protocol/Protocol.ts"
+import * as L1Target from "../../Target.ts"
 import type * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Cleanup from "../declarationCleanup.ts"
@@ -484,7 +486,7 @@ const applyCache = (state: State, target: TargetEntry) => {
   ).pipe(
     Effect.flatten,
     Effect.catchIf(
-      (error) => error._tag === "ProtocolError" && error.reason._tag === "SessionEnded",
+      (error) => error._tag === "ProtocolError" && error.reason._tag === "SessionEnded" && !Kit.isLost(error),
       () => Effect.void
     )
   )
@@ -616,17 +618,25 @@ const detachSide = (state: State, side: ProtocolClient.Session) =>
     Effect.ignore
   )
 
-/** Failures of a second session to a target, whose end says nothing of the target's own session. */
-const sideErrors = new WeakSet<Protocol.ProtocolError>()
+/** A failure of a second session to a target, whose end says nothing of the target's own. */
+class SideSessionFailure extends Data.TaggedError("SideSessionFailure")<{ readonly error: Protocol.ProtocolError }> {}
+
+/** For a caller to which a second session's failure is as any other. */
+const eitherSession = <A, E, R>(effect: Effect.Effect<A, E | SideSessionFailure, R>) =>
+  effect.pipe(
+    Effect.catchIf(
+      (error): error is SideSessionFailure => error instanceof SideSessionFailure,
+      (failure) => Effect.fail(failure.error)
+    )
+  )
 
 /** A command's failure on the way to a target that is gone, as one sent on the target's own session fails then. */
-const sideFailure = (target: TargetEntry, error: Protocol.ProtocolError) => {
-  const failure = error.reason._tag !== "SessionEnded" && (target.ended || Kit.isTargetGone(error))
-    ? new Protocol.ProtocolError({ reason: new Protocol.SessionEnded({ why: "detached" }) })
-    : error
-  sideErrors.add(failure)
-  return failure
-}
+const sideFailure = (target: TargetEntry, error: Protocol.ProtocolError) =>
+  new SideSessionFailure({
+    error: error.reason._tag !== "SessionEnded" && (target.ended || Kit.isTargetGone(error))
+      ? new Protocol.ProtocolError({ reason: new Protocol.SessionEnded({ why: "detached" }) })
+      : error
+  })
 
 const sessionGone = new Protocol.ProtocolError({ reason: new Protocol.SessionEnded({ why: "detached" }) })
 
@@ -644,8 +654,10 @@ const sessionGone = new Protocol.ProtocolError({ reason: new Protocol.SessionEnd
 const roundTripPastNavigation = (state: State, target: TargetEntry) =>
   autoAttachLock(target).withPermits(1)(Effect.suspend(() => {
     // A connection already tearing down cannot own a new fiber, and answers nothing more
-    if (state.cleanupScope.state._tag === "Closed") return Effect.fail(sessionGone)
-    const answered = Deferred.makeUnsafe<void, Protocol.ProtocolError>()
+    if (state.cleanupScope.state._tag === "Closed") {
+      return Effect.fail(new SideSessionFailure({ error: sessionGone }))
+    }
+    const answered = Deferred.makeUnsafe<void, SideSessionFailure>()
     const givenUp = Deferred.makeUnsafe<void>()
     let side: ProtocolClient.Session | undefined
     let detached = false
@@ -678,7 +690,7 @@ const roundTripPastNavigation = (state: State, target: TargetEntry) =>
     }).pipe(
       Effect.catch((error) => Deferred.fail(answered, sideFailure(target, error))),
       // Only the connection's close interrupts it
-      Effect.onInterrupt(() => Deferred.fail(answered, sessionGone)),
+      Effect.onInterrupt(() => Deferred.fail(answered, new SideSessionFailure({ error: sessionGone }))),
       // The caller detaches too: whichever comes first once the session is known
       Effect.ensuring(Effect.suspend(() => Deferred.isDoneUnsafe(givenUp) ? detach : Effect.void)),
       Operation.detached
@@ -978,7 +990,7 @@ const writeIntercepts = Effect.fnUntraced(function*(
 export const carryIntercepts = (state: State, target: TargetEntry) =>
   target.kind === "worker" || target.page === undefined || (rendererGone(target) && target.kind !== "iframe")
     ? Effect.void
-    : withOverrides(target, applyIntercepts(state, target, target.page))
+    : withOverrides(target, eitherSession(applyIntercepts(state, target, target.page)))
 
 const bodyCollectionLock = (target: TargetEntry) => target.bodyCollectionLock ??= Semaphore.makeUnsafe(1)
 
@@ -1321,7 +1333,7 @@ export const configureWorker = (
   kinds.delete("Offline")
   kinds.delete("NetworkConditions")
   return [
-    writeIntercepts(state, target, where, context, on).pipe(Effect.ensuring(interceptsWritten)),
+    writeIntercepts(state, target, where, context, on).pipe(eitherSession, Effect.ensuring(interceptsWritten)),
     ...(offline === undefined && conditions === undefined ? [] : networkCommands(
       target.session,
       offline?._tag === "Offline" && offline.offline,
@@ -1423,7 +1435,7 @@ export const configureTarget = Effect.fnUntraced(
       yield* scriptLock(target).takeScoped(1)
       yield* writeScripts(state, target, page, setup)
     }
-    yield* applyIntercepts(state, target, page, setup?.send)
+    yield* eitherSession(applyIntercepts(state, target, page, setup?.send))
     if (setup === undefined) yield* keepBodies(state, target, placement(page))
     else {
       yield* bodyCollectionLock(target).takeScoped(1)
@@ -1474,7 +1486,7 @@ const applyWhileCrashed = (state: State, declaration: Adapter.Declaration, targe
   if (target.kind !== "iframe" || target.ended || target.page === undefined) return Effect.void
   noteMissed(target, declaration)
   if (declaration._tag === "Intercept" || declaration._tag === "Challenges") {
-    return applyIntercepts(state, target, target.page)
+    return eitherSession(applyIntercepts(state, target, target.page))
   }
   return Effect.void
 }
@@ -1555,7 +1567,7 @@ export const reconcileTarget = Effect.fnUntraced(function*(state: State, target:
     yield* applyScripts(state, target, page)
     target.missedScripts = undefined
   }
-  yield* applyIntercepts(state, target, page)
+  yield* eitherSession(applyIntercepts(state, target, page))
   if (target.missedFileChooser || state.registry.fileChooser(placement(page))) {
     if (choosesFiles(target)) {
       yield* Page.setInterceptFileChooserDialog({ enabled: state.registry.fileChooser(placement(page)) }).pipe(
@@ -1682,34 +1694,39 @@ const liveScope = (state: State, scope: Adapter.DeclarationScope): Effect.Effect
   scope._tag === "Page"
     ? pageNow(state, scope.page)
     : scope._tag === "UserContext"
-    ? contextOf(state, scope.context)
+    // A context being disposed of takes nothing more, though it's listed until the browser has answered
+    ? Effect.filterOrFail(
+      contextOf(state, scope.context),
+      (context) => !context.disposed,
+      () => Kit.gone({ _tag: "UserContext" }, new L1Target.UserContextRemoved({}))
+    )
     : Effect.void
 
 /**
- * Settles a failed write of a declaration to one target. A target that ended takes nothing more, so it's skipped,
- * unless it's the own target of the page the declaration names; a page's end fails that page's declaration as `Gone`.
+ * Settles a failed write of a declaration to one target. A target or page that ended takes nothing more, so it's
+ * skipped, unless it's the own target of the page the declaration names, or the connection or the model was lost.
  */
 const writeFailed = (
   state: State,
   scope: Adapter.DeclarationScope,
   target: TargetEntry,
-  error: Protocol.ProtocolError,
+  failed: Protocol.ProtocolError | SideSessionFailure,
   skip: Effect.Effect<void>
 ): Effect.Effect<void, Adapter.AdapterError> => {
+  const side = failed._tag === "SideSessionFailure"
+  const error = side ? failed.error : failed
   const page = target.page
   const own = page !== undefined && target === page.target
-  if (
-    !(scope._tag === "Page" && own) && (Kit.endedAlone(error) || (target.ended && error.reason._tag === "Rejected"))
-  ) {
-    return skip
-  }
+  const skippable = !Kit.isLost(error) && !(scope._tag === "Page" && own)
+  // A second session's end says nothing of the target's: only the target's own state does
+  if (skippable && (target.ended || (!side && Kit.endedAlone(error)))) return skip
   const failure = Effect.fail(Kit.protocolError(error))
   if (page === undefined) return failure
   return failure.pipe(
-    reportingGone(state, page, own && !sideErrors.has(error)),
+    reportingGone(state, page, own && !side),
     Effect.catch((reported) =>
       // Another page's end leaves a context's or the browser's declaration to the rest
-      scope._tag !== "Page" && reported.reason._tag === "Gone" && page.ended ? skip : Effect.fail(reported)
+      skippable && reported.reason._tag === "Gone" && page.ended ? skip : Effect.fail(reported)
     )
   )
 }
@@ -1740,10 +1757,13 @@ const applyDeclaration = (state: State, declaration: Adapter.Declaration, scope:
           Effect.catchIf(
             (error) =>
               crashedIframe(target) &&
-              error.reason._tag === "SessionEnded" && error.reason.why === "crashed",
+              error._tag === "ProtocolError" && error.reason._tag === "SessionEnded" && error.reason.why === "crashed",
             () => Effect.sync(() => noteMissed(target, declaration))
           ),
-          Effect.catchTag("ProtocolError", (error) => writeFailed(state, scope, target, error, skip))
+          Effect.catchTags({
+            ProtocolError: (error) => writeFailed(state, scope, target, error, skip),
+            SideSessionFailure: (failure) => writeFailed(state, scope, target, failure, skip)
+          })
         )
       })
       if (rendererGone(target)) return write
@@ -1768,6 +1788,7 @@ const releaseDeclaration = (state: State, declaration: Adapter.Declaration, scop
     const applied = (gone
       ? applyWhileCrashed(state, declaration, target)
       : applyToTarget(state, declaration, target)).pipe(
+        eitherSession,
         Effect.tapError((error) =>
           crashedIframe(target) &&
             error.reason._tag === "SessionEnded" && error.reason.why === "crashed"
@@ -1831,7 +1852,7 @@ export const restoreContext = (state: State, context: ContextEntry) => {
           if (target.kind === "iframe" && target.page !== undefined) {
             ;(target.missedOverrides ??= new Set()).add("CacheDisabled")
             target.missedFileChooser = true
-            return applyIntercepts(state, target, target.page).pipe(releaseErrors)
+            return applyIntercepts(state, target, target.page).pipe(eitherSession, releaseErrors)
           }
           return Effect.void
         }
@@ -1840,8 +1861,8 @@ export const restoreContext = (state: State, context: ContextEntry) => {
           target.kind === "worker"
             ? Effect.void
             : pageless(target)
-            ? workerIntercepts(state, target).pipe(releaseErrors)
-            : applyIntercepts(state, target, target.page!).pipe(releaseErrors),
+            ? workerIntercepts(state, target).pipe(eitherSession, releaseErrors)
+            : applyIntercepts(state, target, target.page!).pipe(eitherSession, releaseErrors),
           applyCache(state, target).pipe(releaseErrors),
           choosesFiles(target)
             ? Page.setInterceptFileChooserDialog({
@@ -1984,10 +2005,16 @@ export const declare = Effect.fnUntraced(function*(
         Kit.protocol(applyDownloads(state, context)).pipe(
           // A context removed meanwhile takes nothing more; the others are still written
           Effect.catch((error) =>
-            context.disposed || !state.contexts.has(context.id) ? Effect.void : Effect.fail(error)
+            (context.disposed || !state.contexts.has(context.id)) &&
+              !(error.reason._tag === "Protocol" && Kit.isLost(error.reason.error))
+              ? Effect.void
+              : Effect.fail(error)
           )
         ),
       { discard: true }
+    ).pipe(
+      // A disposed context was written nothing
+      Effect.andThen(Effect.suspend(() => Effect.asVoid(liveScope(state, scope))))
     )
     : applyDeclaration(state, declaration, scope)
   // A page or context that went while being written to is why it failed

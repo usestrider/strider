@@ -773,7 +773,7 @@ export const declare = Effect.fnUntraced(
             state.requestCollectors.set(id, collector)
           }
           yield* addIntercept(state, id, scope, declaration)
-          yield* Kit.protocol(applyCache(state))
+          yield* Kit.protocol(applyCache(state, scope))
           break
         case "Challenges":
           // An intercept at the challenge alone, for every URL, which pauses nothing else. WebDriver BiDi can't

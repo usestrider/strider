@@ -39,7 +39,8 @@ import {
   placement,
   reportingGone,
   type State,
-  type TargetEntry
+  type TargetEntry,
+  targetOf
 } from "./state.ts"
 import * as Viewport from "./viewport.ts"
 
@@ -271,7 +272,11 @@ const applyFocus = Effect.fnUntraced(function*(
 /** The page or context a declaration names, which fails as `Gone` where it has ended. Never waits on a page's setup. */
 const liveScope = (state: State, scope: Adapter.DeclarationScope): Effect.Effect<unknown, Adapter.AdapterError> =>
   scope._tag === "Page"
-    ? livePageOf(state, scope.page)
+    ? Effect.flatMap(livePageOf(state, scope.page), (page) =>
+      // A committed target that ended with no other loading, as a crash leaves it, takes nothing more
+      page.target?.ended === true && (page.provisional === undefined || page.provisional.ended)
+        ? targetOf(page)
+        : Effect.void)
     : scope._tag === "UserContext"
     ? contextOf(state, scope.context)
     : Effect.void
@@ -283,9 +288,16 @@ type Written = (
   target?: TargetEntry
 ) => Effect.Effect<void, Adapter.AdapterError>
 
+/** Whether a failure says the connection or the model was lost, which is never one page's own end. */
+const isLost = (failure: Adapter.AdapterError): boolean =>
+  failure.reason._tag === "Protocol"
+    ? Kit.isLost(failure.reason.error)
+    : failure.reason._tag === "Gone" &&
+      (failure.reason.reason._tag === "ConnectionLost" || failure.reason.reason._tag === "ModelUnavailable")
+
 /**
- * A target that ended takes nothing more, so it's skipped, unless it's the current target of the page the
- * declaration names; a page's end fails that page's declaration as `Gone`.
+ * A target or page that ended takes nothing more, so it's skipped, unless it's the current target of the page the
+ * declaration names, or the connection or the model was lost.
  */
 const writing =
   (state: State, scope: Adapter.DeclarationScope, skip: Effect.Effect<void>): Written => (page, write, target) =>
@@ -294,12 +306,12 @@ const writing =
         const failure = error._tag === "AdapterError" ? error : Kit.protocolError(error)
         const refused = failure.reason._tag === "Protocol" ? failure.reason.error : undefined
         const own = scope._tag === "Page" && (target === undefined || target === page.target)
-        if (!own && (refused !== undefined && Kit.endedAlone(refused))) return skip
+        if (!own && refused !== undefined && Kit.endedAlone(refused)) return skip
         return Effect.fail(failure).pipe(
           reportingGone(state, page),
           Effect.catch((reported) =>
             // Another page's end leaves a context's or the browser's declaration to the rest
-            scope._tag !== "Page" && page.ended ? skip : Effect.fail(reported)
+            scope._tag !== "Page" && page.ended && !isLost(failure) && !isLost(reported) ? skip : Effect.fail(reported)
           )
         )
       })
@@ -433,12 +445,10 @@ export const declare = Effect.fnUntraced(
     }
     // Pair before registering a page override, so afterPairing cannot apply this new setting twice.
     if (declaration._tag === "Override" && pageKinds.has(declaration.override._tag)) {
+      const written = writing(state, scope, Effect.void)
       yield* Effect.forEach(
         pagesInScope(state, scope),
-        (page) =>
-          pageHandleOf(state, page).pipe(
-            Effect.catch((error) => scope._tag !== "Page" && page.ended ? Effect.void : Effect.fail(error))
-          ),
+        (page) => written(page, Effect.asVoid(pageHandleOf(state, page))),
         { discard: true }
       )
     }
