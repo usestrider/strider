@@ -369,11 +369,17 @@ const applyDeclaration = (
           return targets((target) => applyBootstrap(state, target))
         case "Intercept":
           return targets((target) => applyIntercepts(state, target))
-        // Documents loaded before their page's script was set queue nothing until it's run in them
+        // Documents loaded before their page's script was set queue nothing until it's run in them. Released, there's
+        // nothing to run: a chooser is reported only while the registry holds a request for it, and a page with a
+        // dialog open would hold the release
         case "FileChooser":
-          return Effect.forEach(pagesInScope(state, scope), (page) => written(page, FileChooser.install(state, page)), {
-            discard: true
-          })
+          return restoring
+            ? Effect.void
+            : Effect.forEach(
+              pagesInScope(state, scope),
+              (page) => written(page, FileChooser.install(state, page)),
+              { discard: true }
+            )
         // Refused as they're declared: stock WebKit reports no download, and pauses no challenge
         case "Downloads":
         case "Challenges":
