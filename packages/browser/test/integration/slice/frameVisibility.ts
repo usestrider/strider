@@ -692,6 +692,10 @@ export const frameVisibility = <R>(
         ["modal", framed("modal"), "iframe#modal"]
       ] as const
       const actions = framed("actions")
+      // The engine is loaded into a document the first time it is asked something, so each frame is read first: a
+      // deadline shouldn't pay for that
+      for (const [, frame] of fills) yield* frame.locator("input").readValue
+      yield* actions.locator("#count").readText
       // Each waits out its deadline, so they wait it out together
       yield* Effect.all([
         Effect.forEach(fills, ([name, frame, by]) =>
