@@ -231,7 +231,7 @@ Use an accessible-name expectation to check what assistive technology calls a co
 ARIA references. Strings match the whole name with whitespace normalized; `ignoreCase` overrides a regular expression's
 case flag, and folds a string's case whatever the browser's locale. A hidden element has an empty name, while a hidden
 label can still name a visible control. Roles that prohibit naming, such as paragraph and code, have an empty name even
-with an ARIA label, except an element made editable by its own `contenteditable` attribute that has an
+with an ARIA label, except an element made editable by its own `contenteditable` attribute that has a non-empty
 `aria-placeholder`, which is named by its `aria-labelledby`, `aria-label`, or `<label>`, or else by that hint. An
 explicit `role="generic"` prohibits a name too, with the same exception, while a plain element such as a `div`, a
 `span`, or an `a` without `href` keeps its `aria-label`, `aria-labelledby`, or `title`. Their content can still name
