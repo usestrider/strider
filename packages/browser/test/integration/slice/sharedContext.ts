@@ -538,7 +538,8 @@ export const guard = <R>(it: { readonly effect: Vitest.Tester<R | Shared | Scope
               yield* skipped
                 ? Effect.onError(checked, () =>
                   Effect.sync(() => {
-                    context.task.result!.pending = false
+                    // Set by `skip`, and left out of `TaskResult`'s public type
+                    ;(context.task.result as unknown as { pending: boolean }).pending = false
                   }))
                 : checked
               return yield* exit
