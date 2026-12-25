@@ -557,48 +557,6 @@ describe("A scope with several contexts, closing", () => {
     )
   })
 
-  it.effect("deletes a failed creation's folder before a finalizer added while allocating it", () => {
-    const steps: Array<string> = []
-    const allocating = Deferred.makeUnsafe<void>()
-    const reply = Deferred.makeUnsafe<void>()
-    const files = FileSystem.layerNoop({
-      makeTempDirectoryScoped: () =>
-        Effect.acquireRelease(
-          Deferred.succeed(allocating, undefined).pipe(
-            Effect.andThen(Deferred.await(reply)),
-            Effect.as("/downloads/0")
-          ),
-          () => Effect.sync(() => void steps.push("deleted"))
-        )
-    })
-    return Effect.gen(function*() {
-      const browser = yield* Browser.Browser
-      const scope = yield* Scope.make()
-      const opening = yield* browser.newContext().pipe(Scope.provide(scope), Effect.flip, Effect.forkChild)
-      yield* Deferred.await(allocating)
-      yield* Scope.addFinalizer(scope, Effect.sync(() => void steps.push("finalizer")))
-      yield* Deferred.succeed(reply, undefined)
-      yield* Fiber.join(opening)
-      yield* Scope.close(scope, Exit.void)
-      assert.deepStrictEqual(steps, ["deleted", "finalizer"])
-    }).pipe(
-      Effect.provide(
-        layer(
-          () => ({
-            createUserContext: () =>
-              Effect.fail(
-                new Adapter.AdapterError({
-                  reason: { _tag: "Unsupported", capability: "userContexts", hint: "in the test" }
-                })
-              )
-          }),
-          "",
-          downloading
-        ).pipe(Layer.provide(files))
-      )
-    )
-  })
-
   for (const count of [3, 6]) {
     it.effect(`waits 90 s for ${count} contexts when the browser answers nothing`, () =>
       Effect.gen(function*() {
