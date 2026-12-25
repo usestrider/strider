@@ -5402,6 +5402,30 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
       )
 
       it.effect(
+        "keeps a design-mode clear the page handles after switching to contenteditable on Delete",
+        () =>
+          handledByPage([
+            {
+              value: "clear",
+              type: "beforeinput",
+              write:
+                `if (event.target === editor && getSelection().toString() === "old") target.textContent = "written"`,
+              setup: `const target = document.getElementById("target")
+                const editor = document.createElement("div")
+                editor.contentEditable = "true"
+                target.replaceWith(editor)
+                editor.append(target)
+                document.addEventListener("keydown", () => {
+                  document.designMode = "off"
+                  editor.focus()
+                  getSelection().selectAllChildren(target)
+                }, { capture: true, once: true })`
+            }
+          ]),
+        timeout
+      )
+
+      it.effect(
         "accepts a design-mode fill or clear the page's window listener cancels and writes itself",
         () =>
           handledByPage([
