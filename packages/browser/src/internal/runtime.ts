@@ -1526,6 +1526,11 @@ const stepsFilterVisibility = (steps: ReadonlyArray<Engine.Step>): boolean =>
 const matcherUsesEmbeddingVisibility = (expectation: Engine.Expectation): boolean =>
   expectation._tag === "Visible" || expectation._tag === "Hidden"
 
+/** Matchers of what an element exposes to accessibility, which in an iframe with no box is nothing. */
+const matcherNeedsBox = (expectation: Engine.Expectation): boolean =>
+  expectation._tag === "AccessibleName" ||
+  ((expectation._tag === "Aria" || expectation._tag === "AccessibleDescription") && !expectation.not)
+
 /** Whether `expectation` requires at least one matching element to pass. */
 const positiveExpectation = (expectation: Engine.Expectation): boolean => {
   switch (expectation._tag) {
@@ -1569,7 +1574,8 @@ const blockingHopIndex = (
     ) {
       needsVisible = true
     }
-    needsBox = positiveExpectation(request.expectation) && stepsRequireBox(last)
+    needsBox = positiveExpectation(request.expectation) &&
+      (stepsRequireBox(last) || matcherNeedsBox(request.expectation))
   } else if (request.op === "act") {
     needsVisible = stepsRequireVisibleFrame(last)
     needsRendered = request.checks.visible
@@ -2877,14 +2883,12 @@ export const elementInDocument = (
   steps: ReadonlyArray<Engine.Step>,
   id: Diagnostics.OperationId,
   /** The iframes entered on the way to `document`, whose visibility its lookup judges by. */
-  hops: ReadonlyArray<Hop> | undefined,
-  /** Answer an iframe with how its document shows it. */
-  identify = false
+  hops: ReadonlyArray<Hop> | undefined
 ): Effect.Effect<Option.Option<Element>, SendFailure> =>
   Effect.raceFirst(
     Effect.suspend(() =>
       Option.isSome(runtime.model.document(document))
-        ? elementIn(runtime, document, steps, identify ? { scroll: false, identify } : null, id, hops)
+        ? elementIn(runtime, document, steps, null, id, hops)
         : Effect.succeedNone
     ),
     promptBlocked(page)

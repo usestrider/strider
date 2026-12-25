@@ -7634,13 +7634,13 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         return { passed: role === expectation.expected, observed: role }
       }
       case "AccessibleName": {
-        const name = accessibleName(element, false)
+        const name = shown === "boxless" ? "" : accessibleName(element, false)
         return { passed: accessibleTextMatches(name, expectation.expected, expectation.ignoreCase), observed: name }
       }
       case "AccessibleDescription":
       case "AccessibleErrorMessage": {
         const text = expectation._tag === "AccessibleDescription"
-          ? accessibleDescription(element, false)
+          ? shown === "boxless" ? "" : accessibleDescription(element, false)
           : accessibleErrorMessage(element)
         const matches = accessibleTextMatches(text, expectation.expected, expectation.ignoreCase)
         return { passed: expectation.not ? !matches : matches, observed: text }
@@ -8599,7 +8599,8 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       ...(field ? { editable: true } : {}),
       validationMessage: validationMessageOf(element),
       children,
-      frame
+      // An iframe with no box holds nothing to stitch in
+      frame: frame && !walk.boxless && hasBox(element)
     }
   }
 

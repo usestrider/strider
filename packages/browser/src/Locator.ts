@@ -311,8 +311,9 @@ export interface Queries<L> {
    * `display: none`, `visibility: hidden`, the `hidden` attribute, and inert elements) aren't matched unless
    * `includeHidden` is set. In a frame, this is judged in the frame's own document: `aria-hidden`, `inert`, or
    * `visibility: hidden` on an iframe or around it doesn't hide the content from the query, but an iframe with no
-   * layout box, as under `display: none`, exposes nothing without `includeHidden`. What a closed `<select>` holds, its options and their content, is in the tree while the
-   * select is, unless its own styles hide it or the select or an ancestor hides or skips its content.
+   * layout box, as under `display: none`, exposes nothing without `includeHidden`. What a closed `<select>` holds,
+   * its options and their content, is in the tree while the select is, unless its own styles hide it or the select
+   * or an ancestor hides or skips its content.
    * Where `content-visibility: hidden` applies, the element stays eligible for a role match and its skipped
    * contents, including text and pseudo-elements, are omitted from its name. Table cells and captions contribute
    * the contents the browser renders. When an `object`'s layout cannot establish that its fallback children render,
@@ -1130,7 +1131,7 @@ export interface ReadonlyLocator
    * element outside it owns.
    *
    * In a frame whose iframe has no layout box, as under `display: none`, the snapshot holds nothing under the
-   * match, and the match has no name.
+   * match, and the match has no name. A snapshot of such an iframe element holds nothing of its frame.
    *
    * **Example** (Describing the cart to an agent)
    *

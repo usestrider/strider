@@ -624,7 +624,9 @@ export const frameVisibility = <R>(it: ReturnType<typeof SharedContext.guard<R>>
         else if (id === "boxless-click") yield* within(button.click({ checks: { visible: false } }))
         else if (id === "boxless-count") yield* within(Expect.toHaveCount(button, 1))
         else if (id === "boxless-aria") {
-          yield* within(Expect.toMatchAria(frame.locator("button"), AriaPattern.node("button", "Add", AriaPattern.unchecked)))
+          yield* within(
+            Expect.toMatchAria(frame.locator("button"), AriaPattern.node("button", "Add", AriaPattern.unchecked))
+          )
         } else if (id === "boxless-has") {
           const holding = frame.locator("body").filter({ has: Locator.relative.getByRole("button", { name: "Add" }) })
           yield* within(Expect.toHaveCount(holding, 1))

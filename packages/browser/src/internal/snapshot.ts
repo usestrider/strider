@@ -123,8 +123,7 @@ export const take = (
       before: ReadonlyArray<Engine.Step>,
       name: string,
       level: number,
-      entries: Table,
-      boxless: boolean
+      entries: Table
     ): Effect.Effect<Engine.SnapNode, Runtime.SendFailure> =>
       Effect.gen(function*() {
         const ref = node.ref === null ? null : `${name}${node.ref}`
@@ -138,11 +137,11 @@ export const take = (
         if (ref !== null) entries.set(ref, own)
         let children: ReadonlyArray<Engine.SnapNode>
         if (frames && node.frame && node.ref !== null && (depth === null || level < depth)) {
-          children = yield* frameTree(document, frame, iframeStep, own, level, entries, boxless)
+          children = yield* frameTree(document, frame, iframeStep, own, level, entries)
         } else {
           children = yield* Effect.forEach(
             node.children,
-            (child) => stitch(child, document, frame, generation, before, name, level + 1, entries, boxless)
+            (child) => stitch(child, document, frame, generation, before, name, level + 1, entries)
           )
         }
         return { ...node, ref, children }
@@ -154,9 +153,7 @@ export const take = (
       iframeStep: Engine.Step,
       iframe: ReadonlyArray<Engine.Step>,
       level: number,
-      entries: Table,
-      /** Whether an iframe with no box embeds `parentDocument`. */
-      parentBoxless: boolean
+      entries: Table
     ): Effect.fn.Return<ReadonlyArray<Engine.SnapNode>, Runtime.SendFailure> {
       if (Runtime.pendingNavigation(owner.page.state.getUnsafe(), owner.page.id, parentFrame) !== undefined) return []
       const found = yield* Effect.raceFirst(
@@ -167,9 +164,7 @@ export const take = (
           [iframeStep],
           id,
           // A single Ref lookup by snapshot identity, which judges no visibility
-          undefined,
-          // Answers how this document shows the iframe
-          true
+          undefined
         ),
         Runtime.navigationPending(owner.page, parentFrame)
       )
@@ -185,7 +180,6 @@ export const take = (
       )
       if (Option.isNone(frame)) return []
       const childFrame = frame.value
-      const boxless = parentBoxless || found.value.shown === "boxless"
       if (Runtime.pendingNavigation(owner.page.state.getUnsafe(), owner.page.id, childFrame) !== undefined) return []
       const subtree = Effect.gen(function*() {
         const document = yield* owner.runtime.model.documentOf(childFrame)
@@ -197,8 +191,7 @@ export const take = (
           steps: null,
           interactivity,
           provenance,
-          depth: depth === null ? null : depth - level,
-          ...(boxless ? { frameShown: "boxless" as const } : {})
+          depth: depth === null ? null : depth - level
         }, id).pipe(Effect.orElseSucceed(() => Option.none<Engine.Response>()))
         if (Option.isNone(inner) || inner.value._tag !== "Snapshot") return Option.none()
         const root = inner.value.root
@@ -208,17 +201,7 @@ export const take = (
         const children = yield* Effect.forEach(
           root.children,
           (child) =>
-            stitch(
-              child,
-              document.value,
-              childFrame,
-              generation,
-              [...iframe, { _tag: "Frame" }],
-              name,
-              level + 1,
-              refs,
-              boxless
-            )
+            stitch(child, document.value, childFrame, generation, [...iframe, { _tag: "Frame" }], name, level + 1, refs)
         )
         return Option.some({ children, refs })
       })
@@ -244,8 +227,7 @@ export const take = (
       prefix,
       rootName,
       0,
-      table,
-      answer.routed.hops.some((hop) => hop.shown === "boxless")
+      table
     )
     const root = options?.interactiveOnly === true ? prune(stitched) ?? { ...stitched, children: [] } : stitched
     return {
