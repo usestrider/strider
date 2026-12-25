@@ -38,6 +38,7 @@ const phaseMode = values.workload === "bench" && values.only === "phase-diagnost
 const roleMode = values.workload === "bench" && values.only === "role-engine-diagnostic"
 const transferResetMode = values.workload === "bench" && values.only === "transfer-reset-diagnostic"
 if (transferResetMode && runs > 40) throw new Error("The transfer reset diagnostic permits at most 40 repetitions")
+const loginMode = values.workload === "bench" && values.only === "login-diagnostic"
 const output = path.resolve(values.output)
 fs.mkdirSync(output, { recursive: true })
 const samples: Array<Message & { role: string; sequence: number }> = []
@@ -85,7 +86,16 @@ const deadline = comparisonDeadline((error) => {
 save()
 try {
   fs.mkdirSync(path.join(output, "driver/benchmarks"), { recursive: true })
-  for (const file of ["compare-bin.ts", "paired.ts", "lifecycle.ts", "many-pages-phases.ts"]) {
+  for (
+    const file of [
+      "compare-bin.ts",
+      "paired.ts",
+      "lifecycle.ts",
+      "many-pages-phases.ts",
+      "login-diagnostic.ts",
+      "login-worker.ts"
+    ]
+  ) {
     fs.copyFileSync(path.join(import.meta.dirname, file), path.join(output, "driver/benchmarks", file))
   }
   const roots = {
@@ -142,6 +152,9 @@ try {
   if (values.workload === "bench" && values.only === "navigation-diagnostic") {
     const { navigationDiagnostic } = await import("./navigation-diagnostic.ts")
     navigationDiagnostic({ roots, output, runs })
+  } else if (loginMode) {
+    const { loginDiagnostic } = await import("./login-diagnostic.ts")
+    await loginDiagnostic({ roots, output, runs })
   } else if (launchMode) {
     const { launchDiagnostic } = await import("./launch-diagnostic.ts")
     launchDiagnostic({ roots, output, runs })
@@ -317,6 +330,8 @@ try {
     path.join(output, "summary.md"),
     values.only === "navigation-diagnostic" && fs.existsSync(path.join(output, "navigation-summary.md"))
       ? fs.readFileSync(path.join(output, "navigation-summary.md"), "utf8")
+      : loginMode && fs.existsSync(path.join(output, "login-summary.md"))
+      ? fs.readFileSync(path.join(output, "login-summary.md"), "utf8")
       : launchMode && fs.existsSync(path.join(output, "launch-summary.md"))
       ? fs.readFileSync(path.join(output, "launch-summary.md"), "utf8")
       : phaseMode && fs.existsSync(path.join(output, "phase-summary.md"))
