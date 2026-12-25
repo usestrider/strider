@@ -373,15 +373,18 @@ about two budgets for its pages, and three for its contexts with pages (the firs
 the closes of the pages they leave open), however many the scope holds. A context the library creates has its
 finalizers, those of its settings, its removal, its certificate proxy, and its download folder, in a scope of its own,
 which one finalizer of the creator's scope closes. Handing on the wait hands on that whole close, so the folder and
-proxy still go only after the context's own removal has ended or used up its wait. The finalizer is added once the
-browser has made the context, so what a program adds to the scope while the context is being made, such as a page of
+proxy of a context made before its scope closes still go only after the context's own removal has ended or used up its
+wait. If the scope closes while the browser is still making the context, they go first, and the context is removed once
+it exists. The finalizer is added once the browser has made the context, so what a program adds to the scope while the context is being made, such as a page of
 another context or a finalizer of its own, is released after the context is removed, since the context may still use
 it.
 
 - **Why.** A browser stopped with its connection open made a scope's close wait a whole budget for each page, and two
   for each context, each finding out again. A healthy page or context after a hung one is still waited for, and the
   scope is not closed until each has ended or had its full budgets. A refused command is an answer, so it changes
-  nothing, and a healthy browser's scope closes in the same order as ever. Past the first target left open, a
+  nothing, and on a healthy browser a sequential scope's page releases and context removals keep their order. A
+  context's folder, proxy, and settings go with its removal, since they are closed as one, so their order relative to
+  something the program added while the context was being set up can differ. Past the first target left open, a
   finalizer the program added between two of them may run before the later one has ended. The cleanups still start in
   order, though their commands may not be sent in order (a context's settings are reset before its removal), so a
   program's finalizer never finds a context or page created before it already closed.
