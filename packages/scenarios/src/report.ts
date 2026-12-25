@@ -80,10 +80,19 @@ const outcomeText = (outcome: Outcome | undefined, expected: string) =>
 export const report = (m: Measurements): string => {
   const code = regions(m.source)
   const out: Array<string> = []
+  // Playwright drives its own patched build of Firefox, which may be of another version than the stock one
+  const stock = m.metadata?.["stockVersion"]
+  const patched = m.metadata?.["playwrightVersion"]
+  const same = stock === undefined || patched === undefined || stock === patched
+  const drivers = same
+    ? `${m.browser}, the integration environment's, driven headless by Strider at \`${m.striderCommit}\` and by Playwright ${m.playwright} through \`playwright-core\``
+    : `headless, Strider at \`${m.striderCommit}\` driving ${m.browser}, the integration environment's, and Playwright ${m.playwright} through \`playwright-core\` driving its patched build, ${
+      String(patched)
+    }`
   out.push("# Strider and Playwright, side by side")
   out.push("")
   out.push(
-    `*Written by \`pnpm scenarios\` on ${m.date}: ${m.browser}, the integration environment's, driven headless by Strider at \`${m.striderCommit}\` and by Playwright ${m.playwright} through \`playwright-core\`; Node ${m.node}; ${m.machine}. Timings are each scenario's wall time over ${m.runs} scheduled runs after one that warms it up, which libraries take turns going first in; the machine is a desktop, so they move with whatever else it runs. Regenerate from saved measurements with \`pnpm scenarios:report\`.*`
+    `*Written by \`pnpm scenarios\` on ${m.date}: ${drivers}; Node ${m.node}; ${m.machine}. Timings are each scenario's wall time over ${m.runs} scheduled runs after one that warms it up, which libraries take turns going first in; so they move with whatever else the machine runs. Regenerate from saved measurements with \`pnpm scenarios:report\`.*`
   )
   out.push("")
   if (m.metadata !== undefined) out.push("```json", JSON.stringify(m.metadata, null, 2), "```", "")
@@ -219,7 +228,12 @@ export interface ReportContext {
 }
 
 /** Generate a combined report using saved measurements, without launching a browser. */
-export const combine = (measurements: ReadonlyArray<Measurements>, context?: ReportContext): string => {
+export const combine = (
+  measurements: ReadonlyArray<Measurements>,
+  context?: ReportContext,
+  /** Lines to put ahead of the per-run results, such as a comparison with an earlier commit */
+  comparison: ReadonlyArray<string> = []
+): string => {
   if (measurements.length < 2) throw new Error("A combined report needs at least two browser runs")
   const name = (m: Measurements) => String(m.metadata?.["engine"] ?? m.browser)
   if (new Set(measurements.map(name)).size !== measurements.length) throw new Error("Browser runs must be distinct")
@@ -280,7 +294,7 @@ export const combine = (measurements: ReadonlyArray<Measurements>, context?: Rep
     "",
     "A required-page recording preflight checks GET page coverage, not complete interaction replay. A failed comparison does not establish that a browser feature is generally unsupported. Failures in one scenario do not invalidate other complete pairs.",
     "",
-    "Times are milliseconds; each cell is **p50 / p90**. Gaps use `(Strider / Playwright - 1) × 100`. For each library and workflow, n is the number of successful timed samples, which can be smaller than the scheduled repetition count after failures. The estimator selects zero-based sorted index `min(n - 1, floor(q × n))`. The table below gives one-based positions for the successful sample counts present in these workflow rows; n = 0 has no statistic. When p90 selects the maximum, a p90-only gap depends on one tail sample and requires confirmation before calling it a sustained regression. Larger sample counts can select a value below the maximum. Desktop background activity and browser build differences limit attribution. Failed durations are excluded from statistics; gaps are withheld if either library failed any initial or timed attempt.",
+    "Times are milliseconds; each cell is **p50 / p90**. Gaps use `(Strider / Playwright - 1) × 100`. For each library and workflow, n is the number of successful timed samples, which can be smaller than the scheduled repetition count after failures. The estimator selects zero-based sorted index `min(n - 1, floor(q × n))`. The table below gives one-based positions for the successful sample counts present in these workflow rows; n = 0 has no statistic. When p90 selects the maximum, a p90-only gap depends on one tail sample and requires confirmation before calling it a sustained regression. Larger sample counts can select a value below the maximum. Whatever else the machine runs, and browser build differences, limit attribution. Failed durations are excluded from statistics; gaps are withheld if either library failed any initial or timed attempt.",
     ""
   )
   const counts = [
@@ -307,6 +321,7 @@ export const combine = (measurements: ReadonlyArray<Measurements>, context?: Rep
       ""
     )
   }
+  out.push(...comparison)
   out.push(
     "## Paired workflow results",
     "",
@@ -330,7 +345,7 @@ export const combine = (measurements: ReadonlyArray<Measurements>, context?: Rep
   }
   out.push(
     "",
-    "Video demonstrations without Playwright twins have no comparison gap. Unsupported comparisons and Chromium-only diagnostics are labeled in each run's detailed report.",
+    "Scenarios without Playwright twins have no comparison gap. Unsupported comparisons and Chromium-only diagnostics are labeled in each run's detailed report.",
     "",
     "## Reproduction and evidence",
     "",
