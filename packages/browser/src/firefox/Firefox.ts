@@ -16,6 +16,7 @@ import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner"
 import type * as Socket from "effect/socket/Socket"
 import type * as Browser from "../Browser.ts"
 import type * as Deadline from "../Deadline.ts"
+import type * as FilePath from "../FilePath.ts"
 import * as BidiAdapter from "../internal/bidiAdapter.ts"
 import * as BidiContexts from "../internal/bidiAdapter/contexts.ts"
 import * as BrowserImpl from "../internal/browser.ts"
@@ -80,6 +81,45 @@ export interface LaunchOptions extends Browser.LaunchOptions {
    */
   readonly prefs?: Readonly<Record<string, string | number | boolean>> | undefined
   /**
+   * A directory to keep Firefox's startup cache in, so that later launches on temporary profiles start faster.
+   *
+   * **Details**
+   *
+   * Without it, every temporary profile starts empty, and Firefox loads its own code uncached. With it, a launch
+   * copies the cache files saved there into its profile before Firefox starts. A launch that finds none Firefox can
+   * use, such as the first one or the first after Firefox is updated, asks Firefox to quit as the layer closes,
+   * then saves the files for the next launch.
+   *
+   * Only four files are kept for each Firefox executable: `compatibility.ini`, `scriptCache.bin`,
+   * `scriptCache-child.bin`, and `startupCache.8.little`, which hold compiled code of the Firefox build and nothing
+   * from a profile or a page. The directory is created, with its parents, if it isn't there, readable by its owner
+   * only. A relative path is taken from the working directory. Several programs can share it.
+   *
+   * **Gotchas**
+   *
+   * The launch that saves the files closes more slowly. A CI job that starts from an empty disk gains only from its
+   * second launch, unless it restores the directory. Anyone who can write to the directory can run code in the
+   * Firefoxes launched with it.
+   *
+   * Nothing is saved when Firefox crashes or has to be stopped with a signal. A save that doesn't happen logs a
+   * warning, and the close succeeds. With `userDataDir`, the launch fails with `InvalidInput`. A directory that
+   * can't be created fails it with `ProfileUnavailable`.
+   *
+   * **Example** (Keeping the startup cache beside the project)
+   *
+   * ```ts import.meta.vitest
+   * import { Firefox } from "@usestrider/browser/firefox"
+   *
+   * const options: Firefox.LaunchOptions = {
+   *   executablePath: "/usr/bin/firefox",
+   *   startupCacheDirectory: "./.cache/firefox"
+   * }
+   * ```
+   *
+   * @default none
+   */
+  readonly startupCacheDirectory?: FilePath.Local | string | undefined
+  /**
    * Launches Firefox with `--remote-allow-system-access`, so Strider can turn scripts off in a context or a page
    * (`javaScript: "disabled"`) through Firefox's own per-tab switch, and cancel a download in progress
    * (`Download.cancel`) through Firefox's own download list, neither of which WebDriver BiDi has a command for.
@@ -128,6 +168,9 @@ export interface LaunchOptions extends Browser.LaunchOptions {
  * quit, so the profile is saved. Either way, if Firefox is still running five seconds later, Strider sends SIGTERM,
  * again on a temporary profile, and SIGKILL five seconds after that, so a hung browser can take roughly ten seconds to
  * stop, plus process-group cleanup. If startup fails after spawning the browser, cleanup uses signals.
+ *
+ * With `startupCacheDirectory`, a launch that finds no startup cache Firefox can use there asks it to quit on its
+ * temporary profile too, so that the cache can be saved.
  *
  * For Firefox to quit by itself on a temporary profile too, run `browser.close` on the `Browser` service before the
  * layer closes.
@@ -201,6 +244,7 @@ export const layer = (
           FirefoxLauncher.launch({
             ...LaunchOptionsImpl.settings(options),
             prefs: options.prefs,
+            startupCacheDirectory: options.startupCacheDirectory,
             allowSystemAccess: options.allowSystemAccess
           }),
           ({ launched, temporaryProfile, transport }) =>

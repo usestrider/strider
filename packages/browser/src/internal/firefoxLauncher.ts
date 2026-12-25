@@ -17,6 +17,7 @@ import * as Option from "effect/Option"
 import type * as PlatformError from "effect/PlatformError"
 import * as Browser from "../Browser.ts"
 import * as Transport from "../protocol/Transport.ts"
+import * as StartupCache from "./firefoxStartupCache.ts"
 import * as Launch from "./launch.ts"
 import * as Profiles from "./profiles.ts"
 
@@ -48,6 +49,11 @@ export interface Settings {
   readonly userDataDir?: string | undefined
   /** Where the temporary profile is made; the system's temporary directory otherwise. */
   readonly temporaryDirectory?: string | undefined
+  /**
+   * Keeps Firefox's startup cache files here, for later temporary profiles to start with. A launch that finds none it
+   * can use leaves its profile to be saved, so Firefox is to be asked to quit.
+   */
+  readonly startupCacheDirectory?: string | undefined
   /** The browser's whole environment; the launching process's otherwise. */
   readonly env?: Readonly<Record<string, string | undefined>> | undefined
   /** @default false */
@@ -564,11 +570,34 @@ const readKept = Effect.fnUntraced(function*(profile: string, prefs: Prefs, defa
   } satisfies Kept
 })
 
+/** Saves a filling launch's startup cache, never failing the close. */
+const saveStartupCache = (
+  cache: StartupCache.StartupCache,
+  profile: string,
+  { rejected }: { readonly rejected: string | undefined },
+  launched: Launch.Launched
+) =>
+  Effect.gen(function*() {
+    const quit = !(yield* launched.handle.isRunning) && (yield* launched.handle.exitCode) === 0
+    if (!quit) return yield* Effect.fail("Firefox didn't quit by itself")
+    yield* StartupCache.save(cache, profile, rejected)
+  }).pipe(
+    Effect.catchCause((cause) => Effect.logWarning("Couldn't save Firefox's startup cache", cache.directory, cause))
+  )
+
 /** Launches Firefox and connects to its WebDriver BiDi endpoint. */
 export const launch = Effect.fnUntraced(function*(options: Options) {
   yield* Launch.checkArgs([{ input: "args", args: options.args }], commandLine)
   const fs = yield* FileSystem.FileSystem
   const path = yield* Launch.executable(options.executablePath)
+  if (options.startupCacheDirectory !== undefined && options.userDataDir !== undefined) {
+    return yield* Launch.invalidInput({
+      input: "startupCacheDirectory",
+      expected: "no startupCacheDirectory when userDataDir is set",
+      hint:
+        "startupCacheDirectory is for temporary profiles, and a userDataDir keeps a cache of its own; set one of them"
+    }, "check the profile")
+  }
   const profile = yield* Launch.profileDirectory(options, "strider-firefox-")
   const prefs = prefsFor(options)
   const args = argsFor(options, profile)
@@ -591,10 +620,22 @@ export const launch = Effect.fnUntraced(function*(options: Options) {
       Effect.catch(profileUnavailable(userJsPath, "write the profile's user.js", "write the profile"))
     )
   }
+  const cache = options.startupCacheDirectory === undefined
+    ? undefined
+    : yield* StartupCache.prepare(options.startupCacheDirectory, path, profile)
   const launched = yield* Launch.spawn(path, args, profile, {
     coreDumps: options.coreDumps,
     environment: options.env
   })
+  // What to save once Firefox has exited: set when it's ready and didn't start from a set
+  let filling: { readonly rejected: string | undefined } | undefined
+  if (cache !== undefined) {
+    // Before the process release, which signals a Firefox still running: only one that already quit by itself has
+    // written its cache whole
+    yield* Effect.addFinalizer(() =>
+      filling === undefined ? Effect.void : saveStartupCache(cache, profile, filling, launched)
+    )
+  }
   const deadline = yield* Launch.deadlineOf(options.timeout)
   yield* Launch.waiting("Firefox to report its WebDriver BiDi endpoint")
   const port = debuggingPort(options.args ?? [])
@@ -613,9 +654,17 @@ export const launch = Effect.fnUntraced(function*(options: Options) {
     return yield* Launch.notReady(launched, description, deadline)
   }
   ready = true
+  if (cache !== undefined) {
+    // Firefox has written its `compatibility.ini` by now
+    const reused = yield* StartupCache.accepted(cache, profile)
+    if (!reused) filling = { rejected: cache.found }
+    yield* Effect.annotateCurrentSpan("browser.launch.startupCache", reused ? "reuse" : "fill")
+  }
   const transport = yield* Transport.webSocket(`${listening.value[1]}/session`).pipe(
     Effect.catch((error) => Launch.webSocketRefused(launched, error.message, deadline))
   )
   yield* Launch.waiting("Firefox to start its WebDriver BiDi session")
-  return { launched, transport, temporaryProfile: options.userDataDir === undefined }
+  // A profile whose cache is to be saved is closed as one that's kept: Firefox writes it as it quits
+  const temporaryProfile = options.userDataDir === undefined && filling === undefined
+  return { launched, transport, temporaryProfile }
 }, (effect, options) => Launch.span("Firefox.launch", options)(effect))

@@ -5324,7 +5324,7 @@ const startupCacheFirefox = Effect.gen(function*() {
     const spawner = ChildProcessSpawner.make((command) =>
       Effect.gen(function*() {
         assert(command._tag === "StandardCommand")
-        profile = command.args[command.args.indexOf("--profile") + 1]!
+        profile = String(command.args[command.args.indexOf("--profile") + 1])
         const found: Array<string> = []
         for (const file of cacheFiles) {
           if (yield* fs.exists(`${profile}/${file}`)) found.push(file)
@@ -5355,7 +5355,8 @@ const startupCacheFirefox = Effect.gen(function*() {
     )
     const quit = Effect.gen(function*() {
       yield* fs.makeDirectory(`${profile}/startupCache`, { recursive: true })
-      const written = options.leaves ?? [...cacheFiles.slice(1), "startupCache/webext.sc.lz4", "startupCache/urlCache.bin"]
+      const written = options.leaves ??
+        [...cacheFiles.slice(1), "startupCache/webext.sc.lz4", "startupCache/urlCache.bin"]
       for (const file of written) yield* fs.writeFileString(`${profile}/${file}`, `${file} of ${state.build}`)
     })
     return Effect.gen(function*() {
@@ -5397,20 +5398,19 @@ const startupCacheFirefox = Effect.gen(function*() {
     return files
   })
   /** The one set's directory, checked to hold exactly the four files of a build. */
-  const onlySet = (build: string) =>
-    Effect.gen(function*() {
-      const sets = yield* fs.readDirectory(directory)
-      assert.strictEqual(sets.length, 1, String(sets))
-      const files = yield* kept
-      assert.deepStrictEqual(
-        files,
-        Object.fromEntries(cacheFiles.map((file) => {
-          const name = file.slice(file.lastIndexOf("/") + 1)
-          return [`${sets[0]}/${name}`, file === "compatibility.ini" ? build : `${file} of ${build}`]
-        }))
-      )
-      return `${directory}/${sets[0]}`
-    })
+  const onlySet = Effect.fnUntraced(function*(build: string) {
+    const sets = yield* fs.readDirectory(directory)
+    assert.strictEqual(sets.length, 1, String(sets))
+    const files = yield* kept
+    assert.deepStrictEqual(
+      files,
+      Object.fromEntries(cacheFiles.map((file) => {
+        const name = file.slice(file.lastIndexOf("/") + 1)
+        return [`${sets[0]}/${name}`, file === "compatibility.ini" ? build : `${file} of ${build}`]
+      }))
+    )
+    return `${directory}/${sets[0]}`
+  })
   const cacheUse = () =>
     state.spans.filter((span) => span.name === "Firefox.launch")
       .map((span) => span.attributes.get("browser.launch.startupCache"))
