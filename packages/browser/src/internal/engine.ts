@@ -6304,16 +6304,14 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     }
     const beforeInputs: Array<Event> = []
     const beforeCanceled = (): boolean => beforeInputs.some((event) => defaultPrevented(event))
-    // Where the input is due to go: what preparation can leave the focus on, or the target's editable content. Noted
-    // before the page acts on an event, since a `window` listener the page added before the fill may move these or the
-    // target by the time the guard sees one, and again for each event let through, as the page may render anew on it
-    let hosts: Array<EventTarget | null> = []
-    const noteHosts = () => {
-      if (element !== null) {
-        hosts = [deepActive(), editingHost(element), dom.body(document), dom.documentElement(document)]
-      }
-    }
-    noteHosts()
+    // What else than the document's `body` or root may get the input, noted as the guard is set: a `window` listener the
+    // page added before the fill may have moved the target out of these by the time the guard sees an event. A `body`
+    // isn't noted, as any counts: in a design-mode document the page may replace it on a key
+    const focused = deepActive()
+    const hosts: ReadonlyArray<EventTarget> = element === null ? [] : [
+      editingHost(element),
+      ...(focused !== null && flatContains(focused, element) ? [focused] : [])
+    ]
     let changes: MutationObserver | undefined
     let unobserve: (() => void) | undefined
     const took = (event: Event) => {
@@ -6326,7 +6324,8 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     // where a listener has since removed the child that got the event. A field is never the target, even one inside it
     const aimedAtTarget = (event: Event, recipient: Element, target: Element): boolean =>
       !isHTML(recipient, "input") && !isHTML(recipient, "textarea") &&
-      (event.composedPath().includes(target) || hosts.includes(recipient) || flatContains(recipient, target))
+      (isHTML(recipient, "body") || isHTML(recipient, "html") || event.composedPath().includes(target) ||
+        hosts.includes(recipient) || flatContains(recipient, target))
     const handler = (event: Event) => {
       if (!event.isTrusted) return
       if (event.type === "keyup" && current.blocked === null) {
@@ -6345,7 +6344,6 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       const blocked = current.blocked ?? elsewhere ?? (defaultPrevented(event) ? null : blocker())
       if (blocked === null) {
         current.accepted = true
-        if (!defaultPrevented(event)) noteHosts()
         if (event.type === "beforeinput") {
           current.inserting = true
           current.noteBefore(event)
