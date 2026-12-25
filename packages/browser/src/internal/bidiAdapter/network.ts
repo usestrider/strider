@@ -328,7 +328,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         navigation.documentAborted = true
         // Its request dropped, the navigation that interrupted it is the one that goes on
         const by = navigation.interrupted?.by
-        if (by !== undefined) {
+        if (by !== undefined && !navigation.interrupted!.lost) {
           endNavigation(state, navigation, { _tag: "Superseded", by: by.id }, "bidi:network.fetchError")
         }
       } else if (
