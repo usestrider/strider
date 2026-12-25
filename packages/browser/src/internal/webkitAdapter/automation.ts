@@ -712,6 +712,8 @@ const newPageLaunched = Effect.fnUntraced(function*(state: State, id: UserContex
       }
       return undefined
     }
+    // The end of a page passed over, which was this creation's if no other page could be
+    let passed: Adapter.AdapterError | undefined
     const round = Effect.gen(function*() {
       yield* state.root().drainObserved
       for (const page of state.pages.values()) {
@@ -722,13 +724,26 @@ const newPageLaunched = Effect.fnUntraced(function*(state: State, id: UserContex
         }
         // A page closed while waited on, as by its own creation giving up on it, is passed over
         yield* untilAbandoned(Deferred.await(page.ready)).pipe(
-          Effect.catch((error) => page.ended ? Effect.void : Effect.fail(error))
+          Effect.catch((error) =>
+            page.ended ?
+              Effect.sync(() => {
+                passed = error
+              }) :
+              Effect.fail(error)
+          )
         )
         if (page.ended) continue
         // A page that isn't this creation's is set up in the background, so this one's deadline never cuts it short
         const paired = yield* pairStep(state, page, (found) => found !== handle)
         if (Option.isSome(paired) && paired.value === handle) return Option.some(page.id)
       }
+      // With no page left to pair and none still to be announced, searching on can find nothing
+      if (
+        passed !== undefined && (state.creating.get(key) ?? 0) === 0 &&
+        ![...state.pages.values()].some((page) =>
+          page.context === context && !page.ended && !state.pageHandles.has(page)
+        )
+      ) return yield* Effect.fail(passed)
       return Option.none<L1Target.NavigableId>()
     })
     // The page arrives as the inspector's event, which wakes the wait; its pairing is then looked for until found
