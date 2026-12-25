@@ -754,6 +754,11 @@ harness has 45 minutes, after which it and everything it started are killed, kee
 artifact holds each ref's `run/` (`measurements.json`, `attempts.jsonl`) and `worker.log`, `comparison-halves.json`
 with each ref's exit and duration, and `comparison-summary.md`, which the job summary shows.
 
+The checked-in [RESULTS.md](RESULTS.md) is generated from each ref's `measurements.json` by `pnpm scenarios:report`
+with `--baseline`, as [the scenario instructions](README.md#regenerating-the-combined-report) describe. Base always
+runs first, so a difference between the two halves can come from their order. Before calling a scenario regressed,
+dispatch that browser again with `base` and `head` exchanged and pass both halves with `--swapped`.
+
 ### Hosted repeatability, 2026-11-09
 
 Three serial `ubuntu-24.04` jobs compared the same main commit

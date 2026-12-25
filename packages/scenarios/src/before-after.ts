@@ -114,6 +114,10 @@ export const beforeAfter = (runs: {
     "",
     `**behind**: the interval on main lies wholly above +10%. **inconclusive**: only its middle does, so it isn't a pass. **regressed**: the interval on main lies wholly above the baseline's, also with the two commits run in the opposite order; **not confirmed swapped** and **higher, one order only** are not regressions.`,
     "",
+    ...(runs.swapped === undefined || runs.swapped.length === 0 ? [] : [
+      `Run a second time in the opposite order: ${[...new Set(runs.swapped.map(engine))].join(", ")}.`,
+      ""
+    ]),
     "† The scenario's program differs between the two commits, so its change includes the program's.",
     "",
     "| Browser | Scenario | Baseline gap | Main gap | Playwright drift | Status |",

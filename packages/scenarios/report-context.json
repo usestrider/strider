@@ -1,7 +1,8 @@
 {
-  "sourceCommit": "fca7e7c1c179d96766ba7839ae649e4f6f4bb9b1",
+  "sourceCommit": "21e345cfaa680995c992358307f74c786cc88131",
   "observations": [
-    "Chromium emitted six Browser.setDownloadBehavior declaration-release rejections during the concurrent workload because the context no longer existed. They fall inside Strider's timed arms; outcomes passed, and those timings include the rejected round trips and logging. This is a separate correctness observation, not a harness error.",
-    "The recorded Internet login failed for Strider on Firefox, while Playwright passed. The same recording passed Chromium and the separate local HAR recording/replay passed Firefox. The failure's cause is not established; its timing gap is withheld. Protocol traces were not captured by this harness."
+    "All inputs ran on GitHub-hosted runners through the benchmarks workflow, 20 repetitions, one job per browser with fca7e7c1's harness first: Chromium https://github.com/usestrider/strider/actions/runs/51749082137, Firefox https://github.com/usestrider/strider/actions/runs/51749103764. The workflow keeps their artifacts for 30 days.",
+    "Firefox launch was higher on 21e345cf than on fca7e7c1 in that job, so Firefox ran again with the two commits in the opposite order (https://github.com/usestrider/strider/actions/runs/51761091930). There the paired gap was +54.8% [+46.0%, +64.1%] on 21e345cf and +37.8% [+28.0%, +48.4%] on fca7e7c1. The intervals overlap, so this is not called a regression, though 21e345cf was higher in both orders. Playwright's own p50 launch was 1180 ms in the first job and 1593 ms in the second.",
+    "On Firefox, Strider logged one rejected route decision during the SauceDemo scenario: network.provideResponse for checkmark-VLWQafip.png answered that the blocked request was not found. The request was left to continue and every attempt passed. The cause is not established."
   ]
 }

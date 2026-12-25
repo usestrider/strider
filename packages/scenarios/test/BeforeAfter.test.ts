@@ -83,6 +83,7 @@ it("calls a regression only when it shows with the commits run in both orders", 
       run("old", [{ name: "slower", ratio: 1 }, { name: "once", ratio: 1 }])
     ]
   }).join("\n")
+  expect(written).toContain("Run a second time in the opposite order: chromium.")
   expect(row(written, "slower")).toContain("| regressed |")
   expect(row(written, "once")).toContain("| not confirmed swapped |")
 })
