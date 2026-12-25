@@ -29,7 +29,45 @@ export interface WireMessage {
 }
 
 export const arms = ["base", "head", "playwright"] as const
-export type Arm = typeof arms[number]
+export type Arm = typeof arms[number] | keyof typeof extraArms
+
+interface ExtraArm {
+  readonly prefs?: Readonly<Record<string, string | boolean>>
+  readonly env?: Readonly<Record<string, string>>
+}
+
+/** Temporary: the head checkout launched with more preferences or environment, one arm per group of work */
+const provider = (id: string) => JSON.stringify({ id, enabled: false })
+const issue = { "browser.newtabpage.enabled": false, "app.normandy.enabled": false }
+const nimbus = {
+  "nimbus.telemetry.targetingContextEnabled": false,
+  "nimbus.validation.enabled": false,
+  "nimbus.rollouts.enabled": false,
+  "app.shield.optoutstudies.enabled": false,
+  "nimbus.profilesdatastoreservice.enabled": false,
+  "nimbus.profilesdatastoreservice.read.enabled": false,
+  "nimbus.profilesdatastoreservice.sync.enabled": false
+}
+const messaging = Object.fromEntries(
+  ["message-groups", "onboarding", "cfr", "messaging-experiments"].map((
+    id
+  ) => [`browser.newtabpage.activity-stream.asrouter.providers.${id}`, provider(id)])
+)
+const ai = {
+  "browser.ml.chat.enabled": false,
+  "browser.ml.linkPreview.enabled": false,
+  "browser.tabs.groups.smart.enabled": false
+}
+const serp = { "browser.search.serpEventTelemetryCategorization.enabled": false }
+const extraArms = {
+  issue: { prefs: issue },
+  nimbus: { prefs: nimbus },
+  messaging: { prefs: messaging },
+  ai: { prefs: ai },
+  serp: { prefs: serp },
+  all: { prefs: { ...issue, ...nimbus, ...messaging, ...ai, ...serp } },
+  "remote-devtools": { env: { MOZ_REMOTE_SETTINGS_DEVTOOLS: "1" } }
+} satisfies Record<string, ExtraArm>
 
 export interface Sample {
   readonly arm: Arm
@@ -37,10 +75,21 @@ export interface Sample {
   readonly marks: Marks
 }
 
-/** Every order of the three arms, so each follows each other one equally often */
-export const order = (round: number): ReadonlyArray<Arm> => {
-  const orders = [[0, 1, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0], [1, 0, 2], [0, 2, 1]]
-  return orders[round % orders.length]!.map((i) => arms[i]!)
+const measured: ReadonlyArray<Arm> = [...arms, ...Object.keys(extraArms) as Array<keyof typeof extraArms>]
+
+/**
+ * A Williams square of the arms, with its mirror for an odd number of them, so each follows each other one equally
+ * often
+ */
+export const order = <A extends string = typeof arms[number]>(
+  round: number,
+  names: ReadonlyArray<A> = arms as ReadonlyArray<string> as ReadonlyArray<A>
+): ReadonlyArray<A> => {
+  const n = names.length
+  const first = Array.from({ length: n }, (_, i) => i % 2 === 1 ? (i + 1) / 2 : (n - i / 2) % n)
+  const square = Array.from({ length: n }, (_, shift) => first.map((i) => (i + shift) % n))
+  const orders = n % 2 === 0 ? square : [...square, ...square.map((row) => [...row].reverse())]
+  return orders[round % orders.length]!.map((i) => names[i]!)
 }
 
 const phases = [
@@ -104,6 +153,33 @@ export const summarize = (samples: ReadonlyArray<Sample>): string => {
     "",
     "| Phase | Base | Head | Playwright | Head − base | Head − Playwright |",
     "|---|---|---|---|---|---|",
+    ...rows,
+    ""
+  ].join("\n")
+}
+
+/** Temporary: every arm but the base and Playwright against the base, paired by round */
+const summarizeArms = (samples: ReadonlyArray<Sample>): string => {
+  const signed = (value: number) => `${value >= 0 ? "+" : ""}${value.toFixed(1)}`
+  const shown = phases.filter(([name]) => name === "browser available" || name === "page open" || name === "total")
+  const times = (arm: Arm, from: keyof Marks | undefined, to: keyof Marks) =>
+    samples.filter((sample) => sample.arm === arm).sort((a, b) => a.round - b.round)
+      .map((sample) => duration(sample.marks, from, to)!)
+  const rows = measured.filter((arm) => arm !== "base").map((arm) =>
+    `| ${arm} | ${
+      shown.map(([, from, to]) => {
+        const { high, low, mean } = difference(times(arm, from, to), times("base", from, to))
+        return `${median(times(arm, from, to)).toFixed(1)} | ${signed(mean)} [${signed(low)}, ${signed(high)}]`
+      }).join(" | ")
+    } |`
+  )
+  return [
+    `Each arm against base (base medians: ${
+      shown.map(([name, from, to]) => `${name} ${median(times("base", from, to)).toFixed(1)}`).join(", ")
+    }).`,
+    "",
+    `| Arm | ${shown.map(([name]) => `${name} | ${name} − base`).join(" | ")} |`,
+    "|---|---|---|---|---|---|---|",
     ...rows,
     ""
   ].join("\n")
@@ -204,7 +280,10 @@ export const firefoxLaunchPhases = async (options: {
   checkPins(roots)
   const stock = process.env["STRIDER_FIREFOX"]
   if (!stock) throw new Error("STRIDER_FIREFOX must name the pinned browser executable")
-  const executables = { base: stock, head: stock, playwright: patchedFirefox(roots.driver) }
+  const executables: Record<string, string> = {
+    ...Object.fromEntries(measured.map((arm) => [arm, stock])),
+    playwright: patchedFirefox(roots.driver)
+  }
   fs.writeFileSync(
     path.join(output, "firefox.json"),
     JSON.stringify(
@@ -223,13 +302,15 @@ export const firefoxLaunchPhases = async (options: {
 
   const site = await start()
   const worker = (arm: Arm) => {
-    const root = arm === "playwright" ? roots.driver : roots[arm]
+    const extra: ExtraArm | undefined = arm in extraArms ? extraArms[arm as keyof typeof extraArms] : undefined
+    const root = arm === "playwright" ? roots.driver : arm === "base" ? roots.base : roots.head
     const file = path.join(root, "packages/scenarios/src/benchmarks", workerFile)
     // Read first: a checkout may be the driver itself
     if (arm !== "playwright") fs.writeFileSync(file, fs.readFileSync(path.join(import.meta.dirname, workerFile)))
     const log = fs.openSync(path.join(output, `${arm}.log`), "w")
     const library = arm === "playwright" ? "playwright" : "strider"
-    const child = fork(file, [library, site.origin, executables[arm]], {
+    const child = fork(file, [library, site.origin, executables[arm]!, JSON.stringify(extra?.prefs ?? {})], {
+      env: { ...process.env, ...extra?.env },
       cwd: root,
       stdio: ["ignore", log, log, "ipc"]
     })
@@ -252,7 +333,11 @@ export const firefoxLaunchPhases = async (options: {
       })
     return { child, reply, ready: reply() }
   }
-  const workers = { base: worker("base"), head: worker("head"), playwright: worker("playwright") }
+  const workers = Object.fromEntries(measured.map((arm) => [arm, worker(arm)])) as Record<
+    Arm,
+    ReturnType<typeof worker>
+  >
+  fs.writeFileSync(path.join(output, "extra-arms.json"), JSON.stringify(extraArms, null, 2))
   try {
     await Promise.all(Object.values(workers).map((each) => each.ready))
     const attempt = async (arm: Arm, log: boolean) => {
@@ -264,7 +349,7 @@ export const firefoxLaunchPhases = async (options: {
     }
     const samples: Array<Sample> = []
     for (let round = -warmups; round < runs; round++) {
-      for (const arm of order(round < 0 ? round + 6 : round)) {
+      for (const arm of order(round < 0 ? round + measured.length : round, measured)) {
         const { marks } = await attempt(arm, false)
         const sample = { arm, round, marks }
         fs.appendFileSync(path.join(output, "samples.ndjson"), `${JSON.stringify(sample)}\n`)
@@ -279,7 +364,10 @@ export const firefoxLaunchPhases = async (options: {
         logged.push(result)
       }
     }
-    fs.writeFileSync(path.join(output, "phases-summary.md"), `${summarize(samples)}\n${stallSummary(logged)}`)
+    fs.writeFileSync(
+      path.join(output, "phases-summary.md"),
+      `${summarize(samples)}\n${summarizeArms(samples)}\n${stallSummary(logged)}`
+    )
   } finally {
     for (const { child } of Object.values(workers)) child.kill()
     await site.close()
