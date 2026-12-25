@@ -37,9 +37,6 @@ const launchMode = values.workload === "bench" && values.only === "launch-diagno
 const phaseMode = values.workload === "bench" && values.only === "phase-diagnostic"
 const roleMode = values.workload === "bench" && values.only === "role-engine-diagnostic"
 const transferResetMode = values.workload === "bench" && values.only === "transfer-reset-diagnostic"
-const liveMode = values.workload === "scenarios" && values.only === "quickack-live-diagnostic"
-const harnessMode = values.workload === "scenarios" && values.only === "quickack-harness-diagnostic"
-const quickackMode = harnessMode || liveMode || values.workload === "scenarios" && values.only === "quickack-diagnostic"
 if (transferResetMode && runs > 40) throw new Error("The transfer reset diagnostic permits at most 40 repetitions")
 const output = path.resolve(values.output)
 fs.mkdirSync(output, { recursive: true })
@@ -142,12 +139,7 @@ try {
     throw new Error(`Browser version mismatch: expected Chromium ${pins.chromium.version}, got ${version}`)
   }
   save()
-  if (quickackMode) {
-    // Its own limit is per sample; the comparison's idle deadline doesn't apply
-    deadline.close()
-    const { quickackDiagnostic } = await import("./quickack.ts")
-    await quickackDiagnostic({ output, runs, live: liveMode, harness: harnessMode })
-  } else if (values.workload === "bench" && values.only === "navigation-diagnostic") {
+  if (values.workload === "bench" && values.only === "navigation-diagnostic") {
     const { navigationDiagnostic } = await import("./navigation-diagnostic.ts")
     navigationDiagnostic({ roots, output, runs })
   } else if (launchMode) {
@@ -323,9 +315,7 @@ try {
     `${c.ratio.toFixed(3)} [${c.low.toFixed(3)}, ${c.high.toFixed(3)}]`
   fs.writeFileSync(
     path.join(output, "summary.md"),
-    quickackMode && fs.existsSync(path.join(output, "quickack.md"))
-      ? fs.readFileSync(path.join(output, "quickack.md"), "utf8")
-      : values.only === "navigation-diagnostic" && fs.existsSync(path.join(output, "navigation-summary.md"))
+    values.only === "navigation-diagnostic" && fs.existsSync(path.join(output, "navigation-summary.md"))
       ? fs.readFileSync(path.join(output, "navigation-summary.md"), "utf8")
       : launchMode && fs.existsSync(path.join(output, "launch-summary.md"))
       ? fs.readFileSync(path.join(output, "launch-summary.md"), "utf8")
