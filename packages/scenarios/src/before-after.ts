@@ -1,0 +1,128 @@
+/**
+ * The combined report's before and after: each scenario's gap to Playwright at a baseline commit and now, with the
+ * 95% interval of the paired Strider / Playwright ratio. Kept apart from `report.ts`, which the harness loads.
+ */
+import { pairedInterval } from "./benchmarks/paired.ts"
+import { gap, type Measurements } from "./report.ts"
+
+type Result = Measurements["scenarios"][number]
+
+/** The ratio above which a scenario is behind Playwright */
+const behind = 1.1
+
+const commit = (m: Measurements) => String(m.metadata?.["sourceCommit"] ?? m.striderCommit)
+const engine = (m: Measurements) => String(m.metadata?.["engine"] ?? m.browser)
+const short = (m: Measurements) => commit(m).slice(0, 8)
+
+const failed = (result: Result) =>
+  result.failures.length > 0 || result.outcome.strider._tag === "Failed" ||
+  result.outcome.playwright?._tag === "Failed"
+
+/** Absent when there is no Playwright twin, or either library failed an attempt */
+const interval = (result: Result | undefined) => {
+  if (result === undefined || result.outcome.playwright === undefined || failed(result)) return undefined
+  const times = (library: "strider" | "playwright") =>
+    result.samples.filter((sample) => sample.library === library)
+      .toSorted((a, b) => a.repetition - b.repetition)
+      .map((sample) => sample.ms)
+  return pairedInterval(times("strider"), times("playwright"))
+}
+type Interval = ReturnType<typeof interval>
+
+const percent = (ratio: number) => gap(ratio, 1)
+const text = (result: Result | undefined, found: Interval) =>
+  found === undefined
+    ? result !== undefined && failed(result) ? "incomplete" : "–"
+    : `${percent(found.ratio)} [${percent(found.low)}, ${percent(found.high)}]`
+
+const higher = (now: Interval, before: Interval) => now !== undefined && before !== undefined && now.low > before.high
+
+const failures = (m: Measurements) =>
+  m.scenarios.flatMap((result) =>
+    (["strider", "playwright"] as const).flatMap((library) => {
+      const prefix = `- ${engine(m)}, \`${short(m)}\`, ${result.scenario.title}, ${library}`
+      const outcome = result.outcome[library]
+      const errors = new Map<string, Array<number>>()
+      for (const failure of result.failures) {
+        if (failure.library !== library) continue
+        errors.set(failure.error, [...(errors.get(failure.error) ?? []), failure.repetition])
+      }
+      return [
+        ...(outcome?._tag === "Failed" ? [`${prefix}, initial check: ${outcome.error}`] : []),
+        ...[...errors].map(([error, repetitions]) => `${prefix}, timed repetitions ${repetitions.join(", ")}: ${error}`)
+      ]
+    })
+  ).map((line) => line.replace(/\n/g, " "))
+
+const program = (m: Measurements, name: string) =>
+  ["strider", "playwright"].map((library) =>
+    m.source.split(`// #region ${name}/${library}\n`)[1]?.split("// #endregion")[0]?.trimEnd()
+  ).join("\0")
+
+export const beforeAfter = (runs: {
+  readonly main: ReadonlyArray<Measurements>
+  readonly baseline: ReadonlyArray<Measurements>
+  /** Runs of the same two commits in the opposite order */
+  readonly swapped?: ReadonlyArray<Measurements> | undefined
+}): Array<string> => {
+  const rows: Array<string> = []
+  const listed: Array<string> = []
+  for (const main of runs.main) {
+    const baseline = runs.baseline.find((m) => engine(m) === engine(main))
+    if (baseline === undefined) throw new Error(`No baseline run for ${engine(main)}`)
+    const byName = (m: Measurements | undefined) => new Map(m?.scenarios.map((r) => [r.scenario.name, r]))
+    const again = (of: Measurements) => runs.swapped?.find((m) => engine(m) === engine(of) && commit(m) === commit(of))
+    const [swappedMain, swappedBaseline] = [again(main), again(baseline)]
+    const [now, then, nowAgain, thenAgain] = [main, baseline, swappedMain, swappedBaseline].map(byName)
+    for (const name of new Set([...then!.keys(), ...now!.keys()])) {
+      const [after, before] = [now!.get(name), then!.get(name)]
+      const [a, b] = [interval(after), interval(before)]
+      const statuses: Array<string> = []
+      if (before === undefined) statuses.push("main only")
+      if (after === undefined) statuses.push("baseline only")
+      if (a !== undefined && a.ratio > behind) statuses.push(a.low > behind ? "behind" : "inconclusive")
+      if (higher(a, b)) {
+        statuses.push(
+          swappedMain === undefined || swappedBaseline === undefined
+            ? "higher, one order only"
+            : higher(interval(nowAgain!.get(name)), interval(thenAgain!.get(name)))
+            ? "regressed"
+            : "not confirmed swapped"
+        )
+      }
+      const drift = before === undefined || after === undefined || before.outcome.playwright === undefined
+        ? "–"
+        : `${gap(after.times.playwright.median, before.times.playwright.median)} / ${
+          gap(after.times.playwright.p90, before.times.playwright.p90)
+        }`
+      const changed = before !== undefined && after !== undefined && program(main, name) !== program(baseline, name)
+      rows.push(
+        `| ${engine(main)} | ${(after ?? before)!.scenario.title}${changed ? " †" : ""} | ${text(before, b)} | ${
+          text(after, a)
+        } | ${drift} | ${statuses.join("; ") || "–"} |`
+      )
+    }
+    listed.push(...failures(baseline), ...failures(main))
+  }
+  const commits = (of: ReadonlyArray<Measurements>) => [...new Set(of.map((m) => `\`${short(m)}\``))].join(", ")
+  return [
+    "## Before and after",
+    "",
+    `Baseline ${commits(runs.baseline)} against main ${
+      commits(runs.main)
+    }, each running its own harness. For each browser both ran on one hosted runner, the baseline first. A gap is the geometric mean of the paired Strider / Playwright ratios, minus one, with its two-sided 95% Student t interval. Drift is Playwright's own time on main over its time at the baseline, p50 / p90.`,
+    "",
+    `**behind**: the interval on main lies wholly above +10%. **inconclusive**: only its middle does, so it isn't a pass. **regressed**: the interval on main lies wholly above the baseline's, also with the two commits run in the opposite order; **not confirmed swapped** and **higher, one order only** are not regressions.`,
+    "",
+    "† The scenario's program differs between the two commits, so its change includes the program's.",
+    "",
+    "| Browser | Scenario | Baseline gap | Main gap | Playwright drift | Status |",
+    "|---|---|---:|---:|---:|---|",
+    ...rows,
+    "",
+    "### Failures at either commit",
+    "",
+    ...(listed.length === 0 ? ["None."] : listed),
+    ""
+  ]
+}
