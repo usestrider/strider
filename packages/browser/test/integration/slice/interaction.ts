@@ -5251,6 +5251,21 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         timeout
       )
 
+      const savePreviousBody = `const previous = document.body
+        ${writeInNewBody}
+        window.snapshot = document.implementation.createHTMLDocument()
+        window.snapshot.body = previous`
+
+      it.effect(
+        "keeps a design-mode edit when the listener saves the previous body in another document",
+        () =>
+          handledByPage([
+            { value: "clear", type: "keydown", write: savePreviousBody },
+            { value: "new", type: "beforeinput", write: savePreviousBody }
+          ]),
+        timeout
+      )
+
       const writeInPlace = `document.getElementById("target").textContent = "written"`
       const writeReplacement = `const written = document.createElement("p")
         written.id = "target"
