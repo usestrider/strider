@@ -2171,9 +2171,9 @@ export interface Locator extends ReadonlyLocator {
    *   and `input` in a document `document.open()` rewrote, as `Page.setContent` does.
    * - On Chromium, a page's canceled `beforeinput` goes unseen when an earlier window listener stops it in a
    *   document where Strider couldn't listen first: one already open when Strider attached, a new page's or popup's
-   *   first blank document, or one `document.open()` rewrote, as `Page.setContent` does. Where that handler also
-   *   leaves the element unable to take text, or loses the focus to something that takes no text, to write the text
-   *   itself later, the fill fails.
+   *   first blank document, or one `document.open()` rewrote, as `Page.setContent` does. Where that handler also leaves
+   *   the element unable to take text, or moves the focus to something that takes no text, to write the text itself
+   *   later, the fill fails.
    * - On stock WebKit, for a guarded fill (a non-input, non-textarea element in a `designMode` document) in an
    *   unbootstrapped initial document (such as an initial `window.open()` popup before navigation) that already has
    *   undo history, if earlier capture listeners hide both `beforeinput` and `input` via a saved or
