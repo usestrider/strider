@@ -484,13 +484,32 @@ export interface Hop {
   readonly identity: string
   /** How the iframe shows the frame's document, in the document it is in, as its lookup answered. */
   readonly shown: Engine.FrameShown
+  /**
+   * Why the document the iframe is in makes it inert, as its lookup answered, or `null` when it doesn't, or the
+   * lookup wasn't for an action that checks inertness.
+   */
+  readonly inert: Engine.NotReady | null
+}
+
+/** Why the outermost inert iframe on the way is inert, or `null` when none is. */
+export const hopsInert = (hops: ReadonlyArray<Hop>): Engine.NotReady | null =>
+  hops.find((hop) => hop.inert !== null)?.inert ?? null
+
+/** An answer with the iframe's reason in place of the engine's for an inert iframe, which names nothing. */
+const withFrameInert = <R extends Engine.Response>(response: R, reason: Engine.NotReady | null): R => {
+  if (reason === null || response._tag !== "NotReady") return response
+  const named = (each: Engine.NotReady) => each._tag === "Inert" && each.by === "" ? reason : each
+  return { ...response, reason: named(response.reason), history: response.history.map(named) }
 }
 
 /**
  * How the iframes on the way show the document they lead to: boxless when one has no layout box, otherwise hidden
- * when one isn't rendered, rendered when one is transparent, and nothing to say for a page's own document.
+ * when one isn't rendered, rendered when one is transparent, and nothing to say for a page's own document. And
+ * whether one of them is inert.
  */
-const frameShown = (hops: ReadonlyArray<Hop> | undefined): { readonly frameShown?: Engine.FrameShown } =>
+const frameShown = (
+  hops: ReadonlyArray<Hop> | undefined
+): { readonly frameShown?: Engine.FrameShown; readonly frameInert?: true } =>
   hops === undefined || hops.length === 0 ? {} : {
     frameShown: hops.some((hop) => hop.shown === "boxless")
       ? "boxless"
@@ -498,7 +517,8 @@ const frameShown = (hops: ReadonlyArray<Hop> | undefined): { readonly frameShown
       ? "hidden"
       : hops.some((hop) => hop.shown === "rendered")
       ? "rendered"
-      : "visible"
+      : "visible",
+    ...(hopsInert(hops) === null ? {} : { frameInert: true })
   }
 
 /**
@@ -760,6 +780,8 @@ type Element =
     readonly identity?: string | null
     /** Asked for with the identity, how the iframe shows the document it holds, in its own document. */
     readonly shown?: Engine.FrameShown
+    /** Asked for with `inert`, why that document makes the iframe inert, or `null`. */
+    readonly inert?: Engine.NotReady | null
   }
   | { readonly _tag: "Response"; readonly response: Engine.Response }
 
@@ -775,6 +797,8 @@ export const elementIn = (
     readonly validationSteps?: ReadonlyArray<Engine.Step>
     /** Answer the iframe with its identity, as a frame hop keeps it. */
     readonly identify?: boolean
+    /** With `identify`: answer why this document makes the iframe inert too. */
+    readonly inert?: boolean
     /** In place of `steps`: the element showing a document at this point of a guarded action's target. */
     readonly at?: { readonly x: number; readonly y: number }
   } | null,
@@ -795,6 +819,7 @@ export const elementIn = (
       scroll: frame?.scroll ?? false,
       ...(frame?.validationSteps === undefined ? {} : { validationSteps: frame.validationSteps }),
       ...(frame?.identify === true ? { identify: true } : {}),
+      ...(frame?.inert === true ? { inert: true } : {}),
       ...(frame?.at === undefined ? {} : { at: frame.at }),
       ...frameShown(hops),
       ...(control ? { control: true } : {})
@@ -814,19 +839,24 @@ export const elementIn = (
         if (value.type === "node" && value.node !== undefined) {
           return Effect.succeed(Option.some<Element>({ _tag: "Found", node: value.node }))
         }
-        if (value.type === "array" && value.value?.length === 3) {
-          const [node, identity, shown] = value.value
+        if (value.type === "array" && (value.value?.length === 3 || value.value?.length === 4)) {
+          const [node, identity, shown, inert] = value.value
           if (
             node!.type === "node" && node!.node !== undefined &&
             (identity!.type === "string" || identity!.type === "null") &&
             shown!.type === "string" && isFrameShown(shown!.value)
           ) {
-            return Effect.succeed(Option.some<Element>({
+            const found: Element = {
               _tag: "Found",
               node: node!.node,
               identity: identity!.type === "string" ? identity!.value : null,
               shown: shown!.value
-            }))
+            }
+            if (inert?.type !== "string") return Effect.succeed(Option.some<Element>(found))
+            return Effect.map(
+              decodeInert(inert.value),
+              (reading) => Option.some<Element>({ ...found, inert: reading })
+            )
           }
         }
         if (value.type === "string") {
@@ -901,6 +931,21 @@ const askIn = (
     )
   )
 
+/** Why an iframe is inert, as the engine's lookup of it wrote it. */
+const decodeInert = (text: string): Effect.Effect<Engine.NotReady, SendFailure> =>
+  Engine.decodeNotReady(text).pipe(
+    Effect.mapError((error): SendFailure => ({
+      _tag: "Reason",
+      reason: new Reason.BackendFailure({
+        kind: "IncompatibleResponse",
+        method: "engine",
+        hint:
+          `The query engine's answer isn't one it gives, so a page script may have answered in its place: ${error.message}`,
+        cause: error
+      })
+    }))
+  )
+
 /** Every iframe or frame element of a document's, in tree order, as the engine finds them. */
 const frameElements: ReadonlyArray<Engine.Step> = [{ _tag: "Css", selector: "iframe, frame" }]
 
@@ -914,6 +959,8 @@ const descendants = (
   document: Target.DocumentId,
   id: Diagnostics.OperationId,
   hops: ReadonlyArray<Hop> = [],
+  /** Read whether each iframe is inert, for an action that checks it. */
+  inert = false,
   rootDepth = hops.length
 ): Effect.Effect<Array<{ readonly document: Target.DocumentId; readonly hops: ReadonlyArray<Hop> }>, SendFailure> =>
   Effect.gen(function*() {
@@ -928,7 +975,7 @@ const descendants = (
     const found: Array<{ readonly document: Target.DocumentId; readonly hops: ReadonlyArray<Hop> }> = []
     for (let index = 0; index < counted.value.count; index++) {
       const steps: ReadonlyArray<Engine.Step> = [...frameElements, { _tag: "Nth", index }]
-      const rawElement = elementIn(runtime, document, steps, { scroll: false, identify: true }, id, hops)
+      const rawElement = elementIn(runtime, document, steps, { scroll: false, identify: true, inert }, id, hops)
       const element = currentFrame === undefined
         ? Option.some(yield* rawElement)
         : yield* Effect.raceFirst(Effect.map(rawElement, Option.some), navigationPending(page, currentFrame))
@@ -950,9 +997,12 @@ const descendants = (
       if (pendingNavigation(page.state.getUnsafe(), page.id, frame.value.value) !== undefined) continue
       const child = yield* runtime.model.documentOf(frame.value.value)
       if (Option.isNone(child)) continue
-      const path = [...hops, { document, steps, frame: frame.value.value, identity, shown }]
+      const path = [
+        ...hops,
+        { document, steps, frame: frame.value.value, identity, shown, inert: element.value.value.inert ?? null }
+      ]
       const nested = yield* Effect.raceFirst(
-        Effect.map(descendants(runtime, page, child.value, id, path, rootDepth), Option.some),
+        Effect.map(descendants(runtime, page, child.value, id, path, inert, rootDepth), Option.some),
         navigationPending(page, frame.value.value)
       )
       if (Option.isNone(nested)) continue
@@ -979,10 +1029,11 @@ const search = (
   document: Target.DocumentId,
   steps: ReadonlyArray<Engine.Step>,
   id: Diagnostics.OperationId,
-  hops: ReadonlyArray<Hop>
+  hops: ReadonlyArray<Hop>,
+  inert: boolean
 ): Effect.Effect<Search, SendFailure> =>
   Effect.gen(function*() {
-    const documents = [{ document, hops }, ...yield* descendants(runtime, page, document, id, hops)]
+    const documents = [{ document, hops }, ...yield* descendants(runtime, page, document, id, hops, inert)]
     const enter = (each: (typeof documents)[number]): Search => ({ _tag: "One", ...each })
     const first = steps[0]
     if (first !== undefined && first._tag === "Ref") {
@@ -1036,7 +1087,9 @@ const route = (
   id: Diagnostics.OperationId,
   at: MonotonicInstant.MonotonicInstant,
   validationSteps: ReadonlyArray<Engine.Step>,
-  waitForNavigation = true
+  waitForNavigation = true,
+  /** Read whether each iframe on the way is inert, for an action that checks it. */
+  inert = false
 ): Effect.Effect<Route | Navigating | Again, SendFailure> =>
   Effect.gen(function*() {
     let document = top
@@ -1053,7 +1106,7 @@ const route = (
         if (navigatingNow(currentFrame)) return { _tag: "Navigating", frame: currentFrame }
         const found = yield* Effect.raceFirst(
           Effect.map(
-            search(runtime, page, document, steps, id, [...hops]),
+            search(runtime, page, document, steps, id, [...hops], inert),
             (value) => ({ _tag: "Found" as const, value })
           ),
           Effect.as(navigationPending(page, currentFrame), { _tag: "Navigating" as const })
@@ -1093,6 +1146,7 @@ const route = (
             {
               scroll,
               identify: true,
+              inert,
               ...(hops.length === 0 ? { validationSteps } : {})
             },
             id,
@@ -1161,7 +1215,7 @@ const route = (
       if (identity === undefined || identity === null || shown === undefined) {
         return { _tag: "Missing", routed }
       }
-      hops.push({ document, steps, frame: childFrame, identity, shown })
+      hops.push({ document, steps, frame: childFrame, identity, shown, inert: element.inert ?? null })
       document = next.value
     }
     const targetFrame = hops.at(-1)?.frame ?? page.id
@@ -1185,7 +1239,8 @@ const routingOrNavigating = <A, E = never, R = never>(
     route: Route,
     last: ReadonlyArray<Engine.Step>
   ) => Effect.Effect<A | Navigating | Again, SendFailure | E, R>,
-  waitForNavigation: boolean
+  waitForNavigation: boolean,
+  inert = false
 ): Effect.Effect<A | Navigating, SendFailure | E, R> =>
   Effect.gen(function*() {
     const { frames, last } = split(steps)
@@ -1229,7 +1284,8 @@ const routingOrNavigating = <A, E = never, R = never>(
         id,
         at,
         steps,
-        waitForNavigation
+        waitForNavigation,
+        inert
       )
       if (routed._tag === "Again") {
         yield* again(routed.gone)
@@ -1327,7 +1383,8 @@ const prepareRound = Effect.fnUntraced(function*(
   ) {
     const unavailable = (shown: Engine.FrameShown | undefined) =>
       shown === "boxless" || (request.checks.visible && shown === "hidden")
-    if (routed.hops.some((hop) => unavailable(hop.shown))) {
+    // Nor is an inert iframe prepared: the round refuses there, so nothing is scrolled into view for it
+    if (routed.hops.some((hop) => unavailable(hop.shown)) || hopsInert(routed.hops) !== null) {
       return { _tag: "Prepared", clip: undefined, frameOrigin: undefined } as const
     }
     const targetFrame = routed.hops.at(-1)?.frame ?? page.id
@@ -1351,6 +1408,7 @@ const prepareRound = Effect.fnUntraced(function*(
               cap: request.cap,
               point: null,
               identity: hop.identity,
+              inert: request.checks.notInert,
               ...(clip === undefined ? {} : { clip }),
               ...shownAt(routed.hops, index)
             },
@@ -1390,7 +1448,7 @@ const prepareRound = Effect.fnUntraced(function*(
       }
       // Steps that find another iframe than the route's would read another frame's geometry: route again
       if (answer.value.value.held !== true) return new Again()
-      if (unavailable(answer.value.value.shown)) return new Again()
+      if (unavailable(answer.value.value.shown) || answer.value.value.inert !== undefined) return new Again()
       if (answer.value.value.scrolled) {
         return {
           _tag: "Answer",
@@ -1555,7 +1613,7 @@ const positiveExpectation = (expectation: Engine.Expectation): boolean => {
 }
 
 /**
- * The outermost ancestor hop whose frozen `shown` state prevents `request` from passing in the child document,
+ * The outermost ancestor hop whose frozen `shown` or `inert` state prevents `request` from passing in the child document,
  * or `undefined` when no ancestor hop blocks the round.
  */
 const blockingHopIndex = (
@@ -1582,9 +1640,12 @@ const blockingHopIndex = (
     needsBox = request.action._tag === "Scroll" || request.action._tag === "Point" ||
       request.checks.inViewport || request.checks.receivesPointer || stepsRequireBox(last)
   }
-  if (!needsVisible && !needsRendered && !needsBox) return undefined
+  // A hop's inertness is read only for an action that checks it
+  const needsShown = needsVisible || needsRendered || needsBox
   const index = hops.findIndex((hop) =>
-    needsVisible ? hop.shown !== "visible" : hop.shown === "boxless" || (needsRendered && hop.shown === "hidden")
+    hop.inert !== null || (needsShown && (needsVisible
+      ? hop.shown !== "visible"
+      : hop.shown === "boxless" || (needsRendered && hop.shown === "hidden")))
   )
   return index === -1 ? undefined : index
 }
@@ -1858,7 +1919,7 @@ const sendRoutedImpl = (
               onSome: (value) =>
                 value.type === "string"
                   ? Effect.flatMap(
-                    decode(value.value),
+                    Effect.map(decode(value.value), (decoded) => withFrameInert(decoded, hopsInert(routed.hops))),
                     Effect.fnUntraced(function*(response) {
                       // A child reply can win the race before an ancestor watch reports the same change.
                       if (
@@ -1883,7 +1944,8 @@ const sendRoutedImpl = (
                         if (!waitForNavigation) {
                           return { response, routed }
                         }
-                        const leftCap = Math.min(waitCap, Math.max(0, yield* BrowserClock.left(at)))
+                        // The answer is held until the watch ends, so it ends as a round does, ahead of the deadline
+                        const leftCap = Math.min(waitCap, roundCap(yield* BrowserClock.left(at)))
                         if (leftCap <= 0) {
                           return { response, routed }
                         }
@@ -1901,6 +1963,9 @@ const sendRoutedImpl = (
                                 steps: hop.steps,
                                 identity: hop.identity,
                                 current: hop.shown,
+                                ...(request.op === "act" && request.checks.notInert
+                                  ? { inert: hop.inert !== null }
+                                  : {}),
                                 cap: leftCap,
                                 ...shownAt(routed.hops, blockingIndex)
                               },
@@ -1931,7 +1996,8 @@ const sendRoutedImpl = (
           })
         )
       }),
-      waitForNavigation
+      waitForNavigation,
+      request.op === "act" && request.checks.notInert
     ),
     promptBlocked(page)
   )
@@ -2099,7 +2165,7 @@ export const sendCooperative = <E, R>(
             // An interrupted hook must never turn the triggering operation into a success.
             if (response._tag === "NotReady" || response._tag === "Expected" && !response.passed) {
               completed = true
-              return { response, routed: destination }
+              return answered(response)
             }
           }
           return yield* Effect.fail<SendFailure>({
@@ -2133,7 +2199,8 @@ export const sendCooperative = <E, R>(
             id,
             at,
             request.steps ?? [],
-            waitForNavigation
+            waitForNavigation,
+            request.op === "act" && request.checks.notInert
           )
           if (again._tag === "Navigating") return again
           if (again._tag === "Again") return { _tag: "Changed" as const, gone: again.gone }
@@ -2149,6 +2216,13 @@ export const sendCooperative = <E, R>(
           return { _tag: "Same" as const, route: again }
         })
         let currentShown = frameShown(destination.hops).frameShown
+        let currentInert = JSON.stringify(hopsInert(destination.hops))
+        // The latest reason an iframe on the way was inert, which names the inert answers the session kept
+        let inertBy = hopsInert(destination.hops)
+        const answered = (response: Engine.Response): Answer => ({
+          response: withFrameInert(response, inertBy),
+          routed: destination
+        })
         let navigated = false
         const navigationResult = (): Again | Navigating =>
           waitForNavigation
@@ -2215,7 +2289,7 @@ export const sendCooperative = <E, R>(
                 }
               }
               completed = true
-              return { response: response.response, routed: destination }
+              return answered(response.response)
             }
             if (response._tag === "Restart") {
               completed = true
@@ -2279,8 +2353,12 @@ export const sendCooperative = <E, R>(
             }
             if (again.value._tag === "Changed") return new Again(again.value.gone)
             const nextShown = frameShown(again.value.route.routed.hops).frameShown
-            if (request.op === "act" && nextShown !== currentShown) {
+            const nextBy = hopsInert(again.value.route.routed.hops)
+            const nextInert = JSON.stringify(nextBy)
+            inertBy = nextBy ?? inertBy
+            if (request.op === "act" && (nextShown !== currentShown || nextInert !== currentInert)) {
               currentShown = nextShown
+              currentInert = nextInert
               if (decision === "continue") decision = "invalidate"
             }
             // A handler invalidates viewport coordinates as well as samples and resolved elements.
@@ -2309,7 +2387,9 @@ export const sendCooperative = <E, R>(
               ...(prepared._tag === "Prepared" && prepared.frameOrigin !== undefined
                 ? { frameOrigin: prepared.frameOrigin }
                 : {}),
-              ...frameShown(again.value.route.routed.hops)
+              ...frameShown(again.value.route.routed.hops),
+              // Said either way, so a session that began behind an inert iframe learns it no longer is
+              ...(again.value.route.routed.hops.length === 0 ? {} : { frameInert: nextBy !== null })
             }
             if (!applying) {
               const resumed = yield* raceNavigation(command(resumePayload, undefined, (gone) => commandGone = gone))
@@ -2368,7 +2448,8 @@ export const sendCooperative = <E, R>(
           Effect.raceFirst(promptBlocked(page))
         )
       }),
-    waitForNavigation
+    waitForNavigation,
+    request.op === "act" && request.checks.notInert
   )
 }
 

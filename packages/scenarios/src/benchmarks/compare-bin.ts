@@ -34,6 +34,7 @@ if (!values.base || !values.head || !values.output) {
 const manyPagesMode = values.workload === "scenarios" && values.only === "many-pages-diagnostic"
 const traceMode = values.workload === "scenarios" && values.only === "many-pages-trace"
 if (manyPagesMode || traceMode) values.only = "many-pages"
+const firefoxPhaseMode = values.workload === "bench" && values.only === "firefox-launch-phases"
 const comparisonEngine = values.workload === "scenarios" ? comparisonBrowser(values.only) : undefined
 const launchMode = values.workload === "bench" && values.only === "launch-diagnostic"
 const phaseMode = values.workload === "bench" && values.only === "phase-diagnostic"
@@ -120,8 +121,9 @@ try {
     })
   )
   report.provenance = provenance
-  // The comparison with Playwright runs each ref's own harness, and has its own rule for what may differ
-  for (const role of comparisonEngine === undefined ? ["base", "head"] as const : []) {
+  // The comparison with Playwright runs each ref's own harness, and the Firefox launch phases run every arm in the
+  // driver's environment: each has its own rule for what may differ
+  for (const role of comparisonEngine === undefined && !firefoxPhaseMode ? ["base", "head"] as const : []) {
     for (const file of ["flake.lock", "flake.nix", "packages/browser/test/integration/browsers.json"]) {
       if (hash(path.join(roots[role], file)) !== hash(path.join(roots.driver, file))) {
         throw new Error(`Environment pin mismatch: ${role} ${file} differs from driver`)
@@ -147,6 +149,9 @@ try {
   if (values.workload === "bench" && values.only === "navigation-diagnostic") {
     const { navigationDiagnostic } = await import("./navigation-diagnostic.ts")
     navigationDiagnostic({ roots, output, runs })
+  } else if (firefoxPhaseMode) {
+    const { firefoxLaunchPhases } = await import("./firefox-launch-phases.ts")
+    await firefoxLaunchPhases({ roots, output, runs })
   } else if (comparisonEngine !== undefined) {
     // Each harness has a deadline of its own, which keeps what it measured
     deadline.close()
@@ -326,6 +331,8 @@ try {
     path.join(output, "summary.md"),
     values.only === "navigation-diagnostic" && fs.existsSync(path.join(output, "navigation-summary.md"))
       ? fs.readFileSync(path.join(output, "navigation-summary.md"), "utf8")
+      : firefoxPhaseMode && report.status === "complete"
+      ? fs.readFileSync(path.join(output, "phases-summary.md"), "utf8")
       : comparisonEngine !== undefined && fs.existsSync(path.join(output, "comparison-summary.md"))
       ? [
         `Comparison status: **${report.status}**`,

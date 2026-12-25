@@ -122,20 +122,23 @@ export interface LaunchOptions extends Browser.LaunchOptions {
  *
  * **Details**
  *
- * The browser gets a temporary profile, created before it starts and deleted after it exits, unless
- * `userDataDir` names one you own. Once `Firefox.layer` connects to the browser it launched, closing the layer's
- * scope asks that browser to close and waits up to five seconds for process exit. If it is still running, Strider
- * sends SIGTERM, then SIGKILL five seconds later if it has not exited. A hung browser can take roughly ten seconds to
- * stop, plus process-group cleanup. If startup fails after spawning the browser, cleanup skips the graceful-close
- * wait and uses signals.
+ * The browser gets a temporary profile, created before it starts and deleted after it exits, unless `userDataDir` names
+ * one you own. Once `Firefox.layer` connects to the browser it launched, closing the layer's scope ends it. On a
+ * temporary profile, which nothing is kept from, Strider sends SIGTERM at once. On a `userDataDir`, it asks Firefox to
+ * quit, so the profile is saved. Either way, if Firefox is still running five seconds later, Strider sends SIGTERM,
+ * again on a temporary profile, and SIGKILL five seconds after that, so a hung browser can take roughly ten seconds to
+ * stop, plus process-group cleanup. If startup fails after spawning the browser, cleanup uses signals.
+ *
+ * For Firefox to quit by itself on a temporary profile too, run `browser.close` on the `Browser` service before the
+ * layer closes.
  *
  * The launch is the `Browser.launch` operation, from starting the browser to configuring its default context, so it
  * has the deadline around it, from `Deadline.within`, or else the default budget. A browser still starting when that
  * deadline passes fails the layer with `Deadline.Timeout` and is stopped; one that exited fails it with
  * `ProcessExited`.
  *
- * Firefox writes cookies and localStorage to the profile as it quits, so this best-effort shutdown is what keeps
- * them in a supplied profile; crashes and forced termination can still lose writes. The layer starts the browser
+ * Firefox writes cookies and localStorage to the profile as it quits, so asking it to quit is what keeps them in a
+ * supplied profile, as a best effort; crashes and forced termination can still lose writes. The layer starts the browser
  * with the platform's `ChildProcessSpawner` and `FileSystem`, which `NodeServices.layer` from
  * `@effect/platform-node` provides, and reaches it with a `WebSocketConstructor`, such as
  * `NodeSocket.layerWebSocketConstructor`.
@@ -200,11 +203,12 @@ export const layer = (
             prefs: options.prefs,
             allowSystemAccess: options.allowSystemAccess
           }),
-          ({ launched, transport }) =>
+          ({ launched, temporaryProfile, transport }) =>
             BidiAdapter.connect(transport, {
               sink,
               ownership: "launched",
               launched,
+              temporaryProfile,
               acceptInsecureCerts: options.defaultContext?.acceptInsecureCerts,
               proxy,
               allowSystemAccess: options.allowSystemAccess,

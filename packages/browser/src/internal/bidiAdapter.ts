@@ -391,7 +391,7 @@ export interface ConnectOptions extends Adapter.ConnectOptions {
   /**
    * The launched process's exit. With it, a launched browser's connection closes the browser with
    * `browser.close` as its scope closes, and waits for the exit, so the browser writes its profile before anything
-   * signals it. Defaults to `launched.handle.exitCode` when `launched` is provided.
+   * signals it, unless `temporaryProfile`. Defaults to `launched.handle.exitCode` when `launched` is provided.
    */
   readonly exited?: Effect.Effect<unknown, unknown> | undefined
   /**
@@ -399,6 +399,13 @@ export interface ConnectOptions extends Adapter.ConnectOptions {
    * for graceful close when it is omitted.
    */
   readonly launched?: Launch.Launched | undefined
+  /**
+   * Whether the launched browser's profile is a temporary one, deleted once it exits. Its connection then signals the
+   * browser as its scope closes, in place of `browser.close` and `session.end`: there is no profile to keep.
+   *
+   * @default false
+   */
+  readonly temporaryProfile?: boolean | undefined
   /**
    * Whether the launch named `allowSystemAccess`, so Firefox's privileged channel is open and Strider may use it.
    * Only a launched browser's connection uses it.
@@ -530,6 +537,8 @@ export const connect = Effect.fnUntraced(
           : "",
         options.launched
       )
+    // The launched browser to signal, where its profile goes with it
+    const discarded = options.temporaryProfile === true ? launched : undefined
     const handshake = Effect.gen(function*() {
       let product = "WebDriver BiDi"
       let version = ""
@@ -554,16 +563,19 @@ export const connect = Effect.fnUntraced(
         version = created.capabilities.browserVersion
         // Firefox keeps a session after its socket closes, and allows one: a session this connection started ends
         // with it, or every later client is refused until the browser restarts
-        yield* Effect.addFinalizer(() =>
-          Session.end().pipe(
-            on,
-            // It runs as the connection closes, long after the launch's deadline
-            Effect.provideService(ProtocolClient.CommandDeadline, Option.none()),
-            Effect.timeoutOption("1 second"),
-            Effect.ignore,
-            BrowserClock.onLive
+        // A signaled browser's session ends with its process
+        if (discarded === undefined) {
+          yield* Effect.addFinalizer(() =>
+            Session.end().pipe(
+              on,
+              // It runs as the connection closes, long after the launch's deadline
+              Effect.provideService(ProtocolClient.CommandDeadline, Option.none()),
+              Effect.timeoutOption("1 second"),
+              Effect.ignore,
+              BrowserClock.onLive
+            )
           )
-        )
+        }
       }
       const info = new Browser.Info({ product, version, protocol: "bidi", revision: version })
       // The default context is mapped before subscribing: Firefox reports the contexts that exist as the subscription
@@ -625,12 +637,17 @@ export const connect = Effect.fnUntraced(
     // before `session.end`, and the connection stays open until the process exits
     const exited = options.exited ?? options.launched?.handle.exitCode
     if (options.ownership === "launched" && exited !== undefined) {
-      yield* Effect.addFinalizer(() =>
-        Launch.closeGracefully(
-          "Firefox.close",
-          Effect.andThen(Capture.stopScreencasts(state), BidiBrowser.close().pipe(on)),
-          exited
+      // Nothing of a temporary profile is kept, so its Firefox isn't asked to quit, which saves it, but signaled
+      const end: Effect.Effect<unknown, unknown> = discarded === undefined
+        ? BidiBrowser.close().pipe(on)
+        // Marked first, so the connection's loss isn't read as a crash. One that already exited, as after
+        // `Browser.close`, isn't signaled
+        : Kit.closing(state)(new L1Target.BrowserClosed({})).pipe(
+          Effect.andThen(discarded.handle.isRunning),
+          Effect.flatMap((running) => running ? discarded.handle.kill() : Effect.void)
         )
+      yield* Effect.addFinalizer(() =>
+        Launch.closeGracefully("Firefox.close", Effect.andThen(Capture.stopScreencasts(state), end), exited)
       )
     }
     // A browser Strider didn't launch outlives the connection: the blank tabs that keep its windows, Strider's own,

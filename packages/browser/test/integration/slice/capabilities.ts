@@ -391,3 +391,10 @@ export const countsResponseHeadersBeforeFailure: Readonly<Record<"Chromium" | "F
   Firefox: true,
   WebKit: false
 }
+
+/** Whether a text input can take focus for a fill inside a same-origin inert iframe. */
+export const focusesInInertFrame: Readonly<Record<"Chromium" | "Firefox" | "WebKit", boolean>> = {
+  Chromium: true,
+  Firefox: false,
+  WebKit: true
+}
