@@ -25,6 +25,7 @@ import * as TestClock from "effect/testing/TestClock"
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { inspect } from "node:util"
 import * as BrowsingContext from "../src/bidi-protocol/BrowsingContext.ts"
 import * as Script from "../src/bidi-protocol/Script.ts"
 import * as Deadline from "../src/Deadline.ts"
@@ -46,8 +47,10 @@ import * as State from "../src/internal/bidiAdapter/state.ts"
 import * as Tree from "../src/internal/bidiAdapter/tree.ts"
 import * as Windows from "../src/internal/bidiAdapter/windows.ts"
 import * as BidiWire from "../src/internal/bidiWire.ts"
+import * as BoundedAdapter from "../src/internal/boundedAdapter.ts"
 import * as BrowserClock from "../src/internal/browserClock.ts"
 import * as Fold from "../src/internal/fold.ts"
+import * as Operation from "../src/internal/operation.ts"
 import * as ProtocolClient from "../src/internal/protocolClient.ts"
 import * as WorldNames from "../src/internal/worldNames.ts"
 import type * as MonotonicInstant from "../src/MonotonicInstant.ts"
@@ -15530,3 +15533,57 @@ describe("BidiAdapter request bodies", () => {
       assert.isFalse(commands.some((command) => command.method === "network.getData"))
     }))
 })
+
+it.live("waits for a new tab's scripts switch past the command timeout, until newPage's deadline", () =>
+  Effect.gen(function*() {
+    const browser = yield* makeBrowser
+    // Answers the switch's read 80 ms late
+    yield* browser.next.pipe(
+      Effect.flatMap((sent) =>
+        BrowserClock.live.sleep(80).pipe(
+          Effect.andThen(browser.receive({
+            type: "success",
+            id: sent.id,
+            result: { type: "success", realm: "chrome", result: { type: "boolean", value: true } }
+          })),
+          Effect.forkScoped
+        )
+      ),
+      Effect.forever,
+      Effect.forkScoped
+    )
+    const client = yield* ProtocolClient.make(browser.transport, BidiWire.wire)
+    let state!: State.State
+    const root = {
+      ...client.root,
+      send: (command: Protocol.Command<string, unknown, unknown>) =>
+        command.method !== "browsingContext.create" ? client.root.send(command) : Effect.sync(() => {
+          Tree.addNavigable(state, {
+            context: "new" as BrowsingContext.BrowsingContext,
+            userContext: "default",
+            originalOpener: null,
+            url: "about:blank"
+          }, false)
+          return { context: "new" }
+        })
+    } as unknown as ProtocolClient.Session
+    const world = yield* withPage({}, {}, root)
+    state = world.state
+    state.systemAccess = { _tag: "Present", chrome: "chrome" as BrowsingContext.BrowsingContext }
+    state.registry.add(
+      { _tag: "UserContext", context: state.defaultContext },
+      { _tag: "Override", override: { _tag: "JavaScriptEnabled", enabled: false } },
+      state.ids.registration()
+    )
+    const exit = yield* BoundedAdapter.make(
+      {
+        createPage: (id: Parameters<typeof Contexts.createPage>[1]) => Contexts.createPage(state, id),
+        closePage: () => Effect.void
+      } as unknown as Adapter.AdapterConnection
+    ).createPage(state.defaultContext).pipe(
+      Operation.named("UserContext.newPage"),
+      Deadline.within("5 seconds"),
+      Effect.exit
+    )
+    assert(Exit.isSuccess(exit), inspect(exit, { depth: 8 }))
+  }).pipe(Protocol.withCommandTimeout("20 millis"), Effect.scoped))

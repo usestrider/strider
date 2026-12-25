@@ -303,25 +303,29 @@ const assertUnanswered = (exit: Exit.Exit<unknown, unknown>, method: string) => 
 
 /**
  * A browser that answers each command with `results`' entry for its method, `{}` otherwise, after `delay`
- * milliseconds, and never answers `unanswered`.
+ * milliseconds, and never answers `unanswered`. `delays` overrides `delay` by method, and `events` are what the
+ * browser reports when it receives a method, before its reply; `report` reports one at any time.
  */
 const scriptedBrowser = Effect.fnUntraced(function*(options: {
   readonly frame?: ((id: number, result: unknown) => unknown) | undefined
   readonly results: Record<string, unknown>
   readonly delay: number
   readonly unanswered?: string | undefined
+  readonly delays?: Record<string, number> | undefined
+  readonly events?: Record<string, ReadonlyArray<object>> | undefined
 }) {
   const replies = yield* Queue.make<string>()
   const sent: Array<string> = []
   const answered: Array<string> = []
   const transport: Transport.Transport = {
     send: (text) => {
-      const { id, method } = JSON.parse(text) as { id: number; method: string }
+      const { id, method, sessionId } = JSON.parse(text) as { id: number; method: string; sessionId?: string }
       sent.push(method)
+      for (const event of options.events?.[method] ?? []) Queue.offerUnsafe(replies, JSON.stringify(event))
       if (method === options.unanswered) return Effect.void
       const result = options.results[method] ?? {}
-      const reply = JSON.stringify(options.frame === undefined ? { id, result } : options.frame(id, result))
-      return BrowserClock.live.sleep(options.delay).pipe(
+      const reply = JSON.stringify(options.frame === undefined ? { id, sessionId, result } : options.frame(id, result))
+      return BrowserClock.live.sleep(options.delays?.[method] ?? options.delay).pipe(
         Effect.andThen(Effect.sync(() => {
           answered.push(method)
           Queue.offerUnsafe(replies, reply)
@@ -333,7 +337,34 @@ const scriptedBrowser = Effect.fnUntraced(function*(options: {
     messages: Stream.fromQueue(replies),
     closed: Effect.never
   }
-  return { transport, sent, answered }
+  const report = (event: object) => Effect.sync(() => void Queue.offerUnsafe(replies, JSON.stringify(event)))
+  return { transport, sent, answered, report }
+})
+
+/** A target Chromium reports attaching. */
+const attachedTarget = (targetId: string, sessionId: string, type: string, openerId?: string) => ({
+  method: "Target.attachedToTarget",
+  params: {
+    sessionId,
+    targetInfo: {
+      targetId,
+      type,
+      title: "",
+      url: "about:blank",
+      attached: true,
+      ...(openerId === undefined ? {} : { openerId })
+    },
+    waitingForDebugger: false
+  }
+})
+
+const pageSetupResults = (targetId: string) => ({
+  "Page.getFrameTree": {
+    frameTree: {
+      frame: { id: targetId, loaderId: "L1", url: "about:blank", securityOrigin: "://", mimeType: "text/html" }
+    }
+  },
+  "Page.addScriptToEvaluateOnNewDocument": { identifier: "script" }
 })
 
 const cdpResults = {
@@ -362,6 +393,129 @@ const bidiResults = {
   "session.subscribe": { subscription: "subscription" },
   "browsingContext.getTree": { contexts: [] }
 }
+
+describe("A new tab's setup", () => {
+  /** Connects as a launch would, resolving `outcome` with the first page that's ready or removed. */
+  const launchedWith = Effect.fnUntraced(function*(
+    transport: Transport.Transport,
+    deadline: "5 seconds" | "300 millis",
+    commandTimeout: "5 millis" | "5 seconds" = "5 millis"
+  ) {
+    const outcome = yield* Deferred.make<"PageReady" | "NavigableRemoved">()
+    const connection = yield* Effect.flatMap(Operation.record, (record) =>
+      Launch.bound(
+        record,
+        CdpAdapter.connect(transport, {
+          ownership: "launched",
+          sink: (fact) =>
+            fact._tag === "PageReady" || fact._tag === "NavigableRemoved"
+              ? Deferred.succeed(outcome, fact._tag).pipe(Effect.asVoid)
+              : Effect.void
+        })
+      )).pipe(
+        Operation.named("Browser.launch"),
+        Deadline.within(deadline),
+        Protocol.withCommandTimeout(commandTimeout)
+      )
+    return { connection, outcome }
+  })
+
+  const firstPage = (options: { readonly delay: number; readonly unanswered?: string | undefined }) =>
+    scriptedBrowser({
+      results: { ...cdpResults, ...pageSetupResults("T1") },
+      events: { "Target.setAutoAttach": [attachedTarget("T1", "S1", "page")] },
+      delays: { "Page.enable": options.delay },
+      delay: 0,
+      unanswered: options.unanswered
+    })
+
+  it.live("CDP: keeps the first page when its setup replies past the command timeout", () =>
+    Effect.gen(function*() {
+      const browser = yield* firstPage({ delay: 80 })
+      const { outcome } = yield* launchedWith(browser.transport, "5 seconds")
+      assert.strictEqual(yield* Deferred.await(outcome), "PageReady")
+    }).pipe(Effect.scoped))
+
+  it.live("CDP: a short launch deadline doesn't cut the first page's setup short", () =>
+    Effect.gen(function*() {
+      const browser = yield* firstPage({ delay: 600 })
+      const { outcome } = yield* launchedWith(browser.transport, "300 millis", "5 seconds")
+      assert.strictEqual(yield* Deferred.await(outcome), "PageReady")
+    }).pipe(Effect.scoped))
+
+  const worker = (options: { readonly unanswered?: string | undefined }) =>
+    scriptedBrowser({
+      results: cdpResults,
+      events: { "Target.setAutoAttach": [attachedTarget("W1", "S1", "service_worker")] },
+      delays: { "Network.enable": 80 },
+      delay: 0,
+      unanswered: options.unanswered
+    })
+
+  it.live("CDP: a launch waits past the command timeout for a service worker it already has", () =>
+    Effect.gen(function*() {
+      const browser = yield* worker({})
+      yield* launchedWith(browser.transport, "5 seconds")
+      assert.include(browser.answered, "Network.enable")
+    }).pipe(Effect.scoped))
+
+  it.live("CDP: a service worker that never answers fails the launch at its deadline", () =>
+    Effect.gen(function*() {
+      const browser = yield* worker({ unanswered: "Network.enable" })
+      const exit = yield* launchedWith(browser.transport, "300 millis").pipe(Effect.exit)
+      const error = Exit.findErrorOption(exit)
+      assert(Option.isSome(error) && Deadline.isTimeout(error.value), inspect(exit))
+    }).pipe(Effect.scoped))
+
+  it.live("CDP: a popup's setup still ends at the command timeout", () =>
+    Effect.gen(function*() {
+      const browser = yield* scriptedBrowser({
+        results: { ...cdpResults, ...pageSetupResults("P1") },
+        delays: { "Page.enable": 80 },
+        delay: 0
+      })
+      const { outcome } = yield* launchedWith(browser.transport, "5 seconds")
+      yield* browser.report(attachedTarget("P1", "S1", "page", "OPENER"))
+      assert.strictEqual(yield* Deferred.await(outcome), "NavigableRemoved")
+    }).pipe(Effect.scoped))
+
+  const newPage = Effect.fnUntraced(function*(
+    options: { readonly unanswered?: string | undefined },
+    deadline: "5 seconds" | "300 millis"
+  ) {
+    const browser = yield* scriptedBrowser({
+      results: { ...cdpResults, ...pageSetupResults("T2"), "Target.createTarget": { targetId: "T2" } },
+      events: { "Target.createTarget": [attachedTarget("T2", "S2", "page")] },
+      delays: { "Page.enable": 80 },
+      delay: 0,
+      unanswered: options.unanswered
+    })
+    const raw = yield* CdpAdapter.connect(browser.transport, { ownership: "attached", sink: () => Effect.void }).pipe(
+      Protocol.withCommandTimeout("20 millis")
+    )
+    const exit = yield* BoundedAdapter.make(raw).createPage(raw.defaultContext).pipe(
+      Operation.named("Browser.newPage"),
+      Deadline.within(deadline),
+      Effect.exit
+    )
+    return { browser, exit }
+  })
+
+  it.live("CDP: newPage waits for a setup reply past the command timeout, until its deadline", () =>
+    Effect.gen(function*() {
+      const { exit } = yield* newPage({}, "5 seconds")
+      assert(Exit.isSuccess(exit), inspect(exit))
+    }).pipe(Effect.scoped))
+
+  it.live("CDP: newPage whose setup is never answered times out and closes the tab", () =>
+    Effect.gen(function*() {
+      const { browser, exit } = yield* newPage({ unanswered: "Page.enable" }, "300 millis")
+      const error = Exit.findErrorOption(exit)
+      assert(Option.isSome(error) && Deadline.isTimeout(error.value), inspect(exit))
+      yield* BrowserClock.live.sleep(100)
+      assert.include(browser.sent, "Target.closeTarget")
+    }).pipe(Effect.scoped))
+})
 
 describe("A launch's handshake", () => {
   const backends = [

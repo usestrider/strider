@@ -5,8 +5,14 @@ import * as Effect from "effect/Effect"
 import * as Fiber from "effect/Fiber"
 import * as Option from "effect/Option"
 import * as Queue from "effect/Queue"
+import * as Stream from "effect/Stream"
 import type * as Adapter from "../src/internal/adapter.ts"
+import * as BrowserClock from "../src/internal/browserClock.ts"
+import * as Operation from "../src/internal/operation.ts"
+import * as ProtocolClient from "../src/internal/protocolClient.ts"
 import * as WebKitAdapter from "../src/internal/webkitAdapter.ts"
+import type * as WebKitAutomation from "../src/internal/webkitAutomation.ts"
+import * as Protocol from "../src/protocol/Protocol.ts"
 import { makeBrowser, type Sent } from "./utils/FakeBrowser.ts"
 
 interface TreeRequest {
@@ -111,6 +117,10 @@ const makeHarness = Effect.fnUntraced(function*(options: {
     sent: Sent,
     reply: (message: object) => Effect.Effect<void>
   ) => Effect.Effect<void> | undefined
+  /** A method the page's target answers 80 ms late. */
+  readonly delayed?: string | undefined
+  /** A launched browser whose Automation session makes the first page, in place of an attached one's. */
+  readonly launched?: boolean | undefined
 } = {}) {
   const browser = yield* makeBrowser
   const initialTree = options.initialTree ?? {
@@ -135,6 +145,13 @@ const makeHarness = Effect.fnUntraced(function*(options: {
     reply: (message: object) => Effect.Effect<void>
   ): Effect.Effect<void> => {
     commands.push({ id: sent.id, targetId, method: sent.method, params: sent.params })
+    if (sent.method === options.delayed) {
+      return BrowserClock.live.sleep(80).pipe(
+        Effect.andThen(reply({ id: sent.id, result: {} })),
+        Effect.forkDetach,
+        Effect.asVoid
+      )
+    }
     switch (sent.method) {
       case "Worker.sendMessageToWorker": {
         const inner = JSON.parse(sent.params!.message as string) as Sent
@@ -222,21 +239,59 @@ const makeHarness = Effect.fnUntraced(function*(options: {
     for (const fact of yield* Queue.clear(facts)) seen.push(fact)
   })
 
-  const connection = yield* WebKitAdapter.connect(browser.transport, {
-    ownership: "attached",
-    sink: (fact) => Queue.offer(facts, fact).pipe(Effect.asVoid)
-  })
-
-  yield* browser.receive({
+  const report = browser.receive({
     method: "Envelope.pageProxyCreated",
     params: { browserContextId: "default", pageProxyId: "5" }
-  })
-  yield* browser.receive({
+  }).pipe(Effect.andThen(browser.receive({
     pageProxyId: "5",
     method: "Target.targetCreated",
     params: { targetInfo: { targetId: "t1", type: "page" } }
+  })))
+  const process = {
+    browserName: "MiniBrowser",
+    browserVersion: "1.0",
+    key: "default",
+    classifyDisconnect: Effect.never,
+    contextEnd: () => undefined,
+    automation: {
+      subscribe: () => Effect.succeed(Stream.never),
+      send: (command: { readonly method: string }) =>
+        command.method === "Automation.createBrowsingContext"
+          ? Effect.as(report, { handle: "h1" })
+          : command.method === "Automation.waitForNavigationToComplete"
+          ? Effect.succeed({})
+          : Effect.succeed({})
+    }
+  }
+  const connection = yield* WebKitAdapter.connect(browser.transport, {
+    ownership: "attached",
+    ...(options.launched === true
+      ? { automation: { first: process, process: () => process } as unknown as WebKitAutomation.Group }
+      : {}),
+    sink: (fact) => Queue.offer(facts, fact).pipe(Effect.asVoid)
   })
-  const ready = yield* until("PageReady")
+
+  if (options.launched === true) {
+    yield* connection.createPage(connection.defaultContext).pipe(
+      Operation.named("UserContext.newPage"),
+      Effect.provideService(
+        ProtocolClient.CommandDeadline,
+        Option.some(yield* BrowserClock.after(5000))
+      ),
+      Effect.forkScoped
+    )
+  } else {
+    yield* report
+  }
+  let ready: Extract<Adapter.Fact, { _tag: "PageReady" }> | undefined
+  while (ready === undefined) {
+    const next = yield* Queue.take(facts).pipe(BrowserClock.timeoutOn(BrowserClock.live, 2000))
+    assert(Option.isSome(next), "the new page was never ready")
+    const fact = next.value
+    seen.push(fact)
+    assert.notStrictEqual(fact._tag, "NavigableRemoved", "the new page was removed")
+    if (fact._tag === "PageReady") ready = fact
+  }
   yield* drainFacts
   seen.length = 0
 
@@ -254,6 +309,14 @@ const makeHarness = Effect.fnUntraced(function*(options: {
     drainFacts,
     resetSeenTargets: (targetId: string) => seenTargets.delete(targetId)
   }
+})
+
+describe("A new stock WebKit page's setup", () => {
+  it.live("waits for a reply past the command timeout, until newPage's deadline", () =>
+    Effect.gen(function*() {
+      const h = yield* makeHarness({ launched: true, delayed: "Page.enable" })
+      assert.isDefined(h.pageId)
+    }).pipe(Protocol.withCommandTimeout("20 millis"), Effect.scoped))
 })
 
 describe("WebKit per-target frame discovery", () => {
