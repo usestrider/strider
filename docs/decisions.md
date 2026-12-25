@@ -375,7 +375,8 @@ finalizers, those of its settings, its removal, its certificate proxy, and its d
 which one finalizer of the creator's scope closes. Handing on the wait hands on that whole close, so the folder and
 proxy still go only after the context's own removal has ended or used up its wait. The finalizer is added once the
 browser has made the context, so what a program adds to the scope while the context is being made, such as a page of
-another context or a finalizer of its own, is released before the context is removed.
+another context or a finalizer of its own, is released after the context is removed, since the context may still use
+it.
 
 - **Why.** A browser stopped with its connection open made a scope's close wait a whole budget for each page, and two
   for each context, each finding out again. A healthy page or context after a hung one is still waited for, and the

@@ -29,7 +29,7 @@
  * download folder, which go after the removal. They are added to a scope of the context's own (`holdContext`), which
  * one finalizer of the creator's scope closes, so they keep their order and their waits however the wait for the whole
  * is handed on. That finalizer is added when the browser has made the context, not when setup starts, so what the
- * program adds to the creator's scope while the context is being made is released before the context is removed. The
+ * program adds to the creator's scope while the context is being made is released after the context is removed. The
  * removal, or the close of a page it left open, says when it has given up.
  */
 import * as Deferred from "effect/Deferred"
