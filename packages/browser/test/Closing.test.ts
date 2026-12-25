@@ -389,6 +389,50 @@ describe("A scope with several pages, closing", () => {
 describe("A scope with several contexts, closing", () => {
   const silent = () => ({ removeUserContext: () => Effect.never, closePage: () => Effect.never })
 
+  it.effect("removes a context before a page and finalizer added while the browser was still creating it", () => {
+    const steps: Array<string> = []
+    const creating = Deferred.makeUnsafe<void>()
+    const reply = Deferred.makeUnsafe<void>()
+    let first = true
+    return Effect.gen(function*() {
+      const browser = yield* Browser.Browser
+      const kept = yield* browser.newContext()
+      const scope = yield* Scope.make()
+      const opening = yield* browser.newContext().pipe(Scope.provide(scope), Effect.forkChild)
+      yield* Deferred.await(creating)
+      yield* Scope.addFinalizer(scope, Effect.sync(() => void steps.push("finalizer")))
+      yield* kept.newPage.pipe(Scope.provide(scope))
+      yield* Deferred.succeed(reply, undefined)
+      const context = yield* Fiber.join(opening)
+      yield* Scope.close(scope, Exit.void)
+      assert.deepStrictEqual([...steps], [`remove ${context.id}`, "page", "finalizer"])
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(layer((fake) => ({
+        closePage: (id, options) =>
+          Effect.suspend(() => {
+            steps.push("page")
+            return fake.closePage(id, options)
+          }),
+        createUserContext: (options) => {
+          if (first) {
+            first = false
+            return fake.createUserContext(options)
+          }
+          return Deferred.succeed(creating, undefined).pipe(
+            Effect.andThen(Deferred.await(reply)),
+            Effect.andThen(fake.createUserContext(options))
+          )
+        },
+        removeUserContext: (id) =>
+          Effect.suspend(() => {
+            steps.push(`remove ${id}`)
+            return fake.removeUserContext(id)
+          })
+      })))
+    )
+  })
+
   /** A file system whose temporary folders are `/downloads/0` and on, each deleted by `deleted`. */
   const folders = (deleted: (folder: string) => Effect.Effect<void>) => {
     let made = 0
