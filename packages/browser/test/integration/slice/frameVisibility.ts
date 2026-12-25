@@ -12,6 +12,7 @@ import * as BrowserClock from "../../../src/internal/browserClock.ts"
 import * as Engine from "../../../src/internal/engine.ts"
 import { LocatorImpl } from "../../../src/internal/locator.ts"
 import { site } from "../adapter/harness.ts"
+import { focusesInInertFrame } from "./capabilities.ts"
 import type * as SharedContext from "./sharedContext.ts"
 import { newPage } from "./sharedContext.ts"
 
@@ -29,7 +30,10 @@ const fixtureUrl = (origin: string, html: string) => `${origin}/fixture?html=${e
 const counter = (label: string) =>
   `<h1>${label}</h1><button onclick="count.textContent = String(Number(count.textContent) + 1)">Add</button><span id="count">0</span>`
 
-export const frameVisibility = <R>(it: ReturnType<typeof SharedContext.guard<R>>) => {
+export const frameVisibility = <R>(
+  backend: keyof typeof focusesInInertFrame,
+  it: ReturnType<typeof SharedContext.guard<R>>
+) => {
   it.effect("treats a hidden iframe's content as hidden, cross-site too, unless the iframe is visible again", () =>
     Effect.gen(function*() {
       const { crossSite, origin } = yield* site
@@ -686,6 +690,26 @@ export const frameVisibility = <R>(it: ReturnType<typeof SharedContext.guard<R>>
         assert.strictEqual(reason._tag, "Inert", `${name}: ${JSON.stringify(reason)}`)
         assert.include(reason.by, by, name)
         assert.strictEqual(yield* input.readValue, "", name)
+      }
+    }).pipe(Effect.scoped))
+
+  it.effect("leaves focus to the browser for a fill with notInert off inside an inert iframe", () =>
+    Effect.gen(function*() {
+      const { origin } = yield* site
+      const page = yield* newPage
+      yield* page.goto(fixtureUrl(origin, `<iframe inert src="${fixtureUrl(origin, "<input>")}"></iframe>`), {
+        waitUntil: "load"
+      })
+      const input = page.frame(page.locator("iframe")).locator("input")
+      const fill = input.fill("typed", { checks: { notInert: false } }).pipe(Deadline.within("2 seconds"))
+      if (focusesInInertFrame[backend]) {
+        yield* fill
+        assert.strictEqual(yield* input.readValue, "typed")
+      } else {
+        const error = yield* Effect.flip(fill)
+        assert(Locator.isLocatorError(error) && error.reason._tag === "WrongElement", String(error))
+        assert.include(error.message, "the focus on the element")
+        assert.strictEqual(yield* input.readValue, "")
       }
     }).pipe(Effect.scoped))
 
