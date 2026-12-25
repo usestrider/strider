@@ -5277,6 +5277,38 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         island.append(document.getElementById("target"))
         outer.append(island)
         document.body.prepend(outer)`
+
+      it.effect(
+        "rejects a design-mode clear when Delete leaves an editable island and the body cancels its own input",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { page, target } = yield* designModePage(`
+              ${inIsland}
+              const other = document.createElement("p")
+              other.id = "other"
+              other.textContent = "other"
+              document.body.append(other)
+              document.addEventListener("keydown", () => {
+                document.body.focus()
+                getSelection().selectAllChildren(other)
+              }, true)
+              window.addEventListener("beforeinput", event => {
+                if (event.target !== document.body || getSelection().toString() !== "other") return
+                event.preventDefault()
+                document.body.dataset.canceled = "yes"
+              }, true)
+            `)
+            const result = yield* target.clear().pipe(Effect.result)
+            assert.strictEqual(yield* page.evaluateInMainWorld(() => document.body.dataset.canceled), "yes")
+            assert.strictEqual(yield* target.readText, "old")
+            assert.strictEqual(yield* page.locator("#other").readText, "other")
+            assert(result._tag === "Failure", String(result))
+            assert(Locator.isLocatorError(result.failure) && result.failure.reason._tag === "BackendFailure")
+            assert.strictEqual(result.failure.reason.kind, "Rejected")
+          })),
+        timeout
+      )
+
       // Renders again on the Delete key, without canceling it, so another body receives the input that follows
       // A window capture listener runs before the guard, a document capture listener after it.
       const newBodyOnKeydown = (on: "window" | "document") =>
