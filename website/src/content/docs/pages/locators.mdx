@@ -53,9 +53,10 @@ and an `input` keeps that order even with `role="textbox"`. An empty label count
 name from either placeholder; `getByPlaceholder` still finds it by its `placeholder`. A table with an empty `<caption>`
 is named by its `title`, never its `summary`. A rich text editor, an element other than an `input` or `textarea` with a
 `textbox` or `searchbox` role or its own valid `contenteditable` attribute (`""`, `true`, or `plaintext-only`), is named
-by its `aria-placeholder` before its text and its `title`, as Chromium names it. Strider also gives roles to a few
-elements HTML-AAM leaves without one: an `svg` is an `img`, a `file` input is a `button`, and date and time inputs are a
-`textbox`.
+by its `aria-labelledby`, `aria-label`, or `<label>`, then by its `aria-placeholder`, which comes before any other
+native name, such as a figure's caption, and before its text and its `title`, as Chromium names it. Strider also gives
+roles to a few elements HTML-AAM leaves without one: an `svg` is an `img`, a `file` input is a `button`, and date and
+time inputs are a `textbox`.
 
 When `content-visibility: hidden` applies to a button, `getByRole("button")` can still find it. Its skipped text
 and pseudo-elements are omitted from its accessible name unless the query sets `includeHidden` or the name

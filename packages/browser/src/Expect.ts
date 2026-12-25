@@ -549,10 +549,11 @@ export interface TextOptions {
  * otherwise strings are case-sensitive and regular expressions keep their flags. Hidden elements have an empty
  * name; hidden labels can name a visible element. Roles that prohibit naming, such as paragraph, code, and an
  * explicit `role="generic"`, have an empty name, except an element made editable by its own `contenteditable`
- * attribute, which is named by its `aria-placeholder` and nothing else; their content can still contribute to
- * another element's name. A plain element whose `generic` role is implicit, such as a `div`, a `span`, or an `a`
- * without `href`, takes its `aria-label`, `aria-labelledby`, or `title`. An explicit nameable role can override
- * the implicit role. Missing or multiple matches keep retrying and fail with their match count.
+ * attribute that has a non-empty `aria-placeholder`, which is named by its `aria-labelledby`, `aria-label`, or
+ * `<label>`, or else by the hint; their content can still contribute to another element's name. A plain element
+ * whose `generic` role is implicit, such as a `div`, a `span`, or an `a` without `href`, takes its `aria-label`,
+ * `aria-labelledby`, or `title`. An explicit nameable role can override the implicit role. Missing or multiple
+ * matches keep retrying and fail with their match count.
  *
  * **Example** (Checking a save button's accessible name)
  *
