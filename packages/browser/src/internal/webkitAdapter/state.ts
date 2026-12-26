@@ -33,6 +33,7 @@ import type * as ProtocolClient from "../protocolClient.ts"
 import type * as RequestSizes from "../requestSizes.ts"
 import type * as RequestTiming from "../requestTiming.ts"
 import * as Retired from "../retired.ts"
+import * as SetupWait from "../setupWait.ts"
 import type * as WebKitAutomation from "../webkitAutomation.ts"
 import * as WebKitWire from "../webkitWire.ts"
 
@@ -58,6 +59,11 @@ export interface PageEntry {
   /** Document body reads still using this page’s resources, independent of the bounded request history. */
   readonly retaining: Set<RequestEntry>
   readonly popup: boolean
+  /**
+   * Set once the page is matched to a window Strider asked for. Unlike `popup`, which can be wrong, it's never set on
+   * a page another page opened.
+   */
+  openedByStrider?: boolean | undefined
   readonly ready: Deferred.Deferred<void, Adapter.AdapterError>
   /** The committed target, and the one a cross-site navigation is loading in. */
   target: TargetEntry | undefined
@@ -76,6 +82,11 @@ export interface PageEntry {
    * failure of it kept in `focusFailure`; operations on the page wait for it. The page's ending settles it too.
    */
   initialization?: Deferred.Deferred<void> | undefined
+  /**
+   * Until when its setup waits for replies, as `SetupWait` says: what makes the page ready, then the pairing and the
+   * setup that follows it. A target that arrives once the page is ready waits `Protocol.CommandTimeout` alone.
+   */
+  readonly setupUntil?: SetupWait.Until | undefined
   /**
    * Done once the setup that follows the page's pairing with its Automation handle (its declared viewport and
    * focus, and a watch for its dialogs) has run, failing with the page's end where it was cut short. Unset until
@@ -123,6 +134,11 @@ export interface FrameDiscovery {
   readonly done: Deferred.Deferred<void>
 }
 
+export interface Intercepted {
+  readonly url: string
+  readonly stage: "request" | "response"
+}
+
 export interface TargetEntry {
   event: Event
   readonly targetId: string
@@ -134,13 +150,22 @@ export interface TargetEntry {
   transferred?: TransferredLoad | undefined
   /** The main frame's key in this target's process (`frameKey`). */
   mainFrameId: string | undefined
-  /** The intercepts last applied, so that a change is applied once. */
-  intercepts: ReadonlyArray<{ readonly url: string; readonly stage: "request" | "response" }>
+  /**
+   * The patterns the target has been sent, and whether it has been told to intercept, whether or not it has answered:
+   * it carries a command out even where its sender stopped waiting. A refusal leaves the record as it is: WebKit refuses
+   * these commands only where it's already as they ask, as with a second enable or a missing pattern.
+   */
+  readonly intercepts: Map<string, Intercepted>
+  interceptionEnabled: boolean
   /** The last message, which a repeat count update repeats. */
   lastConsole: Console.ConsoleMessage | undefined
   ended: boolean
   /** Held from reading the bootstrap script's bundle through sending it. */
   bootstrapLock?: Semaphore.Semaphore | undefined
+  /** Held from comparing the intercepts wanted with those sent through writing the difference. */
+  interceptLock?: Semaphore.Semaphore | undefined
+  /** Identifies the reconciliation that wrote the last removal of a pattern. */
+  lastRemoval?: object | undefined
   /** Monotonic generation invalidating in-flight `Page.getResourceTree` discovery runs. */
   discoveryGeneration: number
   /** Active per-target frame discovery holding events until unknown frames resolve. */
@@ -387,6 +412,10 @@ export interface State extends Kit.Ending {
   readonly options: Adapter.ConnectOptions
   readonly ids: Kit.Ids
   readonly buffer: Kit.FactBuffer
+  /** Whether a page is closing, as the model says (`AdapterConnection.closingPages`). */
+  pageClosing?: ((page: L1Target.NavigableId) => boolean) | undefined
+  /** The connection's scope, which runs what a closing page's release leaves waiting. */
+  readonly cleanupScope: Scope.Scope
   readonly control: ProtocolClient.FoldControl
   /** The browser's session, once the client is made: the fold never needs it. */
   readonly root: () => ProtocolClient.Session
@@ -440,6 +469,8 @@ export interface State extends Kit.Ending {
   readonly automation: WebKitAutomation.Group | undefined
   /** Launched stock WebKit's pages being made, by context, so the page announced next in it is the one made. */
   readonly creating: Map<string, number>
+  /** Who waits for new pages, which their setup waits for. */
+  readonly setupWait: SetupWait.SetupWait
   /** Each page's Automation handle, once confirmed by a window mark, and the handles already paired. */
   readonly pageHandles: Map<PageEntry, Automation.BrowsingContextHandle>
   readonly pairedHandles: Set<string>
@@ -471,6 +502,7 @@ export const make = (options: {
   readonly handlers: Kit.Handlers<Event>
   readonly ids: Kit.Ids
   readonly buffer: Kit.FactBuffer
+  readonly cleanupScope: Scope.Scope
   readonly control: ProtocolClient.FoldControl
   readonly root: () => ProtocolClient.Session
   readonly capabilities: SubscriptionRef.SubscriptionRef<Browser.CapabilitySet>
@@ -487,6 +519,7 @@ export const make = (options: {
     options: options.connect,
     ids: options.ids,
     buffer: options.buffer,
+    cleanupScope: options.cleanupScope,
     control: options.control,
     root: options.root,
     capabilities: options.capabilities,
@@ -532,6 +565,7 @@ export const make = (options: {
     attachedAtConnect: true,
     automation: options.automation,
     creating: new Map(),
+    setupWait: SetupWait.make(),
     pageHandles: new Map(),
     pairedHandles: new Set(),
     pairing: options.pairing,

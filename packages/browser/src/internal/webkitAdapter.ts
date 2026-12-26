@@ -145,6 +145,7 @@ export const connect = Effect.fnUntraced(
       { capacity: Evaluation.madeCapacity, timeToLive: Evaluation.keepMade }
     )
     const pairing = yield* Semaphore.make(1)
+    const cleanupScope = yield* Effect.scope
     const first = options.automation?.first
     let connected = false
     const client = yield* ProtocolClient.make(transport, WebKitWire.wire, {
@@ -158,6 +159,7 @@ export const connect = Effect.fnUntraced(
           connect: options,
           ids: Kit.makeIds(),
           buffer,
+          cleanupScope,
           control,
           root: () => root,
           capabilities,
@@ -176,9 +178,13 @@ export const connect = Effect.fnUntraced(
       Protocol.on(root),
       Effect.catch((error) => Launch.handshakeFailed(error))
     )
-    yield* (options.ownership === "launched" ? Launch.byCommandDeadline(enabling) : enabling)
+    const connecting = options.ownership === "launched"
+      ? Launch.byCommandDeadline(state.setupWait.connecting.pipe(Effect.andThen(enabling)))
+      : enabling
+    yield* connecting
     yield* root.drainObserved
     state.attachedAtConnect = false
+    state.setupWait.connected()
     connected = true
 
     const attached = {
@@ -216,6 +222,9 @@ export const connect = Effect.fnUntraced(
       textInsertion: "native",
       dispatchInput: refuse("input.native", "stock WebKit's inspector protocol has no Input domain"),
       resolve: (obligation, decision) => Obligations.resolve(state, obligation, decision),
+      closingPages: (closing) => {
+        state.pageClosing = closing
+      },
       declare: (scope, declaration) => Declare.declare(state, scope, declaration),
       screenshot: (page, options) => Capture.screenshot(state, page, options),
       pdf: refuse("pdf", "WebKit has no print-to-PDF"),

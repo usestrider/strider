@@ -36,6 +36,7 @@ import * as Protocol from "../../protocol/Protocol.ts"
 import * as L1Target from "../../Target.ts"
 import * as Kit from "../adapterKit.ts"
 import type * as ProtocolClient from "../protocolClient.ts"
+import * as SetupWait from "../setupWait.ts"
 import * as Urls from "../urls.ts"
 import * as WorldNames from "../worldNames.ts"
 import {
@@ -223,9 +224,16 @@ const attached = (
           : { _tag: "Opened", opener: openerId },
         url: Urls.reported(info.url)
       })
+      const until = state.attachedAtConnect
+        ? state.setupWait.atLaunch()
+        : info.openerId === undefined
+        ? state.setupWait.asked(context.id)
+        : Option.none()
       state.control.sync(
         session,
-        context.gate(state, target, page, params.waitingForDebugger, state.attachedAtConnect),
+        SetupWait.syncUntil(until)(
+          context.gate(state, target, page, params.waitingForDebugger, state.attachedAtConnect)
+        ),
         params.waitingForDebugger ? initialProgressOrCrash : dialogsOrCrash
       )
       return
@@ -248,7 +256,12 @@ const attached = (
         frame.owner = target
         handOver(state, frame)
       }
-      state.control.sync(session, gate(state, target, target.page, params.waitingForDebugger, false), crash)
+      const until = state.attachedAtConnect ? state.setupWait.atLaunch() : Option.none()
+      state.control.sync(
+        session,
+        SetupWait.syncUntil(until)(gate(state, target, target.page, params.waitingForDebugger, false)),
+        crash
+      )
       return
     }
     case "worker":
@@ -347,7 +360,7 @@ const attached = (
       if (state.attachedAtConnect && kind !== "worker") {
         // A connect-time service or shared worker is listed once its sync is done, so `connect` waits for it
         state.connectWorkers.push(session)
-        state.control.sync(session, gateEffect)
+        state.control.sync(session, SetupWait.syncUntil(state.setupWait.atLaunch())(gateEffect))
       } else {
         // Worker gates take no snapshot (`through: 0, apply: Effect.void`), so dedicated workers and post-connect
         // service/shared workers unhold their session immediately and run the gate in `Synced.after`. Holding the

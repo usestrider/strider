@@ -162,7 +162,7 @@ export const capabilities = (
       ]),
       entry("console.frame", "partial", [
         "a frame's messages name no frame while it has a dedicated worker running, since Firefox sends the worker's " +
-        "messages as its owner's"
+        "messages as its owner's; nor do a replaced document's late messages if it had one"
       ]),
       entry("requests.cause", "partial", [
         "every request's cause is `Other`, since Firefox reports every request's initiator as `other`"
@@ -541,6 +541,7 @@ export const connect = Effect.fnUntraced(
     // The launched browser to signal, where its profile goes with it
     const discarded = options.temporaryProfile === true ? launched : undefined
     const handshake = Effect.gen(function*() {
+      if (options.ownership === "launched") yield* state.setupWait.connecting
       let product = "WebDriver BiDi"
       let version = ""
       if ((options.session ?? "new") === "new") {
@@ -630,6 +631,7 @@ export const connect = Effect.fnUntraced(
       ? handshake
       : Launch.duringHandshake(options.launched, "The browser exited during the WebDriver BiDi handshake", handshake)
     const info = yield* (options.ownership === "launched" ? Launch.byCommandDeadline(connecting) : connecting)
+    state.setupWait.connected()
     connected = true
     const capabilitySet = yield* SubscriptionRef.make(
       capabilities(info, options.ownership, { scripts: state.systemAccess, downloads: state.downloadAccess })

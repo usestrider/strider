@@ -30,6 +30,7 @@ import * as Declarations from "../declarations.ts"
 import type * as ProtocolClient from "../protocolClient.ts"
 import type * as RequestSizes from "../requestSizes.ts"
 import * as Retired from "../retired.ts"
+import * as SetupWait from "../setupWait.ts"
 import * as WorldNames from "../worldNames.ts"
 import * as Carry from "./carry.ts"
 import type * as Input from "./input.ts"
@@ -190,6 +191,8 @@ export interface DisplacedRealm {
   readonly ids: Set<L1Target.RealmId>
   readonly document: DocumentEntry
   readonly origin: string
+  /** Whether its window, before or since its displacement, has been named as a dedicated worker's owner. */
+  hadWorker: boolean
   /** Whether the displaced realm was its document's main-world realm. */
   readonly main: boolean
   /** The dedicated workers it owned that haven't ended. */
@@ -255,6 +258,10 @@ export interface RealmEntry extends Kit.RealmNode {
   displacedOwner?: DisplacedRealm | undefined
   /** The dedicated workers it owns that haven't ended. */
   readonly workers: Set<RealmEntry>
+  /** Whether it, or an earlier realm id of its window, has been named as a dedicated worker's owner. */
+  hadWorker?: boolean | undefined
+  /** Whether a commit replaced its document: it stays until Firefox ends it, but takes no more workers. */
+  replaced?: boolean | undefined
   /**
    * Per-held-fact regain metadata recorded while this realm is pending, applied only when `regainWindow` or
    * `reclaimPendingSandboxes` adopts it into the current document (never on a new document `commit`), and cleared on
@@ -670,6 +677,8 @@ export interface State extends Kit.Ending {
   >
   /** Contexts reported now existed before the connection: they are adopted. */
   adopting: boolean
+  /** Who waits for new pages, which their setup waits for. */
+  readonly setupWait: SetupWait.SetupWait
   /** Firefox's privileged channel, found at connect when the launch named `allowSystemAccess`. */
   systemAccess: SystemAccess.Status
   /** Firefox's privileged channel for canceling downloads, checked apart from the scripts switch's. */
@@ -777,6 +786,7 @@ export const make = (options: {
     preloads: [],
     unconfirmedPreloads: [],
     adopting: true,
+    setupWait: SetupWait.make(),
     systemAccess: SystemAccess.notAllowed,
     downloadAccess: SystemAccess.notAllowed,
     cache: { bypass: false, pages: new Map(), reloads: new Map(), ended: 0, restored: 0, lock: Semaphore.makeUnsafe(1) }

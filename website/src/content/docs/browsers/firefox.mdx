@@ -252,7 +252,8 @@ its [`UncaughtException`](/docs/events/console#where-a-message-came-from)'s `loc
 
 **A frame with a worker running names no frame on its messages.** Firefox sends a dedicated worker's console
 messages as its owner frame's, so while a frame has one running, a message from either has
-[`frame`](/docs/events/console#where-a-message-came-from) `none`. The capability `console.frame` is `partial` here.
+[`frame`](/docs/events/console#where-a-message-came-from) `none`, as do a replaced document's late messages if it
+had a worker. The capability `console.frame` is `partial` here.
 
 **Stack frames have no script id,** since Firefox sends none, so a console message's or an exception's frames and
 location have `scriptId` `none`. The capability `console.scriptIds` is `unsupported` here.

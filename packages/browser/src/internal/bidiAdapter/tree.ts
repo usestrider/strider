@@ -17,6 +17,7 @@ import type * as PageNavigation from "../../PageNavigation.ts"
 import * as L1Target from "../../Target.ts"
 import type * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
+import * as SetupWait from "../setupWait.ts"
 import * as Urls from "../urls.ts"
 import * as WorldNames from "../worldNames.ts"
 import * as Carry from "./carry.ts"
@@ -204,7 +205,8 @@ export const displaceRealm = (state: State, realm: RealmEntry): boolean => {
     document,
     origin: realm.origin,
     main,
-    workers
+    workers,
+    hadWorker: realm.hadWorker === true
   }
   for (const worker of workers) {
     worker.owner = undefined
@@ -222,7 +224,8 @@ export const displaceRealm = (state: State, realm: RealmEntry): boolean => {
  * Removes a realm; one still pending, created and destroyed before its document committed, is never reported. The
  * dedicated workers it started, and theirs, end first, for its reason: they can't outlive it, and Firefox can send no
  * `script.realmDestroyed` for one, as when a cross-site frame is removed, or its page goes to another site while the
- * worker's script loads. One sent later finds no realm.
+ * worker's script loads. One sent later finds no realm. A commit that replaces a window's document ends its workers
+ * sooner, without removing the window's realm (`replaceDocument`).
  */
 export const removeRealm = (state: State, realm: RealmEntry, reason: L1Target.CloseReason): void => {
   let removed = false
@@ -482,6 +485,47 @@ export const removeNavigable = (
 
 // ── Documents and navigations ─────────────────────────────────────────────────────────────────────────────
 
+/**
+ * Ends what can't outlive the document a commit replaces, before the commit is reported, and returns the realms of
+ * it that carry over to the next one. Firefox reports the end of an old window, its workers, and its frames after
+ * the commit, or not at all. Every realm that doesn't carry over loses its dedicated workers, and theirs, but stays
+ * until Firefox ends it, since its `pagehide` listeners can still log. Unless the main realm carries over, the
+ * document's child frames end too. When it does, as the initial `about:blank`'s can, nothing proves the document was
+ * replaced, so its frames wait for their own `browsingContext.contextDestroyed`.
+ */
+const replaceDocument = (
+  state: State,
+  navigable: NavigableEntry,
+  old: DocumentEntry,
+  eligible: (realm: RealmEntry) => boolean,
+  evidence: string
+): ReadonlyArray<RealmEntry> => {
+  const displacedMain = old.displacedMain || Array.from(old.displaced).some((displaced) => displaced.main)
+  // Pending realms eligible for this commit or a displaced main realm prove replacement: old realms may remain
+  // live until after commit. Without replacement evidence Firefox can reuse the initial about:blank's realms
+  // (probe 2).
+  const replacement = navigable.pendingRealms.some(eligible) || displacedMain
+  const carried: Array<RealmEntry> = []
+  for (const realm of old.realms) {
+    for (const id of realm.aliasIds) {
+      if (state.regainedIds.get(id) === realm) state.regainedIds.delete(id)
+    }
+    realm.aliasIds.clear()
+    if (!replacement && eligible(realm)) carried.push(realm)
+    else {
+      realm.replaced = true
+      for (const worker of Array.from(realm.workers)) removeRealm(state, worker, new L1Target.RealmDestroyed({}))
+    }
+  }
+  endDocumentDisplaced(state, old, new L1Target.RealmDestroyed({}))
+  if (!carried.some((realm) => realm.world._tag === "Main")) {
+    for (const child of Array.from(navigable.children)) {
+      removeNavigable(state, child, new L1Target.FrameDetached({}), evidence)
+    }
+  }
+  return carried
+}
+
 export const commit = (
   state: State,
   navigable: NavigableEntry,
@@ -495,6 +539,9 @@ export const commit = (
   navigable.restorationAmbiguous = false
   navigable.navigationAmbiguous = false
   const old = navigable.document
+  const eligible = (realm: RealmEntry) =>
+    !realm.ended && (origin === "null" || realm.origin === "null" || realm.origin === origin)
+  const carried = old === undefined ? [] : replaceDocument(state, navigable, old, eligible, evidence)
   const document: DocumentEntry = {
     id: state.ids.document(),
     navigable,
@@ -523,25 +570,12 @@ export const commit = (
     replaced: Option.fromUndefinedOr(old?.id),
     evidence
   })
-  const eligible = (realm: RealmEntry) =>
-    !realm.ended && (origin === "null" || realm.origin === "null" || realm.origin === origin)
   if (old !== undefined) {
     old.emittedLogs.console.clear()
     old.emittedLogs.javascript.clear()
     state.documents.delete(old.id)
     navigable.past.set(old.url, old.id)
-    const displacedMain = old.displacedMain || Array.from(old.displaced).some((displaced) => displaced.main)
-    endDocumentDisplaced(state, old, new L1Target.RealmDestroyed({}))
-    // Pending realms eligible for this commit or a displaced main realm prove replacement: old realms may remain
-    // live until after commit. Without replacement evidence Firefox can reuse the initial about:blank's realms
-    // (probe 2).
-    const replacement = navigable.pendingRealms.some(eligible) || displacedMain
-    for (const realm of old.realms) {
-      for (const id of realm.aliasIds) {
-        if (state.regainedIds.get(id) === realm) state.regainedIds.delete(id)
-      }
-      realm.aliasIds.clear()
-      if (realm.ended || replacement || !eligible(realm)) continue
+    for (const realm of carried) {
       document.realms.add(realm)
       if (realm.world._tag === "Main") document.hadMainRealm = true
       state.buffer.emit({ _tag: "RealmDocumentAdded", realm: realm.id, document: document.id })
@@ -693,6 +727,7 @@ export const regainWindow = (state: State, navigable: NavigableEntry): boolean =
       main.workers.add(worker)
     }
     old.workers.clear()
+    if (old.hadWorker) main.hadWorker = true
     if (old !== main) old.regainedBy = main
     removeRealm(state, old, new L1Target.RealmDestroyed({}))
     for (const alias of aliases) recordAlias(alias)
@@ -709,6 +744,7 @@ export const regainWindow = (state: State, navigable: NavigableEntry): boolean =
       main.workers.add(worker)
     }
     displaced.workers.clear()
+    if (displaced.hadWorker) main.hadWorker = true
     for (const bidi of displaced.bidis) recordAlias(bidi)
     for (const id of displaced.ids) recordRegainedId(id)
   }
@@ -975,17 +1011,25 @@ export const addNavigable = (state: State, info: {
     undefined,
     "bidi:browsingContext.contextCreated"
   )
-  state.buffer.later(askReadiness(state, document))
+  state.buffer.later(
+    askReadiness(state, document).pipe(SetupWait.waitingUntil(setupUntil(state, document.navigable)))
+  )
   // BiDi scopes declarations natively, so a new page is ready as it appears, but for Firefox's scripts-off
   // switch, which an observer sets outside BiDi: it is held, published and returned once the switch is confirmed off
   if (parent === undefined) {
     if (confirming) {
       navigable.confirmation = Deferred.makeUnsafe<void>()
-      state.buffer.later(SystemAccess.confirmNewPage(state, navigable))
+      state.buffer.later(
+        SystemAccess.confirmNewPage(state, navigable).pipe(SetupWait.waitingUntil(setupUntil(state, navigable)))
+      )
     } else state.buffer.emit({ _tag: "PageReady", page: navigable.id })
   }
   return navigable
 }
+
+/** Until when the setup of a new page, or of one the launched browser had, waits for its replies. */
+const setupUntil = (state: State, navigable: NavigableEntry) =>
+  Option.orElse(state.setupWait.atLaunch(), () => state.setupWait.asked(navigable.context.id))
 
 /**
  * Asks a context's first document how far it has loaded. Firefox sends no navigation or load events for a

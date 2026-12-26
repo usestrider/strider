@@ -1,9 +1,10 @@
 import { assert, describe, it } from "@effect/vitest"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
-import type * as Exit from "effect/Exit"
+import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as Option from "effect/Option"
+import * as Scope from "effect/Scope"
 import * as Semaphore from "effect/Semaphore"
 import * as Stream from "effect/Stream"
 import * as SubscriptionRef from "effect/SubscriptionRef"
@@ -16,6 +17,7 @@ import * as BrowserClock from "../src/internal/browserClock.ts"
 import * as Declarations from "../src/internal/declarations.ts"
 import * as Operation from "../src/internal/operation.ts"
 import * as ProtocolClient from "../src/internal/protocolClient.ts"
+import * as SetupWait from "../src/internal/setupWait.ts"
 import * as WebKitAdapter from "../src/internal/webkitAdapter.ts"
 import * as Focus from "../src/internal/webkitAdapter/automation.ts"
 import { declare } from "../src/internal/webkitAdapter/declare.ts"
@@ -45,12 +47,14 @@ const fixture = Effect.fnUntraced(function*(
   const process = { automation: { send } } as unknown as WebKitAutomation.Process
   const state = {
     ids,
+    cleanupScope: Effect.runSync(Scope.make()),
     registry,
     contexts: new Map([[context.id, context]]),
     pages: new Map([[first.id, first], [second.id, second]]),
     pageHandles: new Map([[first, handles[0]!], [second, handles[1]!]]),
     errorPageFor: new Map(),
     pairing: yield* Semaphore.make(1),
+    setupWait: SetupWait.make(),
     focusPermit: yield* Semaphore.make(1),
     capabilities: yield* SubscriptionRef.make({ entries: [{ name: "emulation.focus", status: "supported" }] }),
     automation: { process: () => process }
@@ -72,7 +76,7 @@ const popupFixture = Effect.fnUntraced(function*(
   const target = {
     page: popup,
     ended: false,
-    intercepts: [],
+    intercepts: new Map(),
     session: {
       key: "popup",
       send: () => Effect.succeed({ result: { value: 1 } }),
@@ -149,23 +153,42 @@ const creationFixture = Effect.fnUntraced(function*(
 // A created page whose handle the creation has yet to pair, in a context that emulates focus or keeps the system's.
 // With `another`, the first page is another creation's in the same context, which this one's search comes to first.
 const unpairedCreationFixture = Effect.fnUntraced(function*(
-  { another = false, emulated = true }: { readonly another?: boolean; readonly emulated?: boolean } = {}
+  { another = false, emulated = true, gate, overlapping = false }: {
+    readonly another?: boolean
+    readonly emulated?: boolean
+    /** Two creations in turn make the two pages, and the first's never finishes its setup, unless `gate` is given. */
+    readonly overlapping?: boolean
+    /** Holds an Automation command, named with its window's handle, until the effect ends. */
+    readonly gate?: (command: string) => Effect.Effect<void>
+  } = {}
 ) {
+  const unfinished = yield* Deferred.make<void, Adapter.AdapterError>()
+  let made = 0
   const sent: Array<string> = []
   let markedHandle: string | undefined
-  const f = yield* fixture((command) =>
-    Effect.sync(() => {
-      const params = (command.params ?? {}) as { handle?: string; browsingContextHandle?: string; function?: string }
-      const handle = params.browsingContextHandle ?? params.handle
-      sent.push(`${command.method} ${handle ?? ""}`.trim())
+  const f = yield* fixture((command) => {
+    const params = (command.params ?? {}) as { handle?: string; browsingContextHandle?: string; function?: string }
+    const handle = params.browsingContextHandle ?? params.handle
+    const name = `${command.method} ${handle ?? ""}`.trim()
+    const answer = Effect.sync((): unknown => {
+      sent.push(name)
       switch (command.method) {
         case "Automation.createBrowsingContext":
+          if (overlapping) {
+            const page: State.PageEntry = made++ === 0 ? f.first : f.second
+            state.pages.set(page.id, page)
+            state.creating.set("context", 0)
+            return { handle: made === 1 ? "first" : "second" }
+          }
           if (another) state.pages.set(f.first.id, f.first)
           state.pages.set(f.second.id, f.second)
           state.creating.set("context", 0)
           return { handle: "second" }
         case "Automation.getBrowsingContexts":
-          return { contexts: [{ handle: "first" }, { handle: "second" }] }
+          // A window whose page has ended is listed no more
+          return {
+            contexts: [...f.first.ended ? [] : [{ handle: "first" }], ...f.second.ended ? [] : [{ handle: "second" }]]
+          }
         case "Automation.evaluateJavaScriptFunction":
           // Whether the page has focus or its window carries the pairing mark.
           return {
@@ -174,12 +197,23 @@ const unpairedCreationFixture = Effect.fnUntraced(function*(
               : JSON.stringify(handle === markedHandle)
           }
         case "Automation.closeBrowsingContext":
+          // Closing the unfinished page ends it, which fails the wait for its setup
+          if (overlapping && handle === "first") {
+            f.first.ended = true
+            Deferred.doneUnsafe(
+              unfinished,
+              Effect.fail(Kit.gone({ _tag: "Page", id: f.first.id }, new L1Target.Vanished({})))
+            )
+            return {}
+          }
           f.second.ended = true
           return {}
         default:
           return { result: false }
       }
-    }), emulated)
+    })
+    return gate === undefined ? answer : Effect.andThen(gate(name), answer)
+  }, emulated)
   for (const [index, page] of [f.first, f.second].entries()) {
     const ready = yield* Deferred.make<void, Adapter.AdapterError>()
     yield* Deferred.succeed(ready, undefined)
@@ -198,6 +232,7 @@ const unpairedCreationFixture = Effect.fnUntraced(function*(
       }
     })
   }
+  if (overlapping && gate === undefined) Object.assign(f.first, { ready: unfinished })
   const state = {
     ...f.state,
     contexts: new Map([[f.second.context.id, f.second.context]]),
@@ -418,6 +453,76 @@ const crossContextOrderings = Effect.fnUntraced(function*(movesFocus: boolean, a
 })
 
 describe("WebKit focus confirmation", () => {
+  it.live("finishes a creation whose search waited on another's page, closed as its own creation timed out", () =>
+    Effect.gen(function*() {
+      const f = yield* unpairedCreationFixture({ overlapping: true })
+      const create = (deadline: "100 millis" | "2 seconds") =>
+        BoundedAdapter.make({
+          createPage: () => Focus.createPageLaunched(f.state, f.second.context.id),
+          closePage: () => Effect.void
+        } as unknown as Adapter.AdapterConnection).createPage(f.second.context.id).pipe(
+          Operation.named("UserContext.newPage"),
+          Deadline.within(deadline),
+          Effect.exit
+        )
+      const unanswered = yield* Effect.forkChild(create("100 millis"), { startImmediately: true })
+      const other = yield* create("2 seconds")
+      const first = Exit.findErrorOption(yield* Fiber.join(unanswered))
+      assert(Option.isSome(first) && Deadline.isTimeout(first.value), "the unanswered creation didn't time out")
+      assert.include(f.sent, "Automation.closeBrowsingContext first")
+      assert.deepStrictEqual(other, Exit.succeed(f.second.id))
+    }).pipe(Effect.scoped))
+
+  it.live("leaves another creation's page to be set up after a creation is interrupted while pairing it", () =>
+    Effect.gen(function*() {
+      const firstLoad = yield* Deferred.make<void>()
+      const pairing = yield* Deferred.make<void>()
+      let held = false
+      const f = yield* unpairedCreationFixture({
+        overlapping: true,
+        // The first creation waits on its window's load while the second pairs its page, whose check goes unanswered
+        gate: (command) => {
+          if (command === "Automation.waitForNavigationToComplete first") return Deferred.await(firstLoad)
+          if (command !== "Automation.evaluateJavaScriptFunction first" || held) return Effect.void
+          held = true
+          return Deferred.succeed(pairing, undefined).pipe(Effect.andThen(Effect.never))
+        }
+      })
+      const create = BoundedAdapter.make({
+        createPage: () => Focus.createPageLaunched(f.state, f.second.context.id),
+        closePage: () => Effect.void
+      } as unknown as Adapter.AdapterConnection).createPage(f.second.context.id).pipe(
+        Operation.named("UserContext.newPage"),
+        Deadline.within("2 seconds"),
+        Effect.exit
+      )
+      const own = yield* Effect.forkChild(create, { startImmediately: true })
+      const interrupted = yield* Effect.forkChild(create, { startImmediately: true })
+      yield* Deferred.await(pairing)
+      yield* Fiber.interrupt(interrupted)
+      yield* Deferred.succeed(firstLoad, undefined)
+      assert.deepStrictEqual(yield* Fiber.join(own), Exit.succeed(f.first.id))
+      assert.strictEqual(f.state.pageHandles.get(f.first), "first")
+      assert.isTrue((yield* Effect.exit(Focus.pairedSetup(f.first)))._tag === "Success")
+      yield* settle
+      assert.include(f.sent, "Automation.closeBrowsingContext second")
+      assert.notInclude(f.sent, "Automation.closeBrowsingContext first")
+    }).pipe(Effect.scoped))
+
+  it.live("fails a creation with its own page's end while another's page stays open", () =>
+    Effect.gen(function*() {
+      const f = yield* unpairedCreationFixture({ another: true })
+      const ready = yield* Deferred.make<void, Adapter.AdapterError>()
+      Object.assign(f.second, { ready })
+      const creating = yield* Effect.forkChild(Effect.flip(f.create))
+      yield* BrowserClock.live.sleep(100)
+      f.second.ended = true
+      const gone = Kit.gone({ _tag: "Page", id: f.second.id }, new L1Target.Vanished({}))
+      yield* Deferred.fail(ready, gone)
+      assert.strictEqual(yield* Fiber.join(creating), gone)
+      assert.notInclude(f.sent, "Automation.closeBrowsingContext first")
+    }).pipe(Effect.scoped), 15_000)
+
   it.effect("closes a created page and preserves its activation rejection", () =>
     Effect.gen(function*() {
       const error = new Protocol.ProtocolError({

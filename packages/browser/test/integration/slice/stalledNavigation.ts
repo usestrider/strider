@@ -8,9 +8,12 @@ import { assert, describe, layer } from "@effect/vitest"
 import {
   Browser,
   Deadline,
+  Dialog,
   NetworkRequest,
+  Operation,
   type Page,
   PageNavigation,
+  Route,
   Target,
   type WebSocketRoute
 } from "@usestrider/browser"
@@ -28,6 +31,7 @@ import * as Stream from "effect/Stream"
 import * as http from "node:http"
 import type * as net from "node:net"
 import { LocatorImpl } from "../../../src/internal/locator.ts"
+import { supports } from "./capabilities.ts"
 
 const timeout = 60_000
 
@@ -148,6 +152,67 @@ const timedOut = Effect.fnUntraced(function*(page: Page.Page, url: string) {
 export const stalledNavigation = <E>(name: string, backend: Layer.Layer<Browser.Browser, E>) =>
   describe(`${name} stalled navigation`, () => {
     layer(backend, { excludeTestServices: true, timeout })((it) => {
+      it.effect(
+        "keeps a replacement route when the previous route's release outlives its caller",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const served = yield* stallingServer
+            const page = yield* Browser.newPage()
+            yield* page.goto(served.fixture("<p>start</p>"), { waitUntil: "load" })
+            const closing = yield* Scope.fork(yield* Effect.scope)
+            yield* page.route("**/fixture*", () => Route.abort()).pipe(Scope.provide(closing))
+            const busy = yield* page.evaluateInMainWorld(() => {
+              const until = Date.now() + 3_500
+              while (Date.now() < until) {
+                // Hold the reply to the removal until after its caller's deadline.
+              }
+            }).pipe(Deadline.within("500 millis"), Effect.flip)
+            assert(Deadline.isTimeout(busy), String(busy))
+            yield* Scope.close(closing, Exit.void).pipe(
+              Operation.named("release routes"),
+              Deadline.within("500 millis")
+            )
+            let hits = 0
+            yield* page.route("**/fixture*", () => {
+              hits++
+              return Route.continue
+            })
+            yield* page.goto(served.fixture("<p>next</p>"), { waitUntil: "load" })
+            assert.strictEqual(hits, 1)
+          })),
+        timeout
+      )
+
+      it.effect(
+        "restores a page's viewport before the next finalizer while a separate page shows a dialog",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            if (!(yield* supports("emulation.viewport"))) return
+            const served = yield* stallingServer
+            const context = yield* Browser.newContext()
+            const closing = yield* Scope.fork(yield* Effect.scope)
+            const page = yield* context.newPage.pipe(Scope.provide(closing))
+            const other = yield* context.newPage
+            yield* page.goto(served.fixture("<p>first</p>"), { waitUntil: "load" })
+            yield* other.goto(served.fixture("<p>other</p>"), { waitUntil: "load" })
+            const width = page.evaluateInMainWorld(() => innerWidth)
+            const original = yield* width
+            const observed = yield* Deferred.make<number>()
+            yield* Scope.addFinalizer(closing, Deferred.complete(observed, width.pipe(Effect.orDie)))
+            yield* page.emulate({ viewport: { width: 512, height: 420 } }).pipe(Scope.provide(closing))
+            assert.strictEqual(yield* width, 512)
+            const asked = yield* Deferred.make<void>()
+            yield* Dialog.handle(other, () => Deferred.succeed(asked, undefined).pipe(Effect.andThen(Effect.never)))
+            yield* other.evaluateInMainWorld(() => {
+              setTimeout(() => alert("hi"), 0)
+            })
+            yield* Deferred.await(asked)
+            yield* Scope.close(closing, Exit.void)
+            assert.strictEqual(yield* Deferred.await(observed), original)
+          })),
+        timeout
+      )
+
       it.effect(
         "returns when a canceled beforeinput writes the text and navigates to a server that never answers",
         (context) =>
@@ -420,6 +485,60 @@ export const stalledNavigation = <E>(name: string, backend: Layer.Layer<Browser.
             })
             yield* served.requested("/never")
             const { elapsed, exit } = yield* timed(Scope.close(closing, Exit.void))
+            assert(Exit.isSuccess(exit), `close: ${String(exit)} after ${elapsed} ms`)
+            assert.isBelow(elapsed, 5_000, `the close took ${elapsed} ms`)
+          })),
+        timeout
+      )
+
+      it.effect(
+        "returns an expired media emulation without waiting for rollback on a page whose script never yields",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            if (!(yield* supports("emulation.media.colorScheme"))) return
+            const served = yield* stallingServer
+            const page = yield* Browser.newPage()
+            yield* page.goto(served.fixture("<p>busy</p>"), { waitUntil: "load" })
+            const busy = yield* page.evaluateInMainWorld(() => {
+              while (true) {
+                // The page answers neither the setting nor its removal.
+              }
+            }).pipe(Deadline.within("1 second"), Effect.flip)
+            assert(Deadline.isTimeout(busy), String(busy))
+            const { elapsed, exit } = yield* timed(
+              page.emulate({ media: { colorScheme: "dark" } }).pipe(Deadline.within("2 seconds"), Effect.flip)
+            )
+            assert(Exit.isSuccess(exit), String(exit))
+            assert(Deadline.isTimeout(exit.value), String(exit.value))
+            assert.isBelow(elapsed, 5_000, `emulate took ${elapsed} ms`)
+          })),
+        timeout
+      )
+
+      it.effect(
+        "closes a page with an open dialog promptly while its handler hasn't decided",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const served = yield* stallingServer
+            const closing = yield* Scope.fork(yield* Effect.scope)
+            const page = yield* Browser.newPage().pipe(Scope.provide(closing))
+            yield* page.clock.install({ mode: "controlled", at: "2026-01-01T09:00:00Z" }).pipe(Scope.provide(closing))
+            yield* page.route("**/never", () => Effect.never).pipe(Scope.provide(closing))
+            if (yield* supports("emulation.media.colorScheme")) {
+              yield* page.emulate({ media: { colorScheme: "dark" } }).pipe(Scope.provide(closing))
+            }
+            yield* page.goto(served.fixture("<p>start</p>"), { waitUntil: "load" })
+            const asked = yield* Deferred.make<void>()
+            // Registered in the scope that outlives the page
+            yield* Dialog.handle(page, () => Deferred.succeed(asked, undefined).pipe(Effect.andThen(Effect.never)))
+            yield* page.evaluateInMainWorld(() => {
+              const channel = new MessageChannel()
+              channel.port1.onmessage = () => alert("hi")
+              channel.port2.postMessage(0)
+            })
+            yield* Deferred.await(asked)
+            const { elapsed, exit } = yield* timed(Scope.close(closing, Exit.void))
+            yield* Effect.logInfo(`closed with an open dialog in ${elapsed} ms`)
             assert(Exit.isSuccess(exit), `close: ${String(exit)} after ${elapsed} ms`)
             assert.isBelow(elapsed, 5_000, `the close took ${elapsed} ms`)
           })),

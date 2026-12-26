@@ -25,6 +25,7 @@ import * as TestClock from "effect/testing/TestClock"
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { inspect } from "node:util"
 import * as BrowsingContext from "../src/bidi-protocol/BrowsingContext.ts"
 import * as Script from "../src/bidi-protocol/Script.ts"
 import * as Deadline from "../src/Deadline.ts"
@@ -46,8 +47,10 @@ import * as State from "../src/internal/bidiAdapter/state.ts"
 import * as Tree from "../src/internal/bidiAdapter/tree.ts"
 import * as Windows from "../src/internal/bidiAdapter/windows.ts"
 import * as BidiWire from "../src/internal/bidiWire.ts"
+import * as BoundedAdapter from "../src/internal/boundedAdapter.ts"
 import * as BrowserClock from "../src/internal/browserClock.ts"
 import * as Fold from "../src/internal/fold.ts"
+import * as Operation from "../src/internal/operation.ts"
 import * as ProtocolClient from "../src/internal/protocolClient.ts"
 import * as WorldNames from "../src/internal/worldNames.ts"
 import type * as MonotonicInstant from "../src/MonotonicInstant.ts"
@@ -1791,6 +1794,276 @@ describe("BidiAdapter state", () => {
       }))
   }
 
+  // Firefox reports the next document's commit before the replaced window's `script.realmDestroyed`
+  const nextPage = "http://next.example/"
+
+  /** Commits `nextPage` with a realm of its own, pending until the commit, and no word yet of the old window's end. */
+  const commitNextPage = (handlers: Kit.Handlers<State.Event>, state: State.State, context: string) => {
+    const navigation = { context, navigation: "next", url: nextPage, timestamp: 2 }
+    handlers.apply("browsingContext.navigationStarted", navigation, { state })
+    handlers.apply("script.realmCreated", {
+      realm: "next-window",
+      context,
+      type: "window",
+      origin: "http://next.example"
+    }, { state })
+    handlers.apply("browsingContext.navigationCommitted", navigation, { state })
+  }
+
+  /** A download, after which Firefox reports the same window under the realm id `same-window`. */
+  const downloadInWindow = (handlers: Kit.Handlers<State.Event>, state: State.State, context: string) => {
+    const download = { context, navigation: "download", url: "http://127.0.0.1/download", timestamp: 1 }
+    handlers.apply("browsingContext.navigationStarted", download, { state })
+    handlers.apply("browsingContext.downloadWillBegin", {
+      ...download,
+      download: "D1",
+      suggestedFilename: "file.txt"
+    }, { state })
+    handlers.apply("script.realmCreated", { realm: "same-window", context, type: "window", origin: "null" }, { state })
+  }
+
+  /** The workers the facts leave on a page. */
+  const listedWorkers = (facts: ReadonlyArray<Adapter.Fact>, page: Target.NavigableId) => {
+    const listed = new Set<Target.RealmId>()
+    for (const fact of facts) {
+      if (fact._tag === "RealmAdded" && fact.kind._tag === "Worker") {
+        if (Option.getOrUndefined(fact.kind.page) === page) listed.add(fact.realm)
+      } else if (fact._tag === "RealmRemoved") listed.delete(fact.realm)
+    }
+    return [...listed]
+  }
+
+  const nextPageHandlers = () =>
+    Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+
+  for (const window of ["as first announced", "under a new realm id after a download"] as const) {
+    it.effect(`ends a replaced window's dedicated workers before the commit, the window ${window}`, () =>
+      Effect.gen(function*() {
+        const { facts, page, realm, state } = yield* withPage()
+        const handlers = nextPageHandlers()
+        startWorker(handlers, state, "outer", realm.bidi)
+        startWorker(handlers, state, "nested", "outer")
+        if (window === "under a new realm id after a download") {
+          downloadInWindow(handlers, state, page.bidi)
+          // Firefox still names the window's first realm id as the owner
+          startWorker(handlers, state, "second", realm.bidi)
+        }
+        const workers = [...state.workerPages.keys()]
+        commitNextPage(handlers, state, page.bidi)
+        yield* state.buffer.flush
+        const committed = facts.findIndex((fact) => fact._tag === "DocumentCommitted" && fact.url === nextPage)
+        assert.isAtLeast(committed, 0)
+        const removed = facts.slice(0, committed).flatMap((fact) => fact._tag === "RealmRemoved" ? [fact.realm] : [])
+        assert.deepStrictEqual(
+          workers.map((worker) => [worker.bidi, removed.includes(worker.id)]),
+          workers.map((worker) => [worker.bidi, true])
+        )
+        assert.isEmpty(listedWorkers(facts, page.id))
+      }))
+  }
+
+  for (const owner of ["own realm id", "earlier realm id"] as const) {
+    it.effect(`lists no worker announced after the commit that names a replaced window by its ${owner}`, () =>
+      Effect.gen(function*() {
+        const { facts, page, realm, state } = yield* withPage()
+        const handlers = nextPageHandlers()
+        if (owner === "earlier realm id") downloadInWindow(handlers, state, page.bidi)
+        commitNextPage(handlers, state, page.bidi)
+        startWorker(handlers, state, "late", realm.bidi)
+        yield* state.buffer.flush
+        assert.isEmpty(listedWorkers(facts, page.id))
+      }))
+  }
+
+  it.effect("keeps the worker of an initial about:blank whose realms the commit reuses", () =>
+    Effect.gen(function*() {
+      const { facts, page, realm, state } = yield* withPage()
+      const handlers = nextPageHandlers()
+      startWorker(handlers, state, "worker", realm.bidi)
+      const worker = state.realms.get("worker")!
+      const navigation = { context: page.bidi, navigation: "next", url: nextPage, timestamp: 2 }
+      handlers.apply("browsingContext.navigationStarted", navigation, { state })
+      handlers.apply("browsingContext.navigationCommitted", navigation, { state })
+      yield* state.buffer.flush
+      assert.isTrue(page.document!.realms.has(realm))
+      assert.deepStrictEqual(listedWorkers(facts, page.id), [worker.id])
+    }))
+
+  it.effect("keeps a worker of the next document's pending realm through its commit", () =>
+    Effect.gen(function*() {
+      const { facts, page, state } = yield* withPage()
+      const handlers = nextPageHandlers()
+      const navigation = { context: page.bidi, navigation: "next", url: nextPage, timestamp: 2 }
+      handlers.apply("browsingContext.navigationStarted", navigation, { state })
+      handlers.apply("script.realmCreated", {
+        realm: "next-window",
+        context: page.bidi,
+        type: "window",
+        origin: "http://next.example"
+      }, { state })
+      startWorker(handlers, state, "worker", "next-window")
+      const worker = state.realms.get("worker")!
+      handlers.apply("browsingContext.navigationCommitted", navigation, { state })
+      yield* state.buffer.flush
+      assert.isFalse(worker.ended)
+      assert.deepStrictEqual(listedWorkers(facts, page.id), [worker.id])
+    }))
+
+  for (const withWorker of [true, false]) {
+    const having = withWorker ? "had a dedicated worker" : "had no worker"
+    it.effect(`reports a replaced window's late console message when it ${having}`, () =>
+      Effect.gen(function*() {
+        const { facts, page, realm, state } = yield* withPage()
+        const handlers = nextPageHandlers()
+        if (withWorker) startWorker(handlers, state, "worker", realm.bidi)
+        commitNextPage(handlers, state, page.bidi)
+        handlers.apply("log.entryAdded", {
+          type: "console",
+          level: "info",
+          method: "log",
+          args: [{ type: "string", value: "late" }],
+          text: "late",
+          timestamp: 3,
+          source: { realm: realm.bidi, context: page.bidi }
+        }, { state })
+        yield* state.buffer.flush
+        assert.deepStrictEqual(
+          facts.flatMap((fact) =>
+            fact._tag === "ConsoleMessage" ? [{ text: fact.message.text, frame: fact.message.frame }] : []
+          ),
+          // A worker's messages come under its owner's realm, so that window's can't name a frame
+          [{ text: "late", frame: withWorker ? Option.none() : Option.some(page.id) }]
+        )
+      }))
+  }
+
+  it.effect("names no frame for a replaced window's console message when its worker was announced late", () =>
+    Effect.gen(function*() {
+      const { facts, page, realm, state } = yield* withPage()
+      const handlers = nextPageHandlers()
+      commitNextPage(handlers, state, page.bidi)
+      startWorker(handlers, state, "late", realm.bidi)
+      handlers.apply("log.entryAdded", {
+        type: "console",
+        level: "info",
+        method: "log",
+        args: [{ type: "string", value: "late" }],
+        text: "late",
+        timestamp: 3,
+        source: { realm: realm.bidi, context: page.bidi }
+      }, { state })
+      yield* state.buffer.flush
+      assert.deepStrictEqual(
+        facts.flatMap((fact) =>
+          fact._tag === "ConsoleMessage" ? [{ text: fact.message.text, frame: fact.message.frame }] : []
+        ),
+        [{ text: "late", frame: Option.none() }]
+      )
+    }))
+
+  /** An iframe under `parent`, with a window realm and a dedicated worker of its own, `<context>-worker`. */
+  const addFrame = (handlers: Kit.Handlers<State.Event>, state: State.State, context: string, parent: string) => {
+    handlers.apply("browsingContext.contextCreated", {
+      context,
+      parent,
+      userContext: "default",
+      originalOpener: null,
+      clientWindow: "window",
+      url: "about:blank",
+      children: null
+    }, { state })
+    handlers.apply("script.realmCreated", { realm: `${context}-window`, context, type: "window", origin: "null" }, {
+      state
+    })
+    startWorker(handlers, state, `${context}-worker`, `${context}-window`)
+    return { navigable: state.navigables.get(context)!, worker: state.realms.get(`${context}-worker`)! }
+  }
+
+  const destroyFrame = (handlers: Kit.Handlers<State.Event>, state: State.State, context: string, parent: string) =>
+    handlers.apply("browsingContext.contextDestroyed", {
+      context,
+      parent,
+      userContext: "default",
+      originalOpener: null,
+      clientWindow: "window",
+      url: "about:blank",
+      children: null
+    }, { state })
+
+  /** The navigables and workers removed before the fact at `end`. */
+  const removedBefore = (facts: ReadonlyArray<Adapter.Fact>, end: number) => ({
+    navigables: facts.slice(0, end).flatMap((fact) => fact._tag === "NavigableRemoved" ? [fact.navigable] : []),
+    realms: facts.slice(0, end).flatMap((fact) => fact._tag === "RealmRemoved" ? [fact.realm] : [])
+  })
+
+  const committedNextPage = (facts: ReadonlyArray<Adapter.Fact>) => {
+    const committed = facts.findIndex((fact) => fact._tag === "DocumentCommitted" && fact.url === nextPage)
+    assert.isAtLeast(committed, 0)
+    return committed
+  }
+
+  it.effect("ends a replaced page's iframes, nested ones, and their workers before the commit", () =>
+    Effect.gen(function*() {
+      const { facts, page, state } = yield* withPage()
+      const handlers = nextPageHandlers()
+      const child = addFrame(handlers, state, "F1", page.bidi)
+      const nested = addFrame(handlers, state, "F2", "F1")
+      // No `contextDestroyed` yet for either
+      commitNextPage(handlers, state, page.bidi)
+      yield* state.buffer.flush
+      const removed = removedBefore(facts, committedNextPage(facts))
+      assert.sameMembers(removed.navigables, [child.navigable.id, nested.navigable.id])
+      assert.includeMembers(removed.realms, [child.worker.id, nested.worker.id])
+      assert.isEmpty(listedWorkers(facts, page.id))
+    }))
+
+  it.effect("ends the iframes of a replaced iframe document, and both documents' workers, before its commit", () =>
+    Effect.gen(function*() {
+      const { facts, page, state } = yield* withPage()
+      const handlers = nextPageHandlers()
+      const child = addFrame(handlers, state, "F1", page.bidi)
+      const nested = addFrame(handlers, state, "F2", "F1")
+      commitNextPage(handlers, state, "F1")
+      yield* state.buffer.flush
+      const removed = removedBefore(facts, committedNextPage(facts))
+      assert.sameMembers(removed.navigables, [nested.navigable.id])
+      assert.includeMembers(removed.realms, [child.worker.id, nested.worker.id])
+      assert.isEmpty(listedWorkers(facts, page.id))
+    }))
+
+  it.effect("removes a replaced page's iframes once when their contextDestroyed comes after the commit", () =>
+    Effect.gen(function*() {
+      const { facts, page, state } = yield* withPage()
+      const handlers = nextPageHandlers()
+      const child = addFrame(handlers, state, "F1", page.bidi)
+      const nested = addFrame(handlers, state, "F2", "F1")
+      commitNextPage(handlers, state, page.bidi)
+      destroyFrame(handlers, state, "F2", "F1")
+      destroyFrame(handlers, state, "F1", page.bidi)
+      yield* state.buffer.flush
+      const removed = removedBefore(facts, facts.length)
+      assert.sameMembers(removed.navigables, [child.navigable.id, nested.navigable.id])
+      assert.sameMembers(
+        removed.realms.filter((realm) => realm === child.worker.id || realm === nested.worker.id),
+        [child.worker.id, nested.worker.id]
+      )
+    }))
+
+  it.effect("keeps the iframe of an initial about:blank whose realms the commit reuses", () =>
+    Effect.gen(function*() {
+      const { facts, page, state } = yield* withPage()
+      const handlers = nextPageHandlers()
+      const child = addFrame(handlers, state, "F1", page.bidi)
+      const navigation = { context: page.bidi, navigation: "next", url: nextPage, timestamp: 2 }
+      handlers.apply("browsingContext.navigationStarted", navigation, { state })
+      handlers.apply("browsingContext.navigationCommitted", navigation, { state })
+      yield* state.buffer.flush
+      committedNextPage(facts)
+      assert.isEmpty(removedBefore(facts, facts.length).navigables)
+      assert.strictEqual(state.navigables.get("F1"), child.navigable)
+      assert.deepStrictEqual(listedWorkers(facts, page.id), [child.worker.id])
+    }))
+
   it.effect("ends a dedicated worker whose owner ends before its document commits", () =>
     Effect.gen(function*() {
       const { facts, page, realm, state } = yield* withPage()
@@ -2062,6 +2335,52 @@ describe("BidiAdapter state", () => {
         event("script.realmDestroyed", { realm: "same-window" })
         assert.isTrue(late.ended)
         assert.isTrue(nested.ended)
+      }))
+  }
+
+  for (const ends of [false, true]) {
+    const ended = ends ? " and ended before recovery" : ""
+    it.effect(`names no frame on a replaced window's late log when its first worker started during displacement${ended}`, () =>
+      Effect.gen(function*() {
+        const { facts, page, realm, state } = yield* withPage({}, noSuchFrameCall)
+        const handlers = nextPageHandlers()
+        const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+        const download = { context: page.bidi, navigation: "download", url: "http://example.test/file", timestamp: 1 }
+        event("browsingContext.navigationStarted", download)
+        event("browsingContext.downloadWillBegin", { ...download, download: "D1", suggestedFilename: "file.txt" })
+        event("browsingContext.navigationStarted", {
+          context: page.bidi,
+          navigation: "second",
+          url: "http://example.test/204",
+          timestamp: 2
+        })
+        event("script.realmCreated", { realm: "same-window", context: page.bidi, type: "window", origin: "null" })
+        yield* rejectCall(state, realm.id)
+        startWorker(handlers, state, "worker", realm.bidi)
+        const worker = state.realms.get("worker")!
+        if (ends) event("script.realmDestroyed", { realm: "worker" })
+        Tree.endNavigation(state, state.navigations.get("second")!, {
+          _tag: "NoContent",
+          status: 204,
+          response: Option.none()
+        }, "bidi:network.fetchError")
+        if (!ends) assert.strictEqual(worker.owner?.bidi, "same-window")
+        commitNextPage(handlers, state, page.bidi)
+        event("log.entryAdded", {
+          type: "console",
+          level: "info",
+          method: "log",
+          args: [{ type: "string", value: "late" }],
+          text: "late",
+          timestamp: 3,
+          source: { realm: "same-window", context: page.bidi }
+        })
+        yield* state.buffer.flush
+        assert.isTrue(worker.ended)
+        assert.deepStrictEqual(
+          facts.filter((fact) => fact._tag === "ConsoleMessage").map((fact) => fact.message.frame),
+          [Option.none()]
+        )
       }))
   }
 
@@ -16322,3 +16641,57 @@ describe("BidiAdapter request bodies", () => {
       assert.isFalse(commands.some((command) => command.method === "network.getData"))
     }))
 })
+
+it.live("waits for a new tab's scripts switch past the command timeout, until newPage's deadline", () =>
+  Effect.gen(function*() {
+    const browser = yield* makeBrowser
+    // Answers the switch's read 80 ms late
+    yield* browser.next.pipe(
+      Effect.flatMap((sent) =>
+        BrowserClock.live.sleep(80).pipe(
+          Effect.andThen(browser.receive({
+            type: "success",
+            id: sent.id,
+            result: { type: "success", realm: "chrome", result: { type: "boolean", value: true } }
+          })),
+          Effect.forkScoped
+        )
+      ),
+      Effect.forever,
+      Effect.forkScoped
+    )
+    const client = yield* ProtocolClient.make(browser.transport, BidiWire.wire)
+    let state!: State.State
+    const root = {
+      ...client.root,
+      send: (command: Protocol.Command<string, unknown, unknown>) =>
+        command.method !== "browsingContext.create" ? client.root.send(command) : Effect.sync(() => {
+          Tree.addNavigable(state, {
+            context: "new" as BrowsingContext.BrowsingContext,
+            userContext: "default",
+            originalOpener: null,
+            url: "about:blank"
+          }, false)
+          return { context: "new" }
+        })
+    } as unknown as ProtocolClient.Session
+    const world = yield* withPage({}, {}, root)
+    state = world.state
+    state.systemAccess = { _tag: "Present", chrome: "chrome" as BrowsingContext.BrowsingContext }
+    state.registry.add(
+      { _tag: "UserContext", context: state.defaultContext },
+      { _tag: "Override", override: { _tag: "JavaScriptEnabled", enabled: false } },
+      state.ids.registration()
+    )
+    const exit = yield* BoundedAdapter.make(
+      {
+        createPage: (id: Parameters<typeof Contexts.createPage>[1]) => Contexts.createPage(state, id),
+        closePage: () => Effect.void
+      } as unknown as Adapter.AdapterConnection
+    ).createPage(state.defaultContext).pipe(
+      Operation.named("UserContext.newPage"),
+      Deadline.within("5 seconds"),
+      Effect.exit
+    )
+    assert(Exit.isSuccess(exit), inspect(exit, { depth: 8 }))
+  }).pipe(Protocol.withCommandTimeout("20 millis"), Effect.scoped))

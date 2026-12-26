@@ -205,11 +205,13 @@ const uncaughtValue = "uncaught exception: "
 /**
  * The frame whose document wrote a console message from `realm`, its source. Firefox names a dedicated worker's
  * messages by its owner's window realm, so a window realm that owns a live dedicated worker can't say which wrote
- * one, and names none.
+ * one, and names none. Nor can a replaced window that ever had one: the commit ended its workers, and one's message
+ * can still arrive.
  */
 const frameOf = (realm: RealmEntry): Option.Option<L1Target.NavigableId> =>
   realm.navigable === undefined ||
-    realm.workers.size > 0
+    realm.workers.size > 0 ||
+    (realm.replaced && realm.hadWorker)
     ? Option.none()
     : Option.some(realm.navigable.id)
 
@@ -376,6 +378,10 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       const displacedOwner = ownerId !== undefined && owner === undefined
         ? state.displacedRealms.get(ownerId)
         : undefined
+      if (owner !== undefined) owner.hadWorker = true
+      if (displacedOwner !== undefined) displacedOwner.hadWorker = true
+      // One announced after its owner's document was replaced is never listed (`replaceDocument`)
+      if (owner?.replaced) return
       const realm: RealmEntry = {
         id: state.ids.realm(),
         bidi: params.realm,

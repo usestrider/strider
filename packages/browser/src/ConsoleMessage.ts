@@ -365,8 +365,8 @@ export type Source = typeof Source.Type
  * stack, the line of the document the browser names; it is `none` where that script has no URL. `frame` is the id
  * of the frame whose document wrote the message, which compares with `Frame.id` and is the page's own id for its
  * main frame, and `none` for a worker's message. It is always `none` on stock WebKit, which names no frame for a
- * console message, and `none` on Firefox for a frame's messages while it has a dedicated worker running, since
- * Firefox sends the worker's messages as the frame's.
+ * console message, and `none` on Firefox for a frame's messages while it has a dedicated worker running, and for a
+ * replaced document's late messages if it had one, since Firefox sends the worker's messages as the frame's.
  *
  * `timestamp` is when the browser logged the message, by the browser's wall clock, to the millisecond: the time a
  * message logged again was logged again, on every browser. It is the clock of the machine the browser runs on, so it
