@@ -2053,6 +2053,61 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
       )
 
       it.effect(
+        "scrolls an explicit position past a vertical overlay in a rotated scroller",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            // The overlay covers the diagonal from the top left to the bottom right of the rotated box.
+            // The button is exposed on both sides of it.
+            const page = yield* SharedContext.newPage
+            yield* page.setContent(
+              `<!doctype html><style>body{margin:0;overflow:hidden}</style>
+              <div style="position:absolute;left:200px;top:200px;width:200px;height:200px;overflow:hidden;transform:rotate(35deg);">
+                <button id="go" style="display:block;width:6000px;height:6000px;border:0;padding:0">Go</button>
+              </div><div style="position:fixed;background:red;left:230px;top:0;width:140px;height:100vh"></div><output id="out"></output>${recordsClick}`
+            )
+            yield* page.locator("#go").click({ position: { x: 4178, y: 4178 } }).pipe(Deadline.within("1 second"))
+            assert.strictEqual(JSON.parse(yield* page.locator("#out").readText).target, "go")
+          })),
+        timeout
+      )
+
+      it.effect(
+        "aligns an explicit position at the exposed top of a vertically scrolling skewed box",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            // The point is 20 px from the button’s left edge. Only the top 30 px of the box are clear.
+            const page = yield* SharedContext.newPage
+            yield* page.setContent(
+              `<!doctype html><style>body{margin:0;overflow:hidden}</style>
+              <div style="position:absolute;left:200px;top:200px;width:200px;height:200px;overflow:hidden;transform:skewX(45deg);">
+                <button id="go" style="display:block;width:180px;height:6000px;border:0;padding:0">Go</button>
+              </div><div style="position:fixed;background:red;top:230px;left:0;width:100vw;height:100vh"></div><output id="out"></output>${recordsClick}`
+            )
+            yield* page.locator("#go").click({ position: { x: 3020, y: 3000 } }).pipe(Deadline.within("1 second"))
+            assert.strictEqual(JSON.parse(yield* page.locator("#out").readText).target, "go")
+          })),
+        timeout
+      )
+
+      it.effect(
+        "aligns an explicit position at the exposed bottom of a vertically scrolling skewed box",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            // The point is near the right edge. Only the bottom 30 px of the box are clear.
+            const page = yield* SharedContext.newPage
+            yield* page.setContent(
+              `<!doctype html><style>body{margin:0;overflow:hidden}</style>
+              <div style="position:absolute;left:200px;top:200px;width:200px;height:200px;overflow:hidden;transform:skewX(45deg);">
+                <button id="go" style="display:block;width:180px;height:6000px;border:0;padding:0">Go</button>
+              </div><div style="position:fixed;background:red;top:0;left:0;width:100vw;height:370px"></div><output id="out"></output>${recordsClick}`
+            )
+            yield* page.locator("#go").click({ position: { x: 3170, y: 3000 } }).pipe(Deadline.within("1 second"))
+            assert.strictEqual(JSON.parse(yield* page.locator("#out").readText).target, "go")
+          })),
+        timeout
+      )
+
+      it.effect(
         "scrolls an explicit position out from under the border of a quarter-turned scrollport",
         () =>
           Effect.scoped(Effect.gen(function*() {
