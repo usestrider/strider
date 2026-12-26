@@ -5899,9 +5899,8 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       let interval = intervalOf(before - read(), by)
       const landing = positionPoint(element, position)
       const moved = before - landing[axis]
-      // What the scroll did besides move the point along its axis: moved it along the other, as a turned or skewed
-      // scroller does, or nothing, where the offset could not move
-      const effect = by === 0 ? "stuck" : Math.abs(origin[other] - landing[other]) >= 0.5 ? "across" : undefined
+      // A turned or skewed scroller's scroll moves the point along the other axis too
+      const across = Math.abs(origin[other] - landing[other]) >= 0.5
       // Less than a hundredth of a pixel is the rounding of a transform, not a move
       if (by !== 0 && Math.abs(moved) >= 0.01) {
         // The measured scale and direction correct what the estimate left
@@ -5987,7 +5986,8 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         : Math.abs(before - after) >= 0.01 && gap(after, interval) <= gap(before, interval) - 0.01
       if (kept) scrolled = true
       else scrollTo(start)
-      return effect
+      // Stuck: the estimate could not move the offset, and no offset the search tried put the point inside
+      return across ? "across" : by === 0 && gap(after, interval) > 0 ? "stuck" : undefined
     }
     // Whether a transform on an element or around it turns or skews what it draws
     const turned = (from: Element): boolean => {
