@@ -33,7 +33,7 @@ import * as SetupWait from "../setupWait.ts"
 import * as Urls from "../urls.ts"
 import * as Envelope from "../webkitEnvelope.ts"
 import * as WebKitWire from "../webkitWire.ts"
-import { focusEmulated, pageHandleOf, viewportEmulated } from "./automation.ts"
+import { focusEmulated, pageHandleOf, startSetup, viewportEmulated } from "./automation.ts"
 import { mainRealmOf } from "./console.ts"
 import { configureTarget, type Stage } from "./declare.ts"
 import { cancelFrameDiscovery, flushFrameDiscovery } from "./frameDiscovery.ts"
@@ -496,7 +496,9 @@ export const snapshot = Effect.fnUntraced(function*(
           state.buffer.emit({ _tag: "PageReady", page: page.id })
           Deferred.doneUnsafe(page.ready, Effect.void)
           if (pairing) {
-            state.buffer.start(
+            startSetup(
+              state,
+              page,
               pageHandleOf(state, page).pipe(
                 Effect.onExit((exit) =>
                   Effect.sync(() =>
