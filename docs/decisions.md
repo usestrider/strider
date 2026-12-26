@@ -341,8 +341,8 @@ deadline, so the operation ends with its own `Timeout` rather than with the page
 at `newPage`'s deadline on Chromium and stock WebKit, and on Firefox once its setup gives up. A popup, which no
 operation asked for, waits for `CommandTimeout` alone: its events are held in memory while its setup runs, so something
 has to end it. But a page the browser doesn't identify as a popup may wait as long as a `newPage` in flight in its
-context, as any new page on stock WebKit may. Rejected: giving setup the operation's deadline in place of `CommandTimeout`, which would give a first
-tab less time after a short launch than it has otherwise.
+context, as any new page on stock WebKit may. Rejected: giving setup the operation's deadline in place of
+`CommandTimeout`, which would give a first tab less time after a short launch than it has otherwise.
 
 **Late resources are released.** When a caller stops waiting for a resource-producing protocol command, the
 library uses the protocol client's default late handler to release any resource the reply returns. BiDi script

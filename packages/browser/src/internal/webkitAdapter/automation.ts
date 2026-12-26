@@ -666,7 +666,7 @@ export const closeFailedPage = Effect.fnUntraced(function*(
 })
 
 /**
- * `wait`, in a creation's search for its page, ended when the creation is abandoned
+ * `wait`, one of a creation's for its window or page, ended when the creation is abandoned
  * (`ProtocolClient.CreationAbandoned`), so that the creation's cleanup, which follows, closes its window then: a
  * setup that fails leaves its page unfinished, and a window may not have been announced yet.
  */
@@ -701,10 +701,10 @@ const newPageLaunched = Effect.fnUntraced(function*(state: State, id: UserContex
     )
   return yield* Effect.gen(function*() {
     // Its first document is still loading, and a navigation sent before it ends is lost (QUIRKS.md, Q211)
-    yield* automationOf(
+    yield* untilAbandoned(automationOf(
       process,
       Automation.waitForNavigationToComplete({ browsingContextHandle: handle, pageLoadStrategy: "Normal" })
-    )
+    ))
     // A page the browser reports in this context, unpaired or paired to our handle by another creation's search
     const candidate = () => {
       for (const page of state.pages.values()) {
@@ -761,7 +761,9 @@ const newPageLaunched = Effect.fnUntraced(function*(state: State, id: UserContex
     if (Option.isSome(found)) {
       const page = yield* livePageOf(state, found.value)
       // Paired by another search, its setup may still be running; a refusal of its focus is read once that ends
-      yield* beforeDeadline("WebKit page setup", pairedSetup(page).pipe(Effect.andThen(initialized(page))))
+      yield* untilAbandoned(
+        beforeDeadline("WebKit page setup", pairedSetup(page).pipe(Effect.andThen(initialized(page))))
+      )
       if (page.viewportFailure !== undefined) return yield* Effect.fail(page.viewportFailure)
       const viewport = state.registry.overrides(placement(page)).get("Viewport")
       if (viewport?._tag === "Viewport") yield* Viewport.confirm(process, handle, viewport)

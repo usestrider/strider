@@ -340,7 +340,10 @@ const makeHarness = Effect.fnUntraced(function*(options: {
     yield* report
   }
   let ready: Extract<Adapter.Fact, { _tag: "PageReady" }> | undefined
-  while (!options.holdProxy && !options.popupFirst && !options.holdFirstLoad && ready === undefined && options.unanswered === undefined) {
+  while (
+    !options.holdProxy && !options.popupFirst && !options.holdFirstLoad && ready === undefined &&
+    options.unanswered === undefined
+  ) {
     const next = yield* Queue.take(facts).pipe(BrowserClock.timeoutOn(BrowserClock.live, 2000))
     assert(Option.isSome(next), "the new page was never ready")
     const fact = next.value
