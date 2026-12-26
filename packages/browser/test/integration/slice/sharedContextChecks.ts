@@ -205,7 +205,7 @@ export const sharedContextChecks = (name: string, backend: Layer.Layer<Browser.B
       }
 
       for (const dirty of [true, false]) {
-        const outcome = dirty ? "names the item and replaces the context" : "keeps the clean context"
+        const outcome = dirty ? "names what it left and replaces the context" : "keeps the clean context"
         it.effect(`when a script shadows localStorage, ${outcome}`, () =>
           Effect.gen(function*() {
             const { origin } = yield* site
@@ -214,15 +214,23 @@ export const sharedContextChecks = (name: string, backend: Layer.Layer<Browser.B
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* SharedContext.newPage
               const script = dirty
-                ? "window.localStorage.setItem(\"left\", \"1\"); const localStorage = { length: 0 }"
+                ? `window.localStorage.setItem("left", "1")
+                  window.opened = new Promise((done) => {
+                    const request = window.indexedDB.open("left")
+                    request.onsuccess = () => done(request.result.close())
+                  })
+                  const localStorage = { length: 0 }
+                  const indexedDB = Object.create({ databases: async () => [] })`
                 : "const localStorage = {}"
               yield* page.goto(fixtureUrl(origin, `<script>${script}</script>`), { waitUntil: "load" })
               assert.strictEqual(yield* page.evaluateInMainWorld(() => window.localStorage.length), dirty ? 1 : 0)
+              yield* page.evaluateInMainWorld(() => (window as unknown as { opened?: Promise<void> }).opened)
             }))
             const left = yield* shared.settle
             const after = yield* shared.current
             if (dirty) {
-              assert.match(left.join("; "), /1 localStorage item/, `same context: ${before === after}`)
+              assert.match(left.join("; "), /1 IndexedDB database/, `same context: ${before === after}`)
+              assert.match(left.join("; "), /1 localStorage item/)
               assert.notStrictEqual(after, before)
             } else {
               assert.deepStrictEqual(left, [])
