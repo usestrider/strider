@@ -1682,14 +1682,9 @@ cache in the user's cache directory, on by default, was rejected for that. Only 
 `scriptCache-child.bin`, and `startupCache.8.little` are kept, with a record of their sizes, which turns away a set
 cut short since, as by a partial restore: checking only for empty files would pass those. The four files come from the
 build alone. The rest of a profile holds IDs and state that launches would then share, `webext.sc.lz4` among them with
-its add-on UUIDs, so keeping a whole prepared profile was rejected. Each set is written once, under a name for the
-executable, the build, and a number, and renamed into place, so no launch reads files of two builds together. A set
-saved in place of a damaged one takes the next number: under the same name, a launch that had turned the damaged one
-down couldn't tell another launch's repair from it, and could remove it. A launch removes only a set it was given and
-couldn't use, and only once its own is saved. Removing every other set of the executable was rejected: the directory is
-the caller's, and a set saved meanwhile may be a newer build's. A directory is a set only while it has a set's name and
-holds nothing but the files Strider writes; anything else at a name is passed over for the next number. Taking the name
-alone as proof was rejected: it says what Strider would have called the directory, not what's in it now.
+its add-on UUIDs, so keeping a whole prepared profile was rejected. Strider may replace or remove a set only
+while it contains nothing but files Strider wrote. Clearing out every other set was rejected because the cache
+directory belongs to the caller.
 
 ## A Firefox launch takes back its preferences as it closes
 
