@@ -765,15 +765,29 @@ own (no fetch error but an abort, 204 or 205, download, or navigate command wait
 navigation, since Firefox also sends it just before it names the navigation that interrupted this one. The
 navigation stays open while one evaluation is asked of the page, whose answer comes after any start the page had
 already sent: with none, it failed. One that started supersedes it at once if a command started it or the first sent
-no document request or had it aborted, and otherwise once the first's request is aborted or the second commits or
+no document request or had it dropped, and otherwise once the first's request is dropped or the second commits or
 ends. Until then the first may restart, as its URL starting again after the second was interrupted too, which
 supersedes the second once the first ends. The restart is provisional: a distinct document request for the new
-identity undoes it. An abort is no cause, since Firefox can send it before the failure of a navigation that another
+identity undoes it. A dropped request is one Firefox aborted, or failed as
+`NS_ERROR_DOCUMENT_LOAD_LISTENER_NO_PARENT_CHANNEL`, as it does a document response its page no longer has a channel
+for. It is no load failure, and Firefox may send nothing more for it, as after `window.stop()`, so once the navigation's
+command, if it has one, has been answered with an error, or at once if it has succeeded or there is none, the page is
+asked in the same way, and with none started it failed, with the command's error or else the request's. An abort is no
+cause either, since Firefox can send it before the failure of a navigation that another
 replaces; it only rules out a restart, which would reuse the request. While two overlap, Firefox can label one's
 document request with the other's identity, so a request for the other's destination and not its own is the other's.
 Rejected: treating every new wire identity as
 supersession, matching destinations alone, requiring one trigger of the restart (a delayed load) as evidence for it,
 and using response status, retries or longer deadlines to hide the error.
+
+Nor does a navigation command's error prove that its navigation failed. Firefox can send the command's document
+request before starting its navigation, labeled with another navigation in flight that isn't going there, and then
+fail the command. The command keeps that request and stays open: its navigation takes the request as it starts, or
+ends superseded by a navigation that is ahead of it, or failed with the request's own error, or with the command's
+error once the page shows that nothing replaced the other. It ends at its request's failure without waiting for an
+error page, since Firefox may send none. Its request was sent before the navigation it shares an identity with could
+be replaced, so a command holding one is not a command waiting to start that supersedes another. Failing it at the
+error reply was rejected, since Firefox then loads the page.
 
 A failed BiDi navigation with its `navigate` or `reload` command unanswered ends when Firefox has finished it, not
 at its document request's `network.fetchError`: at its error page's commit under its own identity, at

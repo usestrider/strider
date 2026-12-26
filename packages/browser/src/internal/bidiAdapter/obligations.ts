@@ -32,6 +32,7 @@ import {
   isChallengeResponse,
   type NavigableEntry,
   navigableOf,
+  navigationOfRequest,
   networkContextOf,
   type ObligationEntry,
   type PendingAnswer,
@@ -61,7 +62,7 @@ export const requestSnapshot = (
       : {
         _tag: "Document",
         navigable: request.hopNavigable.id,
-        navigation: Option.fromUndefinedOr(request.navigation?.id)
+        navigation: Option.fromUndefinedOr(navigationOfRequest(request))
       },
     cause: request.cause,
     wallTime: request.wallTime,
