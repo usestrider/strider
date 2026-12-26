@@ -65,7 +65,7 @@ const onceHeldIsRequested = (page: Page.Page, act: "stop" | "navigate while busy
     }
     const poll = (): void =>
       void fetch("/asked").then((response) => response.text()).then(
-        (asked) => asked === "yes" ? run() : setTimeout(poll, 10),
+        (asked) => asked.includes("yes") ? run() : setTimeout(poll, 10),
         () => setTimeout(poll, 10)
       )
     poll()
