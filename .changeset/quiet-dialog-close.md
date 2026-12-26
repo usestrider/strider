@@ -2,7 +2,7 @@
 "@usestrider/browser": patch
 ---
 
-On stock WebKit, closing a page no longer takes about 30 seconds while a dialog is open on it, or on a popup of its context that Strider
-has sent input to, or while its script never yields and it has no init script, route, or emulation of its own. A setting held
-longer than the budget of the call that made it, such as an emulated color scheme or a route, is now taken back when
-its scope closes, and a release that fails is logged.
+On stock WebKit, closing a page no longer waits about 30 seconds for an open dialog on that page. The same is true of a
+dialog on a popup of its context that Strider has sent input to. Closing a page whose script never yields no longer
+waits on the cleanup of Strider's own file chooser script. A setting held longer than the budget of the call that made
+it is now taken back when its scope closes, and a release that fails is logged unless its page or context has gone.
