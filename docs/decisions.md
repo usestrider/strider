@@ -2748,7 +2748,10 @@ navigation, and never awaiting it, which leaves the setting unconfirmed when not
 
 A release on a page that is closing stops waiting by the same rule, for every command it sends, since the close that
 would end the hold comes after the releases. It still sends them, because a caller's finalizers can use the page before
-it closes. Skipping the release there, and a shorter timeout, were rejected.
+it closes. Skipping the release there, and a shorter timeout, were rejected. The WebKit adapter follows the rule for a
+dialog, since a page answers nothing while one is open; a navigation under way doesn't hold its replies. A dialog on
+another page of the same context counts there too: a popup shares its opener's web process, stock WebKit names no
+page's opener, and each context is a process of its own.
 
 ## A Chromium HTML drag enters where it starts and drops alone
 
