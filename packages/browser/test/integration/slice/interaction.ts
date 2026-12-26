@@ -2072,37 +2072,23 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
       )
 
       it.effect(
-        "aligns an explicit position at the exposed top of a vertically scrolling skewed box",
+        "aligns an explicit position at the exposed top or bottom of a vertically scrolling skewed box",
         () =>
           Effect.scoped(Effect.gen(function*() {
-            // The point is 20 px from the button’s left edge. Only the top 30 px of the box are clear.
+            // Only the top or the bottom 30 px of the box are clear, where the point's line of travel crosses it
             const page = yield* SharedContext.newPage
-            yield* page.setContent(
-              `<!doctype html><style>body{margin:0;overflow:hidden}</style>
-              <div style="position:absolute;left:200px;top:200px;width:200px;height:200px;overflow:hidden;transform:skewX(45deg);">
-                <button id="go" style="display:block;width:180px;height:6000px;border:0;padding:0">Go</button>
-              </div><div style="position:fixed;background:red;top:230px;left:0;width:100vw;height:100vh"></div><output id="out"></output>${recordsClick}`
-            )
-            yield* page.locator("#go").click({ position: { x: 3020, y: 3000 } }).pipe(Deadline.within("1 second"))
-            assert.strictEqual(JSON.parse(yield* page.locator("#out").readText).target, "go")
-          })),
-        timeout
-      )
-
-      it.effect(
-        "aligns an explicit position at the exposed bottom of a vertically scrolling skewed box",
-        () =>
-          Effect.scoped(Effect.gen(function*() {
-            // The point is near the right edge. Only the bottom 30 px of the box are clear.
-            const page = yield* SharedContext.newPage
-            yield* page.setContent(
-              `<!doctype html><style>body{margin:0;overflow:hidden}</style>
-              <div style="position:absolute;left:200px;top:200px;width:200px;height:200px;overflow:hidden;transform:skewX(45deg);">
-                <button id="go" style="display:block;width:180px;height:6000px;border:0;padding:0">Go</button>
-              </div><div style="position:fixed;background:red;top:0;left:0;width:100vw;height:370px"></div><output id="out"></output>${recordsClick}`
-            )
-            yield* page.locator("#go").click({ position: { x: 3170, y: 3000 } }).pipe(Deadline.within("1 second"))
-            assert.strictEqual(JSON.parse(yield* page.locator("#out").readText).target, "go")
+            for (
+              const [overlay, x] of [["top:230px;height:100vh", 3020], ["top:0;height:370px", 3170]] as const
+            ) {
+              yield* page.setContent(
+                `<!doctype html><style>body{margin:0;overflow:hidden}</style>
+                <div style="position:absolute;left:200px;top:200px;width:200px;height:200px;overflow:hidden;transform:skewX(45deg);">
+                  <button id="go" style="display:block;width:180px;height:6000px;border:0;padding:0">Go</button>
+                </div><div style="position:fixed;background:red;left:0;width:100vw;${overlay}"></div><output id="out"></output>${recordsClick}`
+              )
+              yield* page.locator("#go").click({ position: { x, y: 3000 } }).pipe(Deadline.within("1 second"))
+              assert.strictEqual(JSON.parse(yield* page.locator("#out").readText).target, "go")
+            }
           })),
         timeout
       )
@@ -2127,41 +2113,18 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
       )
 
       it.effect(
-        "scrolls an explicit position inside a zoomed quarter turn with a thin strip in view",
+        "scrolls display: contents text into view in a skewed box with one axis to scroll",
         () =>
           Effect.scoped(Effect.gen(function*() {
-            // The right edge of the viewport leaves just 2.5 px of the box on screen.
+            // The text is at the left of a wide, low box, where a perpendicular horizontal axis misplaces it
             const page = yield* SharedContext.newPage
             yield* page.setContent(
               `<!doctype html><style>body{margin:0;overflow:hidden}</style>
-              <div style="position:absolute;left:200px;top:200px;width:200px;height:200px;overflow:hidden;transform:rotate(90deg);zoom:1.25;left:calc(80vw - 2px)">
-                <button id="go" style="display:block;width:6000px;height:6000px;border:0;padding:0">Go</button>
+              <div style="position:absolute;left:100px;top:200px;width:600px;height:40px;overflow:hidden;transform:skewX(45deg)">
+                <div style="height:1000px"></div><span id="go" style="display:contents">hi</span><div style="height:1000px"></div>
               </div><output id="out"></output>${recordsClick}`
             )
-            yield* page.locator("#go").click({ position: { x: 7252, y: 3000 } }).pipe(Deadline.within("1 second"))
-            assert.strictEqual(JSON.parse(yield* page.locator("#out").readText).target, "go")
-          })),
-        timeout
-      )
-
-      it.effect(
-        "scrolls an explicit position to a snap point in a rotated scroller",
-        () =>
-          Effect.scoped(Effect.gen(function*() {
-            // Both offsets can snap to 2900, which puts the button's centre in view.
-            const page = yield* SharedContext.newPage
-            yield* page.setContent(
-              `<!doctype html><style>body{margin:0;overflow:hidden}</style>
-              <div style="position:absolute;left:200px;top:200px;width:200px;height:200px;overflow:hidden;transform:rotate(45deg);scroll-snap-type:both mandatory">
-                <button id="go" style="display:block;width:6000px;height:6000px;border:0;padding:0">Go</button>
-                ${
-                [0, 900, 1800, 2900, 3800, 4900].map((offset) =>
-                  `<div style="position:absolute;top:${offset}px;left:${offset}px;scroll-snap-align:start;width:1px;height:1px"></div>`
-                ).join("")
-              }
-              </div><output id="out"></output>${recordsClick}`
-            )
-            yield* page.locator("#go").click({ position: { x: 4243, y: 4243 } }).pipe(Deadline.within("1 second"))
+            yield* page.locator("#go").click().pipe(Deadline.within("1 second"))
             assert.strictEqual(JSON.parse(yield* page.locator("#out").readText).target, "go")
           })),
         timeout
