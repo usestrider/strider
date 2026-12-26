@@ -203,5 +203,32 @@ export const sharedContextChecks = (name: string, backend: Layer.Layer<Browser.B
       for (const source of ["previous document", "cross-origin frame", "service worker"] as const) {
         it.effect(`rejects ${source} state left in the shared context, and replaces it`, () => leaves(source), timeout)
       }
+
+      for (const dirty of [true, false]) {
+        const outcome = dirty ? "names the item and replaces the context" : "keeps the clean context"
+        it.effect(`when a script shadows localStorage, ${outcome}`, () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const shared = yield* SharedContext.Shared
+            const before = yield* shared.current
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              const script = dirty
+                ? "window.localStorage.setItem(\"left\", \"1\"); const localStorage = { length: 0 }"
+                : "const localStorage = {}"
+              yield* page.goto(fixtureUrl(origin, `<script>${script}</script>`), { waitUntil: "load" })
+              assert.strictEqual(yield* page.evaluateInMainWorld(() => window.localStorage.length), dirty ? 1 : 0)
+            }))
+            const left = yield* shared.settle
+            const after = yield* shared.current
+            if (dirty) {
+              assert.match(left.join("; "), /1 localStorage item/, `same context: ${before === after}`)
+              assert.notStrictEqual(after, before)
+            } else {
+              assert.deepStrictEqual(left, [])
+              assert.strictEqual(after, before)
+            }
+          }), timeout)
+      }
     })
   })
