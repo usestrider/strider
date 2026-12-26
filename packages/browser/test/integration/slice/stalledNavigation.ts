@@ -599,7 +599,7 @@ export const stalledNavigation = <E>(name: string, backend: Layer.Layer<Browser.
         timeout
       )
 
-      it.effect.skipIf(name === "Firefox")(
+      it.effect(
         "closes a page holding several settings promptly while its script never yields",
         () =>
           Effect.scoped(Effect.gen(function*() {
@@ -620,6 +620,8 @@ export const stalledNavigation = <E>(name: string, backend: Layer.Layer<Browser.
               { implementation: "script" }
             ).pipe(Scope.provide(closing))
             yield* page.goto(served.fixture("<p>start</p>"), { waitUntil: "load" })
+            yield* page.evaluateHandleInMainWorld(() => ({})).pipe(Scope.provide(closing))
+            yield* page.keyboard.hold("Shift").pipe(Scope.provide(closing))
             yield* page.evaluateInMainWorld(() => {
               const channel = new MessageChannel()
               channel.port1.onmessage = () => {
@@ -637,8 +639,7 @@ export const stalledNavigation = <E>(name: string, backend: Layer.Layer<Browser.
             assert(Exit.isSuccess(exit), `close: ${String(exit)} after ${elapsed} ms`)
             assert.isBelow(elapsed, 5_000, `the close took ${elapsed} ms`)
           })),
-        // Long enough to show how long the close takes when it waits for each setting
-        300_000
+        timeout
       )
 
       it.effect(
