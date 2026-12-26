@@ -31,6 +31,8 @@ import { chromium, firefox as playwrightFirefox } from "playwright-core"
 import { remote } from "./benchmarks/remote.ts"
 import { keepingFailure } from "./failures.ts"
 import { browserArgs, descendants, rendererCpu, type Stats, stats } from "./measure.ts"
+import { writeStart } from "./metadata.ts"
+import { parseOptions } from "./options.ts"
 import * as Recordings from "./recordings.ts"
 import { type Measurements, writeRunReport } from "./report.ts"
 import { publish, runScenarios } from "./runner.ts"
@@ -39,46 +41,7 @@ import { selectRecordings, selectScenarios, supportedOn } from "./selection.ts"
 import { start } from "./site.ts"
 
 const argv = process.argv.slice(2)
-const option = (name: string) => {
-  const prefix = `${name}=`
-  for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i]!
-    if (arg === name) return argv[i + 1]
-    if (arg.startsWith(prefix)) return arg.slice(prefix.length)
-  }
-  return undefined
-}
-const runs = Number(option("--runs") ?? "10")
-if (!Number.isSafeInteger(runs) || runs < 1) throw new Error("--runs must be a positive integer")
-const engine = option("--browser") ?? "chromium"
-if (engine !== "chromium" && engine !== "firefox") throw new Error("--browser must be chromium or firefox")
-const output = option("--output")
-const patchedFirefox = option("--playwright-firefox")
-if (engine === "firefox" && patchedFirefox === undefined) {
-  throw new Error("Firefox requires --playwright-firefox pointing to the provisioned patched executable")
-}
-const only = option("--only")
-let onlyCount = 0
-for (let i = 0; i < argv.length; i++) {
-  const arg = argv[i]!
-  let value: string | undefined
-  if (arg === "--only") {
-    onlyCount++
-    value = argv[i + 1]
-    if (value !== undefined && !value.startsWith("--")) i++
-  } else if (arg.startsWith("--only=")) {
-    onlyCount++
-    value = arg.slice("--only=".length)
-  } else {
-    continue
-  }
-  if (onlyCount > 1) {
-    throw new Error("--only may only be passed once")
-  }
-  if (value === undefined || value.startsWith("--") || value.split(",").every((name) => name.trim() === "")) {
-    throw new Error("--only requires one or more comma-separated scenario names")
-  }
-}
+const { engine, only, option, output, patchedFirefox, runs } = parseOptions(argv)
 
 // The focused Q82 path uses the same fixture and profiler without requiring demo recordings.
 if (argv.includes("--q82")) {
@@ -117,36 +80,12 @@ if (output !== undefined) {
     throw new Error("--output must be absolute and outside the worktree")
   }
   fs.mkdirSync(output, { recursive: false })
-  fs.writeFileSync(
-    path.join(output, "start.json"),
-    JSON.stringify(
-      {
-        started: new Date().toISOString(),
-        argv,
-        cwd: root,
-        node: process.version,
-        platform: process.platform,
-        architecture: process.arch,
-        release: os.release(),
-        cpus: os.cpus(),
-        memory: os.totalmem(),
-        load: os.loadavg(),
-        environment: Object.fromEntries(
-          // By name, and never a credential: the output directory is retained, and the bucket's keys are STRIDER_ variables
-          Object.entries(process.env).filter(([key]) =>
-            /^(STRIDER_|FONTCONFIG_|ALSA_|LANG$|LC_|TZ$)/.test(key) &&
-            !key.startsWith("STRIDER_RECORDINGS_") &&
-            !/SECRET|TOKEN|PASSWORD|CREDENTIAL|KEY|AUTH/i.test(key)
-          )
-        )
-      },
-      null,
-      2
-    )
-  )
+  writeStart(output, argv, process.env)
   for (
     const file of [
       "bin.ts",
+      "options.ts",
+      "metadata.ts",
       "runner.ts",
       "failures.ts",
       "report.ts",
@@ -623,9 +562,18 @@ const metadata = {
     : undefined,
   sourceCommit: commit,
   sourceHashes: Object.fromEntries(
-    ["bin.ts", "runner.ts", "failures.ts", "report.ts", "scenarios.ts", "site.ts", "recordings.ts", "measure.ts"].map((
-      file
-    ) => [file, hash(path.join(import.meta.dirname, file))])
+    [
+      "bin.ts",
+      "options.ts",
+      "metadata.ts",
+      "runner.ts",
+      "failures.ts",
+      "report.ts",
+      "scenarios.ts",
+      "site.ts",
+      "recordings.ts",
+      "measure.ts"
+    ].map((file) => [file, hash(path.join(import.meta.dirname, file))])
   ),
   lockHash: hash(path.join(root, "pnpm-lock.yaml")),
   flakeHash: hash(path.join(root, "flake.lock")),
