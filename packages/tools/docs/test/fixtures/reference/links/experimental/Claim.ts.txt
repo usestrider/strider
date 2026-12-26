@@ -1,0 +1,14 @@
+/**
+ * An experimental page.
+ *
+ * @since 0.1.0
+ */
+
+/**
+ * Claims a `Page`, then `Page.close` or `Page.claim` in a `Browser`.
+ *
+ * @stability unstable
+ * @category models
+ * @since 0.1.0
+ */
+export const make = 1

@@ -1,0 +1,23 @@
+/**
+ * An experimental module that sorts before its top-level namesake.
+ *
+ * @since 0.1.0
+ */
+
+/**
+ * Claims a page.
+ *
+ * @stability unstable
+ * @category models
+ * @since 0.1.0
+ */
+export const claim = 1
+
+/**
+ * Closes a claim.
+ *
+ * @stability unstable
+ * @category models
+ * @since 0.1.0
+ */
+export const close = 1

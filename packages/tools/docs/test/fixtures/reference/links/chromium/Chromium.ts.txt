@@ -14,3 +14,12 @@
  * @since 0.1.0
  */
 export const layer = 1
+
+/**
+ * Opens a `Page`; see `Page.close` and `Page.claim`.
+ *
+ * @stability unstable
+ * @category models
+ * @since 0.1.0
+ */
+export const pages = 1

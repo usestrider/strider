@@ -181,6 +181,18 @@ describe("inline code links in the generated reference", () => {
     expect(linksOf("protocol/Raw")).toMatchObject({ "DOM.getDocument": "cdp/DOM#getDocument" })
   })
 
+  it("prefers a page's own entry point, then a top-level module", () => {
+    const topLevel = { Page: "Page", "Page.close": "Page#close", "Page.claim": "experimental/Page#claim" }
+    expect(linksOf("Browser")).toMatchObject(topLevel)
+    expect(linksOf("chromium/Chromium")).toMatchObject(topLevel)
+    expect(linksOf("experimental/Claim")).toMatchObject({
+      Page: "experimental/Page",
+      "Page.close": "experimental/Page#close",
+      "Page.claim": "experimental/Page#claim",
+      Browser: "Browser"
+    })
+  })
+
   it("keeps linking within a protocol section", () => {
     expect(linksOf("cdp/DOM")).toMatchObject({ Target: "cdp/Target", "DOM.hideHighlight": "cdp/DOM#hideHighlight" })
   })
