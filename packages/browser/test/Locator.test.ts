@@ -2388,6 +2388,7 @@ describe("a call inside an action's attempt that is unanswered at the deadline",
       readonly textInsertion?: Adapter.AdapterConnection["textInsertion"]
       /** The action sleeps before the held call: the clock moves past the sleep once the first lookup answered. */
       readonly sleeps?: boolean
+      readonly holdRealmAfterLookups?: number
     },
     action: (page: Page.Page) => Effect.Effect<unknown, E>
   ) {
@@ -2411,7 +2412,10 @@ describe("a call inside an action's attempt that is unanswered at the deadline",
         ...(options.textInsertion === undefined ? {} : { textInsertion: options.textInsertion }),
         dispatchInput: () => Effect.void,
         contentFrame: () => Effect.succeedSome(Target.NavigableId.make("child")),
-        realm: (document) => Effect.succeed(Target.RealmId.make(document)),
+        realm: (document) =>
+          options.holdRealmAfterLookups !== undefined && counts.get("element") === options.holdRealmAfterLookups
+            ? Effect.andThen(Deferred.succeed(held, undefined), Effect.never)
+            : Effect.succeed(Target.RealmId.make(document)),
         evaluate: Effect.fnUntraced(function*(realm, call) {
           if (call.functionDeclaration === Engine.install) {
             return { _tag: "Value", value: { type: "string", value: "installed" } } as const
@@ -2577,6 +2581,12 @@ describe("a call inside an action's attempt that is unanswered at the deadline",
   it.effect("a synthetic drag whose lookup is unanswered says what the checks saw", () =>
     expectHint(outside, "NotSent", {
       answer: (call) => call.op === "element" ? "hold" : seen(call, { draggable: true })
+    }, syntheticDragTo))
+
+  it.effect("a synthetic drag waiting for the realm after both lookups says what the checks saw", () =>
+    expectHint(outside, "NotSent", {
+      holdRealmAfterLookups: 2,
+      answer: (call) => seen(call, { draggable: true })
     }, syntheticDragTo))
 
   it.effect("a synthetic drag whose events are unanswered says they may have been sent", () =>
