@@ -17,7 +17,8 @@ const spawnTestTimeout = spawnTimeout + 5_000
 
 /**
  * Parses `args` and runs the CLI's own `--upload` and `--record` branches, with no bucket credentials and nothing
- * that would launch a browser. Gives what was printed, with a thrown error's message as standard error.
+ * that would launch a browser. Gives what was printed and the status the process would end with: the first one passed
+ * to `process.exit`, 1 for an uncaught error, whose message is added to standard error, or 0.
  */
 const runRecordingModes = async (args: ReadonlyArray<string>) => {
   const source = fs.readFileSync(bin, "utf8")
@@ -27,6 +28,7 @@ const runRecordingModes = async (args: ReadonlyArray<string>) => {
   expect(end).toBeGreaterThan(start)
   let stdout = ""
   let stderr = ""
+  let status: number | undefined
   try {
     await vm.runInNewContext(`(async () => {${stripTypeScriptTypes(source.slice(start, end))}})()`, {
       ...parseOptions(args),
@@ -41,15 +43,37 @@ const runRecordingModes = async (args: ReadonlyArray<string>) => {
       Effect: { scoped: () => undefined },
       process: {
         stderr: { write: (text: string) => stderr += text },
-        exit: (status: number) => {
-          throw new Error(`exit ${status}`)
+        exit: (code: number) => {
+          status ??= code
+          // Stops the lines there, as the process would
+          throw new Error("process.exit")
         }
       }
     })
   } catch (error) {
-    stderr += (error as Error).message
+    if (status === undefined) {
+      status = 1
+      stderr += (error as Error).message
+    }
   }
-  return { stdout, stderr }
+  return { status: status ?? 0, stdout, stderr }
+}
+
+/** Runs the scenario runner's own selection lines, before any recording is fetched or browser started. */
+const runSelection = (only: string | undefined, engine: "chromium" | "firefox") => {
+  const source = fs.readFileSync(bin, "utf8")
+  const start = source.indexOf("const selected =")
+  const end = source.indexOf("if (selected.length === 0)", start)
+  expect(start).toBeGreaterThanOrEqual(0)
+  expect(end).toBeGreaterThan(start)
+  return vm.runInNewContext(`${stripTypeScriptTypes(source.slice(start, end))}\nselected`, {
+    scenarios,
+    selectScenarios,
+    supportedOn,
+    only,
+    paired: false,
+    engine
+  }) as ReadonlyArray<{ readonly name: string }>
 }
 
 it("prepares a fresh scenario working directory before constructing browser layers", async () => {
@@ -122,25 +146,12 @@ it("excludes the Chromium-only scenarios from a Firefox run", () => {
 
 it("rejects an unknown scenario name in an ordinary run", () => {
   const { only } = parseOptions(["--only", "no-such-scenario"])
-  expect(() => selectScenarios(scenarios, only, false)).toThrow("Unknown scenarios: no-such-scenario")
+  expect(() => runSelection(only, "chromium")).toThrow("Unknown scenarios: no-such-scenario")
 })
 
 it("applies the Firefox exclusion in the scenario runner", () => {
-  // Execute the runner's selection before recording fetch or browser startup. Calling the helper directly would
-  // miss a runner that accidentally stopped using it.
-  const source = fs.readFileSync(path.resolve(import.meta.dirname, "../src/bin.ts"), "utf8")
-  const start = source.indexOf("const selected =")
-  const end = source.indexOf("if (selected.length === 0)", start)
-  expect(start).toBeGreaterThanOrEqual(0)
-  expect(end).toBeGreaterThan(start)
-  const chosen = vm.runInNewContext(`${stripTypeScriptTypes(source.slice(start, end))}\nselected`, {
-    scenarios,
-    selectScenarios,
-    supportedOn,
-    only: undefined,
-    paired: false,
-    engine: "firefox"
-  }) as ReadonlyArray<{ readonly name: string }>
+  // Calling the helper directly would miss a runner that accidentally stopped using it
+  const chosen = runSelection(undefined, "firefox")
   expect(chosen.map((scenario) => scenario.name)).toContain("many-pages")
   expect(chosen.map((scenario) => scenario.name)).not.toContain("many-pages-emulated")
   expect(chosen.map((scenario) => scenario.name)).not.toContain("the-internet-drag")
@@ -198,7 +209,8 @@ it.each(["scenarios", "bench"])("copies the %s comparison driver into a benchmar
 
 it("rejects --upload and --record when --only selects scenarios with no recording", async () => {
   for (const flag of ["--upload", "--record"]) {
-    const { stderr } = await runRecordingModes([flag, "--only", "login"])
+    const { status, stderr } = await runRecordingModes([flag, "--only", "login"])
+    expect(status).toBe(1)
     expect(stderr).toContain("None of the selected scenarios use a recording: login")
   }
 })
@@ -222,7 +234,8 @@ it("keeps helpers used by both libraries out of their reported implementation li
 it.each([{ example: "missing", args: ["--only"] }, { example: "empty", args: ["--only", ""] }])(
   "rejects an upload with a $example --only value",
   async ({ args }) => {
-    const { stderr } = await runRecordingModes(["--upload", ...args])
+    const { status, stderr } = await runRecordingModes(["--upload", ...args])
+    expect(status).toBe(1)
     expect(stderr).toMatch(/--only|scenario names/i)
     expect(stderr).not.toContain("--upload needs")
   }
@@ -269,7 +282,8 @@ it.each([
 ])(
   "rejects $mode with $example --only input before running",
   async ({ args, message }) => {
-    const { stderr, stdout } = await runRecordingModes(args)
+    const { status, stderr, stdout } = await runRecordingModes(args)
+    expect(status).toBe(1)
     expect(stderr).toMatch(message ?? /--only|scenario names/i)
     expect(stderr).not.toContain("--upload needs")
     expect(stdout).not.toContain("recording ")
@@ -277,7 +291,8 @@ it.each([
 )
 
 it("honors attached --only=saucedemo for --upload without falling back to all recordings", async () => {
-  const { stderr, stdout } = await runRecordingModes(["--upload", "--only=saucedemo"])
+  const { status, stderr, stdout } = await runRecordingModes(["--upload", "--only=saucedemo"])
+  expect(status).toBe(1)
   expect(stderr).toContain("--upload needs")
   expect(stderr).not.toContain("the-internet")
   expect(stdout).not.toContain("the-internet")
