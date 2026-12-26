@@ -228,8 +228,8 @@ export const moduleView = async (entry: Entry, entries: ReadonlyArray<Entry>): P
   // another module of the package. Where modules share a name, this page's entry point (top level, `experimental`,
   // `cdp`, …) comes first, then a top-level module, then another entry point's. Protocol domains also share names
   // with Effect's services and the web's APIs, so a name alone never links to another section's domain; on the raw
-  // protocol's pages, a name a public module and a domain share stays plain. A member's name links to the first
-  // module in that order that declares it, and to another section's domain only if just one of them does.
+  // protocol's pages, a name a domain also has stays plain. A member's name goes to a module that declares it, in
+  // that order, then to another section's domain. Where two modules rank alike, the name stays plain.
   const siblings = new Map<string, Array<Entry>>()
   for (const e of entries) {
     if (e.data.packageName !== data.packageName) continue
@@ -243,19 +243,26 @@ export const moduleView = async (entry: Entry, entries: ReadonlyArray<Entry>): P
     const named = siblings.get(head!) ?? []
     const isDomain = (e: Entry) => sections[e.data.section as SectionKey].generated
     const own = named.filter((e) => entryPointOf(e) === entryPointOf(entry))
-    // Top-level modules before those under another entry point
     const others = named.filter((e) => !own.includes(e))
-      .sort((a, b) => Number(entryPointOf(a) !== "") - Number(entryPointOf(b) !== ""))
     const shared = others.filter((e) => !isDomain(e))
     const domains = others.filter(isDomain)
+    // In order of preference; only the first group with a match counts, and only if it has just one
+    const groups = [
+      own,
+      shared.filter((e) => entryPointOf(e) === ""),
+      shared.filter((e) => entryPointOf(e) !== "")
+    ]
+    const only = (matches: (e: Entry) => boolean, ranked: ReadonlyArray<ReadonlyArray<Entry>>) => {
+      const found = ranked.map((group) => group.filter(matches)).find((group) => group.length > 0)
+      return found?.length === 1 ? found[0] : undefined
+    }
     if (rest.length === 0) {
-      const ambiguous = data.section === "protocol" && domains.length > 0
-      const target = own[0] ?? (ambiguous ? undefined : shared[0])
+      if (data.section === "protocol" && domains.length > 0) return undefined
+      const target = only(() => true, groups)
       return target === undefined ? undefined : routeOf(target)
     }
     const declares = (e: Entry) => (moduleReflection(e).children ?? []).some((c) => c.name === rest[0])
-    const declaring = domains.filter(declares)
-    const target = own.find(declares) ?? shared.find(declares) ?? (declaring.length === 1 ? declaring[0] : undefined)
+    const target = only(declares, [...groups, domains])
     return target === undefined ? undefined : `${routeOf(target)}#${rest.join(".")}`
   }
 

@@ -194,8 +194,9 @@ describe("inline code links in the generated reference", () => {
   })
 
   it("resolves equally ranked public modules independently of collection order", () => {
-    expect(linksOf("Browser")).toHaveProperty("Claim")
-    expect(linksOf("Browser")).toHaveProperty(["Claim.make"])
+    const tied = { Claim: null, "Claim.make": null }
+    expect(linksOf("Browser")).toMatchObject(tied)
+    expect(linksOf("reversed/Browser")).toMatchObject(tied)
     expect(linksOf("reversed/Browser")).toEqual(linksOf("Browser"))
   })
 
