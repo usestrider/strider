@@ -351,6 +351,40 @@ describe("A creation whose caller is interrupted", () => {
       })
     ))
 
+  it.effect("does not leave a page started by an older fork at the end of a slow release", () =>
+    run((gates) =>
+      Effect.gen(function*() {
+        const context = yield* defaultContext
+        const scope = yield* Scope.make()
+        const start = yield* Deferred.make<void>()
+        // This fork is interrupted after the owned page's release. It can still start a page during that wait.
+        yield* Deferred.await(start).pipe(
+          Effect.andThen(context.newPage),
+          Scope.provide(scope),
+          Effect.forkIn(scope)
+        )
+        yield* Deferred.succeed(gates.page, undefined)
+        yield* context.newPage.pipe(Scope.provide(scope))
+        gates.silent = true
+        const closing = yield* Scope.close(scope, Exit.void).pipe(Effect.forkScoped)
+        yield* TestClock.adjust(29999)
+        gates.silent = false
+        gates.page = yield* Deferred.make<void>()
+        yield* Deferred.succeed(start, undefined)
+        yield* settle
+        yield* TestClock.adjust(1)
+        yield* settle
+        const finished = closing.pollUnsafe()
+        const pending = gates.made.slice(1)
+        yield* Deferred.succeed(gates.page, undefined)
+        yield* settle
+        if (pending.length > 0) {
+          assert.isUndefined(finished, "the scope closed before the new page could be closed")
+          assert.deepStrictEqual(gates.closed, pending)
+        }
+      })
+    ))
+
   it.effect("shares the cleanup wait when closing the scope interrupts several pending pages", () =>
     run((gates) =>
       Effect.gen(function*() {

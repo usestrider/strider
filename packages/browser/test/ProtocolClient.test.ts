@@ -300,6 +300,49 @@ describe("ProtocolClient", () => {
       assert.deepStrictEqual(outcomes, ["success"])
     }))
 
+  it.effect("keeps a late release pending when its command's write fails after the reply", () =>
+    Effect.gen(function*() {
+      const browser = yield* makeBrowser
+      const written = yield* Deferred.make<void, Transport.TransportError>()
+      const client = yield* ProtocolClient.make({
+        ...browser.transport,
+        send: (message) =>
+          browser.transport.send(message).pipe(
+            Effect.andThen(message.includes("Target.createTarget") ? Deferred.await(written) : Effect.void)
+          )
+      }, CdpWire.wire)
+      const scope = yield* Scope.make()
+      let open = 0
+      const writing = yield* client.root.start(Target.createTarget({ url: "about:blank" }), scope).pipe(
+        Effect.provideService(ProtocolClient.LateCommands, {
+          add: () => {
+            open++
+            return () => void open--
+          }
+        }),
+        Effect.exit,
+        Effect.forkScoped
+      )
+      const command = yield* browser.next
+      yield* Scope.close(scope, Exit.void)
+      yield* browser.receive({ id: command.id, result: { targetId: "T" } })
+      const close = yield* browser.next
+      assert.strictEqual(close.method, "Target.closeTarget")
+      assert.strictEqual(open, 1)
+      yield* Deferred.fail(
+        written,
+        new Transport.TransportError({
+          reason: new Transport.ConnectionLost({ initiator: "remote", description: "write failed after reply" })
+        })
+      )
+      assert(Exit.isFailure(yield* Fiber.join(writing)))
+      assert.strictEqual(open, 1, "the late handler is still waiting for the close")
+      yield* browser.receive({ id: close.id, result: { success: true } })
+      yield* browser.delivered
+      for (let i = 0; i < 20; i++) yield* Effect.yieldNow
+      assert.strictEqual(open, 0)
+    }))
+
   it.effect("records a successful command outcome before its waiter consumes the result", () =>
     Effect.gen(function*() {
       const browser = yield* makeBrowser
