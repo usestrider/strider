@@ -7689,6 +7689,191 @@ describe("BidiAdapter state", () => {
       assert.strictEqual(page.document!.url, slow)
     }))
 
+  // Firefox 158 drops the load of a page that navigates elsewhere or calls `window.stop()`, and may send nothing more
+  // for it. The page's answer, held here until every event is applied, is what shows whether a navigation replaced it.
+  const droppedLoad = Effect.fnUntraced(function*() {
+    const url = "http://example.test/arrived"
+    const slow = "http://example.test/slow-page"
+    const entered = yield* Deferred.make<void>()
+    const release = yield* Deferred.make<void>()
+    const answer = yield* Deferred.make<void>()
+    const { facts, page, state } = yield* withPage({
+      "browsingContext.navigate": Effect.gen(function*() {
+        yield* Deferred.succeed(entered, undefined)
+        yield* Deferred.await(release)
+        return yield* Effect.fail(
+          new Protocol.ProtocolError({
+            reason: new Protocol.Rejected({
+              method: "browsingContext.navigate",
+              reason: "Unrecognized",
+              code: "unknown error",
+              description: "Error: NS_BINDING_ABORTED"
+            })
+          })
+        )
+      }),
+      "script.evaluate": Effect.as(Deferred.await(answer), {
+        type: "success",
+        realm: "R",
+        result: { type: "number", value: 0 }
+      })
+    })
+    const handlers = Contexts.register(Network.register(Navigation.register(Kit.handlers<State.Event>())))
+    const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+    const info = (navigation: string, eventUrl = url) => ({
+      context: "C1",
+      navigation,
+      url: eventUrl,
+      timestamp: navigation === "B" || navigation === "M" ? 1798250967020 : 1798250967000
+    })
+    const request = (navigation: string, id = "goto", eventUrl = url) => ({
+      ...info(navigation, eventUrl),
+      redirectCount: 0,
+      isBlocked: false,
+      request: { request: id, url: eventUrl, method: "GET", headers: [], destination: "document", bodySize: 0 }
+    })
+    const respond = (navigation: string) =>
+      event("network.responseStarted", {
+        ...request(navigation),
+        response: { url, status: 200, statusText: "OK", protocol: "HTTP/1.1", headers: [], fromCache: false }
+      })
+    const drop = (navigation: string, errorText: string, id = "goto") =>
+      event("network.fetchError", { ...request(navigation, id), errorText })
+    const goto = Effect.gen(function*() {
+      const running = yield* Effect.forkChild(
+        Navigation.navigate(state, page.id, url, { referrer: Option.none(), referrerPolicy: Option.none() })
+      )
+      yield* Deferred.await(entered)
+      const reserved = page.expected.list.at(-1)!.id
+      return {
+        reserved,
+        reply: Effect.gen(function*() {
+          yield* Deferred.succeed(release, undefined)
+          assert.strictEqual(yield* Fiber.join(running), reserved)
+        })
+      }
+    })
+    /** Answers the page's evaluation, then returns how the navigation ended. */
+    const outcomes = (navigation: PageNavigation.Id) =>
+      Effect.gen(function*() {
+        yield* Deferred.succeed(answer, undefined)
+        for (let turn = 0; turn < 10; turn++) yield* Effect.yieldNow
+        yield* state.buffer.flush
+        return facts.filter((fact) => fact._tag === "NavigationEnded")
+          .filter((fact) => fact.navigation === navigation).map((fact) => fact.outcome)
+      })
+    return { url, slow, event, facts, info, request, respond, drop, goto, outcomes, page, state }
+  })
+
+  const noParent = "NS_ERROR_DOCUMENT_LOAD_LISTENER_NO_PARENT_CHANNEL"
+  const failedWith = (outcomes: ReadonlyArray<Adapter.NavigationOutcome>, error: RegExp) => {
+    assert.lengthOf(outcomes, 1)
+    const outcome = outcomes[0]!
+    assert(outcome._tag === "Failed", outcome._tag)
+    assert.match(outcome.error, error)
+  }
+
+  it.effect("supersedes a goto whose response a busy page drops by navigating elsewhere", () =>
+    Effect.gen(function*() {
+      const { drop, event, facts, goto, info, outcomes, respond, request, slow, state } = yield* droppedLoad()
+      const { reply, reserved } = yield* goto
+      event("browsingContext.navigationStarted", info("A"))
+      event("network.beforeRequestSent", request("A"))
+      respond("A")
+      drop("A", noParent)
+      yield* reply
+      event("browsingContext.navigationFailed", info("A"))
+      event("browsingContext.navigationStarted", info("B", slow))
+      const by = state.navigations.get("B")!.id
+      assert.deepStrictEqual(yield* outcomes(reserved), [{ _tag: "Superseded", by }])
+      const failed = facts.find((fact) => fact._tag === "RequestFailed")
+      assert.isTrue(failed?.canceled)
+    }))
+
+  for (
+    const { error, name, response } of [
+      { name: "a busy page stops as its response arrives", error: noParent, response: true },
+      { name: "the page stops before its response", error: "NS_BINDING_ABORTED", response: false }
+    ]
+  ) {
+    for (const first of ["reply", "request's error"] as const) {
+      it.effect(`fails a goto with its command's error when ${name}, the ${first} first`, () =>
+        Effect.gen(function*() {
+          const { drop, event, goto, info, outcomes, request, respond } = yield* droppedLoad()
+          const { reply, reserved } = yield* goto
+          event("browsingContext.navigationStarted", info("A"))
+          event("network.beforeRequestSent", request("A"))
+          if (response) respond("A")
+          if (first === "reply") yield* reply
+          drop("A", error)
+          if (first !== "reply") yield* reply
+          failedWith(yield* outcomes(reserved), /^(?!NS_).*NS_BINDING_ABORTED/)
+        }))
+    }
+  }
+
+  for (
+    const { error, name, response } of [
+      { name: "a busy page stops as its response arrives", error: noParent, response: true },
+      { name: "the page stops before its response", error: "NS_BINDING_ABORTED", response: false }
+    ]
+  ) {
+    it.effect(`fails the page's own navigation with its request's error when ${name}`, () =>
+      Effect.gen(function*() {
+        const { drop, event, info, outcomes, request, respond, state } = yield* droppedLoad()
+        event("browsingContext.navigationStarted", info("A"))
+        const navigation = state.navigations.get("A")!.id
+        event("network.beforeRequestSent", request("A"))
+        if (response) respond("A")
+        drop("A", error)
+        failedWith(yield* outcomes(navigation), new RegExp(`^${error}$`))
+      }))
+  }
+
+  it.effect("supersedes the page's own navigation whose response it drops by navigating elsewhere", () =>
+    Effect.gen(function*() {
+      const { drop, event, info, outcomes, request, respond, slow, state } = yield* droppedLoad()
+      event("browsingContext.navigationStarted", info("A"))
+      const navigation = state.navigations.get("A")!.id
+      event("network.beforeRequestSent", request("A"))
+      respond("A")
+      drop("A", noParent)
+      event("browsingContext.navigationFailed", info("A"))
+      event("browsingContext.navigationStarted", info("B", slow))
+      const by = state.navigations.get("B")!.id
+      assert.deepStrictEqual(yield* outcomes(navigation), [{ _tag: "Superseded", by }])
+    }))
+
+  for (const first of ["reply", "request's error"] as const) {
+    it.effect(`supersedes a goto Firefox drops without a parent channel under another load, the ${first} first`, () =>
+      Effect.gen(function*() {
+        const { drop, event, goto, info, outcomes, request, slow, state } = yield* droppedLoad()
+        const { reply, reserved } = yield* goto
+        event("browsingContext.navigationStarted", info("N", slow))
+        const by = state.navigations.get("N")!.id
+        event("network.beforeRequestSent", request("N"))
+        event("network.beforeRequestSent", request("N", "slow", slow))
+        if (first === "reply") yield* reply
+        drop("N", noParent)
+        if (first !== "reply") yield* reply
+        assert.deepStrictEqual(yield* outcomes(reserved), [{ _tag: "Superseded", by }])
+      }))
+  }
+
+  it.effect("fails a goto Firefox starts only after dropping its request, with nothing to replace it", () =>
+    Effect.gen(function*() {
+      const { drop, event, goto, info, outcomes, request, slow } = yield* droppedLoad()
+      const { reply, reserved } = yield* goto
+      event("browsingContext.navigationStarted", info("N", slow))
+      event("network.beforeRequestSent", request("N"))
+      event("network.beforeRequestSent", request("N", "slow", slow))
+      yield* reply
+      event("browsingContext.navigationFailed", info("N", slow))
+      drop("N", noParent)
+      event("browsingContext.navigationStarted", info("M"))
+      failedWith(yield* outcomes(reserved), /NS_BINDING_ABORTED/)
+    }))
+
   it.effect("fails a rejected goto with no competing load after draining only the events observed at its reply", () =>
     Effect.gen(function*() {
       const url = "http://example.test/arrived"
