@@ -2136,6 +2136,22 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
       )
 
       it.effect(
+        "aligns a covered explicit position within the part of a quarter-turned scrollport in view",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            // The overlay covers the middle of the strip on screen
+            const { url } = yield* fixture(() =>
+              `<!doctype html><style>body{margin:0;overflow:hidden}</style><div style="position:fixed;overflow:auto;left:-200px;top:calc(100vh + 350px);width:1200px;height:200px;transform:rotate(90deg)"><button id="go" style="display:block;width:6000px;height:6000px;border:0;padding:0">Go</button></div><div style="position:fixed;left:300px;top:calc(100vh - 100px);width:200px;height:100px;background:red"></div><output id="out"></output>${recordsClick}`
+            )
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.locator("#go").click({ position: { x: 3000, y: 3000 } }).pipe(Deadline.within("1 second"))
+            assert.strictEqual(JSON.parse(yield* page.locator("#out").readText).target, "go")
+          })),
+        timeout
+      )
+
+      it.effect(
         "leaves a scroller at its end there when the page brings an explicit position into view",
         () =>
           Effect.scoped(Effect.gen(function*() {
