@@ -339,6 +339,9 @@ const deadlineTimeout = (
   return failure.pendingNavigation === true ? Operation.markPendingNavigationTimeout(timeout) : timeout
 }
 
+/** How a call to a fill's guard fails. */
+type FillGuardFailure = Locator.LocatorError | Target.TargetGone | Deadline.Timeout | DeadlineFailure
+
 /** Reads a property path from an element in the page: a step through anything but an object reads `undefined`. */
 const readPath = (element: Element, path: ReadonlyArray<string>): unknown => {
   let value: unknown = element
@@ -2518,14 +2521,9 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
     const cleanupPreInput = Effect.fnUntraced(function*(
       this: LocatorImpl,
       armedTargets: ReadonlyArray<(typeof targets)[number]>,
-      watch:
-        | Fiber.Fiber<
-          Extract<Engine.Response, { _tag: "FillGuard" }>,
-          Locator.LocatorError | Target.TargetGone | Deadline.Timeout | DeadlineFailure
-        >
-        | undefined
+      watches: ReadonlyArray<Fiber.Fiber<Extract<Engine.Response, { _tag: "FillGuard" }>, FillGuardFailure>>
     ) {
-      if (watch !== undefined) {
+      for (const watch of watches) {
         yield* Fiber.interrupt(watch).pipe(Effect.forkIn(this.owner.runtime.model.scope, { startImmediately: true }))
       }
       const pending = new Set<(typeof targets)[number]>(armedTargets)
@@ -2575,9 +2573,9 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           ? targetFrame
           : undefined)
     }).bind(this)
-    // The browser answers for its own insertion or key alike whether it went in or the guard stopped it. Only the
-    // guards know which, and the page may close before they are asked, so a wait sent before the target's is armed
-    // answers from the input's own event
+    // The browser answers for its own insertion or key alike whether it went in or a guard stopped it. Only the guards
+    // know which, and the page may close before they are asked, so a wait sent before each is armed reports a block
+    // from the input's own event
     const native = Option.isNone(Runtime.insertsInPage(this.owner.runtime, events))
     // What the target's guard watches that input for: the text it brings, or none for the Delete key
     const typed = events.find((event) => event._tag === "InsertText")?.text ?? ""
@@ -2589,16 +2587,19 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
             outcomes = []
             return { navigating: targetFrame } as const
           }
-          const watch = native
-            ? yield* Effect.forkChild(call(routed.document, { op: "fillWatch" }), { startImmediately: true })
-            : undefined
+          const watches: Array<Fiber.Fiber<Extract<Engine.Response, { _tag: "FillGuard" }>, FillGuardFailure>> = []
           const guards: Array<Extract<Engine.Response, { _tag: "FillGuard" }>> = []
           for (const target of targets) {
             if (Runtime.pendingNavigation(page.state.getUnsafe(), page.id, targetFrame) !== undefined) {
-              yield* cleanupPreInput(armed, watch)
+              yield* cleanupPreInput(armed, watches)
               return { navigating: targetFrame } as const
             }
             armed.push(target)
+            if (native) {
+              watches.push(
+                yield* Effect.forkChild(call(target.document, { op: "fillWatch" }), { startImmediately: true })
+              )
+            }
             const reply = yield* Effect.raceFirst(
               Effect.map(
                 call(target.document, {
@@ -2615,38 +2616,54 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
               Effect.as(Runtime.navigationPending(page, targetFrame), { _tag: "Navigating" as const })
             )
             if (reply._tag === "Navigating") {
-              yield* cleanupPreInput(armed, watch)
+              yield* cleanupPreInput(armed, watches)
               return { navigating: targetFrame } as const
             }
             guards.push(reply.value)
           }
+          // Input the browser dispatched was delivered unless a guard says it stopped it, though the page may have
+          // canceled it. Where the page ends before the guards are asked, their waits say: one with no report was lost
+          // with its document
+          const stops = (guard: Extract<Engine.Response, { _tag: "FillGuard" }>) =>
+            guard.blocked !== null || guard.unsafe
+          // Outside Chromium, the Delete key is delivered only where the target's guard also saw it go in, by its `input`
+          // or its release: a page its handler closed may have answered for the key before the guard could stop it
+          const needsSeen = typed === "" && this.owner.runtime.model.adapter.info.protocol !== "cdp"
+          const delivery = (answers: ReadonlyArray<Extract<Engine.Response, { _tag: "FillGuard" }>>) =>
+            !answers.some(stops) && (!needsSeen || answers.at(-1)?.taken === true)
           const taken = disarm.pipe(
-            Effect.map((answers) => answers.every((guard) => guard.blocked === null) && answers.at(-1)?.taken === true),
+            Effect.map(delivery),
             Effect.catchIf(
-              (failure) => watch !== undefined && Target.isTargetGone(failure),
+              (failure) => native && Target.isTargetGone(failure),
               () =>
-                Effect.map(Fiber.await(watch!), (exit) =>
-                  Exit.isSuccess(exit) && exit.value.blocked === null && exit.value.taken === true)
+                Effect.forEach(watches, Fiber.await).pipe(Effect.map((exits) =>
+                  exits.every((exit) =>
+                    Exit.isSuccess(exit)
+                      ? !stops(exit.value)
+                      : Option.exists(Exit.findErrorOption(exit), Target.isTargetGone)
+                  ) && (!needsSeen || Option.exists(
+                    Option.fromNullishOr(exits.at(-1)),
+                    (exit) => Exit.isSuccess(exit) && exit.value.taken === true
+                  ))
+                ))
             )
           )
           // Guards armed on iframes that no longer hold the hops' frames guard another frame: insert nothing
           if (
-            guards.some((g) =>
-              g.held === false
-            )
+            guards.some((g) => g.held === false)
           ) {
-            const navigated = yield* cleanupPreInput(armed, watch)
+            const navigated = yield* cleanupPreInput(armed, watches)
             if (navigated !== undefined) return { navigating: navigated } as const
             return { retry: { _tag: "NoMatch" } as Engine.NotReady }
           }
           const preBlocked = guards.find((g) => g.blocked !== null)?.blocked ?? null
           if (preBlocked !== null) {
-            const navigated = yield* cleanupPreInput(armed, watch)
+            const navigated = yield* cleanupPreInput(armed, watches)
             if (navigated !== undefined) return { navigating: navigated } as const
             return { retry: { _tag: "PreparingFocus", from: preBlocked } as Engine.NotReady }
           }
           if (Runtime.pendingNavigation(page.state.getUnsafe(), page.id, targetFrame) !== undefined) {
-            yield* cleanupPreInput(armed, watch)
+            yield* cleanupPreInput(armed, watches)
             return { navigating: targetFrame } as const
           }
           yield* send(events, [], false, taken)
@@ -2654,8 +2671,9 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           const blocked = answers.find((guard) => guard.blocked !== null)?.blocked ?? null
           const failed = answers.some((guard) => guard.unsafe) ||
             (blocked !== null && answers.some((guard) => guard.accepted))
-          // A page whose own handler closed it can answer before the browser reports its end. Once the text went in,
-          // the fill is done; when a handler or a guard stopped it, the page's end settles the fill with TargetGone
+          // A page whose own handler closed it can answer before the browser reports its end. Once the input is
+          // delivered, the fill is done. Otherwise the page's end settles the fill with TargetGone: where a guard stopped
+          // it, and, for the Delete key on Firefox and stock WebKit, where the guard didn't see the deletion either
           if (answers.some((guard) => guard.closing === true) && (!delivered() || blocked !== null || failed)) {
             return yield* Runtime.pageEnded(page)
           }
@@ -3527,7 +3545,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                       failure._tag === "Deadline" ? timedOut(failure) : this.sendFailure(operation, failure, record)
                     ),
                     // A fill that left the focus where the text can't go would otherwise succeed with the element
-                    // unchanged. A declined insertion put no text in, so a page that ends before its guard answers
+                    // unchanged. A declined insertion is one a guard stopped, so a page that ends before its guard answers
                     // ended before the fill was delivered
                     Effect.flatMap((outcome) =>
                       outcome !== "nothing" ? Effect.succeed(outcome === "inserted") : Effect.fail(this.error(

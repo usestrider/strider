@@ -1624,7 +1624,7 @@ for (
     { state: "blocked its insertion", blocked: "the selection left the target", accepted: true }
   ]
 ) {
-  it.effect(`fails a guarded fill that ${guard.state} when disarm answers before its closing popup ends`, () =>
+  it.effect(`${guard.blocked === null ? "completes" : "fails"} a guarded fill that ${guard.state} when disarm answers before its closing popup ends`, () =>
     Effect.gen(function*() {
       const disarmed = yield* Deferred.make<void>()
       const layer = BrowserImpl.layer((sink) =>
@@ -1654,7 +1654,11 @@ for (
                   selected: null
                 }))
               case "insert":
-                return value(JSON.stringify({ _tag: "Inserted", inserted: false, declined: true }))
+                return value(JSON.stringify({
+                  _tag: "Inserted",
+                  inserted: guard.blocked === null,
+                  declined: guard.blocked !== null
+                }))
               case "fillDisarm":
                 yield* Deferred.succeed(disarmed, undefined)
                 return value(JSON.stringify({
@@ -1680,7 +1684,7 @@ for (
         for (let turn = 0; turn < 50; turn++) yield* Effect.yieldNow
         yield* page.close()
         const result = yield* Fiber.join(fill)
-        assert.strictEqual(result._tag, "Failure")
+        assert.strictEqual(result._tag, guard.blocked === null ? "Success" : "Failure", String(result))
         if (result._tag === "Failure") {
           assert(Target.isTargetGone(result.failure))
           assert.deepStrictEqual(result.failure.target, { _tag: "Page", id: page.id })
@@ -1725,7 +1729,6 @@ it.effect("completes a delivered guarded fill without waiting for the page to en
                 blocked: null,
                 unsafe: false,
                 accepted: true,
-                taken: true,
                 closing: true
               }))
             case "fillGuard":
@@ -2742,3 +2745,188 @@ describe("Page.anyFrame", () => {
       assert.throws(() => search.frame(page.locator("iframe")), /isn't in this frame/)
     }).pipe(Effect.scoped, Effect.provide(Browser.layerTest(""))))
 })
+
+/**
+ * A guarded `fill` whose page closes before its guards are disarmed: during the `insert`, where the engine inserts
+ * the text, and otherwise during the `fillDisarm` that follows the browser's own input.
+ */
+const closingFill = Effect.fnUntraced(function*(options: {
+  /** The engine's answer to `insert`, for an adapter that inserts in the page. */
+  readonly inserting?: { readonly inserted: boolean; readonly declined: boolean }
+  /** The guard that reports a block: the target's, or that of the document holding its frame. */
+  readonly blocked?: "target" | "ancestor" | "unsafe"
+  /** Whether the guard's wait answers with no report. */
+  readonly lost?: boolean
+  /** Fills an empty value, which presses Delete, on this backend. */
+  readonly deleting?: "cdp" | "bidi"
+}) {
+  const pending = yield* Deferred.make<void>()
+  const answer = yield* Deferred.make<void>()
+  const framed = options.blocked === "ancestor"
+  let emit!: (fact: Adapter.Fact) => Effect.Effect<void>
+  const string = (value: unknown) =>
+    ({ _tag: "Value", value: { type: "string", value: JSON.stringify(value) } }) as const
+  // A call in flight as the page closes, which fails as its document ends
+  const gone = Effect.andThen(
+    Deferred.await(answer),
+    Effect.fail(
+      new Adapter.AdapterError({
+        reason: {
+          _tag: "Gone",
+          target: { _tag: "Realm", id: "fill-realm" as Target.RealmId },
+          reason: new Target.RealmDestroyed({})
+        }
+      })
+    )
+  )
+  const report = (blocked: boolean, unsafe: boolean) =>
+    string({ _tag: "FillGuard", blocked: blocked ? "input#other" : null, unsafe, accepted: false })
+  const layer = BrowserImpl.layer((sink) =>
+    Fake.connect([], {
+      info: new Browser.Info({ ...Fake.info, protocol: options.deleting ?? Fake.info.protocol }),
+      capabilities: new Browser.CapabilitySet({
+        entries: Fake.capabilities.map((entry) =>
+          entry.name === "input.native" ? { ...entry, status: "supported" as const, limitations: [] } : entry
+        )
+      })
+    })(sink).pipe(Effect.map((adapter): Adapter.AdapterConnection => (emit = sink, {
+      ...adapter,
+      ...(options.inserting === undefined ? {} : { textInsertion: "beforeInputAndEditingCommand" as const }),
+      dispatchInput: () => Effect.void,
+      contentFrame: () => Effect.succeedSome(Target.NavigableId.make("child")),
+      realm: (document) => Effect.succeed(Target.RealmId.make(document)),
+      evaluate: Effect.fnUntraced(function*(realm, call) {
+        if (call.functionDeclaration === Engine.install) {
+          return { _tag: "Value", value: { type: "string", value: "installed" } } as const
+        }
+        if (call.functionDeclaration === Engine.element) {
+          const node = { type: "node", node: { document: realm as string as Target.DocumentId, binding: "frame" } }
+          return {
+            _tag: "Value",
+            value: {
+              type: "array",
+              value: [node, { type: "string", value: "identity" }, { type: "string", value: "visible" }]
+            }
+          } as Adapter.RemoteResult
+        }
+        const argument = call.arguments[0]
+        assert(argument?._tag === "Value" && argument.value.type === "string")
+        const request = JSON.parse(argument.value.value) as Engine.Request
+        const inFrame = (realm as string) === "child-document"
+        const here = framed ? (inFrame ? "target" : "ancestor") : "target"
+        switch (request.op) {
+          case "act":
+            return string({
+              _tag: "Ready",
+              element: "body",
+              scrolled: false,
+              point: null,
+              draggable: false,
+              checked: null,
+              fill: request.apply ? "guarded" : null,
+              selected: null
+            })
+          case "frameFocus":
+            return string({ _tag: "FrameFocus", held: true, active: null })
+          case "fillWatch":
+            if (options.lost === true) return string({ _tag: "Styled" })
+            if (options.blocked === "unsafe") return report(false, true)
+            if (options.blocked === here) return report(true, false)
+            return yield* gone
+          case "fillGuard":
+            return report(false, false)
+          case "insert":
+            yield* Deferred.succeed(pending, undefined)
+            yield* Deferred.await(answer)
+            return string({ _tag: "Inserted", ...options.inserting })
+          case "fillDisarm":
+            if (options.inserting !== undefined) return report(options.inserting.declined, false)
+            yield* Deferred.succeed(pending, undefined)
+            return yield* gone
+          default:
+            return assert.fail(request.op)
+        }
+      })
+    })))
+  )
+  return yield* Effect.scoped(Effect.gen(function*() {
+    const page = yield* Browser.newPage()
+    if (framed) {
+      yield* emit({
+        _tag: "FrameAdded",
+        frame: Target.NavigableId.make("child"),
+        parent: page.id,
+        page: page.id
+      })
+      yield* emit({
+        _tag: "DocumentCommitted",
+        navigable: Target.NavigableId.make("child"),
+        document: Target.DocumentId.make("child-document"),
+        url: "https://example.com/child" as Url.Url,
+        origin: "https://example.com",
+        name: Option.none(),
+        createdBy: { _tag: "Navigation", navigation: "child-navigation" as PageNavigation.Id },
+        replaced: Option.none(),
+        evidence: "test"
+      })
+    }
+    const target = framed ? page.frame(page.locator("iframe")).locator("body") : page.locator("body")
+    const fill = yield* target.fill(options.deleting === undefined ? "After" : "").pipe(Effect.result, Effect.forkChild)
+    yield* Deferred.await(pending)
+    yield* page.close()
+    if (framed) {
+      yield* emit({
+        _tag: "NavigableRemoved",
+        navigable: Target.NavigableId.make("child"),
+        reason: new Target.FrameDetached({}),
+        evidence: "test"
+      })
+    }
+    yield* page.closed
+    yield* Effect.yieldNow
+    yield* Deferred.succeed(answer, undefined)
+    const result = yield* Fiber.join(fill)
+    if (result._tag === "Success") return "Success"
+    return Target.isTargetGone(result.failure) ? "TargetGone" : String(result.failure)
+  })).pipe(Effect.provide(layer))
+}, Effect.scoped)
+
+for (
+  const { canceled, name } of [
+    { name: "a page's cancel", canceled: true },
+    { name: "its guard's block", canceled: false }
+  ]
+) {
+  it.effect(`${canceled ? "completes" : "fails"} a guarded fill when the page closes during an insert stopped by ${name}`, () =>
+    closingFill({ inserting: canceled ? { inserted: true, declined: false } : { inserted: false, declined: true } })
+      .pipe(
+        Effect.tap((result) => Effect.sync(() => assert.strictEqual(result, canceled ? "Success" : "TargetGone")))
+      ))
+}
+
+for (
+  const { expected, name, options } of [
+    { name: "no guard reports a block", expected: "Success", options: {} },
+    { name: "the target's guard reports a block", expected: "TargetGone", options: { blocked: "target" } },
+    { name: "an ancestor's guard reports a block", expected: "TargetGone", options: { blocked: "ancestor" } },
+    { name: "a guard couldn't cancel the input", expected: "TargetGone", options: { blocked: "unsafe" } },
+    { name: "a guard's answer is lost while the page is open", expected: "TargetGone", options: { lost: true } }
+  ] as const
+) {
+  it.effect(`settles a guarded fill whose page closes before disarm answers as ${expected} where ${name}`, () =>
+    closingFill(options).pipe(
+      Effect.tap((result) => Effect.sync(() => assert.strictEqual(result, expected)))
+    ))
+}
+
+for (
+  const { protocol, expected } of [
+    { protocol: "cdp", expected: "Success" },
+    { protocol: "bidi", expected: "TargetGone" }
+  ] as const
+) {
+  it.effect(`settles a guarded Delete that no guard saw go in or blocked as ${expected} over ${protocol}`, () =>
+    closingFill({ deleting: protocol }).pipe(
+      Effect.tap((result) => Effect.sync(() => assert.strictEqual(result, expected)))
+    ))
+}

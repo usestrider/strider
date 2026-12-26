@@ -365,22 +365,6 @@ export const listboxOptionsVisible: Readonly<Record<"Chromium" | "Firefox" | "We
 }
 
 /**
- * Whether a guarded `fill` (a non-input, non-textarea element in a `designMode` document) in an unbootstrapped initial
- * document with undo history completes when earlier capture listeners hide both `beforeinput` and `input` via a saved
- * `Event.prototype.stopImmediatePropagation` and close the page during the fill: on stock WebKit, `execCommand` returns
- * `true` even when `beforeinput` is canceled and Strider shares the main world, so no JavaScript-observable state can
- * distinguish an accepted insertion from a canceled handler that rewrites the text and closes the page, and Strider
- * conservatively fails with `TargetGone`.
- */
-export const confirmsGuardedFillHiddenBySavedEventMethod: Readonly<
-  Record<"Chromium" | "Firefox" | "WebKit", boolean>
-> = {
-  Chromium: true,
-  Firefox: true,
-  WebKit: false
-}
-
-/**
  * Whether a backend counts a response's header bytes once the response arrives, so a hop whose load then fails keeps
  * the count: Chromium has it from `Network.responseReceived` over HTTP/1.x and Firefox from its response event, while
  * stock WebKit reports its counts only in a finished load's metrics. The capability table can't say it:

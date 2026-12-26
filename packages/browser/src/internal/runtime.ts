@@ -2529,9 +2529,9 @@ export const insertsInPage = (
  * Inserts text through the page's editing command, in the document that has focus, the deepest across frames,
  * for a backend whose protocol has no command to insert text (`Adapter.textInsertion`). With `beforeInput`, the
  * engine first dispatches the cancelable `beforeinput` the browser leaves out of the command, and inserts nothing
- * when the page cancels it. Succeeds with `"nothing"` when the editing command inserted nothing, as where the focus
- * isn't in an editable element, or the focused frame went before the text reached it, and with `"declined"` when a
- * page's cancelled `beforeinput` or an armed fill guard stopped the text before the command ran.
+ * when the page cancels it, which still succeeds with `"inserted"`: the text reached the page. Succeeds with
+ * `"nothing"` when the editing command inserted nothing, as where the focus isn't in an editable element, or the
+ * focused frame went before the text reached it, and with `"declined"` when an armed fill guard stopped the text.
  */
 export const insertText = (
   runtime: Runtime,
