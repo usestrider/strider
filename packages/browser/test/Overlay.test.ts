@@ -431,3 +431,40 @@ it.effect("bounds the clear send inside an uninterruptible capability finalizer"
     assert.isTrue(Exit.isSuccess(bounded!))
     assert.isFalse(Overlays.listening(owner.page))
   }).pipe(Effect.scoped, Effect.provide(Browser.layerTest(""))))
+
+it.effect("stops waiting after 2 s for an overlay removal on a closing page", () =>
+  Effect.gen(function*() {
+    const closing = yield* Scope.fork(yield* Effect.scope)
+    const page = yield* Browser.newPage().pipe(Scope.provide(closing))
+    const owner = (page.locator("body") as LocatorImpl).owner
+    const removing = yield* Deferred.make<void>()
+    const resume = yield* Deferred.make<void>()
+    let added = false
+    const draw = vi.spyOn(Runtime, "send").mockImplementation((_runtime, _page, request) =>
+      Effect.gen(function*() {
+        if (request.op === "overlay") {
+          if (request.overlays.length > 0) added = true
+          else if (added) {
+            yield* Deferred.succeed(removing, undefined)
+            yield* Deferred.await(resume)
+          }
+        }
+        return { _tag: "Overlaid" } as const
+      })
+    )
+    yield* Effect.addFinalizer(() => Effect.sync(() => draw.mockRestore()))
+    const overlay = yield* Overlays.acquire(owner.runtime, owner.page, owner.grant).pipe(
+      Operation.named("test.acquire"),
+      Scope.provide(closing)
+    )
+    yield* overlay.add("visible").pipe(Scope.provide(closing))
+    const release = yield* Scope.close(closing, Exit.void).pipe(Effect.forkChild)
+    yield* Deferred.await(removing)
+    yield* TestClock.adjust("1999 millis")
+    assert.isUndefined(release.pollUnsafe())
+    yield* TestClock.adjust("1 millis")
+    const ended = release.pollUnsafe()
+    yield* Deferred.succeed(resume, undefined)
+    yield* Fiber.join(release)
+    assert.isDefined(ended)
+  }).pipe(Effect.scoped, Effect.provide(Browser.layerTest(""))))
