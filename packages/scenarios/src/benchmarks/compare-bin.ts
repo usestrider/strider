@@ -182,6 +182,8 @@ try {
           ]
           : [
             "bin.ts",
+            "options.ts",
+            "metadata.ts",
             "runner.ts",
             "failures.ts",
             "benchmarks/remote.ts",

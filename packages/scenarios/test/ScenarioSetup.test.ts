@@ -83,12 +83,15 @@ it("prepares a fresh scenario working directory before constructing browser laye
       }
     })
     const recording = (name: string) => path.join(directory, `${name}.har`)
-    expect(recordingProblems(scenarios.filter((scenario) => scenario.name === "login"), recording)).toEqual([])
-    expect(recordingProblems(scenarios.filter((scenario) => scenario.name === "controls"), recording)).toEqual([
-      `No recording at ${
-        recording("the-internet")
-      }; required page URLs: https://the-internet.herokuapp.com/dynamic_controls`
-    ])
+    expect(Recordings.recordingProblems(scenarios.filter((scenario) => scenario.name === "login"), recording)).toEqual(
+      []
+    )
+    expect(Recordings.recordingProblems(scenarios.filter((scenario) => scenario.name === "controls"), recording))
+      .toEqual([
+        `No recording at ${
+          recording("the-internet")
+        }; required page URLs: https://the-internet.herokuapp.com/dynamic_controls`
+      ])
     expect(fs.readdirSync(directory)).toEqual([])
   } finally {
     fs.rmSync(root, { recursive: true, force: true })
