@@ -235,6 +235,54 @@ describe("WebKit interception declarations", () => {
       assert.strictEqual(webkit.disabled.times, 1)
     }).pipe(Effect.scoped))
 
+  it.effect("does not restore a pattern on an old refusal after sending a newer removal", () =>
+    Effect.gen(function*() {
+      const webkit = inspector()
+      const refused = yield* Deferred.make<void>()
+      const replies = yield* Deferred.make<void>()
+      const { state, scope, sent } = make((method, params) => {
+        if (method === "Network.removeInterception" && webkit.has.patterns === 0) {
+          return Deferred.await(refused).pipe(Effect.andThen(Effect.fail(
+            new Protocol.ProtocolError({
+              reason: new Protocol.Rejected({
+                method,
+                reason: "Unrecognized",
+                code: -32000,
+                description: "Missing intercept for given url, given isRegex, and given stage"
+              })
+            })
+          )))
+        }
+        return webkit.send(method, params)
+      })
+      Object.assign(state, { cleanupScope: yield* Effect.scope })
+      const first = yield* Scope.make()
+      yield* Declare.declare(state, scope, route).pipe(Scope.provide(first))
+      // The inspector reports the pattern missing. Its answer is still in flight when the route is replaced.
+      webkit.has.patterns = 0
+      const closingFirst = yield* Scope.close(first, Exit.void).pipe(Effect.forkChild)
+      yield* settle
+      webkit.held.replies = replies
+      const second = yield* Scope.make()
+      const replacing = yield* Declare.declare(state, scope, route).pipe(Scope.provide(second), Effect.forkChild)
+      yield* settle
+      yield* Fiber.interrupt(replacing)
+      const closingSecond = yield* Scope.close(second, Exit.void).pipe(Effect.forkChild)
+      yield* settle
+      assert.deepStrictEqual(sent.slice(-3), [
+        "Network.removeInterception",
+        "Network.addInterception",
+        "Network.removeInterception"
+      ])
+      yield* Deferred.succeed(refused, undefined)
+      yield* Fiber.join(closingFirst)
+      webkit.held.replies = undefined
+      yield* Deferred.succeed(replies, undefined)
+      yield* Fiber.join(closingSecond)
+      yield* Declare.declare(state, scope, route)
+      assert.deepStrictEqual(webkit.has, { enabled: true, patterns: 1 })
+    }).pipe(Effect.scoped))
+
   it.effect("adds a route again while its removal is unanswered", () =>
     Effect.gen(function*() {
       const webkit = inspector()
