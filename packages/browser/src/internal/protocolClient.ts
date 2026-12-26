@@ -742,11 +742,9 @@ export const make: (
       )
     )
     entry.settled ??= entry.lateCommands?.add()
-    run(
-      handler({ session: state.handle, method: entry.method, params: entry.params, result: entry.raw, release }).pipe(
-        Effect.ensuring(Effect.sync(() => settleLate(entry)))
-      )
-    )
+    // Settled however the handler's fiber ends, one that never ran included, as when the client has closed
+    run(handler({ session: state.handle, method: entry.method, params: entry.params, result: entry.raw, release }))
+      .addObserver(() => settleLate(entry))
   }
 
   // Waits until the worker has handled every message received before the entry's reply.

@@ -261,10 +261,12 @@ const creating = <A, E, R>(
       })
     )
     // Closes what the creation makes. A command of its that got no reply in time may still make something, which the
-    // protocol client releases when the reply comes
-    const cleanup = Fiber.join(fiber).pipe(
-      Effect.flatMap(close),
-      Effect.ignore,
+    // protocol client releases when the reply comes. However the creation or the close ends, the wait goes on to that,
+    // and never fails: the scope that waits for it must close
+    const cleanup = Fiber.await(fiber).pipe(
+      Effect.flatMap((made) =>
+        Exit.isSuccess(made) ? Effect.exit(Effect.suspend(() => close(made.value))) : Effect.void
+      ),
       Effect.andThen(late.settled)
     )
     // Outside the part that is interruptible, so an interruption that lands as the creation completes still closes it
