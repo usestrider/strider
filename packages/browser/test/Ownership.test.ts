@@ -28,6 +28,12 @@ import type * as UserContext from "../src/UserContext.ts"
 
 const id = "page-1" as Target.NavigableId
 
+const withClock = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+  Effect.flatMap(
+    Clock.Clock,
+    (clock) => effect.pipe(Effect.provideService(BrowserClock.CurrentClock, BrowserClock.fromClock(clock)))
+  )
+
 /** An open page, owned by nobody in particular, with only what a release reads. */
 const openPage = Effect.gen(function*() {
   const state = yield* SubscriptionRef.make({ status: { _tag: "Open" }, owner: Option.none() })
@@ -54,7 +60,7 @@ const running = Effect.fnUntraced(function*<E>(
   const logger = Logger.make((options) => {
     if (options.logLevel === "Warn") warnings.push((options.message as ReadonlyArray<string>).join(" "))
   })
-  const ownership = yield* Ownership.make()
+  const ownership = yield* withClock(Ownership.make())
   yield* ownership.attach(adapter as Adapter.AdapterConnection)
   const fiber = yield* run(ownership).pipe(
     Effect.provideService(BrowserClock.CurrentClock, BrowserClock.fromClock(yield* Clock.Clock)),
@@ -299,12 +305,6 @@ describe("Ownership.remove", () => {
 /** Lets the commands the model's scope runs on their own fibers go out. */
 const settle = Effect.forEach([1, 2, 3, 4, 5], () => Effect.yieldNow, { discard: true })
 
-const withClock = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
-  Effect.flatMap(
-    Clock.Clock,
-    (clock) => effect.pipe(Effect.provideService(BrowserClock.CurrentClock, BrowserClock.fromClock(clock)))
-  )
-
 describe("A context removed with the scope that released its pages", () => {
   /** A context with `count` pages in it, owned by `owner`, with `adapter`'s commands counted. */
   const setup = Effect.fnUntraced(function*(
@@ -327,7 +327,7 @@ describe("A context removed with the scope that released its pages", () => {
           contextEntry: context
         } as unknown as Model.PageEntry
       }))
-    const ownership = yield* Ownership.make()
+    const ownership = yield* withClock(Ownership.make())
     yield* ownership.attach({
       closePage: (page: string) =>
         Effect.sync(() => void sent.push(`closePage ${page}`)).pipe(Effect.andThen(closePage())),
@@ -480,7 +480,7 @@ describe("Ownership.release of several pages in one scope", () => {
       byId.set(page.id, { page, close })
       return page
     })
-    const ownership = yield* Ownership.make()
+    const ownership = yield* withClock(Ownership.make())
     yield* ownership.attach({
       closePage: (id: string) =>
         Effect.suspend(() => {

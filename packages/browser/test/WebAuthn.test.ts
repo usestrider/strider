@@ -54,6 +54,7 @@ describe("WebAuthn credential", () => {
       const runtime = {
         backend: "Chromium",
         model: {
+          creating: () => Effect.succeed(() => Effect.void),
           adapter: {
             createAuthenticator: () => Effect.succeed({ page: page.id, id: "A1" }),
             releaseAuthenticator: () => Effect.void,
@@ -90,6 +91,7 @@ describe("WebAuthn credential", () => {
       const runtime = {
         backend: "Chromium",
         model: {
+          creating: () => Effect.succeed(() => Effect.void),
           adapter: {
             createAuthenticator: () => Effect.succeed({ page: page.id, id: "A1" }),
             authenticatorCredentials: () => Effect.succeed([]),
