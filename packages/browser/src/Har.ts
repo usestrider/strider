@@ -171,6 +171,12 @@ export interface Recording extends Declaration.Registration {
   /**
    * How many entries have been recorded so far.
    *
+   * **Gotchas**
+   *
+   * An entry is counted as its request starts, so a count doesn't mean the responses have ended. An export marks a
+   * request still in flight as incomplete, without its body, unless the recording sets `inFlightAtStop: "wait"`,
+   * which makes the export wait for it.
+   *
    * **Example** (Waiting for a page's API calls before exporting)
    *
    * ```ts import.meta.vitest
@@ -180,7 +186,8 @@ export interface Recording extends Declaration.Registration {
    * const recordLanding = Effect.fn("recordLanding")(function*(page: Page.Page) {
    *   const har = yield* Har.record(page, {
    *     content: "omit",
-   *     url: "https://shop.example.com/api/**"
+   *     url: "https://shop.example.com/api/**",
+   *     inFlightAtStop: "wait"
    *   })
    *   yield* page.goto("https://shop.example.com")
    *   yield* har.entries.waitFor((entries) => entries >= 3)
