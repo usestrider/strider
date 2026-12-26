@@ -1,5 +1,6 @@
 /** Taking a declaration back on stock WebKit, from a page that may answer no command. */
 import { assert, describe, it } from "@effect/vitest"
+import * as Clock from "effect/Clock"
 import * as Deferred from "effect/Deferred"
 import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
@@ -9,14 +10,17 @@ import * as Logger from "effect/Logger"
 import * as Option from "effect/Option"
 import * as Scope from "effect/Scope"
 import * as SubscriptionRef from "effect/SubscriptionRef"
+import { TestClock } from "effect/testing"
 import * as Deadline from "../src/Deadline.ts"
 import type * as Adapter from "../src/internal/adapter.ts"
 import * as Kit from "../src/internal/adapterKit.ts"
+import * as BrowserClock from "../src/internal/browserClock.ts"
 import * as Declarations from "../src/internal/declarations.ts"
 import type * as Model from "../src/internal/model.ts"
 import * as Operation from "../src/internal/operation.ts"
 import * as Ownership from "../src/internal/ownership.ts"
 import * as ProtocolClient from "../src/internal/protocolClient.ts"
+import * as Readable from "../src/internal/readable.ts"
 import * as Declare from "../src/internal/webkitAdapter/declare.ts"
 import type * as State from "../src/internal/webkitAdapter/state.ts"
 import type * as MonotonicInstant from "../src/MonotonicInstant.ts"
@@ -411,6 +415,44 @@ describe("WebKit declaration releases", () => {
         assert.strictEqual(closing.pollUnsafe() === undefined, waits)
         yield* Deferred.succeed(reply, {})
         yield* Fiber.join(closing)
+      }).pipe(Effect.scoped))
+  }
+
+  for (const first of ["a declaration release", "a cleanup in the page's documents"] as const) {
+    const next = first === "a declaration release" ? "a cleanup in the page's documents" : "a declaration release"
+    it.effect(`doesn't wait for ${next} while ${first} is unanswered`, () =>
+      Effect.gen(function*() {
+        let blocked = false
+        const { state, scope } = make(() => blocked ? Effect.never : Effect.succeed({}))
+        const ownership = yield* Ownership.make().pipe(
+          Effect.provideService(BrowserClock.CurrentClock, BrowserClock.fromClock(yield* Clock.Clock))
+        )
+        const owner = yield* Scope.make()
+        yield* Scope.close(owner, Exit.void)
+        const pageState = yield* SubscriptionRef.make({
+          owner: Option.some(owner),
+          navigating: [],
+          dialog: Option.none()
+        })
+        const page = { contextEntry: {}, state: Readable.of(pageState) } as unknown as Model.PageEntry
+        Object.assign(state, {
+          cleanupScope: yield* Effect.scope,
+          closingWait: ((_, release, held) => ownership.whileAnswering([page], release, held)) as Adapter.ClosingWait
+        })
+        const declared = yield* Scope.make()
+        yield* Declare.declare(state, scope, headers).pipe(Scope.provide(declared))
+        blocked = true
+        const release = Scope.close(declared, Exit.void)
+        const cleanup = ownership.inPage(page, Effect.never)
+        const [one, other] = first === "a declaration release" ? [release, cleanup] : [cleanup, release]
+        const waiting = yield* Effect.forkChild(one, { startImmediately: true })
+        yield* settle
+        yield* TestClock.adjust("2 seconds")
+        yield* settle
+        assert.isDefined(waiting.pollUnsafe())
+        const following = yield* Effect.forkChild(other, { startImmediately: true })
+        yield* settle
+        assert.isDefined(following.pollUnsafe(), `${next} waited`)
       }).pipe(Effect.scoped))
   }
 

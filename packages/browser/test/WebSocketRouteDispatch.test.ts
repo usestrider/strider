@@ -2,8 +2,11 @@ import { assert, it } from "@effect/vitest"
 import { Browser, Subscription, Target, type WebSocketRoute } from "@usestrider/browser"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
+import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
+import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
+import { TestClock } from "effect/testing"
 import type * as Adapter from "../src/internal/adapter.ts"
 import * as Kit from "../src/internal/adapterKit.ts"
 import * as Operation from "../src/internal/operation.ts"
@@ -197,4 +200,31 @@ it.effect("reports a routed socket event overflow in the operation reading the s
         assert.strictEqual(error.diagnostics.operationId, operationId)
       }).pipe(Operation.named("Observe routed socket"))
     }), () => ok)
+})
+
+it.effect("stops waiting on a queued payload's release once its closing page has gone 2 s unanswered", () => {
+  const realm = Target.RealmId.make("R-closing-payload")
+  return harness(
+    (getBridge) =>
+      Effect.gen(function*() {
+        const closing = yield* Scope.fork(yield* Effect.scope)
+        const page = yield* Browser.newPage().pipe(Scope.provide(closing))
+        yield* page.routeWebSocket("**", () => Effect.never, { implementation: "script" }).pipe(Scope.provide(closing))
+        assert.isTrue(
+          getBridge().receive(
+            realm,
+            Effect.never,
+            { _tag: "Worker", realm },
+            { isAlive: () => true, release: Effect.never }
+          )
+        )
+        const closed = yield* Scope.close(closing, Exit.void).pipe(Effect.forkChild({ startImmediately: true }))
+        for (let i = 0; i < 50; i++) yield* Effect.yieldNow
+        yield* TestClock.adjust("2 seconds")
+        for (let i = 0; i < 50; i++) yield* Effect.yieldNow
+        assert.isDefined(closed.pollUnsafe(), "the close still waits for the payload's release")
+      }),
+    () => Effect.succeed({ _tag: "Value", value: { type: "object", handle: "shim" as Adapter.HandleId } } as const),
+    { capture: false, realm: () => Effect.succeed(realm) }
+  )
 })
