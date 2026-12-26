@@ -429,6 +429,30 @@ export const stalledNavigation = <E>(name: string, backend: Layer.Layer<Browser.
       )
 
       it.effect(
+        "returns an expired media emulation without waiting for rollback on a page whose script never yields",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            if (!(yield* supports("emulation.media.colorScheme"))) return
+            const served = yield* stallingServer
+            const page = yield* Browser.newPage()
+            yield* page.goto(served.fixture("<p>busy</p>"), { waitUntil: "load" })
+            const busy = yield* page.evaluateInMainWorld(() => {
+              while (true) {
+                // The page answers neither the setting nor its removal.
+              }
+            }).pipe(Deadline.within("1 second"), Effect.flip)
+            assert(Deadline.isTimeout(busy), String(busy))
+            const { elapsed, exit } = yield* timed(
+              page.emulate({ media: { colorScheme: "dark" } }).pipe(Deadline.within("2 seconds"), Effect.flip)
+            )
+            assert(Exit.isSuccess(exit), String(exit))
+            assert(Deadline.isTimeout(exit.value), String(exit.value))
+            assert.isBelow(elapsed, 5_000, `emulate took ${elapsed} ms`)
+          })),
+        timeout
+      )
+
+      it.effect(
         "closes a page with an open dialog promptly while its handler hasn't decided",
         () =>
           Effect.scoped(Effect.gen(function*() {
