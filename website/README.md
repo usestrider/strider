@@ -147,7 +147,7 @@ the guide disagrees with itself; one is added here once the maintainer agrees.
 | `signature.ts` | prints TypeDoc's reflections back as TypeScript, `.d.ts`-style, every documented reference linked         |
 | `doc.ts`       | the pretty printer that lays signatures out to a width                                                    |
 | `html.ts`      | writes a laid-out signature as HTML, its references linked                                                |
-| `markdown.ts`  | renders JSDoc Markdown with remark; inline code that names a declaration links to it                      |
+| `markdown.ts`  | renders JSDoc Markdown with remark; inline code that names a declaration links to it (rule below)         |
 | `sections.ts`  | groups modules by entry point; the generated protocol domains come last, closed                           |
 
 A module's TypeDoc JSON is read when its page renders, never stored in Astro's data store, as effect.website does:
@@ -165,6 +165,13 @@ the Versioning guide, with what they say beneath the signature (`packages/tools/
 `INDEX.md` too), their module and field names set as inline code. In the sidebar, an experimental module carries a
 small `exp` mark, read as "experimental", which the filter's results keep, and a section whose modules are all
 experimental says so once in its heading; a module's name wraps, after a `/` first, rather than being cut off.
+
+Inline code that names a declaration links to it (`view.ts`). Where modules share a name, one of the page's own
+entry point (top level, `experimental`, `cdp`, and so on) comes first, then a top-level one, then another entry
+point's. The generated protocol domains also share names with Effect's services and the web's APIs, so a name alone
+(`Browser`) never links to another section's domain; on `protocol` pages, a name that a domain also has stays plain.
+`Head.member` goes to a module that declares the member, in that order, then to another section's domain. Where two
+modules rank alike, the name stays plain.
 
 The dataset also holds `code.json`: what TypeScript read in every example and guide block (each identifier's
 classification, quick info, and the declaration it names). The site doesn't use it yet; an Expressive Code plugin

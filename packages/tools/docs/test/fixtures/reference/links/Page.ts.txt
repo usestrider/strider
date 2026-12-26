@@ -1,0 +1,14 @@
+/**
+ * A top-level module.
+ *
+ * @since 0.1.0
+ */
+
+/**
+ * Closes it.
+ *
+ * @stability unstable
+ * @category models
+ * @since 0.1.0
+ */
+export const close = 1

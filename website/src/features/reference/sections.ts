@@ -6,9 +6,24 @@ export interface Section {
   readonly description: string
   /** Shown closed in the navigation */
   readonly collapsed: boolean
+  /** One of the generated protocols' domains */
+  readonly generated: boolean
 }
 
-const section = (title: string, description: string, collapsed = false): Section => ({ title, description, collapsed })
+const section = (title: string, description: string): Section => ({
+  title,
+  description,
+  collapsed: false,
+  generated: false
+})
+
+// A protocol's domains, closed in the navigation
+const generated = (title: string, description: string): Section => ({
+  title,
+  description,
+  collapsed: true,
+  generated: true
+})
 
 export const sections = {
   core: section("Core", "Browsers, contexts, pages, locators, expectations, events, and declarations."),
@@ -19,18 +34,16 @@ export const sections = {
   testing: section("Testing", "Support for tests under any runner, and the Vitest adapter."),
   agents: section("Agents and the CLI", "The agent toolkit, and what the `strider` command gives a segment."),
   protocol: section("Protocol", "The raw protocol: transports, connections, and the client every backend runs on."),
-  cdp: section("Chrome DevTools Protocol", "Generated from Chrome's protocol, one module per domain.", true),
-  bidi: section(
+  cdp: generated("Chrome DevTools Protocol", "Generated from Chrome's protocol, one module per domain."),
+  bidi: generated(
     "WebDriver BiDi",
-    "Generated from the WebDriver BiDi specification, one module for each of its modules.",
-    true
+    "Generated from the WebDriver BiDi specification, one module for each of its modules."
   ),
-  webkitAutomation: section(
+  webkitAutomation: generated(
     "WebKit Automation",
-    "Generated from WebKit's Automation protocol in WebKitGTK's source, which drives a launched WebKit.",
-    true
+    "Generated from WebKit's Automation protocol in WebKitGTK's source, which drives a launched WebKit."
   ),
-  webkitStock: section("WebKit inspector", "Generated from the inspector protocol in WebKitGTK's source.", true)
+  webkitStock: generated("WebKit inspector", "Generated from the inspector protocol in WebKitGTK's source.")
 } as const
 
 export type SectionKey = keyof typeof sections

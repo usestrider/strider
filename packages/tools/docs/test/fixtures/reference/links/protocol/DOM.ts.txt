@@ -1,0 +1,14 @@
+/**
+ * A public protocol module.
+ *
+ * @since 0.1.0
+ */
+
+/**
+ * Reads a node.
+ *
+ * @stability unstable
+ * @category models
+ * @since 0.1.0
+ */
+export const readNode = 1

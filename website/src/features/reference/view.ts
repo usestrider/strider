@@ -10,6 +10,7 @@ import { layout } from "./doc.ts"
 import { signatureHtml } from "./html.ts"
 import type { Block, Resolve } from "./markdown.ts"
 import { renderBlocks, renderInline } from "./markdown.ts"
+import { type SectionKey, sections } from "./sections.ts"
 import type { Context } from "./signature.ts"
 import { declaration, memberDeclaration, sortBySource } from "./signature.ts"
 import type { Comment, DisplayPart, ReferenceTarget, Reflection, Type } from "./typedoc.ts"
@@ -223,25 +224,46 @@ export const moduleView = async (entry: Entry, entries: ReadonlyArray<Entry>): P
   }
   const context: Context = { packageName: data.packageName, source: data.source, href }
 
-  // Inline code naming a declaration: `ReadonlyPage`, `Page.goto` in this module, or `Expect.toBeVisible` in
-  // another module of the package, preferring a module of the same section where names repeat (`Page`)
-  const siblings = new Map<string, Entry>()
+  // Inline code naming a declaration: `ReadonlyPage` or `Page.goto` in this module, or `Expect.toBeVisible` in
+  // another module of the package. Where modules share a name, this page's entry point (top level, `experimental`,
+  // `cdp`, …) comes first, then a top-level module, then another entry point's. Protocol domains also share names
+  // with Effect's services and the web's APIs, so a name alone never links to another section's domain; on the raw
+  // protocol's pages, a name a domain also has stays plain. A member's name goes to a module that declares it, in
+  // that order, then to another section's domain. Where two modules rank alike, the name stays plain.
+  const siblings = new Map<string, Array<Entry>>()
   for (const e of entries) {
     if (e.data.packageName !== data.packageName) continue
-    const current = siblings.get(e.data.name)
-    if (current === undefined || (e.data.section === data.section && current.data.section !== data.section)) {
-      siblings.set(e.data.name, e)
-    }
+    siblings.set(e.data.name, [...siblings.get(e.data.name) ?? [], e])
   }
+  const entryPointOf = (e: Entry) => e.data.path.slice(0, Math.max(e.data.path.lastIndexOf("/"), 0))
   const resolve: Resolve = (name) => {
     if (!/^[A-Za-z_$][\w$]*(\.[A-Za-z_$][\w$]*)*$/.test(name)) return undefined
     if (local.has(name)) return `#${name}`
     const [head, ...rest] = name.split(".")
-    const sibling = siblings.get(head!)
-    if (sibling === undefined) return undefined
-    if (rest.length === 0) return routeOf(sibling)
-    const declared = new Set((moduleReflection(sibling).children ?? []).map((c) => c.name))
-    return declared.has(rest[0]!) ? `${routeOf(sibling)}#${rest.join(".")}` : undefined
+    const named = siblings.get(head!) ?? []
+    const isDomain = (e: Entry) => sections[e.data.section as SectionKey].generated
+    const own = named.filter((e) => entryPointOf(e) === entryPointOf(entry))
+    const others = named.filter((e) => !own.includes(e))
+    const shared = others.filter((e) => !isDomain(e))
+    const domains = others.filter(isDomain)
+    // In order of preference; only the first group with a match counts, and only if it has just one
+    const groups = [
+      own,
+      shared.filter((e) => entryPointOf(e) === ""),
+      shared.filter((e) => entryPointOf(e) !== "")
+    ]
+    const only = (matches: (e: Entry) => boolean, ranked: ReadonlyArray<ReadonlyArray<Entry>>) => {
+      const found = ranked.map((group) => group.filter(matches)).find((group) => group.length > 0)
+      return found?.length === 1 ? found[0] : undefined
+    }
+    if (rest.length === 0) {
+      if (data.section === "protocol" && domains.length > 0) return undefined
+      const target = only(() => true, groups)
+      return target === undefined ? undefined : routeOf(target)
+    }
+    const declares = (e: Entry) => (moduleReflection(e).children ?? []).some((c) => c.name === rest[0])
+    const target = only(declares, [...groups, domains])
+    return target === undefined ? undefined : `${routeOf(target)}#${rest.join(".")}`
   }
 
   // ── The module ─────────────────────────────────────────────────────────────────

@@ -1,0 +1,14 @@
+/**
+ * A protocol module.
+ *
+ * @since 0.1.0
+ */
+
+/**
+ * Creates one.
+ *
+ * @stability unstable
+ * @category models
+ * @since 0.1.0
+ */
+export const createUserContext = 1

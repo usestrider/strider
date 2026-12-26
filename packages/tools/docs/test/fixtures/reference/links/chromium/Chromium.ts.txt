@@ -1,0 +1,25 @@
+/**
+ * A backend page.
+ *
+ * @since 0.1.0
+ */
+
+/**
+ * Provides a `Browser`, opened with `Browser.open`, over `FileSystem` and `Target`.
+ *
+ * Sends `Browser.createUserContext`, `Target.attachedToTarget`, `DOM.getDocument`, and `DOM.hideHighlight`.
+ *
+ * @stability unstable
+ * @category models
+ * @since 0.1.0
+ */
+export const layer = 1
+
+/**
+ * Opens a `Page`; see `Page.close` and `Page.claim`.
+ *
+ * @stability unstable
+ * @category models
+ * @since 0.1.0
+ */
+export const pages = 1

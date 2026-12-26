@@ -1,0 +1,14 @@
+/**
+ * A backend claim.
+ *
+ * @since 0.1.0
+ */
+
+/**
+ * Makes a claim.
+ *
+ * @stability unstable
+ * @category models
+ * @since 0.1.0
+ */
+export const make = 1
