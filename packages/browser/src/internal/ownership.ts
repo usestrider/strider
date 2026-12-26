@@ -90,8 +90,8 @@ export interface Ownership {
   /**
    * Has `scope` wait, as it closes, for the cleanup of a creation of a `what` that would have been its own, which began
    * at `started`: until its caller's default budget has run out from then, or from when the scope began releasing if
-   * that is later. The budget, its clock and the warnings' logger are those in force where this is called, not where `scope` is
-   * closed. The wait holds up none of the scope's releases.
+   * that is later. The budget, its clock and the warnings' logger are those in force where this is called, not where
+   * `scope` is closed. The wait holds up none of the scope's releases.
    */
   readonly abandoned: (
     scope: Scope.Scope,
