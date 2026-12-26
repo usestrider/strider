@@ -129,8 +129,8 @@ const makeHarness = Effect.fnUntraced(function*(options: {
   readonly popupFirst?: boolean | undefined
   /** Automation returns a handle while the inspector has yet to report the page. */
   readonly holdProxy?: boolean | undefined
-  /** Never answer the wait for the new window's first load, with `newPage`'s deadline 20 s. */
-  readonly holdFirstLoad?: boolean | undefined
+  /** An Automation method never answered, with `newPage`'s deadline 20 s. */
+  readonly holdAutomation?: string | undefined
   /** Leave the provisional target's Page.enable unanswered. */
   readonly stallProvisional?: boolean | undefined
   /** A launched browser whose Automation session makes the first page, in place of an attached one's. */
@@ -285,7 +285,7 @@ const makeHarness = Effect.fnUntraced(function*(options: {
   })
   const closed = yield* Deferred.make<void>()
   const created = yield* Deferred.make<Exit.Exit<unknown, unknown>>()
-  const firstLoad = yield* Deferred.make<void>()
+  const held = yield* Deferred.make<void>()
   let creating: Fiber.Fiber<unknown> | undefined
   const process = {
     browserName: "MiniBrowser",
@@ -296,7 +296,9 @@ const makeHarness = Effect.fnUntraced(function*(options: {
     automation: {
       subscribe: () => Effect.succeed(Stream.never),
       send: (command: { readonly method: string }) =>
-        command.method === "Automation.closeBrowsingContext"
+        command.method === options.holdAutomation
+          ? Deferred.succeed(held, undefined).pipe(Effect.andThen(Effect.never))
+          : command.method === "Automation.closeBrowsingContext"
           ? Deferred.succeed(closed, undefined).pipe(
             Effect.andThen(browser.receive({ method: "Envelope.pageProxyDestroyed", params: { pageProxyId: "5" } })),
             Effect.as({})
@@ -307,10 +309,6 @@ const makeHarness = Effect.fnUntraced(function*(options: {
           ? Effect.sync(() => ({ contexts: listed ? [{ handle: "h1" }] : [] }))
           : command.method === "Automation.evaluateJavaScriptFunction"
           ? Effect.succeed({ result: "true" })
-          : command.method === "Automation.waitForNavigationToComplete"
-          ? options.holdFirstLoad
-            ? Deferred.succeed(firstLoad, undefined).pipe(Effect.andThen(Effect.never))
-            : Effect.succeed({})
           : Effect.succeed({})
     }
   }
@@ -326,7 +324,7 @@ const makeHarness = Effect.fnUntraced(function*(options: {
     creating = yield* BoundedAdapter.make(connection).createPage(connection.defaultContext).pipe(
       Operation.named("UserContext.newPage"),
       Deadline.within(
-        options.holdFirstLoad
+        options.holdAutomation !== undefined
           ? "20 seconds"
           : !options.holdProxy && options.unanswered === undefined
           ? "5 seconds"
@@ -341,7 +339,7 @@ const makeHarness = Effect.fnUntraced(function*(options: {
   }
   let ready: Extract<Adapter.Fact, { _tag: "PageReady" }> | undefined
   while (
-    !options.holdProxy && !options.popupFirst && !options.holdFirstLoad && ready === undefined &&
+    !options.holdProxy && !options.popupFirst && options.holdAutomation === undefined && ready === undefined &&
     options.unanswered === undefined
   ) {
     const next = yield* Queue.take(facts).pipe(BrowserClock.timeoutOn(BrowserClock.live, 2000))
@@ -360,7 +358,7 @@ const makeHarness = Effect.fnUntraced(function*(options: {
     pageId: ready?.page as Extract<Adapter.Fact, { _tag: "PageReady" }>["page"],
     closed,
     creating,
-    firstLoad,
+    held,
     report,
     resumed,
     created,
@@ -386,14 +384,23 @@ describe("A new stock WebKit page's setup", () => {
       assert(Option.isSome(closed), "Automation never received the close for the window it created")
     }).pipe(Effect.scoped))
 
-  it.live("closes the window at once when newPage is interrupted during the window's first load", () =>
-    Effect.gen(function*() {
-      const h = yield* makeHarness({ launched: true, holdFirstLoad: true })
-      yield* Deferred.await(h.firstLoad)
-      yield* Fiber.interrupt(h.creating!)
-      const closed = yield* Deferred.await(h.closed).pipe(BrowserClock.timeoutOn(BrowserClock.live, 1000))
-      assert(Option.isSome(closed), "the window was still open 1 s after newPage was interrupted")
-    }).pipe(Effect.scoped))
+  for (
+    const [during, method] of [
+      ["the window's first load", "Automation.waitForNavigationToComplete"],
+      ["the listing of windows to pair its page", "Automation.getBrowsingContexts"],
+      ["the check of a window for its page's mark", "Automation.evaluateJavaScriptFunction"],
+      ["giving the window focus", "Automation.switchToBrowsingContext"]
+    ] as const
+  ) {
+    it.live(`closes the window at once when newPage is interrupted during ${during}`, () =>
+      Effect.gen(function*() {
+        const h = yield* makeHarness({ launched: true, holdAutomation: method })
+        yield* Deferred.await(h.held)
+        yield* Fiber.interrupt(h.creating!)
+        const closed = yield* Deferred.await(h.closed).pipe(BrowserClock.timeoutOn(BrowserClock.live, 1000))
+        assert(Option.isSome(closed), "the window was still open 1 s after newPage was interrupted")
+      }).pipe(Effect.scoped))
+  }
 
   it.live("keeps looking for the requested window when a popup closes before its announcement", () =>
     Effect.gen(function*() {
