@@ -2108,6 +2108,43 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
       )
 
       it.effect(
+        "scrolls a point just beyond a skewed scroller's edge with pointer checks off",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            // The horizontal scroll leaves the point one pixel into the bottom border.
+            const page = yield* SharedContext.newPage
+            yield* page.setContent(
+              `<!doctype html><style>body{margin:0;overflow:hidden}</style>
+              <div style="position:absolute;left:200px;top:200px;width:200px;height:200px;overflow:hidden;transform:skewY(45deg);border:5px solid red">
+                <button id="go" style="display:block;width:6000px;height:6000px;border:0;padding:0">Go</button>
+              </div><output id="out"></output>${recordsClick}`
+            )
+            yield* page.locator("#go").click({ position: { x: 3000, y: 3201 }, checks: { receivesPointer: false } })
+              .pipe(Deadline.within("1 second"))
+            assert.strictEqual(JSON.parse(yield* page.locator("#out").readText).target, "go")
+          })),
+        timeout
+      )
+
+      it.effect(
+        "scrolls an explicit position inside a zoomed quarter turn with a thin strip in view",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            // The right edge of the viewport leaves just 2.5 px of the box on screen.
+            const page = yield* SharedContext.newPage
+            yield* page.setContent(
+              `<!doctype html><style>body{margin:0;overflow:hidden}</style>
+              <div style="position:absolute;left:200px;top:200px;width:200px;height:200px;overflow:hidden;transform:rotate(90deg);zoom:1.25;left:calc(80vw - 2px)">
+                <button id="go" style="display:block;width:6000px;height:6000px;border:0;padding:0">Go</button>
+              </div><output id="out"></output>${recordsClick}`
+            )
+            yield* page.locator("#go").click({ position: { x: 7252, y: 3000 } }).pipe(Deadline.within("1 second"))
+            assert.strictEqual(JSON.parse(yield* page.locator("#out").readText).target, "go")
+          })),
+        timeout
+      )
+
+      it.effect(
         "scrolls an explicit position out from under the border of a quarter-turned scrollport",
         () =>
           Effect.scoped(Effect.gen(function*() {

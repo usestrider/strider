@@ -2831,6 +2831,23 @@ export const engine = (backend: Backend) =>
             assert.deepStrictEqual(outcomes, ["Ready", "Ready", "Ready", "Ready", "Ready", "Ready"])
           }), timeout)
 
+        it.effect("aims at a whole pixel in a scaled quarter-turned scrollport", () =>
+          Effect.gen(function*() {
+            // The centre is (301.5, 251.5). Each scroll step moves the point half a page pixel, so (302, 252) fits.
+            const { send } = yield* open(
+              backend,
+              `<div style="position:fixed;left:100.5px;top:50.5px;width:402px;height:402px;overflow:hidden;transform:rotate(90deg) scale(.5)">
+                <div id="go" style="width:6000px;height:6000px"></div>
+              </div>`
+            )
+            const response = yield* send({
+              ...point(0),
+              action: { _tag: "Point", position: { x: 1500, y: 1500 }, guard: false }
+            })
+            assert(response._tag === "Ready", JSON.stringify(response))
+            assert.deepStrictEqual(response.point, { x: 302, y: 252 })
+          }), timeout)
+
         it.effect("keeps a fractional end offset that exposes a point in a skewed box", () =>
           Effect.gen(function*() {
             const { call, send } = yield* open(
