@@ -549,6 +549,30 @@ describe("A creation whose caller is interrupted", () => {
       assert.isDefined(finished, "the scope waits beyond 30 seconds on the browser clock")
     }))
 
+  it.effect("waits on the browser clock for a newPage called outside the layer", () =>
+    Effect.gen(function*() {
+      const gates = yield* makeGates
+      // The test clock stays at its start, behind the live clock of the fiber calling newPage without the services.
+      const services = yield* Layer.build(held(gates))
+      const scope = yield* Scope.make()
+      const context = yield* defaultContext.pipe(Effect.provideContext(services))
+      const fiber = yield* context.newPage.pipe(Scope.provide(scope), Effect.forkScoped)
+      yield* Deferred.await(gates.asked)
+      yield* Fiber.interrupt(fiber)
+      const closing = yield* Scope.close(scope, Exit.void).pipe(Effect.forkScoped)
+      yield* settle
+      yield* TestClock.adjust(29999)
+      yield* settle
+      const early = closing.pollUnsafe()
+      yield* TestClock.adjust(1)
+      yield* settle
+      const finished = closing.pollUnsafe()
+      yield* Deferred.succeed(gates.page, undefined)
+      yield* Fiber.join(closing)
+      assert.isUndefined(early, "the scope stopped waiting too early")
+      assert.isDefined(finished, "the scope waits beyond 30 seconds on the browser clock")
+    }))
+
   it.effect("waits a full budget on the browser clock when a popup is released first outside the layer", () =>
     Effect.gen(function*() {
       const gates = yield* makeGates
