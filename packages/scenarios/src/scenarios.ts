@@ -290,10 +290,9 @@ const harStrider = Effect.fn("har")(function*(origin: string) {
   const path = yield* fs.makeTempFileScoped({ suffix: ".har" })
   yield* Effect.scoped(Effect.gen(function*() {
     const page = yield* Browser.newPage()
-    const har = yield* Har.record(page, { content: "embed" })
+    const har = yield* Har.record(page, { content: "embed", inFlightAtStop: "wait" })
     yield* page.goto(`${origin}/report`)
     yield* page.getByText("42 sold").pipe(Expect.toBeVisible)
-    yield* har.entries.waitFor((count) => count >= 2)
     yield* har.exportHar(path)
   }))
   const page = yield* Browser.newPage()
