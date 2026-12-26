@@ -29,7 +29,7 @@ export type Profile = "stock" | "automation" | "concurrent"
  *   plain-HTTP origin is restored there. The "Always use secure connections" setting for public sites, saved in a
  *   `userDataDir`, is ignored. The setting for public and private sites, or Google's Advanced Protection, can still
  *   require HTTPS.
- *   It turns off EventTimingIgnorePresentationTimeFromUnexpectedFrameSource: with it on, Chromium 155 to 160 can fail
+ *   It turns off EventTimingIgnorePresentationTimeFromUnexpectedFrameSource: with it on, Chromium up to 160 can fail
  *   a `CHECK` in `WindowPerformance::OnPresentationPromiseResolved` after an input event, crashing the renderer and
  *   every page that shares it, such as a popup and its opener. Chrome for Testing turns the feature on through
  *   Chromium's field trial testing config. Remove the switch once the pinned Chromium reaches 161.

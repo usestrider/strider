@@ -59,7 +59,7 @@ const LikeAUser = Chromium.layer({
   The "Always use secure connections" setting for public sites, saved in a `userDataDir`, is ignored. The setting for
   public and private sites, or Google's Advanced Protection, can still require HTTPS. It turns off
   `EventTimingIgnorePresentationTimeFromUnexpectedFrameSource`: with it on, as Chrome for Testing has it,
-  Chromium 155 to 160 can crash a page after an input event, along with every page that shares its renderer, such as
+  Chromium up to 160 can crash a page after an input event, along with every page that shares its renderer, such as
   a popup and its opener.
   [`LaunchProfile.concurrent`](/docs/tools/testing#concurrent-pages) includes those settings and also stops throttling
   background pages, which pages can tell. `LaunchProfile.stock` adds nothing, to run Chromium as a person does,
