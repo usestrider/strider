@@ -73,7 +73,10 @@ export interface Ingest {
   syncFibers: Array<Fiber.Fiber<unknown, unknown>>
   /** Whether the fold has started a sync of the session yet. */
   everSynced: boolean
-  /** The receive sequence through which held events are folded on a snapshot a sync still pending will replace. */
+  /**
+   * The receive sequence through which held events are already folded into the current model, though they are still
+   * held for the snapshot of a sync still pending to replace it: an end that gives the sync up skips them.
+   */
   foldedThrough: number
   liveDuringSync: ((method: string) => boolean) | undefined
   lastLiveDuringSync: number
@@ -605,7 +608,8 @@ export const make: (options: Options) => Effect.Effect<Ingestion, never, Scope.S
                 (bytes, held) => bytes + (held._tag === "Event" ? held.bytes : 0),
                 0
               )
-              ingest.foldedThrough = 0
+              // The model already has the events up to the one that lost it
+              ingest.foldedThrough = event.received
               return yield* syncDone(ingest)
             }
             if (last) advance(ingest, event.received)
