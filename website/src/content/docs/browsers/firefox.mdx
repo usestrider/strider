@@ -102,11 +102,13 @@ const CachedFirefox = Firefox.layer({
 
 - The first launch finds nothing there, so closing it asks Firefox to quit, which is slower, and saves the files.
   Later launches copy them into their temporary profile. After a Firefox update, the next launch saves new ones.
-- It keeps `compatibility.ini`, `scriptCache.bin`, `scriptCache-child.bin`, and `startupCache.8.little`, and nothing
-  else of a profile. Programs can share the directory.
+- It keeps one set for each Firefox executable path, about 20 MB: `compatibility.ini`, `scriptCache.bin`,
+  `scriptCache-child.bin`, and `startupCache.8.little`, with their sizes in `sizes.json`, and nothing else of a
+  profile. A set that doesn't match its sizes isn't used.
+- Programs can share the directory, and it's safe to delete while no launch is using it.
 - A CI job that starts from an empty disk gains only from its second launch, unless it restores the directory.
-- Anyone who can write to the directory can run code in the Firefoxes launched with it. Strider creates it readable
-  by its owner only.
+- Anyone who can write to the directory can run code in the Firefoxes launched with it, so restore one only from
+  somewhere you trust. Strider creates it readable by its owner only; one that's already there keeps its permissions.
 - A save that doesn't happen, as when Firefox crashed, logs a warning, and the close succeeds. With `userDataDir`,
   the launch fails with [`InvalidInput`](/docs/errors#three-kinds-of-failure), and a directory that can't be created
   fails it with [`ProfileUnavailable`](/docs/api/browser/Browser#ProfileUnavailable).

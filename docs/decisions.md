@@ -1679,10 +1679,13 @@ the option's documentation names.
 code. A launch copies it into its temporary profile before Firefox starts, and a launch Firefox can't use it in saves
 it anew after quitting. It's off by default, since the library writes nothing outside temporary directories unasked; a
 cache in the user's cache directory, on by default, was rejected for that. Only `compatibility.ini`, `scriptCache.bin`,
-`scriptCache-child.bin`, and `startupCache.8.little` are kept. They come from the build alone. The rest of a profile
+`scriptCache-child.bin`, and `startupCache.8.little` are kept, with a record of their sizes, which turns away a set
+cut short since, as by a partial restore: checking only for empty files would pass those. They come from the build alone. The rest of a profile
 holds IDs and state that launches would then share, `webext.sc.lz4` among them with its add-on UUIDs, so keeping a
 whole prepared profile was rejected. Each set is written once, under a name of its own for the executable and build,
-and renamed into place, so no launch reads files of two builds together.
+and renamed into place, so no launch reads files of two builds together. A launch removes only a set it was given and
+couldn't use. Removing every other set of the executable was rejected: the directory is the caller's, and a set saved
+meanwhile may be a newer build's.
 
 ## A Firefox launch takes back its preferences as it closes
 

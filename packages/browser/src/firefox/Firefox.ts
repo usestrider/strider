@@ -90,16 +90,18 @@ export interface LaunchOptions extends Browser.LaunchOptions {
    * use, such as the first one or the first after Firefox is updated, asks Firefox to quit as the layer closes,
    * then saves the files for the next launch.
    *
-   * Only four files are kept for each Firefox executable: `compatibility.ini`, `scriptCache.bin`,
+   * There's one set of files for each Firefox executable path, about 20 MB: `compatibility.ini`, `scriptCache.bin`,
    * `scriptCache-child.bin`, and `startupCache.8.little`, which hold compiled code of the Firefox build and nothing
-   * from a profile or a page. The directory is created, with its parents, if it isn't there, readable by its owner
-   * only. A relative path is taken from the working directory. Several programs can share it.
+   * from a profile or a page, and `sizes.json`, their sizes, so that a set cut short since isn't used. The directory
+   * is created, with its parents, if it isn't there, readable by its owner only; one that's there keeps its
+   * permissions. A relative path is taken from the working directory. Several programs can share it, and it's safe to
+   * delete while no launch is using it.
    *
    * **Gotchas**
    *
    * The launch that saves the files closes more slowly. A CI job that starts from an empty disk gains only from its
    * second launch, unless it restores the directory. Anyone who can write to the directory can run code in the
-   * Firefoxes launched with it.
+   * Firefoxes launched with it, so restore it only from somewhere you trust.
    *
    * Nothing is saved when Firefox crashes or has to be stopped with a signal. A save that doesn't happen logs a
    * warning, and the close succeeds. With `userDataDir`, the launch fails with `InvalidInput`. A directory that
@@ -164,13 +166,12 @@ export interface LaunchOptions extends Browser.LaunchOptions {
  *
  * The browser gets a temporary profile, created before it starts and deleted after it exits, unless `userDataDir` names
  * one you own. Once `Firefox.layer` connects to the browser it launched, closing the layer's scope ends it. On a
- * temporary profile, which nothing is kept from, Strider sends SIGTERM at once. On a `userDataDir`, it asks Firefox to
- * quit, so the profile is saved. Either way, if Firefox is still running five seconds later, Strider sends SIGTERM,
- * again on a temporary profile, and SIGKILL five seconds after that, so a hung browser can take roughly ten seconds to
- * stop, plus process-group cleanup. If startup fails after spawning the browser, cleanup uses signals.
- *
- * With `startupCacheDirectory`, a launch that finds no startup cache Firefox can use there asks it to quit on its
- * temporary profile too, so that the cache can be saved.
+ * temporary profile, which nothing is kept from, Strider sends SIGTERM at once, unless there's a startup cache to save
+ * from it: with `startupCacheDirectory`, a launch that finds none Firefox can use there asks it to quit instead. On a
+ * `userDataDir`, it asks Firefox to quit, so the profile is saved. Either way, if Firefox is still running five seconds
+ * later, Strider sends SIGTERM, a second one where it began with a signal, and SIGKILL five seconds after that, so a
+ * hung browser can take roughly ten seconds to stop, plus process-group cleanup. If startup fails after spawning the
+ * browser, cleanup uses signals.
  *
  * For Firefox to quit by itself on a temporary profile too, run `browser.close` on the `Browser` service before the
  * layer closes.
