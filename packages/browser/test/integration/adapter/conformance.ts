@@ -8,6 +8,9 @@
  * about cookies, permissions, caches, certificates, downloads or popups, declares on its context, or closes its page
  * or removes its context itself. One that reads launch facts or the default context, kills the browser or declares on
  * the whole browser launches its own (`launched`), and is named in its block's `alone`.
+ *
+ * Chromium's two iframe cases that `iframeNativeProbe.ts` picks share the browser like the others, and launch their
+ * own only with `STRIDER_IFRAME_NATIVE_CAPTURE=1`.
  */
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import * as NodeSocket from "@effect/platform-node/NodeSocket"
@@ -2911,6 +2914,29 @@ export const viewportRestoration = (backend: Backend, options: { readonly nested
           timeout
         )
 
+        it.effect("restores replaced viewport overrides released out of order", () =>
+          Effect.gen(function*() {
+            const world = yield* shared(backend)
+            const { page } = yield* world.newPage
+            yield* goto(world, page, `${world.site.origin}/hello`)
+            const original = yield* evaluate(world, page, "() => [innerWidth, innerHeight]")
+            const first = yield* Scope.make()
+            const second = yield* Scope.make()
+            yield* Effect.addFinalizer(() => Scope.close(first, Exit.void))
+            yield* Effect.addFinalizer(() => Scope.close(second, Exit.void))
+            const declare = (width: number, height: number) =>
+              world.adapter.declare({ _tag: "Page", page }, {
+                _tag: "Override",
+                override: { _tag: "Viewport", width, height, deviceScaleFactor: 1, mobile: false }
+              })
+            yield* declare(640, 480).pipe(Effect.provideService(Scope.Scope, first))
+            yield* declare(1000, 700).pipe(Effect.provideService(Scope.Scope, second))
+            yield* Scope.close(first, Exit.void)
+            assert.deepStrictEqual(yield* evaluate(world, page, "() => [innerWidth, innerHeight]"), [1000, 700])
+            yield* Scope.close(second, Exit.void)
+            assert.deepStrictEqual(yield* evaluate(world, page, "() => [innerWidth, innerHeight]"), original)
+          }), timeout)
+
         it.effect(
           "preserves viewport precedence across broader replacements and creation",
           () =>
@@ -2976,29 +3002,6 @@ export const viewportRestoration = (backend: Backend, options: { readonly nested
             }),
           timeout
         )
-
-        it.effect("restores replaced viewport overrides released out of order", () =>
-          Effect.gen(function*() {
-            const world = yield* shared(backend)
-            const { page } = yield* world.newPage
-            yield* goto(world, page, `${world.site.origin}/hello`)
-            const original = yield* evaluate(world, page, "() => [innerWidth, innerHeight]")
-            const first = yield* Scope.make()
-            const second = yield* Scope.make()
-            yield* Effect.addFinalizer(() => Scope.close(first, Exit.void))
-            yield* Effect.addFinalizer(() => Scope.close(second, Exit.void))
-            const declare = (width: number, height: number) =>
-              world.adapter.declare({ _tag: "Page", page }, {
-                _tag: "Override",
-                override: { _tag: "Viewport", width, height, deviceScaleFactor: 1, mobile: false }
-              })
-            yield* declare(640, 480).pipe(Effect.provideService(Scope.Scope, first))
-            yield* declare(1000, 700).pipe(Effect.provideService(Scope.Scope, second))
-            yield* Scope.close(first, Exit.void)
-            assert.deepStrictEqual(yield* evaluate(world, page, "() => [innerWidth, innerHeight]"), [1000, 700])
-            yield* Scope.close(second, Exit.void)
-            assert.deepStrictEqual(yield* evaluate(world, page, "() => [innerWidth, innerHeight]"), original)
-          }), timeout)
       }
     )
     prepare()
