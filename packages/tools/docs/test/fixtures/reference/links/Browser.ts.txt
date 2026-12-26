@@ -14,7 +14,7 @@
 export const open = 1
 
 /**
- * Lists each `Page`; see `Page.close` and `Page.claim`.
+ * Lists each `Page`; see `Page.close` and `Page.claim`. A `Claim` comes from `Claim.make`.
  *
  * @stability unstable
  * @category models

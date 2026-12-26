@@ -7,5 +7,7 @@ const entries = await getCollection("reference")
 const views = await Promise.all(
   entries.map(async (entry) => ({ source: entry.data.source, view: await moduleView(entry, entries) }))
 )
+const browser = entries.find((entry) => entry.data.source === "src/Browser.ts")!
+views.push({ source: "src/reversed/Browser.ts", view: await moduleView(browser, [...entries].reverse()) })
 ---
 {views.map(({ source, view }) => <article data-source={source}>{view.categories.flatMap((category) => category.declarations.map((declaration) => <Declaration declaration={declaration} />))}</article>)}

@@ -5,7 +5,7 @@
  */
 
 /**
- * Sends `Browser` and `FileSystem` commands, under a `Policy`, such as `DOM.getDocument`.
+ * Sends `Browser`, `DOM` and `FileSystem` commands, under a `Policy`, such as `DOM.getDocument`.
  *
  * @stability unstable
  * @category models

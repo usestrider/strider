@@ -167,7 +167,7 @@ describe("inline code links in the generated reference", () => {
   })
 
   it("leaves a bare name plain on a raw protocol page where a public module and a protocol domain share it", () => {
-    expect(linksOf("protocol/Raw")).toMatchObject({ Browser: null, FileSystem: null, Policy: "Policy" })
+    expect(linksOf("protocol/Raw")).toMatchObject({ Browser: null, DOM: null, FileSystem: null, Policy: "Policy" })
   })
 
   it("links a member's name to the one module that declares it", () => {
@@ -191,6 +191,12 @@ describe("inline code links in the generated reference", () => {
       "Page.claim": "experimental/Page#claim",
       Browser: "Browser"
     })
+  })
+
+  it("resolves equally ranked public modules independently of collection order", () => {
+    expect(linksOf("Browser")).toHaveProperty("Claim")
+    expect(linksOf("Browser")).toHaveProperty(["Claim.make"])
+    expect(linksOf("reversed/Browser")).toEqual(linksOf("Browser"))
   })
 
   it("keeps linking within a protocol section", () => {
