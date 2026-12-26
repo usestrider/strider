@@ -74,7 +74,7 @@ const popupFixture = Effect.fnUntraced(function*(
   const target = {
     page: popup,
     ended: false,
-    intercepts: [],
+    intercepts: new Map(),
     session: {
       key: "popup",
       send: () => Effect.succeed({ result: { value: 1 } }),

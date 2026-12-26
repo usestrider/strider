@@ -128,6 +128,11 @@ export interface FrameDiscovery {
   readonly done: Deferred.Deferred<void>
 }
 
+export interface Intercepted {
+  readonly url: string
+  readonly stage: "request" | "response"
+}
+
 export interface TargetEntry {
   event: Event
   readonly targetId: string
@@ -139,13 +144,19 @@ export interface TargetEntry {
   transferred?: TransferredLoad | undefined
   /** The main frame's key in this target's process (`frameKey`). */
   mainFrameId: string | undefined
-  /** The intercepts last applied, so that a change is applied once. */
-  intercepts: ReadonlyArray<{ readonly url: string; readonly stage: "request" | "response" }>
+  /**
+   * The patterns the target has been sent, and whether it has been told to intercept, whether or not it has answered:
+   * it carries a command out even where its sender stopped waiting. One it refuses is taken back out.
+   */
+  readonly intercepts: Map<string, Intercepted>
+  interceptionEnabled: boolean
   /** The last message, which a repeat count update repeats. */
   lastConsole: Console.ConsoleMessage | undefined
   ended: boolean
   /** Held from reading the bootstrap script's bundle through sending it. */
   bootstrapLock?: Semaphore.Semaphore | undefined
+  /** Held from comparing the intercepts wanted with those sent through writing the difference. */
+  interceptLock?: Semaphore.Semaphore | undefined
   /** Monotonic generation invalidating in-flight `Page.getResourceTree` discovery runs. */
   discoveryGeneration: number
   /** Active per-target frame discovery holding events until unknown frames resolve. */

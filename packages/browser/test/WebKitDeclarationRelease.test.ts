@@ -49,7 +49,12 @@ const make = (send: Send = () => Effect.succeed({})) => {
     // Written at once, its reply awaited apart
     start: (command: Protocol.Command<string, unknown, unknown>) => Effect.sync(() => write(command))
   }
-  const target = { session, ended: false, intercepts: [] } as unknown as State.TargetEntry
+  const target = {
+    session,
+    ended: false,
+    intercepts: new Map(),
+    interceptionEnabled: false
+  } as unknown as State.TargetEntry
   const page = { id: ids.navigable(), context, target, ended: false } as unknown as State.PageEntry
   Object.assign(target, { page })
   const realm = { world: { _tag: "Main" }, ended: false, contextId: 1, session }

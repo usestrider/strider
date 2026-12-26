@@ -39,11 +39,12 @@ const make = () => {
         Effect.suspend(() => {
           sent.push(command.method)
           return send(command.method)
-        })
+        }),
+      start: (command: Protocol.Command<string, unknown, unknown>) => Effect.sync(() => session.send(command))
     }
     const target = { session, ended: false } as unknown as State.TargetEntry
     const entry = { id: ids.navigable(), context, target, ended: false } as unknown as State.PageEntry
-    Object.assign(target, { page: entry, intercepts: [] })
+    Object.assign(target, { page: entry, intercepts: new Map(), interceptionEnabled: false })
     state.pages.set(entry.id, entry)
     return entry
   }

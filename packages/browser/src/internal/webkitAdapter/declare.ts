@@ -4,6 +4,7 @@
  * refused as it's declared, never ignored.
  */
 import * as Effect from "effect/Effect"
+import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as Option from "effect/Option"
 import * as Scope from "effect/Scope"
@@ -38,6 +39,7 @@ import * as HostBridge from "./hostBridge.ts"
 import {
   type ContextEntry,
   contextOf,
+  type Intercepted,
   livePageOf,
   type PageEntry,
   placement,
@@ -82,17 +84,38 @@ const applyPageOverride = (
 }
 
 type Sender = <M extends string, P>(
-  command: Protocol.Command<M, P, void>
+  command: Protocol.Command<M, P, void>,
+  refused?: () => void
 ) => Effect.Effect<void, Protocol.ProtocolError>
 
-/** Writes a group during setup and runs its completion once all its replies succeed. */
+/**
+ * Writes a group of commands and awaits their replies, during setup later, with the rest of the target's snapshot.
+ * Its sender returns once a command is written, and runs `refused` if WebKit answers that command with an error.
+ */
 export type Stage = (
-  write: (send: Sender) => Effect.Effect<void, Protocol.ProtocolError | Adapter.AdapterError>,
-  applied?: () => void
+  write: (send: Sender) => Effect.Effect<void, Protocol.ProtocolError | Adapter.AdapterError>
 ) => Effect.Effect<void, Protocol.ProtocolError | Adapter.AdapterError>
 
-const sendImmediately = (target: TargetEntry): Stage => (write, applied) =>
-  write(Protocol.on(target.session)).pipe(Effect.tap(() => Effect.sync(() => applied?.())))
+/** A command's reply, running `refused` if it is WebKit's error. One that never comes leaves the command sent. */
+export const unlessRefused = <A>(reply: Effect.Effect<A, Protocol.ProtocolError>, refused?: () => void) =>
+  reply.pipe(
+    Effect.tapError((error) =>
+      error.reason._tag === "Rejected" && refused !== undefined ? Effect.sync(refused) : Effect.void
+    )
+  )
+
+const sendImmediately = (target: TargetEntry): Stage => (write) =>
+  Effect.scoped(Effect.gen(function*() {
+    const scope = yield* Effect.scope
+    const replies: Array<Effect.Effect<unknown, Protocol.ProtocolError>> = []
+    yield* write((command, refused) =>
+      Effect.map(target.session.start(command, scope), (reply) => {
+        replies.push(unlessRefused(reply, refused))
+      })
+    )
+    const exits = yield* Effect.forEach(replies, Effect.exit, { concurrency: "unbounded" })
+    yield* Exit.asVoidAll(exits)
+  }))
 
 const applyTargetOverride = (
   target: TargetEntry,
@@ -155,43 +178,59 @@ const writeBootstrap = Effect.fnUntraced(function*(state: State, target: TargetE
   return yield* Page.setBootstrapScript(source === "" ? {} : { source }).pipe(on)
 })
 
-const applyIntercepts = Effect.fnUntraced(function*(
-  state: State,
-  target: TargetEntry,
-  stage: Stage = sendImmediately(target)
-) {
-  const intercepts = state.registry.intercepts(placement(target.page))
-  const wanted = [
-    ...intercepts.request.map((glob) => ({ url: Declarations.globSource(glob), stage: "request" as const })),
-    ...intercepts.response.map((glob) => ({ url: Declarations.globSource(glob), stage: "response" as const }))
-  ]
-  const key = (entry: { readonly url: string; readonly stage: string }) => `${entry.stage} ${entry.url}`
-  const current = new Set(target.intercepts.map(key))
-  const next = new Set(wanted.map(key))
-  if (current.size === next.size && [...next].every((entry) => current.has(entry))) return
-  const write = Effect.fnUntraced(function*(on: Sender) {
-    for (const entry of target.intercepts) {
-      if (!next.has(key(entry))) {
-        yield* Network.removeInterception({ url: entry.url, stage: entry.stage, isRegex: true }).pipe(on)
-      }
+// One reconciliation at a time per target reads the registry and what the target has been sent, and writes the
+// difference. The permit covers the writes alone, so nothing waits on it for a page to answer
+const applyIntercepts = (state: State, target: TargetEntry, stage: Stage = sendImmediately(target)) =>
+  stage((send) =>
+    (target.interceptLock ??= Semaphore.makeUnsafe(1)).withPermits(1)(
+      // A command is recorded as it's written, with nothing between the two
+      Effect.uninterruptible(writeIntercepts(state, target, send))
+    )
+  )
+
+const writeIntercepts = Effect.fnUntraced(
+  function*(state: State, target: TargetEntry, send: Sender) {
+    const intercepts = state.registry.intercepts(placement(target.page))
+    const key = (entry: Intercepted) => `${entry.stage} ${entry.url}`
+    const wanted = new Map(
+      [
+        ...intercepts.request.map((glob) => ({ url: Declarations.globSource(glob), stage: "request" as const })),
+        ...intercepts.response.map((glob) => ({ url: Declarations.globSource(glob), stage: "response" as const }))
+      ].map((entry) => [key(entry), entry])
+    )
+    const sent = target.intercepts
+    if (sent.size === wanted.size && [...wanted.keys()].every((each) => sent.has(each))) return
+    for (const [each, entry] of sent) {
+      if (wanted.has(each)) continue
+      yield* send(
+        Network.removeInterception({ url: entry.url, stage: entry.stage, isRegex: true }),
+        () => sent.set(each, entry)
+      )
+      sent.delete(each)
     }
-    if (wanted.length > 0 && target.intercepts.length === 0) {
-      yield* Network.setInterceptionEnabled({ enabled: true }).pipe(on)
+    if (wanted.size > 0 && !target.interceptionEnabled) {
+      yield* send(Network.setInterceptionEnabled({ enabled: true }), () => {
+        target.interceptionEnabled = false
+      })
+      target.interceptionEnabled = true
     }
-    for (const entry of wanted) {
-      if (!current.has(key(entry))) {
-        yield* Network.addInterception({ url: entry.url, stage: entry.stage, isRegex: true }).pipe(on)
-      }
+    for (const [each, entry] of wanted) {
+      if (sent.has(each)) continue
+      yield* send(
+        Network.addInterception({ url: entry.url, stage: entry.stage, isRegex: true }),
+        () => sent.delete(each)
+      )
+      sent.set(each, entry)
     }
     // Never disabled while a request is paused: its decision would have nowhere to go
-    if (wanted.length === 0 && (state.pausedRequests.get(target) ?? 0) === 0) {
-      yield* Network.setInterceptionEnabled({ enabled: false }).pipe(on)
+    if (wanted.size === 0 && target.interceptionEnabled && (state.pausedRequests.get(target) ?? 0) === 0) {
+      yield* send(Network.setInterceptionEnabled({ enabled: false }), () => {
+        target.interceptionEnabled = true
+      })
+      target.interceptionEnabled = false
     }
-  })
-  yield* stage(write, () => {
-    target.intercepts = wanted
-  })
-})
+  }
+)
 
 export const configureTarget = Effect.fnUntraced(function*(
   state: State,

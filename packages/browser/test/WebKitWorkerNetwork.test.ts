@@ -96,7 +96,8 @@ const fixture = Effect.fnUntraced(function*() {
       mainFrameId: undefined,
       provisional: false,
       discoveryGeneration: 0,
-      intercepts: [],
+      intercepts: new Map(),
+      interceptionEnabled: false,
       lastConsole: undefined,
       ended: false
     }
