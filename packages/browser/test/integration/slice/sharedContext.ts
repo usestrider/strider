@@ -18,10 +18,11 @@
  *
  * Where there is no export, a document already open on the closing page that isn't read before that deadline fails the
  * case too, as storage that couldn't be read, after the probes of `probeStalledRead`. Running out of time later, while
- * navigating back or reading the document that leads to, doesn't fail it: the origin stays unread, and like any
- * partition no live realm could read, such as a gone frame's, it only gets the next case a new context. So does, on
- * Chromium and Firefox, a cross-origin frame whose read fails, as where it replaced its own storage: there is no new
- * document to read it from, and no export to name it.
+ * navigating back or reading the document that leads to, doesn't fail it, and neither does a read that fails quickly:
+ * the origin is read again from a new document where it can be, and otherwise stays unread, which, like any partition
+ * no live realm could read, such as a gone frame's, only gets the next case a new context. That includes, on Chromium
+ * and Firefox, a cross-origin frame whose read fails, as where it replaced its own storage: there is no new document to
+ * read it from, and no export to name it.
  *
  * A case that skips itself (`context.skip()`) is checked as a passing one is, so it keeps the context when it left
  * nothing, and fails, naming what it left, when it did. One that also fails some other way, as in a finalizer after it
@@ -515,7 +516,8 @@ const noteUnreadable = (
 
 /**
  * Exports the context's cookies and the storage of its open documents from a closing page and notes what they hold,
- * for a backend that reports only what its open pages hold. A failed read is noted as unreadable.
+ * for a backend that reports only what its open pages hold. A read that fails or times out is noted as unreadable; a
+ * page that's gone (`TargetGone`) is ignored.
  */
 export const readStorage = (
   note: (found: ReadonlyArray<string>) => Effect.Effect<void>,
@@ -542,12 +544,13 @@ export const current = Effect.gen(function*() {
  * A page in the shared context, closed with the scope. Before it closes, under a detached 5-second deadline, the
  * storage of the documents its context committed at is read through it (`shared.read`). Where `cookies` isn't
  * `supported`, the context's cookies and storage are first exported from it (`readStorage`, with a 5-second deadline of
- * its own), and a `shared.read` that runs out of time is left to that export to report; elsewhere one that leaves an
- * open document unread is noted as unreadable here. The finalizer skips all of these, and the stalled-read probes, only
- * when the scope exits with an interrupt; if the scope began closing with a non-interrupted exit and an interrupt
- * arrives during an earlier finalizer or during a read, the finalizer still receives that non-interrupted exit and runs
- * its bounded reads and probes while `guard`'s `exclusive` turn lock holds the next guarded case until `reset`
- * completes.
+ * its own), which notes a timeout or a failure as unreadable but ignores a page that's gone, and a `shared.read` that
+ * runs out of time is left to that export to report. Elsewhere one that runs out of time with an open document unread
+ * is noted as unreadable here; a read that fails quickly isn't, and leaves its origin for another read. The finalizer
+ * skips all of these, and the stalled-read probes, only when the scope exits with an interrupt; if the scope began
+ * closing with a non-interrupted exit and an interrupt arrives during an earlier finalizer or during a read, the
+ * finalizer still receives that non-interrupted exit and runs its bounded reads and probes while `guard`'s `exclusive`
+ * turn lock holds the next guarded case until `reset` completes.
  */
 export const newPage = Effect.gen(function*() {
   const shared = yield* Shared

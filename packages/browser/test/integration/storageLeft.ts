@@ -22,23 +22,22 @@ export const holdsStorage = (origin: string) => /^https?:/.test(origin)
 
 /**
  * The read, run in the realm: the realm's origin and how much of each kind of storage it reaches. It runs in the page's
- * own world (another would cost Firefox a wait for each), so it throws, leaving the realm unread and its origin to be
- * read from a new document, where the page replaced what it reads or a read fails. An opaque origin's refusal holds
- * nothing. The JSON is put together by hand, which a replaced `JSON` can't change.
+ * own world (another would cost Firefox a wait for each), where a script can rebind `localStorage`, `indexedDB` or
+ * `navigator`, so it takes each function from `window` or a prototype and calls the very one it checked is the
+ * browser's. It throws, leaving the realm unread and its origin to be read from a new document, where one isn't or a
+ * read fails. An opaque origin's refusal holds nothing. The JSON is put together by hand, which a replaced `JSON` can't
+ * change.
  */
 const storageRead = `async () => {
-  const native = (value) =>
-    typeof value === "function" && Function.prototype.toString.call(value).includes("[native code]")
-  const getter = (on, name) => Object.getOwnPropertyDescriptor(on, name)?.get
-  const container = navigator.serviceWorker
-  if (
-    !native(getter(window, "localStorage")) || !native(getter(Storage.prototype, "length")) ||
-    !native(getter(window, "indexedDB")) || !native(IDBFactory.prototype.databases) ||
-    Object.hasOwn(indexedDB, "databases") ||
-    (container && (
-      Object.hasOwn(container, "getRegistrations") || !native(ServiceWorkerContainer.prototype.getRegistrations)
-    ))
-  ) throw new Error("The page replaced its storage")
+  const browsers = (on, name, kind) => {
+    const value = Object.getOwnPropertyDescriptor(on, name)?.[kind]
+    if (typeof value !== "function" || !Function.prototype.toString.call(value).includes("[native code]")) {
+      throw new Error("The page replaced its storage")
+    }
+    return value
+  }
+  const of = (on, name, self) => browsers(on, name, "get").call(self)
+  const method = (on, name, self) => browsers(on, name, "value").call(self)
   const count = async (read) => {
     try {
       return await read()
@@ -47,9 +46,17 @@ const storageRead = `async () => {
       throw error
     }
   }
-  const local = await count(() => localStorage.length)
-  const databases = await count(async () => (await indexedDB.databases()).length)
-  const registrations = await count(async () => container ? (await container.getRegistrations()).length : 0)
+  const local = await count(() => of(Storage.prototype, "length", of(window, "localStorage", window)))
+  const databases = await count(async () =>
+    (await method(IDBFactory.prototype, "databases", of(window, "indexedDB", window))).length
+  )
+  const registrations = await count(async () => {
+    const navigator = of(window, "navigator", window)
+    // An insecure origin has no service workers
+    if (!Object.getOwnPropertyDescriptor(Navigator.prototype, "serviceWorker")) return 0
+    const container = of(Navigator.prototype, "serviceWorker", navigator)
+    return (await method(ServiceWorkerContainer.prototype, "getRegistrations", container)).length
+  })
   return \`{"origin":"\${location.origin}","localStorage":\${local},\` +
     \`"databases":\${databases},"registrations":\${registrations}}\`
 }`
@@ -58,6 +65,24 @@ const storageRead = `async () => {
 export interface Read {
   readonly origin: string
   readonly found: ReadonlyArray<string>
+}
+
+interface Held {
+  readonly origin: string
+  readonly localStorage: number
+  readonly databases: number
+  readonly registrations: number
+}
+
+/** The read's answer, or `undefined` where it isn't one: the page's own world made it. */
+const parseHeld = (text: string): Held | undefined => {
+  try {
+    const held = JSON.parse(text) as Held | null
+    const counts = [held?.localStorage, held?.databases, held?.registrations]
+    return counts.every(Number.isInteger) ? held! : undefined
+  } catch {
+    return undefined
+  }
 }
 
 /** Reads one realm's storage, naming what it holds, through an adapter's (or a bounded adapter's) `evaluate`. */
@@ -75,12 +100,8 @@ export const readRealm = <E, R>(
     })),
     (read) => {
       if (Exit.isFailure(read) || read.value._tag !== "Value" || read.value.value.type !== "string") return undefined
-      const held = JSON.parse(read.value.value.value) as {
-        readonly origin: string
-        readonly localStorage: number
-        readonly databases: number
-        readonly registrations: number
-      }
+      const held = parseHeld(read.value.value.value)
+      if (held === undefined) return undefined
       const found: Array<string> = []
       if (held.localStorage > 0) found.push(`${held.localStorage} localStorage item(s) on ${held.origin}`)
       if (held.databases > 0) found.push(`${held.databases} IndexedDB database(s) on ${held.origin}`)
