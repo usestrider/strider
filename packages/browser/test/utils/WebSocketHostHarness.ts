@@ -14,7 +14,11 @@ export const harness = Effect.fnUntraced(
       emit: Adapter.Sink
     ) => Effect.Effect<void, unknown, Browser.Browser | Scope.Scope>,
     evaluate?: Adapter.AdapterConnection["evaluate"],
-    options?: { readonly capture?: boolean; readonly releaseHandles?: Adapter.AdapterConnection["releaseHandles"] }
+    options?: {
+      readonly capture?: boolean
+      readonly releaseHandles?: Adapter.AdapterConnection["releaseHandles"]
+      readonly realm?: Adapter.AdapterConnection["realm"]
+    }
   ) {
     let bridge!: Adapter.HostBridge
     let emit!: Adapter.Sink
@@ -28,6 +32,7 @@ export const harness = Effect.fnUntraced(
         ...fake,
         ownership: "launched" as const,
         ...(evaluate === undefined ? {} : { evaluate }),
+        ...(options?.realm === undefined ? {} : { realm: options.realm }),
         ...(options?.releaseHandles === undefined ? {} : { releaseHandles: options.releaseHandles }),
         declare: (scope, declaration) =>
           fake.declare(scope, declaration).pipe(Effect.tap(() =>

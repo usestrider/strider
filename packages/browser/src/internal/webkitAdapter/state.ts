@@ -416,8 +416,8 @@ export interface State extends Kit.Ending {
   readonly options: Adapter.ConnectOptions
   readonly ids: Kit.Ids
   readonly buffer: Kit.FactBuffer
-  /** Whether a page is closing, as the model says (`AdapterConnection.closingPages`). */
-  pageClosing?: ((page: L1Target.NavigableId) => boolean) | undefined
+  /** The model's wait for a release on a closing page (`AdapterConnection.closingPages`). */
+  closingWait?: Adapter.ClosingWait | undefined
   /** The connection's scope, which runs what a closing page's release leaves waiting. */
   readonly cleanupScope: Scope.Scope
   readonly control: ProtocolClient.FoldControl

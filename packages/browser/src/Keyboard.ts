@@ -297,6 +297,11 @@ export interface Keyboard {
    * Holds a key down until the returned handle is released or its scope closes. Input sent meanwhile carries it,
    * so a click while Shift is held is a Shift-click.
    *
+   * **Details**
+   *
+   * As a page closes, one that doesn't answer the key's release, as one whose script never yields, is waited for
+   * at most 2 seconds.
+   *
    * **Gotchas**
    *
    * A gesture given `modifiers` carries exactly those: a held modifier key its list leaves out is released before

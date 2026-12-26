@@ -728,6 +728,27 @@ const boundedRelease = (
       `BiDi ${declaration._tag} release could not confirm in time`
     )
 
+/** The top-level pages a declaration's scope holds: a page's own, or every page of its context or the browser. */
+const pagesIn = (state: State, scope: Adapter.DeclarationScope) =>
+  scope._tag === "Page"
+    ? [scope.page]
+    : [...state.navigables.values()]
+      .filter((page) =>
+        page.parent === undefined && !page.removed && (scope._tag === "Browser" || page.context.id === scope.context)
+      )
+      .map((page) => page.id)
+
+/**
+ * A release that the scope's pages may hold, as a looping script does: where they are all closing, only waited for
+ * while they answer, since their close comes after it.
+ */
+const whileAnswering = (state: State, scope: Adapter.DeclarationScope, release: Effect.Effect<void>) =>
+  Effect.suspend(() =>
+    state.closingWait === undefined
+      ? release
+      : Effect.asVoid(state.closingWait(pagesIn(state, scope), release, Effect.never))
+  )
+
 export const declare = Effect.fnUntraced(
   function*(state: State, scope: Adapter.DeclarationScope, declaration: Adapter.Declaration) {
     const refused = refusal(state, declaration)
@@ -752,7 +773,7 @@ export const declare = Effect.fnUntraced(
           Effect.provideService(DeclarationCleanup.Unconfirmed, unconfirmed),
           Effect.interruptible
         )
-        yield* DeclarationCleanup.owned(work, state.cleanupScope)
+        yield* DeclarationCleanup.owned(whileAnswering(state, scope, work), state.cleanupScope)
       })
     )
     const applying = Effect.gen(function*() {

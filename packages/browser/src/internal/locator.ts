@@ -324,6 +324,12 @@ type JSPropertyRead =
   | { readonly _tag: "Value"; readonly value: unknown }
   | { readonly _tag: "Unmatched"; readonly matches: number }
 
+/**
+ * A call's deadline, still to be worded. A call made inside an action's attempt leaves it so: the action's `Timeout`
+ * says what the action saw, which the call knows nothing of.
+ */
+type DeadlineFailure = Extract<Runtime.SendFailure, { readonly _tag: "Deadline" }>
+
 /** Builds a `Timeout` for a `Deadline` send failure, marking it when a pending cross-document navigation caused it. */
 const deadlineTimeout = (
   record: Operation.Record,
@@ -1243,7 +1249,12 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         const id = record.id
         const found = yield* Runtime.elementOrNavigating(owner.runtime, owner.page, this.steps, id, record.budget.at)
           .pipe(
-            Effect.mapError((failure) => this.sendFailure(operation, failure, record))
+            Effect.mapError((failure) =>
+              // With nothing seen yet, the lookup's own hint says more than the wait for a match does
+              failure._tag === "Deadline" && failure.hint === undefined && record.history.length > 0
+                ? timedOut(failure)
+                : this.sendFailure(operation, failure, record)
+            )
           )
         if (found._tag === "Navigating") return { navigating: found.frame } as const
         if (found._tag === "Response") {
@@ -1407,7 +1418,9 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           const looked = yield* this.raceNavigation(
             io.sourceFrame,
             Runtime.elementOrNavigating(owner.runtime, owner.page, this.steps, id, budget.at, true).pipe(
-              Effect.mapError((failure) => this.sendFailure("Locator.setInputFiles", failure, record))
+              Effect.mapError((failure) =>
+                failure._tag === "Deadline" ? failure : this.sendFailure("Locator.setInputFiles", failure, record)
+              )
             )
           )
           if (looked._tag === "Navigating") return { navigating: looked.frame } as const
@@ -1451,7 +1464,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
             failure._tag === "Gone"
               ? failure.error
               : failure._tag === "Deadline"
-              ? record.timeout(Option.none())
+              ? failure
               : this.error("Locator.setInputFiles", failure.reason, id)
           ))
           if (validated === "navigating") return { navigating: targetFrame } as const
@@ -1543,7 +1556,9 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           const looked = yield* this.raceNavigation(
             io.sourceFrame,
             Runtime.elementOrNavigating(owner.runtime, owner.page, this.steps, id, budget.at).pipe(
-              Effect.mapError((failure) => this.sendFailure(operation, failure, record))
+              Effect.mapError((failure) =>
+                failure._tag === "Deadline" ? failure : this.sendFailure(operation, failure, record)
+              )
             )
           )
           if (looked._tag === "Navigating") return { navigating: looked.frame } as const
@@ -1637,7 +1652,9 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       const budget = record.budget
       const resolve = (locator: LocatorImpl) =>
         Runtime.elementOrNavigating(owner.runtime, owner.page, locator.steps, id, budget.at).pipe(
-          Effect.mapError((failure) => this.sendFailure(operation, failure, record)),
+          Effect.mapError((failure) =>
+            failure._tag === "Deadline" ? failure : this.sendFailure(operation, failure, record)
+          ),
           Effect.flatMap((found) =>
             found._tag === "Found" || found._tag === "Navigating"
               ? Effect.succeed(found)
@@ -1676,8 +1693,6 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         return { navigating: activeSourceFrame } as const
       }
       const keys = options?.modifiers ?? []
-      // Before the drag's events are sent, a timeout says what its record shows
-      let timedOut = () => record.timeout(Option.none())
       const prepared = yield* Effect.raceFirst(
         Effect.map(
           Effect.gen(function*() {
@@ -1711,16 +1726,16 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         failure._tag === "Gone"
           ? failure.error
           : failure._tag === "Deadline"
-          ? timedOut()
+          ? failure
           : this.error(operation, failure.reason, id, record.dispatch)
       ))
       if (prepared._tag === "Navigating") return { navigating: activeSourceFrame } as const
       if (Runtime.pendingNavigation(owner.page.state.getUnsafe(), owner.page.id, activeSourceFrame) !== undefined) {
         return { navigating: activeSourceFrame } as const
       }
+      // From here the drag's events may have been sent
+      const timedOut = unconfirmed("The page didn't answer before the deadline; the drag's events may have been sent")
       const outcome = yield* Effect.gen(function*() {
-        // From here the drag's events may have been sent
-        timedOut = unconfirmed("The page didn't answer before the deadline; the drag's events may have been sent")
         const result = yield* Evaluation.call(owner.runtime, {
           dispatch: record,
           realm: prepared.value.realm,
@@ -2010,7 +2025,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
     }
     | { readonly _tag: "NotReady"; readonly reasons: ReadonlyArray<Engine.NotReady> }
     | Runtime.Navigating,
-    Locator.LocatorError | Target.TargetGone | Deadline.Timeout
+    Locator.LocatorError | Target.TargetGone | Deadline.Timeout | DeadlineFailure
   > {
     return Effect.gen({ self: this }, function*() {
       yield* Access.check(this.owner.grant)
@@ -2036,7 +2051,11 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         record.budget.at,
         true,
         attempt
-      ).pipe(Effect.mapError((failure) => this.sendFailure("Locator.dragTo", failure, record)))
+      ).pipe(
+        Effect.mapError((failure) =>
+          failure._tag === "Deadline" ? failure : this.sendFailure("Locator.dragTo", failure, record)
+        )
+      )
       // A round a locator handler restarted saw nothing to report
       if ("_tag" in answer) {
         return answer._tag === "Navigating" ? answer : { _tag: "NotReady", reasons: [] } as const
@@ -2060,7 +2079,11 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         response.point,
         { visible: true, notInert: true, inViewport: true, receivesPointer: false },
         id
-      ).pipe(Effect.mapError((failure) => this.sendFailure("Locator.dragTo", failure, record)))
+      ).pipe(
+        Effect.mapError((failure) =>
+          failure._tag === "Deadline" ? failure : this.sendFailure("Locator.dragTo", failure, record)
+        )
+      )
       if (translated._tag === "Navigating") return translated
       // The frame the point is in, which decides where the gesture's input is sent
       const frame = answer.routed.hops.at(-1)!.frame
@@ -2179,7 +2202,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         }
         | { readonly _tag: "NotReady"; readonly reasons: ReadonlyArray<Engine.NotReady> }
         | Runtime.Navigating,
-        unknown
+        Locator.LocatorError | Target.TargetGone | Deadline.Timeout | DeadlineFailure
       >
       /** For an HTML drag: send the gesture, or say it was done another way. */
       readonly draggable?: (
@@ -2194,7 +2217,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         }
       ) => Effect.Effect<
         "gesture" | "done" | { readonly navigating: Target.NavigableId },
-        Locator.LocatorError | Target.TargetGone | Deadline.Timeout
+        Locator.LocatorError | Target.TargetGone | Deadline.Timeout | DeadlineFailure
       >
       readonly position?: Mouse.Point | undefined
       readonly button?: Mouse.Button | undefined
@@ -2225,7 +2248,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         }
         const resolved = yield* Effect.raceFirst(
           checkTarget(io.attempt).pipe(Effect.catch((failure) =>
-            Deadline.isTimeout(failure) || Target.isTargetGone(failure) ||
+            failure._tag === "Deadline" || Deadline.isTimeout(failure) || Target.isTargetGone(failure) ||
               Locator.isLocatorError(failure) && failure.reason._tag === "LocatorHandlerFailed" ?
               Effect.fail(failure) :
               Effect.succeed({ _tag: "NotReady", reasons: [{ _tag: "NoMatch" }] } as const)
@@ -2454,7 +2477,11 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         () => {
           gone = true
         }
-      ).pipe(Effect.mapError((failure) => this.sendFailure(operation, failure, record)))
+      ).pipe(
+        Effect.mapError((failure) =>
+          failure._tag === "Deadline" ? failure : this.sendFailure(operation, failure, record)
+        )
+      )
       if (Option.isSome(response) && response.value._tag === "FillGuard") return response.value
       // A live document that gives no guard, its engine missing or its answer malformed, has no end to wait for
       return yield* (gone ? ended(document) : Effect.fail(rejected()))
@@ -2477,7 +2504,11 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       (typeof targets)[number],
       Fiber.Fiber<Exit.Exit<void, Runtime.SendFailure>>
     >()
+    // The guards' answers to the sent input: a deadline here says nothing of why the element was once not ready
     const disarm = Effect.forEach(documents, (document) => call(document, { op: "fillDisarm", guard })).pipe(
+      Effect.mapError((failure) =>
+        failure._tag === "Deadline" ? this.sendFailure(operation, failure, record) : failure
+      ),
       Effect.tap((answers) =>
         Effect.sync(() => {
           outcomes = answers
@@ -2490,7 +2521,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       watch:
         | Fiber.Fiber<
           Extract<Engine.Response, { _tag: "FillGuard" }>,
-          Locator.LocatorError | Target.TargetGone | Deadline.Timeout
+          Locator.LocatorError | Target.TargetGone | Deadline.Timeout | DeadlineFailure
         >
         | undefined
     ) {
@@ -3232,13 +3263,13 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           events: ReadonlyArray<Adapter.InputEvent>
         ) => Effect.Effect<
           "done" | { readonly retry: Engine.NotReady } | { readonly navigating: Target.NavigableId },
-          Locator.LocatorError | Target.TargetGone | Deadline.Timeout
+          Locator.LocatorError | Target.TargetGone | Deadline.Timeout | DeadlineFailure
         >
       },
       record: Operation.Record
     ) => Effect.Effect<
       "done" | { readonly retry: Engine.NotReady } | { readonly navigating: Target.NavigableId },
-      Locator.LocatorError | Target.TargetGone | Deadline.Timeout
+      Locator.LocatorError | Target.TargetGone | Deadline.Timeout | DeadlineFailure
     >,
     extra: {
       readonly redacted?: boolean
@@ -3256,7 +3287,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           | "ready"
           | { readonly retry: ReadonlyArray<Engine.NotReady> }
           | { readonly navigating: Target.NavigableId },
-          Locator.LocatorError | Target.TargetGone | Deadline.Timeout
+          Locator.LocatorError | Target.TargetGone | Deadline.Timeout | DeadlineFailure
         >)
         | undefined
     } = {}
@@ -3492,7 +3523,9 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                     id,
                     action._tag === "Fill"
                   ).pipe(
-                    Effect.mapError((failure) => this.sendFailure(operation, failure, record)),
+                    Effect.mapError((failure) =>
+                      failure._tag === "Deadline" ? timedOut(failure) : this.sendFailure(operation, failure, record)
+                    ),
                     // A fill that left the focus where the text can't go would otherwise succeed with the element
                     // unchanged. A declined insertion put no text in, so a page that ends before its guard answers
                     // ended before the fill was delivered
@@ -3971,8 +4004,13 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                 attempt,
                 unconfirmed: (said) => {
                   unconfirmed = said
+                  // With nothing sent yet, the timeout is the action's, saying what it saw
                   return () =>
-                    record.timeout(record.dispatch._tag === "MayHaveBeenSent" ? Option.some(said) : Option.none())
+                    record.dispatch._tag === "NotSent"
+                      ? timedOut()
+                      : record.timeout(
+                        record.dispatch._tag === "MayHaveBeenSent" ? Option.some(said) : Option.none()
+                      )
                 },
                 guardFill: (events) =>
                   this.guardFill(

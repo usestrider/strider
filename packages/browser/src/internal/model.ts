@@ -945,10 +945,12 @@ export const make = Effect.fnUntraced(function*() {
             Effect.onError(() => fold.sink({ _tag: "UserContextReleased", context: id }))
           )
       })
-      connected.closingPages?.((id) => {
-        const page = fold.page(id)
-        return Option.isSome(page) && ownership.isClosing(page.value)
-      })
+      connected.closingPages?.((ids, release, held) =>
+        Effect.suspend(() => {
+          const pages = ids.flatMap((id) => Option.toArray(fold.page(id)))
+          return ownership.whileAnswering(pages, release, held)
+        })
+      )
       yield* ownership.attach(connected, bounded.claims)
       yield* connected.closed.pipe(
         // An explicit close keeps its reason. A launched adapter classifies its process before reporting the loss.

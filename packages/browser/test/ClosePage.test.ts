@@ -1162,6 +1162,52 @@ describe("BiDi closePage", () => {
       assert.deepStrictEqual(state.endedPages.get(page.id), new Target.PageClosed({ by: "script" }))
     }))
 
+  for (const scoped of ["page", "context"] as const) {
+    it.effect(`stops waiting on a closing page's release of a ${scoped}'s declaration`, () =>
+      Effect.gen(function*() {
+        const reply = yield* Deferred.make<object>()
+        const { page, state } = yield* makeBidi((command) =>
+          command.method === "script.removePreloadScript" ? Deferred.await(reply) : Effect.succeed({ script: "1" })
+        )
+        const ownership = yield* Ownership.make().pipe(
+          Effect.provideService(BrowserClock.CurrentClock, BrowserClock.fromClock(yield* Clock.Clock))
+        )
+        const lifetime = yield* Scope.make()
+        const closingPage = {
+          contextEntry: {},
+          state: { getUnsafe: () => ({ owner: Option.some(lifetime) }) }
+        } as unknown as Model.PageEntry
+        const waited: Array<ReadonlyArray<Target.NavigableId>> = []
+        state.closingWait = (pages, release, held) => {
+          waited.push(pages)
+          return ownership.whileAnswering([closingPage], release, held)
+        }
+        yield* BidiDeclare.declare(
+          state,
+          scoped === "page"
+            ? { _tag: "Page", page: page.id }
+            : { _tag: "UserContext", context: page.context.id },
+          {
+            _tag: "InitScript",
+            source: "1",
+            world: { _tag: "Main" },
+            phase: "environment",
+            workers: false,
+            timing: "beforeAuthorScript",
+            after: []
+          }
+        ).pipe(Effect.provideService(Scope.Scope, lifetime))
+        const closing = yield* Scope.close(lifetime, Exit.void).pipe(Effect.forkChild({ startImmediately: true }))
+        yield* settle
+        yield* TestClock.adjust("2 seconds")
+        yield* settle
+        assert.isDefined(closing.pollUnsafe(), "the close still waits for the page's reply")
+        assert.deepStrictEqual(waited, [[page.id]])
+        yield* Deferred.succeed(reply, {})
+        yield* settle
+      }))
+  }
+
   it.effect("restores JavaScript on a surviving page when its override expires during close preparation", () =>
     Effect.gen(function*() {
       const counting = yield* Deferred.make<void>()

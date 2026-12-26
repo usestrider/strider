@@ -283,6 +283,11 @@ export interface JSHandle<A = unknown> extends Pipeable.Pipeable, Inspectable.In
    * Releases the handle before its scope closes. Releasing it again does nothing, and neither does the scope when
    * it closes.
    *
+   * **Details**
+   *
+   * A page that is closing and doesn't answer, as one whose script never yields, is waited for at most 2 seconds,
+   * here and when the handle's scope closes: the handle goes with the page.
+   *
    * **Example** (Releasing a handle early)
    *
    * ```ts import.meta.vitest
