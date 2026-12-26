@@ -692,7 +692,7 @@ describe("WebKit provisional target load transfer", () => {
     Effect.gen(function*() {
       const firstTree = yield* Deferred.make<Effect.Effect<void>>()
       const f = yield* makeCoopFixture({ firstTree, holdTreeFor: new Set(["t2"]) })
-      yield* Deferred.await(firstTree)
+      yield* Deferred.await(firstTree).pipe(Effect.asVoid)
       yield* f.createProvisional("t2", false)
       yield* Deferred.await(f.treeStarted.get("t2")!)
       yield* f.commitProvisional("t1", "t2")
