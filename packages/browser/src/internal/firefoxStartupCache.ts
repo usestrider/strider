@@ -60,8 +60,15 @@ const removeFromProfile = (profile: string) =>
       fs.remove(`${profile}/compatibility.ini`, { force: true })
     )).pipe(Effect.ignore)
 
+/** Which directory is at a path: another one put there since has another inode or time. */
+const identity = (path: string) =>
+  Effect.flatMap(FileSystem.FileSystem, (fs) => fs.stat(path)).pipe(
+    Effect.map((info) => `${Option.getOrUndefined(info.ino)} ${Option.getOrUndefined(info.mtime)?.getTime()}`)
+  )
+
 const copy = Effect.fnUntraced(function*(set: string, profile: string) {
   const fs = yield* FileSystem.FileSystem
+  const before = yield* identity(set)
   yield* fs.makeDirectory(`${profile}/startupCache`, { recursive: true })
   const sizes = yield* Schema.decodeEffect(Sizes)(yield* fs.readFileString(`${set}/${sizesName}`))
   for (const file of files) {
@@ -70,6 +77,8 @@ const copy = Effect.fnUntraced(function*(set: string, profile: string) {
       return yield* Effect.fail(`${nameOf(file)} isn't the size it was saved with`)
     }
   }
+  // A name can come free and be taken again, so the files may not all be one set's
+  if ((yield* identity(set)) !== before) return yield* Effect.fail("The set was replaced while it was copied")
   return yield* fs.readFileString(`${profile}/compatibility.ini`)
 })
 
