@@ -7370,6 +7370,42 @@ describe("BidiAdapter state", () => {
       assert.strictEqual(page.document!.url, slow)
     }))
 
+  it.effect("fails a rejected goto with no competing load after draining only the events observed at its reply", () =>
+    Effect.gen(function*() {
+      const url = "http://example.test/arrived"
+      const method = "browsingContext.navigate"
+      const error = new Protocol.ProtocolError({
+        reason: new Protocol.Rejected({
+          method,
+          reason: "Unrecognized",
+          code: "unknown error",
+          description: "Error: NS_ERROR_MALFORMED_URI"
+        })
+      })
+      const { root, sent } = session({}, { [method]: () => error })
+      let drains = 0
+      const { facts, page, state } = yield* withPage({}, {}, {
+        ...root,
+        drainObserved: Effect.sync(() => {
+          drains++
+        })
+      })
+      const navigation = yield* Navigation.navigate(state, page.id, url, {
+        referrer: Option.none(),
+        referrerPolicy: Option.none()
+      })
+      yield* state.buffer.flush
+      assert.deepStrictEqual(sent, [method])
+      assert.strictEqual(page.failedNavigation?.id, navigation)
+      assert.deepStrictEqual(facts.filter((fact) => fact._tag === "NavigationEnded"), [{
+        _tag: "NavigationEnded",
+        navigation,
+        outcome: { _tag: "Failed", error: error.message, errorDocument: Option.none() },
+        evidence: "bidi:browsingContext.navigate"
+      }])
+      assert.strictEqual(drains, 1)
+    }))
+
   it.effect("fails a goto at once when its command fails during another load with no request of its own", () =>
     Effect.gen(function*() {
       const { ends, event, info, reply, request, sent, slow } = yield* overtakenGoto("Error: NS_BINDING_ABORTED")
@@ -7524,6 +7560,70 @@ describe("BidiAdapter state", () => {
         }])
       }))
   }
+
+  it.effect("names the navigation that replaced the first load when Firefox drops an overtaken goto", () =>
+    Effect.gen(function*() {
+      const t = yield* openGoto()
+      const first = t.state.navigations.get("N")!.id
+      const next = "http://example.test/next"
+      t.event("browsingContext.navigationFailed", t.info("N", at(908), t.slow))
+      t.event("browsingContext.navigationStarted", t.info("R", at(908), next))
+      const replacement = t.state.navigations.get("R")!.id
+      t.event("network.fetchError", { ...t.request("N", "goto", at(910), t.url), errorText: "NS_BINDING_ABORTED" })
+      t.event("browsingContext.navigationCommitted", t.info("R", at(935), next))
+      const ended = yield* t.ends
+      assert.deepStrictEqual(t.outcomes(first), [{ _tag: "Superseded", by: replacement }])
+      assert.deepStrictEqual(t.outcomes(replacement).map((outcome) => outcome._tag), ["Committed"])
+      assert.deepStrictEqual(ended.map((fact) => fact.outcome), [{ _tag: "Superseded", by: replacement }])
+    }))
+
+  it.effect("keeps an overtaken goto's navigation on the request a response route sees before its start", () =>
+    Effect.gen(function*() {
+      const t = yield* overtakenGoto("Error: NS_BINDING_ABORTED")
+      const registration = t.state.ids.registration()
+      t.state.intercepts.set(registration, {
+        registration,
+        bidi: "route" as State.InterceptEntry["bidi"],
+        scope: { _tag: "Browser" },
+        globs: [],
+        phases: ["response"]
+      })
+      t.event("browsingContext.navigationStarted", t.info("N", at(903), t.slow))
+      t.event("network.beforeRequestSent", t.request("N", "goto", at(904), t.url))
+      yield* t.reply
+      t.event("network.responseStarted", {
+        ...t.request("N", "goto", at(906), t.url),
+        isBlocked: true,
+        intercepts: ["route"],
+        response: t.response
+      })
+      yield* t.state.buffer.flush
+      const opened = t.facts.find((fact) => fact._tag === "ObligationOpened")
+      assert(opened?.subject._tag === "PausedRequest")
+      const sent = t.navigationOf("goto")
+      assert.deepInclude(sent, { navigation: Option.some(t.page.expected.list[0]!.id) })
+      assert.deepStrictEqual(opened.subject.request.initiator, sent)
+    }))
+
+  it.effect("ends an overtaken goto whose 204 and fetch error precede its start and command reply", () =>
+    Effect.gen(function*() {
+      const t = yield* overtakenGoto()
+      t.event("browsingContext.navigationStarted", t.info("N", at(903), t.slow))
+      t.event("network.beforeRequestSent", t.request("N", "goto", at(904), t.url))
+      t.event("network.responseStarted", {
+        ...t.request("N", "goto", at(905), t.url),
+        response: { ...t.response, status: 204 }
+      })
+      t.event("network.fetchError", { ...t.request("N", "goto", at(906), t.url), errorText: "NS_BINDING_ABORTED" })
+      t.event("browsingContext.navigationFailed", t.info("N", at(908), t.slow))
+      t.event("browsingContext.navigationStarted", t.info("M", at(908), t.url))
+      yield* t.reply
+      assert.deepStrictEqual((yield* t.ends).map((fact) => fact.outcome), [{
+        _tag: "NoContent",
+        status: 204,
+        response: Option.some(t.state.requests.get("goto")!.hop)
+      }])
+    }))
 
   it.effect("supersedes an overtaken goto for a later goto to its URL", () =>
     Effect.gen(function*() {
