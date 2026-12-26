@@ -2008,6 +2008,33 @@ describe("ProtocolClient", () => {
       assert(Exit.isFailure(completed!))
     }))
 
+  it.effect("settles a late command whose handler the closed client never runs", () =>
+    Effect.gen(function*() {
+      const browser = yield* makeBrowser
+      const clientScope = yield* Scope.make()
+      const client = yield* ProtocolClient.make(browser.transport, CdpWire.wire).pipe(Scope.provide(clientScope))
+      const commandScope = yield* Scope.make()
+      let open = 0
+      yield* Effect.asVoid(
+        client.root.start(Target.createTarget({ url: "about:blank" }), commandScope).pipe(
+          Effect.provideService(ProtocolClient.LateCommands, {
+            add: () => {
+              open++
+              return () => void open--
+            }
+          })
+        )
+      )
+      const sent = yield* browser.next
+      // The reply arrives, and nothing consumes it before the client closes
+      yield* browser.receive({ id: sent.id, result: { targetId: "late-target" } })
+      yield* browser.delivered
+      yield* Scope.close(clientScope, Exit.void)
+      yield* Scope.close(commandScope, Exit.void)
+      for (let i = 0; i < 20; i++) yield* Effect.yieldNow
+      assert.strictEqual(open, 0, "late commands left unsettled")
+    }))
+
   it.effect("hands a resource reply that arrived to the late-reply handler when the wait for earlier events runs out", () =>
     Effect.gen(function*() {
       const browser = yield* makeBrowser

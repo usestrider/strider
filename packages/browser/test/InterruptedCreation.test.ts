@@ -134,6 +134,61 @@ const timedOut = Effect.fnUntraced(function*(gates: Gates) {
   return { browser, command, closing }
 })
 
+describe("An abandoned creation that ends without a failure of its own", () => {
+  const ends = { "a defect": Effect.die("broke"), "an interruption": Effect.interrupt }
+
+  for (const [name, end] of Object.entries(ends)) {
+    it.effect(`leaves the scope's close to succeed after ${name}`, () =>
+      run((gates) =>
+        Effect.gen(function*() {
+          const context = yield* defaultContext
+          const scope = yield* Scope.make()
+          gates.command = Deferred.await(gates.page).pipe(Effect.andThen(end))
+          const fiber = yield* context.newPage.pipe(Scope.provide(scope), Effect.forkScoped)
+          yield* settle
+          yield* Fiber.interrupt(fiber).pipe(Effect.forkScoped)
+          yield* settle
+          const closing = yield* Scope.close(scope, Exit.void).pipe(Effect.exit, Effect.forkScoped)
+          yield* settle
+          yield* Deferred.succeed(gates.page, undefined)
+          assert.deepStrictEqual(yield* Fiber.join(closing), Exit.void)
+        })
+      ))
+
+    it.effect(`still waits for a late reply after ${name}`, () =>
+      run((gates) =>
+        Effect.gen(function*() {
+          const browser = yield* makeBrowser
+          const clock = yield* Effect.clockWith(Effect.succeed)
+          const client = yield* ProtocolClient.make(browser.transport, CdpWire.wire, { replyClock: clock })
+          const context = yield* defaultContext
+          const scope = yield* Scope.make()
+          gates.command = client.root.send(Target.createTarget({ url: "about:blank" })).pipe(
+            Effect.ignore,
+            Effect.andThen(end)
+          )
+          const fiber = yield* context.newPage.pipe(
+            Deadline.within("1 second"),
+            Scope.provide(scope),
+            Effect.forkScoped
+          )
+          const command = yield* browser.next
+          yield* Fiber.interrupt(fiber).pipe(Effect.forkScoped)
+          yield* settle
+          const closing = yield* Scope.close(scope, Exit.void).pipe(Effect.exit, Effect.forkScoped)
+          yield* TestClock.adjust("1 second")
+          yield* settle
+          assert.isUndefined(closing.pollUnsafe(), "the scope closed before the reply")
+          yield* browser.receive({ id: command.id, result: { targetId: "T" } })
+          const close = yield* browser.next
+          assert.strictEqual(close.method, "Target.closeTarget")
+          yield* browser.receive({ id: close.id, result: { success: true } })
+          assert.deepStrictEqual(yield* Fiber.join(closing), Exit.void)
+        })
+      ))
+  }
+})
+
 describe("A creation that gets no reply by its deadline", () => {
   it.effect("is waited for until what a late reply hands out is closed", () =>
     run((gates) =>
