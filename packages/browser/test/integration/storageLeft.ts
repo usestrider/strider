@@ -24,15 +24,19 @@ export const holdsStorage = (origin: string) => /^https?:/.test(origin)
 /**
  * The read, run in the realm: the realm's origin and how much of each kind of storage it reaches. It runs in the page's
  * own world (another would cost Firefox a wait for each), where a script can rebind `localStorage`, `indexedDB` or
- * `navigator`, so it takes each function from `window` or a prototype and calls the very one it checked is the
- * browser's. It throws, leaving the realm unread and its origin to be read from a new document, where one isn't or a
- * read fails. An opaque origin's refusal holds nothing. The JSON is put together by hand, which a replaced `JSON` can't
- * change.
+ * `navigator`, so it takes each function from `window` or a prototype, checks by the text it prints that it is the
+ * browser's own function of that name, and calls that very one. It throws, leaving the realm unread and its origin to
+ * be read from a new document, where one isn't or a read fails. An opaque origin's refusal holds nothing. The JSON is
+ * put together by hand, which a replaced `JSON` can't change. A page that replaces JavaScript's own functions to lie,
+ * such as `Function.prototype.toString` or `Object.getOwnPropertyDescriptor`, or on WebKit binds a function of the same
+ * name, can still hide storage.
  */
 const storageRead = `async () => {
   const browsers = (on, name, kind) => {
     const value = Object.getOwnPropertyDescriptor(on, name)?.[kind]
-    if (typeof value !== "function" || !Function.prototype.toString.call(value).includes("[native code]")) {
+    const shown = typeof value === "function" && Function.prototype.toString.call(value).replace(/\\s+/g, " ")
+    const native = name + "() { [native code] }"
+    if (shown !== "function " + native && shown !== "function get " + native) {
       throw new Error("The page replaced its storage")
     }
     return value
