@@ -10,6 +10,7 @@ import * as Target from "../Target.ts"
 import * as WebAuthn from "../WebAuthn.ts"
 import * as Access from "./access.ts"
 import type * as Adapter from "./adapter.ts"
+import * as BoundedAdapter from "./boundedAdapter.ts"
 import type * as Model from "./model.ts"
 import * as Operation from "./operation.ts"
 import * as Runtime from "./runtime.ts"
@@ -45,7 +46,8 @@ export const acquire = Effect.fnUntraced(
         : failure.error
     }
     let released = false
-    const ref = yield* Effect.acquireRelease(
+    const scope = yield* Effect.scope
+    const ref = yield* BoundedAdapter.acquiring(
       Effect.suspend<
         Adapter.Authenticator,
         Adapter.AdapterError | Deadline.Timeout | Capability.CapabilityError,
@@ -64,20 +66,21 @@ export const acquire = Effect.fnUntraced(
         return adapter.createAuthenticator(page.id).pipe(
           Effect.onError(() => Effect.sync(() => held.set(page, (held.get(page) ?? 1) - 1)))
         )
-      }),
-      (ref) => release(ref)
-    ).pipe(
-      Effect.mapError((error) => {
-        if (error._tag === "CapabilityError") return error
-        const failure = Operation.fromAdapter(error, Operation.idNow(), runtime.backend)
-        return failure._tag === "Reason"
-          ? new Capability.CapabilityError({
-            capability: "VirtualAuthenticator",
-            reason: failure.reason,
-            diagnostics: Operation.diagnosticsNow()
-          })
-          : failure.error
-      })
+      }).pipe(
+        Effect.mapError((error) => {
+          if (error._tag === "CapabilityError") return error
+          const failure = Operation.fromAdapter(error, Operation.idNow(), runtime.backend)
+          return failure._tag === "Reason"
+            ? new Capability.CapabilityError({
+              capability: "VirtualAuthenticator",
+              reason: failure.reason,
+              diagnostics: Operation.diagnosticsNow()
+            })
+            : failure.error
+        })
+      ),
+      (cleanup) => runtime.model.abandoned(scope, cleanup, "virtual authenticator"),
+      (made) => Effect.acquireRelease(Effect.succeed(made), release)
     )
     function release(ref: Adapter.Authenticator) {
       return Effect.suspend(() => {

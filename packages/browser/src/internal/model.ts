@@ -872,6 +872,8 @@ export interface Model {
 
   /** Readies `scope` to release pages, before its first page's release is added to it (`ownership.ts`). */
   readonly closesIn: Ownership.Ownership["closesIn"]
+  /** Has `scope` wait, as it closes, for the cleanup of a creation it no longer waits for (`ownership.ts`). */
+  readonly abandoned: Ownership.Ownership["abandoned"]
   /** Makes `scope` the page's owner, which releases it, and its popups, as it closes. */
   readonly own: (page: PageEntry, scope: Scope.Scope) => Effect.Effect<void>
   /**
@@ -1013,6 +1015,7 @@ export const make = Effect.fnUntraced(function*() {
         own: fold.own,
         release,
         closesIn: ownership.closesIn,
+        abandoned: ownership.abandoned,
         closeApart: ownership.closeApart,
         holdContext: ownership.holdContext,
         remove: ownership.remove,

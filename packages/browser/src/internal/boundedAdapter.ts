@@ -8,8 +8,9 @@
  *   observed something first;
  * - a write marks the record sent before it goes, so its `Timeout` says it may have taken effect;
  * - a creation runs in a fiber of its own, which the operation waits for until its deadline; what it makes after
- *   that is closed, by the release of a late reply or once the creation finishes (CONCEPTS.md §9, resource
- *   creation);
+ *   that, or after the operation was interrupted, is closed, by the release of a late reply or once the creation
+ *   finishes (CONCEPTS.md §9, resource creation). Its caller acquires through `acquiring`, which makes the wait
+ *   interruptible and leaves what is left of an abandoned creation to the scope that would have owned what it makes;
  * - a release is cleanup, never bounded by an operation, so a page or context still closes after a deadline passed.
  *
  * A call's `Timeout` says which command the browser didn't answer, unless the operation said what it waits on while
@@ -28,6 +29,7 @@
  * launch's deadline.
  */
 import * as Cause from "effect/Cause"
+import * as Context from "effect/Context"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
@@ -180,6 +182,37 @@ const noting = <A, E, R>(record: Operation.Record, kind: Kind, call: Effect.Effe
     )
   )
 
+/** What an acquisition gives the creation it waits for (`acquiring`). */
+interface Acquirer {
+  /** Interruptible again, if the acquisition's caller was. */
+  readonly restore: <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>
+  /** Takes over the cleanup of a creation no longer waited for, which says whether the browser left it unanswered. */
+  readonly abandoned: (cleanup: Fiber.Fiber<boolean>) => Effect.Effect<void>
+}
+
+const Acquirer: Context.Reference<Option.Option<Acquirer>> = Context.Reference(
+  "@usestrider/browser/internal/BoundedAdapter/Acquirer",
+  { defaultValue: () => Option.none() }
+)
+
+/**
+ * Acquires what `create`, a bounded creation, makes: `own` registers its release and whatever else must hold before an
+ * interruption may land. Only the wait for the creation is interruptible, where the caller is: from the moment what it
+ * makes is handed back until `own` has finished, nothing interrupts. A creation that is no longer waited for, as one
+ * interrupted or past its deadline, has the cleanup of what it makes given to `abandoned`.
+ */
+export const acquiring = <A, E, R, B, E2, R2>(
+  create: Effect.Effect<A, E, R>,
+  abandoned: Acquirer["abandoned"],
+  own: (made: A) => Effect.Effect<B, E2, R2>
+): Effect.Effect<B, E | E2, R | R2> =>
+  Effect.uninterruptibleMask((restore) =>
+    create.pipe(
+      Effect.provideService(Acquirer, Option.some({ restore, abandoned })),
+      Effect.flatMap(own)
+    )
+  )
+
 /**
  * A creation, bounded: it runs in a fiber of its own, which the operation waits for until its deadline. If the
  * operation stops waiting first, what the creation makes is closed once it exists.
@@ -192,18 +225,34 @@ const creating = <A, E, R>(
 ): Effect.Effect<A, E | Deadline.Timeout, R> =>
   Effect.gen(function*() {
     record.markSent()
+    const acquirer = yield* Acquirer
     const abandoned = yield* Deferred.make<void>()
     const fiber = yield* Effect.forkDetach(
       Effect.provideService(call, ProtocolClient.CreationAbandoned, Option.some(abandoned))
     )
-    return yield* noting(
+    const waited = noting(
       record,
       kind,
       record.bound(Operation.answered(record, Fiber.join(fiber)), () => {
         record.noteCleanup({ _tag: "Pending" })
         return hint(record, kind)()
       })
-    ).pipe(
+    )
+    // Closes what the creation makes, and says whether the browser left that unanswered
+    const cleanup = Fiber.await(fiber).pipe(
+      Effect.flatMap((made) =>
+        Exit.isFailure(made)
+          ? Effect.succeed(false)
+          : Effect.map(
+            Effect.exit(close(made.value)),
+            (closed) =>
+              Exit.isFailure(closed) &&
+              closed.cause.reasons.some((reason) => Cause.isFailReason(reason) && noReply(reason.error))
+          )
+      )
+    )
+    // Outside the part that is interruptible, so an interruption that lands as the creation completes still closes it
+    return yield* (Option.isSome(acquirer) ? acquirer.value.restore(waited) : waited).pipe(
       Effect.onExit((exit) =>
         Exit.isSuccess(exit)
           ? Effect.void
@@ -211,9 +260,8 @@ const creating = <A, E, R>(
             Deferred.doneUnsafe(abandoned, Effect.void)
             if (Cause.hasInterrupts(exit.cause)) record.noteCleanup({ _tag: "Pending" })
           }).pipe(
-            Effect.andThen(
-              Fiber.join(fiber).pipe(Effect.flatMap(close), Effect.ignore, Effect.forkDetach, Effect.asVoid)
-            )
+            Effect.andThen(Effect.forkDetach(cleanup)),
+            Effect.flatMap((running) => Option.isSome(acquirer) ? acquirer.value.abandoned(running) : Effect.void)
           )
       )
     )
