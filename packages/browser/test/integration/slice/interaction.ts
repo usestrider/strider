@@ -2145,6 +2145,29 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
       )
 
       it.effect(
+        "scrolls an explicit position to a snap point in a rotated scroller",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            // Both offsets can snap to 2900, which puts the button's centre in view.
+            const page = yield* SharedContext.newPage
+            yield* page.setContent(
+              `<!doctype html><style>body{margin:0;overflow:hidden}</style>
+              <div style="position:absolute;left:200px;top:200px;width:200px;height:200px;overflow:hidden;transform:rotate(45deg);scroll-snap-type:both mandatory">
+                <button id="go" style="display:block;width:6000px;height:6000px;border:0;padding:0">Go</button>
+                ${
+                [0, 900, 1800, 2900, 3800, 4900].map((offset) =>
+                  `<div style="position:absolute;top:${offset}px;left:${offset}px;scroll-snap-align:start;width:1px;height:1px"></div>`
+                ).join("")
+              }
+              </div><output id="out"></output>${recordsClick}`
+            )
+            yield* page.locator("#go").click({ position: { x: 4243, y: 4243 } }).pipe(Deadline.within("1 second"))
+            assert.strictEqual(JSON.parse(yield* page.locator("#out").readText).target, "go")
+          })),
+        timeout
+      )
+
+      it.effect(
         "scrolls an explicit position out from under the border of a quarter-turned scrollport",
         () =>
           Effect.scoped(Effect.gen(function*() {
