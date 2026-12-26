@@ -593,7 +593,7 @@ export class HandleImpl<A> implements JSHandle.JSHandle<A> {
       if (this.disown !== undefined) return this.disown
       return Option.match(this.remote, {
         onNone: () => Effect.void,
-        onSome: (handle) => this.runtime.model.adapter.releaseHandles([handle])
+        onSome: (handle) => releaseIn(this.runtime, this.realm, [handle])
       })
     })
   }
@@ -611,6 +611,19 @@ export class HandleImpl<A> implements JSHandle.JSHandle<A> {
     return this.toJSON()
   }
 }
+
+/**
+ * Releases a realm's handles. A page's script can hold the answer, a worker's realm's too on stock WebKit, so on a
+ * closing page it is only waited for while the page answers.
+ */
+const releaseIn = (runtime: Runtime.Runtime, realm: Target.RealmId, handles: ReadonlyArray<Adapter.HandleId>) =>
+  Effect.suspend(() => {
+    const releasing = runtime.model.adapter.releaseHandles(handles)
+    return Option.match(runtime.model.realmPage(realm), {
+      onNone: () => releasing,
+      onSome: (page) => Effect.asVoid(runtime.model.inPage(page, releasing))
+    })
+  })
 
 /** A scope's handles in one realm: an object group, released together as the scope closes (Q132). */
 export interface Group {
@@ -644,7 +657,7 @@ export const groupOf = (runtime: Runtime.Runtime, scope: Scope.Scope, realm: Tar
           handle.released = true
           remote.push(...Option.toArray(handle.remote))
         }
-        return remote.length === 0 ? Effect.void : runtime.model.adapter.releaseHandles(remote)
+        return remote.length === 0 ? Effect.void : releaseIn(runtime, realm, remote)
       })
     ).pipe(Effect.as(group))
   })
