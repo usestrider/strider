@@ -17,6 +17,7 @@ import * as Kit from "../adapterKit.ts"
 import * as Declarations from "../declarations.ts"
 import * as Engine from "../engine.ts"
 import { refuseWebKitMedia, webKitPreferences } from "../mediaEmulation.ts"
+import * as Operation from "../operation.ts"
 import * as WebKitAutomation from "../webkitAutomation.ts"
 import {
   activateWindow,
@@ -341,7 +342,9 @@ const releaseOn = <E extends Protocol.ProtocolError | Adapter.AdapterError>(
     // Once no one waits for it, the release reports its own failure
     let abandoned = false
     const running = release.pipe(
-      Effect.tapError((error) => abandoned && !Viewport.isGone(error) ? reportRelease(error) : Effect.void)
+      Effect.tapError((error) =>
+        abandoned && !Viewport.isGone(error) ? Effect.logWarning(releaseFailed, error) : Effect.void
+      )
     )
     return Effect.flatMap(Effect.forkIn(running, state.cleanupScope), (fiber) =>
       Effect.raceFirst(
@@ -354,7 +357,7 @@ const releaseOn = <E extends Protocol.ProtocolError | Adapter.AdapterError>(
       ))
   })
 
-const reportRelease = (error: unknown) => Effect.logWarning("A stock WebKit declaration release failed", error)
+const releaseFailed = "A stock WebKit declaration release failed"
 
 const applyDeclaration = (
   state: State,
@@ -512,10 +515,12 @@ export const declare = Effect.fnUntraced(
             : applyDeclaration(state, declaration, scope, true)
         })
         const viewport = declaration._tag === "Override" && declaration.override._tag === "Viewport"
+        // The release runs apart from the declaring operation, whose command deadline has passed by the time a scope
+        // held longer than it closes
         yield* Effect.addFinalizer(() =>
           viewport
             ? Viewport.reportCleanup(Viewport.cleanup(remove), "WebKit viewport release could not confirm restoration")
-            : remove.pipe(Effect.ignore)
+            : Viewport.reportCleanup(Operation.detached(remove), releaseFailed)
         )
         yield* applyDeclaration(state, declaration, scope).pipe(
           restore,
