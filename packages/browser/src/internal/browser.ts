@@ -228,13 +228,15 @@ const makeContext = (
         })),
         (cleanup) => runtime.model.abandoned(scope, cleanup, "page"),
         Effect.fnUntraced(function*(created) {
-          // Owned teardown: no beforeunload; a page that already closed, or was transferred, needs nothing
-          yield* Effect.acquireRelease(Effect.succeed(created), (page) => runtime.model.release(page, scope))
           const pageEntry = runtime.model.page(created)
           if (Option.isNone(pageEntry)) return yield* Effect.die(new Error(`${created} was created but never added`))
           // Owned by the caller's scope, which releases its popups too (CONCEPTS.md §3)
           yield* runtime.model.own(pageEntry.value, scope)
-          return Option.getOrThrow(runtime.page(pageEntry.value))
+          const page = Option.getOrThrow(runtime.page(pageEntry.value))
+          // Owned teardown: no beforeunload; a page that already closed, or was transferred, needs nothing. A scope
+          // that is closing runs it at once, so the page has its owner first
+          yield* Effect.acquireRelease(Effect.succeed(created), (id) => runtime.model.release(id, scope))
+          return page
         })
       )
     }).pipe(Operation.named("UserContext.newPage", { attributes: { "browser.context.id": entry.id } })),

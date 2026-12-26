@@ -64,7 +64,11 @@ const held = (gates: Gates): Layer.Layer<Browser.Browser> =>
                     return Effect.andThen(Deferred.succeed(gates.asked, undefined), Deferred.await(gate))
                   }))
               const closing = <A, E, R>(name: string, close: Effect.Effect<A, E, R>) =>
-                Effect.tap(close, () => Effect.sync(() => void gates.closed.push(name)))
+                // Kept as it is asked: the page's end can reach a waiter before the close returns
+                Effect.suspend(() => {
+                  gates.closed.push(name)
+                  return close
+                })
               return {
                 ...fake,
                 createPage: (context: Parameters<typeof fake.createPage>[0]) =>

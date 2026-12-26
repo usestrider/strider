@@ -10,7 +10,8 @@
  * - a creation runs in a fiber of its own, which the operation waits for until its deadline; what it makes after
  *   that, or after the operation was interrupted, is closed, by the release of a late reply or once the creation
  *   finishes (CONCEPTS.md §9, resource creation). Its caller acquires through `acquiring`, which makes the wait
- *   interruptible and leaves what is left of an abandoned creation to the scope that would have owned what it makes;
+ *   interruptible and leaves what is left of an abandoned creation, late replies to its commands included, to the scope
+ *   that would have owned what it makes;
  * - a release is cleanup, never bounded by an operation, so a page or context still closes after a deadline passed.
  *
  * A call's `Timeout` says which command the browser didn't answer, unless the operation said what it waits on while
@@ -186,8 +187,8 @@ const noting = <A, E, R>(record: Operation.Record, kind: Kind, call: Effect.Effe
 interface Acquirer {
   /** Interruptible again, if the acquisition's caller was. */
   readonly restore: <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>
-  /** Takes over the cleanup of a creation no longer waited for, which says whether the browser left it unanswered. */
-  readonly abandoned: (cleanup: Fiber.Fiber<boolean>) => Effect.Effect<void>
+  /** Takes over the cleanup of a creation no longer waited for. */
+  readonly abandoned: (cleanup: Fiber.Fiber<void>) => Effect.Effect<void>
 }
 
 const Acquirer: Context.Reference<Option.Option<Acquirer>> = Context.Reference(
@@ -213,6 +214,23 @@ export const acquiring = <A, E, R, B, E2, R2>(
     )
   )
 
+/** The commands of one creation that were given up on, and the wait until nothing more can come of any. */
+const lateCommands = () => {
+  let open = 0
+  let idle: Deferred.Deferred<void> | undefined
+  return {
+    add: () => {
+      open++
+      return () => {
+        if (--open > 0 || idle === undefined) return
+        Deferred.doneUnsafe(idle, Effect.void)
+        idle = undefined
+      }
+    },
+    settled: Effect.suspend(() => open === 0 ? Effect.void : Deferred.await(idle ??= Deferred.makeUnsafe()))
+  }
+}
+
 /**
  * A creation, bounded: it runs in a fiber of its own, which the operation waits for until its deadline. If the
  * operation stops waiting first, what the creation makes is closed once it exists.
@@ -227,8 +245,12 @@ const creating = <A, E, R>(
     record.markSent()
     const acquirer = yield* Acquirer
     const abandoned = yield* Deferred.make<void>()
+    const late = lateCommands()
     const fiber = yield* Effect.forkDetach(
-      Effect.provideService(call, ProtocolClient.CreationAbandoned, Option.some(abandoned))
+      call.pipe(
+        Effect.provideService(ProtocolClient.CreationAbandoned, Option.some(abandoned)),
+        Effect.provideService(ProtocolClient.LateCommands, late)
+      )
     )
     const waited = noting(
       record,
@@ -238,18 +260,12 @@ const creating = <A, E, R>(
         return hint(record, kind)()
       })
     )
-    // Closes what the creation makes, and says whether the browser left that unanswered
-    const cleanup = Fiber.await(fiber).pipe(
-      Effect.flatMap((made) =>
-        Exit.isFailure(made)
-          ? Effect.succeed(false)
-          : Effect.map(
-            Effect.exit(close(made.value)),
-            (closed) =>
-              Exit.isFailure(closed) &&
-              closed.cause.reasons.some((reason) => Cause.isFailReason(reason) && noReply(reason.error))
-          )
-      )
+    // Closes what the creation makes. A command of its that got no reply in time may still make something, which the
+    // protocol client releases when the reply comes
+    const cleanup = Fiber.join(fiber).pipe(
+      Effect.flatMap(close),
+      Effect.ignore,
+      Effect.andThen(late.settled)
     )
     // Outside the part that is interruptible, so an interruption that lands as the creation completes still closes it
     return yield* (Option.isSome(acquirer) ? acquirer.value.restore(waited) : waited).pipe(

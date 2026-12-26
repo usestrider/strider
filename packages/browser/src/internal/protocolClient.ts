@@ -174,6 +174,23 @@ export const CreationAbandoned: Context.Reference<Option.Option<Deferred.Deferre
   { defaultValue: () => Option.none() }
 )
 
+/**
+ * The resource-creating commands a creation gave up on, whose late replies may still hand something out:
+ * `boundedAdapter.ts` keeps a creation's scope waiting until each is settled.
+ */
+export interface LateCommands {
+  /**
+   * A command given up on. What it returns is to be called once nothing more can come of it: its late reply's
+   * handler has finished, the browser refused it, or its session ended.
+   */
+  readonly add: () => () => void
+}
+
+export const LateCommands: Context.Reference<LateCommands | undefined> = Context.Reference(
+  "@usestrider/browser/internal/ProtocolClient/LateCommands",
+  { defaultValue: (): LateCommands | undefined => undefined }
+)
+
 /** Why a session's model can't be trusted any more. */
 export type IntegrityFailure =
   | { readonly _tag: "Undecodable"; readonly method: string; readonly issue: string }
@@ -497,6 +514,22 @@ interface Pending {
   late: ((reply: Protocol.LateReply) => Effect.Effect<void>) | undefined
   /** Handler for a late reply to a resource-creating command, kept so `failPending` can arm `late`. */
   onLate?: ((reply: Protocol.LateReply) => Effect.Effect<void>) | undefined
+  /** Whom to tell that a late reply is awaited, and, once it is, what says nothing more can come of it. */
+  lateCommands?: LateCommands | undefined
+  settled?: (() => void) | undefined
+}
+
+/** Arms the late-reply handler of a command whose reply is still to come. */
+const awaitLate = (entry: Pending, handler: (reply: Protocol.LateReply) => Effect.Effect<void>): void => {
+  entry.late = handler
+  entry.settled ??= entry.lateCommands?.add()
+}
+
+/** Nothing more can come of a command that was given up on. */
+const settleLate = (entry: Pending): void => {
+  const done = entry.settled
+  entry.settled = undefined
+  done?.()
 }
 
 /** A reply and a failing transport write can race; an owner observes only the first terminal outcome. */
@@ -604,6 +637,7 @@ export const make: (
       pending.delete(entry.id)
       settle(entry, "sessionEnded")
       if (entry.late === undefined) Deferred.doneUnsafe(entry.reply, Effect.fail(failure(reason)))
+      settleLate(entry)
     }
     state.pending.clear()
   }
@@ -617,7 +651,7 @@ export const make: (
       if (entry.late !== undefined) continue
       settle(entry, "sessionEnded")
       Deferred.doneUnsafe(entry.reply, Effect.fail(failure(reason)))
-      if (entry.onLate !== undefined) entry.late = entry.onLate
+      if (entry.onLate !== undefined) awaitLate(entry, entry.onLate)
       else unregister(entry)
     }
   }
@@ -707,7 +741,12 @@ export const make: (
         { discard: true }
       )
     )
-    run(handler({ session: state.handle, method: entry.method, params: entry.params, result: entry.raw, release }))
+    entry.settled ??= entry.lateCommands?.add()
+    run(
+      handler({ session: state.handle, method: entry.method, params: entry.params, result: entry.raw, release }).pipe(
+        Effect.ensuring(Effect.sync(() => settleLate(entry)))
+      )
+    )
   }
 
   // Waits until the worker has handled every message received before the entry's reply.
@@ -751,6 +790,7 @@ export const make: (
     entry.onLate = onLate
     entry.onOutcome = onOutcome
     entry.onReceipt = yield* ReplyReceived
+    if (onLate !== undefined) entry.lateCommands = yield* LateCommands
     let consumed = false
     let abandoned = false
     // The caller stopped waiting. A reply still to come is dropped, or handed to the late-reply handler; one
@@ -761,7 +801,7 @@ export const make: (
       abandoned = true
       if (pending.get(entry.id) === entry) {
         if (onLate === undefined) unregister(entry)
-        else entry.late = onLate
+        else awaitLate(entry, onLate)
       } else if (onLate !== undefined && entry.replied && entry.late === undefined) {
         runLate(entry, onLate)
       }
@@ -801,6 +841,7 @@ export const make: (
             Effect.sync(() => {
               unregister(entry)
               settle(entry, "failure")
+              settleLate(entry)
             }),
             Effect.fail(sendFailed(error))
           )
@@ -1005,6 +1046,7 @@ export const make: (
         entry.onReceipt?.(received)
         settle(entry, incoming._tag === "Reply" ? "success" : "failure")
         if (incoming._tag === "ErrorReply") {
+          settleLate(entry)
           if (entry.late === undefined) {
             Deferred.doneUnsafe(
               entry.reply,
