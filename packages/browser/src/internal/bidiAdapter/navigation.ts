@@ -36,6 +36,7 @@ import {
   type State
 } from "./state.ts"
 import {
+  aheadOf,
   cancelRestoration,
   commit,
   endCacheHold,
@@ -371,6 +372,36 @@ const replaceHeld = (state: State, navigable: NavigableEntry, by: PageNavigation
     }
   })
 
+const inFlight = (navigable: NavigableEntry) =>
+  [...navigable.navigations.values()].some((entry) => !entry.ended && !entry.sameDocument)
+
+/**
+ * Asks the page whether anything is ahead of a held navigation: with nothing in flight once it has answered, the
+ * navigation ends with its command's error. One still in flight ends it as it ends (`endNavigation`).
+ */
+const askAhead = (state: State, navigable: NavigableEntry, held: HeldCommand, error: string, evidence: string) =>
+  askPage(state, navigable).pipe(
+    Effect.andThen(state.buffer.run(() => {
+      if (navigable.removed) return
+      const by = held.aborted ? aheadOf(navigable, held) : undefined
+      if (by !== undefined) endHeld(state, navigable, held, { _tag: "Superseded", by }, evidence)
+      else if (!inFlight(navigable)) {
+        endHeld(state, navigable, held, { _tag: "Failed", error, errorDocument: Option.none() }, evidence)
+      }
+    }))
+  )
+
+/**
+ * Ends a held navigation whose request was aborted after its command failed: superseded by the navigation ahead of
+ * it, and with none, settled by the page's answer.
+ */
+export const dropHeld = (state: State, navigable: NavigableEntry, held: HeldCommand, error: string) => {
+  const evidence = "bidi:network.fetchError"
+  const by = aheadOf(navigable, held)
+  if (by !== undefined) endHeld(state, navigable, held, { _tag: "Superseded", by }, evidence)
+  else state.buffer.later(askAhead(state, navigable, held, error, evidence))
+}
+
 /**
  * Settles a command that failed after Firefox sent its document request, without starting its navigation. The
  * navigation stays open while another is in flight, and ends with it (`endNavigation`). With none, the page is asked:
@@ -380,11 +411,10 @@ const holdFailed = (state: State, navigable: NavigableEntry, held: HeldCommand, 
   Effect.suspend(() => {
     let ask = false
     const evidence = "bidi:browsingContext.navigate"
-    const inFlight = () => [...navigable.navigations.values()].some((entry) => !entry.ended && !entry.sameDocument)
     return state.buffer.run(() => {
       held.error = error
       const later = navigable.sentCommands.slice(navigable.sentCommands.indexOf(held.expected.id) + 1)
-      const by = later[0] ?? (held.aborted ? held.winner ?? held.from.id : held.winner)
+      const by = later[0] ?? (held.aborted ? aheadOf(navigable, held) : held.winner)
       const noContent = heldNoContent(held)
       if (noContent !== undefined) endHeld(state, navigable, held, noContent, evidence)
       else if (held.fetchFailed !== undefined) {
@@ -394,16 +424,9 @@ const holdFailed = (state: State, navigable: NavigableEntry, held: HeldCommand, 
           errorDocument: Option.none()
         }, evidence)
       } else if (by !== undefined) endHeld(state, navigable, held, { _tag: "Superseded", by }, evidence)
-      else ask = !inFlight()
+      else ask = !inFlight(navigable)
     }).pipe(
-      Effect.andThen(Effect.suspend(() =>
-        !ask ? Effect.void : askPage(state, navigable).pipe(
-          Effect.andThen(state.buffer.run(() => {
-            if (navigable.removed || inFlight()) return
-            endHeld(state, navigable, held, { _tag: "Failed", error, errorDocument: Option.none() }, evidence)
-          }))
-        )
-      ))
+      Effect.andThen(Effect.suspend(() => ask ? askAhead(state, navigable, held, error, evidence) : Effect.void))
     )
   })
 
@@ -604,7 +627,8 @@ const commandSettled = (state: State, navigable: NavigableEntry, id: PageNavigat
 
 /**
  * Sends a navigation command whose navigation was expected as `id`. What the browser doesn't implement fails the
- * operation; any other error, the navigation, which ends at once unless the browser started it (Q233).
+ * operation; any other error, the navigation, which ends at once unless the browser started it (Q233) or sent its
+ * document request under another navigation's identity, which keeps it open (`holdFailed`).
  *
  * The command also settles when that navigation ends from the browser's events, since its reply then adds nothing.
  * Otherwise the reply's identity binds an expectation not yet taken, its error ends a navigation that never
@@ -701,7 +725,8 @@ const sendNavigation = (
                     const held = navigable.heldCommands.get(id)
                     if (held === undefined) {
                       return Kit.neverStarted(state.buffer, {
-                        drained: state.root().drainObserved,
+                        // Those received before the reply are folded: draining again would wait on later traffic
+                        drained: Effect.void,
                         expectations: navigable.expected,
                         navigable: navigable.id,
                         navigation: id,

@@ -299,6 +299,20 @@ export interface HeldCommand {
   winner?: PageNavigation.Id | undefined
 }
 
+/** The held command whose document request this is, while its navigation hasn't started. */
+export const heldBy = (request: RequestEntry): HeldCommand | undefined => {
+  for (const held of request.navigable?.heldCommands.values() ?? []) {
+    if (held.request === request) return held
+  }
+  return undefined
+}
+
+/**
+ * The navigation a request belongs to: the one that took it, or the command's that holds it until it starts.
+ */
+export const navigationOfRequest = (request: RequestEntry): PageNavigation.Id | undefined =>
+  request.navigation?.id ?? heldBy(request)?.expected.id
+
 export interface NavigationEntry extends Kit.NavigationNode {
   /** Start timestamps for the wire identities currently correlated with this logical navigation. */
   readonly starts: Map<string, number>

@@ -767,10 +767,11 @@ and using response status, retries or longer deadlines to hide the error.
 Nor does a navigation command's error prove that its navigation failed. Firefox can send the command's document
 request before starting its navigation, labeled with another navigation in flight that isn't going there, and then
 fail the command. The command keeps that request and stays open: its navigation takes the request as it starts, or
-ends superseded if the request is aborted or the other navigation wins, or failed with the request's own error, or
-with the command's error once the page shows that nothing replaced the other. It ends at its request's failure without
-waiting for an error page, since Firefox may send none. Failing it at the error reply was rejected, since Firefox then
-loads the page.
+ends superseded by a navigation that is ahead of it, or failed with the request's own error, or with the command's
+error once the page shows that nothing replaced the other. It ends at its request's failure without waiting for an
+error page, since Firefox may send none. Its request was sent before the navigation it shares an identity with could
+be replaced, so a command holding one is not a command waiting to start that supersedes another. Failing it at the
+error reply was rejected, since Firefox then loads the page.
 
 A failed BiDi navigation with its `navigate` or `reload` command unanswered ends when Firefox has finished it, not
 at its document request's `network.fetchError`: at its error page's commit under its own identity, at

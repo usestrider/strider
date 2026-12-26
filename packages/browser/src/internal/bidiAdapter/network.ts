@@ -16,13 +16,16 @@ import * as Timing from "../requestTiming.ts"
 import * as Urls from "../urls.ts"
 import * as Carry from "./carry.ts"
 import { bytesOf, fieldsOf, headersOf, resourceType } from "./mapping.ts"
+import { dropHeld } from "./navigation.ts"
 import { continued, pause, requestSnapshot, settled } from "./obligations.ts"
 import {
   type Event,
+  heldBy,
   type HeldCommand,
   isChallengeResponse,
   type NavigableEntry,
   navigableOf,
+  navigationOfRequest,
   networkContextOf,
   placement,
   type RequestEntry,
@@ -189,7 +192,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           : {
             _tag: "Document",
             navigable: navigable.id,
-            navigation: Option.fromUndefinedOr(request.navigation?.id ?? heldBy(request)?.expected.id)
+            navigation: Option.fromUndefinedOr(navigationOfRequest(request))
           },
         cause: request.cause,
         wallTime: request.wallTime,
@@ -349,15 +352,12 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         if (aborted) held.aborted = true
         else held.fetchFailed = params.errorText
         if (held.error !== undefined) {
-          endHeld(
-            state,
-            held.from.navigable,
-            held,
-            heldNoContent(held) ?? (aborted
-              ? { _tag: "Superseded", by: held.winner ?? held.from.id }
-              : { _tag: "Failed", error: params.errorText, errorDocument: Option.none() }),
-            "bidi:network.fetchError"
-          )
+          const { navigable } = held.from
+          const outcome = heldNoContent(held) ?? (aborted
+            ? undefined
+            : { _tag: "Failed" as const, error: params.errorText, errorDocument: Option.none() })
+          if (outcome === undefined) dropHeld(state, navigable, held, held.error)
+          else endHeld(state, navigable, held, outcome, "bidi:network.fetchError")
         }
         return
       }
@@ -394,13 +394,6 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         )
       }
     })
-
-const heldBy = (request: RequestEntry): HeldCommand | undefined => {
-  for (const held of request.navigable?.heldCommands.values() ?? []) {
-    if (held.request === request) return held
-  }
-  return undefined
-}
 
 /** The oldest navigate or reload command waiting to start at a URL whose document request hasn't been seen. */
 const waitingFor = (navigable: NavigableEntry, url: string): Kit.Expected | undefined =>

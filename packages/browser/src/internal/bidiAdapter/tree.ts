@@ -360,6 +360,16 @@ const concludeHeld = (
   }
 }
 
+/**
+ * The navigation ahead of a held one, which supersedes it: one that has committed or ended for a cause of its own,
+ * else the newest in flight. An interrupted one may yet fail with nothing started, so it isn't ahead.
+ */
+export const aheadOf = (navigable: NavigableEntry, held: HeldCommand): PageNavigation.Id | undefined =>
+  held.winner ??
+    [...navigable.navigations.values()].findLast((entry) =>
+      !entry.ended && !entry.sameDocument && entry.interrupted === undefined
+    )?.id
+
 /** A held navigation whose request a 204 or 205 ended: it had no content, however Firefox ended the request. */
 export const heldNoContent = (held: HeldCommand): Adapter.NavigationOutcome | undefined =>
   (held.status === 204 || held.status === 205) && (held.aborted === true || held.fetchFailed !== undefined)
@@ -810,6 +820,7 @@ export const startNavigation = (
     for (const destination of held.urls) navigation.destinations.add(destination)
     navigation.status = held.status
     navigation.fetchFailed = held.fetchFailed
+    navigation.documentAborted = held.aborted
   }
   // An unannounced terminal event can be older than a navigation already in flight,
   // even when its command reply supplied an identity. Only a start supersedes that navigation.
@@ -856,6 +867,9 @@ export const startNavigation = (
     initiatedAs,
     sameDocument
   })
+  // Its request answered and ended before it started, it ends as one already started would have
+  const noContent = held === undefined ? undefined : heldNoContent(held)
+  if (noContent !== undefined) endNavigation(state, navigation, noContent, "bidi:network.fetchError")
   return navigation
 }
 
