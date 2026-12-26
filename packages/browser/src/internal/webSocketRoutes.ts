@@ -977,7 +977,9 @@ export const register = <E, R>(
             if (released) return Effect.void
             released = true
             owned.delete(item)
-            return (ownership.release ?? Effect.void).pipe(
+            const releasing = ownership.release ?? Effect.void
+            const owner = state.page
+            return (owner === undefined ? releasing : Effect.asVoid(runtime.model.inPage(owner, releasing))).pipe(
               Effect.interruptible,
               BrowserClock.timeoutOn(clock, Duration.toMillis(budget)),
               Effect.flatMap((result) =>
