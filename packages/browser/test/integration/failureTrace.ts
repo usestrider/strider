@@ -333,8 +333,8 @@
  * cross-site frame that has not drawn its first frame yet", record Chromium's own trace of where it routed their
  * input. It exists because the first case failed in some macOS nightlies with the press reaching the parent `iframe`
  * element, and the protocol and the pointer recipients cannot say whether the child's hit-test region was published
- * before the press. It is off unless `STRIDER_IFRAME_NATIVE_CAPTURE=1` is set; without it, both cases launch as
- * every other case does. To turn it on for those two cases:
+ * before the press. It is off unless `STRIDER_IFRAME_NATIVE_CAPTURE=1` is set; without it, both cases share the
+ * suite's browser, as most cases do, and with it each launches a browser of its own. To turn it on for those two cases:
  *
  *     STRIDER_IFRAME_NATIVE_CAPTURE=1 pnpm test:integration \
  *       packages/browser/test/integration/adapter/Chromium.adapter.test.ts -t "iframe|cross-site frame"

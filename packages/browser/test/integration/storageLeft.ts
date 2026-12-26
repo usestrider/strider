@@ -1,6 +1,7 @@
 /**
  * What a document can still reach of its origin's storage once a case is over, for the shared-context checks of the
- * engine fixture (`adapter/engineConnection.ts`) and the slice suite (`slice/sharedContext.ts`): `localStorage`,
+ * adapter suites' fixture (`adapter/engineConnection.ts`: the raw engine and conformance cases) and the slice suite
+ * (`slice/sharedContext.ts`): `localStorage`,
  * IndexedDB and service-worker registrations, read in the document's realm. Registrations are found by asking the
  * origin, since Firefox and stock WebKit don't say which context a service worker belongs to.
  */
