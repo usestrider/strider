@@ -12,8 +12,10 @@ import type * as Adapter from "../src/internal/adapter.ts"
 import * as BoundedAdapter from "../src/internal/boundedAdapter.ts"
 import * as BrowserClock from "../src/internal/browserClock.ts"
 import * as Operation from "../src/internal/operation.ts"
+import * as ProtocolClient from "../src/internal/protocolClient.ts"
 import * as WebKitAdapter from "../src/internal/webkitAdapter.ts"
 import type * as WebKitAutomation from "../src/internal/webkitAutomation.ts"
+import * as WebKitWire from "../src/internal/webkitWire.ts"
 import * as Protocol from "../src/protocol/Protocol.ts"
 import { makeBrowser, type Sent } from "./utils/FakeBrowser.ts"
 
@@ -121,12 +123,14 @@ const makeHarness = Effect.fnUntraced(function*(options: {
   ) => Effect.Effect<void> | undefined
   /** A method the page's target never answers. With it, the harness doesn't wait for the page to be ready. */
   readonly unanswered?: string | undefined
-  /** `newPage`'s deadline where `unanswered` is set; 300 ms unless given. */
+  /** `newPage`'s deadline, by default 300 ms for an unanswered target or withheld proxy and 5 s otherwise. */
   readonly deadline?: "20 seconds" | undefined
   /** A method the page's target answers 80 ms late. */
   readonly delayed?: string | undefined
   /** Announce a popup before the requested window, leaving its announcement to the test. */
   readonly popupFirst?: boolean | undefined
+  /** Use a real protocol session for the requested window's focus command. */
+  readonly focus?: Protocol.ProtocolSession | undefined
   /** Automation returns a handle while the inspector has yet to report the page. */
   readonly holdProxy?: boolean | undefined
   /** An Automation method never answered, with `newPage`'s deadline 20 s. */
@@ -295,8 +299,10 @@ const makeHarness = Effect.fnUntraced(function*(options: {
     contextEnd: () => undefined,
     automation: {
       subscribe: () => Effect.succeed(Stream.never),
-      send: (command: { readonly method: string }) =>
-        command.method === options.holdAutomation
+      send: <M extends string, P, A>(command: Protocol.Command<M, P, A>) =>
+        command.method === "Automation.switchToBrowsingContext" && options.focus !== undefined
+          ? options.focus.send(command)
+          : command.method === options.holdAutomation
           ? Deferred.succeed(held, undefined).pipe(Effect.andThen(Effect.never))
           : command.method === "Automation.closeBrowsingContext"
           ? Deferred.succeed(closed, undefined).pipe(
@@ -321,13 +327,19 @@ const makeHarness = Effect.fnUntraced(function*(options: {
   })
 
   if (options.launched === true) {
+    if (options.focus !== undefined) {
+      yield* connection.declare({ _tag: "UserContext", context: connection.defaultContext }, {
+        _tag: "Override",
+        override: { _tag: "FocusEmulation", enabled: true }
+      })
+    }
     creating = yield* BoundedAdapter.make(connection).createPage(connection.defaultContext).pipe(
       Operation.named("UserContext.newPage"),
       Deadline.within(
         options.holdAutomation !== undefined
           ? "20 seconds"
           : !options.holdProxy && options.unanswered === undefined
-          ? "5 seconds"
+          ? options.deadline ?? "5 seconds"
           : options.deadline ?? "300 millis"
       ),
       Effect.exit,
@@ -413,6 +425,35 @@ describe("A new stock WebKit page's setup", () => {
       const exit = yield* Deferred.await(h.created)
       assert(Exit.isSuccess(exit), String(Option.getOrUndefined(Exit.findErrorOption(exit))))
     }).pipe(Effect.scoped))
+
+  it.live("keeps waiting for a listed window announced six seconds after a popup closes", () =>
+    Effect.gen(function*() {
+      const h = yield* makeHarness({ launched: true, popupFirst: true, deadline: "20 seconds" })
+      yield* h.until("PageAdded")
+      yield* BrowserClock.live.sleep(100)
+      yield* h.browser.receive({ method: "Envelope.pageProxyDestroyed", params: { pageProxyId: "4" } })
+      yield* BrowserClock.live.sleep(6000)
+      yield* h.report
+      const exit = yield* Deferred.await(h.created)
+      assert(Exit.isSuccess(exit), String(Option.getOrUndefined(Exit.findErrorOption(exit))))
+    }).pipe(Effect.scoped), 25_000)
+
+  it.live("waits for slow focus setup of the requested window announced after a popup", () =>
+    Effect.gen(function*() {
+      const automation = yield* makeBrowser
+      const client = yield* ProtocolClient.make(automation.transport, WebKitWire.wire)
+      const h = yield* makeHarness({ launched: true, popupFirst: true, focus: client.root })
+      yield* h.until("PageAdded")
+      yield* h.report
+      // While the search waits on the popup, the requested window starts its own focus setup.
+      const sent = yield* automation.next
+      assert.strictEqual(sent.method, "Automation.switchToBrowsingContext")
+      yield* BrowserClock.live.sleep(200)
+      yield* automation.receive({ id: sent.id, result: {} })
+      yield* h.browser.receive({ method: "Envelope.pageProxyDestroyed", params: { pageProxyId: "4" } })
+      const exit = yield* Deferred.await(h.created)
+      assert(Exit.isSuccess(exit), String(Option.getOrUndefined(Exit.findErrorOption(exit))))
+    }).pipe(Protocol.withCommandTimeout("100 millis"), Effect.scoped))
 
   it.live("waits for slow setup of the requested window announced after a popup", () =>
     Effect.gen(function*() {
