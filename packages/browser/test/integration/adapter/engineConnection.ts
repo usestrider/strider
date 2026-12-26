@@ -18,12 +18,20 @@
  * its declarations, the pages it opened in the shared context are closed and its own contexts removed, and the next
  * case starts only once the browser has reported each removal. A case that leaves a page, a context or a declaration
  * beyond those fails, naming what it left, and the next case gets a new connection, as after a case that fails.
+ *
+ * When the shared context's cookies are read depends on the `cookies` capability. A raw engine case's are read while
+ * its page is open. A conformance case's, where it opened a page in the shared context, are read once those pages are
+ * gone, whether it or the fixture closed them, where the capability is supported (Chromium and Firefox). Stock WebKit
+ * lists only the cookies its open pages' documents and resources are sent, so there they are read while the pages are
+ * open, and a case that closed one of its shared pages itself gets the context replaced, without failing. That list
+ * can miss a cookie no open page is sent, such as one for another site, or one a page writes as it closes.
  */
 import * as Context from "effect/Context"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Option from "effect/Option"
 import * as Scope from "effect/Scope"
+import * as SubscriptionRef from "effect/SubscriptionRef"
 import type * as Adapter from "../../../src/internal/adapter.ts"
 import type * as Target from "../../../src/Target.ts"
 import type * as UserContext from "../../../src/UserContext.ts"
@@ -227,8 +235,15 @@ export const make = Effect.fnUntraced(function*(backend: Backend) {
     held = { adapter: result.adapter, kill: result.kill, scope, token, context: undefined }
   })
 
+  const cookiesLeft = (connection: Held, context: UserContext.Id) =>
+    Effect.map(
+      connection.adapter.cookies(context),
+      (cookies) => cookies.map((cookie) => `a cookie ${cookie.name} for ${cookie.domain}`)
+    )
+
   /**
-   * What a case left in the shared context while its page is still open: cookies, and the storage of every origin a
+   * What a case left in the shared context while its page is still open: cookies, unless the caller reads them
+   * itself, and the storage of every origin a
    * document of the context committed at, by any page, closed or not, read through the case's page
    * (`StorageLeft.storageLeft`). A partition read is noted as read; one that can't be, such as a frame's origin under
    * another top that no live realm reads, stays, so the context is replaced after the case (`unread`).
@@ -237,9 +252,10 @@ export const make = Effect.fnUntraced(function*(backend: Backend) {
     connection: Held,
     context: UserContext.Id,
     page: Target.NavigableId,
-    facts: ReturnType<typeof recorder>
+    facts: ReturnType<typeof recorder>,
+    readCookies: boolean
   ) {
-    const cookies = yield* connection.adapter.cookies(context)
+    const cookies = readCookies ? yield* cookiesLeft(connection, context) : []
     const committed = seen.originsOf(context)
     const storage = yield* StorageLeft.storageLeft({
       committed,
@@ -259,9 +275,7 @@ export const make = Effect.fnUntraced(function*(backend: Backend) {
     const unread = new Set(storage.unread.map(StorageLeft.keyOf))
     seen.read(context, committed.filter((partition) => !unread.has(StorageLeft.keyOf(partition))))
     return {
-      found: [
-        ...new Set([...cookies.map((cookie) => `a cookie ${cookie.name} for ${cookie.domain}`), ...storage.found])
-      ],
+      found: [...new Set([...cookies, ...storage.found])],
       unread: storage.unread
     }
   })
@@ -287,7 +301,7 @@ export const make = Effect.fnUntraced(function*(backend: Backend) {
             const shared = fresh ? undefined : connection.context
             if (page !== undefined) {
               if (shared !== undefined) {
-                const storage = yield* storageLeft(connection, shared, page, facts)
+                const storage = yield* storageLeft(connection, shared, page, facts, true)
                 left.push(...storage.found)
                 unread = storage.unread.length > 0
               }
@@ -350,6 +364,7 @@ export const make = Effect.fnUntraced(function*(backend: Backend) {
     /** What the cleanup waits on, apart from the case's recorder. */
     const lifecycle = recorder()
     active = { sink: (fact) => Effect.andThen(lifecycle.sink(fact), facts.sink(fact)) }
+    /** The pages the case opened in the shared context. */
     const pages: Array<Target.NavigableId> = []
     const contexts: Array<UserContext.Id> = []
     const declarations = new Set<{ readonly name: string }>()
@@ -377,8 +392,11 @@ export const make = Effect.fnUntraced(function*(backend: Backend) {
             if (shared !== undefined) {
               const live = new Set(seen.pagesIn(shared).map(([page]) => page))
               const opened = pages.filter((page) => live.has(page))
+              // A backend that supports cookies in full lists a context's with no page open
+              const listsWithoutPages = (yield* SubscriptionRef.get(connection.adapter.capabilities)).entries
+                .find((entry) => entry.name === "cookies")?.status === "supported"
               if (opened[0] !== undefined) {
-                const storage = yield* storageLeft(connection, shared, opened[0], lifecycle)
+                const storage = yield* storageLeft(connection, shared, opened[0], lifecycle, !listsWithoutPages)
                 left.push(...storage.found)
                 unread = storage.unread.length > 0
               } else {
@@ -387,6 +405,13 @@ export const make = Effect.fnUntraced(function*(backend: Backend) {
               for (const page of opened) {
                 yield* connection.adapter.closePage(page, { runBeforeUnload: false })
                 yield* lifecycle.when("NavigableRemoved", (fact) => fact.navigable === page)
+              }
+              // Read once the pages are gone, whoever closed them, so what one writes as it closes is listed too
+              if (listsWithoutPages) {
+                if (pages.length > 0) left.push(...yield* cookiesLeft(connection, shared))
+              } else if (opened.length < pages.length) {
+                // No read covers what the case's own close left, so the next case gets a new context
+                unread = true
               }
             }
             for (const context of contexts) {
@@ -441,7 +466,7 @@ export const make = Effect.fnUntraced(function*(backend: Backend) {
         ? yield* newContext
         : connection.context ??= yield* connection.adapter.createUserContext(options)
       const page = yield* connection.adapter.createPage(context)
-      pages.push(page)
+      if (!own) pages.push(page)
       return { context, page }
     })
     return { adapter, kill: connection.kill, facts, newContext, newPage }

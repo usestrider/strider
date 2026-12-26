@@ -22,7 +22,8 @@ import type { Backend } from "./integration/adapter/harness.ts"
 
 const backend = (
   change: (adapter: Adapter.AdapterConnection) => Adapter.AdapterConnection = (adapter) => adapter,
-  report: (sink: Adapter.Sink) => Adapter.Sink = (sink) => sink
+  report: (sink: Adapter.Sink) => Adapter.Sink = (sink) => sink,
+  cookies: Browser.CapabilityEntry["status"] = "supported"
 ) => {
   let connects = 0
   let disposals = 0
@@ -35,7 +36,10 @@ const backend = (
     yield* Effect.addFinalizer(() => Effect.sync(() => void disposals++))
     const adapter = yield* Fake.connect([], {
       info: new Browser.Info(Fake.info),
-      capabilities: new Browser.CapabilitySet({ entries: Fake.capabilities })
+      // The fake's table has no entry for cookies, which the fixture's cleanup reads
+      capabilities: new Browser.CapabilitySet({
+        entries: [...Fake.capabilities, { name: "cookies", status: cookies, evidence: "this test", limitations: [] }]
+      })
     })(sink)
     return {
       adapter: change({
@@ -352,6 +356,38 @@ describe("Raw engine connection fixture", () => {
         assert.isTrue(Exit.isFailure(exit))
         assert.include(String(Exit.isFailure(exit) ? exit.cause : ""), "a cookie left for example.com")
         assert.strictEqual(source.disposals(), 1)
+      })))
+
+    it.effect("replaces the context after a case closed its page, where cookies are listed for open pages only", () =>
+      Effect.scoped(Effect.gen(function*() {
+        let pages = 0
+        const source = backend(
+          (adapter) => ({
+            ...adapter,
+            createPage: (context) => adapter.createPage(context).pipe(Effect.tap(() => Effect.sync(() => pages++))),
+            closePage: (page, options) =>
+              adapter.closePage(page, options).pipe(Effect.tap(() => Effect.sync(() => pages--))),
+            cookies: (context) => Effect.suspend(() => pages === 0 ? Effect.succeed([]) : adapter.cookies(context))
+          }),
+          undefined,
+          "partial"
+        )
+        const fixture = yield* Fixture.make(source)
+        yield* fixture.prepare
+        const first = yield* Effect.scoped(Effect.gen(function*() {
+          const world = yield* fixture.conformance
+          const opened = yield* world.newPage(false)
+          yield* world.adapter.closePage(opened.page, { runBeforeUnload: false })
+          return opened
+        }))
+        const next = yield* Effect.scoped(Effect.gen(function*() {
+          const world = yield* fixture.conformance
+          return yield* world.newPage(false)
+        }))
+        assert.notStrictEqual(next.context, first.context)
+        assert.include(source.removed, "context:" + first.context)
+        assert.strictEqual(source.connects(), 1)
+        assert.strictEqual(source.disposals(), 0)
       })))
 
     it.effect("closes what a conformance case opened, and keeps the connection for the next", () =>
