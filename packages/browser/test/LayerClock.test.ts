@@ -4,7 +4,7 @@
  * them; no browser starts, and the build fails once it gets nothing back.
  */
 import { assert, describe, it } from "@effect/vitest"
-import type { Browser } from "@usestrider/browser"
+import { Browser } from "@usestrider/browser"
 import { Bidi } from "@usestrider/browser/bidi"
 import { Chromium } from "@usestrider/browser/chromium"
 import { Firefox } from "@usestrider/browser/firefox"
@@ -18,6 +18,7 @@ import * as FetchHttpClient from "effect/http/FetchHttpClient"
 import * as Layer from "effect/Layer"
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner"
 import * as Socket from "effect/socket/Socket"
+import * as TestClock from "effect/testing/TestClock"
 import * as BrowserClock from "../src/internal/browserClock.ts"
 
 /** Every service a public layer asks for, noting the clock in force each time the layer calls one. */
@@ -66,7 +67,17 @@ const layers: Record<string, Layer.Layer<Browser.Browser, unknown, Services>> = 
   "Bidi.layerConnect": Bidi.layerConnect("ws://127.0.0.1:1/session")
 }
 
+const liveLayer = Layer.empty.pipe(BrowserClock.layerLive)
+
 describe("A real browser's layer built where another browser clock is in force", () => {
+  it.effect("provides the live clock to operations inside the layer", () =>
+    Effect.gen(function*() {
+      const clock = yield* BrowserClock.CurrentClock.pipe(
+        Effect.provide(Layer.provideMerge(liveLayer, Browser.layerTest("")))
+      )
+      assert.strictEqual(clock, BrowserClock.live, "the operation inherited the outer clock")
+    }))
+
   for (const [name, layer] of Object.entries(layers)) {
     it.live(`${name} runs on the live clock`, () =>
       Effect.gen(function*() {
@@ -82,3 +93,13 @@ describe("A real browser's layer built where another browser clock is in force",
       }))
   }
 })
+
+it.effect("Browser.layerTest inside a real browser's layer keeps the test clock", () =>
+  Effect.gen(function*() {
+    const clock = yield* BrowserClock.CurrentClock.pipe(
+      Effect.provide(Layer.provideMerge(Browser.layerTest(""), liveLayer))
+    )
+    const start = clock.now()
+    yield* TestClock.adjust(1)
+    assert.strictEqual(clock.now() - start, 1_000_000)
+  }))
