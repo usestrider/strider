@@ -9,6 +9,7 @@ import * as Fiber from "effect/Fiber"
 import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import * as Redacted from "effect/Redacted"
+import * as Scope from "effect/Scope"
 import { TestClock } from "effect/testing"
 import * as Browser from "../src/Browser.ts"
 import type * as Adapter from "../src/internal/adapter.ts"
@@ -19,12 +20,16 @@ import type * as UserContext from "../src/UserContext.ts"
 import * as Fixture from "./integration/adapter/engineConnection.ts"
 import type { Backend } from "./integration/adapter/harness.ts"
 
-const backend = (change: (adapter: Adapter.AdapterConnection) => Adapter.AdapterConnection = (adapter) => adapter) => {
+const backend = (
+  change: (adapter: Adapter.AdapterConnection) => Adapter.AdapterConnection = (adapter) => adapter,
+  report: (sink: Adapter.Sink) => Adapter.Sink = (sink) => sink
+) => {
   let connects = 0
   let disposals = 0
   const removed: Array<string> = []
   const sinks: Array<Adapter.Sink> = []
-  const connect: Backend["connect"] = Effect.fnUntraced(function*(sink) {
+  const connect: Backend["connect"] = Effect.fnUntraced(function*(given) {
+    const sink = report(given)
     connects++
     sinks.push(sink)
     yield* Effect.addFinalizer(() => Effect.sync(() => void disposals++))
@@ -285,6 +290,98 @@ describe("Raw engine connection fixture", () => {
           })
           assert.strictEqual(current.facts.size(), before)
         }))
+      })))
+
+    for (const resource of ["page", "context", "declaration"] as const) {
+      it.effect(`fails a conformance case that leaves a ${resource}, and reconnects for the next`, () =>
+        Effect.scoped(Effect.gen(function*() {
+          const source = backend()
+          const fixture = yield* Fixture.make(source)
+          yield* fixture.prepare
+          const kept = yield* Scope.make()
+          const exit = yield* Effect.scoped(Effect.gen(function*() {
+            const world = yield* fixture.conformance
+            const { context } = yield* world.newPage(false)
+            if (resource === "page") yield* world.adapter.createPage(context)
+            else if (resource === "context") {
+              yield* world.adapter.createUserContext({ proxy: Option.none(), acceptInsecureCerts: false })
+            } else {
+              yield* world.adapter.declare({ _tag: "UserContext", context }, {
+                _tag: "Override",
+                override: { _tag: "Offline", offline: true }
+              }).pipe(Scope.provide(kept))
+            }
+          })).pipe(Effect.exit)
+          assert.include(
+            String(Exit.isFailure(exit) ? exit.cause : ""),
+            {
+              page: "The case left: 1 page(s) open in the shared context",
+              context: "The case left: 1 user context(s)",
+              declaration: "The case left: a declaration: Override on UserContext"
+            }[resource]
+          )
+          assert.strictEqual(source.disposals(), 1)
+          yield* fixture.prepare
+          assert.strictEqual(source.connects(), 2)
+          yield* Scope.close(kept, Exit.void)
+        })))
+    }
+
+    it.effect("closes what a conformance case opened, and keeps the connection for the next", () =>
+      Effect.scoped(Effect.gen(function*() {
+        const source = backend()
+        const fixture = yield* Fixture.make(source)
+        yield* fixture.prepare
+        const run = (own: boolean) =>
+          Effect.scoped(Effect.gen(function*() {
+            const world = yield* fixture.conformance
+            assert.deepStrictEqual(world.facts.facts, [])
+            const opened = yield* world.newPage(own)
+            yield* world.adapter.declare({ _tag: "Page", page: opened.page }, {
+              _tag: "Override",
+              override: { _tag: "Offline", offline: true }
+            })
+            return opened
+          }))
+        const first = yield* run(false)
+        const second = yield* run(false)
+        const own = yield* run(true)
+        assert.strictEqual(first.context, second.context)
+        assert.notStrictEqual(own.context, first.context)
+        assert.deepStrictEqual(source.removed, ["page:" + first.page, "page:" + second.page, "context:" + own.context])
+        assert.strictEqual(source.connects(), 1)
+        assert.strictEqual(source.disposals(), 0)
+      })))
+
+    it.effect("waits for a removal reported late before the next conformance case records", () =>
+      Effect.scoped(Effect.gen(function*() {
+        const late = yield* Deferred.make<void>()
+        const held = yield* Deferred.make<void>()
+        const source = backend(undefined, (sink) => (fact) =>
+          fact._tag === "NavigableRemoved"
+            ? Deferred.succeed(held, undefined).pipe(
+              Effect.andThen(Deferred.await(late)),
+              Effect.andThen(sink(fact)),
+              Effect.forkDetach,
+              Effect.asVoid
+            )
+            : sink(fact))
+        const fixture = yield* Fixture.make(source)
+        yield* fixture.prepare
+        const first = yield* Effect.scoped(Effect.gen(function*() {
+          const world = yield* fixture.conformance
+          yield* world.newPage(false)
+        })).pipe(Effect.forkChild)
+        yield* Deferred.await(held)
+        yield* Effect.yieldNow
+        assert.isUndefined(first.pollUnsafe(), "the case waits for its page's removal")
+        yield* Deferred.succeed(late, undefined)
+        yield* Fiber.join(first)
+        yield* Effect.scoped(Effect.gen(function*() {
+          const world = yield* fixture.conformance
+          assert.deepStrictEqual(world.facts.facts, [])
+        }))
+        assert.strictEqual(source.connects(), 1)
       })))
   })
 })
