@@ -222,7 +222,9 @@ pages in one, which checks after each case that it still holds nothing (`slice/s
 conformance cases share one context per backend the same way (`adapter/engineConnection.ts`). Both check every origin
 and frame partition a page of the context committed a document at, closed or not, for `localStorage`, IndexedDB and
 service-worker registrations (`storageLeft.ts`), and replace the context when they can't read one, as when an origin's
-root redirects elsewhere; a raw engine case about contexts themselves opens its own (`freshPage`).
+root redirects elsewhere; a raw engine case about contexts themselves opens its own (`freshPage`). Where a backend lists a
+context's cookies without an open page (`cookies` is `supported`), the slice suite reads them once, after the case, and
+elsewhere also exports each page's context as it closes.
 
 The scheduled integration run guards Strider's own behavior; it doesn't measure parity with Playwright or Puppeteer. A
 case belongs in it when a rule of Strider's code needs guarding, or when a bug escaped once and its fix needs a test
