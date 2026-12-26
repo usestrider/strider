@@ -5,7 +5,7 @@ import * as Clock from "effect/Clock"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
-import type * as Fiber from "effect/Fiber"
+import * as Fiber from "effect/Fiber"
 import * as Option from "effect/Option"
 import * as Scope from "effect/Scope"
 import * as SubscriptionRef from "effect/SubscriptionRef"
@@ -118,3 +118,57 @@ describe("releasing a held key of a closing page that answers nothing", () => {
       }).pipe(Effect.scoped, Effect.provide(layer), Effect.provideService(BrowserClock.CurrentClock, clock))
     }).pipe(Effect.scoped))
 })
+
+it.effect("a late failure releasing Shift does not undo a finalizer's new hold of Shift", () =>
+  Effect.gen(function*() {
+    const clock = BrowserClock.fromClock(yield* Effect.service(Clock.Clock))
+    const reply = yield* Deferred.make<void, Adapter.AdapterError>()
+    let first = true
+    const pressed = new Set<string>()
+    const layer = BrowserImpl.layer((sink) =>
+      Fake.connect([], {
+        info: new Browser.Info(Fake.info),
+        capabilities: new Browser.CapabilitySet({ entries: Fake.capabilities })
+      })(sink).pipe(Effect.map((adapter): Adapter.AdapterConnection => ({
+        ...adapter,
+        dispatchInput: Effect.fnUntraced(function*(_page, events) {
+          for (const event of events) {
+            if (event._tag !== "Key") continue
+            if (event.type === "down") pressed.add(event.code)
+            else if (first) {
+              first = false
+              yield* Deferred.await(reply)
+            } else pressed.delete(event.code)
+          }
+        })
+      })))
+    )
+    yield* Effect.gen(function*() {
+      const closing = yield* Scope.fork(yield* Effect.scope)
+      const page = yield* Browser.newPage().pipe(Scope.provide(closing))
+      let stillHeld = false
+      yield* Scope.addFinalizer(
+        closing,
+        Effect.gen(function*() {
+          yield* page.keyboard.hold("Shift")
+          yield* Deferred.fail(
+            reply,
+            new Adapter.AdapterError({
+              reason: new Reason.BackendFailure({ kind: "Rejected", method: "input", hint: "late" })
+            })
+          )
+          yield* settle
+          yield* page.keyboard.press("a")
+          stillHeld = pressed.has("ShiftLeft")
+        }).pipe(Effect.scoped, Effect.orDie)
+      )
+      yield* page.keyboard.hold("Shift").pipe(Scope.provide(closing))
+      const close = yield* Scope.close(closing, Exit.void).pipe(Effect.forkChild({ startImmediately: true }))
+      yield* settle
+      yield* TestClock.adjust("2 seconds")
+      yield* settle
+      assert.isDefined(close.pollUnsafe())
+      yield* Fiber.join(close)
+      assert.isTrue(stillHeld)
+    }).pipe(Effect.scoped, Effect.provide(layer), Effect.provideService(BrowserClock.CurrentClock, clock))
+  }).pipe(Effect.scoped))
