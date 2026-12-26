@@ -226,7 +226,7 @@ const makeContext = (
               diagnostics: Operation.diagnostics(id)
             })
         })),
-        (cleanup) => runtime.model.abandoned(scope, cleanup, "page"),
+        (cleanup, started) => runtime.model.abandoned(scope, cleanup, started, "page"),
         Effect.fnUntraced(function*(created) {
           const pageEntry = runtime.model.page(created)
           if (Option.isNone(pageEntry)) return yield* Effect.die(new Error(`${created} was created but never added`))
@@ -965,7 +965,7 @@ export const make = Effect.fnUntraced(function*(model: Model.Model, launchedNetw
           })).pipe(
             Effect.catch(failed)
           ),
-        (cleanup) => model.abandoned(ownerScope, cleanup, "context"),
+        (cleanup, started) => model.abandoned(ownerScope, cleanup, started, "context"),
         (made) =>
           Effect.acquireRelease(
             (mode !== undefined && "context" in mode ? model.context(made) : model.createdContext(made)).pipe(

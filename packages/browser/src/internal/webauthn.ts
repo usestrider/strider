@@ -79,7 +79,7 @@ export const acquire = Effect.fnUntraced(
             : failure.error
         })
       ),
-      (cleanup) => runtime.model.abandoned(scope, cleanup, "virtual authenticator"),
+      (cleanup, started) => runtime.model.abandoned(scope, cleanup, started, "virtual authenticator"),
       (made) => Effect.acquireRelease(Effect.succeed(made), release)
     )
     function release(ref: Adapter.Authenticator) {

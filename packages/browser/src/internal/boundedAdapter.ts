@@ -38,9 +38,11 @@ import * as Fiber from "effect/Fiber"
 import * as Option from "effect/Option"
 import * as Deadline from "../Deadline.ts"
 import type * as Dialog from "../Dialog.ts"
+import type * as MonotonicInstant from "../MonotonicInstant.ts"
 import type * as Target from "../Target.ts"
 import type * as UserContext from "../UserContext.ts"
 import * as Adapter from "./adapter.ts"
+import * as BrowserClock from "./browserClock.ts"
 import * as Operation from "./operation.ts"
 import * as ProtocolClient from "./protocolClient.ts"
 
@@ -187,8 +189,11 @@ const noting = <A, E, R>(record: Operation.Record, kind: Kind, call: Effect.Effe
 interface Acquirer {
   /** Interruptible again, if the acquisition's caller was. */
   readonly restore: <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>
-  /** Takes over the cleanup of a creation no longer waited for. */
-  readonly abandoned: (cleanup: Fiber.Fiber<void>) => Effect.Effect<void>
+  /** Takes over the cleanup of a creation no longer waited for, which began at `started`. */
+  readonly abandoned: (
+    cleanup: Fiber.Fiber<void>,
+    started: MonotonicInstant.MonotonicInstant
+  ) => Effect.Effect<void>
 }
 
 const Acquirer: Context.Reference<Option.Option<Acquirer>> = Context.Reference(
@@ -246,6 +251,8 @@ const creating = <A, E, R>(
     const acquirer = yield* Acquirer
     const abandoned = yield* Deferred.make<void>()
     const late = lateCommands()
+    // On the browser's clock: what bounds the wait for what is left of it, should it be abandoned
+    const started = yield* BrowserClock.after(0)
     const fiber = yield* Effect.forkDetach(
       call.pipe(
         Effect.provideService(ProtocolClient.CreationAbandoned, Option.some(abandoned)),
@@ -279,7 +286,9 @@ const creating = <A, E, R>(
             if (Cause.hasInterrupts(exit.cause)) record.noteCleanup({ _tag: "Pending" })
           }).pipe(
             Effect.andThen(Effect.forkDetach(cleanup)),
-            Effect.flatMap((running) => Option.isSome(acquirer) ? acquirer.value.abandoned(running) : Effect.void)
+            Effect.flatMap((running) =>
+              Option.isSome(acquirer) ? acquirer.value.abandoned(running, started) : Effect.void
+            )
           )
       )
     )

@@ -839,7 +839,8 @@ export const make: (
             Effect.sync(() => {
               unregister(entry)
               settle(entry, "failure")
-              settleLate(entry)
+              // A reply that arrived all the same may have its late handler running, which settles it when done
+              if (!entry.replied) settleLate(entry)
             }),
             Effect.fail(sendFailed(error))
           )

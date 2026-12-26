@@ -92,10 +92,13 @@ export const attachedInterruptedNewPage = (name: string, startable: Startable) =
       "leaves no tab when the client disconnects immediately after a timeout",
       () =>
         check([5], (context, delay) =>
-          Effect.gen(function*() {
-            const error = yield* context.newPage.pipe(Deadline.within(delay), Effect.flip)
-            assert.isTrue(Deadline.isTimeout(error))
-          })),
+          // Too short for a tab on most machines, but nothing says so: whether `newPage` timed out or made its page,
+          // no tab may be left. The scripted cases (`InterruptedCreation.test.ts`) prove what a timeout does
+          context.newPage.pipe(
+            Deadline.within(delay),
+            Effect.catchIf(Deadline.isTimeout, () => Effect.void),
+            Effect.asVoid
+          )),
       timeout
     )
   })

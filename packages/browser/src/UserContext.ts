@@ -254,7 +254,8 @@ export interface UserContext extends ObservedUserContext {
    * **Details**
    *
    * Interrupting it while the browser is still making the page ends it at once. A page the browser goes on to make
-   * is closed once it exists, as one is that arrives after the deadline, and the scope waits for that as it closes.
+   * is closed once it exists, as one is that arrives after the deadline, and the scope waits for that as it closes, up
+   * to `Deadline.DefaultBudget`. A page the browser makes after that can stay open.
    *
    * **Example** (A second page in the same session)
    *
