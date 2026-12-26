@@ -699,6 +699,24 @@ describe("a closing page's cleanup", () => {
       assert.isUndefined(beforeReply, "the next finalizer can run before the sibling answers")
     }).pipe(Effect.scoped))
 
+  it.effect("doesn't wait for a context's release while one of its pages' is unanswered", () =>
+    Effect.gen(function*() {
+      const ownership = yield* withClock(Ownership.make())
+      const busy = yield* pageOf()
+      const sibling = { ...yield* pageOf(), id: "page-2" as Target.NavigableId }
+      const reply = yield* Deferred.make<void>()
+      const { command, sent } = commands()
+      yield* cleaning(ownership, busy, command("page", reply))
+      yield* TestClock.adjust("2 seconds")
+      const context = yield* ownership.whileAnswering([busy, sibling], command("context", reply), Effect.never).pipe(
+        Effect.forkChild({ startImmediately: true })
+      )
+      yield* settle
+      assert.deepStrictEqual(sent, ["page", "context"])
+      assert.isDefined(context.pollUnsafe(), "the context's release waited")
+      yield* Deferred.succeed(reply, undefined)
+    }).pipe(Effect.scoped))
+
   it.effect("waits again once the first is answered", () =>
     Effect.gen(function*() {
       const ownership = yield* withClock(Ownership.make())

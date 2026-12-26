@@ -359,15 +359,8 @@ export const make = Effect.fnUntraced(function*() {
     const remover = removers.get(page.contextEntry)
     return remover !== undefined && closed(remover.scope) && remover.removes()
   }
-  /** How many unfinished cleanups of a page have gone unanswered for too long: none is a page not listed. */
-  const unanswering = new Map<Model.PageEntry, number>()
-  const count = (pages: ReadonlyArray<Model.PageEntry>, by: 1 | -1) => {
-    for (const page of pages) {
-      const left = (unanswering.get(page) ?? 0) + by
-      if (left === 0) unanswering.delete(page)
-      else unanswering.set(page, left)
-    }
-  }
+  /** The pages of each cleanup that went unfinished for too long and still is. */
+  const overdueCleanups = new Set<ReadonlyArray<Model.PageEntry>>()
   const whileAnswering = <A, E, R>(
     pages: ReadonlyArray<Model.PageEntry>,
     cleanup: Effect.Effect<A, E, R>,
@@ -379,13 +372,16 @@ export const make = Effect.fnUntraced(function*() {
       return Effect.flatMap(Effect.forkIn(cleanup, modelScope, { startImmediately: true }), (running) => {
         const done = Effect.asSome(Fiber.join(running))
         if (running.pollUnsafe() !== undefined) return done
-        if (pages.some((page) => unanswering.has(page))) return Effect.succeedNone
+        // A page that doesn't answer is surely among these only if all of an overdue cleanup's pages are
+        const stalled = [...overdueCleanups].some((overdue) => overdue.every((page) => pages.includes(page)))
+        if (stalled) return Effect.succeedNone
         const overdue = Effect.andThen(
           clock.sleep(unansweredAfter),
           Effect.sync(() => {
             if (running.pollUnsafe() !== undefined) return
-            count(pages, 1)
-            running.addObserver(() => count(pages, -1))
+            const own = [...pages]
+            overdueCleanups.add(own)
+            running.addObserver(() => overdueCleanups.delete(own))
           })
         )
         return Effect.raceFirst(done, Effect.as(Effect.raceFirst(held, overdue), Option.none()))
