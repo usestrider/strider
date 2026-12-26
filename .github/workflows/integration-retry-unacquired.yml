@@ -2,9 +2,11 @@
 # (zero steps executed and the "not acquired by Runner of type hosted" annotation). Never retries any job that
 # executed steps or failed, and never retries a manual cancellation.
 #
-# - When every executed job passed, reruns all unacquired macOS jobs via `rerun-failed-jobs` (up to attempt 3).
-# - When another job had a real failure, reruns only one unacquired macOS job at a time via `jobs/{id}/rerun`
-#   (up to attempt 5), so the failed job is never rerun and macOS still gets coverage on that commit.
+# Both paths retry up to attempt 6 (five retries), waiting 5 minutes before attempts 2-3 and 10 minutes before
+# attempts 4-6:
+# - When every executed job passed, reruns all unacquired macOS jobs via `rerun-failed-jobs`.
+# - When another job had a real failure, reruns only one unacquired macOS job at a time via `jobs/{id}/rerun`,
+#   so the failed job is never rerun and macOS still gets coverage on that commit.
 name: Retry unacquired macOS integration
 
 on:
@@ -25,9 +27,9 @@ jobs:
       github.event.workflow_run.event == 'schedule' &&
       github.event.workflow_run.head_branch == 'main' &&
       github.event.workflow_run.conclusion != 'success' &&
-      github.event.workflow_run.run_attempt < 5
+      github.event.workflow_run.run_attempt < 6
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     permissions:
       actions: write
       checks: read
@@ -102,14 +104,17 @@ jobs:
             unacquired_names+=("$name")
           done < <(jq -r '.[] | [.id, .name, (.steps | length)] | @tsv' <<<"$cancelled")
 
+          if [ "$RUN_ATTEMPT" -lt 3 ]; then
+            wait_seconds=300
+          else
+            wait_seconds=600
+          fi
+          wait_minutes=$((wait_seconds / 60))
+
           failed=$(jq -r '.[] | select(.conclusion == "failure" or .conclusion == "timed_out" or .conclusion == "startup_failure" or .conclusion == "action_required") | "\(.name) (\(.conclusion))"' <<<"$jobs")
           if [ -z "$failed" ]; then
-            if [ "$RUN_ATTEMPT" -ge 3 ]; then
-              echo "Not retrying: run $RUN_ID already reached attempt $RUN_ATTEMPT with no real failures."
-              exit 0
-            fi
-            echo "Waiting 5 minutes before rerunning unacquired macOS job(s) for run $RUN_ID (attempt $RUN_ATTEMPT)..."
-            sleep 300
+            echo "Waiting $wait_minutes minutes before rerunning unacquired macOS job(s) for run $RUN_ID (attempt $RUN_ATTEMPT)..."
+            sleep "$wait_seconds"
             gh api -X POST "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/rerun-failed-jobs"
             echo "Triggered rerun-failed-jobs for run $RUN_ID."
           else
@@ -117,8 +122,8 @@ jobs:
             echo "$failed"
             target_id="${unacquired_ids[0]}"
             target_name="${unacquired_names[0]}"
-            echo "Waiting 5 minutes before rerunning only unacquired macOS job '$target_name' (id $target_id) for run $RUN_ID (attempt $RUN_ATTEMPT)..."
-            sleep 300
+            echo "Waiting $wait_minutes minutes before rerunning only unacquired macOS job '$target_name' (id $target_id) for run $RUN_ID (attempt $RUN_ATTEMPT)..."
+            sleep "$wait_seconds"
             gh api -X POST "repos/$GITHUB_REPOSITORY/actions/jobs/$target_id/rerun"
             echo "Triggered single-job rerun for '$target_name' (id $target_id)."
           fi
