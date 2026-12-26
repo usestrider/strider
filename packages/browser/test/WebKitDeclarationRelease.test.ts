@@ -20,7 +20,7 @@ import type * as State from "../src/internal/webkitAdapter/state.ts"
 import type * as MonotonicInstant from "../src/MonotonicInstant.ts"
 import * as Protocol from "../src/protocol/Protocol.ts"
 
-type Send = (method: string) => Effect.Effect<unknown, Protocol.ProtocolError>
+type Send = (method: string, params?: unknown) => Effect.Effect<unknown, Protocol.ProtocolError>
 
 const headers: Adapter.Declaration = {
   _tag: "Override",
@@ -40,12 +40,14 @@ const make = (send: Send = () => Effect.succeed({})) => {
   const ids = Kit.makeIds()
   const context = { id: ids.userContext() } as State.ContextEntry
   const sent: Array<string> = []
+  const write = (command: Protocol.Command<string, unknown, unknown>) => {
+    sent.push(command.method)
+    return send(command.method, command.params)
+  }
   const session = {
-    send: (command: Protocol.Command<string, unknown, unknown>) =>
-      Effect.suspend(() => {
-        sent.push(command.method)
-        return send(command.method)
-      })
+    send: (command: Protocol.Command<string, unknown, unknown>) => Effect.suspend(() => write(command)),
+    // Written at once, its reply awaited apart
+    start: (command: Protocol.Command<string, unknown, unknown>) => Effect.sync(() => write(command))
   }
   const target = { session, ended: false, intercepts: [] } as unknown as State.TargetEntry
   const page = { id: ids.navigable(), context, target, ended: false } as unknown as State.PageEntry
@@ -74,6 +76,105 @@ const make = (send: Send = () => Effect.succeed({})) => {
   }
   return { state, page, context, scope, sent, dialogOn }
 }
+
+const route: Adapter.Declaration = { _tag: "Intercept", patterns: ["*/a"], phases: ["request"] }
+
+/**
+ * An inspector's interception, which takes each command as it's written and refuses a second enable, as WebKit does.
+ * While it is held, no reply comes.
+ */
+const inspector = () => {
+  const held = { replies: undefined as Deferred.Deferred<void> | undefined }
+  const has = { enabled: false, patterns: 0 }
+  const send: Send = (method) => {
+    const refused = method === "Network.setInterceptionEnabled" && has.enabled && enabling
+    if (method === "Network.setInterceptionEnabled") has.enabled = enabling
+    if (method === "Network.addInterception") has.patterns++
+    if (method === "Network.removeInterception") has.patterns--
+    const reply = refused
+      ? Effect.fail(
+        new Protocol.ProtocolError({
+          reason: new Protocol.Rejected({
+            method,
+            reason: "Unrecognized",
+            code: -32000,
+            description: "Interception already enabled"
+          })
+        })
+      )
+      : Effect.succeed({})
+    const gate = held.replies
+    return gate === undefined ? reply : Effect.andThen(Deferred.await(gate), reply)
+  }
+  let enabling = false
+  return {
+    held,
+    has,
+    send: (method: string, params?: unknown) => {
+      enabling = (params as { readonly enabled?: boolean } | undefined)?.enabled === true
+      return send(method)
+    }
+  }
+}
+
+describe("WebKit interception declarations", () => {
+  it.effect("registers a route again after its first registration was cut off", () =>
+    Effect.gen(function*() {
+      const webkit = inspector()
+      const { state, scope } = make(webkit.send)
+      Object.assign(state, { cleanupScope: yield* Effect.scope })
+      const replies = yield* Deferred.make<void>()
+      webkit.held.replies = replies
+      const first = yield* Scope.make()
+      const declaring = yield* Declare.declare(state, scope, route).pipe(Scope.provide(first), Effect.forkChild)
+      yield* settle
+      yield* Fiber.interrupt(declaring)
+      const closing = yield* Scope.close(first, Exit.void).pipe(Effect.forkChild)
+      yield* settle
+      webkit.held.replies = undefined
+      yield* Deferred.succeed(replies, undefined)
+      yield* Fiber.join(closing)
+      yield* Declare.declare(state, scope, route).pipe(Scope.provide(yield* Scope.make()))
+      assert.deepStrictEqual(webkit.has, { enabled: true, patterns: 1 })
+    }).pipe(Effect.scoped))
+
+  it.effect("adds a route while interception stays enabled for a paused request", () =>
+    Effect.gen(function*() {
+      const webkit = inspector()
+      const { state, scope } = make(webkit.send)
+      const first = yield* Scope.make()
+      yield* Declare.declare(state, scope, route).pipe(Scope.provide(first))
+      const target = [...state.pages.values()][0]!.target!
+      state.pausedRequests.set(target, 1)
+      yield* Scope.close(first, Exit.void)
+      assert.deepStrictEqual(webkit.has, { enabled: true, patterns: 0 })
+      yield* Declare.declare(state, scope, route).pipe(Scope.provide(yield* Scope.make()))
+      assert.deepStrictEqual(webkit.has, { enabled: true, patterns: 1 })
+    }))
+
+  it.effect("adds a route again while its removal is unanswered", () =>
+    Effect.gen(function*() {
+      const webkit = inspector()
+      const { state, scope } = make(webkit.send)
+      Object.assign(state, { cleanupScope: yield* Effect.scope })
+      const first = yield* Scope.make()
+      yield* Declare.declare(state, scope, route).pipe(Scope.provide(first))
+      const replies = yield* Deferred.make<void>()
+      webkit.held.replies = replies
+      const closing = yield* Scope.close(first, Exit.void).pipe(Effect.forkChild)
+      yield* settle
+      const declaring = yield* Declare.declare(state, scope, route).pipe(
+        Scope.provide(yield* Scope.make()),
+        Effect.forkChild
+      )
+      yield* settle
+      webkit.held.replies = undefined
+      yield* Deferred.succeed(replies, undefined)
+      yield* Fiber.join(closing)
+      yield* Fiber.join(declaring)
+      assert.deepStrictEqual(webkit.has, { enabled: true, patterns: 1 })
+    }).pipe(Effect.scoped))
+})
 
 describe("WebKit declaration releases", () => {
   it.effect("sends no command to take back the file chooser request", () =>
