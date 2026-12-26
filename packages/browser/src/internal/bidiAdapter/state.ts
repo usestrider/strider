@@ -188,8 +188,8 @@ export interface DisplacedRealm {
   readonly ids: Set<L1Target.RealmId>
   readonly document: DocumentEntry
   readonly origin: string
-  /** The displaced realm's `hadWorker`. */
-  readonly hadWorker: boolean
+  /** Whether its window, before or since its displacement, has been named as a dedicated worker's owner. */
+  hadWorker: boolean
   /** Whether the displaced realm was its document's main-world realm. */
   readonly main: boolean
   /** The dedicated workers it owned that haven't ended. */

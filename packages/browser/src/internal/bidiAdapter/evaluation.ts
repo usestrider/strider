@@ -379,6 +379,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         ? state.displacedRealms.get(ownerId)
         : undefined
       if (owner !== undefined) owner.hadWorker = true
+      if (displacedOwner !== undefined) displacedOwner.hadWorker = true
       // One announced after its owner's document was replaced is never listed (`replaceDocument`)
       if (owner?.replaced) return
       const realm: RealmEntry = {
