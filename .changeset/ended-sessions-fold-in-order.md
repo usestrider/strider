@@ -4,8 +4,8 @@
 
 A worker or out-of-process iframe that ends while Strider is still setting it up is now recorded as ended before what
 the browser sent afterwards, so a Chromium iframe no longer keeps the URL of a document it left, and a WebKit worker
-no longer appears to outlive the navigation that ended it. A worker or iframe that ends while its parent is also
-still being set up is recorded with the parent's other events, and a worker then keeps its console messages.
+no longer appears to outlive the navigation that ended it. If its parent's setup hasn't recorded it yet, its end is
+recorded in order with the parent's events, and a worker recorded this way keeps its console messages.
 
-A WebKit page whose process is swapped or fails during setup now becomes ready or fails, instead of leaving
-operations to wait until their deadline.
+On WebKit, a page that switches processes during setup now becomes ready. If setup fails in the page's current
+process, waiting operations receive the error instead of timing out.
