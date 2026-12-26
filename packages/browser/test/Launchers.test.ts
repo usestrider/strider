@@ -5319,6 +5319,7 @@ const startupCacheFirefox = Effect.gen(function*() {
     options: {
       readonly leaves?: ReadonlyArray<string>
       readonly empty?: string
+      readonly beforeQuit?: Effect.Effect<void>
       readonly startupCacheDirectory?: string
     } = {}
   ) => {
@@ -5374,6 +5375,7 @@ const startupCacheFirefox = Effect.gen(function*() {
       // As the connection does: Firefox is asked to quit unless its profile is to be discarded
       const how = end === "asLaunched" ? launched.temporaryProfile ? "running" : "quit" : end
       if (how !== "running") {
+        if (options.beforeQuit) yield* options.beforeQuit
         yield* quit
         code = how === "quit" ? 0 : 11
       }
@@ -5544,6 +5546,52 @@ describe("Firefox startup cache", () => {
           yield* firefox.launch().pipe(Effect.ensuring(Deferred.succeed(resume, undefined)))
           yield* Fiber.join(first)
           yield* firefox.onlySet("two")
+        }))
+
+      it.effect("keeps another launch's repair if publishing its own repair fails", () =>
+        Effect.gen(function*() {
+          const firefox = yield* startupCacheFirefox
+          yield* firefox.launch()
+          const set = yield* firefox.onlySet("one")
+          yield* firefox.fs.writeFileString(`${set}/scriptCache.bin`, "cut")
+          const ready = yield* Deferred.make<void>()
+          const resume = yield* Deferred.make<void>()
+          const first = yield* firefox.launch("quit", {
+            beforeQuit: Deferred.succeed(ready, undefined).pipe(Effect.andThen(Deferred.await(resume)))
+          }).pipe(
+            Effect.provideService(FileSystem.FileSystem, {
+              ...firefox.fs,
+              rename: (from, to) =>
+                to === set
+                  ? Effect.fail(PlatformError.systemError({
+                    _tag: "PermissionDenied",
+                    module: "FileSystem",
+                    method: "rename",
+                    pathOrDescriptor: to
+                  }))
+                  : firefox.fs.rename(from, to)
+            }),
+            Effect.forkChild
+          )
+          yield* Deferred.await(ready)
+          // Both launches rejected the damaged directory, but the second finishes first.
+          yield* firefox.launch()
+          assert.strictEqual(yield* firefox.onlySet("one"), set)
+          yield* Deferred.succeed(resume, undefined)
+          yield* Fiber.join(first)
+          yield* firefox.onlySet("one")
+        }))
+
+      it.effect("warns when a regular file occupies the set's name and prevents saving", () =>
+        Effect.gen(function*() {
+          const firefox = yield* startupCacheFirefox
+          yield* firefox.launch()
+          const set = yield* firefox.onlySet("one")
+          yield* firefox.fs.remove(set, { recursive: true })
+          yield* firefox.fs.writeFileString(set, "caller file")
+          assert.strictEqual(yield* firefox.launch(), "asked to quit")
+          assert.strictEqual(yield* firefox.fs.readFileString(set), "caller file")
+          assert.strictEqual(firefox.state.warnings.length, 1)
         }))
 
       it.effect("saves nothing from a Firefox that crashed, didn't exit, or didn't write all four files", () =>
