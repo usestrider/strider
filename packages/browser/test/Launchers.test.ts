@@ -5675,7 +5675,7 @@ describe("Firefox startup cache", () => {
           assert.strictEqual(yield* firefox.fs.readFileString(backup), "one")
         }))
 
-      it.effect("warns when a regular file occupies the set's name and prevents saving", () =>
+      it.effect("saves at the next number when a caller's file has a set's name, and leaves the file", () =>
         Effect.gen(function*() {
           const firefox = yield* startupCacheFirefox
           yield* firefox.launch()
@@ -5684,7 +5684,82 @@ describe("Firefox startup cache", () => {
           yield* firefox.fs.writeFileString(set, "caller file")
           assert.strictEqual(yield* firefox.launch(), "asked to quit")
           assert.strictEqual(yield* firefox.fs.readFileString(set), "caller file")
-          assert.strictEqual(firefox.state.warnings.length, 1)
+          assert.strictEqual(yield* firefox.launch(), "signaled")
+          assert.deepStrictEqual(firefox.state.found[2], cacheFiles)
+          assert.isTrue(yield* firefox.fs.exists(set.replace(/1$/, "2")))
+          assert.deepStrictEqual(firefox.state.warnings, [])
+        }))
+
+      it.effect("leaves a symbolic link at a set's name, and what it points to", () =>
+        Effect.gen(function*() {
+          const firefox = yield* startupCacheFirefox
+          yield* firefox.launch()
+          const set = yield* firefox.onlySet("one")
+          const elsewhere = `${firefox.root}/elsewhere`
+          yield* firefox.fs.rename(set, elsewhere)
+          yield* firefox.fs.symlink(elsewhere, set)
+          assert.strictEqual(yield* firefox.launch(), "asked to quit")
+          assert.strictEqual(yield* firefox.fs.readLink(set), elsewhere)
+          assert.strictEqual((yield* firefox.fs.readDirectory(elsewhere)).length, cacheFiles.length + 1)
+          assert.deepStrictEqual(firefox.state.warnings, [])
+        }))
+
+      it.effect("warns once when publishing fails with nothing at the name", () =>
+        Effect.gen(function*() {
+          const firefox = yield* startupCacheFirefox
+          yield* firefox.launch().pipe(
+            Effect.provideService(FileSystem.FileSystem, {
+              ...firefox.fs,
+              rename: (from, to) =>
+                from.endsWith("/set")
+                  ? Effect.fail(PlatformError.systemError({
+                    _tag: "PermissionDenied",
+                    module: "FileSystem",
+                    method: "rename",
+                    pathOrDescriptor: to
+                  }))
+                  : firefox.fs.rename(from, to)
+            })
+          )
+          assert.deepStrictEqual(yield* firefox.fs.readDirectory(firefox.directory), [])
+          assert.strictEqual(firefox.state.warnings.length, 1, String(firefox.state.warnings))
+        }))
+
+      it.effect("costs one slow launch when an outdated set is newer than a damaged current one", () =>
+        Effect.gen(function*() {
+          const firefox = yield* startupCacheFirefox
+          yield* firefox.launch()
+          const outdated = yield* firefox.onlySet("one")
+          const aside = `${firefox.root}/aside`
+          yield* firefox.fs.rename(outdated, aside)
+          firefox.state.build = "two"
+          yield* firefox.launch()
+          const current = yield* firefox.onlySet("two")
+          yield* firefox.fs.rename(aside, outdated)
+          const later = new Date(Date.now() + 60_000)
+          yield* firefox.fs.utimes(outdated, later, later)
+          yield* firefox.fs.writeFileString(`${current}/scriptCache.bin`, "cut")
+          assert.strictEqual(yield* firefox.launch(), "asked to quit")
+          assert.isFalse(yield* firefox.fs.exists(outdated))
+          assert.strictEqual(yield* firefox.launch(), "signaled")
+          assert.deepStrictEqual(firefox.state.found.at(-1), cacheFiles)
+          assert.deepStrictEqual(firefox.state.warnings, [])
+        }))
+
+      it.effect("leaves a rejected set that got a caller's file while Firefox ran", () =>
+        Effect.gen(function*() {
+          const firefox = yield* startupCacheFirefox
+          yield* firefox.launch()
+          const set = yield* firefox.onlySet("one")
+          firefox.state.build = "two"
+          const notes = `${set}/notes.txt`
+          yield* firefox.launch("quit", {
+            beforeQuit: firefox.fs.writeFileString(notes, "caller notes").pipe(Effect.orDie)
+          })
+          assert.strictEqual(yield* firefox.fs.readFileString(notes), "caller notes")
+          assert.strictEqual(yield* firefox.fs.readFileString(`${set}/compatibility.ini`), "one")
+          assert.strictEqual((yield* firefox.fs.readDirectory(firefox.directory)).length, 2)
+          assert.deepStrictEqual(firefox.state.warnings, [])
         }))
 
       it.effect("saves nothing from a Firefox that crashed, didn't exit, or didn't write all four files", () =>

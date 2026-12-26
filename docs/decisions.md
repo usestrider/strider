@@ -1687,7 +1687,9 @@ executable, the build, and a number, and renamed into place, so no launch reads 
 saved in place of a damaged one takes the next number: under the same name, a launch that had turned the damaged one
 down couldn't tell another launch's repair from it, and could remove it. A launch removes only a set it was given and
 couldn't use, and only once its own is saved. Removing every other set of the executable was rejected: the directory is
-the caller's, and a set saved meanwhile may be a newer build's.
+the caller's, and a set saved meanwhile may be a newer build's. A directory is a set only while it has a set's name and
+holds nothing but the files Strider writes; anything else at a name is passed over for the next number. Taking the name
+alone as proof was rejected: it says what Strider would have called the directory, not what's in it now.
 
 ## A Firefox launch takes back its preferences as it closes
 
