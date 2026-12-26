@@ -609,3 +609,104 @@ describe("Ownership.release of several pages in one scope", () => {
       yield* endsAfter(yield* close, 30)
     }).pipe(Effect.scoped))
 })
+
+describe("a closing page's cleanup", () => {
+  const settle = Effect.forEach(Array.from({ length: 20 }), () => Effect.yieldNow, { discard: true })
+
+  /** A page whose owner is closing unless `stays`, which neither navigates nor shows a dialog. */
+  const pageOf = Effect.fnUntraced(function*(stays = false) {
+    const owner = yield* Scope.make()
+    if (!stays) yield* Scope.close(owner, Exit.void)
+    const state = yield* SubscriptionRef.make({
+      status: { _tag: "Open" },
+      owner: Option.some(owner),
+      navigating: [],
+      dialog: Option.none()
+    })
+    return { id, state: Readable.of(state), contextEntry: {} } as unknown as Model.PageEntry
+  })
+
+  /** A cleanup that notes its name as it sends, answered once `reply` is. */
+  const commands = () => {
+    const sent: Array<string> = []
+    const command = (name: string, reply: Deferred.Deferred<void>) =>
+      Effect.suspend(() => {
+        sent.push(name)
+        return Deferred.await(reply)
+      })
+    return { sent, command }
+  }
+
+  const cleaning = Effect.fnUntraced(function*(
+    ownership: Ownership.Ownership,
+    page: Model.PageEntry,
+    cleanup: Effect.Effect<void>
+  ) {
+    const fiber = yield* ownership.inPage(page, cleanup).pipe(Effect.forkChild({ startImmediately: true }))
+    yield* settle
+    return fiber
+  })
+
+  it.effect("stops waiting after 2 s without an answer", () =>
+    Effect.gen(function*() {
+      const ownership = yield* withClock(Ownership.make())
+      const { command } = commands()
+      const reply = yield* Deferred.make<void>()
+      const first = yield* cleaning(ownership, yield* pageOf(), command("first", reply))
+      yield* TestClock.adjust("1999 millis")
+      yield* settle
+      assert.isUndefined(first.pollUnsafe())
+      yield* TestClock.adjust("1 millis")
+      yield* settle
+      assert.isDefined(first.pollUnsafe())
+      yield* Deferred.succeed(reply, undefined)
+    }).pipe(Effect.scoped))
+
+  it.effect("sends the next, in order, without waiting while the first is unanswered", () =>
+    Effect.gen(function*() {
+      const ownership = yield* withClock(Ownership.make())
+      const { command, sent } = commands()
+      const page = yield* pageOf()
+      const reply = yield* Deferred.make<void>()
+      yield* cleaning(ownership, page, command("first", reply))
+      yield* TestClock.adjust("2 seconds")
+      for (const name of ["second", "third"]) {
+        yield* ownership.inPage(page, command(name, reply))
+        assert.strictEqual(sent.at(-1), name)
+      }
+      assert.deepStrictEqual(sent, ["first", "second", "third"])
+      yield* Deferred.succeed(reply, undefined)
+    }).pipe(Effect.scoped))
+
+  it.effect("waits again once the first is answered", () =>
+    Effect.gen(function*() {
+      const ownership = yield* withClock(Ownership.make())
+      const { command } = commands()
+      const page = yield* pageOf()
+      const late = yield* Deferred.make<void>()
+      yield* cleaning(ownership, page, command("first", late))
+      yield* TestClock.adjust("2 seconds")
+      yield* Deferred.succeed(late, undefined)
+      yield* settle
+      const reply = yield* Deferred.make<void>()
+      const second = yield* cleaning(ownership, page, command("second", reply))
+      yield* TestClock.adjust("1 second")
+      yield* settle
+      assert.isUndefined(second.pollUnsafe())
+      yield* Deferred.succeed(reply, undefined)
+      yield* Fiber.join(second)
+    }).pipe(Effect.scoped))
+
+  it.effect("is waited for past 2 s on a page that stays open", () =>
+    Effect.gen(function*() {
+      const ownership = yield* withClock(Ownership.make())
+      const { command } = commands()
+      const reply = yield* Deferred.make<void>()
+      const first = yield* cleaning(ownership, yield* pageOf(true), command("first", reply))
+      yield* TestClock.adjust("1 minute")
+      yield* settle
+      assert.isUndefined(first.pollUnsafe())
+      yield* Deferred.succeed(reply, undefined)
+      yield* Fiber.join(first)
+    }).pipe(Effect.scoped))
+})
