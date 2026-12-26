@@ -5457,11 +5457,12 @@ describe("Firefox startup cache", () => {
           assert.strictEqual(yield* firefox.launch(), "asked to quit")
           yield* firefox.onlySet("two")
           assert.deepStrictEqual(firefox.cacheUse(), ["fill", "fill"])
-          // A set whose own compatibility.ini is another's is replaced under the same name
+          // A set whose own compatibility.ini is another's is replaced by the next one of its build
           const set = yield* firefox.onlySet("two")
           yield* firefox.fs.writeFileString(`${set}/compatibility.ini`, "three")
           assert.strictEqual(yield* firefox.launch(), "asked to quit")
-          assert.strictEqual(yield* firefox.onlySet("two"), set)
+          assert.match(set, /-1$/)
+          assert.strictEqual(yield* firefox.onlySet("two"), set.replace(/1$/, "2"))
         }))
 
       it.effect("leaves no part of a set it can't copy in the profile, and fills instead", () =>
@@ -5562,7 +5563,7 @@ describe("Firefox startup cache", () => {
             Effect.provideService(FileSystem.FileSystem, {
               ...firefox.fs,
               rename: (from, to) =>
-                to === set
+                from.endsWith("/set")
                   ? Effect.fail(PlatformError.systemError({
                     _tag: "PermissionDenied",
                     module: "FileSystem",
@@ -5576,10 +5577,48 @@ describe("Firefox startup cache", () => {
           yield* Deferred.await(ready)
           // Both launches rejected the damaged directory, but the second finishes first.
           yield* firefox.launch()
-          assert.strictEqual(yield* firefox.onlySet("one"), set)
+          const repaired = yield* firefox.onlySet("one")
+          assert.notStrictEqual(repaired, set)
           yield* Deferred.succeed(resume, undefined)
           yield* Fiber.join(first)
-          yield* firefox.onlySet("one")
+          assert.strictEqual(yield* firefox.onlySet("one"), repaired)
+        }))
+
+      it.effect("leaves one whole set, and warns of nothing, when two launches repair the same damaged set", () =>
+        Effect.gen(function*() {
+          const firefox = yield* startupCacheFirefox
+          yield* firefox.launch()
+          const set = yield* firefox.onlySet("one")
+          yield* firefox.fs.writeFileString(`${set}/scriptCache.bin`, "cut")
+          const ready = yield* Deferred.make<void>()
+          const resume = yield* Deferred.make<void>()
+          const first = yield* firefox.launch("quit", {
+            beforeQuit: Deferred.succeed(ready, undefined).pipe(Effect.andThen(Deferred.await(resume)))
+          }).pipe(Effect.forkChild)
+          yield* Deferred.await(ready)
+          yield* firefox.launch()
+          yield* Deferred.succeed(resume, undefined)
+          yield* Fiber.join(first)
+          assert.strictEqual(yield* firefox.onlySet("one"), set.replace(/1$/, "2"))
+          assert.deepStrictEqual(firefox.state.warnings, [])
+        }))
+
+      it.effect("starts from the set saved last, so an outdated one beside a damaged one doesn't block its repair", () =>
+        Effect.gen(function*() {
+          const firefox = yield* startupCacheFirefox
+          yield* firefox.launch()
+          const outdated = yield* firefox.onlySet("one")
+          const aside = `${firefox.root}/aside`
+          yield* firefox.fs.rename(outdated, aside)
+          firefox.state.build = "two"
+          yield* firefox.launch()
+          const current = yield* firefox.onlySet("two")
+          yield* firefox.fs.rename(aside, outdated)
+          yield* firefox.fs.utimes(outdated, new Date(0), new Date(0))
+          yield* firefox.fs.writeFileString(`${current}/scriptCache.bin`, "cut")
+          yield* firefox.launch()
+          assert.isTrue(yield* firefox.fs.exists(current.replace(/1$/, "2")))
+          assert.deepStrictEqual(firefox.state.warnings, [])
         }))
 
       it.effect("warns when a regular file occupies the set's name and prevents saving", () =>
