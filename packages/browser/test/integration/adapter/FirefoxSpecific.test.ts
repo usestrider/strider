@@ -21,7 +21,7 @@ import * as FirefoxLauncher from "../../../src/internal/firefoxLauncher.ts"
 import * as Target from "../../../src/Target.ts"
 import { assertPinned, firefox } from "../browsers.ts"
 import * as FirefoxCrashReports from "../firefoxCrashReports.ts"
-import { cancelsDownload } from "./conformance.ts"
+import { cancelsDownload, launched } from "./conformance.ts"
 import { type Backend, makeRecorder, site } from "./harness.ts"
 
 // This file's Firefox writes the crash reports of a content process it kills, kept when a test fails
@@ -150,7 +150,7 @@ describe("Firefox adapter, BiDi only", () => {
                 assert.isTrue(capabilities.has("downloads.cancel"), "a launch with system access cancels downloads")
               })
             )
-            yield* cancelsDownload(backend)
+            yield* cancelsDownload(yield* launched(backend))
             const fs = yield* FileSystem.FileSystem
             const directory = (yield* Effect.promise(() => import("node:os"))).tmpdir() +
               `/strider-canceled-${process.pid}`

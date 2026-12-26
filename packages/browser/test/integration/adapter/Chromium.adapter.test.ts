@@ -18,6 +18,7 @@ const executable = chromium.executable
 
 const backend: Backend = {
   name: "Chromium (CDP)",
+  ownBrowser: NativeProbe.selected,
   connect: Effect.fnUntraced(function*(sink) {
     const capture = NativeProbe.selected() ? yield* NativeProbe.prepare() : undefined
     const { launched, transport } = yield* ChromiumLauncher.launch({

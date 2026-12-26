@@ -659,6 +659,8 @@ export interface Backend {
   readonly name: string
   /** This fixture gives the adapter the process whose transport it drives. */
   readonly observesProcessExit?: boolean | undefined
+  /** Whether the running case needs a browser launched during it, as a diagnostic that attaches at launch does. */
+  readonly ownBrowser?: (() => boolean) | undefined
   /** Launches the browser and connects the adapter, for the scope; `kill` kills the browser outright. */
   readonly connect: (
     sink: Adapter.Sink
