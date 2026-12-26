@@ -125,6 +125,12 @@ const makeHarness = Effect.fnUntraced(function*(options: {
   readonly deadline?: "20 seconds" | undefined
   /** A method the page's target answers 80 ms late. */
   readonly delayed?: string | undefined
+  /** Announce a popup before the requested window, leaving its announcement to the test. */
+  readonly popupFirst?: boolean | undefined
+  /** Automation returns a handle while the inspector has yet to report the page. */
+  readonly holdProxy?: boolean | undefined
+  /** Leave the provisional target's Page.enable unanswered. */
+  readonly stallProvisional?: boolean | undefined
   /** A launched browser whose Automation session makes the first page, in place of an attached one's. */
   readonly launched?: boolean | undefined
 } = {}) {
@@ -135,6 +141,7 @@ const makeHarness = Effect.fnUntraced(function*(options: {
   }
   const seenTargets = new Set<string>()
   const treeRequests = yield* Queue.unbounded<TreeRequest>()
+  const resumed = yield* Deferred.make<void>()
   const commands: Array<RawCommand> = []
   let discoveryTreeCount = 0
 
@@ -151,6 +158,7 @@ const makeHarness = Effect.fnUntraced(function*(options: {
     reply: (message: object) => Effect.Effect<void>
   ): Effect.Effect<void> => {
     commands.push({ id: sent.id, targetId, method: sent.method, params: sent.params })
+    if (targetId === "t2" && sent.method === "Page.enable" && options.stallProvisional) return Effect.void
     if (sent.method === options.unanswered) return Effect.void
     if (sent.method === options.delayed) {
       return BrowserClock.live.sleep(80).pipe(
@@ -185,6 +193,9 @@ const makeHarness = Effect.fnUntraced(function*(options: {
         }).pipe(Effect.asVoid)
       }
       case "Runtime.evaluate": {
+        if (String(sent.params?.expression).includes("__strider_page_")) {
+          return reply({ id: sent.id, result: { result: { type: "boolean", value: true } } })
+        }
         const custom = options.onEvaluate?.(sent, reply)
         if (custom !== undefined) return custom
         if (typeof sent.params?.expression === "string" && sent.params.expression.includes("document.readyState")) {
@@ -214,6 +225,7 @@ const makeHarness = Effect.fnUntraced(function*(options: {
 
   yield* browser.next.pipe(
     Effect.flatMap((sent) => {
+      if (sent.method === "Target.resume") Deferred.doneUnsafe(resumed, Effect.void)
       if (sent.method === "Target.sendMessageToTarget") {
         const targetId = sent.params!.targetId as string
         const inner = JSON.parse(sent.params!.message as string) as Sent
@@ -254,6 +266,10 @@ const makeHarness = Effect.fnUntraced(function*(options: {
     method: "Target.targetCreated",
     params: { targetInfo: { targetId: "t1", type: "page" } }
   })))
+  const popup = browser.receive({
+    method: "Envelope.pageProxyCreated",
+    params: { browserContextId: "default", pageProxyId: "4" }
+  })
   const closed = yield* Deferred.make<void>()
   const created = yield* Deferred.make<Exit.Exit<unknown, unknown>>()
   const process = {
@@ -271,7 +287,11 @@ const makeHarness = Effect.fnUntraced(function*(options: {
             Effect.as({})
           )
           : command.method === "Automation.createBrowsingContext"
-          ? Effect.as(report, { handle: "h1" })
+          ? Effect.as(options.holdProxy ? Effect.void : options.popupFirst ? popup : report, { handle: "h1" })
+          : command.method === "Automation.getBrowsingContexts"
+          ? Effect.succeed({ contexts: [{ handle: "h1" }] })
+          : command.method === "Automation.evaluateJavaScriptFunction"
+          ? Effect.succeed({ result: "true" })
           : command.method === "Automation.waitForNavigationToComplete"
           ? Effect.succeed({})
           : Effect.succeed({})
@@ -288,7 +308,9 @@ const makeHarness = Effect.fnUntraced(function*(options: {
   if (options.launched === true) {
     yield* BoundedAdapter.make(connection).createPage(connection.defaultContext).pipe(
       Operation.named("UserContext.newPage"),
-      Deadline.within(options.unanswered === undefined ? "5 seconds" : options.deadline ?? "300 millis"),
+      Deadline.within(
+        !options.holdProxy && options.unanswered === undefined ? "5 seconds" : options.deadline ?? "300 millis"
+      ),
       Effect.exit,
       Effect.flatMap((exit) => Deferred.succeed(created, exit)),
       Effect.forkScoped
@@ -297,7 +319,7 @@ const makeHarness = Effect.fnUntraced(function*(options: {
     yield* report
   }
   let ready: Extract<Adapter.Fact, { _tag: "PageReady" }> | undefined
-  while (ready === undefined && options.unanswered === undefined) {
+  while (!options.holdProxy && !options.popupFirst && ready === undefined && options.unanswered === undefined) {
     const next = yield* Queue.take(facts).pipe(BrowserClock.timeoutOn(BrowserClock.live, 2000))
     assert(Option.isSome(next), "the new page was never ready")
     const fact = next.value
@@ -313,6 +335,8 @@ const makeHarness = Effect.fnUntraced(function*(options: {
     connection,
     pageId: ready?.page as Extract<Adapter.Fact, { _tag: "PageReady" }>["page"],
     closed,
+    report,
+    resumed,
     created,
     contextId: connection.defaultContext,
     fromTarget: (message: object, targetId = "t1") => fromTarget(targetId, message),
@@ -327,6 +351,56 @@ const makeHarness = Effect.fnUntraced(function*(options: {
 })
 
 describe("A new stock WebKit page's setup", () => {
+  it.live("closes the window at the deadline while the inspector has yet to announce it", () =>
+    Effect.gen(function*() {
+      const h = yield* makeHarness({ launched: true, holdProxy: true })
+      const error = Exit.findErrorOption(yield* Deferred.await(h.created))
+      assert(Option.isSome(error) && Deadline.isTimeout(error.value), "newPage didn't time out")
+      const closed = yield* Deferred.await(h.closed).pipe(BrowserClock.timeoutOn(BrowserClock.live, 1000))
+      assert(Option.isSome(closed), "Automation never received the close for the window it created")
+    }).pipe(Effect.scoped))
+
+  it.live("keeps looking for the requested window when a popup closes before its announcement", () =>
+    Effect.gen(function*() {
+      const h = yield* makeHarness({ launched: true, popupFirst: true })
+      yield* h.until("PageAdded")
+      yield* BrowserClock.live.sleep(100)
+      yield* h.browser.receive({ method: "Envelope.pageProxyDestroyed", params: { pageProxyId: "4" } })
+      yield* BrowserClock.live.sleep(100)
+      yield* h.report
+      const exit = yield* Deferred.await(h.created)
+      assert(Exit.isSuccess(exit), String(Option.getOrUndefined(Exit.findErrorOption(exit))))
+    }).pipe(Effect.scoped))
+
+  it.live("waits for slow setup of the requested window announced after a popup", () =>
+    Effect.gen(function*() {
+      const h = yield* makeHarness({ launched: true, popupFirst: true, delayed: "Page.enable" })
+      yield* h.until("PageAdded")
+      yield* h.report
+      yield* h.until("PageAdded")
+      yield* h.browser.receive({ method: "Envelope.pageProxyDestroyed", params: { pageProxyId: "4" } })
+      const ready = yield* h.until("PageReady").pipe(BrowserClock.timeoutOn(BrowserClock.live, 1000))
+      assert(Option.isSome(ready), "the requested window never became ready")
+    }).pipe(Protocol.withCommandTimeout("20 millis"), Effect.scoped), 15_000)
+
+  it.live(
+    "bounds a later provisional target by the command timeout after newPage returns",
+    () =>
+      Effect.gen(function*() {
+        const h = yield* makeHarness({ launched: true, stallProvisional: true })
+        assert(Exit.isSuccess(yield* Deferred.await(h.created)))
+        yield* h.browser.receive({
+          pageProxyId: "5",
+          method: "Target.targetCreated",
+          params: { targetInfo: { targetId: "t2", type: "page", isProvisional: true, isPaused: true } }
+        })
+        const resumed = yield* Deferred.await(h.resumed).pipe(BrowserClock.timeoutOn(BrowserClock.live, 1000))
+        assert(h.commands.some((c) => c.targetId === "t2" && c.method === "Page.enable"))
+        assert(Option.isSome(resumed), "the unanswered Page.enable still held the provisional target paused")
+      }).pipe(Protocol.withCommandTimeout("100 millis"), Effect.scoped),
+    15_000
+  )
+
   it.live("waits for a reply past the command timeout, until newPage's deadline", () =>
     Effect.gen(function*() {
       const h = yield* makeHarness({ launched: true, delayed: "Page.enable" })
