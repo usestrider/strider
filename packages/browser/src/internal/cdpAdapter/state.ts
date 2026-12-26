@@ -1008,8 +1008,8 @@ export interface CaptureGuard {
 
 export interface State extends Kit.Ending {
   readonly handlers: Kit.Handlers<Event>
-  /** Whether a page is closing, as the model says (`AdapterConnection.closingPages`). */
-  pageClosing?: ((page: L1Target.NavigableId) => boolean) | undefined
+  /** The model's wait for a release on a closing page (`AdapterConnection.closingPages`). */
+  closingWait?: Adapter.ClosingWait | undefined
   readonly cleanupScope: Scope.Scope
   readonly captures: Set<CaptureGuard>
   readonly options: Adapter.ConnectOptions

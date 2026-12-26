@@ -13,7 +13,9 @@ import * as Deadline from "../src/Deadline.ts"
 import type * as Adapter from "../src/internal/adapter.ts"
 import * as Kit from "../src/internal/adapterKit.ts"
 import * as Declarations from "../src/internal/declarations.ts"
+import type * as Model from "../src/internal/model.ts"
 import * as Operation from "../src/internal/operation.ts"
+import * as Ownership from "../src/internal/ownership.ts"
 import * as ProtocolClient from "../src/internal/protocolClient.ts"
 import * as Declare from "../src/internal/webkitAdapter/declare.ts"
 import type * as State from "../src/internal/webkitAdapter/state.ts"
@@ -81,6 +83,19 @@ const make = (send: Send = () => Effect.succeed({})) => {
   }
   return { state, page, context, scope, sent, dialogOn }
 }
+
+/** The model's wait for a release, over a page whose scope is closing, or one that stays open. */
+const closingWait = Effect.fnUntraced(function*(stays: "closing" | "open" = "closing") {
+  const ownership = yield* Ownership.make()
+  const owner = yield* Scope.make()
+  if (stays === "closing") yield* Scope.close(owner, Exit.void)
+  const page = {
+    contextEntry: {},
+    state: { getUnsafe: () => ({ owner: Option.some(owner) }) }
+  } as unknown as Model.PageEntry
+  const wait: Adapter.ClosingWait = (_, release, held) => ownership.whileAnswering([page], release, held)
+  return wait
+})
 
 const route: Adapter.Declaration = { _tag: "Intercept", patterns: ["*/a"], phases: ["request"] }
 
@@ -351,7 +366,7 @@ describe("WebKit declaration releases", () => {
       Effect.gen(function*() {
         let blocked = false
         const { state, page, scope, sent, dialogOn } = make(() => blocked ? Effect.never : Effect.succeed({}))
-        Object.assign(state, { cleanupScope: yield* Effect.scope, pageClosing: () => true })
+        Object.assign(state, { cleanupScope: yield* Effect.scope, closingWait: yield* closingWait() })
         const declared = yield* Scope.make()
         yield* Declare.declare(state, scope, headers).pipe(Scope.provide(declared))
         blocked = true
@@ -385,7 +400,7 @@ describe("WebKit declaration releases", () => {
         const { state, page, context, scope, dialogOn } = make(() =>
           blocked ? Deferred.await(reply) : Effect.succeed({})
         )
-        Object.assign(state, { cleanupScope: yield* Effect.scope, pageClosing: () => true })
+        Object.assign(state, { cleanupScope: yield* Effect.scope, closingWait: yield* closingWait() })
         page.openedByStrider = own
         const declared = yield* Scope.make()
         yield* Declare.declare(state, scope, headers).pipe(Scope.provide(declared))
@@ -431,7 +446,7 @@ describe("WebKit declaration releases", () => {
       const reply = yield* Deferred.make<unknown>()
       let blocked = false
       const { state, page, scope, dialogOn } = make(() => blocked ? Deferred.await(reply) : Effect.succeed({}))
-      Object.assign(state, { cleanupScope: yield* Effect.scope, pageClosing: () => false })
+      Object.assign(state, { cleanupScope: yield* Effect.scope, closingWait: yield* closingWait("open") })
       const declared = yield* Scope.make()
       yield* Declare.declare(state, scope, headers).pipe(Scope.provide(declared))
       blocked = true

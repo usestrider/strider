@@ -587,8 +587,8 @@ export const connect = Effect.fnUntraced(
       pausedRequestBody: (obligation) => Obligations.pausedRequestBody(state, obligation),
       pausedResponseBody: (obligation) => Obligations.pausedResponseBody(state, obligation),
       continuedResponseBody: (obligation, decision) => Obligations.continuedResponseBody(state, obligation, decision),
-      closingPages: (closing) => {
-        state.pageClosing = closing
+      closingPages: (wait) => {
+        state.closingWait = wait
       },
       declare: (scope, declaration) => Declare.declare(state, scope, declaration),
       captureGuard: { run: (page, effect) => Capture.guard(state, page, effect) },

@@ -12321,7 +12321,8 @@ describe("CDP restoration cleanup", () => {
             contextEntry: {},
             state: { getUnsafe: () => ({ owner: Option.some(scope) }) }
           }) as unknown as Model.PageEntry
-        state.pageClosing = () => ownership.isClosing(modelPage(owner))
+        const closingPage = modelPage(owner)
+        state.closingWait = (_, release, held) => ownership.whileAnswering([closingPage], release, held)
         const lifetime = yield* Scope.fork(stays === "open" ? other : owner)
         yield* Declare.declare(state, { _tag: "Page", page: page.id }, {
           _tag: "InitScript",
@@ -12393,7 +12394,8 @@ describe("CDP restoration cleanup", () => {
       const modelPage = (scope: Scope.Scope) =>
         ({ contextEntry, state: { getUnsafe: () => ({ owner: Option.some(scope) }) } }) as unknown as Model.PageEntry
       const modelPages = new Map([[page.id, modelPage(closingOwner)], [openPage.id, modelPage(openOwner)]])
-      state.pageClosing = (id) => ownership.isClosing(modelPages.get(id)!)
+      state.closingWait = (ids, release, held) =>
+        ownership.whileAnswering(ids.map((id) => modelPages.get(id)!), release, held)
       yield* Declare.declare(state, { _tag: "UserContext", context: page.context.id }, {
         _tag: "InitScript",
         source: "1",

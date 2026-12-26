@@ -5,7 +5,6 @@
  */
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
-import * as Fiber from "effect/Fiber"
 import * as Option from "effect/Option"
 import * as Scope from "effect/Scope"
 import * as Semaphore from "effect/Semaphore"
@@ -378,8 +377,8 @@ const dialogHolds = (state: State, page: PageEntry) =>
 
 /**
  * Sends a release's commands for a page and waits for their replies. On a page that is closing, only until a dialog
- * is open that may hold them: the page answers nothing while it is, and its close comes after the releases. The
- * commands run on in the connection's scope.
+ * is open that may hold them, or the page stops answering: its close comes after the releases. The commands run on in
+ * the connection's scope.
  */
 const releaseOn = <E extends Protocol.ProtocolError | Adapter.AdapterError>(
   state: State,
@@ -387,7 +386,8 @@ const releaseOn = <E extends Protocol.ProtocolError | Adapter.AdapterError>(
   release: Effect.Effect<void, E>
 ): Effect.Effect<void, E> =>
   Effect.suspend(() => {
-    if (state.pageClosing?.(page.id) !== true || state.cleanupScope.state._tag === "Closed") return release
+    const wait = state.closingWait
+    if (wait === undefined) return release
     // Once no one waits for it, the release reports its own failure
     let abandoned = false
     const running = release.pipe(
@@ -395,15 +395,10 @@ const releaseOn = <E extends Protocol.ProtocolError | Adapter.AdapterError>(
         abandoned && !Viewport.isGone(error) ? Effect.logWarning(releaseFailed, error) : Effect.void
       )
     )
-    return Effect.flatMap(Effect.forkIn(running, state.cleanupScope), (fiber) =>
-      Effect.raceFirst(
-        Fiber.join(fiber),
-        state.buffer.waitFor(() => dialogHolds(state, page) || undefined).pipe(
-          Effect.map(() => {
-            abandoned = true
-          })
-        )
-      ))
+    const held = state.buffer.waitFor(() => dialogHolds(state, page) || undefined)
+    return Effect.map(wait([page.id], running, held), (result) => {
+      abandoned = Option.isNone(result)
+    })
   })
 
 const releaseFailed = "A stock WebKit declaration release failed"
