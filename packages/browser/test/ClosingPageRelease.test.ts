@@ -122,63 +122,63 @@ describe("releasing a held key of a closing page that answers nothing", () => {
 for (const input of ["Shift", "the left button"] as const) {
   it.effect(`a late failure releasing ${input} does not undo a finalizer's new hold of it`, () =>
     Effect.gen(function*() {
-    const clock = BrowserClock.fromClock(yield* Effect.service(Clock.Clock))
-    const reply = yield* Deferred.make<void, Adapter.AdapterError>()
-    let first = true
-    const pressed = new Set<string>()
-    const layer = BrowserImpl.layer((sink) =>
-      Fake.connect([], {
-        info: new Browser.Info(Fake.info),
-        capabilities: new Browser.CapabilitySet({ entries: Fake.capabilities })
-      })(sink).pipe(Effect.map((adapter): Adapter.AdapterConnection => ({
-        ...adapter,
-        dispatchInput: Effect.fnUntraced(function*(_page, events) {
-          for (const event of events) {
-            if (event._tag !== "Key" && event._tag !== "Mouse") continue
-            const name = event._tag === "Key" ? event.code : event.button
-            if (event.type === "down") pressed.add(name)
-            else if (event.type !== "up") continue
-            else if (first) {
-              first = false
-              yield* Deferred.await(reply)
-            } else pressed.delete(name)
-          }
-        })
-      })))
-    )
-    yield* Effect.gen(function*() {
-      const closing = yield* Scope.fork(yield* Effect.scope)
-      const page = yield* Browser.newPage().pipe(Scope.provide(closing))
-      let stillHeld = false
-      const hold: Effect.Effect<unknown, unknown, Scope.Scope> = input === "Shift"
-        ? page.keyboard.hold("Shift")
-        : page.mouse.hold("left")
-      yield* Scope.addFinalizer(
-        closing,
-        Effect.gen(function*() {
-          // It waits for the first release, which keeps the page's input until it ends
-          const holding = yield* Effect.forkChild(hold, { startImmediately: true })
-          yield* settle
-          assert.isUndefined(holding.pollUnsafe())
-          yield* Deferred.fail(
-            reply,
-            new Adapter.AdapterError({
-              reason: new Reason.BackendFailure({ kind: "Rejected", method: "input", hint: "late" })
-            })
-          )
-          yield* Fiber.join(holding)
-          yield* page.keyboard.press("a")
-          stillHeld = pressed.has(input === "Shift" ? "ShiftLeft" : "left")
-        }).pipe(Effect.scoped, Effect.orDie)
+      const clock = BrowserClock.fromClock(yield* Effect.service(Clock.Clock))
+      const reply = yield* Deferred.make<void, Adapter.AdapterError>()
+      let first = true
+      const pressed = new Set<string>()
+      const layer = BrowserImpl.layer((sink) =>
+        Fake.connect([], {
+          info: new Browser.Info(Fake.info),
+          capabilities: new Browser.CapabilitySet({ entries: Fake.capabilities })
+        })(sink).pipe(Effect.map((adapter): Adapter.AdapterConnection => ({
+          ...adapter,
+          dispatchInput: Effect.fnUntraced(function*(_page, events) {
+            for (const event of events) {
+              if (event._tag !== "Key" && event._tag !== "Mouse") continue
+              const name = event._tag === "Key" ? event.code : event.button
+              if (event.type === "down") pressed.add(name)
+              else if (event.type !== "up") continue
+              else if (first) {
+                first = false
+                yield* Deferred.await(reply)
+              } else pressed.delete(name)
+            }
+          })
+        })))
       )
-      yield* hold.pipe(Scope.provide(closing))
-      const close = yield* Scope.close(closing, Exit.void).pipe(Effect.forkChild({ startImmediately: true }))
-      yield* settle
-      yield* TestClock.adjust("2 seconds")
-      yield* settle
-      assert.isDefined(close.pollUnsafe())
-      yield* Fiber.join(close)
-      assert.isTrue(stillHeld)
-    }).pipe(Effect.scoped, Effect.provide(layer), Effect.provideService(BrowserClock.CurrentClock, clock))
-  }).pipe(Effect.scoped))
+      yield* Effect.gen(function*() {
+        const closing = yield* Scope.fork(yield* Effect.scope)
+        const page = yield* Browser.newPage().pipe(Scope.provide(closing))
+        let stillHeld = false
+        const hold: Effect.Effect<unknown, unknown, Scope.Scope> = input === "Shift"
+          ? page.keyboard.hold("Shift")
+          : page.mouse.hold("left")
+        yield* Scope.addFinalizer(
+          closing,
+          Effect.gen(function*() {
+            // It waits for the first release, which keeps the page's input until it ends
+            const holding = yield* Effect.forkChild(hold, { startImmediately: true })
+            yield* settle
+            assert.isUndefined(holding.pollUnsafe())
+            yield* Deferred.fail(
+              reply,
+              new Adapter.AdapterError({
+                reason: new Reason.BackendFailure({ kind: "Rejected", method: "input", hint: "late" })
+              })
+            )
+            yield* Fiber.join(holding)
+            yield* page.keyboard.press("a")
+            stillHeld = pressed.has(input === "Shift" ? "ShiftLeft" : "left")
+          }).pipe(Effect.scoped, Effect.orDie)
+        )
+        yield* hold.pipe(Scope.provide(closing))
+        const close = yield* Scope.close(closing, Exit.void).pipe(Effect.forkChild({ startImmediately: true }))
+        yield* settle
+        yield* TestClock.adjust("2 seconds")
+        yield* settle
+        assert.isDefined(close.pollUnsafe())
+        yield* Fiber.join(close)
+        assert.isTrue(stillHeld)
+      }).pipe(Effect.scoped, Effect.provide(layer), Effect.provideService(BrowserClock.CurrentClock, clock))
+    }).pipe(Effect.scoped))
 }
