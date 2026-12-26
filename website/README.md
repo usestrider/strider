@@ -147,7 +147,7 @@ the guide disagrees with itself; one is added here once the maintainer agrees.
 | `signature.ts` | prints TypeDoc's reflections back as TypeScript, `.d.ts`-style, every documented reference linked         |
 | `doc.ts`       | the pretty printer that lays signatures out to a width                                                    |
 | `html.ts`      | writes a laid-out signature as HTML, its references linked                                                |
-| `markdown.ts`  | renders JSDoc Markdown with remark; inline code that names a declaration links to it                      |
+| `markdown.ts`  | renders JSDoc Markdown with remark; inline code that names a declaration links to it (rule below)         |
 | `sections.ts`  | groups modules by entry point; the generated protocol domains come last, closed                           |
 
 A module's TypeDoc JSON is read when its page renders, never stored in Astro's data store, as effect.website does:
@@ -165,6 +165,12 @@ the Versioning guide, with what they say beneath the signature (`packages/tools/
 `INDEX.md` too), their module and field names set as inline code. In the sidebar, an experimental module carries a
 small `exp` mark, read as "experimental", which the filter's results keep, and a section whose modules are all
 experimental says so once in its heading; a module's name wraps, after a `/` first, rather than being cut off.
+
+Inline code that names a declaration links to it (`view.ts`). The generated protocol domains share names with
+Strider's modules, Effect's services, and the web's APIs, so a name alone (`Browser`) links to a module of the
+page's own section, or else to a public one, never to another section's domain; on `protocol` pages, a name that a
+public module and a domain share stays plain. `Head.member` links to the module that declares the member: this
+section's, then a public one, then a domain if exactly one declares it.
 
 The dataset also holds `code.json`: what TypeScript read in every example and guide block (each identifier's
 classification, quick info, and the declaration it names). The site doesn't use it yet; an Expressive Code plugin
