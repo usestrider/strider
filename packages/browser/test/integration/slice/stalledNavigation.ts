@@ -8,6 +8,7 @@ import { assert, describe, layer } from "@effect/vitest"
 import {
   Browser,
   Deadline,
+  Dialog,
   NetworkRequest,
   type Page,
   PageNavigation,
@@ -28,6 +29,7 @@ import * as Stream from "effect/Stream"
 import * as http from "node:http"
 import type * as net from "node:net"
 import { LocatorImpl } from "../../../src/internal/locator.ts"
+import { supports } from "./capabilities.ts"
 
 const timeout = 60_000
 
@@ -420,6 +422,36 @@ export const stalledNavigation = <E>(name: string, backend: Layer.Layer<Browser.
             })
             yield* served.requested("/never")
             const { elapsed, exit } = yield* timed(Scope.close(closing, Exit.void))
+            assert(Exit.isSuccess(exit), `close: ${String(exit)} after ${elapsed} ms`)
+            assert.isBelow(elapsed, 5_000, `the close took ${elapsed} ms`)
+          })),
+        timeout
+      )
+
+      it.effect(
+        "closes a page with an open dialog promptly while its handler hasn't decided",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const served = yield* stallingServer
+            const closing = yield* Scope.fork(yield* Effect.scope)
+            const page = yield* Browser.newPage().pipe(Scope.provide(closing))
+            yield* page.clock.install({ mode: "controlled", at: "2026-01-01T09:00:00Z" }).pipe(Scope.provide(closing))
+            yield* page.route("**/never", () => Effect.never).pipe(Scope.provide(closing))
+            if (yield* supports("emulation.media.colorScheme")) {
+              yield* page.emulate({ media: { colorScheme: "dark" } }).pipe(Scope.provide(closing))
+            }
+            yield* page.goto(served.fixture("<p>start</p>"), { waitUntil: "load" })
+            const asked = yield* Deferred.make<void>()
+            // Registered in the scope that outlives the page
+            yield* Dialog.handle(page, () => Deferred.succeed(asked, undefined).pipe(Effect.andThen(Effect.never)))
+            yield* page.evaluateInMainWorld(() => {
+              const channel = new MessageChannel()
+              channel.port1.onmessage = () => alert("hi")
+              channel.port2.postMessage(0)
+            })
+            yield* Deferred.await(asked)
+            const { elapsed, exit } = yield* timed(Scope.close(closing, Exit.void))
+            yield* Effect.logInfo(`closed with an open dialog in ${elapsed} ms`)
             assert(Exit.isSuccess(exit), `close: ${String(exit)} after ${elapsed} ms`)
             assert.isBelow(elapsed, 5_000, `the close took ${elapsed} ms`)
           })),
