@@ -3,11 +3,13 @@
  * with them: compiled code of the Firefox build, and the `compatibility.ini` that says which build wrote it. Nothing
  * else of a profile is kept.
  *
- * Each set is a directory of its own, named by a hash of the executable's path and one of its `compatibility.ini`. It is
- * made whole under another name and renamed into place, and never written again, so a launch can't mix the files of
- * two builds or copy part of a set being saved. It records its files' sizes, so that one cut short since, as by a
- * partial restore, isn't used. The directory is the caller's: nothing is removed from it but a set Firefox couldn't
- * use, and what saving one makes there.
+ * Each set is a directory named `<executable>-<build>-<n>`: hashes of the executable's path and of the set's
+ * `compatibility.ini`, and a number. It is made whole under another name and renamed into place, and never written
+ * again, so a launch can't mix the files of two builds or copy part of a set being saved. A set saved in place of one of
+ * its own build that a launch turned down takes the next number, so that a launch removing the one it turned down can't
+ * take another's repair for it. A set records its files' sizes, so that one cut short since, as by a partial restore,
+ * isn't used. The directory is the caller's: nothing is removed from it but a set Firefox couldn't use, and what saving
+ * one makes there.
  */
 import * as Effect from "effect/Effect"
 import * as FileSystem from "effect/FileSystem"
@@ -43,7 +45,7 @@ const hash = (text: string) =>
 /** A launch's use of the cache directory. */
 export interface StartupCache {
   readonly directory: string
-  /** What the names of this executable's sets start with, before the hash of their `compatibility.ini`. */
+  /** What the names of this executable's sets start with, before their build and number. */
   readonly prefix: string
   /** The name of the set found for this executable; `undefined` when there was none. */
   readonly found: string | undefined
@@ -71,18 +73,41 @@ const copy = Effect.fnUntraced(function*(set: string, profile: string) {
   return yield* fs.readFileString(`${profile}/compatibility.ini`)
 })
 
-/** The first set of this executable in the directory: a directory with a set's whole name. */
+/**
+ * The set of this executable saved last, a directory with a set's whole name: where more than one is left, the newest is
+ * the likeliest to be of the current build.
+ */
 const find = Effect.fnUntraced(function*(directory: string, prefix: string) {
   const fs = yield* FileSystem.FileSystem
   // A directory that can't be listed has no set to use
   const entries = yield* fs.readDirectory(directory).pipe(Effect.orElseSucceed(() => []))
+  let found: string | undefined
+  let saved = -Infinity
   for (const entry of entries) {
-    if (!entry.startsWith(prefix) || !/^[0-9a-f]{16}$/.test(entry.slice(prefix.length))) continue
+    if (!entry.startsWith(prefix) || !/^[0-9a-f]{16}-[1-9][0-9]{0,8}$/.test(entry.slice(prefix.length))) continue
     const info = yield* Effect.option(fs.stat(`${directory}/${entry}`))
-    if (Option.isSome(info) && info.value.type === "Directory") return entry
+    if (Option.isNone(info) || info.value.type !== "Directory") continue
+    const time = Option.match(info.value.mtime, { onNone: () => 0, onSome: (date) => date.getTime() })
+    if (time > saved) {
+      found = entry
+      saved = time
+    }
   }
-  return undefined
+  return found
 })
+
+/** Whether a set is there as it was saved: each of its files at the size recorded. */
+const isWhole = Effect.fnUntraced(
+  function*(set: string) {
+    const fs = yield* FileSystem.FileSystem
+    const sizes = yield* Schema.decodeEffect(Sizes)(yield* fs.readFileString(`${set}/${sizesName}`))
+    for (const file of files) {
+      if ((yield* sizeOf(`${set}/${nameOf(file)}`)) !== sizes[nameOf(file)]) return false
+    }
+    return true
+  },
+  Effect.orElseSucceed(() => false)
+)
 
 /**
  * Makes the directory if it isn't there, and copies this executable's set into the new profile. A set that can't be
@@ -124,14 +149,17 @@ export const accepted = (cache: StartupCache, profile: string) =>
     )
 
 /**
- * Saves the set of a Firefox that quit by itself. `rejected` names the set this launch was given and couldn't use, which
- * is removed: it is moved out of the way first, since the new one may take its name. Every other set stays.
+ * Saves the set of a Firefox that quit by itself, then removes the one set this launch was given and couldn't use,
+ * `rejected`. A whole set already at the name, which another launch saved first, counts as this one saved; anything else
+ * there fails the save. A save that fails removes nothing.
  */
 export const save = Effect.fnUntraced(function*(cache: StartupCache, profile: string, rejected: string | undefined) {
   const fs = yield* FileSystem.FileSystem
   const { directory, prefix } = cache
   const compatibility = yield* fs.readFileString(`${profile}/compatibility.ini`)
-  const set = `${directory}/${prefix}${yield* hash(compatibility)}`
+  const build = `${prefix}${yield* hash(compatibility)}-`
+  const next = rejected?.startsWith(build) === true ? Number(rejected.slice(build.length)) + 1 : 1
+  const set = `${directory}/${build}${next}`
   // Recorded while it exists, so `strider prune` can reclaim one a killed program left
   const ledger = yield* Ledger.CurrentLedger
   let recorded: string | undefined
@@ -152,9 +180,9 @@ export const save = Effect.fnUntraced(function*(cache: StartupCache, profile: st
     sizes[nameOf(file)] = size
   }
   yield* fs.writeFileString(`${made}/${sizesName}`, yield* Schema.encodeEffect(Sizes)(sizes))
-  if (rejected !== undefined) yield* Effect.ignore(fs.rename(`${directory}/${rejected}`, `${scratch}/rejected`))
   yield* fs.rename(made, set).pipe(
-    // Another launch saved this build's set first, which is whole
-    Effect.catch((error) => Effect.flatMap(fs.exists(set), (there) => there ? Effect.void : Effect.fail(error)))
+    Effect.catch((error) => Effect.flatMap(isWhole(set), (whole) => whole ? Effect.void : Effect.fail(error)))
   )
+  // Moved away in one step, so no launch finds it half removed
+  if (rejected !== undefined) yield* Effect.ignore(fs.rename(`${directory}/${rejected}`, `${scratch}/rejected`))
 }, Effect.scoped)

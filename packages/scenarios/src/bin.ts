@@ -292,7 +292,7 @@ const launchCachedScenario = {
   name: "launch-cached",
   title: "Launch, first page, and shutdown, with Strider's startup cache on",
   description:
-    "The launch program with `startupCacheDirectory` on for Strider, its directory filled by the initial warmup. The \"Launch, first page, and shutdown\" row is without it, which is the default. Playwright's side is the same in both.",
+    "The launch program with `startupCacheDirectory` on for Strider, its directory filled by a launch of its own before the row's first attempt. The \"Launch, first page, and shutdown\" row is without it, which is the default. Playwright's side is the same in both.",
   expected: "0"
 } as typeof scenarios[number]
 const launchLayers = {
@@ -308,7 +308,9 @@ const fillStartupCache = async () => {
   await runtime.runPromise(Effect.void)
   await runtime.dispose()
   const sets = fs.existsSync(startupCache) ? fs.readdirSync(startupCache) : []
-  if (!sets.some((name) => /^[0-9a-f]{16}-[0-9a-f]{16}$/.test(name))) throw new Error("Strider saved no startup cache")
+  if (!sets.some((name) => /^[0-9a-f]{16}-[0-9a-f]{16}-[1-9][0-9]*$/.test(name))) {
+    throw new Error("Strider saved no startup cache")
+  }
 }
 if (engine === "firefox" && !remote) await fillStartupCache()
 const launchResults = await runScenarios(
