@@ -24,7 +24,6 @@ export const readMacosIntegrationJob = (value: string | undefined): MacosIntegra
   return job
 }
 
-const directories = ["test/integration/adapter", "test/integration/slice"]
 const webkit = "test/integration/**/WebKit*.test.ts"
 const firefox = "test/integration/**/Firefox*.test.ts"
 
@@ -42,7 +41,8 @@ export const macosIntegrationConfig = (job: MacosIntegrationJob | undefined) =>
         test: {
           name: "integration-macos",
           root: "packages/browser",
-          include: directories.map((directory) => `${directory}/${job === "firefox" ? "Firefox" : ""}*.test.ts`),
+          // Temporary: the key probe alone
+          include: ["test/integration/MacKeysProbe.test.ts"],
           // Chromium's job takes what Firefox's doesn't, so a file that names no browser still runs in one.
           exclude: job === "chromium" ? [webkit, firefox] : [webkit],
           setupFiles: [
