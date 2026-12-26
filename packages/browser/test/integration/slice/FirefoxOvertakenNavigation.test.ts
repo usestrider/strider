@@ -1,4 +1,4 @@
-/** A `goto` sent just as the page starts a navigation of its own, which Firefox answers with an error. */
+/** A `goto` the page's own navigation or `window.stop()` overtakes, which Firefox answers with an error. */
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import * as NodeSocket from "@effect/platform-node/NodeSocket"
 import { assert, describe, layer } from "@effect/vitest"
@@ -18,7 +18,7 @@ const backend = Firefox.layer({ executablePath: firefox.executable }).pipe(
   Layer.provide(Layer.mergeAll(NodeServices.layer, NodeSocket.layerWebSocketConstructor))
 )
 
-/** A server whose `/slow-page` answers after half a second. */
+/** A server whose `/slow-page` answers after half a second, and `/late` after 300 ms. */
 const server = Effect.acquireRelease(
   Effect.callback<{ readonly origin: string; readonly close: () => void }>((resume) => {
     const server = http.createServer((request, response) => {
@@ -27,6 +27,7 @@ const server = Effect.acquireRelease(
         response.end(`<title>${title}</title>`)
       }
       if (request.url === "/slow-page") return void setTimeout(() => answer("Slow"), 500)
+      if (request.url === "/late") return void setTimeout(() => answer("Late"), 300)
       answer(request.url === "/arrived" ? "Arrived" : "Start")
     })
     server.listen(0, "127.0.0.1", () =>
@@ -78,6 +79,39 @@ describe("Firefox navigation overtaken by the page's own", () => {
         })
         const error = yield* page.goto(`${origin}/arrived`).pipe(Effect.flip)
         assert(Page.isPageError(error) && error.reason._tag === "NavigationSuperseded", String(error))
+      })))
+
+    // The page is busy from before the goto's response arrives until it navigates, so Firefox finds no page to take the
+    // response
+    it.effect("supersedes a goto whose response arrives as the busy page is about to navigate", () =>
+      Effect.scoped(Effect.gen(function*() {
+        const { origin } = yield* server
+        const page = yield* Browser.newPage()
+        yield* page.goto(`${origin}/`, { waitUntil: "load" })
+        yield* page.evaluateInMainWorld(() => {
+          setTimeout(() => {
+            const until = Date.now() + 500
+            while (Date.now() < until);
+            location.href = "/slow-page"
+          }, 150)
+        })
+        const error = yield* page.goto(`${origin}/late`).pipe(Effect.flip)
+        assert(Page.isPageError(error) && error.reason._tag === "NavigationSuperseded", String(error))
+        yield* page.url.waitFor((url) => url === `${origin}/slow-page`)
+      })))
+
+    // Firefox answers the goto with an error, drops its request and sends nothing more for it
+    it.effect("fails a goto the page stops before its response", () =>
+      Effect.scoped(Effect.gen(function*() {
+        const { origin } = yield* server
+        const page = yield* Browser.newPage()
+        yield* page.goto(`${origin}/`, { waitUntil: "load" })
+        yield* page.evaluateInMainWorld(() => {
+          setTimeout(() => window.stop(), 150)
+        })
+        const error = yield* page.goto(`${origin}/late`).pipe(Effect.flip)
+        assert(Page.isPageError(error) && error.reason._tag === "NavigationFailed", String(error))
+        assert.include(String(error), "NS_BINDING_ABORTED")
       })))
   })
 })
