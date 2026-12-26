@@ -29,6 +29,7 @@ import * as os from "node:os"
 import * as path from "node:path"
 import { chromium, firefox as playwrightFirefox } from "playwright-core"
 import { remote } from "./benchmarks/remote.ts"
+import { keepingFailure } from "./failures.ts"
 import { browserArgs, descendants, rendererCpu, type Stats, stats } from "./measure.ts"
 import * as Recordings from "./recordings.ts"
 import { type Measurements, writeRunReport } from "./report.ts"
@@ -143,7 +144,18 @@ if (output !== undefined) {
       2
     )
   )
-  for (const file of ["bin.ts", "runner.ts", "report.ts", "scenarios.ts", "site.ts", "recordings.ts", "measure.ts"]) {
+  for (
+    const file of [
+      "bin.ts",
+      "runner.ts",
+      "failures.ts",
+      "report.ts",
+      "scenarios.ts",
+      "site.ts",
+      "recordings.ts",
+      "measure.ts"
+    ]
+  ) {
     fs.copyFileSync(path.join(import.meta.dirname, file), path.join(output, file))
   }
   for (const file of ["flake.nix", "flake.lock", "pnpm-lock.yaml"]) {
@@ -388,7 +400,9 @@ if (engine === "firefox" && browser.version() !== playwrightPin.browserVersion) 
   await site.close()
   throw new Error(`Unexpected patched Firefox: ${browser.version()}`)
 }
-const strider = <A>(effect: Effect.Effect<A, unknown, StriderNeeds>) => runtime.runPromise(Effect.scoped(effect))
+// With `failures`, a program that fails leaves its error and its temporary files in that directory
+const strider = <A>(effect: Effect.Effect<A, unknown, StriderNeeds>, failures?: string) =>
+  runtime.runPromise(Effect.scoped(failures === undefined ? effect : keepingFailure(effect, failures, log)))
 
 // ── The scenarios ─────────────────────────────────────────────────────────────
 
@@ -399,7 +413,11 @@ const results = await runScenarios(
   chosen,
   runs,
   (scenario) => ({
-    strider: () => strider(scenario.strider(origin, files)),
+    strider: (attempt) =>
+      strider(
+        scenario.strider(origin, files),
+        output === undefined ? undefined : path.join(output, "failures", `${scenario.name}-${attempt}`)
+      ),
     playwright: () => scenario.playwright(browser, origin, files)
   }),
   log,
@@ -605,7 +623,7 @@ const metadata = {
     : undefined,
   sourceCommit: commit,
   sourceHashes: Object.fromEntries(
-    ["bin.ts", "runner.ts", "report.ts", "scenarios.ts", "site.ts", "recordings.ts", "measure.ts"].map((
+    ["bin.ts", "runner.ts", "failures.ts", "report.ts", "scenarios.ts", "site.ts", "recordings.ts", "measure.ts"].map((
       file
     ) => [file, hash(path.join(import.meta.dirname, file))])
   ),
