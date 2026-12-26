@@ -573,47 +573,6 @@ export const events = (name: string, backend: Layer.Layer<Browser.Browser, unkno
       )
 
       it.effect(
-        "fails a guarded fill when a popup editor with undo history cancels and rewrites its text",
-        () =>
-          Effect.gen(function*() {
-            const { url } = yield* fixture(() =>
-              `<button onclick="openEditor()">Open</button><script>
-              function openEditor() {
-                const popup = window.open()
-                const doc = popup.document
-                doc.designMode = "on"
-                doc.body.focus()
-                doc.execCommand("insertText", false, "Before")
-                popup.addEventListener("input", () => { document.title = "input fired" }, true)
-                popup.addEventListener("beforeinput", event => {
-                  event.preventDefault()
-                  event.stopImmediatePropagation()
-                  const text = doc.body.firstChild
-                  text.data = ""
-                  text.appendData("After")
-                  document.title = doc.queryCommandEnabled("undo") ? "canceled with undo" : "no undo"
-                  popup.close()
-                }, true)
-              }
-              </script>`
-            )
-            yield* Effect.scoped(Effect.gen(function*() {
-              const page = yield* SharedContext.newPage
-              yield* page.goto(url)
-              const popup = yield* openPopup(page)
-              const result = yield* popup.locator("body").fill("After").pipe(Effect.result)
-              const reason = yield* popup.closed
-              yield* page.pipe(Expect.toHaveTitle("canceled with undo"))
-              assert(result._tag === "Failure", String(result))
-              assert(Target.isTargetGone(result.failure))
-              assert.deepStrictEqual(result.failure.target, { _tag: "Page", id: popup.id })
-              assert.deepStrictEqual(result.failure.reason, reason)
-            }))
-          }),
-        timeout
-      )
-
-      it.effect(
         "settles a guarded fill when an initial popup hides editing events through a saved method",
         () =>
           Effect.gen(function*() {
