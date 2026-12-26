@@ -5462,6 +5462,16 @@ describe("Firefox startup cache", () => {
           yield* firefox.onlySet("one")
         }))
 
+      it.effect("refills a restored set whose script cache is empty despite a matching compatibility.ini", () =>
+        Effect.gen(function*() {
+          const firefox = yield* startupCacheFirefox
+          yield* firefox.launch()
+          const set = yield* firefox.onlySet("one")
+          yield* firefox.fs.writeFileString(`${set}/scriptCache.bin`, "")
+          assert.strictEqual(yield* firefox.launch(), "asked to quit")
+          yield* firefox.onlySet("one")
+        }))
+
       it.effect("leaves one whole set when two launches fill an empty directory at once", () =>
         Effect.gen(function*() {
           const firefox = yield* startupCacheFirefox
