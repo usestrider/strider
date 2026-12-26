@@ -18,6 +18,7 @@ import type * as Browser from "../Browser.ts"
 import type * as Deadline from "../Deadline.ts"
 import * as Adapter from "../internal/adapter.ts"
 import * as BrowserImpl from "../internal/browser.ts"
+import * as BrowserClock from "../internal/browserClock.ts"
 import * as CdpAdapter from "../internal/cdpAdapter.ts"
 import * as ChromiumIdentity from "../internal/chromiumIdentity.ts"
 import * as ChromiumLauncher from "../internal/chromiumLauncher.ts"
@@ -219,7 +220,7 @@ export const layer = (
       ),
     undefined,
     () => LaunchOptionsImpl.networkPolicy("Chromium", options)
-  )
+  ).pipe(BrowserClock.layerLive)
 
 /**
  * Launches Chromium, Chrome, or Edge as `layer` does, with options read from configuration, such as the
@@ -347,4 +348,4 @@ export const layerConnect = (
         browserIdentity: ChromiumIdentity.fromWebSocket(url)
       })
     })
-  )
+  ).pipe(BrowserClock.layerLive)

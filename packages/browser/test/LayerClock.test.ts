@@ -14,8 +14,8 @@ import * as Context from "effect/Context"
 import * as Effect from "effect/Effect"
 import * as Fiber from "effect/Fiber"
 import * as FileSystem from "effect/FileSystem"
-import * as Layer from "effect/Layer"
 import * as FetchHttpClient from "effect/http/FetchHttpClient"
+import * as Layer from "effect/Layer"
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner"
 import * as Socket from "effect/socket/Socket"
 import * as BrowserClock from "../src/internal/browserClock.ts"
@@ -42,7 +42,7 @@ const stubs = (seen: Array<BrowserClock.BrowserClock>) => {
       ChildProcessSpawner.ChildProcessSpawner,
       service<ChildProcessSpawner.ChildProcessSpawner["Service"]>()
     ),
-    Layer.succeed(SocketConnector.SocketConnector, service<SocketConnector.SocketConnector["Service"]>()),
+    Layer.succeed(SocketConnector.SocketConnector, service<SocketConnector.SocketConnector>()),
     Layer.succeed(Socket.WebSocketConstructor, refuse),
     Layer.succeed(FetchHttpClient.Fetch, refuse)
   )

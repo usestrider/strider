@@ -872,7 +872,7 @@ export interface Model {
 
   /** Readies `scope` to release pages, before its first page's release is added to it (`ownership.ts`). */
   readonly closesIn: Ownership.Ownership["closesIn"]
-  /** Has `scope` wait, as it closes, for the cleanup of a creation it no longer waits for (`ownership.ts`). */
+  /** Notes a creation's start, and returns what takes over its cleanup if `scope` must wait for it (`ownership.ts`). */
   readonly creating: Ownership.Ownership["creating"]
   /** Makes `scope` the page's owner, which releases it, and its popups, as it closes. */
   readonly own: (page: PageEntry, scope: Scope.Scope) => Effect.Effect<void>

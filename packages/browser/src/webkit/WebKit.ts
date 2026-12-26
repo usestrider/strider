@@ -22,6 +22,7 @@ import type * as Socket from "effect/socket/Socket"
 import type * as Browser from "../Browser.ts"
 import type * as Deadline from "../Deadline.ts"
 import * as BrowserImpl from "../internal/browser.ts"
+import * as BrowserClock from "../internal/browserClock.ts"
 import * as Connect from "../internal/connect.ts"
 import * as LaunchSettings from "../internal/launchOptions.ts"
 import * as WebKitAdapter from "../internal/webkitAdapter.ts"
@@ -279,7 +280,7 @@ export const layer = (
       }),
     WebKitAutomation.refuseDefault,
     () => LaunchSettings.networkPolicy("WebKit", options)
-  )
+  ).pipe(BrowserClock.layerLive)
 
 /**
  * Launches the MiniBrowser as `layer` does, requiring Linux and readable child procfs, with options read from
@@ -391,4 +392,4 @@ export const layerAttach = (
       const transport = yield* Connect.webkitInspector(endpoint, options).pipe(Effect.provide(FetchHttpClient.layer))
       return yield* WebKitAdapter.connect(transport, { sink, ownership: "attached", video })
     })
-  )
+  ).pipe(BrowserClock.layerLive)

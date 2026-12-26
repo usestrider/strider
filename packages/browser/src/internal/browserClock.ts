@@ -1,13 +1,15 @@
 /**
  * The clock the browser runs on, which every deadline and every wait on the browser reads,
- * never the fiber's `Clock`. A real browser's is the live monotonic clock, which `TestClock` never moves: the
- * browser is another process, so a deadline on the test clock would never fire and a poll would never come round.
- * `Browser.layerTest`'s browser is a timeline on Effect's clock, so its clock is the `Clock` its layer was built with.
+ * never the fiber's `Clock`. Each browser's layer states its own, so a browser never takes the clock of another one it
+ * is built inside. A real browser's is the live monotonic clock, which `TestClock` never moves: the browser is another
+ * process, so a deadline on the test clock would never fire and a poll would never come round. `Browser.layerTest`'s
+ * browser is a timeline on Effect's clock, so its clock is the `Clock` its layer was built with.
  */
 import * as Clock from "effect/Clock"
 import * as Context from "effect/Context"
 import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
+import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import type * as MonotonicInstant from "../MonotonicInstant.ts"
 
@@ -59,11 +61,17 @@ export const live: BrowserClock = { now, sleep: sleepOn(liveClock, now) }
 export const onLive = <A, E, R>(self: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
   Effect.provideService(self, Clock.Clock, liveClock)
 
-/** The clock of the browser the program drives; live unless its layer sets another. */
+/** The clock of the browser the program drives, which each browser's layer states; live where none is in force. */
 export const CurrentClock: Context.Reference<BrowserClock> = Context.Reference<BrowserClock>(
   "@usestrider/browser/internal/BrowserClock/CurrentClock",
   { defaultValue: () => live }
 )
+
+/**
+ * States that the browser a layer provides runs on the live clock, whatever clock is in force where it's built: the
+ * layer is built on it, and provides it to what runs inside.
+ */
+export const layerLive = Layer.provideMerge(Layer.succeed(CurrentClock, live))
 
 /** Milliseconds left before `at` on `clock`, at least 0. */
 export const millisLeft = (clock: BrowserClock, at: MonotonicInstant.MonotonicInstant): number =>
