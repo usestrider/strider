@@ -1,0 +1,14 @@
+/**
+ * A public module that shares its name with a protocol module.
+ *
+ * @since 0.1.0
+ */
+
+/**
+ * Opens a browser.
+ *
+ * @stability unstable
+ * @category models
+ * @since 0.1.0
+ */
+export const open = 1

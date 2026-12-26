@@ -1,0 +1,14 @@
+/**
+ * A protocol domain.
+ *
+ * @since 0.1.0
+ */
+
+/**
+ * Fires once attached.
+ *
+ * @stability unstable
+ * @category models
+ * @since 0.1.0
+ */
+export const attachedToTarget = 1

@@ -1,0 +1,14 @@
+/**
+ * A raw protocol page.
+ *
+ * @since 0.1.0
+ */
+
+/**
+ * Sends `Browser` and `FileSystem` commands, under a `Policy`, such as `DOM.getDocument`.
+ *
+ * @stability unstable
+ * @category models
+ * @since 0.1.0
+ */
+export const send = 1

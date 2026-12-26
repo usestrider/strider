@@ -11,6 +11,7 @@ const website = path.join(repo, "website")
 const fixture = path.join(import.meta.dirname, "fixtures/reference")
 let root: string
 let html: string
+let linksHtml: string
 let indexText: string
 beforeAll(() => {
   root = fs.mkdtempSync(path.join(os.tmpdir(), "strider-reference-"))
@@ -45,6 +46,24 @@ beforeAll(() => {
   index(root)
   indexText = fs.readFileSync(path.join(root, "INDEX.md"), "utf8")
 
+  // Modules whose names collide across sections, added after the index, which reads barrels
+  const links = path.join(fixture, "links")
+  const sources = ["Policy"]
+  for (const file of fs.readdirSync(links, { recursive: true, encoding: "utf8" })) {
+    if (!file.endsWith(".ts.txt")) continue
+    const target = path.join(root, "src", file.replace(/\.txt$/, ""))
+    fs.mkdirSync(path.dirname(target), { recursive: true })
+    fs.copyFileSync(path.join(links, file), target)
+    sources.push(file.replace(/\.ts\.txt$/, "").split(path.sep).join("/"))
+  }
+  const pkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"))
+  for (const source of sources) pkg.exports[`./${source}`] = `./src/${source}.ts`
+  fs.writeFileSync(path.join(root, "package.json"), JSON.stringify(pkg))
+  fs.writeFileSync(
+    path.join(root, "tsconfig.json"),
+    JSON.stringify({ include: sources.map((source) => `src/${source}.ts`) })
+  )
+
   // Use the production TypeDoc extractor and render the same collection and components as a module page.
   const data = path.join(root, "data")
   execFileSync(process.execPath, [
@@ -74,11 +93,13 @@ beforeAll(() => {
   `
   )
   fs.copyFileSync(path.join(fixture, "page.astro"), path.join(root, "src/pages/index.astro"))
+  fs.copyFileSync(path.join(fixture, "links.astro"), path.join(root, "src/pages/links.astro"))
   execFileSync(process.execPath, [path.join(website, "node_modules/astro/bin/astro.mjs"), "build"], {
     cwd: root,
     env: { ...process.env, STRIDER_REFERENCE_DATA: data }
   })
   html = fs.readFileSync(path.join(root, "dist/index.html"), "utf8")
+  linksHtml = fs.readFileSync(path.join(root, "dist/links/index.html"), "utf8")
 }, 30_000)
 afterAll(() => fs.rmSync(root, { recursive: true, force: true }))
 
@@ -125,5 +146,42 @@ describe("release labels in the generated reference", () => {
     expect(summary).not.toContain("#stability")
     expect(details).toContain("Deprecated since 1.3.0")
     expect(details).toContain("Use layer instead.")
+  })
+})
+
+describe("inline code links in the generated reference", () => {
+  /** Where each of a module page's inline code spans links, `null` where it stays plain */
+  const linksOf = (source: string) => {
+    const article = linksHtml.split("<article ").find((part) => part.startsWith(`data-source="src/${source}.ts"`)) ?? ""
+    return Object.fromEntries(
+      [...article.matchAll(/(?:<a href="([^"]*)">)?<code>([\w.]+)<\/code>/g)].map((match) => [
+        match[2],
+        match[1]?.replace("/docs/api/fixture/", "") ?? null
+      ])
+    )
+  }
+
+  it("links a bare name to a public module, never to another section's protocol domain", () => {
+    expect(linksOf("chromium/Chromium")).toMatchObject({ Browser: "Browser", FileSystem: null, Target: null })
+    expect(linksOf("webkit-stock-protocol/DOM")).toMatchObject({ Target: null })
+  })
+
+  it("leaves a bare name plain on a raw protocol page where a public module and a protocol domain share it", () => {
+    expect(linksOf("protocol/Raw")).toMatchObject({ Browser: null, FileSystem: null, Policy: "Policy" })
+  })
+
+  it("links a member's name to the one module that declares it", () => {
+    expect(linksOf("chromium/Chromium")).toMatchObject({
+      "Browser.open": "Browser#open",
+      "Browser.createUserContext": "bidi-protocol/Browser#createUserContext",
+      "Target.attachedToTarget": "cdp/Target#attachedToTarget",
+      "DOM.getDocument": "cdp/DOM#getDocument",
+      "DOM.hideHighlight": null
+    })
+    expect(linksOf("protocol/Raw")).toMatchObject({ "DOM.getDocument": "cdp/DOM#getDocument" })
+  })
+
+  it("keeps linking within a protocol section", () => {
+    expect(linksOf("cdp/DOM")).toMatchObject({ Target: "cdp/Target", "DOM.hideHighlight": "cdp/DOM#hideHighlight" })
   })
 })

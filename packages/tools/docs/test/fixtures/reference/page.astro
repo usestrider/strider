@@ -5,7 +5,7 @@ import ReferenceNav from "site/components/ReferenceNav.astro"
 import { moduleView } from "site/features/reference/view.ts"
 
 const entries = await getCollection("reference")
-const view = await moduleView(entries[0], entries)
+const view = await moduleView(entries.find((entry) => entry.data.source === "src/Policy.ts")!, entries)
 ---
 <nav><ReferenceNav /></nav>
 <main>{view.categories.flatMap((category) => category.declarations.map((declaration) => <Declaration declaration={declaration} />))}</main>
