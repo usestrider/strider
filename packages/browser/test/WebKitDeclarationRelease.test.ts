@@ -1,17 +1,22 @@
 /** Taking a declaration back on stock WebKit, from a page that may answer no command. */
 import { assert, describe, it } from "@effect/vitest"
 import * as Deferred from "effect/Deferred"
+import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
+import * as Logger from "effect/Logger"
+import type * as MonotonicInstant from "../src/MonotonicInstant.ts"
+import * as Option from "effect/Option"
 import * as Scope from "effect/Scope"
 import * as SubscriptionRef from "effect/SubscriptionRef"
 import type * as Adapter from "../src/internal/adapter.ts"
 import * as Kit from "../src/internal/adapterKit.ts"
 import * as Declarations from "../src/internal/declarations.ts"
+import * as ProtocolClient from "../src/internal/protocolClient.ts"
 import * as Declare from "../src/internal/webkitAdapter/declare.ts"
 import type * as State from "../src/internal/webkitAdapter/state.ts"
-import type * as Protocol from "../src/protocol/Protocol.ts"
+import * as Protocol from "../src/protocol/Protocol.ts"
 
 type Send = (method: string) => Effect.Effect<unknown, Protocol.ProtocolError>
 
@@ -132,4 +137,69 @@ describe("WebKit declaration releases", () => {
       yield* Deferred.succeed(reply, {})
       yield* Fiber.join(closing)
     }).pipe(Effect.scoped))
+
+  const settings: ReadonlyArray<[string, Adapter.Declaration]> = [
+    ["a media setting", {
+      _tag: "Override",
+      override: { _tag: "Media", media: Option.none(), features: { "prefers-color-scheme": "dark" } }
+    }],
+    ["a route with two patterns", { _tag: "Intercept", patterns: ["*/a", "*/b"], phases: ["request"] }]
+  ]
+  for (const [setting, declaration] of settings) {
+    it.effect(`takes back ${setting} after the declaring operation's deadline has passed`, () =>
+      Effect.gen(function*() {
+        let passed = false
+        const answered: Array<string> = []
+        // As the client does: a command whose deadline has passed gets no reply
+        const { state, scope, sent } = make((method) =>
+          Effect.flatMap(ProtocolClient.CommandDeadline, (deadline) => {
+            if (passed && Option.isSome(deadline)) {
+              return Effect.fail(
+                new Protocol.ProtocolError({ reason: new Protocol.NoReply({ method, timeout: Duration.zero }) })
+              )
+            }
+            answered.push(method)
+            return Effect.succeed({})
+          })
+        )
+        const declared = yield* Scope.make()
+        yield* Declare.declare(state, scope, declaration).pipe(
+          Scope.provide(declared),
+          Effect.provideService(ProtocolClient.CommandDeadline, Option.some(0 as MonotonicInstant.MonotonicInstant))
+        )
+        const declaring = sent.splice(0).length
+        answered.splice(0)
+        passed = true
+        yield* Scope.close(declared, Exit.void)
+        assert.isAbove(declaring, 0)
+        assert.isAbove(answered.length, 1, `only sent ${sent.join(", ")}`)
+        assert.deepStrictEqual(answered, sent)
+      }))
+  }
+
+  for (const ended of [false, true]) {
+    it.effect(`${ended ? "doesn't report" : "reports"} a release that fails on a page that ${ended ? "ended" : "is open"}`, () =>
+      Effect.gen(function*() {
+        let failing = false
+        const { state, page, scope } = make((method) => {
+          if (!failing) return Effect.succeed({})
+          if (ended) page.ended = true
+          return Effect.fail(
+            new Protocol.ProtocolError({
+              reason: ended
+                ? new Protocol.SessionEnded({ why: "targetDestroyed" })
+                : new Protocol.Rejected({ method, reason: "InvalidArgument", code: -32000, description: "no" })
+            })
+          )
+        })
+        const logged: Array<unknown> = []
+        const declared = yield* Scope.make()
+        yield* Declare.declare(state, scope, headers).pipe(Scope.provide(declared))
+        failing = true
+        yield* Scope.close(declared, Exit.void).pipe(
+          Effect.provideService(Logger.CurrentLoggers, new Set([Logger.make((entry) => logged.push(entry.message))]))
+        )
+        assert.strictEqual(logged.length, ended ? 0 : 1)
+      }))
+  }
 })
