@@ -1729,7 +1729,6 @@ it.effect("completes a delivered guarded fill without waiting for the page to en
                 blocked: null,
                 unsafe: false,
                 accepted: true,
-                taken: true,
                 closing: true
               }))
             case "fillGuard":
@@ -2765,6 +2764,19 @@ const closingFill = Effect.fnUntraced(function*(options: {
   let emit!: (fact: Adapter.Fact) => Effect.Effect<void>
   const string = (value: unknown) =>
     ({ _tag: "Value", value: { type: "string", value: JSON.stringify(value) } }) as const
+  // A call in flight as the page closes, which fails as its document ends
+  const gone = Effect.andThen(
+    Deferred.await(answer),
+    Effect.fail(
+      new Adapter.AdapterError({
+        reason: {
+          _tag: "Gone",
+          target: { _tag: "Realm", id: "fill-realm" as Target.RealmId },
+          reason: new Target.RealmDestroyed({})
+        }
+      })
+    )
+  )
   const report = (blocked: boolean, unsafe: boolean) =>
     string({ _tag: "FillGuard", blocked: blocked ? "input#other" : null, unsafe, accepted: false })
   const layer = BrowserImpl.layer((sink) =>
@@ -2818,10 +2830,7 @@ const closingFill = Effect.fnUntraced(function*(options: {
             if (options.lost === true) return string({ _tag: "Styled" })
             if (options.blocked === "unsafe") return report(false, true)
             if (options.blocked === here) return report(true, false)
-            if (!inFrame) return yield* Effect.never
-            // The fake's child document doesn't end a call in flight: it answers after the close instead
-            yield* Deferred.await(answer)
-            return report(false, false)
+            return yield* gone
           case "fillGuard":
             return report(false, false)
           case "insert":
@@ -2831,9 +2840,7 @@ const closingFill = Effect.fnUntraced(function*(options: {
           case "fillDisarm":
             if (options.inserting !== undefined) return report(options.inserting.declined, false)
             yield* Deferred.succeed(pending, undefined)
-            // Answered after the close, as a call in flight when its document ends
-            yield* Deferred.await(answer)
-            return report(false, false)
+            return yield* gone
           default:
             return assert.fail(request.op)
         }
@@ -2864,15 +2871,15 @@ const closingFill = Effect.fnUntraced(function*(options: {
     const target = framed ? page.frame(page.locator("iframe")).locator("body") : page.locator("body")
     const fill = yield* target.fill("After").pipe(Effect.result, Effect.forkChild)
     yield* Deferred.await(pending)
+    yield* page.close()
     if (framed) {
       yield* emit({
         _tag: "NavigableRemoved",
         navigable: Target.NavigableId.make("child"),
-        reason: { _tag: "PageClosed", by: "script" },
+        reason: new Target.FrameDetached({}),
         evidence: "test"
       })
     }
-    yield* page.close()
     yield* page.closed
     yield* Effect.yieldNow
     yield* Deferred.succeed(answer, undefined)
