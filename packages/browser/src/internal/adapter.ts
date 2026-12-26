@@ -1274,7 +1274,8 @@ export type ClosingWait = <A, E, R>(
 export interface AdapterConnection {
   /**
    * Gives the adapter the model's wait for a release on a closing page (`ownership.ts`), where releasing what was
-   * declared on a page can otherwise wait on a reply the browser holds until the page closes.
+   * declared on a page can otherwise wait on a reply the browser holds until the page closes. A release that is no
+   * longer waited for runs on, and may not have written its commands yet.
    */
   readonly closingPages?: ((wait: ClosingWait) => void) | undefined
   readonly ownership: "launched" | "attached"

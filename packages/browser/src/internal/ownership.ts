@@ -130,10 +130,9 @@ export interface Ownership {
   /**
    * Runs a cleanup that the renderers of `pages` answer: `None` where its wait ended before the cleanup did. A page
    * that is closing may hold the answer until it has closed, and its close comes after the cleanup. So where all of
-   * `pages` are closing, the cleanup runs in the model's scope, sent before the caller goes on, and the wait for it
-   * ends once `held` does, or once the cleanup has gone 2 s unfinished, which marks the pages as not answering. While
-   * a cleanup that marked a page is still unfinished, the page's later ones aren't waited for. A page that stays open
-   * is waited for.
+   * `pages` are closing, the cleanup is started in the model's scope and the wait for it ends once `held` does, or once
+   * the cleanup has gone 2 s unfinished. Until that cleanup ends, one whose pages include all of its pages isn't
+   * waited for. Starting a cleanup doesn't say its commands are written. A page that stays open is waited for.
    */
   readonly whileAnswering: <A, E, R>(
     pages: ReadonlyArray<Model.PageEntry>,
@@ -368,7 +367,7 @@ export const make = Effect.fnUntraced(function*() {
   ) =>
     Effect.suspend((): Effect.Effect<Option.Option<A>, E, R> => {
       if (pages.length === 0 || !pages.every(isClosing) || closed(modelScope)) return Effect.asSome(cleanup)
-      // Started at once, so that its command is written before whatever the caller sends next
+      // Started at once, so a command it can write is written before whatever the caller sends next
       return Effect.flatMap(Effect.forkIn(cleanup, modelScope, { startImmediately: true }), (running) => {
         const done = Effect.asSome(Fiber.join(running))
         if (running.pollUnsafe() !== undefined) return done

@@ -2786,23 +2786,25 @@ unknown, so the next change sends it again. Rejected: always awaiting the reply,
 navigation, and never awaiting it, which leaves the setting unconfirmed when nothing stops the browser answering.
 
 A release on a page that is closing stops waiting by the same rule, for every command it sends, since the close that
-would end the hold comes after the releases. It still sends them, because a caller's finalizers can use the page before
+would end the hold comes after the releases. It still starts them, because a caller's finalizers can use the page before
 it closes. The WebKit adapter follows the rule for a dialog, since a page answers nothing while one is open; a
 navigation under way doesn't hold its replies. A dialog on another page of the same context counts there too, unless
 Strider opened both pages itself: a popup shares its opener's web process, stock WebKit names no page's opener, and each
 context is a process of its own.
 
-A script that never yields holds the replies too, and no browser reports it, so on a closing page a release that hasn't
-finished in 2 s is no longer waited for, and while it stays unfinished the page's later ones are sent without a wait.
-This holds on every browser, for declarations, bindings, WebSocket routes, JavaScript handles, held keys and buttons,
-and overlays. A context's release is treated so only where all its pages are closing, since a page that stays open
-needs its setting confirmed.
-One finalizer waits 2 s, not 30 s for everything declared on the page. A release of several commands writes each once
-the one before is answered, so a page busy for over 2 s that then recovers may run a caller's finalizer before such a
-release has finished. Rejected: skipping the release; a shorter deadline on every command, which adds up over a page's
-settings and applies to pages that stay open; stopping the script with `Runtime.terminateExecution`, which only Chromium
-has, changes the page, and can't keep a timer from starting the loop again; never waiting on a closing page, which would
-let a finalizer see a half-undone setting on a healthy one; and an option for the 2 s, a second setting for one wait.
+A script that never yields holds the replies too, and no browser reports it, so on every browser the wait for a
+cleanup on a closing page ends once it has gone 2 s unfinished, and later cleanups that cover its pages aren't waited
+for until it ends, by reply, failure, or timeout. A looping page is then waited for once, not 30 s for everything
+declared on it. A context's release covers all its pages, so it says nothing about any one of several, whose own
+cleanups are still waited for; a looping page among them can be waited for twice. A context's release is treated so
+only where all its pages are closing, since a page that stays open needs its setting confirmed. Each cleanup is
+started, but its commands may not be written yet, so a page busy for over 2 s that then recovers may run a caller's
+finalizer before one has finished. A held input's release keeps the page's input permit until it ends: freeing it let a
+late failure release a key held since. Rejected: skipping the release; a shorter deadline on every command, which adds
+up over a page's settings and applies to pages that stay open; stopping the script with `Runtime.terminateExecution`,
+which only Chromium has, changes the page, and can't keep a timer from starting the loop again; never waiting on a
+closing page, which would let a finalizer see a half-undone setting on a healthy one; and an option for the 2 s, a
+second setting for one wait.
 
 ## A Chromium HTML drag enters where it starts and drops alone
 
