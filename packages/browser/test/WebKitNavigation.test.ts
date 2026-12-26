@@ -400,6 +400,8 @@ describe("WebKit worker sessions after document replacement", () => {
 
 describe("WebKit provisional target load transfer", () => {
   const makeCoopFixture = Effect.fnUntraced(function*(options?: {
+    readonly rejectTreeFor?: string
+    readonly firstProvisional?: boolean
     readonly firstTree?: Deferred.Deferred<Effect.Effect<void>>
     readonly holdTreeFor?: ReadonlySet<string>
     readonly bodies?: Readonly<Record<string, string>>
@@ -455,7 +457,11 @@ describe("WebKit provisional target load transfer", () => {
             Effect.gen(function*() {
               yield* Deferred.succeed(treeStarted.get(targetId!)!, undefined)
               yield* Deferred.await(held)
-              yield* reply({ id: sent.id, result: { frameTree: { frame, resources: [] } } })
+              if (options?.rejectTreeFor === targetId) {
+                yield* reply({ id: sent.id, error: { code: -32000, message: "Internal error" } })
+              } else {
+                yield* reply({ id: sent.id, result: { frameTree: { frame, resources: [] } } })
+              }
             })
           ).pipe(Effect.asVoid)
         }
@@ -514,7 +520,7 @@ describe("WebKit provisional target load transfer", () => {
     yield* browser.receive({
       pageProxyId: "5",
       method: "Target.targetCreated",
-      params: { targetInfo: { targetId: "t1", type: "page" } }
+      params: { targetInfo: { targetId: "t1", type: "page", isProvisional: options?.firstProvisional } }
     })
     const page = yield* until(options?.firstTree === undefined ? "PageReady" : "PageAdded")
     yield* drain
@@ -702,6 +708,47 @@ describe("WebKit provisional target load transfer", () => {
       assert.deepStrictEqual(ready(), [])
       yield* Deferred.succeed(f.heldTrees.get("t2")!, undefined)
       yield* f.until("PageReady")
+      assert.deepStrictEqual(ready(), [f.pageId])
+    }))
+
+  it.effect("fails a waiting navigation when the committed replacement cannot read its resource tree", () =>
+    Effect.gen(function*() {
+      const firstTree = yield* Deferred.make<Effect.Effect<void>>()
+      const f = yield* makeCoopFixture({ firstTree, holdTreeFor: new Set(["t2"]), rejectTreeFor: "t2" })
+      yield* Deferred.await(firstTree).pipe(Effect.asVoid)
+      const navigation = yield* f.adapter.navigate(f.pageId, "http://localhost/next", {
+        referrer: Option.none(),
+        referrerPolicy: Option.none()
+      }).pipe(Effect.forkChild)
+      // An already running replacement can commit while its resource tree is still outstanding.
+      yield* f.browser.receive({
+        pageProxyId: "5",
+        method: "Target.targetCreated",
+        params: { targetInfo: { targetId: "t2", type: "page", isProvisional: true } }
+      })
+      yield* Deferred.await(f.treeStarted.get("t2")!)
+      yield* f.commitProvisional("t1", "t2")
+      yield* f.destroyTarget("t1")
+      yield* f.drain
+      assert.isUndefined(navigation.pollUnsafe())
+      yield* Deferred.succeed(f.heldTrees.get("t2")!, undefined)
+      yield* f.drain
+      assert.strictEqual(navigation.pollUnsafe()?._tag, "Failure")
+    }))
+
+  it.effect("does not ready an attached page from a superseded first provisional target", () =>
+    Effect.gen(function*() {
+      const firstTree = yield* Deferred.make<Effect.Effect<void>>()
+      const f = yield* makeCoopFixture({ firstTree, firstProvisional: true })
+      const reply = yield* Deferred.await(firstTree)
+      yield* f.createProvisional("t2")
+      yield* reply
+      yield* f.drain
+      const ready = () => f.seen.filter((fact) => fact._tag === "PageReady").map((fact) => fact.page)
+      assert.deepStrictEqual(ready(), [])
+      yield* f.destroyTarget("t1")
+      yield* f.commitProvisional("before-attach", "t2")
+      yield* f.drain
       assert.deepStrictEqual(ready(), [f.pageId])
     }))
 
