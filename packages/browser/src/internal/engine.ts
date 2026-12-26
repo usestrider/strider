@@ -886,6 +886,11 @@ export const Response = Schema.Union([
     unsafe: Schema.Boolean,
     accepted: Schema.Boolean,
     /**
+     * Whether the browser's input went through: the document's `input` event came, or a key's release with no
+     * `beforeinput` canceled. Absent for input the engine inserts itself, which `Inserted` answers for.
+     */
+    taken: Schema.optionalKey(Schema.Boolean),
+    /**
      * Answered by `fillDisarm` alone: none of the text went in, or nothing was deleted, though the guard stopped no
      * event. Absent for input the engine inserts itself, which `Inserted` answers for.
      */
@@ -1398,6 +1403,9 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     dom.addEventListener(window, type, listener, capture)
   const unlisten = (type: string, listener: (event: any) => void, capture = false): void =>
     dom.removeEventListener(window, type, listener, capture)
+  const windowEvent = Object.getOwnPropertyDescriptor(globalThis, "event")?.get
+  /** The event a listener of the window is handling now, the page's own listeners included, where the browser says. */
+  const currentEvent = (): Event | undefined => windowEvent === undefined ? undefined : call(windowEvent, window, [])
   const fnToString = Function.prototype.toString
   const isNativeClosedGetter = (getter: unknown): getter is () => boolean => {
     if (typeof getter !== "function") return false
@@ -6220,12 +6228,15 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     unsafe: boolean
     accepted: boolean
     inserting: boolean
+    taken: boolean
     /** The element guarded, which `insert` watches. */
     readonly element: Element | null
     /** The watch on it for the browser's own input, where `fillGuard` armed one. */
     seen: ReturnType<typeof watchInsertion> | undefined
     begin: () => void
     check: () => string | null
+    noteBefore: (event: Event) => void
+    noteInput: (event: Event) => void
   } | null = null
   type FillReport = Extract<Response, { _tag: "FillGuard" }>
   let fillWatch: ((report: FillReport) => void) | null = null
@@ -6234,6 +6245,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     blocked: fillGuard?.blocked ?? null,
     unsafe: fillGuard?.unsafe ?? false,
     accepted: fillGuard?.accepted ?? false,
+    taken: fillGuard?.taken ?? false,
     closing: pageClosing()
   })
   /** Answers the wait on the guard, if there is one, with what it has seen. */
@@ -6280,12 +6292,16 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       seen: undefined as ReturnType<typeof watchInsertion> | undefined,
       remove: () => {
         current.seen?.remove()
+        unobserve?.()
         for (const type of types) unlisten(type, handler, true)
+        unlisten("input", noteInput, true)
+        changes?.disconnect()
       },
       blocked: null as string | null,
       unsafe: false,
       accepted: false,
       inserting: false,
+      taken: false,
       // Right before an in-page editing command runs, from when the selection may move inside the target
       begin: () => {
         current.accepted = true
@@ -6297,6 +6313,12 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         if (!ancestor) return blocker()
         const active = deepActive()
         return active === element ? null : active === null ? "another document" : describe(active)
+      },
+      noteBefore: (event: Event) => {
+        if (!beforeInputs.includes(event)) beforeInputs.push(event)
+      },
+      noteInput: (event: Event) => {
+        if (!beforeCanceled()) took(event)
       }
     }
     const blocker = (): string | null => {
@@ -6332,6 +6354,8 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         ? null :
         "the selection left the target"
     }
+    const beforeInputs: Array<Event> = []
+    const beforeCanceled = (): boolean => beforeInputs.some((event) => defaultPrevented(event))
     // Where each event is due, noted as the guard is set: a `window` listener the page added before the fill may have
     // moved the target or these by the time the guard sees one. A key goes to what has the focus, and the `beforeinput`
     // that follows it to the target's editing host
@@ -6339,6 +6363,14 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     const focused = active !== null && element !== null && flatContains(active, element) ? active : null
     const host = element === null ? null : designHost(element)
     let pressed = false
+    let changes: MutationObserver | undefined
+    let unobserve: (() => void) | undefined
+    const took = (event: Event) => {
+      if (!event.isTrusted || current.blocked !== null) return
+      current.taken = true
+      settleFill()
+    }
+    const noteInput = (event: Event) => current.noteInput(event)
     // Whether an event was aimed at the target. Its path is fixed as it's dispatched, so it still holds the target
     // where a listener has since removed the child that got the event. A field is never the target, even one inside it.
     // Any `body` or root is the document's, as the page may replace them. A `beforeinput` that isn't canceled is judged
@@ -6355,8 +6387,11 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     }
     const handler = (event: Event) => {
       if (!event.isTrusted) return
-      // A release edits nothing, so it's stopped only once something before it was
-      if (event.type === "keyup" && current.blocked === null) return
+      if (event.type === "keyup" && current.blocked === null) {
+        // A key that changed nothing fires no `input`: its release says the browser is done with it
+        if (!beforeCanceled()) took(event)
+        return
+      }
       const recipient = event.composedPath()[0]
       const elsewhere = ancestor ?
         (isElement(recipient) ? describe(recipient) : "another document")
@@ -6369,7 +6404,10 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       if (blocked === null) {
         current.accepted = true
         if (event.type === "keydown") pressed = true
-        if (event.type === "beforeinput") current.inserting = true
+        if (event.type === "beforeinput") {
+          current.inserting = true
+          current.noteBefore(event)
+        }
         return
       }
       // Cancellation must be confirmed locally; the host also combines accepted input across documents.
@@ -6394,7 +6432,27 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     // A preparation blocker sends no native input. Recheck through the ordinary action loop after focusing the frame,
     // whose handlers may replace the target or change readiness, before installing an insertion guard.
     if (current.blocked === null) {
+      if (!ancestor && element !== null) {
+        unobserve = observeWindow((beforeInput, event) => {
+          if (beforeInput) current.noteBefore(event)
+          else current.noteInput(event)
+        })
+        // Where no early capture listener ran before the page's scripts (isolated worlds, or a popup's first document),
+        // observe mutations solely to detect `input` while it is the window's current event
+        if (keptWindow?.early !== true) {
+          changes = new MutationObserver(() => {
+            const event = currentEvent()
+            if (event instanceof Event && readEventType(event) === "input") current.noteInput(event)
+          })
+          changes.observe(dom.getRootNode(element), {
+            subtree: true,
+            childList: true,
+            characterData: true
+          })
+        }
+      }
       for (const type of types) listen(type, handler, true)
+      listen("input", noteInput, true)
       // After the guard's own listeners, so an event it stops is marked as canceled before the watch sees it
       if (!ancestor && element !== null && text !== undefined) {
         const wanted = wellFormed(text)

@@ -1406,7 +1406,10 @@ such a call is delivered when that answer says it went in, never because the pag
 guard stopped isn't delivered, and an answer that misses its deadline is the action's `Timeout`. A page canceling
 `beforeinput` is its answer to text that reached it, so that `fill` is delivered, whether the page stays open or closes.
 A guarded fill whose text the browser inserts is delivered unless a guard reports that it stopped it, from the event
-itself in the target's document or an ancestor's, since a canceled insertion sends nothing else to go by. A
+itself in the target's document or an ancestor's, since a canceled insertion sends nothing else to go by. The Delete key,
+which `clear` and an empty `fill` press, is judged so on Chromium only: on Firefox and stock WebKit the guard must also
+have seen it go in, by its `input` or its release, since a page that its handler closes can have answered for both keys
+all the same. A
 call that applies the action in the page without input, as clearing a date field does, is waited for the same way. A
 guarded insertion that was stopped while its page has begun to close (read from the browser's own `window.closed`
 getter—where the engine shares the page's world, kept before page scripts run on bootstrapped documents, and on initial

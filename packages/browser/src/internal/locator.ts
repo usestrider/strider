@@ -2625,16 +2625,26 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           // guards are asked, their waits say: one with no report was lost with its document
           const stops = (guard: Extract<Engine.Response, { _tag: "FillGuard" }>) =>
             guard.blocked !== null || guard.unsafe
+          // Outside Chromium, the Delete key is delivered only where the target's guard also saw it go in, by its `input`
+          // or its release: a page its handler closed may have answered for the key before the guard could stop it
+          const needsSeen = typed === "" && this.owner.runtime.model.adapter.info.protocol !== "cdp"
+          const delivery = (answers: ReadonlyArray<Extract<Engine.Response, { _tag: "FillGuard" }>>) =>
+            !answers.some(stops) && (!needsSeen || answers.at(-1)?.taken === true)
           const taken = disarm.pipe(
-            Effect.map((answers) => !answers.some(stops)),
+            Effect.map(delivery),
             Effect.catchIf(
               (failure) => native && Target.isTargetGone(failure),
               () =>
-                Effect.forEach(watches, (watch) =>
-                  Fiber.join(watch).pipe(
-                    Effect.map((guard) => !stops(guard)),
-                    Effect.catch((failure) => Effect.succeed(Target.isTargetGone(failure)))
-                  )).pipe(Effect.map((answers) => answers.every((delivered) => delivered)))
+                Effect.forEach(watches, Fiber.await).pipe(Effect.map((exits) =>
+                  exits.every((exit) =>
+                    Exit.isSuccess(exit)
+                      ? !stops(exit.value)
+                      : Option.exists(Exit.findErrorOption(exit), Target.isTargetGone)
+                  ) && (!needsSeen || Option.exists(
+                    Option.fromNullishOr(exits.at(-1)),
+                    (exit) => Exit.isSuccess(exit) && exit.value.taken === true
+                  ))
+                ))
             )
           )
           // Guards armed on iframes that no longer hold the hops' frames guard another frame: insert nothing

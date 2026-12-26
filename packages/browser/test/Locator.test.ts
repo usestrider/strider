@@ -2757,6 +2757,8 @@ const closingFill = Effect.fnUntraced(function*(options: {
   readonly blocked?: "target" | "ancestor" | "unsafe"
   /** Whether the guard's wait answers with no report. */
   readonly lost?: boolean
+  /** Fills an empty value, which presses Delete, on this backend. */
+  readonly deleting?: "cdp" | "bidi"
 }) {
   const pending = yield* Deferred.make<void>()
   const answer = yield* Deferred.make<void>()
@@ -2781,7 +2783,7 @@ const closingFill = Effect.fnUntraced(function*(options: {
     string({ _tag: "FillGuard", blocked: blocked ? "input#other" : null, unsafe, accepted: false })
   const layer = BrowserImpl.layer((sink) =>
     Fake.connect([], {
-      info: new Browser.Info(Fake.info),
+      info: new Browser.Info({ ...Fake.info, protocol: options.deleting ?? Fake.info.protocol }),
       capabilities: new Browser.CapabilitySet({
         entries: Fake.capabilities.map((entry) =>
           entry.name === "input.native" ? { ...entry, status: "supported" as const, limitations: [] } : entry
@@ -2869,7 +2871,7 @@ const closingFill = Effect.fnUntraced(function*(options: {
       })
     }
     const target = framed ? page.frame(page.locator("iframe")).locator("body") : page.locator("body")
-    const fill = yield* target.fill("After").pipe(Effect.result, Effect.forkChild)
+    const fill = yield* target.fill(options.deleting === undefined ? "After" : "").pipe(Effect.result, Effect.forkChild)
     yield* Deferred.await(pending)
     yield* page.close()
     if (framed) {
@@ -2913,6 +2915,18 @@ for (
 ) {
   it.effect(`settles a guarded fill whose page closes before disarm answers as ${expected} where ${name}`, () =>
     closingFill(options).pipe(
+      Effect.tap((result) => Effect.sync(() => assert.strictEqual(result, expected)))
+    ))
+}
+
+for (
+  const { protocol, expected } of [
+    { protocol: "cdp", expected: "Success" },
+    { protocol: "bidi", expected: "TargetGone" }
+  ] as const
+) {
+  it.effect(`settles a guarded Delete that no guard saw go in or blocked as ${expected} over ${protocol}`, () =>
+    closingFill({ deleting: protocol }).pipe(
       Effect.tap((result) => Effect.sync(() => assert.strictEqual(result, expected)))
     ))
 }
