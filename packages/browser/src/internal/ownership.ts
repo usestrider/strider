@@ -21,9 +21,10 @@
  * have owned it waits for that as it closes, so the connection doesn't end with the close unsent, but no longer than the
  * default budget after the later of the scope beginning to release and the creation's start; what the browser makes
  * after that can stay open. So a creation under way when the closing began ends its wait with the others, and one a
- * fiber of the scope starts while it closes gets a budget of its own. The waits hold up no release: each is handed on,
- * to the finalizer below, unless that has started, as when the scope's closing interrupts the creation, which then waits
- * there.
+ * fiber of the scope starts while it closes gets a budget of its own. The wait runs on the browser clock, default budget
+ * and logger in force where the creation was called, wherever the scope is closed. The waits hold up no release: each is
+ * handed on, to the finalizer below, unless that has started, as when the scope's closing interrupts the creation, which
+ * then waits there.
  *
  * A scope releases its pages and removes its contexts one after another, so a browser that answers nothing would cost
  * each its whole budget. Once one stops with its target still open for want of an answer, its budget out or its
@@ -89,7 +90,8 @@ export interface Ownership {
   /**
    * Has `scope` wait, as it closes, for the cleanup of a creation of a `what` that would have been its own, which began
    * at `started`: until the default budget has run out from then, or from when the scope began releasing if that is
-   * later. The wait holds up none of the scope's releases.
+   * later. The budget, its clock and the warnings' logger are those in force where this is called, not where `scope` is
+   * closed. The wait holds up none of the scope's releases.
    */
   readonly abandoned: (
     scope: Scope.Scope,
@@ -388,6 +390,8 @@ export const make = Effect.fnUntraced(function*() {
     ) {
       // Before this one's, so the wait for those handed on runs after it
       const shared = yield* sharedIn(scope)
+      // The finalizer runs with the closing fiber's context: the wait keeps the creator's clock, budget and logger
+      const context = yield* Effect.context<never>()
       // A scope of this wait's own, so that it leaves `scope` once there is nothing to wait for
       const waiting = yield* Scope.fork(scope)
       yield* Scope.addFinalizer(
@@ -404,7 +408,7 @@ export const make = Effect.fnUntraced(function*() {
           // Started now, so that it warns and gives up on time whenever it is waited for
           const apart = yield* Effect.forkDetach(wait, { startImmediately: true })
           shared.handedOn.push(Fiber.join(apart))
-        }).pipe(Operation.detached)
+        }).pipe(Operation.detached, Effect.provideContext(context))
       )
       yield* Fiber.await(cleanup).pipe(
         Effect.andThen(Scope.close(waiting, Exit.void)),
@@ -417,11 +421,13 @@ export const make = Effect.fnUntraced(function*() {
       const held = yield* Scope.fork(scope)
       // Done once the context's scope has closed, or its removal has given up
       const moved = yield* Deferred.make<void>()
+      // The finalizer runs with the closing fiber's context: the end the scope's waits share is the creator's to time
+      const context = yield* Effect.context<never>()
       // Added after the fork, so it runs before the fork's own finalizer, which then finds the scope closed
       const acquired = Scope.addFinalizerExit(
         scope,
         Effect.fnUntraced(function*(exit) {
-          yield* releasing(shared).pipe(Operation.detached)
+          yield* releasing(shared).pipe(Operation.detached, Effect.provideContext(context))
           // In a fiber of its own, which carries on with what follows the removal once its wait is handed on
           const closing = yield* Scope.close(held, exit).pipe(
             Effect.ensuring(Deferred.succeed(moved, undefined)),
