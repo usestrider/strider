@@ -39,7 +39,6 @@ import * as HostBridge from "./hostBridge.ts"
 import {
   type ContextEntry,
   contextOf,
-  type Intercepted,
   livePageOf,
   type PageEntry,
   placement,
@@ -180,57 +179,82 @@ const writeBootstrap = Effect.fnUntraced(function*(state: State, target: TargetE
 
 // One reconciliation at a time per target reads the registry and what the target has been sent, and writes the
 // difference. The permit covers the writes alone, so nothing waits on it for a page to answer
-const applyIntercepts = (state: State, target: TargetEntry, stage: Stage = sendImmediately(target)) =>
-  stage((send) =>
-    (target.interceptLock ??= Semaphore.makeUnsafe(1)).withPermits(1)(
-      // A command is recorded as it's written, with nothing between the two
-      Effect.uninterruptible(writeIntercepts(state, target, send))
+const applyIntercepts = Effect.fnUntraced(function*(
+  state: State,
+  target: TargetEntry,
+  stage: Stage = sendImmediately(target)
+) {
+  const reconcile = (write: (send: Sender) => Effect.Effect<void, Protocol.ProtocolError>) =>
+    stage((send) =>
+      (target.interceptLock ??= Semaphore.makeUnsafe(1)).withPermits(1)(
+        // A command is recorded as it's written, with nothing between the two
+        Effect.uninterruptible(write(send))
+      )
     )
-  )
+  const removal = {}
+  yield* reconcile((send) => writeIntercepts(state, target, send, removal))
+  // Disabling makes WebKit continue the requests it has paused and forget them, so it's decided once the removals are
+  // answered, when every request paused before them has been counted. Only the last to remove a pattern decides: the
+  // others' replies say nothing of its removal
+  if (target.lastRemoval !== removal) return
+  yield* reconcile((send) => disableUnused(state, target, send, removal))
+})
 
-const writeIntercepts = Effect.fnUntraced(
-  function*(state: State, target: TargetEntry, send: Sender) {
-    const intercepts = state.registry.intercepts(placement(target.page))
-    const key = (entry: Intercepted) => `${entry.stage} ${entry.url}`
-    const wanted = new Map(
-      [
-        ...intercepts.request.map((glob) => ({ url: Declarations.globSource(glob), stage: "request" as const })),
-        ...intercepts.response.map((glob) => ({ url: Declarations.globSource(glob), stage: "response" as const }))
-      ].map((entry) => [key(entry), entry])
+const wantedIntercepts = (state: State, target: TargetEntry) => {
+  const intercepts = state.registry.intercepts(placement(target.page))
+  return new Map(
+    [
+      ...intercepts.request.map((glob) => ({ url: Declarations.globSource(glob), stage: "request" as const })),
+      ...intercepts.response.map((glob) => ({ url: Declarations.globSource(glob), stage: "response" as const }))
+    ].map((entry) => [`${entry.stage} ${entry.url}`, entry])
+  )
+}
+
+const writeIntercepts = Effect.fnUntraced(function*(
+  state: State,
+  target: TargetEntry,
+  send: Sender,
+  removal: object
+) {
+  const wanted = wantedIntercepts(state, target)
+  const sent = target.intercepts
+  if (sent.size === wanted.size && [...wanted.keys()].every((each) => sent.has(each))) return
+  for (const [each, entry] of sent) {
+    if (wanted.has(each)) continue
+    yield* send(
+      Network.removeInterception({ url: entry.url, stage: entry.stage, isRegex: true }),
+      () => sent.set(each, entry)
     )
-    const sent = target.intercepts
-    if (sent.size === wanted.size && [...wanted.keys()].every((each) => sent.has(each))) return
-    for (const [each, entry] of sent) {
-      if (wanted.has(each)) continue
-      yield* send(
-        Network.removeInterception({ url: entry.url, stage: entry.stage, isRegex: true }),
-        () => sent.set(each, entry)
-      )
-      sent.delete(each)
-    }
-    if (wanted.size > 0 && !target.interceptionEnabled) {
-      yield* send(Network.setInterceptionEnabled({ enabled: true }), () => {
-        target.interceptionEnabled = false
-      })
-      target.interceptionEnabled = true
-    }
-    for (const [each, entry] of wanted) {
-      if (sent.has(each)) continue
-      yield* send(
-        Network.addInterception({ url: entry.url, stage: entry.stage, isRegex: true }),
-        () => sent.delete(each)
-      )
-      sent.set(each, entry)
-    }
-    // Never disabled while a request is paused: its decision would have nowhere to go
-    if (wanted.size === 0 && target.interceptionEnabled && (state.pausedRequests.get(target) ?? 0) === 0) {
-      yield* send(Network.setInterceptionEnabled({ enabled: false }), () => {
-        target.interceptionEnabled = true
-      })
-      target.interceptionEnabled = false
-    }
+    sent.delete(each)
+    target.lastRemoval = removal
   }
-)
+  if (wanted.size > 0 && !target.interceptionEnabled) {
+    yield* send(Network.setInterceptionEnabled({ enabled: true }), () => {
+      target.interceptionEnabled = false
+    })
+    target.interceptionEnabled = true
+  }
+  for (const [each, entry] of wanted) {
+    if (sent.has(each)) continue
+    yield* send(
+      Network.addInterception({ url: entry.url, stage: entry.stage, isRegex: true }),
+      () => sent.delete(each)
+    )
+    sent.set(each, entry)
+  }
+})
+
+/** Stops a target intercepting, if it has no pattern left, none is wanted, and no request is paused. */
+const disableUnused = Effect.fnUntraced(function*(state: State, target: TargetEntry, send: Sender, removal: object) {
+  if (
+    target.lastRemoval !== removal || !target.interceptionEnabled || target.intercepts.size > 0 ||
+    wantedIntercepts(state, target).size > 0 || (state.pausedRequests.get(target) ?? 0) > 0
+  ) return
+  yield* send(Network.setInterceptionEnabled({ enabled: false }), () => {
+    target.interceptionEnabled = true
+  })
+  target.interceptionEnabled = false
+})
 
 export const configureTarget = Effect.fnUntraced(function*(
   state: State,

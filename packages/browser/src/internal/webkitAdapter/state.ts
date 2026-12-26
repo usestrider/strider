@@ -157,6 +157,8 @@ export interface TargetEntry {
   bootstrapLock?: Semaphore.Semaphore | undefined
   /** Held from comparing the intercepts wanted with those sent through writing the difference. */
   interceptLock?: Semaphore.Semaphore | undefined
+  /** Identifies the reconciliation that wrote the last removal of a pattern. */
+  lastRemoval?: object | undefined
   /** Monotonic generation invalidating in-flight `Page.getResourceTree` discovery runs. */
   discoveryGeneration: number
   /** Active per-target frame discovery holding events until unknown frames resolve. */
