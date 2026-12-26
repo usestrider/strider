@@ -2831,6 +2831,32 @@ export const engine = (backend: Backend) =>
             assert.deepStrictEqual(outcomes, ["Ready", "Ready", "Ready", "Ready", "Ready", "Ready"])
           }), timeout)
 
+        it.effect("keeps a fractional end offset that exposes a point in a skewed box", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(
+              backend,
+              `<div style="position:fixed;left:calc(100vw - 1px);top:100px;width:402px;height:200px;overflow:clip">
+                <div id="box" style="height:30px;width:100.375px;zoom:4;overflow:hidden;transform-origin:0 0;transform:skewY(10deg)">
+                  <div id="go" style="height:60px;width:102.625px"></div>
+                </div>
+              </div>`
+            )
+            // Only the first viewport pixel of the box is visible, and the skew makes a horizontal scroll move the
+            // point down too
+            const request = point(0)
+            const outcomes: Array<string> = []
+            for (const x of [8.5, 9, 9.25, 9.5]) {
+              yield* call(`() => { document.getElementById("box").scrollLeft = 0 }`, [])
+              const response = yield* send({
+                ...request,
+                checks: { ...request.checks, receivesPointer: false },
+                action: { _tag: "Point", position: { x, y: 20 }, guard: false }
+              })
+              outcomes.push(response._tag === "NotReady" ? response.reason._tag : response._tag)
+            }
+            assert.deepStrictEqual(outcomes, ["Ready", "Ready", "Ready", "Ready"])
+          }), timeout)
+
         it.effect("scrolls an explicit point inside a body with layout containment", () =>
           Effect.gen(function*() {
             const { call, send } = yield* open(

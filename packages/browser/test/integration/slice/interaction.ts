@@ -2120,6 +2120,22 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
       )
 
       it.effect(
+        "scrolls an explicit position into the part of a quarter-turned scrollport in view",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            // Only a strip along the top of the turned box is on screen, so the middle of its scrollport isn't
+            const { url } = yield* fixture(() =>
+              `<!doctype html><style>body{margin:0;overflow:hidden}</style><div style="position:fixed;left:-200px;top:calc(100vh + 350px);width:1200px;height:200px;overflow:auto;transform:rotate(90deg)"><button id="go" style="display:block;width:6000px;height:6000px;border:0;padding:0">Go</button></div><output id="out"></output>${recordsClick}`
+            )
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.locator("#go").click({ position: { x: 3000, y: 3000 } }).pipe(Deadline.within("1 second"))
+            assert.strictEqual(JSON.parse(yield* page.locator("#out").readText).target, "go")
+          })),
+        timeout
+      )
+
+      it.effect(
         "leaves a scroller at its end there when the page brings an explicit position into view",
         () =>
           Effect.scoped(Effect.gen(function*() {
