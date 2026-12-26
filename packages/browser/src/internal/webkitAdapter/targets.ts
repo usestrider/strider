@@ -298,6 +298,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         page.main.frameId = target.mainFrameId
         state.frames.set(target.mainFrameId, page.main)
       }
+      // Its snapshot applied while it was provisional, and the target it replaces may have ended before its own did
+      if (target.applied !== undefined) settleReady(state, page, target.applied.failure)
     })
     // A target announces the workers its documents start, and a worker the workers it starts
     .on(Worker.workerCreated, (params, { state, session: on, target, worker: starter }) => {
@@ -407,6 +409,48 @@ const installTree = (state: State, target: TargetEntry, tree: Page.FrameResource
   visit(tree, page.main)
 }
 
+/**
+ * Reports a page ready, or its initialization failed, from the snapshot of its current target, once. A process swap
+ * can end a page's first target before its snapshot applies, and then the target that replaced it does this.
+ */
+const settleReady = (state: State, page: PageEntry, failure: NonNullable<TargetEntry["applied"]>["failure"]) => {
+  if (Deferred.isDoneUnsafe(page.ready)) return
+  if (failure._tag === "Some") {
+    state.buffer.emit({ _tag: "PageInitializationFailed", page: page.id, description: failure.value.message })
+    Deferred.doneUnsafe(
+      page.ready,
+      Effect.fail(failure.value._tag === "AdapterError" ? failure.value : Kit.protocolError(failure.value))
+    )
+    return
+  }
+  // Operations on a popup with a declared viewport or emulated focus wait for its window setup.
+  const pairing = page.popup && (focusEmulated(state, page) || viewportEmulated(state, page))
+  if (pairing) page.initialization = Deferred.makeUnsafe<void>()
+  state.buffer.emit({ _tag: "PageReady", page: page.id })
+  Deferred.doneUnsafe(page.ready, Effect.void)
+  if (pairing) {
+    startSetup(
+      state,
+      page,
+      pageHandleOf(state, page).pipe(
+        Effect.onExit((exit) =>
+          Effect.sync(() =>
+            settleInitialization(
+              page,
+              Exit.isSuccess(exit)
+                ? undefined
+                : Option.getOrElse(
+                  Cause.findErrorOption(exit.cause),
+                  () => Kit.gone({ _tag: "Page", id: page.id }, page.closing ?? new L1Target.Vanished({}))
+                )
+            )
+          )
+        )
+      )
+    )
+  }
+}
+
 /** Takes the target snapshot and enables its domains without waiting between command writes. */
 export const snapshot = Effect.fnUntraced(function*(
   state: State,
@@ -482,42 +526,9 @@ export const snapshot = Effect.fnUntraced(function*(
           state.buffer.emit({ _tag: "DocumentReadiness", document: adopted.id, readiness: "complete" })
         }
       }
-      if (first) {
-        if (failure._tag === "Some") {
-          state.buffer.emit({ _tag: "PageInitializationFailed", page: page.id, description: failure.value.message })
-          Deferred.doneUnsafe(
-            page.ready,
-            Effect.fail(failure.value._tag === "AdapterError" ? failure.value : Kit.protocolError(failure.value))
-          )
-        } else {
-          // Operations on a popup with a declared viewport or emulated focus wait for its window setup.
-          const pairing = page.popup && (focusEmulated(state, page) || viewportEmulated(state, page))
-          if (pairing) page.initialization = Deferred.makeUnsafe<void>()
-          state.buffer.emit({ _tag: "PageReady", page: page.id })
-          Deferred.doneUnsafe(page.ready, Effect.void)
-          if (pairing) {
-            startSetup(
-              state,
-              page,
-              pageHandleOf(state, page).pipe(
-                Effect.onExit((exit) =>
-                  Effect.sync(() =>
-                    settleInitialization(
-                      page,
-                      Exit.isSuccess(exit)
-                        ? undefined
-                        : Option.getOrElse(
-                          Cause.findErrorOption(exit.cause),
-                          () => Kit.gone({ _tag: "Page", id: page.id }, page.closing ?? new L1Target.Vanished({}))
-                        )
-                    )
-                  )
-                )
-              )
-            )
-          }
-        }
-      }
+      target.applied = { failure }
+      // A provisional target settles the page only once it commits; the first target may be reported as one
+      if (first || !target.provisional) settleReady(state, page, failure)
       return state.buffer.flush
     })
   } satisfies ProtocolClient.Synced

@@ -146,6 +146,8 @@ export interface TargetEntry {
   readonly page: PageEntry
   /** Whether this target is still a provisional swap target that has not committed. */
   provisional: boolean
+  /** Set once a snapshot of the target has applied, with what failed in it. */
+  applied?: { readonly failure: Option.Option<Protocol.ProtocolError | Adapter.AdapterError> } | undefined
   /** A cancelled main-frame document load parked here across a response-time process swap. */
   transferred?: TransferredLoad | undefined
   /** The main frame's key in this target's process (`frameKey`). */

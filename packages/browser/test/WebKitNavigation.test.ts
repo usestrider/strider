@@ -688,6 +688,23 @@ describe("WebKit provisional target load transfer", () => {
       }))
   }
 
+  it.effect("readies an attached page whose replacement target's snapshot applies only after the swap", () =>
+    Effect.gen(function*() {
+      const firstTree = yield* Deferred.make<Effect.Effect<void>>()
+      const f = yield* makeCoopFixture({ firstTree, holdTreeFor: new Set(["t2"]) })
+      yield* Deferred.await(firstTree)
+      yield* f.createProvisional("t2", false)
+      yield* Deferred.await(f.treeStarted.get("t2")!)
+      yield* f.commitProvisional("t1", "t2")
+      yield* f.destroyTarget("t1")
+      yield* f.drain
+      const ready = () => f.seen.filter((fact) => fact._tag === "PageReady").map((fact) => fact.page)
+      assert.deepStrictEqual(ready(), [])
+      yield* Deferred.succeed(f.heldTrees.get("t2")!, undefined)
+      yield* f.until("PageReady")
+      assert.deepStrictEqual(ready(), [f.pageId])
+    }))
+
   it.effect("transfers a direct COOP document load to the provisional target and reads its body there", () =>
     Effect.gen(function*() {
       const coopUrl = "http://localhost/coop"
