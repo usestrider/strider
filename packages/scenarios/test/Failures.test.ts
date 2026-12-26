@@ -1,4 +1,5 @@
 import * as NodeServices from "@effect/platform-node/NodeServices"
+import * as Cause from "effect/Cause"
 import * as Data from "effect/Data"
 import * as Effect from "effect/Effect"
 import * as FileSystem from "effect/FileSystem"
@@ -50,6 +51,20 @@ describe("a failed attempt's files", () => {
     expect(error).toContain("ReplayFailed")
     expect(error).toContain("https://report.test/api/report")
     expect(logged).toEqual([])
+  })
+
+  it("keeps the fields of both failures when a program fails in parallel", async () => {
+    const kept = path.join(directory, "parallel-tests-1")
+    const urls = ["https://report.test/first", "https://report.test/second"] as const
+    const cause = Cause.combine(
+      Cause.fail(new ReplayFailed({ url: urls[0] })),
+      Cause.fail(new ReplayFailed({ url: urls[1] }))
+    )
+
+    await expect(run(program(Effect.failCause(cause)), kept)).rejects.toBeDefined()
+
+    const error = fs.readFileSync(path.join(kept, "error.txt"), "utf8")
+    for (const url of urls) expect(error).toContain(url)
   })
 
   it("keeps nothing of a program that passes", async () => {
