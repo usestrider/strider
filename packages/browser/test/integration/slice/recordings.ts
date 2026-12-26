@@ -1837,8 +1837,16 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
               const omitting = yield* Trace.record(page, { network: true })
               const including = yield* Trace.record(page, { network: true, includeScriptBodies: true })
               const har = yield* Har.record(page, { content: "embed", url: /\/script\?/ })
+              // The responses' bodies, read once their hops have finished: the exports then have them
+              const loadedResponse = yield* NetworkResponse.next(page, { url: loaded, body: (message) => message.text })
+              const fetchedResponse = yield* NetworkResponse.next(page, {
+                url: fetched,
+                body: (message) => message.text
+              })
               yield* page.goto(url, { waitUntil: "load" })
               yield* page.evaluateInMainWorld(() => (window as unknown as { fetched: Promise<string> }).fetched)
+              yield* loadedResponse
+              yield* fetchedResponse
               yield* har.entries.waitFor((count) => count === 2)
               yield* omitting.exportTrace(path.join(out, "omitting.zip"))
               yield* including.exportTrace(path.join(out, "including.zip"))
