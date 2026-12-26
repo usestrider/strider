@@ -958,6 +958,58 @@ describe("ProtocolClient", () => {
       }))
   }
 
+  it.effect("ends an announced child in order when its parent's overlapping syncs lose integrity during replay", () =>
+    Effect.gen(function*() {
+      const browser = yield* makeBrowser
+      const snapshot = yield* Deferred.make<void>()
+      const recovering = yield* Deferred.make<void>()
+      const order: Array<string> = []
+      const made = makeFold({
+        sync: (session) => {
+          if (session.key === "P") return Deferred.await(snapshot).pipe(Effect.as({ through: 0, apply: Effect.void }))
+          order.push("attach")
+          return Effect.succeed({ through: 0, apply: Effect.void })
+        },
+        resync: () => Deferred.succeed(recovering, undefined).pipe(Effect.andThen(Effect.never)),
+        ended: (session) =>
+          Effect.sync(() => {
+            if (session.key !== undefined) order.push(`end ${session.key}`)
+          }),
+        apply: ({ timestamp }) => Effect.sync(() => void order.push(`load ${timestamp}`))
+      })
+      let control!: ProtocolClient.FoldControl
+      const client = yield* ProtocolClient.make(browser.transport, CdpWire.wire, {
+        fold: (value) => made.fold(control = value)
+      })
+      const parent = yield* attach(browser, client, "P")
+      control.sync(parent, Effect.never)
+      yield* browser.receive({
+        sessionId: "P",
+        method: "Target.attachedToTarget",
+        params: {
+          sessionId: "S1",
+          targetInfo: { targetId: "T-S1", type: "worker", title: "", url: "", attached: true },
+          waitingForDebugger: false
+        }
+      })
+      yield* browser.receive({ sessionId: "P", method: "Page.loadEventFired", params: { timestamp: 1 } })
+      yield* browser.receive({ sessionId: "P", method: "Page.loadEventFired", params: { timestamp: "bad" } })
+      yield* browser.delivered
+      yield* Deferred.succeed(snapshot, undefined)
+      yield* Deferred.await(recovering)
+      // The other snapshot still needs the attach in the replay buffer, but the fold already knows the child.
+      assert.deepStrictEqual(order, ["attach", "load 1"])
+      yield* browser.receive({
+        sessionId: "P",
+        method: "Target.detachedFromTarget",
+        params: { sessionId: "S1", targetId: "T-S1" }
+      })
+      yield* browser.receive({ method: "Page.loadEventFired", params: { timestamp: 2 } })
+      yield* browser.receive({ method: "Target.detachedFromTarget", params: { sessionId: "P", targetId: "T-P" } })
+      yield* parent.ended
+      assert.deepStrictEqual(order, ["attach", "load 1", "end S1", "load 2", "end P"])
+    }))
+
   it.effect("folds a child's end before its parent's when a grandparent's held events hold both attaches", () =>
     Effect.gen(function*() {
       const browser = yield* makeBrowser
