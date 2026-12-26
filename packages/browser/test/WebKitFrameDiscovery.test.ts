@@ -129,6 +129,8 @@ const makeHarness = Effect.fnUntraced(function*(options: {
   readonly popupFirst?: boolean | undefined
   /** Automation returns a handle while the inspector has yet to report the page. */
   readonly holdProxy?: boolean | undefined
+  /** Never answer the wait for the new window's first load, with `newPage`'s deadline 20 s. */
+  readonly holdFirstLoad?: boolean | undefined
   /** Leave the provisional target's Page.enable unanswered. */
   readonly stallProvisional?: boolean | undefined
   /** A launched browser whose Automation session makes the first page, in place of an attached one's. */
@@ -283,6 +285,8 @@ const makeHarness = Effect.fnUntraced(function*(options: {
   })
   const closed = yield* Deferred.make<void>()
   const created = yield* Deferred.make<Exit.Exit<unknown, unknown>>()
+  const firstLoad = yield* Deferred.make<void>()
+  let creating: Fiber.Fiber<unknown> | undefined
   const process = {
     browserName: "MiniBrowser",
     browserVersion: "1.0",
@@ -304,7 +308,9 @@ const makeHarness = Effect.fnUntraced(function*(options: {
           : command.method === "Automation.evaluateJavaScriptFunction"
           ? Effect.succeed({ result: "true" })
           : command.method === "Automation.waitForNavigationToComplete"
-          ? Effect.succeed({})
+          ? options.holdFirstLoad
+            ? Deferred.succeed(firstLoad, undefined).pipe(Effect.andThen(Effect.never))
+            : Effect.succeed({})
           : Effect.succeed({})
     }
   }
@@ -317,10 +323,14 @@ const makeHarness = Effect.fnUntraced(function*(options: {
   })
 
   if (options.launched === true) {
-    yield* BoundedAdapter.make(connection).createPage(connection.defaultContext).pipe(
+    creating = yield* BoundedAdapter.make(connection).createPage(connection.defaultContext).pipe(
       Operation.named("UserContext.newPage"),
       Deadline.within(
-        !options.holdProxy && options.unanswered === undefined ? "5 seconds" : options.deadline ?? "300 millis"
+        options.holdFirstLoad
+          ? "20 seconds"
+          : !options.holdProxy && options.unanswered === undefined
+          ? "5 seconds"
+          : options.deadline ?? "300 millis"
       ),
       Effect.exit,
       Effect.flatMap((exit) => Deferred.succeed(created, exit)),
@@ -330,7 +340,7 @@ const makeHarness = Effect.fnUntraced(function*(options: {
     yield* report
   }
   let ready: Extract<Adapter.Fact, { _tag: "PageReady" }> | undefined
-  while (!options.holdProxy && !options.popupFirst && ready === undefined && options.unanswered === undefined) {
+  while (!options.holdProxy && !options.popupFirst && !options.holdFirstLoad && ready === undefined && options.unanswered === undefined) {
     const next = yield* Queue.take(facts).pipe(BrowserClock.timeoutOn(BrowserClock.live, 2000))
     assert(Option.isSome(next), "the new page was never ready")
     const fact = next.value
@@ -346,6 +356,8 @@ const makeHarness = Effect.fnUntraced(function*(options: {
     connection,
     pageId: ready?.page as Extract<Adapter.Fact, { _tag: "PageReady" }>["page"],
     closed,
+    creating,
+    firstLoad,
     report,
     resumed,
     created,
@@ -369,6 +381,15 @@ describe("A new stock WebKit page's setup", () => {
       assert(Option.isSome(error) && Deadline.isTimeout(error.value), "newPage didn't time out")
       const closed = yield* Deferred.await(h.closed).pipe(BrowserClock.timeoutOn(BrowserClock.live, 1000))
       assert(Option.isSome(closed), "Automation never received the close for the window it created")
+    }).pipe(Effect.scoped))
+
+  it.live("closes the window at once when newPage is interrupted during the window's first load", () =>
+    Effect.gen(function*() {
+      const h = yield* makeHarness({ launched: true, holdFirstLoad: true })
+      yield* Deferred.await(h.firstLoad)
+      yield* Fiber.interrupt(h.creating!)
+      const closed = yield* Deferred.await(h.closed).pipe(BrowserClock.timeoutOn(BrowserClock.live, 1000))
+      assert(Option.isSome(closed), "the window was still open 1 s after newPage was interrupted")
     }).pipe(Effect.scoped))
 
   it.live("keeps looking for the requested window when a popup closes before its announcement", () =>
