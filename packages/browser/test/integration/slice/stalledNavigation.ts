@@ -612,7 +612,11 @@ export const stalledNavigation = <E>(name: string, backend: Layer.Layer<Browser.
               Effect.succeed(1)).pipe(Scope.provide(closing))
             yield* page.routeWebSocket(
               "ws://example.invalid/socket",
-              (connection) => connection.open({ fromPage: (message, reply) => reply.send(message) }),
+              (connection) =>
+                connection.open({
+                  fromPage: (message, reply) =>
+                    reply.send(message)
+                }),
               { implementation: "script" }
             ).pipe(Scope.provide(closing))
             yield* page.goto(served.fixture("<p>start</p>"), { waitUntil: "load" })
