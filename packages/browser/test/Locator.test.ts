@@ -4,6 +4,7 @@ import {
   Browser,
   Deadline,
   FileInput,
+  type FilePath,
   Locator,
   type Page,
   type PageNavigation,
@@ -2381,7 +2382,7 @@ describe("a call inside an action's attempt that is unanswered at the deadline",
    * gives the action's `Timeout`. A lookup finds an element unless answered otherwise, and an engine round finds it
    * ready.
    */
-  const timedOut = <E>(
+  const timedOut = Effect.fnUntraced(function*<E>(
     options: {
       readonly answer: (call: Call) => Adapter.RemoteResult | "hold" | undefined
       readonly textInsertion?: Adapter.AdapterConnection["textInsertion"]
@@ -2389,100 +2390,99 @@ describe("a call inside an action's attempt that is unanswered at the deadline",
       readonly sleeps?: boolean
     },
     action: (page: Page.Page) => Effect.Effect<unknown, E>
-  ) =>
-    Effect.gen(function*() {
-      const clock = BrowserClock.fromClock(yield* Effect.service(Clock.Clock))
-      const held = yield* Deferred.make<void>()
-      const looked = yield* Deferred.make<void>()
-      const counts = new Map<string, number>()
-      let emit!: (fact: Adapter.Fact) => Effect.Effect<void>
-      const layer = BrowserImpl.layer((sink) =>
-        Fake.connect([], {
-          info: new Browser.Info(Fake.info),
-          capabilities: new Browser.CapabilitySet({
-            entries: Fake.capabilities.map((entry) =>
-              entry.name === "input.native" || entry.name === "input.dragAndDrop"
-                ? { ...entry, status: "supported" as const, limitations: [] }
-                : entry
-            )
-          })
-        })(sink).pipe(Effect.map((adapter): Adapter.AdapterConnection => (emit = sink, {
-          ...adapter,
-          ...(options.textInsertion === undefined ? {} : { textInsertion: options.textInsertion }),
-          dispatchInput: () => Effect.void,
-          contentFrame: () => Effect.succeedSome(Target.NavigableId.make("child")),
-          realm: (document) => Effect.succeed(Target.RealmId.make(document)),
-          evaluate: Effect.fnUntraced(function*(realm, call) {
-            if (call.functionDeclaration === Engine.install) {
-              return { _tag: "Value", value: { type: "string", value: "installed" } } as const
-            }
-            const argument = call.arguments[0]
-            const text = argument?._tag === "Value" && argument.value.type === "string" ? argument.value.value : ""
-            const op: Call["op"] = call.functionDeclaration === Engine.run
-              ? (JSON.parse(text) as Engine.Request).op
-              : call.functionDeclaration === Engine.element
-              ? "element"
-              : "function"
-            const nth = counts.get(op) ?? 0
-            counts.set(op, nth + 1)
-            const answered = options.answer({ op, nth, text })
-            if (answered === "hold") {
-              yield* Deferred.succeed(held, undefined)
-              return yield* Effect.never
-            }
-            if (op === "element") yield* Deferred.succeed(looked, undefined)
-            if (answered !== undefined) return answered
-            if (op === "element") {
-              const node = { type: "node", node: { document: realm as string as Target.DocumentId, binding: "found" } }
-              // A lookup that identifies an iframe answers with its identity and visibility beside the node
-              return {
-                _tag: "Value",
-                value: text.includes("iframe")
-                  ? {
-                    type: "array",
-                    value: [node, { type: "string", value: "identity" }, { type: "string", value: "visible" }]
-                  }
-                  : node
-              } as Adapter.RemoteResult
-            }
-            if (op === "disarm") return string({ _tag: "Guarded", blocked: null, decided: false })
-            if (op === "fillGuard" || op === "fillDisarm" || op === "fillWatch") return guarded
-            if (op === "act") return ready()
-            return { _tag: "Value", value: { type: "undefined" } } as const
-          })
-        })))
-      )
-      return yield* Effect.scoped(Effect.gen(function*() {
-        const page = yield* Browser.newPage()
-        const child = Target.NavigableId.make("child")
-        yield* emit({ _tag: "FrameAdded", frame: child, parent: page.id, page: page.id })
-        yield* emit({
-          _tag: "DocumentCommitted",
-          navigable: child,
-          document: Target.DocumentId.make("child-document"),
-          url: "https://example.com/child" as Url.Url,
-          origin: "https://example.com",
-          name: Option.none(),
-          createdBy: { _tag: "Navigation", navigation: "child-navigation" as PageNavigation.Id },
-          replaced: Option.none(),
-          evidence: "test"
+  ) {
+    const clock = BrowserClock.fromClock(yield* Effect.service(Clock.Clock))
+    const held = yield* Deferred.make<void>()
+    const looked = yield* Deferred.make<void>()
+    const counts = new Map<string, number>()
+    let emit!: (fact: Adapter.Fact) => Effect.Effect<void>
+    const layer = BrowserImpl.layer((sink) =>
+      Fake.connect([], {
+        info: new Browser.Info(Fake.info),
+        capabilities: new Browser.CapabilitySet({
+          entries: Fake.capabilities.map((entry) =>
+            entry.name === "input.native" || entry.name === "input.dragAndDrop"
+              ? { ...entry, status: "supported" as const, limitations: [] }
+              : entry
+          )
         })
-        const pending = yield* action(page).pipe(
-          Deadline.within("300 millis"),
-          Effect.flip,
-          Effect.forkChild
-        )
-        if (options.sleeps === true) {
-          yield* Deferred.await(looked)
-          yield* TestClock.adjust("50 millis")
-        }
-        yield* Deferred.await(held)
-        yield* TestClock.adjust("300 millis")
-        const error = yield* Fiber.join(pending)
-        assert(Deadline.isTimeout(error), String(error))
-        return error
-      })).pipe(Effect.provide(layer), Effect.provideService(BrowserClock.CurrentClock, clock))
-    }).pipe(Effect.scoped)
+      })(sink).pipe(Effect.map((adapter): Adapter.AdapterConnection => (emit = sink, {
+        ...adapter,
+        ...(options.textInsertion === undefined ? {} : { textInsertion: options.textInsertion }),
+        dispatchInput: () => Effect.void,
+        contentFrame: () => Effect.succeedSome(Target.NavigableId.make("child")),
+        realm: (document) => Effect.succeed(Target.RealmId.make(document)),
+        evaluate: Effect.fnUntraced(function*(realm, call) {
+          if (call.functionDeclaration === Engine.install) {
+            return { _tag: "Value", value: { type: "string", value: "installed" } } as const
+          }
+          const argument = call.arguments[0]
+          const text = argument?._tag === "Value" && argument.value.type === "string" ? argument.value.value : ""
+          const op: Call["op"] = call.functionDeclaration === Engine.run
+            ? (JSON.parse(text) as Engine.Request).op
+            : call.functionDeclaration === Engine.element
+            ? "element"
+            : "function"
+          const nth = counts.get(op) ?? 0
+          counts.set(op, nth + 1)
+          const answered = options.answer({ op, nth, text })
+          if (answered === "hold") {
+            yield* Deferred.succeed(held, undefined)
+            return yield* Effect.never
+          }
+          if (op === "element") yield* Deferred.succeed(looked, undefined)
+          if (answered !== undefined) return answered
+          if (op === "element") {
+            const node = { type: "node", node: { document: realm as string as Target.DocumentId, binding: "found" } }
+            // A lookup that identifies an iframe answers with its identity and visibility beside the node
+            return {
+              _tag: "Value",
+              value: text.includes("iframe")
+                ? {
+                  type: "array",
+                  value: [node, { type: "string", value: "identity" }, { type: "string", value: "visible" }]
+                }
+                : node
+            } as Adapter.RemoteResult
+          }
+          if (op === "disarm") return string({ _tag: "Guarded", blocked: null, decided: false })
+          if (op === "fillGuard" || op === "fillDisarm" || op === "fillWatch") return guarded
+          if (op === "act") return ready()
+          return { _tag: "Value", value: { type: "undefined" } } as const
+        })
+      })))
+    )
+    return yield* Effect.scoped(Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const child = Target.NavigableId.make("child")
+      yield* emit({ _tag: "FrameAdded", frame: child, parent: page.id, page: page.id })
+      yield* emit({
+        _tag: "DocumentCommitted",
+        navigable: child,
+        document: Target.DocumentId.make("child-document"),
+        url: "https://example.com/child" as Url.Url,
+        origin: "https://example.com",
+        name: Option.none(),
+        createdBy: { _tag: "Navigation", navigation: "child-navigation" as PageNavigation.Id },
+        replaced: Option.none(),
+        evidence: "test"
+      })
+      const pending = yield* action(page).pipe(
+        Deadline.within("300 millis"),
+        Effect.flip,
+        Effect.forkChild
+      )
+      if (options.sleeps === true) {
+        yield* Deferred.await(looked)
+        yield* TestClock.adjust("50 millis")
+      }
+      yield* Deferred.await(held)
+      yield* TestClock.adjust("300 millis")
+      const error = yield* Fiber.join(pending)
+      assert(Deadline.isTimeout(error), String(error))
+      return error
+    })).pipe(Effect.provide(layer), Effect.provideService(BrowserClock.CurrentClock, clock))
+  }, Effect.scoped)
 
   /** The action's first check finds the element outside the viewport, and the next finds it ready. */
   const seen = (
@@ -2493,19 +2493,18 @@ describe("a call inside an action's attempt that is unanswered at the deadline",
   const dragTo = (page: Page.Page) => page.locator("#source").dragTo(page.locator("#off"))
   const syntheticDragTo = (page: Page.Page) =>
     page.locator("#source").dragTo(page.locator("#off"), { html: "synthetic" })
-  const bytes = FileInput.bytes("a.txt", new Uint8Array([1]))
+  const bytes = FileInput.bytes("a.txt", "text/plain", new Uint8Array([1]))
 
-  const expectHint = <E>(
+  const expectHint = Effect.fnUntraced(function*<E>(
     hint: string,
     dispatch: "NotSent" | "MayHaveBeenSent" | "Acknowledged",
     options: Parameters<typeof timedOut>[0],
     action: (page: Page.Page) => Effect.Effect<unknown, E>
-  ) =>
-    Effect.gen(function*() {
-      const error = yield* timedOut(options, action)
-      assert.strictEqual(error.diagnostics.dispatch._tag, dispatch)
-      assert.deepStrictEqual(error.hint, Option.some(hint))
-    })
+  ) {
+    const error = yield* timedOut(options, action)
+    assert.strictEqual(error.diagnostics.dispatch._tag, dispatch)
+    assert.deepStrictEqual(error.hint, Option.some(hint))
+  })
 
   it.effect("a drag whose target check is unanswered says what the target's earlier check saw", () => {
     let rounds = 0
@@ -2521,7 +2520,18 @@ describe("a call inside an action's attempt that is unanswered at the deadline",
     let rounds = 0
     return expectHint(outside, "NotSent", {
       answer: (call) => {
-        if (call.op === "frame") return "hold"
+        // Routing to the target asks its iframe too: the translation is what follows the round that found it ready
+        if (call.op === "frame") {
+          return rounds === 2 ? "hold" : string({
+            _tag: "Frame",
+            held: true,
+            scrolled: false,
+            covered: null,
+            scroll: { x: 0, y: 0 },
+            origin: { x: 0, y: 0 },
+            viewport: { left: 0, top: 0, right: 100, bottom: 100 }
+          })
+        }
         if (call.op !== "act" || !call.text.includes("#off")) return undefined
         return rounds++ === 0 ? notReady : ready()
       }
@@ -2553,7 +2563,10 @@ describe("a call inside an action's attempt that is unanswered at the deadline",
         answer: (call) => call.op === "function" ? "hold" : seen(call)
       },
       (page) =>
-        page.locator("#file").setInputFiles([FileInput.remote("/files/a.txt"), FileInput.remote("/files/b.txt")])
+        page.locator("#file").setInputFiles([
+          FileInput.remote("/files/a.txt" as FilePath.Remote),
+          FileInput.remote("/files/b.txt" as FilePath.Remote)
+        ])
     ))
 
   it.effect("a drop whose files are still being sent says what the checks saw", () =>
