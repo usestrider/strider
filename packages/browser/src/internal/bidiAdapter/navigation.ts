@@ -25,6 +25,7 @@ import {
   type CacheHold,
   type DocumentEntry,
   type Event,
+  type HeldCommand,
   navigableById,
   type NavigableEntry,
   navigableOf,
@@ -37,6 +38,7 @@ import {
   cancelRestoration,
   commit,
   endCacheHold,
+  endHeld,
   endNavigation,
   reclaimPendingSandboxes,
   regainWindow,
@@ -254,7 +256,8 @@ const waitingIds = (navigable: NavigableEntry): ReadonlySet<PageNavigation.Id> =
  */
 const waitingCommands = (navigable: NavigableEntry): ReadonlyArray<PageNavigation.Id> => {
   const waiting = waitingIds(navigable)
-  return navigable.sentCommands.filter((id) => waiting.has(id))
+  // One whose request is already out replaces nothing: it was sent before the navigation it would replace
+  return navigable.sentCommands.filter((id) => waiting.has(id) && !navigable.heldCommands.has(id))
 }
 
 /** Records a navigate command as sent, dropping those that neither await a reply nor wait for a start. */
@@ -327,6 +330,15 @@ const askReplaced = (
   navigation: NavigationEntry,
   interrupted: NonNullable<NavigationEntry["interrupted"]>
 ) =>
+  askPage(state, navigable).pipe(
+    Effect.andThen(state.buffer.run(() => {
+      if (navigable.removed || navigation.interrupted !== interrupted || interrupted.by !== undefined) return
+      endInterrupted(state, navigation, "bidi:browsingContext.navigationFailed")
+    }))
+  )
+
+/** Waits for the page to answer an evaluation, or fail it, and folds what was received before. */
+const askPage = (state: State, navigable: NavigableEntry) =>
   state.send(Script.evaluate({
     expression: "0",
     target: { context: navigable.bidi, sandbox: WorldNames.wire(state.worlds, "__strider_utility__") },
@@ -334,11 +346,7 @@ const askReplaced = (
     resultOwnership: "none"
   })).pipe(
     Effect.exit,
-    Effect.andThen(Effect.suspend(() => state.root().drainObserved)),
-    Effect.andThen(state.buffer.run(() => {
-      if (navigable.removed || navigation.interrupted !== interrupted || interrupted.by !== undefined) return
-      endInterrupted(state, navigation, "bidi:browsingContext.navigationFailed")
-    }))
+    Effect.andThen(Effect.suspend(() => state.root().drainObserved))
   )
 
 /** Ends an interrupted navigation now: superseded by the one that started after it, or else failed. */
@@ -351,6 +359,49 @@ const endInterrupted = (state: State, navigation: NavigationEntry, evidence: str
       : { _tag: "Failed", error: "navigation failed", errorDocument: Option.none() },
     evidence
   )
+
+/** A later command replaces the navigations still waiting to start for commands that have failed. */
+const replaceHeld = (state: State, navigable: NavigableEntry, by: PageNavigation.Id) =>
+  state.buffer.run(() => {
+    for (const held of navigable.heldCommands.values()) {
+      if (held.error === undefined || held.expected.id === by) continue
+      endHeld(state, navigable, held, { _tag: "Superseded", by }, "bidi:browsingContext.navigate")
+    }
+  })
+
+/**
+ * Settles a command that failed after Firefox sent its document request, without starting its navigation. The
+ * navigation stays open while another is in flight, and ends with it (`endNavigation`). With none, the page is asked:
+ * it answers after any start it had already sent.
+ */
+const holdFailed = (state: State, navigable: NavigableEntry, held: HeldCommand, error: string) =>
+  Effect.suspend(() => {
+    let ask = false
+    const evidence = "bidi:browsingContext.navigate"
+    const inFlight = () => [...navigable.navigations.values()].some((entry) => !entry.ended && !entry.sameDocument)
+    return state.buffer.run(() => {
+      held.error = error
+      const later = navigable.sentCommands.slice(navigable.sentCommands.indexOf(held.expected.id) + 1)
+      const by = later[0] ?? (held.aborted ? held.winner ?? held.from.id : held.winner)
+      if (held.fetchFailed !== undefined) {
+        endHeld(state, navigable, held, {
+          _tag: "Failed",
+          error: held.fetchFailed,
+          errorDocument: Option.none()
+        }, evidence)
+      } else if (by !== undefined) endHeld(state, navigable, held, { _tag: "Superseded", by }, evidence)
+      else ask = !inFlight()
+    }).pipe(
+      Effect.andThen(Effect.suspend(() =>
+        !ask ? Effect.void : askPage(state, navigable).pipe(
+          Effect.andThen(state.buffer.run(() => {
+            if (navigable.removed || inFlight()) return
+            endHeld(state, navigable, held, { _tag: "Failed", error, errorDocument: Option.none() }, evidence)
+          }))
+        )
+      ))
+    )
+  })
 
 const started = (state: State, navigable: NavigableEntry, params: BrowsingContext.NavigationInfo) => {
   if (params.navigation === null || state.navigations.has(params.navigation)) return
@@ -567,115 +618,129 @@ const sendNavigation = (
   /** The evidence that a reply naming no navigation, with none started by the time it is folded, started none. */
   noNavigation?: string
 ) =>
-  Effect.suspend(() => {
-    recordSent(navigable, id)
-    navigable.navigationCommands.add(id)
-    const ended = Deferred.makeUnsafe<void>()
-    navigable.commandEnds.set(id, ended)
-    // Reconsider `regainWindow` / `reclaimPendingSandboxes` on cleanup only with positive evidence the command stayed
-    // on the current document without starting a cross-document navigation; never on interruption or a generic error
-    // reply. When the command ends that way before any navigation for `id` is observed in `navigations` or reply-bound
-    // in `commandNavigations`, mark `navigationAmbiguous` so later realm destruction does not reclaim a pending
-    // destination sandbox onto the departing document before an observed `commit` (or `removeNavigable`) clears the
-    // uncertainty. A reply-bound command already blocks reclamation via `commandNavigations` until its bound
-    // navigation resolves, so it does not set (and never clears) `navigationAmbiguous`.
-    let reconsiderRegain = false
-    const markNavigationAmbiguous = () => {
-      if (
-        !navigable.removed && !reconsiderRegain &&
-        ![...navigable.navigations.values()].some((entry) => entry.id === id) &&
-        ![...navigable.commandNavigations.values()].some((expected) => expected.id === id)
-      ) {
-        navigable.navigationAmbiguous = true
-      }
-    }
-    return Effect.raceFirst(command, Effect.as(Deferred.await(ended), undefined)).pipe(
-      Effect.tap((reply) =>
-        state.buffer.run(() => {
-          if (navigable.removed || reply === undefined || reply.navigation === null) return
-          const index = navigable.expected.list.findIndex((expected) => expected.id === id)
-          if (index < 0) return
-          const [expected] = navigable.expected.list.splice(index, 1)
-          navigable.commandNavigations.set(reply.navigation, expected!)
-        })
-      ),
-      // The reply bypasses the fold worker: fold the events received before it, as its error path does
-      Effect.tap((reply) => reply === undefined ? Effect.void : state.root().drainObserved),
-      Effect.tap((reply) =>
-        noNavigation === undefined || reply === undefined || reply.navigation !== null || navigable.removed
-          ? Effect.void
-          : Effect.andThen(
-            Kit.neverStarted(state.buffer, {
-              drained: state.root().drainObserved,
-              expectations: navigable.expected,
-              navigable: navigable.id,
-              navigation: id,
-              url,
-              error: "the browser started no navigation",
-              evidence: noNavigation
-            }),
-            Effect.sync(() => {
-              reconsiderRegain = true
-            })
-          )
-      ),
-      Effect.as(id),
-      Effect.catch((error) =>
-        error.reason._tag === "Unsupported"
-          ? Effect.andThen(
-            state.buffer.run(() => {
-              Kit.unexpect(navigable.expected, id)
-              reconsiderRegain = true
-            }),
-            Effect.fail(Kit.protocolError(error))
-          )
-          : Effect.as(
-            Effect.andThen(
-              state.buffer.run(() => {
-                const expected = navigable.expected.list.find((expected) => expected.id === id)
-                if (expected !== undefined) navigable.failedNavigation = expected
-              }),
-              Effect.andThen(
-                Kit.neverStarted(state.buffer, {
-                  drained: state.root().drainObserved,
-                  expectations: navigable.expected,
-                  navigable: navigable.id,
-                  navigation: id,
-                  url,
-                  error: error.message,
-                  evidence: "bidi:browsingContext.navigate"
-                }),
-                state.buffer.run(() => {
-                  markNavigationAmbiguous()
-                  commandSettled(state, navigable, id, error.message)
-                })
-              )
-            ),
-            id
-          )
-      ),
-      Effect.onInterrupt(() =>
-        state.buffer.run(() => {
-          Kit.unexpect(navigable.expected, id)
-          markNavigationAmbiguous()
-          const navigation = [...navigable.navigations.values()].find((entry) => entry.id === id)
-          if (navigation?.interrupted !== undefined) {
-            endInterrupted(state, navigation, "bidi:browsingContext.navigate")
-          }
-        })
-      ),
-      Effect.ensuring(state.buffer.run(() => {
-        navigable.navigationCommands.delete(id)
-        navigable.commandEnds.delete(id)
-        commandSettled(state, navigable, id)
-        resolveTerminals(state, navigable)
-        if (reconsiderRegain && !navigable.removed && !pending(navigable, id)) {
-          regainWindow(state, navigable)
-          reclaimPendingSandboxes(state, navigable)
+  Effect.andThen(
+    replaceHeld(state, navigable, id),
+    Effect.suspend(() => {
+      recordSent(navigable, id)
+      navigable.navigationCommands.add(id)
+      const ended = Deferred.makeUnsafe<void>()
+      navigable.commandEnds.set(id, ended)
+      // Reconsider `regainWindow` / `reclaimPendingSandboxes` on cleanup only with positive evidence the command stayed
+      // on the current document without starting a cross-document navigation; never on interruption or a generic error
+      // reply. When the command ends that way before any navigation for `id` is observed in `navigations` or reply-bound
+      // in `commandNavigations`, mark `navigationAmbiguous` so later realm destruction does not reclaim a pending
+      // destination sandbox onto the departing document before an observed `commit` (or `removeNavigable`) clears the
+      // uncertainty. A reply-bound command already blocks reclamation via `commandNavigations` until its bound
+      // navigation resolves, so it does not set (and never clears) `navigationAmbiguous`.
+      let reconsiderRegain = false
+      const markNavigationAmbiguous = () => {
+        if (
+          !navigable.removed && !reconsiderRegain &&
+          ![...navigable.navigations.values()].some((entry) => entry.id === id) &&
+          ![...navigable.commandNavigations.values()].some((expected) => expected.id === id)
+        ) {
+          navigable.navigationAmbiguous = true
         }
-      }))
-    )
-  })
+      }
+      return Effect.raceFirst(command, Effect.as(Deferred.await(ended), undefined)).pipe(
+        Effect.tap((reply) =>
+          state.buffer.run(() => {
+            if (navigable.removed || reply === undefined || reply.navigation === null) return
+            const index = navigable.expected.list.findIndex((expected) => expected.id === id)
+            if (index < 0) return
+            const [expected] = navigable.expected.list.splice(index, 1)
+            navigable.commandNavigations.set(reply.navigation, expected!)
+          })
+        ),
+        // The reply bypasses the fold worker: fold the events received before it, as its error path does
+        Effect.tap((reply) => reply === undefined ? Effect.void : state.root().drainObserved),
+        Effect.tap((reply) =>
+          noNavigation === undefined || reply === undefined || reply.navigation !== null || navigable.removed
+            ? Effect.void
+            : Effect.andThen(
+              Kit.neverStarted(state.buffer, {
+                drained: state.root().drainObserved,
+                expectations: navigable.expected,
+                navigable: navigable.id,
+                navigation: id,
+                url,
+                error: "the browser started no navigation",
+                evidence: noNavigation
+              }),
+              Effect.sync(() => {
+                reconsiderRegain = true
+              })
+            )
+        ),
+        Effect.as(id),
+        Effect.catch((error) =>
+          error.reason._tag === "Unsupported"
+            ? Effect.andThen(
+              state.buffer.run(() => {
+                Kit.unexpect(navigable.expected, id)
+                reconsiderRegain = true
+              }),
+              Effect.fail(Kit.protocolError(error))
+            )
+            : Effect.as(
+              Effect.andThen(
+                Effect.andThen(
+                  state.root().drainObserved,
+                  Effect.suspend(() => {
+                    const held = navigable.heldCommands.get(id)
+                    return held === undefined ? Effect.void : holdFailed(state, navigable, held, error.message)
+                  })
+                ),
+                Effect.andThen(
+                  state.buffer.run(() => {
+                    const expected = navigable.expected.list.find((expected) => expected.id === id)
+                    // One still open hasn't failed
+                    if (expected !== undefined && !navigable.heldCommands.has(id)) {
+                      navigable.failedNavigation = expected
+                    }
+                  }),
+                  Effect.suspend(() =>
+                    navigable.heldCommands.has(id) ? Effect.void : Kit.neverStarted(state.buffer, {
+                      drained: state.root().drainObserved,
+                      expectations: navigable.expected,
+                      navigable: navigable.id,
+                      navigation: id,
+                      url,
+                      error: error.message,
+                      evidence: "bidi:browsingContext.navigate"
+                    })
+                  ).pipe(Effect.andThen(state.buffer.run(() => {
+                    markNavigationAmbiguous()
+                    commandSettled(state, navigable, id, error.message)
+                  })))
+                )
+              ),
+              id
+            )
+        ),
+        Effect.onInterrupt(() =>
+          state.buffer.run(() => {
+            Kit.unexpect(navigable.expected, id)
+            markNavigationAmbiguous()
+            const navigation = [...navigable.navigations.values()].find((entry) => entry.id === id)
+            if (navigation?.interrupted !== undefined) {
+              endInterrupted(state, navigation, "bidi:browsingContext.navigate")
+            }
+          })
+        ),
+        Effect.ensuring(state.buffer.run(() => {
+          navigable.navigationCommands.delete(id)
+          navigable.commandEnds.delete(id)
+          commandSettled(state, navigable, id)
+          resolveTerminals(state, navigable)
+          if (reconsiderRegain && !navigable.removed && !pending(navigable, id)) {
+            regainWindow(state, navigable)
+            reclaimPendingSandboxes(state, navigable)
+          }
+        }))
+      )
+    })
+  )
 
 export const navigate = Effect.fnUntraced(function*(
   state: State,
@@ -775,6 +840,7 @@ export const traverse = Effect.fnUntraced(function*(state: State, id: L1Target.N
   cancelRestoration(navigable)
   yield* settleCache(state, navigable)
   const navigation = Kit.expect(state.ids, navigable.expected, "", "traversal")
+  yield* replaceHeld(state, navigable, navigation)
   if (ambiguous) Kit.unexpect(navigable.expected, navigation)
   let replied = false
   // The reply comes once the traversal is done. One still in flight then, with a new main-world realm and

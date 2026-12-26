@@ -145,6 +145,8 @@ export interface NavigableEntry extends Kit.NavigableNode<NavigableEntry> {
     | (Kit.Expected & { readonly bidi?: string | undefined; readonly aliases?: ReadonlySet<string> | undefined })
     | undefined
   readonly navigations: Map<string, NavigationEntry>
+  /** The commands waiting to start whose document request Firefox sent under another navigation's identity. */
+  readonly heldCommands: Map<PageNavigation.Id, HeldCommand>
   /**
    * Document requests that arrived under a wire identity before that identity's `navigationStarted`, by identity,
    * with the URLs of their hops: the navigation it starts takes them as its own.
@@ -275,7 +277,31 @@ export interface RealmEntry extends Kit.RealmNode {
   delivered: boolean
 }
 
+/**
+ * A navigate or reload command's navigation that Firefox hasn't started, though it sent its document request, under
+ * the identity of another navigation in flight. It keeps the request, which the navigation takes as it starts.
+ */
+export interface HeldCommand {
+  readonly expected: Kit.Expected
+  /** The navigation whose identity the request carried. */
+  readonly from: NavigationEntry
+  readonly request: RequestEntry
+  /** The URLs of the request's hops, normalized. */
+  readonly urls: Set<string>
+  status?: number | undefined
+  /** The request's own failure, which the navigation ends with. */
+  fetchFailed?: string | undefined
+  /** The request was aborted: Firefox dropped the navigation. */
+  aborted?: boolean | undefined
+  /** The error the command failed with, once it has: the navigation is then open until it is seen which page wins. */
+  error?: string | undefined
+  /** A navigation that committed, or ended for a cause of its own, while this one waited. */
+  winner?: PageNavigation.Id | undefined
+}
+
 export interface NavigationEntry extends Kit.NavigationNode {
+  /** Its command failed before it started: Firefox runs it with no command, to its error page if it fails. */
+  commandFailed?: boolean | undefined
   /** Start timestamps for the wire identities currently correlated with this logical navigation. */
   readonly starts: Map<string, number>
   readonly bidi: string

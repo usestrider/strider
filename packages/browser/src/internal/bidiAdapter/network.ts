@@ -19,7 +19,9 @@ import { bytesOf, fieldsOf, headersOf, resourceType } from "./mapping.ts"
 import { continued, pause, requestSnapshot, settled } from "./obligations.ts"
 import {
   type Event,
+  type HeldCommand,
   isChallengeResponse,
+  type NavigableEntry,
   navigableOf,
   networkContextOf,
   placement,
@@ -27,7 +29,7 @@ import {
   settleChallenge,
   type State
 } from "./state.ts"
-import { endNavigation, startNavigation } from "./tree.ts"
+import { endHeld, endNavigation, startNavigation } from "./tree.ts"
 
 // ── Events ────────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -39,6 +41,9 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       let retry = false
       // The event starts a hop: a new request or a redirect, rather than the same hop sent again
       let newHop = false
+      // The command's navigation that hasn't started yet and takes this request
+      let held = request === undefined ? undefined : heldBy(request)
+      let claim: Pick<HeldCommand, "expected" | "from"> | undefined
       if (request === undefined && Urls.answeredLocally(data.url)) {
         // The browser answers it itself: no request, and no route sees it, so a pause for it goes on at once
         if (params.isBlocked) state.buffer.later(continued(state, "request", data.request))
@@ -91,6 +96,15 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           // Firefox can label a document request of two overlapping navigations with the other's identity
           navigation = overlapped
         } else if (
+          navigation !== undefined && !navigation.sameDocument && resourceType(data) === "document" &&
+          params.redirectCount === 0 && !navigation.destinations.has(url) &&
+          waitingFor(navigation.navigable, url) !== undefined
+        ) {
+          // Firefox can send a command's document request before starting its navigation, labeled with another
+          // navigation in flight, which isn't going there
+          claim = { expected: waitingFor(navigation.navigable, url)!, from: navigation }
+          navigation = undefined
+        } else if (
           navigation !== undefined && !navigation.ended && resourceType(data) === "document" &&
           params.navigation !== navigation.bidi && navigation.starts.has(params.navigation!) &&
           navigation.documentHop !== undefined && params.redirectCount === 0
@@ -139,8 +153,13 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         state.requests.set(data.request, request)
         state.hops.set(request.hop, request)
         newHop = true
+        if (claim !== undefined) {
+          held = { ...claim, request, urls: new Set() }
+          claim.from.navigable.heldCommands.set(claim.expected.id, held)
+        }
       }
-      if (request.navigation !== undefined) {
+      if (held !== undefined) held.urls.add(Kit.normalize(data.url))
+      else if (request.navigation !== undefined) {
         request.navigation.documentHop = request.hop
         request.navigation.destinations.add(Kit.normalize(data.url))
       } else if (resourceType(data) === "document" && params.navigation !== null && request.navigable !== undefined) {
@@ -167,7 +186,11 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         resourceType: resourceType(data),
         initiator: navigable === undefined
           ? { _tag: "Unattributed" }
-          : { _tag: "Document", navigable: navigable.id, navigation: Option.fromUndefinedOr(request.navigation?.id) },
+          : {
+            _tag: "Document",
+            navigable: navigable.id,
+            navigation: Option.fromUndefinedOr(request.navigation?.id ?? heldBy(request)?.expected.id)
+          },
         cause: request.cause,
         wallTime: request.wallTime,
         at: Adapter.now()
@@ -203,6 +226,10 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       request.terminalRedirect = [301, 302, 303, 307, 308].includes(params.response.status) &&
         headersOf(params.response.headers)["location"] === undefined
       if (request.navigation !== undefined) request.navigation.status = params.response.status
+      else {
+        const held = heldBy(request)
+        if (held !== undefined) held.status = params.response.status
+      }
       request.fromCache = params.response.fromCache
       const response = new NetworkResponse.NetworkResponse({
         hop: request.hop,
@@ -316,6 +343,24 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       })
       Deferred.doneUnsafe(request.finished, Effect.fail(params.errorText))
       state.retire(params.request.request)
+      const held = heldBy(request)
+      if (held !== undefined) {
+        const aborted = params.errorText.includes("ABORTED")
+        if (aborted) held.aborted = true
+        else held.fetchFailed = params.errorText
+        if (held.error !== undefined) {
+          endHeld(
+            state,
+            held.from.navigable,
+            held,
+            aborted
+              ? { _tag: "Superseded", by: held.winner ?? held.from.id }
+              : { _tag: "Failed", error: params.errorText, errorDocument: Option.none() },
+            "bidi:network.fetchError"
+          )
+        }
+        return
+      }
       const navigation = request.navigation
       if (navigation === undefined || navigation.ended) return
       if (navigation.status === 204 || navigation.status === 205) {
@@ -332,7 +377,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           endNavigation(state, navigation, { _tag: "Superseded", by: by.id }, "bidi:network.fetchError")
         }
       } else if (
-        navigation.interrupted === undefined && navigation.navigable.navigationCommands.has(navigation.id)
+        navigation.interrupted === undefined &&
+        (navigation.commandFailed || navigation.navigable.navigationCommands.has(navigation.id))
       ) {
         // Firefox hasn't finished a navigation whose command is unanswered: its error page is still to commit, and
         // a navigation sent now would race it. The navigation ends at that commit, `navigationFailed`, or the
@@ -349,6 +395,20 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         )
       }
     })
+
+const heldBy = (request: RequestEntry): HeldCommand | undefined => {
+  for (const held of request.navigable?.heldCommands.values() ?? []) {
+    if (held.request === request) return held
+  }
+  return undefined
+}
+
+/** The oldest navigate or reload command waiting to start at a URL whose document request hasn't been seen. */
+const waitingFor = (navigable: NavigableEntry, url: string): Kit.Expected | undefined =>
+  [...navigable.commandNavigations.values(), ...navigable.expected.list].find((expected) =>
+    expected.initiatedAs !== "traversal" && !navigable.heldCommands.has(expected.id) &&
+    Kit.normalize(expected.url) === url
+  )
 
 /**
  * The headers a hop sent, from a response's or a failure's event: Firefox's request event gives them before its

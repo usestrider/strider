@@ -7237,7 +7237,23 @@ describe("BidiAdapter state", () => {
     const navigationOf = (id: string) =>
       facts.filter((fact) => fact._tag === "RequestSent").map((fact) => fact.request)
         .find((sent) => sent.hop === state.requests.get(id)!.hop)!.initiator
-    return { url, slow, event, facts, info, request, response, reply, ends, goto, outcomes, navigationOf, page, sent, state }
+    return {
+      url,
+      slow,
+      event,
+      facts,
+      info,
+      request,
+      response,
+      reply,
+      ends,
+      goto,
+      outcomes,
+      navigationOf,
+      page,
+      sent,
+      state
+    }
   })
 
   for (
