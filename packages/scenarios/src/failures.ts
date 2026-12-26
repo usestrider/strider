@@ -13,6 +13,8 @@ import { inspect } from "node:util"
  * made through `FileSystem` beside it, before the scope around it deletes them. Nothing else is copied, since a run's
  * output is published. A passing program leaves nothing, and a failed one fails as it did, whether or not the copy
  * worked.
+ *
+ * Errors and files are copied as they are, without redaction, so a scenario must keep anything private out of both.
  */
 export const keepingFailure = <A, E, R>(
   program: Effect.Effect<A, E, R>,
@@ -41,11 +43,14 @@ export const keepingFailure = <A, E, R>(
         Effect.sync(() => {
           attempt("the error", () => {
             fs.mkdirSync(directory, { recursive: true })
-            // The rendered cause has the stacks, and the inspected error the fields a message leaves out
-            fs.writeFileSync(
-              path.join(directory, "error.txt"),
-              `${Cause.pretty(cause)}\n\n${inspect(Cause.squash(cause), { depth: 10 })}\n`
+            // The rendered cause has the stacks, and each inspected reason the fields a message leaves out
+            const reasons = cause.reasons.map((reason) =>
+              inspect(
+                Cause.isFailReason(reason) ? reason.error : Cause.isDieReason(reason) ? reason.defect : reason,
+                { depth: 10 }
+              )
             )
+            fs.writeFileSync(path.join(directory, "error.txt"), `${[Cause.pretty(cause), ...reasons].join("\n\n")}\n`)
           })
           for (const file of made) {
             attempt(file, () => fs.cpSync(file, path.join(directory, path.basename(file)), { recursive: true }))

@@ -53,12 +53,15 @@ describe("a failed attempt's files", () => {
     expect(logged).toEqual([])
   })
 
-  it("keeps the fields of both failures when a program fails in parallel", async () => {
+  it("keeps the fields of every failure and defect when a program fails in parallel", async () => {
     const kept = path.join(directory, "parallel-tests-1")
-    const urls = ["https://report.test/first", "https://report.test/second"] as const
+    const urls = ["https://report.test/first", "https://report.test/second", "https://report.test/defect"] as const
     const cause = Cause.combine(
-      Cause.fail(new ReplayFailed({ url: urls[0] })),
-      Cause.fail(new ReplayFailed({ url: urls[1] }))
+      Cause.combine(
+        Cause.fail(new ReplayFailed({ url: urls[0] })),
+        Cause.fail(new ReplayFailed({ url: urls[1] }))
+      ),
+      Cause.die(new ReplayFailed({ url: urls[2] }))
     )
 
     await expect(run(program(Effect.failCause(cause)), kept)).rejects.toBeDefined()

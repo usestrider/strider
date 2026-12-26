@@ -734,7 +734,9 @@ partial per-case estimates in JSON must not be used as a successful comparison. 
 retained in `<base|head>/run/attempts.jsonl` and the worker log. They are not successful timing samples and are
 absent from the parent’s `samples.ndjson`. A scenario run with `--output` keeps more of a Strider attempt whose
 program fails, in `failures/<scenario>-<attempt>/` under that run's directory (`initial` for the untimed attempt, else
-the repetition's number): `error.txt`, the whole error, and the temporary files the program made, such as the HAR. Setup errors also write a failed JSON report and summary.
+the repetition's number): `error.txt`, the whole error, and the temporary files the program made, such as the HAR.
+The launch measurements (`launch`, `launch-cached`) aren't covered, since they run in a browser of their own. Setup
+errors also write a failed JSON report and summary.
 
 ### Hosted comparison with Playwright at two commits
 
