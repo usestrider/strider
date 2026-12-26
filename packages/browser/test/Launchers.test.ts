@@ -5621,6 +5621,33 @@ describe("Firefox startup cache", () => {
           assert.deepStrictEqual(firefox.state.warnings, [])
         }))
 
+      it.effect("takes nothing from a set whose name another one took while it was copied", () =>
+        Effect.gen(function*() {
+          const firefox = yield* startupCacheFirefox
+          yield* firefox.launch()
+          const set = yield* firefox.onlySet("one")
+          const { fs } = firefox
+          let replaced = false
+          const replace = Effect.gen(function*() {
+            replaced = true
+            const aside = `${firefox.root}/aside`
+            yield* fs.rename(set, aside)
+            yield* fs.copy(aside, set)
+            yield* fs.utimes(set, new Date(0), new Date(0))
+          })
+          const end = yield* firefox.launch().pipe(
+            Effect.provideService(FileSystem.FileSystem, {
+              ...fs,
+              copyFile: (from, to) =>
+                fs.copyFile(from, to).pipe(
+                  Effect.andThen(replaced || !from.startsWith(set) ? Effect.void : replace)
+                )
+            })
+          )
+          assert.strictEqual(end, "asked to quit")
+          assert.deepStrictEqual(firefox.state.found[1], [])
+        }))
+
       it.effect("warns when a regular file occupies the set's name and prevents saving", () =>
         Effect.gen(function*() {
           const firefox = yield* startupCacheFirefox
