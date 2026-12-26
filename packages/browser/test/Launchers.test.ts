@@ -5471,6 +5471,41 @@ describe("Firefox startup cache", () => {
           assert.deepStrictEqual(firefox.state.warnings, [])
         }))
 
+      it.effect("keeps a caller's backup beside a set when Firefox updates", () =>
+        Effect.gen(function*() {
+          const firefox = yield* startupCacheFirefox
+          yield* firefox.launch()
+          const backup = `${yield* firefox.onlySet("one")}.backup`
+          yield* firefox.fs.writeFileString(backup, "saved by the caller")
+          firefox.state.build = "two"
+          yield* firefox.launch()
+          assert.isTrue(yield* firefox.fs.exists(backup))
+        }))
+
+      it.effect("keeps the updated build's set when the earlier save finishes cleaning up last", () =>
+        Effect.gen(function*() {
+          const firefox = yield* startupCacheFirefox
+          const published = yield* Deferred.make<void>()
+          const resume = yield* Deferred.make<void>()
+          // Let the next launch replace the first set between its publication and cleanup.
+          const first = yield* firefox.launch().pipe(
+            Effect.provideService(FileSystem.FileSystem, {
+              ...firefox.fs,
+              rename: (from, to) =>
+                firefox.fs.rename(from, to).pipe(
+                  Effect.andThen(Deferred.succeed(published, undefined)),
+                  Effect.andThen(Deferred.await(resume))
+                )
+            }),
+            Effect.forkChild
+          )
+          yield* Deferred.await(published)
+          firefox.state.build = "two"
+          yield* firefox.launch().pipe(Effect.ensuring(Deferred.succeed(resume, undefined)))
+          yield* Fiber.join(first)
+          yield* firefox.onlySet("two")
+        }))
+
       it.effect("saves nothing from a Firefox that crashed, didn't exit, or didn't write all four files", () =>
         Effect.gen(function*() {
           const firefox = yield* startupCacheFirefox
