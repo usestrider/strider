@@ -14,6 +14,7 @@ import type * as Socket from "effect/socket/Socket"
 import type * as Browser from "../Browser.ts"
 import * as BidiAdapter from "../internal/bidiAdapter.ts"
 import * as BrowserImpl from "../internal/browser.ts"
+import * as BrowserClock from "../internal/browserClock.ts"
 import * as Connect from "../internal/connect.ts"
 import type * as Url from "../Url.ts"
 
@@ -62,4 +63,4 @@ export const layerConnect = (
       const transport = yield* Connect.webSocket(url, options)
       return yield* BidiAdapter.connect(transport, { sink, ownership: "attached" })
     })
-  )
+  ).pipe(BrowserClock.layerLive)

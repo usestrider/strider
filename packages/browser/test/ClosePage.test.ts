@@ -748,7 +748,9 @@ describe("BiDi closePage", () => {
         return Effect.succeed({})
       })
       const owner = yield* Scope.make()
-      const ownership = yield* Ownership.make()
+      const ownership = yield* Ownership.make().pipe(
+        Effect.provideService(BrowserClock.CurrentClock, BrowserClock.fromClock(yield* Clock.Clock))
+      )
       yield* ownership.attach({
         closePage: (id: Target.NavigableId, options: Adapter.ClosePage) => BidiContexts.closePage(state, id, options)
       } as unknown as Adapter.AdapterConnection)
@@ -832,7 +834,9 @@ describe("BiDi closePage", () => {
         closed: yield* Deferred.make<Target.CloseReason>()
       } as unknown as Model.ContextEntry
       const owner = yield* Scope.make()
-      const ownership = yield* Ownership.make()
+      const ownership = yield* Ownership.make().pipe(
+        Effect.provideService(BrowserClock.CurrentClock, BrowserClock.fromClock(yield* Clock.Clock))
+      )
       yield* ownership.attach({
         closePage: (id: Target.NavigableId, options: Adapter.ClosePage) => BidiContexts.closePage(state, id, options),
         removeUserContext: (id: Parameters<Adapter.AdapterConnection["removeUserContext"]>[0]) =>

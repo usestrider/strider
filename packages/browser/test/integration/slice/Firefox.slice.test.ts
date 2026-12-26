@@ -23,6 +23,7 @@ import { declarations } from "./declarations.ts"
 import { events } from "./events.ts"
 import { fulfilledBodies } from "./fulfilledBodies.ts"
 import { interaction } from "./interaction.ts"
+import { interruptedNewPage } from "./interruptedNewPage.ts"
 import { modules } from "./modules.ts"
 import { pendingNavigation } from "./pendingNavigation.ts"
 import { recordings } from "./recordings.ts"
@@ -72,6 +73,7 @@ tooling("Firefox", backend)
 recordings("Firefox", backend)
 toolkit("Firefox", backend)
 deadlines("Firefox", backend)
+interruptedNewPage("Firefox", backend)
 attaching(
   "Firefox",
   backend,

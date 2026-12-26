@@ -20,6 +20,7 @@ import type * as FilePath from "../FilePath.ts"
 import * as BidiAdapter from "../internal/bidiAdapter.ts"
 import * as BidiContexts from "../internal/bidiAdapter/contexts.ts"
 import * as BrowserImpl from "../internal/browser.ts"
+import * as BrowserClock from "../internal/browserClock.ts"
 import * as Connect from "../internal/connect.ts"
 import * as FirefoxLauncher from "../internal/firefoxLauncher.ts"
 import * as LaunchOptionsImpl from "../internal/launchOptions.ts"
@@ -267,7 +268,7 @@ export const layer = (
         options,
         FirefoxLauncher.prefsFor({ ...LaunchOptionsImpl.settings(options), prefs: options.prefs })
       )
-  )
+  ).pipe(BrowserClock.layerLive)
 
 /**
  * Launches Firefox as `layer` does, with options read from configuration, such as the executable path from each
@@ -357,4 +358,4 @@ export const layerConnect = (
       const transport = yield* Connect.webSocket(url, options)
       return yield* BidiAdapter.connect(transport, { sink, ownership: "attached" })
     })
-  )
+  ).pipe(BrowserClock.layerLive)

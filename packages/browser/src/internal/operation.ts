@@ -846,7 +846,8 @@ export const detached = <A, E, R>(self: Effect.Effect<A, E, R>): Effect.Effect<A
     Effect.updateContext((context: Context.Context<R>) => Context.omit(Current)(context) as Context.Context<R>),
     Effect.provideService(Deadline.CurrentDeadline, Option.none()),
     Effect.provideService(ProtocolClient.CommandDeadline, Option.none()),
-    Effect.provideService(ProtocolClient.CreationAbandoned, Option.none())
+    Effect.provideService(ProtocolClient.CreationAbandoned, Option.none()),
+    Effect.provideService(ProtocolClient.LateCommands, undefined)
   )
 
 /** The frame of whoever called the function that called `trace`. */

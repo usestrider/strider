@@ -48,6 +48,7 @@ import * as WebSocketRoute from "../WebSocketRoute.ts"
 import * as Access from "./access.ts"
 import type * as Adapter from "./adapter.ts"
 import * as Bindings from "./bindings.ts"
+import * as BoundedAdapter from "./boundedAdapter.ts"
 import * as BrowserService from "./browserService.ts"
 import * as ClaimHooks from "./claimHooks.ts"
 import * as ClientCertificates from "./clientCertificates.ts"
@@ -208,7 +209,7 @@ const makeContext = (
       const { id } = yield* Operation.record
       const scope = yield* Effect.scope
       yield* runtime.model.closesIn(scope)
-      const created = yield* Effect.acquireRelease(
+      return yield* BoundedAdapter.acquiring(
         adapter.createPage(entry.id).pipe(Effect.mapError((error) => {
           const mapped = Operation.fromViewportAdapter(error, id, runtime.backend)
           return mapped._tag === "Timeout"
@@ -225,14 +226,19 @@ const makeContext = (
               diagnostics: Operation.diagnostics(id)
             })
         })),
-        // Owned teardown: no beforeunload; a page that already closed, or was transferred, needs nothing
-        (page) => runtime.model.release(page, scope)
+        yield* runtime.model.creating(scope, "page"),
+        Effect.fnUntraced(function*(created) {
+          const pageEntry = runtime.model.page(created)
+          if (Option.isNone(pageEntry)) return yield* Effect.die(new Error(`${created} was created but never added`))
+          // Owned by the caller's scope, which releases its popups too (CONCEPTS.md §3)
+          yield* runtime.model.own(pageEntry.value, scope)
+          const page = Option.getOrThrow(runtime.page(pageEntry.value))
+          // Owned teardown: no beforeunload; a page that already closed, or was transferred, needs nothing. A scope
+          // that is closing runs it at once, so the page has its owner first
+          yield* Effect.acquireRelease(Effect.succeed(created), (id) => runtime.model.release(id, scope))
+          return page
+        })
       )
-      const pageEntry = runtime.model.page(created)
-      if (Option.isNone(pageEntry)) return yield* Effect.die(new Error(`${created} was created but never added`))
-      // Owned by the caller's scope, which releases its popups too (CONCEPTS.md §3)
-      yield* runtime.model.own(pageEntry.value, scope)
-      return Option.getOrThrow(runtime.page(pageEntry.value))
     }).pipe(Operation.named("UserContext.newPage", { attributes: { "browser.context.id": entry.id } })),
     cookies: Storage.cookieJar(runtime, entry.id, StorageStates.cookieRecorder(entry)),
     setStorageState: (state) =>
@@ -939,7 +945,7 @@ export const make = Effect.fnUntraced(function*(model: Model.Model, launchedNetw
           ))).port
         )
       // Removed when the scope closes, waiting for its end under a budget of its own (`Model.remove`)
-      const entry = yield* Effect.acquireRelease(
+      const entry = yield* BoundedAdapter.acquiring(
         (mode !== undefined && "context" in mode
           ? Effect.succeed(mode.context)
           : adapter.createUserContext({
@@ -957,27 +963,29 @@ export const make = Effect.fnUntraced(function*(model: Model.Model, launchedNetw
             requestSizes: options?.requestSizes,
             downloadsDeclared: asked === "deny" || Option.isSome(downloads)
           })).pipe(
-            Effect.catch(failed),
-            Effect.flatMap((id) =>
-              mode !== undefined && "context" in mode ? model.context(id) : model.createdContext(id)
-            ),
-            // Set as the entry is acquired, so setup's end lists it even if setup is interrupted right after
-            Effect.tap((entry) => Effect.sync(() => void (awaiting.entry = entry)))
+            Effect.catch(failed)
           ),
-        (entry) =>
-          (!committed() || (reclaimable && Handoff.leavesOpen(ownerScope))
-            ? Effect.void
-            : model.remove(entry, held?.gaveUp)).pipe(
-              Effect.ensuring(Effect.sync(() => {
-                if (handle === undefined || contexts.get(entry.id) !== handle) return
-                if (!committed() && previous !== undefined) contexts.set(entry.id, previous)
-                else contexts.delete(entry.id)
-              }))
-            )
-      ).pipe(
-        // With the acquisition, so the context never exists without what removes it
-        Effect.tap(() => held?.acquired ?? Effect.void),
-        Effect.uninterruptible
+        yield* model.creating(ownerScope, "context"),
+        (made) =>
+          Effect.acquireRelease(
+            (mode !== undefined && "context" in mode ? model.context(made) : model.createdContext(made)).pipe(
+              // Set as the entry is acquired, so setup's end lists it even if setup is interrupted right after
+              Effect.tap((entry) => Effect.sync(() => void (awaiting.entry = entry)))
+            ),
+            (entry) =>
+              (!committed() || (reclaimable && Handoff.leavesOpen(ownerScope))
+                ? Effect.void
+                : model.remove(entry, held?.gaveUp)).pipe(
+                  Effect.ensuring(Effect.sync(() => {
+                    if (handle === undefined || contexts.get(entry.id) !== handle) return
+                    if (!committed() && previous !== undefined) contexts.set(entry.id, previous)
+                    else contexts.delete(entry.id)
+                  }))
+                )
+          ).pipe(
+            // With the acquisition, so the context never exists without what removes it
+            Effect.tap(() => held?.acquired ?? Effect.void)
+          )
       )
       // A context this scope created is removed with it, which closes the pages it released in it
       if (mode === undefined || !("context" in mode)) {

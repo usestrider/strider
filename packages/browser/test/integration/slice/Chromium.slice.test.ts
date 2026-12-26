@@ -43,6 +43,7 @@ import { declarations } from "./declarations.ts"
 import { events } from "./events.ts"
 import { fulfilledBodies } from "./fulfilledBodies.ts"
 import { interaction } from "./interaction.ts"
+import { interruptedNewPage } from "./interruptedNewPage.ts"
 import { modules } from "./modules.ts"
 import { navigationFailure } from "./navigationFailure.ts"
 import { pendingNavigation } from "./pendingNavigation.ts"
@@ -84,6 +85,7 @@ tooling("Chromium", backend)
 recordings("Chromium", backend)
 toolkit("Chromium", windowed)
 deadlines("Chromium", backend)
+interruptedNewPage("Chromium", backend)
 attaching(
   "Chromium",
   windowed,

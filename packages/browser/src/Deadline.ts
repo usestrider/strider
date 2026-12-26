@@ -198,6 +198,10 @@ const BrowserClockEffect = Effect.service(BrowserClock.CurrentClock)
  * command, or the end, or for a context the pages that haven't ended. It warns again if it stops waiting with the
  * page or the context still open.
  *
+ * It bounds, too, how long a closing scope waits for a page, context, or virtual authenticator that was still being
+ * made when its caller was interrupted or timed out, to close it once it exists: that long after the scope began
+ * releasing, or after the creation started if that was later. What the browser makes after that can stay open.
+ *
  * @stability unstable
  * @category references
  * @since 0.1.0

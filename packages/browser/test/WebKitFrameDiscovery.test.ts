@@ -10,7 +10,9 @@ import * as Stream from "effect/Stream"
 import * as Deadline from "../src/Deadline.ts"
 import type * as Adapter from "../src/internal/adapter.ts"
 import * as BoundedAdapter from "../src/internal/boundedAdapter.ts"
+import * as Browser from "../src/internal/browser.ts"
 import * as BrowserClock from "../src/internal/browserClock.ts"
+import * as Model from "../src/internal/model.ts"
 import * as Operation from "../src/internal/operation.ts"
 import * as ProtocolClient from "../src/internal/protocolClient.ts"
 import * as WebKitAdapter from "../src/internal/webkitAdapter.ts"
@@ -131,6 +133,8 @@ const makeHarness = Effect.fnUntraced(function*(options: {
   readonly popupFirst?: boolean | undefined
   /** Use a real protocol session for the requested window's focus command. */
   readonly focus?: Protocol.ProtocolSession | undefined
+  /** Create the page through UserContext.newPage, including the scope that owns the result. */
+  readonly publicPage?: boolean | undefined
   /** No window shows the page's mark, so the requested page stays unpaired. */
   readonly unmarked?: boolean | undefined
   /** Automation returns a handle while the inspector has yet to report the page. */
@@ -144,6 +148,7 @@ const makeHarness = Effect.fnUntraced(function*(options: {
 } = {}) {
   const fake = yield* makeBrowser
   // Automation stops listing the requested window once its page proxy, "5", is destroyed
+  let listings = 0
   let listed = true
   const browser: typeof fake = {
     ...fake,
@@ -314,18 +319,22 @@ const makeHarness = Effect.fnUntraced(function*(options: {
           : command.method === "Automation.createBrowsingContext"
           ? Effect.as(options.holdProxy ? Effect.void : options.popupFirst ? popup : report, { handle: "h1" })
           : command.method === "Automation.getBrowsingContexts"
-          ? Effect.sync(() => ({ contexts: listed ? [{ handle: "h1" }] : [] }))
+          ? Effect.sync(() => {
+            listings++
+            return { contexts: listed ? [{ handle: "h1" }] : [] }
+          })
           : command.method === "Automation.evaluateJavaScriptFunction"
           ? Effect.succeed({ result: options.unmarked ? "false" : "true" })
           : Effect.succeed({})
     }
   }
+  const model = options.publicPage ? yield* Model.make() : undefined
   const connection = yield* WebKitAdapter.connect(browser.transport, {
     ownership: "attached",
     ...(options.launched === true
       ? { automation: { first: process, process: () => process } as unknown as WebKitAutomation.Group }
       : {}),
-    sink: (fact) => Queue.offer(facts, fact).pipe(Effect.asVoid)
+    sink: (fact) => Queue.offer(facts, fact).pipe(Effect.andThen(model?.sink(fact) ?? Effect.void))
   })
 
   if (options.launched === true) {
@@ -335,19 +344,25 @@ const makeHarness = Effect.fnUntraced(function*(options: {
         override: { _tag: "FocusEmulation", enabled: true }
       })
     }
-    creating = yield* BoundedAdapter.make(connection).createPage(connection.defaultContext).pipe(
-      Operation.named("UserContext.newPage"),
-      Deadline.within(
-        options.holdAutomation !== undefined
-          ? "20 seconds"
-          : !options.holdProxy && options.unanswered === undefined
-          ? options.deadline ?? "5 seconds"
-          : options.deadline ?? "300 millis"
-      ),
-      Effect.exit,
-      Effect.flatMap((exit) => Deferred.succeed(created, exit)),
-      Effect.forkScoped
-    )
+    if (model !== undefined) {
+      const api = yield* Browser.make(yield* model.attach(connection))
+      const context = yield* api.defaultContext.control
+      creating = yield* context.newPage.pipe(Deadline.within("7 seconds"), Effect.exit, Effect.forkScoped)
+    } else {
+      creating = yield* BoundedAdapter.make(connection).createPage(connection.defaultContext).pipe(
+        Operation.named("UserContext.newPage"),
+        Deadline.within(
+          options.holdAutomation !== undefined
+            ? "20 seconds"
+            : !options.holdProxy && options.unanswered === undefined
+            ? options.deadline ?? "5 seconds"
+            : options.deadline ?? "300 millis"
+        ),
+        Effect.exit,
+        Effect.flatMap((exit) => Deferred.succeed(created, exit)),
+        Effect.forkScoped
+      )
+    }
   } else {
     yield* report
   }
@@ -380,6 +395,7 @@ const makeHarness = Effect.fnUntraced(function*(options: {
     fromTarget: (message: object, targetId = "t1") => fromTarget(targetId, message),
     treeRequests,
     commands,
+    listings: () => listings,
     discoveryTreeCount: () => discoveryTreeCount,
     seen,
     until,
@@ -427,6 +443,22 @@ describe("A new stock WebKit page's setup", () => {
       const exit = yield* Deferred.await(h.created)
       assert(Exit.isSuccess(exit), String(Option.getOrUndefined(Exit.findErrorOption(exit))))
     }).pipe(Effect.scoped))
+
+  it.live(
+    "stops searching for an unpaired window when the caller interrupts UserContext.newPage",
+    () =>
+      Effect.gen(function*() {
+        const h = yield* makeHarness({ launched: true, publicPage: true, unmarked: true })
+        const before = h.listings()
+        yield* Fiber.interrupt(h.creating!).pipe(Effect.forkScoped)
+        const closed = yield* Deferred.await(h.closed).pipe(BrowserClock.timeoutOn(BrowserClock.live, 1000))
+        assert(
+          Option.isSome(closed),
+          `window still open 1 s after interruption, ${h.listings() - before} more listings`
+        )
+      }).pipe(Effect.scoped),
+    10_000
+  )
 
   it.live("keeps waiting for a listed window announced six seconds after a popup closes", () =>
     Effect.gen(function*() {
