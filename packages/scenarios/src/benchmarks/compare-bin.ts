@@ -183,6 +183,7 @@ try {
           : [
             "bin.ts",
             "runner.ts",
+            "failures.ts",
             "benchmarks/remote.ts",
             "measure.ts",
             "report.ts",

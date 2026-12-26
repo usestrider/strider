@@ -20,7 +20,8 @@ export const runScenarios = async (
   chosen: ReadonlyArray<Scenario>,
   runs: number,
   runners: (scenario: Scenario) => {
-    readonly strider: () => Promise<string>
+    /** Given which attempt it is: `initial`, the untimed one, or the timed repetition's number */
+    readonly strider: (attempt: string) => Promise<string>
     readonly playwright?: (() => Promise<string>) | undefined
   },
   log: (line: string) => void,
@@ -35,7 +36,7 @@ export const runScenarios = async (
       ? (["strider"] as const)
       : (["strider", "playwright"] as const)
     const outcome = {
-      strider: await outcomeOf(run.strider, scenario.expected),
+      strider: await outcomeOf(() => run.strider("initial"), scenario.expected),
       playwright: run.playwright === undefined ? undefined : await outcomeOf(run.playwright, scenario.expected)
     }
     for (const library of libraries) {
@@ -52,7 +53,7 @@ export const runScenarios = async (
       if (run.playwright === undefined) throw new Error(`No Playwright twin for ${scenario.name}`)
       await remoteSamples(scenario.name, async (library, repetition) => {
         const started = performance.now()
-        const result = await outcomeOf(run[library]!, scenario.expected)
+        const result = await outcomeOf(() => run[library]!(String(repetition)), scenario.expected)
         const ms = performance.now() - started
         const sample = { library, repetition, ms, outcome: result }
         samples.push(sample)
@@ -68,7 +69,7 @@ export const runScenarios = async (
         for (const library of order) {
           attempts[library]++
           const started = performance.now()
-          const result = await outcomeOf(run[library]!, scenario.expected)
+          const result = await outcomeOf(() => run[library]!(String(i + 1)), scenario.expected)
           const ms = performance.now() - started
           const sample = { library, repetition: i + 1, ms, outcome: result }
           samples.push(sample)
