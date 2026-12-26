@@ -570,6 +570,8 @@ export interface State extends Kit.Ending {
   }>
   /** Connection-owned declaration cleanup can finish after its caller stops waiting. */
   readonly cleanupScope: Scope.Scope
+  /** The model's wait for a release on a closing page (`AdapterConnection.closingPages`). */
+  closingWait?: Adapter.ClosingWait | undefined
   readonly options: Adapter.ConnectOptions
   readonly ids: Kit.Ids
   /** The names this connection gives its sandboxes on the wire. */
