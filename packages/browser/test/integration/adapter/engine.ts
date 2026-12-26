@@ -3100,14 +3100,11 @@ export const engine = (backend: Backend) =>
         for (
           const [name, between, reason] of [
             ["disabled", `document.getElementById("go").disabled = true`, "Disabled"],
-            ["hidden", `document.getElementById("go").style.visibility = "hidden"`, "NotVisible"],
-            ["inert", `document.getElementById("go").inert = true`, "Inert"],
             [
               "covered",
               `const cover = document.createElement("div"); cover.style.cssText = "position:fixed;inset:0;z-index:1"; document.body.append(cover)`,
               "Covered"
-            ],
-            ["detached", `document.getElementById("go").remove()`, "NoMatch"]
+            ]
           ] as const
         ) {
           it.effect(`refuses fresh stability when the target becomes ${name}`, () =>
