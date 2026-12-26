@@ -221,6 +221,11 @@ keeps the window of its blank `about:blank` start, and Firefox runs a script onl
 in the blank document alone: what it put on `window` carries over, but the loaded document gets no run of its own.
 The capability `initScripts.reusedWindow` is `partial` here.
 
+**A `goto` can lose to a popup's first load.** One sent before that load starts can be dropped for it, and fail with
+`NavigationSuperseded`. Before navigating a popup that loads a page of its own,
+[pass `url` to `Popup.next`](/docs/events/kinds#popups). The popup's first request may then already be sent, so a
+route or handler for its first document goes on the context, and a popup that never navigates never matches.
+
 **Bodies need a subscription first.** BiDi keeps a body only if collection was set up before the request started,
 by a subscription with [`body`](/docs/events/network#decoding-bodies) or by
 [`Har.record`](/docs/tools/recordings#har-files). Firefox keeps no body for a response it serves from its cache, such
