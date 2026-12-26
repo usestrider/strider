@@ -1,11 +1,12 @@
 /**
- * Where the `launch` scenario's time goes on Firefox: two Strider checkouts and Playwright, one attempt of each per
- * round in rotated order, timed at each boundary of the program. Every arm runs in the driver's environment, so on the
- * same Firefox (Playwright on its patched one).
+ * Where the `launch` scenario's time goes on Firefox: two Strider checkouts, the head one again with
+ * `startupCacheDirectory`, and Playwright, one attempt of each per round in rotated order, timed at each boundary of the
+ * program. Every arm runs in the driver's environment, so on the same Firefox (Playwright on its patched one).
  */
 import { execFileSync, fork } from "node:child_process"
 import { createHash } from "node:crypto"
 import * as fs from "node:fs"
+import * as os from "node:os"
 import * as path from "node:path"
 import { start } from "../site.ts"
 import { tCritical } from "./paired.ts"
@@ -28,7 +29,7 @@ export interface WireMessage {
   readonly type?: string | undefined
 }
 
-export const arms = ["base", "head", "playwright"] as const
+export const arms = ["base", "head", "cached", "playwright"] as const
 export type Arm = typeof arms[number]
 
 export interface Sample {
@@ -37,9 +38,9 @@ export interface Sample {
   readonly marks: Marks
 }
 
-/** Every order of the three arms, so each follows each other one equally often */
+/** A balanced Latin square: over four rounds, each arm follows each other one once */
 export const order = (round: number): ReadonlyArray<Arm> => {
-  const orders = [[0, 1, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0], [1, 0, 2], [0, 2, 1]]
+  const orders = [[0, 1, 3, 2], [1, 2, 0, 3], [2, 3, 1, 0], [3, 0, 2, 1]]
   return orders[round % orders.length]!.map((i) => arms[i]!)
 }
 
@@ -82,7 +83,8 @@ export const summarize = (samples: ReadonlyArray<Sample>): string => {
     const times = (arm: Arm) =>
       samples.filter((sample) => sample.arm === arm).sort((a, b) => a.round - b.round)
         .map((sample) => duration(sample.marks, from, to))
-    const [base, head, playwright] = arms.map(times) as [
+    const [base, head, cached, playwright] = arms.map(times) as [
+      Array<number | undefined>,
       Array<number | undefined>,
       Array<number | undefined>,
       Array<number | undefined>
@@ -95,15 +97,52 @@ export const summarize = (samples: ReadonlyArray<Sample>): string => {
       const { high, low, mean } = difference(after, before)
       return `${signed(mean)} [${signed(low)}, ${signed(high)}]`
     }
-    return `| ${name} | ${middle(base)} | ${middle(head)} | ${middle(playwright)} | ${paired(head, base)} | ${
-      paired(head, playwright)
+    return `| ${name} | ${[base, head, cached, playwright].map(middle).join(" | ")} | ${
+      [
+        paired(head, base),
+        paired(head, playwright),
+        paired(cached, base),
+        paired(cached, head),
+        paired(cached, playwright)
+      ].join(" | ")
     } |`
   })
   return [
     "Median milliseconds per phase. Differences are the mean of the paired differences with its 95% interval.",
     "",
-    "| Phase | Base | Head | Playwright | Head − base | Head − Playwright |",
-    "|---|---|---|---|---|---|",
+    "Cached is head with `startupCacheDirectory`, its directory filled before the timed rounds.",
+    "",
+    "| Phase | Base | Head | Cached | Playwright | Head − base | Head − Playwright | Cached − base | Cached − head | Cached − Playwright |",
+    "|---|---|---|---|---|---|---|---|---|---|",
+    ...rows,
+    ""
+  ].join("\n")
+}
+
+/** A head launch without a filled directory to start from, beside a plain one */
+export interface Fill {
+  readonly round: number
+  readonly plain: Marks
+  readonly filling: Marks
+}
+
+export const fillSummary = (fills: ReadonlyArray<Fill>): string => {
+  const rows = phases.flatMap(([name, from, to]) => {
+    const plain = fills.map((fill) => duration(fill.plain, from, to))
+    const filling = fills.map((fill) => duration(fill.filling, from, to))
+    if (plain.includes(undefined) || filling.includes(undefined)) return []
+    const { high, low, mean } = difference(filling as Array<number>, plain as Array<number>)
+    return [
+      `| ${name} | ${median(plain as Array<number>).toFixed(1)} | ${median(filling as Array<number>).toFixed(1)} | ${
+        mean.toFixed(1)
+      } [${low.toFixed(1)}, ${high.toFixed(1)}] |`
+    ]
+  })
+  return [
+    `The launch that fills the directory, beside a plain head launch, in ${fills.length} pairs timed apart from the rounds.`,
+    "",
+    "| Phase | Plain | Filling | Filling − plain |",
+    "|---|---|---|---|",
     ...rows,
     ""
   ].join("\n")
@@ -193,6 +232,7 @@ const patchedFirefox = (driver: string) => {
 
 const warmups = 3
 const logRounds = 5
+const fillRounds = 8
 const workerFile = "firefox-launch-phases-worker.ts"
 
 export const firefoxLaunchPhases = async (options: {
@@ -204,7 +244,7 @@ export const firefoxLaunchPhases = async (options: {
   checkPins(roots)
   const stock = process.env["STRIDER_FIREFOX"]
   if (!stock) throw new Error("STRIDER_FIREFOX must name the pinned browser executable")
-  const executables = { base: stock, head: stock, playwright: patchedFirefox(roots.driver) }
+  const executables = { base: stock, head: stock, cached: stock, playwright: patchedFirefox(roots.driver) }
   fs.writeFileSync(
     path.join(output, "firefox.json"),
     JSON.stringify(
@@ -221,12 +261,17 @@ export const firefoxLaunchPhases = async (options: {
     fs.copyFileSync(path.join(import.meta.dirname, file), path.join(output, "driver/benchmarks", file))
   }
 
-  const site = await start()
-  const worker = (arm: Arm) => {
-    const root = arm === "playwright" ? roots.driver : roots[arm]
+  const caches = fs.mkdtempSync(path.join(os.tmpdir(), "strider-launch-cache-"))
+  // Once per checkout, before any worker starts: two arms share head's, and a rewrite under a starting one empties it
+  for (const root of [roots.base, roots.head]) {
     const file = path.join(root, "packages/scenarios/src/benchmarks", workerFile)
     // Read first: a checkout may be the driver itself
-    if (arm !== "playwright") fs.writeFileSync(file, fs.readFileSync(path.join(import.meta.dirname, workerFile)))
+    fs.writeFileSync(file, fs.readFileSync(path.join(import.meta.dirname, workerFile)))
+  }
+  const site = await start()
+  const worker = (arm: Arm) => {
+    const root = arm === "playwright" ? roots.driver : roots[arm === "cached" ? "head" : arm]
+    const file = path.join(root, "packages/scenarios/src/benchmarks", workerFile)
     const log = fs.openSync(path.join(output, `${arm}.log`), "w")
     const library = arm === "playwright" ? "playwright" : "strider"
     const child = fork(file, [library, site.origin, executables[arm]], {
@@ -252,24 +297,47 @@ export const firefoxLaunchPhases = async (options: {
       })
     return { child, reply, ready: reply() }
   }
-  const workers = { base: worker("base"), head: worker("head"), playwright: worker("playwright") }
+  const workers = {
+    base: worker("base"),
+    head: worker("head"),
+    cached: worker("cached"),
+    playwright: worker("playwright")
+  }
   try {
     await Promise.all(Object.values(workers).map((each) => each.ready))
-    const attempt = async (arm: Arm, log: boolean) => {
+    const attempt = async (arm: Arm, log: boolean, cache = arm === "cached" ? `${caches}/filled` : undefined) => {
       const answer = workers[arm].reply()
-      workers[arm].child.send({ log })
+      workers[arm].child.send({ log, cache })
       const { marks, messages, value } = await answer
       if (value !== "0") throw new Error(`${arm} read ${JSON.stringify(value)}, expected "0"`)
       return { marks: marks as Marks, messages: messages as Array<WireMessage> }
     }
+    // A head that ignores the option would pass its plain launches off as cached ones
+    await attempt("cached", false)
+    if (!fs.existsSync(`${caches}/filled`) || fs.readdirSync(`${caches}/filled`).length === 0) {
+      throw new Error("head saved no startup cache")
+    }
     const samples: Array<Sample> = []
     for (let round = -warmups; round < runs; round++) {
-      for (const arm of order(round < 0 ? round + 6 : round)) {
+      for (const arm of order(round < 0 ? round + 4 : round)) {
         const { marks } = await attempt(arm, false)
         const sample = { arm, round, marks }
         fs.appendFileSync(path.join(output, "samples.ndjson"), `${JSON.stringify(sample)}\n`)
         if (round >= 0) samples.push(sample)
       }
+    }
+    const fills: Array<Fill> = []
+    for (let round = 0; round < fillRounds; round++) {
+      const marks: Partial<Record<"plain" | "filling", Marks>> = {}
+      for (const kind of round % 2 === 0 ? ["plain", "filling"] as const : ["filling", "plain"] as const) {
+        const result = kind === "plain"
+          ? await attempt("head", false)
+          : await attempt("cached", false, `${caches}/empty-${round}`)
+        marks[kind] = result.marks
+      }
+      const fill = { round, ...marks } as Fill
+      fs.appendFileSync(path.join(output, "fills.ndjson"), `${JSON.stringify(fill)}\n`)
+      fills.push(fill)
     }
     const logged = []
     for (let round = 0; round < logRounds; round++) {
@@ -279,9 +347,13 @@ export const firefoxLaunchPhases = async (options: {
         logged.push(result)
       }
     }
-    fs.writeFileSync(path.join(output, "phases-summary.md"), `${summarize(samples)}\n${stallSummary(logged)}`)
+    fs.writeFileSync(
+      path.join(output, "phases-summary.md"),
+      `${summarize(samples)}\n${fillSummary(fills)}\n${stallSummary(logged)}`
+    )
   } finally {
     for (const { child } of Object.values(workers)) child.kill()
     await site.close()
+    fs.rmSync(caches, { recursive: true, force: true })
   }
 }

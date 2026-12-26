@@ -28,6 +28,7 @@ import { createRequire } from "node:module"
 import * as os from "node:os"
 import * as path from "node:path"
 import { chromium, firefox as playwrightFirefox } from "playwright-core"
+import { remote } from "./benchmarks/remote.ts"
 import { browserArgs, descendants, rendererCpu, type Stats, stats } from "./measure.ts"
 import * as Recordings from "./recordings.ts"
 import { type Measurements, writeRunReport } from "./report.ts"
@@ -285,12 +286,39 @@ const launchScenario = {
     "Launches a fresh browser, creates one page, loads and reads the local fixture, then closes the page/context and browser. Includes shutdown equally on both sides.",
   expected: "0"
 } as typeof scenarios[number]
+// Firefox alone, in an ordinary run: the same program with Strider keeping its startup cache, which the warmup fills
+const startupCache = files.temporary("startup-cache")
+const launchCachedScenario = {
+  name: "launch-cached",
+  title: "Launch, first page, and shutdown, with Strider's startup cache on",
+  description:
+    "The launch program with `startupCacheDirectory` on for Strider, its directory filled by a launch of its own before the row's first attempt. The \"Launch, first page, and shutdown\" row is without it, which is the default. Playwright's side is the same in both.",
+  expected: "0"
+} as typeof scenarios[number]
+const launchLayers = {
+  launch: layer,
+  "launch-cached": Firefox.layer({ executablePath, startupCacheDirectory: startupCache }).pipe(
+    Layer.provide(NodeSocket.layerWebSocketConstructor),
+    Layer.provideMerge(NodeServices.layer)
+  )
+}
+// The warmup that fills the directory. A save that fails only warns, so the set is looked for before the row is timed
+const fillStartupCache = async () => {
+  const runtime = ManagedRuntime.make(launchLayers["launch-cached"])
+  await runtime.runPromise(Effect.void)
+  await runtime.dispose()
+  const sets = fs.existsSync(startupCache) ? fs.readdirSync(startupCache) : []
+  if (!sets.some((name) => /^[0-9a-f]{16}-[0-9a-f]{16}-[1-9][0-9]*$/.test(name))) {
+    throw new Error("Strider saved no startup cache")
+  }
+}
+if (engine === "firefox" && !remote) await fillStartupCache()
 const launchResults = await runScenarios(
-  [launchScenario],
+  engine === "firefox" && !remote ? [launchScenario, launchCachedScenario] : [launchScenario],
   runs,
-  () => ({
+  (scenario) => ({
     strider: async () => {
-      const runtime = ManagedRuntime.make(layer)
+      const runtime = ManagedRuntime.make(launchLayers[scenario.name as keyof typeof launchLayers])
       try {
         return await runtime.runPromise(Effect.scoped(Effect.gen(function*() {
           const page = yield* Browser.newPage()
