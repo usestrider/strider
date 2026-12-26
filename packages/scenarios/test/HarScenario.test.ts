@@ -1,5 +1,6 @@
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import type * as Strider from "@usestrider/browser"
+import * as Data from "effect/Data"
 import * as Effect from "effect/Effect"
 import * as FileSystem from "effect/FileSystem"
 import { pipeArguments } from "effect/Pipeable"
@@ -89,11 +90,12 @@ vi.mock("@usestrider/browser", async (original) => {
     })
   }
 
+  class NotVisible extends Data.TaggedError("NotVisible")<{ readonly message: string }> {}
   const toBeVisible = (locator: { readonly text: string; readonly readText: Effect.Effect<string> }) =>
     Effect.flatMap(locator.readText, (shown) =>
       shown === locator.text
         ? Effect.void
-        : Effect.fail(new Error(`Expected page.getByText("${locator.text}") to be visible`)))
+        : Effect.fail(new NotVisible({ message: `Expected page.getByText("${locator.text}") to be visible` })))
 
   return { ...actual, Browser: { newPage }, Har: { record }, Expect: { toBeVisible } }
 })
