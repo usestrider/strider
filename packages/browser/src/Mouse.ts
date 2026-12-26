@@ -220,6 +220,11 @@ export interface Mouse {
    * moves meanwhile are a drag. The `"back"` and `"forward"` buttons fail with `Unsupported` on a backend that can't
    * send them (`input.sideButtons`).
    *
+   * **Details**
+   *
+   * As a page closes, one that doesn't answer the button's release, as one whose script never yields, is waited for
+   * at most 2 seconds.
+   *
    * **Gotchas**
    *
    * On Firefox, while a button pressed in a cross-site frame is held, a move outside that frame isn't sent: the

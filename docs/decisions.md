@@ -2794,6 +2794,9 @@ context is a process of its own.
 
 A script that never yields holds the replies too, and no browser reports it, so on a closing page a release that hasn't
 finished in 2 s is no longer waited for, and while it stays unfinished the page's later ones are sent without a wait.
+This holds on every browser, for declarations, bindings, WebSocket routes, JavaScript handles, held keys and buttons,
+and overlays. A context's release is treated so only where all its pages are closing, since a page that stays open
+needs its setting confirmed.
 One finalizer waits 2 s, not 30 s for everything declared on the page. A release of several commands writes each once
 the one before is answered, so a page busy for over 2 s that then recovers may run a caller's finalizer before such a
 release has finished. Rejected: skipping the release; a shorter deadline on every command, which adds up over a page's
