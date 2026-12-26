@@ -10,8 +10,10 @@ import {
   Deadline,
   Dialog,
   NetworkRequest,
+  Operation,
   type Page,
   PageNavigation,
+  Route,
   Target,
   type WebSocketRoute
 } from "@usestrider/browser"
@@ -150,6 +152,37 @@ const timedOut = Effect.fnUntraced(function*(page: Page.Page, url: string) {
 export const stalledNavigation = <E>(name: string, backend: Layer.Layer<Browser.Browser, E>) =>
   describe(`${name} stalled navigation`, () => {
     layer(backend, { excludeTestServices: true, timeout })((it) => {
+      it.effect(
+        "keeps a replacement route when the previous route's release outlives its caller",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const served = yield* stallingServer
+            const page = yield* Browser.newPage()
+            yield* page.goto(served.fixture("<p>start</p>"), { waitUntil: "load" })
+            const closing = yield* Scope.fork(yield* Effect.scope)
+            yield* page.route("**/fixture*", () => Route.abort()).pipe(Scope.provide(closing))
+            const busy = yield* page.evaluateInMainWorld(() => {
+              const until = Date.now() + 3_500
+              while (Date.now() < until) {
+                // Hold the reply to the removal until after its caller's deadline.
+              }
+            }).pipe(Deadline.within("500 millis"), Effect.flip)
+            assert(Deadline.isTimeout(busy), String(busy))
+            yield* Scope.close(closing, Exit.void).pipe(
+              Operation.named("release routes"),
+              Deadline.within("500 millis")
+            )
+            let hits = 0
+            yield* page.route("**/fixture*", () => {
+              hits++
+              return Route.continue
+            })
+            yield* page.goto(served.fixture("<p>next</p>"), { waitUntil: "load" })
+            assert.strictEqual(hits, 1)
+          })),
+        timeout
+      )
+
       it.effect(
         "restores a page's viewport before the next finalizer while a separate page shows a dialog",
         () =>
