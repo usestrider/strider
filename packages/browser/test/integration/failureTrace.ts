@@ -209,13 +209,14 @@
  * frame's attach, and a race can come out differently. STRIDER_POINTER_CAPTURE=0 leaves the capture out and keeps
  * `pointer-dispatch`. Firefox and WebKit have no capture.
  *
- * The shared-context suites (`slice/sharedContext.ts`) read the context's storage from each page as it closes, with a
- * 5 second deadline. Typed Deadline.Timeout errors and the older wrapped export timeout
- * (Rejected with the exact hint `UserContext.exportStorageState timed out while resolving`) trigger the probes;
- * unrelated rejections do not. This includes cookie reads as well as page evaluation, and does not establish
- * which browser subsystem stalled. When the read isn't answered in time, on any backend, the entries record,
- * on the `shared-context` connection, up to three further steps. Each has a budget of 2 seconds of its own, whatever
- * deadline encloses the read, and is also raced against that long on the browser clock: (1) whether the same page
+ * The shared-context suites (`slice/sharedContext.ts`) read storage from each page as it closes, with a 5 second
+ * deadline. Where `cookies` isn't `supported` (WebKit), that is an export of the context, cookies included, and a typed
+ * Deadline.Timeout or the older wrapped export timeout (Rejected with the exact hint `UserContext.exportStorageState
+ * timed out while resolving`) triggers the probes. Elsewhere only a document already open on the page that isn't read
+ * in time does: not a timeout going back to an earlier origin, or listing cookies after the case. Unrelated rejections
+ * never do, and a trigger doesn't establish which browser subsystem stalled. When it fires, the entries record, on the
+ * `shared-context` connection, up to three further steps. Each has a budget of 2 seconds of its own, whatever deadline
+ * encloses the read, and is also raced against that long on the browser clock: (1) whether the same page
  * still answers `1 + 1`; (2) whether a new page in the same context, on the stalled page's origin, opens, navigates
  * there and answers `indexedDB.databases()`; (3) how long closing that new page took. Each entry holds `probe`,
  * `outcome` (`answered`, `timed out`, `failed: ...`, or `skipped: no origin`) and, except when skipped, `millis`,

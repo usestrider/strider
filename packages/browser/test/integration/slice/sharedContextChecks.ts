@@ -131,8 +131,119 @@ export const sharedContextChecks = (name: string, backend: Layer.Layer<Browser.B
         }
       )
 
+      it.effect(
+        "keeps the shared context after a case that leaves nothing on the page it shows",
+        () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const shared = yield* SharedContext.Shared
+            const before = yield* shared.current
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(fixtureUrl(origin, "<p>nothing</p>"), { waitUntil: "load" })
+            }))
+            assert.deepStrictEqual(yield* shared.settle, [])
+            assert.strictEqual(yield* shared.current, before)
+          }),
+        timeout
+      )
+
+      /** Leaves a `localStorage` item and an IndexedDB database in the page's own world. */
+      const leaveStorage = async () => {
+        localStorage.setItem("left", "1")
+        await new Promise<void>((resolve, reject) => {
+          const opening = indexedDB.open("left")
+          opening.onsuccess = () => {
+            opening.result.close()
+            resolve()
+          }
+          opening.onerror = () => reject(opening.error)
+        })
+      }
+      const storage = [/1 localStorage item\(s\) on /, /1 IndexedDB database\(s\) on /]
+
+      const shown = {
+        "a cookie": {
+          leave: [() => {
+            document.cookie = "left=1; max-age=600"
+          }],
+          named: [/a cookie left for /]
+        },
+        "localStorage and IndexedDB": { leave: [leaveStorage], named: storage },
+        "localStorage behind the sessionStorage getter": {
+          leave: [() => {
+            localStorage.setItem("left", "1")
+            Object.defineProperty(window, "localStorage", Object.getOwnPropertyDescriptor(window, "sessionStorage")!)
+          }],
+          named: [/1 localStorage item\(s\) on /]
+        },
+        "storage behind a replaced localStorage and indexedDB": {
+          leave: [leaveStorage, () => {
+            Object.defineProperty(window, "localStorage", { configurable: true, value: { length: 0 } })
+            IDBFactory.prototype.databases = () => Promise.resolve([])
+          }],
+          named: storage
+        }
+      }
+
+      for (const [what, { leave, named }] of Object.entries(shown)) {
+        it.effect(
+          `names ${what} left by the page it shows, and replaces the shared context`,
+          () =>
+            Effect.gen(function*() {
+              const { origin } = yield* site
+              const shared = yield* SharedContext.Shared
+              const before = yield* shared.current
+              yield* Effect.scoped(Effect.gen(function*() {
+                const page = yield* SharedContext.newPage
+                yield* page.goto(fixtureUrl(origin, "<p>shown</p>"), { waitUntil: "load" })
+                for (const each of leave) yield* page.evaluateInMainWorld(each)
+              }))
+              const left = (yield* shared.settle).join("; ")
+              for (const each of named) assert.match(left, each)
+              assert.notStrictEqual(yield* shared.current, before)
+            }),
+          timeout
+        )
+      }
+
       for (const source of ["previous document", "cross-origin frame", "service worker"] as const) {
         it.effect(`rejects ${source} state left in the shared context, and replaces it`, () => leaves(source), timeout)
+      }
+
+      for (const dirty of [true, false]) {
+        const outcome = dirty ? "names what it left and replaces the context" : "keeps the clean context"
+        it.effect(`when a script shadows localStorage, ${outcome}`, () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const shared = yield* SharedContext.Shared
+            const before = yield* shared.current
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              const script = dirty
+                ? `window.localStorage.setItem("left", "1")
+                  window.opened = new Promise((done) => {
+                    const request = window.indexedDB.open("left")
+                    request.onsuccess = () => done(request.result.close())
+                  })
+                  const localStorage = { length: 0 }
+                  const indexedDB = Object.create({ databases: async () => [] })`
+                : "const localStorage = {}"
+              yield* page.goto(fixtureUrl(origin, `<script>${script}</script>`), { waitUntil: "load" })
+              assert.strictEqual(yield* page.evaluateInMainWorld(() => window.localStorage.length), dirty ? 1 : 0)
+              yield* page.evaluateInMainWorld(() => (window as unknown as { opened?: Promise<void> }).opened)
+            }))
+            const left = yield* shared.settle
+            const after = yield* shared.current
+            if (dirty) {
+              assert.match(left.join("; "), /1 IndexedDB database/, `same context: ${before === after}`)
+              assert.match(left.join("; "), /1 localStorage item/)
+              assert.notStrictEqual(after, before)
+            } else {
+              assert.deepStrictEqual(left, [])
+              assert.strictEqual(after, before)
+            }
+          }), timeout)
       }
     })
   })

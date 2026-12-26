@@ -1,7 +1,16 @@
 /** Shared-context isolation across interrupted cases and bounded storage reads. */
 import { assert, describe, it, type Vitest } from "@effect/vitest"
-import { Browser, Deadline, type Page, type Target, type UserContext } from "@usestrider/browser"
+import {
+  Browser,
+  Deadline,
+  type Page,
+  type PageNavigation,
+  Target,
+  type Url,
+  type UserContext
+} from "@usestrider/browser"
 import * as Cause from "effect/Cause"
+import * as Clock from "effect/Clock"
 import * as Deferred from "effect/Deferred"
 import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
@@ -14,6 +23,9 @@ import { TestClock } from "effect/testing"
 import type { TestContext } from "vitest"
 import type * as Adapter from "../src/internal/adapter.ts"
 import * as BoundedAdapter from "../src/internal/boundedAdapter.ts"
+import * as BrowserImpl from "../src/internal/browser.ts"
+import * as BrowserClock from "../src/internal/browserClock.ts"
+import * as Fake from "../src/internal/fake.ts"
 import * as Handles from "../src/internal/handles.ts"
 import * as Operation from "../src/internal/operation.ts"
 import { Recycler, recycling } from "./integration/slice/recycledBrowser.ts"
@@ -728,4 +740,224 @@ describe("SharedContext", () => {
       assert.include(navigations, "https://example.test/")
       assert.notStrictEqual(yield* shared.current, firstContext)
     }).pipe(Effect.scoped, Effect.provide(SharedContext.layer(Browser.layerTest("")))))
+
+  /** A fake browser whose `cookies` capability reads as given. */
+  const withCookies = (status: "supported" | "partial") =>
+    Layer.effect(
+      Browser.Browser,
+      Effect.map(Browser.Browser, (browser) =>
+        Browser.Browser.of(Object.assign(Object.create(Object.getPrototypeOf(browser)), browser, {
+          capabilities: Effect.map(browser.capabilities, (set) =>
+            new Browser.CapabilitySet({
+              entries: [...set.entries, { name: "cookies", status, evidence: "test", limitations: [] }]
+            }))
+        })))
+    ).pipe(Layer.provideMerge(Browser.layerTest("")))
+
+  for (const [status, exports] of [["supported", 0], ["partial", 1]] as const) {
+    it.effect(`exports a closing page's storage ${exports} time(s) where cookies are ${status}`, () =>
+      Effect.gen(function*() {
+        const shared = yield* SharedContext.Shared
+        const { adapter } = modelOf(yield* shared.current)
+        const cookies = adapter.cookies
+        let exported = 0
+        ;(adapter as { cookies: typeof cookies }).cookies = (id, within) =>
+          Effect.flatMap(Operation.current, (current) => {
+            if (Option.isSome(current) && current.value.name === "UserContext.exportStorageState") exported++
+            return cookies(id, within)
+          })
+        yield* guarded("closes a page", () =>
+          Effect.gen(function*() {
+            yield* SharedContext.newPage
+          }))
+        assert.strictEqual(exported, exports)
+      }).pipe(Effect.scoped, Effect.provide(SharedContext.layer(withCookies(status)))))
+  }
+
+  it.effect("fails a case whose page doesn't answer the storage read, and probes it, without an export", () =>
+    Effect.gen(function*() {
+      const shared = yield* SharedContext.Shared
+      const firstContext = yield* shared.current
+      const { adapter } = modelOf(firstContext)
+      const originalNavigate = adapter.navigate
+
+      const entered = yield* Deferred.make<void>()
+      const evaluations: Array<string> = []
+      const navigations: Array<string> = []
+      const bounded = BoundedAdapter.make({
+        ...adapter,
+        realm: () => Effect.succeed("realm-1" as Target.RealmId),
+        evaluate: () =>
+          Effect.flatMap(Operation.current, (current) => {
+            evaluations.push(Option.isSome(current) ? current.value.name : "")
+            return Deferred.succeed(entered, undefined).pipe(Effect.andThen(Effect.never))
+          })
+      } as unknown as Adapter.AdapterConnection)
+      ;(adapter as { realm: typeof bounded.realm; evaluate: typeof bounded.evaluate }).realm = bounded.realm
+      ;(adapter as { realm: typeof bounded.realm; evaluate: typeof bounded.evaluate }).evaluate = bounded.evaluate
+
+      const running = yield* Effect.forkChild(
+        guarded("stalled storage read", () =>
+          Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto("https://example.test/")
+            ;(adapter as { navigate: typeof originalNavigate }).navigate = (navigable, url, options) => {
+              navigations.push(url)
+              return originalNavigate(navigable, url, options)
+            }
+          }))
+      )
+      yield* Deferred.await(entered)
+      // The read's 5 seconds, then each probe's 2, which starts once the one before has ended
+      for (let second = 0; second < 30 && running.pollUnsafe() === undefined; second++) {
+        yield* TestClock.adjust("1 second")
+      }
+      const exit = yield* Fiber.await(running)
+
+      if (!Exit.isFailure(exit)) assert.fail("expected the case to fail")
+      assert.include(Cause.pretty(exit.cause), "storage that couldn't be read: ")
+      assert.include(evaluations, "Page.evaluate", "the stalled page was asked again")
+      assert.include(navigations, "https://example.test/", "a new page was sent to the origin")
+      assert.notStrictEqual(yield* shared.current, firstContext)
+    }).pipe(Effect.scoped, Effect.provide(SharedContext.layer(withCookies("supported")))))
+
+  it.effect("names the open page's storage and reports an unreadable frame when its read stalls", () =>
+    Effect.gen(function*() {
+      const clock = BrowserClock.fromClock(yield* Effect.service(Clock.Clock))
+      const entered = yield* Deferred.make<void>()
+      const child = Target.DocumentId.make("child-document")
+      let reads = 0
+      let emit!: Adapter.Sink
+      const backend = BrowserImpl.layer((sink) => {
+        emit = sink
+        return Fake.connect([], {
+          info: new Browser.Info(Fake.info),
+          capabilities: new Browser.CapabilitySet({
+            entries: [...Fake.capabilities, { name: "cookies", status: "supported", evidence: "test", limitations: [] }]
+          })
+        })(sink).pipe(Effect.map((fake): Adapter.AdapterConnection => ({
+          ...fake,
+          realm: (document) => Effect.succeed(Target.RealmId.make(String(document)))
+        })))
+      })
+      yield* Effect.gen(function*() {
+        const shared = yield* SharedContext.Shared
+        const before = yield* shared.current
+        // Leave the enclosing five-second bound as the only timer. A separate adapter timeout could
+        // finish the frame read first and let the whole read return normally.
+        const { adapter } = modelOf(before)
+        ;(adapter as { evaluate: typeof adapter.evaluate }).evaluate = (realm) =>
+          String(realm) === String(child)
+            ? Deferred.succeed(entered, undefined).pipe(Effect.andThen(Effect.never))
+            : Effect.succeed({
+              _tag: "Value",
+              value: {
+                type: "string",
+                value: JSON.stringify({
+                  origin: "https://example.test",
+                  localStorage: reads++ === 0 ? 1 : 0,
+                  databases: 0,
+                  registrations: 0
+                })
+              }
+            })
+        const running = yield* Effect.forkChild(guarded("stalled frame", () =>
+          Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto("https://example.test/")
+            const frame = Target.NavigableId.make("child")
+            yield* emit({ _tag: "FrameAdded", frame, parent: page.id, page: page.id })
+            yield* emit({
+              _tag: "DocumentCommitted",
+              navigable: frame,
+              document: child,
+              url: "https://example.test/child" as Url.Url,
+              origin: "https://example.test",
+              name: Option.none(),
+              createdBy: { _tag: "Navigation", navigation: "loaded" as PageNavigation.Id },
+              replaced: Option.none(),
+              evidence: "test"
+            })
+          })))
+        yield* Deferred.await(entered)
+        yield* TestClock.adjust("5 seconds")
+        const exit = yield* Fiber.await(running)
+        if (!Exit.isFailure(exit)) assert.fail("expected the case to fail")
+        assert.include(Cause.pretty(exit.cause), "1 localStorage item(s) on https://example.test")
+        assert.include(Cause.pretty(exit.cause), "storage that couldn't be read: ")
+        assert.notStrictEqual(yield* shared.current, before)
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(SharedContext.layer(backend)),
+        Effect.provideService(BrowserClock.CurrentClock, clock)
+      )
+    }))
+
+  for (const stall of ["the navigation back", "the read of the document navigated back to"] as const) {
+    for (const items of [1, 0]) {
+      const outcome = items > 0 ? "fails a case, naming what its open document holds," : "passes a case"
+      it.effect(`${outcome} where ${stall} never answers`, () =>
+        Effect.gen(function*() {
+          const shared = yield* SharedContext.Shared
+          const firstContext = yield* shared.current
+          const { adapter } = modelOf(firstContext)
+
+          const entered = yield* Deferred.make<void>()
+          const never = Deferred.succeed(entered, undefined).pipe(Effect.andThen(Effect.never))
+          // The fake browser commits every document at example.test, so the page's open one reads as another origin's,
+          // which leaves example.test to be navigated back to. Only the first read, the closing page's, finds the
+          // items, so no later one can name them in its place
+          let reads = 0
+          const bounded = BoundedAdapter.make({
+            ...adapter,
+            realm: () => Effect.succeed("realm-1" as Target.RealmId),
+            evaluate: () =>
+              Effect.suspend(() => {
+                const read = reads++
+                if (read > 0 && stall === "the read of the document navigated back to") return never
+                return Effect.succeed({
+                  _tag: "Value" as const,
+                  value: {
+                    type: "string" as const,
+                    value: JSON.stringify({
+                      origin: "https://open.test",
+                      localStorage: read === 0 ? items : 0,
+                      databases: 0,
+                      registrations: 0
+                    })
+                  }
+                })
+              })
+          } as unknown as Adapter.AdapterConnection)
+          ;(adapter as { realm: typeof bounded.realm; evaluate: typeof bounded.evaluate }).realm = bounded.realm
+          ;(adapter as { realm: typeof bounded.realm; evaluate: typeof bounded.evaluate }).evaluate = bounded.evaluate
+
+          const running = yield* Effect.forkChild(
+            guarded("stalled return", () =>
+              Effect.gen(function*() {
+                const page = yield* SharedContext.newPage
+                yield* page.goto("https://example.test/")
+                if (stall === "the navigation back") {
+                  ;(adapter as { navigate: typeof adapter.navigate }).navigate = () => never
+                }
+              }))
+          )
+          yield* Deferred.await(entered)
+          // The closing page's 5 seconds, then those of the page opened to read what it left pending
+          for (let second = 0; second < 30 && running.pollUnsafe() === undefined; second++) {
+            yield* TestClock.adjust("1 second")
+          }
+          const exit = yield* Fiber.await(running)
+
+          if (items === 0) {
+            assert.deepStrictEqual(exit, Exit.void)
+          } else {
+            if (!Exit.isFailure(exit)) assert.fail("expected the case to fail")
+            assert.include(Cause.pretty(exit.cause), "1 localStorage item(s) on https://open.test")
+            assert.notInclude(Cause.pretty(exit.cause), "couldn't be read")
+          }
+          assert.notStrictEqual(yield* shared.current, firstContext)
+        }).pipe(Effect.scoped, Effect.provide(SharedContext.layer(withCookies("supported")))))
+    }
+  }
 })
