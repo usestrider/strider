@@ -142,12 +142,14 @@ const targetCreated = (state: State, page: PageEntry, params: Target.TargetCreat
     }
     return
   }
+  const first = page.target === undefined && page.provisional === undefined
   const target: TargetEntry = {
     event: undefined as unknown as Event,
     targetId: info.targetId,
     session,
     page,
     provisional: info.isProvisional === true,
+    first,
     mainFrameId: undefined,
     intercepts: new Map(),
     interceptionEnabled: false,
@@ -157,7 +159,6 @@ const targetCreated = (state: State, page: PageEntry, params: Target.TargetCreat
   }
   target.event = eventContext(state, session, page, target, undefined)
   state.targets.set(session, target)
-  const first = page.target === undefined && page.provisional === undefined
   if (target.provisional) page.provisional = target
   else page.target = target
   // A target that arrives once the page is ready is a later navigation's, which no `newPage` or launch waits for
@@ -198,6 +199,10 @@ export const endedEvent = (
     target.ended = true
     const page = target.page
     const evidence = `webkit: the target's session ended (${reason.why})`
+    // A sync that failed, or fell behind, leaves no snapshot to settle the page with
+    if (reason.why === "modelUnavailable" && !page.ended && ownsPage(page, target)) {
+      settleReady(state, page, Option.some(new Protocol.ProtocolError({ reason })))
+    }
     if (target.transferred !== undefined) settleTransferred(state, target, evidence)
     for (const [key, request] of Array.from(state.requests)) {
       if (request.session !== session) continue
@@ -410,8 +415,17 @@ const installTree = (state: State, target: TargetEntry, tree: Page.FrameResource
 }
 
 /**
- * Reports a page ready, or its initialization failed, from the snapshot of its current target, once. A process swap
- * can end a page's first target before its snapshot applies, and then the target that replaced it does this.
+ * Whether a target may settle its page's readiness: the page's current target, or its first while that is still the
+ * provisional one. Any other provisional target may once it commits.
+ */
+const ownsPage = (page: PageEntry, target: TargetEntry): boolean =>
+  page.target === target || (target.first && page.provisional === target)
+
+/**
+ * Reports a page ready, or its initialization failed, once, for a target that owns the page (`ownsPage`): when its
+ * snapshot applies, when it commits having applied one, or when its session ends because its model became
+ * unavailable. A process swap can end a page's first target before its snapshot applies, and then the target that
+ * replaced it does this.
  */
 const settleReady = (state: State, page: PageEntry, failure: NonNullable<TargetEntry["applied"]>["failure"]) => {
   if (Deferred.isDoneUnsafe(page.ready)) return
@@ -527,8 +541,7 @@ export const snapshot = Effect.fnUntraced(function*(
         }
       }
       target.applied = { failure }
-      // A provisional target settles the page only once it commits; the first target may be reported as one
-      if (first || !target.provisional) settleReady(state, page, failure)
+      if (ownsPage(page, target)) settleReady(state, page, failure)
       return state.buffer.flush
     })
   } satisfies ProtocolClient.Synced
