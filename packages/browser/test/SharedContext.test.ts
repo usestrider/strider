@@ -733,13 +733,13 @@ describe("SharedContext", () => {
   const withCookies = (status: "supported" | "partial") =>
     Layer.effect(
       Browser.Browser,
-      Effect.map(Browser.Browser, (browser) => ({
-        ...browser,
-        capabilities: Effect.map(browser.capabilities, (set) =>
-          new Browser.CapabilitySet({
-            entries: [...set.entries, { name: "cookies", status, evidence: "test", limitations: [] }]
-          }))
-      }))
+      Effect.map(Browser.Browser, (browser) =>
+        Browser.Browser.of(Object.assign(Object.create(Object.getPrototypeOf(browser)), browser, {
+          capabilities: Effect.map(browser.capabilities, (set) =>
+            new Browser.CapabilitySet({
+              entries: [...set.entries, { name: "cookies", status, evidence: "test", limitations: [] }]
+            }))
+        })))
     ).pipe(Layer.provideMerge(Browser.layerTest("")))
 
   for (const [status, exports] of [["supported", 0], ["partial", 1]] as const) {
