@@ -9,9 +9,11 @@ import * as Logger from "effect/Logger"
 import * as Option from "effect/Option"
 import * as Scope from "effect/Scope"
 import * as SubscriptionRef from "effect/SubscriptionRef"
+import * as Deadline from "../src/Deadline.ts"
 import type * as Adapter from "../src/internal/adapter.ts"
 import * as Kit from "../src/internal/adapterKit.ts"
 import * as Declarations from "../src/internal/declarations.ts"
+import * as Operation from "../src/internal/operation.ts"
 import * as ProtocolClient from "../src/internal/protocolClient.ts"
 import * as Declare from "../src/internal/webkitAdapter/declare.ts"
 import type * as State from "../src/internal/webkitAdapter/state.ts"
@@ -57,6 +59,7 @@ const make = (send: Send = () => Effect.succeed({})) => {
     contexts: new Map([[context.id, context]]),
     frames: new Map([["main", { page, removed: false, document: { realms: [realm] } }]]),
     automation: {},
+    cleanupScope: Effect.runSync(Scope.make()),
     pausedRequests: new Map(),
     obligations: new Map(),
     buffer: { waitFor },
@@ -119,6 +122,33 @@ describe("WebKit declaration releases", () => {
       const closing = yield* Scope.close(declared, Exit.void).pipe(Effect.forkChild)
       yield* settle
       assert.isDefined(closing.pollUnsafe(), "the close still waits for the page's reply")
+    }).pipe(Effect.scoped))
+
+  it.effect("waits for a release only within the deadline of the operation closing its scope", () =>
+    Effect.gen(function*() {
+      const reply = yield* Deferred.make<unknown>()
+      let blocked = false
+      let answered = false
+      const { state, scope } = make(() =>
+        blocked
+          ? Deferred.await(reply).pipe(Effect.tap(() => Effect.sync(() => answered = true)))
+          : Effect.succeed({})
+      )
+      Object.assign(state, { cleanupScope: yield* Effect.scope })
+      const declared = yield* Scope.make()
+      yield* Declare.declare(state, scope, headers).pipe(Scope.provide(declared))
+      blocked = true
+      const closing = yield* Scope.close(declared, Exit.void).pipe(
+        Operation.named("test"),
+        Deadline.within(Duration.zero),
+        Effect.forkChild
+      )
+      yield* settle
+      assert.isDefined(closing.pollUnsafe(), "the close still waits for the page's reply")
+      // The release runs on, and takes its reply
+      yield* Deferred.succeed(reply, {})
+      yield* settle
+      assert.isTrue(answered)
     }).pipe(Effect.scoped))
 
   it.effect("waits for a page that stays open, dialog or not", () =>

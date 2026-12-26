@@ -5,6 +5,7 @@ import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
+import * as Scope from "effect/Scope"
 import * as SubscriptionRef from "effect/SubscriptionRef"
 import type * as Adapter from "../src/internal/adapter.ts"
 import * as Kit from "../src/internal/adapterKit.ts"
@@ -24,6 +25,7 @@ const make = () => {
   const context = { id: ids.userContext() } as State.ContextEntry
   const state = {
     ids,
+    cleanupScope: Effect.runSync(Scope.make()),
     registry: Declarations.make(),
     pages: new Map(),
     endedPages: new Map(),

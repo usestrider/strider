@@ -6,6 +6,7 @@
 import * as Effect from "effect/Effect"
 import * as Fiber from "effect/Fiber"
 import * as Option from "effect/Option"
+import * as Scope from "effect/Scope"
 import * as Semaphore from "effect/Semaphore"
 import * as SubscriptionRef from "effect/SubscriptionRef"
 import * as Protocol from "../../protocol/Protocol.ts"
@@ -14,6 +15,7 @@ import * as Network from "../../webkit-stock-protocol/Network.ts"
 import * as Page from "../../webkit-stock-protocol/Page.ts"
 import type * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
+import * as DeclarationCleanup from "../declarationCleanup.ts"
 import * as Declarations from "../declarations.ts"
 import * as Engine from "../engine.ts"
 import { refuseWebKitMedia, webKitPreferences } from "../mediaEmulation.ts"
@@ -516,11 +518,16 @@ export const declare = Effect.fnUntraced(
         })
         const viewport = declaration._tag === "Override" && declaration.override._tag === "Viewport"
         // The release runs apart from the declaring operation, whose command deadline has passed by the time a scope
-        // held longer than it closes
-        yield* Effect.addFinalizer(() =>
+        // held longer than it closes. It's owned by the connection, so the operation closing the scope waits for it only
+        // within its own deadline; a viewport's has a budget of its own
+        yield* Scope.addFinalizer(
+          yield* Effect.scope,
           viewport
             ? Viewport.reportCleanup(Viewport.cleanup(remove), "WebKit viewport release could not confirm restoration")
-            : Viewport.reportCleanup(Operation.detached(remove), releaseFailed)
+            : DeclarationCleanup.owned(
+              Viewport.reportCleanup(Operation.detached(remove), releaseFailed),
+              state.cleanupScope
+            )
         )
         yield* applyDeclaration(state, declaration, scope).pipe(
           restore,
