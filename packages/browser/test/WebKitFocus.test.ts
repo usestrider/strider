@@ -163,7 +163,7 @@ const unpairedCreationFixture = Effect.fnUntraced(function*(
   const sent: Array<string> = []
   let markedHandle: string | undefined
   const f = yield* fixture((command) =>
-    Effect.sync(() => {
+    Effect.sync((): unknown => {
       const params = (command.params ?? {}) as { handle?: string; browsingContextHandle?: string; function?: string }
       const handle = params.browsingContextHandle ?? params.handle
       sent.push(`${command.method} ${handle ?? ""}`.trim())
@@ -180,7 +180,10 @@ const unpairedCreationFixture = Effect.fnUntraced(function*(
           state.creating.set("context", 0)
           return { handle: "second" }
         case "Automation.getBrowsingContexts":
-          return { contexts: [{ handle: "first" }, { handle: "second" }] }
+          // A window whose page has ended is listed no more
+          return {
+            contexts: [...f.first.ended ? [] : [{ handle: "first" }], ...f.second.ended ? [] : [{ handle: "second" }]]
+          }
         case "Automation.evaluateJavaScriptFunction":
           // Whether the page has focus or its window carries the pairing mark.
           return {

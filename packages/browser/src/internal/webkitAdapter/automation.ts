@@ -200,7 +200,8 @@ const pairStep = (
   )
 
 // Automation announces no context, so a page not yet paired is looked for again, on the live clock, until it's found
-const pairingSchedule = Schedule.spaced("50 millis")
+const pairingInterval = "50 millis"
+const pairingSchedule = Schedule.spaced(pairingInterval)
 const pairingAttempts = 99
 
 const findPageHandle = Effect.fnUntraced(function*(state: State, page: PageEntry, inBackground: boolean) {
@@ -665,8 +666,9 @@ export const closeFailedPage = Effect.fnUntraced(function*(
 })
 
 /**
- * `wait`, for a page's setup, ended when the creation is abandoned (`ProtocolClient.CreationAbandoned`): a setup that
- * fails leaves its page unfinished, so only the creation's cleanup, which follows, closes it.
+ * `wait`, in a creation's search for its page, ended when the creation is abandoned
+ * (`ProtocolClient.CreationAbandoned`), so that the creation's cleanup, which follows, closes its window then: a
+ * setup that fails leaves its page unfinished, and a window may not have been announced yet.
  */
 const untilAbandoned = <A, E, R>(wait: Effect.Effect<A, E, R>): Effect.Effect<A, E | Adapter.AdapterError, R> =>
   Effect.flatMap(
@@ -712,7 +714,7 @@ const newPageLaunched = Effect.fnUntraced(function*(state: State, id: UserContex
       }
       return undefined
     }
-    // The end of a page passed over, which was this creation's if no other page could be
+    // The end of a page passed over, which was this creation's if Automation no longer lists its window
     let passed: Adapter.AdapterError | undefined
     const round = Effect.gen(function*() {
       yield* state.root().drainObserved
@@ -737,22 +739,25 @@ const newPageLaunched = Effect.fnUntraced(function*(state: State, id: UserContex
         const paired = yield* pairStep(state, page, (found) => found !== handle)
         if (Option.isSome(paired) && paired.value === handle) return Option.some(page.id)
       }
-      // With no page left to pair and none still to be announced, searching on can find nothing
-      if (
-        passed !== undefined && (state.creating.get(key) ?? 0) === 0 &&
-        ![...state.pages.values()].some((page) =>
-          page.context === context && !page.ended && !state.pageHandles.has(page)
-        )
-      ) return yield* Effect.fail(passed)
+      // The inspector announces popups too, so which pages are left says nothing of whether this window is one
+      if (passed !== undefined) {
+        const { contexts } = yield* untilAbandoned(automationOf(process, Automation.getBrowsingContexts()))
+        if (!contexts.some((listed) => listed.handle === handle)) return yield* Effect.fail(passed)
+      }
       return Option.none<L1Target.NavigableId>()
     })
-    // The page arrives as the inspector's event, which wakes the wait; its pairing is then looked for until found
-    const found = yield* state.buffer.waitFor(candidate).pipe(
-      Effect.andThen(round.pipe(
-        Effect.repeat({ schedule: pairingSchedule, times: pairingAttempts, until: Option.isSome })
-      )),
-      BrowserClock.onLive
-    )
+    // The page arrives as the inspector's event, which wakes the wait; its pairing is then looked for until found.
+    // Each wait ends with the creation, but not a pairing under way
+    const search = Effect.gen(function*() {
+      yield* untilAbandoned(state.buffer.waitFor(candidate))
+      let found = yield* round
+      for (let attempt = 0; attempt < pairingAttempts && Option.isNone(found); attempt++) {
+        yield* untilAbandoned(Effect.sleep(pairingInterval))
+        found = yield* round
+      }
+      return found
+    })
+    const found = yield* search.pipe(BrowserClock.onLive)
     if (Option.isSome(found)) {
       const page = yield* livePageOf(state, found.value)
       // Paired by another search, its setup may still be running; a refusal of its focus is read once that ends

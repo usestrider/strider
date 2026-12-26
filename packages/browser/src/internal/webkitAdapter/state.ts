@@ -77,7 +77,7 @@ export interface PageEntry {
    * failure of it kept in `focusFailure`; operations on the page wait for it. The page's ending settles it too.
    */
   initialization?: Deferred.Deferred<void> | undefined
-  /** Until when its setup waits for replies, as `SetupWait` says. */
+  /** Until when its setup, over once the page is ready, waits for replies, as `SetupWait` says. */
   readonly setupUntil?: SetupWait.Until | undefined
   /**
    * Done once the setup that follows the page's pairing with its Automation handle (its declared viewport and

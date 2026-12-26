@@ -79,11 +79,8 @@ const pageProxyCreated = (state: State, params: Envelope.PageProxyCreatedParams)
   const launchedCreated = state.automation !== undefined && !state.attachedAtConnect && pending > 0
   const launchedPopup = state.automation !== undefined && !state.attachedAtConnect && pending === 0
   if (launchedCreated) state.creating.set(params.browserContextId, pending - 1)
-  const setupUntil = state.attachedAtConnect
-    ? state.setupWait.atLaunch()
-    : launchedCreated
-    ? state.setupWait.asked(context.id)
-    : Option.none()
+  // The counts above don't say which page is which, so any page announced during a `newPage` may be the one it asked for
+  const setupUntil = state.attachedAtConnect ? state.setupWait.atLaunch() : state.setupWait.asked(context.id)
   const page: PageEntry = {
     event: undefined as unknown as Event,
     setupUntil,
@@ -162,10 +159,9 @@ const targetCreated = (state: State, page: PageEntry, params: Target.TargetCreat
   const first = page.target === undefined && page.provisional === undefined
   if (target.provisional) page.provisional = target
   else page.target = target
-  state.control.sync(
-    session,
-    SetupWait.syncUntil(page.setupUntil ?? Option.none())(gate(state, target, first, info.isPaused === true))
-  )
+  // A target that arrives once the page is ready is a later navigation's, which no `newPage` or launch waits for
+  const setupUntil = Deferred.isDoneUnsafe(page.ready) ? Option.none() : page.setupUntil ?? Option.none()
+  state.control.sync(session, SetupWait.syncUntil(setupUntil)(gate(state, target, first, info.isPaused === true)))
 }
 
 /**

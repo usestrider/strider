@@ -134,7 +134,18 @@ const makeHarness = Effect.fnUntraced(function*(options: {
   /** A launched browser whose Automation session makes the first page, in place of an attached one's. */
   readonly launched?: boolean | undefined
 } = {}) {
-  const browser = yield* makeBrowser
+  const fake = yield* makeBrowser
+  // Automation stops listing the requested window once its page proxy, "5", is destroyed
+  let listed = true
+  const browser: typeof fake = {
+    ...fake,
+    receive: (message) =>
+      Effect.suspend(() => {
+        const sent = message as { method?: string; params?: { pageProxyId?: string } }
+        if (sent.method === "Envelope.pageProxyDestroyed" && sent.params?.pageProxyId === "5") listed = false
+        return fake.receive(message)
+      })
+  }
   const initialTree = options.initialTree ?? {
     frame: makeFrame("0.1", "http://localhost/main", { loaderId: "L-main" }),
     resources: []
@@ -289,7 +300,7 @@ const makeHarness = Effect.fnUntraced(function*(options: {
           : command.method === "Automation.createBrowsingContext"
           ? Effect.as(options.holdProxy ? Effect.void : options.popupFirst ? popup : report, { handle: "h1" })
           : command.method === "Automation.getBrowsingContexts"
-          ? Effect.succeed({ contexts: [{ handle: "h1" }] })
+          ? Effect.sync(() => ({ contexts: listed ? [{ handle: "h1" }] : [] }))
           : command.method === "Automation.evaluateJavaScriptFunction"
           ? Effect.succeed({ result: "true" })
           : command.method === "Automation.waitForNavigationToComplete"
