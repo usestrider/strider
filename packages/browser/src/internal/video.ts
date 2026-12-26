@@ -13,6 +13,7 @@ import * as Deadline from "../Deadline.ts"
 import * as Reason from "../Reason.ts"
 import type * as VideoWriter from "../VideoWriter.ts"
 import * as Adapter from "./adapter.ts"
+import * as Kit from "./adapterKit.ts"
 import * as BrowserClock from "./browserClock.ts"
 import * as Operation from "./operation.ts"
 import * as VideoOptions from "./videoOptions.ts"
@@ -29,7 +30,8 @@ export interface Source {
   /**
    * A picture of the page now, for a recording that ends before `frames` sent one, or `undefined` when the source
    * has ended. It is then the recording's only picture: a frame from `frames` that arrives while it is being taken
-   * can be an older one, and is written only if there is no still. Without it, `frames` is awaited.
+   * can be an older one, and is written only if there is no still. A still that fails with the loss of the connection
+   * or the model writes no such frame: the recording fails with that error. Without `still`, `frames` is awaited.
    */
   readonly still?: Effect.Effect<VideoWriter.Frame | undefined, Adapter.AdapterError> | undefined
 }
@@ -228,7 +230,8 @@ export const record = Effect.fnUntraced(function*(
           ),
           Effect.catch((error) =>
             Effect.sync(() => {
-              useSpare()
+              // A loss fails the recording. This can be heard here before `ended` fails, so it is read off the error.
+              if (!(error.reason._tag === "Protocol" && Kit.isLost(error.reason.error))) useSpare()
               Deferred.doneUnsafe(first, Effect.fail(error))
             })
           ),
