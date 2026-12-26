@@ -162,7 +162,7 @@ export const capabilities = (
       ]),
       entry("console.frame", "partial", [
         "a frame's messages name no frame while it has a dedicated worker running, since Firefox sends the worker's " +
-        "messages as its owner's"
+        "messages as its owner's; nor do a replaced document's late messages if it had one"
       ]),
       entry("requests.cause", "partial", [
         "every request's cause is `Other`, since Firefox reports every request's initiator as `other`"
