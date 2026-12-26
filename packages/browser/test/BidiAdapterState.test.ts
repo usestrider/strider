@@ -1934,6 +1934,109 @@ describe("BidiAdapter state", () => {
       }))
   }
 
+  /** An iframe under `parent`, with a window realm and a dedicated worker of its own, `<context>-worker`. */
+  const addFrame = (handlers: Kit.Handlers<State.Event>, state: State.State, context: string, parent: string) => {
+    handlers.apply("browsingContext.contextCreated", {
+      context,
+      parent,
+      userContext: "default",
+      originalOpener: null,
+      clientWindow: "window",
+      url: "about:blank",
+      children: null
+    }, { state })
+    handlers.apply("script.realmCreated", { realm: `${context}-window`, context, type: "window", origin: "null" }, {
+      state
+    })
+    startWorker(handlers, state, `${context}-worker`, `${context}-window`)
+    return { navigable: state.navigables.get(context)!, worker: state.realms.get(`${context}-worker`)! }
+  }
+
+  const destroyFrame = (handlers: Kit.Handlers<State.Event>, state: State.State, context: string, parent: string) =>
+    handlers.apply("browsingContext.contextDestroyed", {
+      context,
+      parent,
+      userContext: "default",
+      originalOpener: null,
+      clientWindow: "window",
+      url: "about:blank",
+      children: null
+    }, { state })
+
+  /** The navigables and workers removed before the fact at `end`. */
+  const removedBefore = (facts: ReadonlyArray<Adapter.Fact>, end: number) => ({
+    navigables: facts.slice(0, end).flatMap((fact) => fact._tag === "NavigableRemoved" ? [fact.navigable] : []),
+    realms: facts.slice(0, end).flatMap((fact) => fact._tag === "RealmRemoved" ? [fact.realm] : [])
+  })
+
+  const committedNextPage = (facts: ReadonlyArray<Adapter.Fact>) => {
+    const committed = facts.findIndex((fact) => fact._tag === "DocumentCommitted" && fact.url === nextPage)
+    assert.isAtLeast(committed, 0)
+    return committed
+  }
+
+  it.effect("ends a replaced page's iframes, nested ones, and their workers before the commit", () =>
+    Effect.gen(function*() {
+      const { facts, page, state } = yield* withPage()
+      const handlers = nextPageHandlers()
+      const child = addFrame(handlers, state, "F1", page.bidi)
+      const nested = addFrame(handlers, state, "F2", "F1")
+      // No `contextDestroyed` yet for either
+      commitNextPage(handlers, state, page.bidi)
+      yield* state.buffer.flush
+      const removed = removedBefore(facts, committedNextPage(facts))
+      assert.sameMembers(removed.navigables, [child.navigable.id, nested.navigable.id])
+      assert.includeMembers(removed.realms, [child.worker.id, nested.worker.id])
+      assert.isEmpty(listedWorkers(facts, page.id))
+    }))
+
+  it.effect("ends the iframes of a replaced iframe document, and both documents' workers, before its commit", () =>
+    Effect.gen(function*() {
+      const { facts, page, state } = yield* withPage()
+      const handlers = nextPageHandlers()
+      const child = addFrame(handlers, state, "F1", page.bidi)
+      const nested = addFrame(handlers, state, "F2", "F1")
+      commitNextPage(handlers, state, "F1")
+      yield* state.buffer.flush
+      const removed = removedBefore(facts, committedNextPage(facts))
+      assert.sameMembers(removed.navigables, [nested.navigable.id])
+      assert.includeMembers(removed.realms, [child.worker.id, nested.worker.id])
+      assert.isEmpty(listedWorkers(facts, page.id))
+    }))
+
+  it.effect("removes a replaced page's iframes once when their contextDestroyed comes after the commit", () =>
+    Effect.gen(function*() {
+      const { facts, page, state } = yield* withPage()
+      const handlers = nextPageHandlers()
+      const child = addFrame(handlers, state, "F1", page.bidi)
+      const nested = addFrame(handlers, state, "F2", "F1")
+      commitNextPage(handlers, state, page.bidi)
+      destroyFrame(handlers, state, "F2", "F1")
+      destroyFrame(handlers, state, "F1", page.bidi)
+      yield* state.buffer.flush
+      const removed = removedBefore(facts, facts.length)
+      assert.sameMembers(removed.navigables, [child.navigable.id, nested.navigable.id])
+      assert.sameMembers(
+        removed.realms.filter((realm) => realm === child.worker.id || realm === nested.worker.id),
+        [child.worker.id, nested.worker.id]
+      )
+    }))
+
+  it.effect("keeps the iframe of an initial about:blank whose realms the commit reuses", () =>
+    Effect.gen(function*() {
+      const { facts, page, state } = yield* withPage()
+      const handlers = nextPageHandlers()
+      const child = addFrame(handlers, state, "F1", page.bidi)
+      const navigation = { context: page.bidi, navigation: "next", url: nextPage, timestamp: 2 }
+      handlers.apply("browsingContext.navigationStarted", navigation, { state })
+      handlers.apply("browsingContext.navigationCommitted", navigation, { state })
+      yield* state.buffer.flush
+      committedNextPage(facts)
+      assert.isEmpty(removedBefore(facts, facts.length).navigables)
+      assert.strictEqual(state.navigables.get("F1"), child.navigable)
+      assert.deepStrictEqual(listedWorkers(facts, page.id), [child.worker.id])
+    }))
+
   it.effect("ends a dedicated worker whose owner ends before its document commits", () =>
     Effect.gen(function*() {
       const { facts, page, realm, state } = yield* withPage()
