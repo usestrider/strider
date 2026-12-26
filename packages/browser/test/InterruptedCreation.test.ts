@@ -385,6 +385,49 @@ describe("A creation whose caller is interrupted", () => {
       })
     ))
 
+  // An older fork's `newPage` on a browser that answers nothing, beside an owned page whose release takes all of 30 s:
+  // one already under way adds nothing, and one started during the closing gets 30 s from its own start
+  for (
+    const { closes, name, startsAt } of [
+      { name: "pending since before the closing", startsAt: 0, closes: 30_000 },
+      { name: "started 10 s into the closing", startsAt: 10_000, closes: 40_000 }
+    ]
+  ) {
+    it.effect(`waits for an older fork's page ${name} until ${closes / 1000} s`, () =>
+      run((gates) =>
+        Effect.gen(function*() {
+          const context = yield* defaultContext
+          const scope = yield* Scope.make()
+          const start = yield* Deferred.make<void>()
+          yield* Deferred.await(start).pipe(
+            Effect.andThen(context.newPage),
+            Scope.provide(scope),
+            Effect.forkIn(scope)
+          )
+          yield* Deferred.succeed(gates.page, undefined)
+          yield* context.newPage.pipe(Scope.provide(scope))
+          gates.page = yield* Deferred.make<void>()
+          gates.silent = true
+          if (startsAt === 0) yield* Deferred.succeed(start, undefined)
+          yield* settle
+          const closing = yield* Scope.close(scope, Exit.void).pipe(Effect.forkScoped)
+          yield* settle
+          if (startsAt > 0) {
+            yield* TestClock.adjust(startsAt)
+            yield* Deferred.succeed(start, undefined)
+            yield* settle
+          }
+          yield* TestClock.adjust(closes - startsAt - 1)
+          yield* settle
+          assert.strictEqual(gates.made.length, 2, "the fork's page wasn't asked for")
+          assert.isUndefined(closing.pollUnsafe(), "the scope stopped waiting too early")
+          yield* TestClock.adjust(1)
+          yield* settle
+          assert.isDefined(closing.pollUnsafe(), "the scope waits longer")
+        })
+      ))
+  }
+
   it.effect("shares the cleanup wait when closing the scope interrupts several pending pages", () =>
     run((gates) =>
       Effect.gen(function*() {
