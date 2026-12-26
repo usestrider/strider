@@ -756,107 +756,83 @@ describe("ProtocolClient", () => {
       assert.deepStrictEqual(folded, ["snapshot", "2"])
     }))
 
-  it.effect("folds a session's held events before its end, when it ends before its sync completes", () =>
-    Effect.gen(function*() {
-      const browser = yield* makeBrowser
-      const snapshot = yield* Deferred.make<void>()
-      const folded: Array<string> = []
-      const client = yield* ProtocolClient.make(browser.transport, CdpWire.wire, {
-        fold: (control) => ({
-          events: new Map<string, Protocol.EventDef<string, any>>([
-            [Page.loadEventFired.method, Page.loadEventFired],
-            [Target.attachedToTarget.method, Target.attachedToTarget]
-          ]),
-          apply: (_session, method, params) =>
-            Effect.sync(() => {
-              if (method === Target.attachedToTarget.method) {
-                const session = control.session("S1" as Protocol.SessionKey)!
+  for (const sync of ["is still pending", "fails with the end", "succeeds behind the end"] as const) {
+    it.effect(`folds a session's held events before its end, when its sync ${sync}`, () =>
+      Effect.gen(function*() {
+        const browser = yield* makeBrowser
+        const detached = yield* Deferred.make<void>()
+        const interrupted = yield* Deferred.make<void>()
+        const folded: Array<string> = []
+        const client = yield* ProtocolClient.make(browser.transport, CdpWire.wire, {
+          fold: (control) => ({
+            events: new Map<string, Protocol.EventDef<string, any>>([
+              [Page.loadEventFired.method, Page.loadEventFired],
+              [Target.attachedToTarget.method, Target.attachedToTarget]
+            ]),
+            apply: (_session, method, params) => {
+              if (method !== Target.attachedToTarget.method) {
+                return Effect.sync(() => void folded.push(String((params as Page.LoadEventFiredParams).timestamp)))
+              }
+              const session = control.session("S1" as Protocol.SessionKey)!
+              const snapshot = { through: 0, apply: Effect.sync(() => void folded.push("snapshot")) }
+              const start = Effect.sync(() =>
                 control.sync(
                   session,
-                  Deferred.await(snapshot).pipe(
-                    Effect.as({ through: 0, apply: Effect.sync(() => folded.push("snapshot")) })
-                  )
+                  sync === "succeeds behind the end"
+                    ? Effect.succeed(snapshot)
+                    : sync === "fails with the end"
+                    ? session.send(Page.enable()).pipe(Effect.as(snapshot))
+                    : Effect.never.pipe(Effect.onInterrupt(() => Deferred.succeed(interrupted, undefined)))
                 )
-              } else folded.push(String((params as Page.LoadEventFiredParams).timestamp))
-            }),
-          lost: () => Effect.void,
-          ended: (session, reason) =>
-            Effect.sync(() => {
-              if (session.key !== undefined) folded.push(`${session.key} ${reason.why}`)
-            })
+              )
+              // The sync's success is queued behind an end the reader has already queued
+              return sync === "succeeds behind the end"
+                ? Deferred.await(detached).pipe(Effect.andThen(start))
+                : start
+            },
+            lost: () => Effect.void,
+            ended: (session, reason) =>
+              Effect.sync(() => {
+                if (session.key !== undefined) folded.push(`${session.key} ${reason.why}`)
+              })
+          })
         })
-      })
-      const page = yield* attach(browser, client, "S1")
-      // As a dedicated worker that logs and closes at once: its events and its detach come in one read, before
-      // the sync that the replies to its gate's commands complete
-      yield* load(browser, 1)
-      yield* load(browser, 2)
-      yield* browser.receive({ method: "Target.detachedFromTarget", params: { sessionId: "S1", targetId: "T-S1" } })
-      yield* browser.delivered
-      yield* Deferred.succeed(snapshot, undefined)
-      yield* page.ended
-      assert.deepStrictEqual(folded, ["snapshot", "1", "2", "S1 detached"])
-    }))
-
-  it.effect("folds a session's held events before its end, when it ends before its sync fails", () =>
-    Effect.gen(function*() {
-      const browser = yield* makeBrowser
-      const failure = yield* Deferred.make<void, string>()
-      const folded: Array<string> = []
-      const client = yield* ProtocolClient.make(browser.transport, CdpWire.wire, {
-        fold: (control) => ({
-          events: new Map<string, Protocol.EventDef<string, any>>([
-            [Page.loadEventFired.method, Page.loadEventFired],
-            [Target.attachedToTarget.method, Target.attachedToTarget]
-          ]),
-          apply: (_session, method, params) =>
-            Effect.sync(() => {
-              if (method === Target.attachedToTarget.method) {
-                const session = control.session("S1" as Protocol.SessionKey)!
-                control.sync(
-                  session,
-                  Deferred.await(failure).pipe(Effect.as({ through: 0, apply: Effect.void }))
-                )
-              } else folded.push(String((params as Page.LoadEventFiredParams).timestamp))
-            }),
-          lost: () => Effect.void,
-          ended: (session, reason) =>
-            Effect.sync(() => {
-              if (session.key !== undefined) folded.push(`${session.key} ${reason.why}`)
-            })
-        })
-      })
-      const page = yield* attach(browser, client, "S1")
-      yield* load(browser, 1)
-      yield* load(browser, 2)
-      yield* browser.receive({ method: "Target.detachedFromTarget", params: { sessionId: "S1", targetId: "T-S1" } })
-      yield* browser.delivered
-      // The end waits on the sync, not ahead of it
-      assert.deepStrictEqual(folded, [])
-      yield* Deferred.fail(failure, "the target is gone")
-      yield* page.ended
-      // With no snapshot, the held events fold on their own, and the end keeps its reason
-      assert.deepStrictEqual(folded, ["1", "2", "S1 detached"])
-    }))
+        const page = yield* attach(browser, client, "S1")
+        // As a dedicated worker that logs and closes at once: its events and its detach come in one read, before
+        // the sync that the replies to its gate's commands complete
+        yield* load(browser, 1)
+        yield* load(browser, 2)
+        yield* browser.receive({ method: "Target.detachedFromTarget", params: { sessionId: "S1", targetId: "T-S1" } })
+        yield* browser.delivered
+        yield* Deferred.succeed(detached, undefined)
+        yield* page.ended
+        if (sync === "is still pending") yield* Deferred.await(interrupted)
+        // A round trip passes whatever the sync queued behind the end
+        const barrier = yield* client.root.send(Page.enable()).pipe(Effect.forkChild)
+        let command = yield* browser.next
+        if (command.sessionId !== undefined) command = yield* browser.next
+        yield* browser.receive({ id: command.id, result: {} })
+        yield* Fiber.join(barrier)
+        assert.deepStrictEqual(folded, ["1", "2", "S1 detached"])
+      }))
+  }
 
   for (
     const scenario of [
-      { name: "the child sync fails", fails: true, ancestors: ["P"], detachChild: false },
-      { name: "the child sync succeeds", fails: false, ancestors: ["P"], detachChild: false },
-      { name: "a grandchild is syncing", fails: false, ancestors: ["P", "C"], detachChild: false },
-      { name: "the syncing child detached first", fails: true, ancestors: ["P"], detachChild: true }
+      { name: "a child is syncing", ancestors: ["P"], detachChild: false },
+      { name: "a grandchild is syncing", ancestors: ["P", "C"], detachChild: false },
+      { name: "the syncing child detached first", ancestors: ["P"], detachChild: true }
     ]
   ) {
-    it.effect(`defers the parent end until its descendants finish when ${scenario.name}`, () =>
+    it.effect(`folds a parent's end after its descendants' when ${scenario.name}`, () =>
       Effect.gen(function*() {
         const browser = yield* makeBrowser
-        const snapshot = yield* Deferred.make<ProtocolClient.Synced, string>()
         const syncing = yield* Deferred.make<void>()
         const delivered: Array<string> = []
         const { fold } = makeFold({
           sync: (session) =>
             session.key === "S1"
-              ? Deferred.succeed(syncing, undefined).pipe(Effect.andThen(Deferred.await(snapshot)))
+              ? Deferred.succeed(syncing, undefined).pipe(Effect.andThen(Effect.never))
               : Effect.succeed({ through: 0, apply: Effect.void }),
           apply: ({ timestamp }) => Effect.sync(() => void delivered.push(String(timestamp))),
           ended: (session) => Effect.sync(() => void delivered.push(`end ${session.key}`))
@@ -887,15 +863,11 @@ describe("ProtocolClient", () => {
           })
         }
         yield* browser.receive({ method: "Target.detachedFromTarget", params: { sessionId: "P", targetId: "T-P" } })
-        // A command reply waits for the end messages to be dequeued, independent of the pending child sync.
+        // A command reply waits for the end messages to be handled, which the pending child sync doesn't delay
         const barrier = yield* client.root.send(Page.enable()).pipe(Effect.forkChild)
         const command = yield* browser.next
         yield* browser.receive({ id: command.id, result: {} })
         yield* Fiber.join(barrier)
-        assert.deepStrictEqual(delivered, [])
-
-        if (scenario.fails) yield* Deferred.fail(snapshot, "the target is gone")
-        else yield* Deferred.succeed(snapshot, { through: 0, apply: Effect.void })
         assert.strictEqual((yield* parent.ended).why, "detached")
         assert.deepStrictEqual(delivered, ["1", ...descendants.toReversed().map((id) => `end ${id}`), "end P"])
       }))
@@ -954,9 +926,10 @@ describe("ProtocolClient", () => {
         yield* load(browser, 3)
         yield* browser.receive({ method: "Target.detachedFromTarget", params: { sessionId: "S1", targetId: "T-S1" } })
         yield* browser.delivered
+        // The end doesn't wait for the resync, and what the resync would have returned changes nothing
+        assert.strictEqual((yield* page.ended).why, "detached")
         if (outcome === "fails") yield* Deferred.fail(snapshot, "target gone")
         else yield* Deferred.succeed(snapshot, 0)
-        assert.strictEqual((yield* page.ended).why, "detached")
         assert.deepStrictEqual(recorder.ended, ["S1 detached"])
         // Once integrity is lost again the remaining event is discarded, but the end must still settle.
         assert.deepStrictEqual(recorder.folded, outcome === "loses integrity again" ? ["2"] : ["2", "3"])
@@ -1364,7 +1337,7 @@ describe("ProtocolClient", () => {
       }))
   }
 
-  it.effect("finds the new session for a reused key while the old session waits for its sync", () =>
+  it.effect("finds the new session for a key reused after the old session ended during its sync", () =>
     Effect.gen(function*() {
       const browser = yield* makeBrowser
       const snapshot = yield* Deferred.make<void>()
@@ -1392,7 +1365,7 @@ describe("ProtocolClient", () => {
       assert.strictEqual(attached[1], second)
     }))
 
-  it.effect("resolves a replayed attach to its original session after the key is reused", () =>
+  it.effect("never resolves a replayed attach to the session that reused its key", () =>
     Effect.gen(function*() {
       const browser = yield* makeBrowser
       const firstSnapshot = yield* Deferred.make<void>()
@@ -1426,7 +1399,7 @@ describe("ProtocolClient", () => {
         }
       })
       // The first snapshot folds the attach; the second replays it after the same key is reused.
-      // The child's own sync keeps its end pending, so both generations remain available to the fold.
+      // The first child has ended by the second replay, which finds no session rather than the one reusing its key
       for (const snapshot of [firstSnapshot, secondSnapshot]) {
         control.sync(client.root, Deferred.await(snapshot).pipe(Effect.as({ through: 0, apply: Effect.void })))
       }
@@ -1440,14 +1413,13 @@ describe("ProtocolClient", () => {
       yield* Deferred.await(replayed)
       assert.strictEqual(attached.length, 3)
       assert.strictEqual(attached[0], first)
-      assert.strictEqual(attached[1], first)
+      assert.strictEqual(attached[1], undefined)
       assert.strictEqual(attached[2], second)
     }))
 
-  it.effect("resolves a replayed attach as of itself when the parent's sync fails after the key is reused", () =>
+  it.effect("resolves a replayed attach as of itself when the parent ends during its sync after the key is reused", () =>
     Effect.gen(function*() {
       const browser = yield* makeBrowser
-      const failure = yield* Deferred.make<void, string>()
       const attached: Array<ProtocolClient.Session | undefined> = []
       let control!: ProtocolClient.FoldControl
       const client = yield* ProtocolClient.make(browser.transport, CdpWire.wire, {
@@ -1462,7 +1434,7 @@ describe("ProtocolClient", () => {
                 if (key === "P") {
                   control.sync(
                     session!,
-                    Deferred.await(failure).pipe(Effect.as({ through: 0, apply: Effect.void }))
+                    Effect.never
                   )
                 } else if (parent.key === "P") attached.push(session)
               }),
@@ -1478,77 +1450,77 @@ describe("ProtocolClient", () => {
         waitingForDebugger: false
       })
       const parent = yield* attach(browser, client, "P")
-      // The parent's sync holds the child's attach and detach, and then the parent's end. The key is reused by a
-      // session attached at the root, which outlives the parent.
+      // The parent's sync holds the child's attach and detach. The key is reused by a session attached at the root,
+      // which outlives the parent.
       yield* attachChild
       yield* child("Target.detachedFromTarget", { sessionId: "S1", targetId: "T-S1" })
       yield* browser.delivered
       const second = yield* attach(browser, client, "S1")
       yield* browser.receive({ method: "Target.detachedFromTarget", params: { sessionId: "P", targetId: "T-P" } })
       yield* browser.delivered
-      assert.deepStrictEqual(attached, [])
       // With no snapshot, the held attach folds on its own, as of itself: it never finds the session that reused its
       // key, even though that one is still attached
-      yield* Deferred.fail(failure, "the target is gone")
       yield* parent.ended
       assert.strictEqual(client.session("S1" as Protocol.SessionKey), second)
       assert.strictEqual(attached.length, 1)
       assert.notStrictEqual(attached[0], second)
     }))
 
-  it.effect("keeps held events in the model when two pending syncs complete after the end", () =>
-    Effect.gen(function*() {
-      const browser = yield* makeBrowser
-      const first = yield* Deferred.make<void>()
-      const second = yield* Deferred.make<void>()
-      const firstApplied = yield* Deferred.make<void>()
-      const model: Array<number> = []
-      let atEnd: Array<number> = []
-      const client = yield* ProtocolClient.make(browser.transport, CdpWire.wire, {
-        fold: (control) => ({
-          events: new Map<string, Protocol.EventDef<string, any>>([
-            [Page.loadEventFired.method, Page.loadEventFired],
-            [Target.attachedToTarget.method, Target.attachedToTarget]
-          ]),
-          apply: (_session, method, params) =>
-            Effect.sync(() => {
-              if (method === Target.attachedToTarget.method) {
-                const session = control.session("S1" as Protocol.SessionKey)!
-                // Both snapshots describe the state before either load event. Installing a snapshot replaces
-                // that state, so the events after it must still be represented when the session ends.
-                for (const ready of [first, second]) {
-                  control.sync(
-                    session,
-                    Deferred.await(ready).pipe(Effect.as({
-                      through: 0,
-                      apply: Effect.sync(() => {
-                        model.length = 0
-                      }).pipe(
-                        Effect.andThen(ready === first ? Deferred.succeed(firstApplied, undefined) : Effect.void)
-                      )
-                    }))
-                  )
-                }
-              } else model.push((params as Page.LoadEventFiredParams).timestamp)
-            }),
-          lost: () => Effect.void,
-          ended: (session) =>
-            Effect.sync(() => {
-              if (session.key !== undefined) atEnd = [...model]
-            })
+  for (const applied of ["neither snapshot", "the first snapshot"] as const) {
+    it.effect(`keeps held events in the model when an end finds two syncs, having applied ${applied}`, () =>
+      Effect.gen(function*() {
+        const browser = yield* makeBrowser
+        const first = yield* Deferred.make<void>()
+        const second = yield* Deferred.make<void>()
+        const firstApplied = yield* Deferred.make<void>()
+        const model: Array<number> = []
+        let atEnd: Array<number> = []
+        const client = yield* ProtocolClient.make(browser.transport, CdpWire.wire, {
+          fold: (control) => ({
+            events: new Map<string, Protocol.EventDef<string, any>>([
+              [Page.loadEventFired.method, Page.loadEventFired],
+              [Target.attachedToTarget.method, Target.attachedToTarget]
+            ]),
+            apply: (_session, method, params) =>
+              Effect.sync(() => {
+                if (method === Target.attachedToTarget.method) {
+                  const session = control.session("S1" as Protocol.SessionKey)!
+                  // Both snapshots describe the state before either load event. Installing a snapshot replaces
+                  // that state, so the events after it must still be represented when the session ends.
+                  for (const ready of [first, second]) {
+                    control.sync(
+                      session,
+                      Deferred.await(ready).pipe(Effect.as({
+                        through: 0,
+                        apply: Effect.sync(() => {
+                          model.length = 0
+                        }).pipe(
+                          Effect.andThen(ready === first ? Deferred.succeed(firstApplied, undefined) : Effect.void)
+                        )
+                      }))
+                    )
+                  }
+                } else model.push((params as Page.LoadEventFiredParams).timestamp)
+              }),
+            lost: () => Effect.void,
+            ended: (session) =>
+              Effect.sync(() => {
+                if (session.key !== undefined) atEnd = [...model]
+              })
+          })
         })
-      })
-      const page = yield* attach(browser, client, "S1")
-      yield* load(browser, 1)
-      yield* load(browser, 2)
-      yield* browser.receive({ method: "Target.detachedFromTarget", params: { sessionId: "S1", targetId: "T-S1" } })
-      yield* browser.delivered
-      yield* Deferred.succeed(first, undefined)
-      yield* Deferred.await(firstApplied)
-      yield* Deferred.succeed(second, undefined)
-      yield* page.ended
-      assert.deepStrictEqual(atEnd, [1, 2])
-    }))
+        const page = yield* attach(browser, client, "S1")
+        yield* load(browser, 1)
+        yield* load(browser, 2)
+        if (applied === "the first snapshot") {
+          yield* Deferred.succeed(first, undefined)
+          yield* Deferred.await(firstApplied)
+        }
+        yield* browser.receive({ method: "Target.detachedFromTarget", params: { sessionId: "S1", targetId: "T-S1" } })
+        yield* page.ended
+        assert.deepStrictEqual(atEnd, [1, 2])
+      }))
+  }
 
   it.effect("runs Synced.after only after apply and held-event replay unhold the session", () =>
     Effect.gen(function*() {

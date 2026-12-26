@@ -239,14 +239,14 @@ export interface FoldControl {
   /**
    * Syncs a session. `sync` runs in a fiber of its own while the session's events are held; once it succeeds,
    * its snapshot is applied in the worker and the held events after it are folded. A sync that fails ends the
-   * session with `modelUnavailable`. A session that ends during its sync keeps its end until the sync is done, and
-   * its held events are folded first: on the snapshot, or on their own if the sync fails, unless folding them loses
-   * integrity again, when the rest are dropped. A resync isn't started once the end is received, though a first sync
-   * is. Overlapping syncs apply their snapshots as they complete, each with every held event after it folded on
-   * top. Any `after` effect on `Synced` runs in a fiber of its own once the session's pending syncs and resyncs
-   * settle and it is unheld, unless the session ended. `live` selects events the
-   * snapshot does not represent, whose decisions must be folded while syncing so the browser can produce the
-   * snapshot. They are never replayed.
+   * session with `modelUnavailable`. A session that ends during a sync has its fiber interrupted, without waiting
+   * for it: the held events are folded on their own, then the end, and nothing the sync still returns is applied.
+   * So what a sync must do however it goes belongs in a finalizer (`Effect.ensuring`), or in `Fold.ended`. A
+   * resync isn't started once the end is received, though a first sync is. Overlapping syncs apply their snapshots
+   * as they complete, each with every held event after it folded on top. Any `after` effect on `Synced` runs in a
+   * fiber of its own once the session's pending syncs and resyncs settle and it is unheld, unless the session
+   * ended. `live` selects events the snapshot does not represent, whose decisions must be folded while syncing so
+   * the browser can produce the snapshot. They are never replayed.
    */
   readonly sync: (
     session: Session,
@@ -314,8 +314,7 @@ export interface Fold {
   /**
    * The session ended, after every event received before the end was folded and published, except those dropped
    * when its model became unavailable and couldn't be synced again before the end. `received` is the receive
-   * sequence of the message that ended it, which can be earlier than events already folded on other sessions: an
-   * end waits for its session's syncs and its children's ends, and a child ended with its parent has the parent's.
+   * sequence of the message that ended it; a child ended with its parent has the parent's, and is told of first.
    */
   readonly ended: (session: Session, reason: Protocol.SessionEnded, received: number) => Effect.Effect<void>
 }

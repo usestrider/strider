@@ -9,13 +9,15 @@
  *   every message the reader queued before the reply, on any session (`caughtUp`), so an operation's result comes
  *   after the events the browser sent before it, as on the wire.
  * - **Syncs.** A session the lifecycle attaches is held until the fold syncs it: its events are published but
- *   not folded until a snapshot of its state is in, and then those after the snapshot are folded on top. A
- *   session that ends during a sync, as a worker that closes at once can, keeps its end until the sync is done,
- *   so its held events are folded before the fold hears of the end: on the snapshot if the sync succeeds, on their
- *   own if it fails. A parent's end also waits until its descendants' ends have folded. The worker goes on with
- *   other work meanwhile, since the sync's replies wait on it. A session's first sync starts even if its end is
- *   already queued, as when its attach and detach come in one read. A resync after the end is skipped, so if
- *   folding the held events loses integrity again, the rest are dropped and the end is delivered.
+ *   not folded until a snapshot of its state is in, and then those after the snapshot are folded on top. A sync's
+ *   replies wait on the worker, so it goes on with other work meanwhile.
+ * - **Ends.** A session's end is folded where it was received, ahead of everything received after it, on every
+ *   session. A sync still pending then, as when a worker closes at once, is interrupted without being waited for,
+ *   and its snapshot is dropped: the held events are folded on their own, past those an earlier snapshot took,
+ *   and then the fold hears of the end. Sessions that end with their parent are queued ahead of it, descendants
+ *   first. A session's first sync starts even if its end is already queued, as when its attach and detach come in
+ *   one read. A resync after the end is skipped, so if folding the held events loses integrity, the rest are
+ *   dropped and the end is delivered.
  * - **Overlapping syncs.** Syncs of one session may overlap, and each snapshot replaces the last one applied, in
  *   the order they complete. Every held event stays held until the last pending sync is done: a snapshot applied
  *   while another sync is pending has the held events after it folded on top, and keeps them for the next, so
@@ -28,6 +30,7 @@
  */
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
+import type * as Fiber from "effect/Fiber"
 import * as FiberSet from "effect/FiberSet"
 import * as Queue from "effect/Queue"
 import type * as Schema from "effect/Schema"
@@ -41,8 +44,6 @@ import { matches, type Subscriber } from "./subscriberBuffer.ts"
 export interface Ingest {
   readonly session: Session
   readonly parent: Ingest | undefined
-  /** Children the fold has yet to finish, including any that have already detached on the wire. */
-  readonly liveChildren: Set<Ingest>
   readonly subscribers: Map<string, Set<Subscriber>>
   /** Complete once the worker has delivered the end. */
   readonly ended: Deferred.Deferred<Protocol.SessionEnded>
@@ -64,8 +65,8 @@ export interface Ingest {
   holding: boolean
   /** The syncs started and not yet done in the worker. */
   syncs: number
-  /** An end the worker took, waiting for this session's syncs and children to finish. */
-  pendingEnd: End | undefined
+  /** The fibers of those syncs, which the session's end interrupts. */
+  syncFibers: Array<Fiber.Fiber<unknown, unknown>>
   /** Whether the fold has started a sync of the session yet. */
   everSynced: boolean
   /** The receive sequence through which held events are folded on a snapshot a sync still pending will replace. */
@@ -207,7 +208,7 @@ export const make: (options: Options) => Effect.Effect<Ingestion, never, Scope.S
         ingest.syncs++
         ingest.liveDuringSync = live
         ingest.lastLiveDuringSync = 0
-        run(
+        const fiber = run(
           sync.pipe(
             Effect.matchCause({
               onFailure: () => {
@@ -218,6 +219,7 @@ export const make: (options: Options) => Effect.Effect<Ingestion, never, Scope.S
             })
           )
         )
+        ingest.syncFibers.push(fiber)
       },
       settled: (session) =>
         Effect.suspend(() => {
@@ -256,7 +258,6 @@ export const make: (options: Options) => Effect.Effect<Ingestion, never, Scope.S
       const ingest: Ingest = {
         session,
         parent,
-        liveChildren: new Set(),
         subscribers: new Map(),
         ended: Deferred.makeUnsafe(),
         ending: undefined,
@@ -269,7 +270,7 @@ export const make: (options: Options) => Effect.Effect<Ingestion, never, Scope.S
         processed: received,
         holding: fold !== undefined && attached,
         syncs: 0,
-        pendingEnd: undefined,
+        syncFibers: [],
         everSynced: false,
         foldedThrough: 0,
         liveDuringSync: undefined,
@@ -282,7 +283,6 @@ export const make: (options: Options) => Effect.Effect<Ingestion, never, Scope.S
       }
       ingests.set(session, ingest)
       live.add(ingest)
-      parent?.liveChildren.add(ingest)
       return ingest
     }
 
@@ -363,8 +363,9 @@ export const make: (options: Options) => Effect.Effect<Ingestion, never, Scope.S
       ingest.drains = []
       ingest.afterSync = []
       settle(ingest)
-      ingest.pendingEnd = undefined
-      ingest.parent?.liveChildren.delete(ingest)
+      ingest.syncFibers = []
+      ingest.held = []
+      ingest.heldBytes = 0
       Deferred.doneUnsafe(ingest.ended, Effect.succeed(reason))
     })
 
@@ -382,7 +383,7 @@ export const make: (options: Options) => Effect.Effect<Ingestion, never, Scope.S
                   : { why: "connectionLost", description: lost.description }
               ),
             // An end still queued keeps the number it was queued at; one never queued ends now, with the connection
-            ingest.pendingEnd?.received ?? ingest.endingReceived ?? queued
+            ingest.endingReceived ?? queued
           )
         },
         { discard: true }
@@ -449,19 +450,6 @@ export const make: (options: Options) => Effect.Effect<Ingestion, never, Scope.S
         )
       })
 
-    // Notify the fold of each end in descendant-first order once its held events can no longer need an ancestor.
-    const finishPending = Effect.fnUntraced(function*(ingest: Ingest) {
-      let current: Ingest | undefined = ingest
-      while (
-        current !== undefined && current.pendingEnd !== undefined && current.syncs === 0 &&
-        current.liveChildren.size === 0
-      ) {
-        const { received, reason } = current.pendingEnd
-        yield* asOf(received, finish(current, reason, received))
-        current = current.parent
-      }
-    })
-
     // Folds one event, resolving sessions as of it whether it is folded at once or replayed after a sync; one that
     // won't decode makes the session's model unavailable.
     const foldEvent = (event: QueuedEvent) => asOf(event.received, foldEventNow(event))
@@ -485,7 +473,7 @@ export const make: (options: Options) => Effect.Effect<Ingestion, never, Scope.S
       return { value: decoded.success, codec: fold.events.get(event.method)!.Params }
     })
 
-    // A sync is done in the worker: once none is left, an end that can finish is delivered, waiters registered before
+    // A sync is done in the worker: once none is left, waiters registered before
     // post-sync work are snapshotted, and queued `Synced.after` effects are shifted and forked one at a time while
     // the session remains live, unheld, and without a new sync. Queued effects are cleared only if the session ended
     // (staying queued while held for a later recovery sync), and only the snapshotted waiters are completed so a
@@ -493,7 +481,7 @@ export const make: (options: Options) => Effect.Effect<Ingestion, never, Scope.S
     const syncDone = Effect.fnUntraced(function*(ingest: Ingest) {
       ingest.syncs--
       if (ingest.syncs > 0) return
-      if (ingest.pendingEnd !== undefined) yield* finishPending(ingest)
+      ingest.syncFibers = []
       const settles = ingest.settles
       ingest.settles = []
       while (
@@ -507,6 +495,21 @@ export const make: (options: Options) => Effect.Effect<Ingestion, never, Scope.S
       }
       if (ingest.finished || ingest.ending !== undefined) ingest.afterSync = []
       for (const done of settles) Deferred.doneUnsafe(done, Effect.void)
+    })
+
+    // A session ending with syncs pending gives them up, so its end folds where it was received. The held events
+    // fold with no snapshot under them, as they would have had they not been held, past those an earlier snapshot
+    // already took. The interruption isn't waited for: its finalizers can await replies, which wait on the worker.
+    const abandonSyncs = Effect.fnUntraced(function*(ingest: Ingest) {
+      for (const fiber of ingest.syncFibers) fiber.interruptUnsafe()
+      const held = ingest.held
+      ingest.holding = false
+      ingest.liveDuringSync = undefined
+      for (const event of held) {
+        if (event.received <= ingest.foldedThrough) continue
+        yield* foldEvent(event)
+        if (ingest.holding) break
+      }
     })
 
     const process = Effect.fnUntraced(function*(work: Work) {
@@ -563,7 +566,7 @@ export const make: (options: Options) => Effect.Effect<Ingestion, never, Scope.S
             if (event.received <= work.synced.through) continue
             yield* foldEvent(event)
             if (ingest.holding) {
-              // Lost again: what is left waits for the next sync, or is dropped with an end that waits. A
+              // Lost again: what is left waits for the next sync, or is dropped with the session's end. A
               // pending sync's snapshot may be older, so it keeps the events before this one too.
               ingest.held = last ? held.slice(i + 1) : held.filter((_, j) => j !== i)
               ingest.heldBytes = ingest.held.reduce((bytes, held) => bytes + held.bytes, 0)
@@ -587,30 +590,12 @@ export const make: (options: Options) => Effect.Effect<Ingestion, never, Scope.S
           advance(ingest, liveThrough)
           return yield* syncDone(ingest)
         }
-        case "SyncFailed": {
-          // An end that waited on the last sync has the held events folded with no snapshot under them, as the
-          // fold would have folded them had they not been held, past those an earlier snapshot already took;
-          // otherwise the failure's own end follows and drops them
-          if (ingest.pendingEnd !== undefined && ingest.syncs === 1) {
-            const held = ingest.held
-            const foldedThrough = ingest.foldedThrough
-            ingest.holding = false
-            ingest.liveDuringSync = undefined
-            ingest.held = []
-            ingest.heldBytes = 0
-            ingest.foldedThrough = 0
-            for (const event of held) {
-              if (event.received <= foldedThrough) continue
-              yield* foldEvent(event)
-              if (ingest.holding) break
-            }
-          }
+        case "SyncFailed":
+          // A failure that isn't the end's own ends the session, whose end drops the held events
           return yield* syncDone(ingest)
-        }
         case "End":
-          // Count the end as handled now so replies can unblock this session's or a child's sync.
-          ingest.pendingEnd = work
-          return yield* finishPending(ingest)
+          if (ingest.syncs > 0) yield* abandonSyncs(ingest)
+          return yield* finish(ingest, work.reason, work.received)
       }
     })
 

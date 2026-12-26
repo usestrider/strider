@@ -338,15 +338,15 @@ describe("WebKit worker sessions after document replacement", () => {
   })
 
   // Captured from WebKitGTK 2.54.1: the old document's worker ends, and the new document commits, while the worker's
-  // gate still waits on `Worker.initialized`, which then fails. The worker's session end waits for its gate, so only
-  // the commit can end the worker in time for a `goto` that returns on it
+  // gate still waits on `Worker.initialized`, which then fails. The worker must be gone by the time a `goto` that
+  // returns on the commit does
   it.effect("ends a worker whose gate is pending no later than the commit that replaces its document", () =>
     Effect.gen(function*() {
       const { browser, frame, fromTarget, initializing, seen, until, workerCreated } = yield* pendingWorkerSetup()
       yield* workerCreated("old")
       const old = yield* until("RealmAdded")
       const gate = yield* Queue.take(initializing)
-      // Held until the gate is done, and dropped with the worker
+      // Held while the gate is pending, and folded when the worker's end interrupts it
       yield* fromTarget({
         method: "Worker.dispatchMessageFromWorker",
         params: {
@@ -367,7 +367,7 @@ describe("WebKit worker sessions after document replacement", () => {
         `before the commit: ${seen.map((fact) => fact._tag).join(", ")}`
       )
 
-      // The gate fails, and the session's end that waited for it finds no worker: the connection carries on
+      // The interrupted gate's command fails later, and the connection carries on
       yield* fromTarget({ id: gate, error: { code: -32000, message: "Missing worker for given workerId" } })
       yield* browser.delivered
       yield* workerCreated("new")
@@ -378,7 +378,7 @@ describe("WebKit worker sessions after document replacement", () => {
       assert.notStrictEqual(current.realm, old.realm)
       assert.deepStrictEqual(
         seen.map((fact) => fact._tag).filter((tag) => tag === "RealmRemoved" || tag === "ConsoleMessage"),
-        ["RealmRemoved"]
+        ["ConsoleMessage", "RealmRemoved"]
       )
     }))
 
