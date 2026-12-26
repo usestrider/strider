@@ -2146,8 +2146,9 @@ export interface Locator extends ReadonlyLocator {
    * - A text input, a textarea, or a `contenteditable` element is focused and its contents selected from an
    *   isolated world of Strider's, then the value is inserted as text, as an input method would: with no key
    *   events, a cancelable `beforeinput` and then `input`. An empty value is the exception: the selected contents
-   *   are deleted by pressing Delete, and failures are as `clear` describes. An editor that cancels the
-   *   `beforeinput` and writes the text itself is filled. On Firefox, the `beforeinput` for inserted text, though not
+   *   are deleted by pressing Delete, and failures, as when the page closes, are as `clear` describes. A page that
+   *   cancels the `beforeinput` of inserted text has been given it, whether or not it writes any itself, so the fill
+   *   succeeds, even when the page then closes. On Firefox, the `beforeinput` for inserted text, though not
    *   an empty value's deletion, is dispatched by Strider, untrusted (`isTrusted` is `false`), since Firefox's
    *   editing command fires none; see `Keyboard.insertText`.
    * - An input holds no line break, so `"\n"` leaves it empty. On Chromium the input's `beforeinput` then carries

@@ -2621,8 +2621,9 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
             }
             guards.push(reply.value)
           }
-          // Input the browser dispatched went in unless a guard says it stopped it. Where the page ends before the
-          // guards are asked, their waits say: one with no report was lost with its document
+          // Input the browser dispatched was delivered unless a guard says it stopped it, though the page may have
+          // canceled it. Where the page ends before the guards are asked, their waits say: one with no report was lost
+          // with its document
           const stops = (guard: Extract<Engine.Response, { _tag: "FillGuard" }>) =>
             guard.blocked !== null || guard.unsafe
           // Outside Chromium, the Delete key is delivered only where the target's guard also saw it go in, by its `input`
@@ -2670,8 +2671,9 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           const blocked = answers.find((guard) => guard.blocked !== null)?.blocked ?? null
           const failed = answers.some((guard) => guard.unsafe) ||
             (blocked !== null && answers.some((guard) => guard.accepted))
-          // A page whose own handler closed it can answer before the browser reports its end. Once the text went in,
-          // the fill is done; when a handler or a guard stopped it, the page's end settles the fill with TargetGone
+          // A page whose own handler closed it can answer before the browser reports its end. Once the input is
+          // delivered, the fill is done. Otherwise the page's end settles the fill with TargetGone: where a guard stopped
+          // it, and, for the Delete key on Firefox and stock WebKit, where the guard didn't see the deletion either
           if (answers.some((guard) => guard.closing === true) && (!delivered() || blocked !== null || failed)) {
             return yield* Runtime.pageEnded(page)
           }
