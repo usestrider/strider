@@ -1522,8 +1522,9 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               const drag = (trial: boolean) =>
                 page.locator("#source").dragTo(target, { targetPosition: { x: 10, y: 10 }, html: "synthetic", trial })
                   .pipe(Deadline.within("1 second"), Effect.result)
-              // Neither sends anything while it waits for the target, so they wait together
-              const outcomes = yield* Effect.all([drag(false), drag(true)], { concurrency: "unbounded" })
+              // A drag checks its target while holding the page's input permit, so overlapping drags would spend each
+              // other's deadlines waiting for it
+              const outcomes = [yield* drag(false), yield* drag(true)]
               const dropped = yield* target.readText
               for (const outcome of outcomes) {
                 assert(outcome._tag === "Failure", `drag succeeded; drop clientX: ${dropped}`)
