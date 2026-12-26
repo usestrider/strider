@@ -5316,7 +5316,11 @@ const startupCacheFirefox = Effect.gen(function*() {
   /** Launches, then ends Firefox as `end` says, before the launch's scope closes. */
   const launch = (
     end: "quit" | "crash" | "running" | "asLaunched" = "asLaunched",
-    options: { readonly leaves?: ReadonlyArray<string>; readonly startupCacheDirectory?: string } = {}
+    options: {
+      readonly leaves?: ReadonlyArray<string>
+      readonly empty?: string
+      readonly startupCacheDirectory?: string
+    } = {}
   ) => {
     let profile = ""
     let code: number | undefined
@@ -5327,7 +5331,7 @@ const startupCacheFirefox = Effect.gen(function*() {
         assert(command._tag === "StandardCommand")
         profile = String(command.args[command.args.indexOf("--profile") + 1])
         const found: Array<string> = []
-        for (const file of cacheFiles) {
+        for (const file of [...cacheFiles, "sizes.json"]) {
           if (yield* fs.exists(`${profile}/${file}`)) found.push(file)
         }
         state.found.push(found)
@@ -5358,7 +5362,9 @@ const startupCacheFirefox = Effect.gen(function*() {
       yield* fs.makeDirectory(`${profile}/startupCache`, { recursive: true })
       const written = options.leaves ??
         [...cacheFiles.slice(1), "startupCache/webext.sc.lz4", "startupCache/urlCache.bin"]
-      for (const file of written) yield* fs.writeFileString(`${profile}/${file}`, `${file} of ${state.build}`)
+      for (const file of written) {
+        yield* fs.writeFileString(`${profile}/${file}`, file === options.empty ? "" : `${file} of ${state.build}`)
+      }
     })
     return Effect.gen(function*() {
       const launched = yield* FirefoxLauncher.launch({
@@ -5398,17 +5404,22 @@ const startupCacheFirefox = Effect.gen(function*() {
     }
     return files
   })
-  /** The one set's directory, checked to hold exactly the four files of a build. */
+  /** The one set's directory, checked to hold exactly the four files of a build and their sizes. */
   const onlySet = Effect.fnUntraced(function*(build: string) {
     const sets = yield* fs.readDirectory(directory)
     assert.strictEqual(sets.length, 1, String(sets))
-    const files = yield* kept
+    const { [`${sets[0]}/sizes.json`]: sizes, ...files } = yield* kept
+    const expected = cacheFiles.map((file) => ({
+      name: file.slice(file.lastIndexOf("/") + 1),
+      content: file === "compatibility.ini" ? build : `${file} of ${build}`
+    }))
     assert.deepStrictEqual(
       files,
-      Object.fromEntries(cacheFiles.map((file) => {
-        const name = file.slice(file.lastIndexOf("/") + 1)
-        return [`${sets[0]}/${name}`, file === "compatibility.ini" ? build : `${file} of ${build}`]
-      }))
+      Object.fromEntries(expected.map(({ content, name }) => [`${sets[0]}/${name}`, content]))
+    )
+    assert.deepStrictEqual(
+      JSON.parse(sizes ?? "null"),
+      Object.fromEntries(expected.map(({ content, name }) => [name, content.length]))
     )
     return `${directory}/${sets[0]}`
   })
@@ -5470,6 +5481,25 @@ describe("Firefox startup cache", () => {
           yield* firefox.fs.writeFileString(`${set}/scriptCache.bin`, "")
           assert.strictEqual(yield* firefox.launch(), "asked to quit")
           yield* firefox.onlySet("one")
+        }))
+
+      it.effect("refills a set whose file was cut short", () =>
+        Effect.gen(function*() {
+          const firefox = yield* startupCacheFirefox
+          yield* firefox.launch()
+          const set = yield* firefox.onlySet("one")
+          yield* firefox.fs.writeFileString(`${set}/startupCache.8.little`, "cut")
+          assert.strictEqual(yield* firefox.launch(), "asked to quit")
+          assert.deepStrictEqual(firefox.state.found[1], [])
+          yield* firefox.onlySet("one")
+        }))
+
+      it.effect("saves no set with an empty file in it", () =>
+        Effect.gen(function*() {
+          const firefox = yield* startupCacheFirefox
+          yield* firefox.launch("quit", { empty: "startupCache/scriptCache.bin" })
+          assert.deepStrictEqual(yield* firefox.fs.readDirectory(firefox.directory), [])
+          assert.strictEqual(firefox.state.warnings.length, 1, String(firefox.state.warnings))
         }))
 
       it.effect("leaves one whole set when two launches fill an empty directory at once", () =>
