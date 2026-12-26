@@ -322,12 +322,15 @@ const writing =
     )
 
 /**
- * Whether a dialog is open that may hold the page's replies: on the page, or on another page of its context, as on a
- * popup, which shares its opener's web process. Stock WebKit names no page's opener, and each context is a process
- * of its own, so no page of another context shares it.
+ * Whether a dialog is open that may hold the page's replies: on the page, or on another page of its context that may
+ * share its web process, as a popup shares its opener's. Stock WebKit names no page's opener, but two pages Strider
+ * opened itself don't share one. A page of another context never does, since each context is a process of its own.
  */
 const dialogHolds = (state: State, page: PageEntry) =>
-  [...state.obligations.values()].some((each) => each._tag === "Prompt" && each.page.context === page.context)
+  [...state.obligations.values()].some((each) =>
+    each._tag === "Prompt" && each.page.context === page.context &&
+    (each.page === page || each.page.openedByStrider !== true || page.openedByStrider !== true)
+  )
 
 /**
  * Sends a release's commands for a page and waits for their replies. On a page that is closing, only until a dialog

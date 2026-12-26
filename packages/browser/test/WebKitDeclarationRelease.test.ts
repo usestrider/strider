@@ -109,20 +109,36 @@ describe("WebKit declaration releases", () => {
       }).pipe(Effect.scoped))
   }
 
-  // A popup shares its opener's web process, so its dialog holds the opener's replies
-  it.effect("stops waiting on a closing page with a dialog open on another page of its context", () =>
-    Effect.gen(function*() {
-      let blocked = false
-      const { state, context, scope, dialogOn } = make(() => blocked ? Effect.never : Effect.succeed({}))
-      Object.assign(state, { cleanupScope: yield* Effect.scope, pageClosing: () => true })
-      const declared = yield* Scope.make()
-      yield* Declare.declare(state, scope, headers).pipe(Scope.provide(declared))
-      blocked = true
-      dialogOn({ id: state.ids.navigable(), context } as State.PageEntry)
-      const closing = yield* Scope.close(declared, Exit.void).pipe(Effect.forkChild)
-      yield* settle
-      assert.isDefined(closing.pollUnsafe(), "the close still waits for the page's reply")
-    }).pipe(Effect.scoped))
+  // A popup shares its opener's web process, so its dialog holds the opener's replies. Two pages Strider opened
+  // don't share one
+  const pairs = [
+    { opened: "both pages", own: true, other: true },
+    { opened: "only the closing page", own: true, other: false },
+    { opened: "only the other page", own: false, other: true },
+    { opened: "neither page", own: false, other: false }
+  ]
+  for (const { opened, own, other } of pairs) {
+    const waits = own && other
+    it.effect(`${waits ? "waits" : "stops waiting"} on a closing page while another shows a dialog, Strider having opened ${opened}`, () =>
+      Effect.gen(function*() {
+        const reply = yield* Deferred.make<unknown>()
+        let blocked = false
+        const { state, page, context, scope, dialogOn } = make(() =>
+          blocked ? Deferred.await(reply) : Effect.succeed({})
+        )
+        Object.assign(state, { cleanupScope: yield* Effect.scope, pageClosing: () => true })
+        page.openedByStrider = own
+        const declared = yield* Scope.make()
+        yield* Declare.declare(state, scope, headers).pipe(Scope.provide(declared))
+        blocked = true
+        dialogOn({ id: state.ids.navigable(), context, openedByStrider: other } as State.PageEntry)
+        const closing = yield* Scope.close(declared, Exit.void).pipe(Effect.forkChild)
+        yield* settle
+        assert.strictEqual(closing.pollUnsafe() === undefined, waits)
+        yield* Deferred.succeed(reply, {})
+        yield* Fiber.join(closing)
+      }).pipe(Effect.scoped))
+  }
 
   it.effect("waits for a release only within the deadline of the operation closing its scope", () =>
     Effect.gen(function*() {

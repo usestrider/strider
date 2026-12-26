@@ -58,6 +58,11 @@ export interface PageEntry {
   /** Document body reads still using this page’s resources, independent of the bounded request history. */
   readonly retaining: Set<RequestEntry>
   readonly popup: boolean
+  /**
+   * Set once the page is matched to a window Strider asked for. Unlike `popup`, which can be wrong, it's never set on
+   * a page another page opened.
+   */
+  openedByStrider?: boolean | undefined
   readonly ready: Deferred.Deferred<void, Adapter.AdapterError>
   /** The committed target, and the one a cross-site navigation is loading in. */
   target: TargetEntry | undefined
