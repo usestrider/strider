@@ -4,10 +4,10 @@ Generated from preserved measurements with `pnpm scenarios:report`. No browsers 
 
 ## Provenance and timing boundaries
 
-- chromium: Chrome/155.0.8059.79 155.0.8059.79; measured 2026-12-25 at source `21e345cfaa680995c992358307f74c786cc88131`; Playwright 1.64.1; Node v24.21.0; 20 scheduled repetitions after one initial verification/warmup.
+- chromium: Chrome/155.0.8059.79 155.0.8059.79; measured 2026-12-26 at source `b391255657767320e22b93a11928217edd07a8e0`; Playwright 1.64.1; Node v24.21.0; 20 scheduled repetitions after one initial verification/warmup.
   Same pinned stock executable; each library retains its default launch arguments.
   Launch boundary: Fresh browser through verified first page and shutdown, one warmup then alternating pairs; no filesystem cache reset.
-- firefox: firefox 158.0; measured 2026-12-25 at source `21e345cfaa680995c992358307f74c786cc88131`; Playwright 1.64.1; Node v24.21.0; 20 scheduled repetitions after one initial verification/warmup.
+- firefox: firefox 158.0; measured 2026-12-26 at source `b391255657767320e22b93a11928217edd07a8e0`; Playwright 1.64.1; Node v24.21.0; 20 scheduled repetitions after one initial verification/warmup.
   Stock Firefox over BiDi versus Playwright-patched Firefox over Juggler: different versions and patches, not an isolated library comparison.
   Launch boundary: Fresh browser through verified first page and shutdown, one warmup then alternating pairs; no filesystem cache reset.
 
@@ -16,7 +16,7 @@ Launch includes shutdown in these preserved runs; its figures cannot be directly
 ## Outcomes and limitations
 
 - chromium: 880/880 timed attempts passed; 44/44 initial checks passed.
-- firefox: 800/800 timed attempts passed; 40/40 initial checks passed.
+- firefox: 840/840 timed attempts passed; 42/42 initial checks passed.
 
 A required-page recording preflight checks GET page coverage, not complete interaction replay. A failed comparison does not establish that a browser feature is generally unsupported. Failures in one scenario do not invalidate other complete pairs.
 
@@ -28,15 +28,17 @@ Times are milliseconds; each cell is **p50 / p90**. Gaps use `(Strider / Playwri
 
 ## Retained correctness observations
 
-- All inputs ran on GitHub-hosted runners through the benchmarks workflow, 20 repetitions, one job per browser and order. With fca7e7c1's harness first: Chromium https://github.com/usestrider/strider/actions/runs/51749082137, Firefox https://github.com/usestrider/strider/actions/runs/51749103764. With 21e345cf's first: Chromium https://github.com/usestrider/strider/actions/runs/51769350707, Firefox https://github.com/usestrider/strider/actions/runs/51761091930. The workflow keeps their artifacts for 30 days. Gaps in the tables are from the runs with fca7e7c1 first.
-- Firefox launch regressed: its gap to Playwright grew in both orders. With fca7e7c1 first it went from +47.2% [+43.3%, +51.3%] to +70.4% [+65.1%, +75.8%], a change of +15.8% [+11.2%, +20.5%]; with 21e345cf first, from +37.8% [+28.0%, +48.4%] to +54.8% [+46.0%, +64.1%], a change of +12.3% [+2.6%, +22.9%]. Playwright's own p50 launch was 1180 ms in the first job and 1593 ms in the second.
-- Chromium's navigation scenario changed by +5.0% [+0.6%, +9.6%] with fca7e7c1 first and +3.8% [-0.2%, +8.0%] with 21e345cf first, so it is not confirmed as a regression. Its HAR scenario changed by +2.3% [-1.9%, +6.7%] and +5.0% [+0.6%, +9.5%]: higher in one order only, so not confirmed as a regression either. With 21e345cf first, Chromium's launch gap on 21e345cf was +18.5% [+0.1%, +40.2%], inconclusive, against +7.7% [+5.2%, +10.2%] in the other job.
-- On Chromium, fca7e7c1 logged warnings in the parallel-tests scenario for rejected Browser.setDownloadBehavior releases, because the context no longer existed: 24 in run 51749082137 and 8 in run 51769350707. Every attempt passed, and the timings include them. 21e345cf logged none.
-- On Firefox, Strider logged one rejected route decision during the SauceDemo scenario: network.provideResponse for checkmark-VLWQafip.png answered that the blocked request was not found. Firefox no longer held the request when the route's answer arrived, and every attempt passed.
+- All inputs ran on GitHub-hosted runners through the benchmarks workflow, 20 repetitions, one job per browser and order. With fca7e7c1's harness first: Chromium https://github.com/usestrider/strider/actions/runs/51905088947, Firefox https://github.com/usestrider/strider/actions/runs/51905113095. With b3912556's first: Chromium https://github.com/usestrider/strider/actions/runs/51932903466, Firefox https://github.com/usestrider/strider/actions/runs/51932928822. The workflow keeps their artifacts for 30 days. Gaps in the tables are from the runs with fca7e7c1 first.
+- Firefox launch is shown with and without Strider's startup cache. The option, startupCacheDirectory, is off by default, so the row "Launch, first page, and shutdown" is what a launch costs without it. With fca7e7c1 first, the gap on b3912556 was +39.8% [+34.8%, +45.0%] without the cache and +5.9% [+3.7%, +8.2%] with it; with b3912556 first, +35.4% [+31.8%, +39.1%] and +1.8% [-0.6%, +4.2%]. The cache directory had already been filled by an earlier launch, so these figures don't show what a first launch with an empty directory costs. fca7e7c1 has no row with the cache on, so there is no change to report for it. Without the cache, the gap was lower on b3912556 than on fca7e7c1 in both orders: a change of -8.0% [-11.9%, -3.9%] with fca7e7c1 first and -6.3% [-9.7%, -2.8%] with b3912556 first.
+- No scenario is confirmed as regressed. Chromium's navigation scenario changed by +4.6% [+0.1%, +9.3%] with fca7e7c1 first and +2.8% [-2.8%, +8.8%] with b3912556 first: higher in one order only, so not confirmed as a regression.
+- With fca7e7c1 first, Strider's timed repetition 1 of fca7e7c1's HAR scenario on Chromium timed out waiting for "42 sold" to be visible. The scenario makes that check both while recording and while replaying, and the saved output doesn't say which one failed. That run therefore has no baseline gap for the scenario, and its change cannot be judged in both orders. With b3912556 first, in one order only, it was +2.6% [-1.0%, +6.3%].
+- With fca7e7c1 first, one of Playwright's 20 Chromium launches in fca7e7c1's half took 1302 ms (repetition 2, against Strider's 577 ms in the same pair), where Playwright's median was 392 ms. That pair lowers fca7e7c1's mean launch gap and widens its interval: the table has +33.9% [+17.4%, +52.6%], and the other 19 pairs alone give +41.9%. It also raises Playwright's p90 there to 818 ms, about twice b3912556's half of the same job (drift -50.9%). No sample is dropped.
+- With b3912556 first, the Chromium launch gap was +42.3% [+39.9%, +44.8%] on fca7e7c1 and +13.8% [+1.8%, +27.3%] on b3912556, a change of -20.0% [-28.6%, -10.4%]. Strider's first timed launch on b3912556 took 1804 ms, against Playwright's 591 ms in the same pair and Strider's own median of 638 ms. That pair raises b3912556's gap and widens its interval: the other 19 pairs alone give +8.1% [+6.3%, +9.9%]. No sample is dropped.
+- On Chromium, fca7e7c1 logged warnings in the parallel-tests scenario for rejected Browser.setDownloadBehavior releases, because the context no longer existed: 17 in run 51905088947 and 16 in run 51932903466. In The Internet's scenario it also logged route decisions on fontawesome-webfont files that could not be applied because the session had detached: one in run 51905088947 and three in run 51932903466. b3912556 logged no warnings or errors in any of the four runs.
 
 ## Before and after
 
-Baseline `fca7e7c1` against main `21e345cf`, each running its own harness. For each browser both ran on one hosted runner, the baseline first. A gap is the geometric mean of the paired Strider / Playwright ratios, minus one, with its two-sided 95% Student t interval. Change is main's Strider / Playwright ratio over the baseline's, minus one, with Welch's 95% interval on the logs of the paired ratios. Drift is Playwright's own time on main over its time at the baseline, p50 / p90.
+Baseline `fca7e7c1` against main `b3912556`, each running its own harness. For each browser both ran on one hosted runner, the baseline first. A gap is the geometric mean of the paired Strider / Playwright ratios, minus one, with its two-sided 95% Student t interval. Change is main's Strider / Playwright ratio over the baseline's, minus one, with Welch's 95% interval on the logs of the paired ratios. Drift is Playwright's own time on main over its time at the baseline, p50 / p90.
 
 **behind**: the interval on main lies wholly above +10%. **inconclusive**: only its middle does, so it isn't a pass. **regressed**: the change's interval lies wholly above zero, also with the two commits run in the opposite order; **higher in one order only** and **higher, not run swapped** mark a rise that is not confirmed as a regression.
 
@@ -46,53 +48,55 @@ Run a second time in the opposite order: chromium, firefox.
 
 | Browser | Scenario | Baseline gap | Main gap | Change | Playwright drift | Status |
 |---|---|---:|---:|---:|---:|---|
-| chromium | Launch, first page, and shutdown | +39.4% [+29.4%, +50.1%] | +7.7% [+5.2%, +10.2%] | -22.8% [-28.4%, -16.7%] | -3.3% / -9.4% | – |
-| chromium | 20 pages in one context | +61.2% [+59.2%, +63.2%] | -7.7% [-9.0%, -6.4%] | -42.7% [-43.8%, -41.7%] | -3.5% / -5.5% | – |
-| chromium | 300 actions in one session | +95.2% [+95.0%, +95.4%] | -0.0% [-0.2%, +0.2%] | -48.8% [-48.9%, -48.7%] | -0.0% / -0.0% | – |
-| chromium | 4 parallel tests sharing one browser | +33.8% [+31.8%, +35.8%] | -4.9% [-7.1%, -2.6%] | -28.9% [-30.7%, -27.0%] | -3.2% / -3.0% | – |
-| chromium | The README's program | +9.2% [+5.1%, +13.5%] | +3.4% [-0.6%, +7.6%] | -5.3% [-10.2%, -0.2%] | -1.4% / -1.9% | – |
-| chromium | A login reused through storage state | +6.3% [+4.1%, +8.6%] | +1.3% [-1.2%, +3.8%] | -4.7% [-7.7%, -1.7%] | -5.7% / -5.1% | – |
-| chromium | A popup with a dialog inside it | +7.6% [+4.9%, +10.3%] | -1.6% [-4.6%, +1.5%] | -8.5% [-11.9%, -5.0%] | -3.2% / -5.1% | – |
-| chromium | A route that blocks analytics | +5.1% [+2.1%, +8.1%] | +1.7% [-2.3%, +5.9%] | -3.2% [-7.7%, +1.5%] | -2.1% / -1.6% | – |
-| chromium | A file upload, from bytes | +26.0% [+20.0%, +32.3%] | +7.0% [+4.1%, +10.0%] | -15.1% [-19.6%, -10.4%] | -1.2% / -5.5% | – |
-| chromium | A response's body, from a click | +6.0% [+3.1%, +9.0%] | +6.0% [+2.1%, +10.1%] | -0.0% [-4.4%, +4.6%] | -5.8% / -2.2% | – |
-| chromium | Waiting for the navigation a click causes | +0.8% [-2.1%, +3.7%] | +5.8% [+2.3%, +9.5%] | +5.0% [+0.6%, +9.6%] | -6.2% / -10.9% | higher in one order only |
-| chromium | A HAR recorded, then replayed | +8.4% [+6.3%, +10.6%] | +10.9% [+6.8%, +15.2%] | +2.3% [-1.9%, +6.7%] | -4.7% / -6.1% | inconclusive; higher in one order only |
-| chromium | The Internet's login † | +1.8% [-1.6%, +5.3%] | -6.1% [-12.6%, +0.8%] | -7.8% [-14.7%, -0.3%] | -3.8% / +17.4% | – |
-| chromium | The Internet's dynamic controls † | -5.8% [-6.5%, -5.0%] | -7.5% [-8.3%, -6.8%] | -1.9% [-2.9%, -0.8%] | -0.1% / +1.2% | – |
+| chromium | Launch, first page, and shutdown | +33.9% [+17.4%, +52.6%] | +10.4% [+7.5%, +13.3%] | -17.5% [-27.7%, -6.0%] | -4.2% / -50.9% | inconclusive |
+| chromium | 20 pages in one context | +58.2% [+56.4%, +60.0%] | -2.9% [-4.1%, -1.6%] | -38.6% [-39.6%, -37.6%] | -2.5% / -9.2% | – |
+| chromium | 300 actions in one session | +95.0% [+94.7%, +95.4%] | -0.2% [-0.4%, +0.1%] | -48.8% [-49.0%, -48.7%] | -0.3% / -0.3% | – |
+| chromium | 4 parallel tests sharing one browser | +35.6% [+34.0%, +37.2%] | -4.2% [-5.5%, -2.8%] | -29.3% [-30.5%, -28.1%] | +1.7% / +1.8% | – |
+| chromium | The README's program | +5.1% [+1.1%, +9.2%] | +4.4% [-2.2%, +11.5%] | -0.6% [-7.6%, +6.8%] | +1.3% / -1.7% | – |
+| chromium | A login reused through storage state | +6.9% [+5.5%, +8.4%] | +3.1% [+1.5%, +4.8%] | -3.6% [-5.5%, -1.6%] | +1.4% / +3.2% | – |
+| chromium | A popup with a dialog inside it | +6.4% [+4.4%, +8.6%] | +1.5% [-1.0%, +4.1%] | -4.6% [-7.5%, -1.6%] | +10.4% / +5.4% | – |
+| chromium | A route that blocks analytics | +2.0% [-0.8%, +4.9%] | +4.0% [+1.8%, +6.4%] | +2.0% [-1.5%, +5.5%] | +7.2% / +7.7% | – |
+| chromium | A file upload, from bytes | +21.0% [+18.1%, +24.0%] | +8.7% [+5.2%, +12.4%] | -10.2% [-13.6%, -6.6%] | +5.5% / +3.6% | – |
+| chromium | A response's body, from a click | +6.5% [+2.4%, +10.7%] | +4.9% [+1.0%, +8.9%] | -1.5% [-6.5%, +3.7%] | +2.3% / +5.6% | – |
+| chromium | Waiting for the navigation a click causes | +1.1% [-1.2%, +3.4%] | +5.7% [+1.6%, +10.0%] | +4.6% [+0.1%, +9.3%] | -0.1% / +0.6% | higher in one order only |
+| chromium | A HAR recorded, then replayed | incomplete | +10.3% [+8.6%, +12.0%] | – | -6.4% / -10.6% | inconclusive |
+| chromium | The Internet's login † | +7.3% [+2.5%, +12.3%] | -1.3% [-8.1%, +6.0%] | -8.0% [-15.2%, -0.2%] | -5.1% / +9.2% | – |
+| chromium | The Internet's dynamic controls † | -5.5% [-6.2%, -4.9%] | -5.6% [-6.5%, -4.8%] | -0.1% [-1.2%, +0.9%] | -0.0% / +0.2% | – |
 | chromium | A video of a run | – | – | – | – | baseline only |
 | chromium | A video of a run, on Firefox | – | – | – | – | baseline only |
-| chromium | 20 pages in one context, emulating focus | – | -7.4% [-8.5%, -6.3%] | – | – | main only |
-| chromium | SauceDemo checkout workflow | – | -7.7% [-9.8%, -5.5%] | – | – | main only |
-| chromium | Books to Scrape paginated catalog | – | +1.8% [-1.8%, +5.4%] | – | – | main only |
-| chromium | TodoMVC React session | – | -1.9% [-3.3%, -0.4%] | – | – | main only |
-| chromium | The Internet's TinyMCE iframe editor | – | +9.1% [+3.5%, +15.0%] | – | – | main only |
-| chromium | The Internet's HTML drag and drop | – | -5.3% [-10.6%, +0.3%] | – | – | main only |
-| chromium | The Internet's infinite scroll | – | +6.8% [+0.2%, +13.9%] | – | – | main only |
-| chromium | The Internet's sortable data tables | – | -7.2% [-13.1%, -0.8%] | – | – | main only |
-| firefox | Launch, first page, and shutdown | +47.2% [+43.3%, +51.3%] | +70.4% [+65.1%, +75.8%] | +15.8% [+11.2%, +20.5%] | +0.9% / +0.5% | behind; regressed |
-| firefox | 20 pages in one context | +11.8% [+8.1%, +15.7%] | +7.4% [+3.3%, +11.7%] | -4.0% [-8.6%, +0.9%] | +0.9% / +1.1% | – |
-| firefox | 300 actions in one session | +32.5% [+31.7%, +33.3%] | -30.6% [-31.0%, -30.3%] | -47.6% [-48.0%, -47.2%] | -0.1% / -0.7% | – |
-| firefox | 4 parallel tests sharing one browser | +6.4% [+0.5%, +12.7%] | -15.0% [-19.3%, -10.4%] | -20.1% [-25.8%, -13.9%] | -1.4% / -1.5% | – |
-| firefox | The README's program | +5.8% [-12.7%, +28.4%] | -0.8% [-17.4%, +19.0%] | -6.3% [-27.4%, +20.8%] | +2.3% / -4.1% | – |
-| firefox | A login reused through storage state | +38.5% [+18.6%, +61.6%] | +15.3% [-0.3%, +33.2%] | -16.8% [-32.0%, +2.0%] | -6.9% / -4.4% | inconclusive |
-| firefox | A popup with a dialog inside it | +56.3% [+28.3%, +90.4%] | +15.1% [-2.7%, +36.1%] | -26.4% [-42.5%, -5.6%] | -1.7% / -9.5% | inconclusive |
-| firefox | A route that blocks analytics | +38.2% [+7.8%, +77.2%] | +19.4% [-4.0%, +48.6%] | -13.6% [-37.1%, +18.7%] | -14.6% / -11.8% | inconclusive |
-| firefox | A file upload, from bytes | +30.9% [+6.2%, +61.3%] | +2.7% [-18.4%, +29.3%] | -21.5% [-41.7%, +5.7%] | -16.5% / -11.0% | – |
-| firefox | A response's body, from a click | +38.6% [+12.3%, +71.1%] | +12.4% [-7.7%, +36.9%] | -18.9% [-38.5%, +6.9%] | -0.5% / -12.2% | inconclusive |
-| firefox | Waiting for the navigation a click causes | +15.8% [+2.9%, +30.4%] | +1.9% [-12.6%, +18.8%] | -12.1% [-27.0%, +5.9%] | -3.3% / +14.8% | – |
-| firefox | A HAR recorded, then replayed | +42.4% [+14.8%, +76.7%] | +15.6% [-3.9%, +39.0%] | -18.8% [-38.2%, +6.5%] | -5.1% / -8.2% | inconclusive |
-| firefox | The Internet's login † | incomplete | +40.7% [+23.9%, +59.8%] | – | +0.3% / +33.1% | behind |
-| firefox | The Internet's dynamic controls † | -3.1% [-4.3%, -1.9%] | -5.3% [-6.6%, -4.0%] | -2.3% [-4.0%, -0.5%] | -0.3% / -1.2% | – |
-| firefox | SauceDemo checkout workflow | – | +11.4% [+3.0%, +20.6%] | – | – | main only; inconclusive |
-| firefox | Books to Scrape paginated catalog | – | +46.7% [+38.0%, +56.0%] | – | – | main only; behind |
-| firefox | TodoMVC React session | – | -5.5% [-9.6%, -1.2%] | – | – | main only |
-| firefox | The Internet's TinyMCE iframe editor | – | +28.2% [+14.8%, +43.2%] | – | – | main only; behind |
-| firefox | The Internet's infinite scroll | – | +12.8% [-0.6%, +28.1%] | – | – | main only; inconclusive |
-| firefox | The Internet's sortable data tables | – | -1.9% [-15.2%, +13.5%] | – | – | main only |
+| chromium | 20 pages in one context, emulating focus | – | -3.5% [-5.5%, -1.6%] | – | – | main only |
+| chromium | SauceDemo checkout workflow | – | -5.2% [-6.6%, -3.6%] | – | – | main only |
+| chromium | Books to Scrape paginated catalog | – | +1.9% [-1.6%, +5.5%] | – | – | main only |
+| chromium | TodoMVC React session | – | -1.8% [-2.5%, -1.1%] | – | – | main only |
+| chromium | The Internet's TinyMCE iframe editor | – | +8.8% [+3.1%, +14.9%] | – | – | main only |
+| chromium | The Internet's HTML drag and drop | – | -2.2% [-8.1%, +4.1%] | – | – | main only |
+| chromium | The Internet's infinite scroll | – | +9.9% [+2.3%, +18.0%] | – | – | main only |
+| chromium | The Internet's sortable data tables | – | -8.3% [-14.6%, -1.6%] | – | – | main only |
+| firefox | Launch, first page, and shutdown | +51.9% [+47.8%, +56.2%] | +39.8% [+34.8%, +45.0%] | -8.0% [-11.9%, -3.9%] | +10.0% / +5.3% | behind |
+| firefox | 20 pages in one context | +12.1% [+7.9%, +16.5%] | +6.6% [+1.8%, +11.5%] | -5.0% [-10.3%, +0.6%] | +1.4% / +0.6% | – |
+| firefox | 300 actions in one session | +32.7% [+32.0%, +33.4%] | -30.5% [-30.9%, -30.1%] | -47.6% [-48.0%, -47.2%] | +0.3% / +0.2% | – |
+| firefox | 4 parallel tests sharing one browser | +7.8% [+2.2%, +13.7%] | -15.6% [-20.6%, -10.2%] | -21.7% [-27.6%, -15.3%] | +0.7% / +6.7% | – |
+| firefox | The README's program | +7.1% [-12.9%, +31.6%] | +2.1% [-15.9%, +24.0%] | -4.6% [-27.3%, +25.2%] | +0.8% / -4.4% | – |
+| firefox | A login reused through storage state | +31.4% [+12.4%, +53.8%] | +12.5% [-4.8%, +33.0%] | -14.4% [-31.3%, +6.6%] | -8.5% / +2.6% | inconclusive |
+| firefox | A popup with a dialog inside it | +55.4% [+28.5%, +87.8%] | +10.5% [-7.8%, +32.5%] | -28.9% [-44.7%, -8.5%] | +1.9% / +1.2% | inconclusive |
+| firefox | A route that blocks analytics | +39.6% [+10.1%, +76.9%] | +19.3% [-5.1%, +50.1%] | -14.5% [-37.7%, +17.2%] | -11.2% / +4.7% | inconclusive |
+| firefox | A file upload, from bytes | +38.4% [+8.6%, +76.4%] | +3.4% [-18.0%, +30.3%] | -25.3% [-45.8%, +2.9%] | -9.4% / +0.8% | – |
+| firefox | A response's body, from a click | +36.7% [+11.8%, +67.2%] | +12.2% [-6.5%, +34.7%] | -17.9% [-36.7%, +6.5%] | +0.9% / +7.6% | inconclusive |
+| firefox | Waiting for the navigation a click causes | +21.4% [+0.2%, +47.0%] | +2.6% [-13.0%, +21.1%] | -15.4% [-33.6%, +7.7%] | -1.0% / +4.9% | – |
+| firefox | A HAR recorded, then replayed | +44.9% [+19.7%, +75.3%] | +14.0% [-6.3%, +38.6%] | -21.3% [-39.5%, +2.2%] | +6.0% / +10.2% | inconclusive |
+| firefox | The Internet's login † | incomplete | +43.3% [+29.2%, +59.0%] | – | -1.8% / +29.7% | behind |
+| firefox | The Internet's dynamic controls † | -3.6% [-5.0%, -2.2%] | -6.1% [-7.8%, -4.3%] | -2.6% [-4.8%, -0.3%] | +0.4% / +1.9% | – |
+| firefox | Launch, first page, and shutdown, with Strider's startup cache on | – | +5.9% [+3.7%, +8.2%] | – | – | main only |
+| firefox | SauceDemo checkout workflow | – | +5.6% [-2.3%, +14.0%] | – | – | main only |
+| firefox | Books to Scrape paginated catalog | – | +40.7% [+33.7%, +48.2%] | – | – | main only; behind |
+| firefox | TodoMVC React session | – | -2.5% [-6.2%, +1.4%] | – | – | main only |
+| firefox | The Internet's TinyMCE iframe editor | – | +24.7% [+11.9%, +38.9%] | – | – | main only; behind |
+| firefox | The Internet's infinite scroll | – | +11.1% [-2.1%, +26.0%] | – | – | main only; inconclusive |
+| firefox | The Internet's sortable data tables | – | -0.6% [-14.3%, +15.4%] | – | – | main only |
 
 ### Failures at either commit
 
+- chromium, `fca7e7c1`, A HAR recorded, then replayed, strider, timed repetitions 1: Expected page.getByText("42 sold") to be visible (baseline first)
 - firefox, `fca7e7c1`, The Internet's login, strider, initial check: Expected page.getByText("You logged into a secure area!") to be visible (both orders)
 - firefox, `fca7e7c1`, The Internet's login, strider, timed repetitions 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20: Expected page.getByText("You logged into a secure area!") to be visible (both orders)
 
@@ -100,48 +104,49 @@ Run a second time in the opposite order: chromium, firefox.
 
 | Browser | Scenario | Strider p50 / p90 | Playwright p50 / p90 | p50 gap | p90 gap |
 |---|---|---:|---:|---:|---:|
-| chromium | Launch, first page, and shutdown | 412.286 / 425.860 | 381.072 / 404.031 | +8.2% | +5.4% |
-| chromium | 20 pages in one context | 2061.545 / 2169.231 | 2245.061 / 2269.614 | -8.2% | -4.4% |
-| chromium | 20 pages in one context, emulating focus | 2076.707 / 2171.719 | 2234.651 / 2299.394 | -7.1% | -5.6% |
-| chromium | 300 actions in one session | 5199.764 / 5234.499 | 5199.401 / 5215.135 | +0.0% | +0.4% |
-| chromium | 4 parallel tests sharing one browser | 1690.372 / 1828.759 | 1777.442 / 1832.308 | -4.9% | -0.2% |
-| chromium | The README's program | 196.831 / 217.589 | 187.138 / 199.978 | +5.2% | +8.8% |
-| chromium | A login reused through storage state | 566.207 / 598.649 | 564.840 / 594.257 | +0.2% | +0.7% |
-| chromium | A popup with a dialog inside it | 284.833 / 293.115 | 284.701 / 303.701 | +0.0% | -3.5% |
-| chromium | A route that blocks analytics | 169.291 / 182.453 | 168.990 / 180.665 | +0.2% | +1.0% |
-| chromium | A file upload, from bytes | 177.313 / 188.994 | 168.403 / 176.311 | +5.3% | +7.2% |
-| chromium | A response's body, from a click | 201.400 / 222.127 | 186.698 / 202.324 | +7.9% | +9.8% |
-| chromium | Waiting for the navigation a click causes | 282.608 / 305.261 | 267.796 / 277.482 | +5.5% | +10.0% |
-| chromium | A HAR recorded, then replayed | 336.701 / 358.889 | 308.684 / 319.885 | +9.1% | +12.2% |
-| chromium | The Internet's login | 430.304 / 536.961 | 441.726 / 562.614 | -2.6% | -4.6% |
-| chromium | The Internet's dynamic controls | 3317.194 / 3353.093 | 3576.504 / 3692.671 | -7.3% | -9.2% |
-| chromium | SauceDemo checkout workflow | 750.044 / 767.056 | 815.485 / 841.401 | -8.0% | -8.8% |
-| chromium | Books to Scrape paginated catalog | 838.823 / 982.300 | 864.680 / 885.774 | -3.0% | +10.9% |
-| chromium | TodoMVC React session | 1237.042 / 1284.558 | 1269.286 / 1333.664 | -2.5% | -3.7% |
-| chromium | The Internet's TinyMCE iframe editor | 813.393 / 848.735 | 685.185 / 716.895 | +18.7% | +18.4% |
-| chromium | The Internet's HTML drag and drop | 535.495 / 671.857 | 599.347 / 619.155 | -10.7% | +8.5% |
-| chromium | The Internet's infinite scroll | 451.665 / 600.714 | 449.919 / 483.094 | +0.4% | +24.3% |
-| chromium | The Internet's sortable data tables | 492.343 / 649.993 | 565.818 / 583.829 | -13.0% | +11.3% |
-| firefox | Launch, first page, and shutdown | 2033.962 / 2225.139 | 1179.875 / 1312.259 | +72.4% | +69.6% |
-| firefox | 20 pages in one context | 6411.331 / 6655.418 | 5811.790 / 7503.858 | +10.3% | -11.3% |
-| firefox | 300 actions in one session | 5400.148 / 5454.198 | 7761.870 / 7975.918 | -30.4% | -31.6% |
-| firefox | 4 parallel tests sharing one browser | 2316.825 / 2494.224 | 2575.221 / 3199.048 | -10.0% | -22.0% |
-| firefox | The README's program | 323.772 / 352.922 | 292.100 / 903.103 | +10.8% | -60.9% |
-| firefox | A login reused through storage state | 1027.664 / 1070.475 | 768.584 / 1716.238 | +33.7% | -37.6% |
-| firefox | A popup with a dialog inside it | 530.211 / 572.498 | 423.786 / 1222.462 | +25.1% | -53.2% |
-| firefox | A route that blocks analytics | 309.993 / 348.897 | 222.887 / 893.182 | +39.1% | -60.9% |
-| firefox | A file upload, from bytes | 262.527 / 321.205 | 223.568 / 891.945 | +17.4% | -64.0% |
-| firefox | A response's body, from a click | 347.312 / 396.123 | 289.004 / 952.560 | +20.2% | -58.4% |
-| firefox | Waiting for the navigation a click causes | 418.662 / 446.968 | 380.821 / 1013.907 | +9.9% | -55.9% |
-| firefox | A HAR recorded, then replayed | 606.595 / 740.597 | 460.032 / 1163.919 | +31.9% | -36.4% |
-| firefox | The Internet's login | 780.026 / 837.781 | 504.968 / 1039.732 | +54.5% | -19.4% |
-| firefox | The Internet's dynamic controls | 3475.577 / 3526.112 | 3641.488 / 3882.865 | -4.6% | -9.2% |
-| firefox | SauceDemo checkout workflow | 1061.497 / 1110.840 | 912.669 / 1436.169 | +16.3% | -22.7% |
-| firefox | Books to Scrape paginated catalog | 1845.643 / 1895.046 | 1206.960 / 1693.398 | +52.9% | +11.9% |
-| firefox | TodoMVC React session | 1687.562 / 1722.929 | 1746.828 / 2226.002 | -3.4% | -22.6% |
-| firefox | The Internet's TinyMCE iframe editor | 933.646 / 1040.834 | 708.967 / 1255.079 | +31.7% | -17.1% |
-| firefox | The Internet's infinite scroll | 708.776 / 749.219 | 560.714 / 1331.024 | +26.4% | -43.7% |
-| firefox | The Internet's sortable data tables | 651.703 / 709.074 | 611.764 / 1379.363 | +6.5% | -48.6% |
+| chromium | Launch, first page, and shutdown | 414.349 / 433.823 | 375.774 / 401.340 | +10.3% | +8.1% |
+| chromium | 20 pages in one context | 2198.056 / 2288.382 | 2261.271 / 2312.513 | -2.8% | -1.0% |
+| chromium | 20 pages in one context, emulating focus | 2232.347 / 2386.936 | 2296.788 / 2445.332 | -2.8% | -2.4% |
+| chromium | 300 actions in one session | 5199.725 / 5236.973 | 5200.188 / 5217.629 | -0.0% | +0.4% |
+| chromium | 4 parallel tests sharing one browser | 1721.715 / 1789.962 | 1804.680 / 1846.444 | -4.6% | -3.1% |
+| chromium | The README's program | 196.492 / 221.802 | 184.621 / 194.789 | +6.4% | +13.9% |
+| chromium | A login reused through storage state | 586.047 / 608.342 | 566.399 / 595.616 | +3.5% | +2.1% |
+| chromium | A popup with a dialog inside it | 301.181 / 309.789 | 296.490 / 305.532 | +1.6% | +1.4% |
+| chromium | A route that blocks analytics | 176.224 / 188.996 | 170.143 / 177.591 | +3.6% | +6.4% |
+| chromium | A file upload, from bytes | 179.696 / 194.079 | 168.281 / 175.011 | +6.8% | +10.9% |
+| chromium | A response's body, from a click | 200.186 / 212.840 | 184.463 / 211.928 | +8.5% | +0.4% |
+| chromium | Waiting for the navigation a click causes | 278.012 / 290.534 | 266.754 / 275.192 | +4.2% | +5.6% |
+| chromium | A HAR recorded, then replayed | 332.079 / 342.367 | 301.020 / 310.479 | +10.3% | +10.3% |
+| chromium | The Internet's login | 432.024 / 538.552 | 442.273 / 547.295 | -2.3% | -1.6% |
+| chromium | The Internet's dynamic controls | 3413.585 / 3448.867 | 3579.493 / 3597.251 | -4.6% | -4.1% |
+| chromium | SauceDemo checkout workflow | 732.646 / 760.534 | 773.075 / 804.845 | -5.2% | -5.5% |
+| chromium | Books to Scrape paginated catalog | 835.196 / 959.337 | 846.978 / 861.498 | -1.4% | +11.4% |
+| chromium | TodoMVC React session | 1202.963 / 1217.169 | 1217.336 / 1250.055 | -1.2% | -2.6% |
+| chromium | The Internet's TinyMCE iframe editor | 799.759 / 836.846 | 683.655 / 700.968 | +17.0% | +19.4% |
+| chromium | The Internet's HTML drag and drop | 537.243 / 688.753 | 598.555 / 616.327 | -10.2% | +11.8% |
+| chromium | The Internet's infinite scroll | 482.816 / 631.381 | 465.875 / 482.826 | +3.6% | +30.8% |
+| chromium | The Internet's sortable data tables | 507.638 / 650.850 | 575.135 / 598.284 | -11.7% | +8.8% |
+| firefox | Launch, first page, and shutdown | 1734.242 / 1891.955 | 1285.565 / 1346.999 | +34.9% | +40.5% |
+| firefox | Launch, first page, and shutdown, with Strider's startup cache on | 1292.058 / 1329.975 | 1202.137 / 1308.615 | +7.5% | +1.6% |
+| firefox | 20 pages in one context | 6557.263 / 7075.480 | 6026.898 / 7454.365 | +8.8% | -5.1% |
+| firefox | 300 actions in one session | 5424.200 / 5508.387 | 7794.673 / 8016.807 | -30.4% | -31.3% |
+| firefox | 4 parallel tests sharing one browser | 2324.637 / 2515.624 | 2605.415 / 3350.624 | -10.8% | -24.9% |
+| firefox | The README's program | 330.158 / 390.890 | 287.906 / 915.108 | +14.7% | -57.3% |
+| firefox | A login reused through storage state | 1040.055 / 1095.924 | 789.378 / 1862.873 | +31.8% | -41.2% |
+| firefox | A popup with a dialog inside it | 551.431 / 604.253 | 440.689 / 1300.247 | +25.1% | -53.5% |
+| firefox | A route that blocks analytics | 311.224 / 370.233 | 221.804 / 936.782 | +40.3% | -60.5% |
+| firefox | A file upload, from bytes | 262.080 / 356.327 | 230.857 / 923.098 | +13.5% | -61.4% |
+| firefox | A response's body, from a click | 354.323 / 415.907 | 293.946 / 1026.503 | +20.5% | -59.5% |
+| firefox | Waiting for the navigation a click causes | 426.234 / 468.627 | 383.325 / 1080.488 | +11.2% | -56.6% |
+| firefox | A HAR recorded, then replayed | 639.759 / 772.902 | 486.474 / 1264.828 | +31.5% | -38.9% |
+| firefox | The Internet's login | 816.938 / 876.135 | 515.420 / 1066.888 | +58.5% | -17.9% |
+| firefox | The Internet's dynamic controls | 3476.569 / 3525.408 | 3669.453 / 4044.062 | -5.3% | -12.8% |
+| firefox | SauceDemo checkout workflow | 1072.687 / 1113.567 | 960.213 / 1407.855 | +11.7% | -20.9% |
+| firefox | Books to Scrape paginated catalog | 1853.014 / 1917.070 | 1274.317 / 1748.851 | +45.4% | +9.6% |
+| firefox | TodoMVC React session | 1784.682 / 1833.221 | 1765.694 / 2256.609 | +1.1% | -18.8% |
+| firefox | The Internet's TinyMCE iframe editor | 952.758 / 1049.815 | 716.204 / 1299.627 | +33.0% | -19.2% |
+| firefox | The Internet's infinite scroll | 701.627 / 802.121 | 580.503 / 1324.932 | +20.9% | -39.5% |
+| firefox | The Internet's sortable data tables | 674.084 / 753.073 | 612.243 / 1377.442 | +10.1% | -45.3% |
 
 Scenarios without Playwright twins have no comparison gap. Unsupported comparisons and Chromium-only diagnostics are labeled in each run's detailed report.
 
@@ -151,7 +156,7 @@ See [the scenario instructions](README.md) for the executable regeneration comma
 
 ## chromium detailed report
 
-*Written by `pnpm scenarios` on 2026-12-25: Chrome/155.0.8059.79 155.0.8059.79, the integration environment's, driven headless by Strider at `21e345c` and by Playwright 1.64.1 through `playwright-core`; Node v24.21.0; Intel(R) Xeon(R) 6975P-C, 4 threads, 15 GiB, Linux 7.0.0-1018-aws, load 5.4 4.1 3.4 at the end. Timings are each scenario's wall time over 20 scheduled runs after one that warms it up, which libraries take turns going first in; so they move with whatever else the machine runs. Regenerate from saved measurements with `pnpm scenarios:report`.*
+*Written by `pnpm scenarios` on 2026-12-26: Chrome/155.0.8059.79 155.0.8059.79, the integration environment's, driven headless by Strider at `b391255` and by Playwright 1.64.1 through `playwright-core`; Node v24.21.0; Intel(R) Xeon(R) 6975P-C, 4 threads, 15 GiB, Linux 7.0.0-1018-aws, load 6.6 4.6 3.5 at the end. Timings are each scenario's wall time over 20 scheduled runs after one that warms it up, which libraries take turns going first in; so they move with whatever else the machine runs. Regenerate from saved measurements with `pnpm scenarios:report`.*
 
 ```json
 {
@@ -186,7 +191,7 @@ See [the scenario instructions](README.md) for the executable regeneration comma
       "--headless",
       "--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4",
       "--remote-debugging-pipe",
-      "--user-data-dir=/tmp/nix-shell.Tw5lPk/strider-chromium-MQ9Tkr",
+      "--user-data-dir=/tmp/nix-shell.I54Bak/strider-chromium-34hK5u",
       "--no-startup-window"
     ],
     "playwright": [
@@ -233,7 +238,7 @@ See [the scenario instructions](README.md) for the executable regeneration comma
       "--mute-audio",
       "--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4",
       "--no-sandbox",
-      "--user-data-dir=/tmp/nix-shell.Tw5lPk/playwright_chromiumdev_profile-7vTqsJ",
+      "--user-data-dir=/tmp/nix-shell.I54Bak/playwright_chromiumdev_profile-qrLkO8",
       "--remote-debugging-pipe",
       "--no-startup-window"
     ]
@@ -250,11 +255,11 @@ See [the scenario instructions](README.md) for the executable regeneration comma
   },
   "stockVersion": "155.0.8059.79",
   "playwrightVersion": "155.0.8059.79",
-  "sourceCommit": "21e345cfaa680995c992358307f74c786cc88131",
+  "sourceCommit": "b391255657767320e22b93a11928217edd07a8e0",
   "sourceHashes": {
-    "bin.ts": "855f92344ced5168a2b22207739f8905e77326097e593b1f8feb1d2d67c6942f",
+    "bin.ts": "dcd6f3f42be99ee46bfe46f6b480d061f0af209711d86d324bdacd7cbb151cbd",
     "runner.ts": "3d0f4e2d86b7998b9661c8d20697a8737085fec1816d0752b59328a0b2900b4e",
-    "report.ts": "9760bdd4c38a9032fc8bcd8b5621a5474a445153de0a6329d5218a0f757a846e",
+    "report.ts": "d0074bdca0540df95415a166b3cfd149b9a4d5a13573ed29057b1b7909cd718d",
     "scenarios.ts": "9f69f1ec467c046317334056c8a05f9ec276bbc760372b8b131178027884cc13",
     "site.ts": "41a23341cb0981932e9b1f402adb26f0828a20e82a203abcafb2a08c4eb4993f",
     "recordings.ts": "dcfb5586b111d34c95f96056cf20d723bc2cca77f79a126a4210f8c09653d994",
@@ -289,28 +294,28 @@ Each scenario is written once with each library, doing the same work, against th
 
 | Scenario | Strider | Playwright | Strider read | Playwright read | Lines, Strider / Playwright | p50 gap | p90 gap |
 |---|---|---|---|---|---|---|---|
-| Launch, first page, and shutdown | p50 412 ms (p90 426 ms); 20/20 successful | p50 381 ms (p90 404 ms); 20/20 successful | ✓ `0` | ✓ `0` | 0 / – | +8.2% | +5.4% |
-| 20 pages in one context | p50 2062 ms (p90 2169 ms); 20/20 successful | p50 2245 ms (p90 2270 ms); 20/20 successful | ✓ `1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1` | ✓ `1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1` | 13 / 17 | -8.2% | -4.4% |
-| 20 pages in one context, emulating focus | p50 2077 ms (p90 2172 ms); 20/20 successful | p50 2235 ms (p90 2299 ms); 20/20 successful | ✓ `1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1` | ✓ `1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1` | 13 / 17 | -7.1% | -5.6% |
-| 300 actions in one session | p50 5200 ms (p90 5234 ms); 20/20 successful | p50 5199 ms (p90 5215 ms); 20/20 successful | ✓ `150:value-149` | ✓ `150:value-149` | 9 / 14 | +0.0% | +0.4% |
-| 4 parallel tests sharing one browser | p50 1690 ms (p90 1829 ms); 20/20 successful | p50 1777 ms (p90 1832 ms); 20/20 successful | ✓ `25:value-24,25:value-24,25:value-24,25:value-24` | ✓ `25:value-24,25:value-24,25:value-24,25:value-24` | 16 / 15 | -4.9% | -0.2% |
-| The README's program | p50 197 ms (p90 218 ms); 20/20 successful | p50 187 ms (p90 200 ms); 20/20 successful | ✓ `Added to cart` | ✓ `Added to cart` | 7 / 11 | +5.2% | +8.8% |
-| A login reused through storage state | p50 566 ms (p90 599 ms); 20/20 successful | p50 565 ms (p90 594 ms); 20/20 successful | ✓ `Signed in` | ✓ `Signed in` | 15 / 24 | +0.2% | +0.7% |
-| A popup with a dialog inside it | p50 285 ms (p90 293 ms); 20/20 successful | p50 285 ms (p90 304 ms); 20/20 successful | ✓ `Allowed` | ✓ `Allowed` | 11 / 15 | +0.0% | -3.5% |
-| A route that blocks analytics | p50 169 ms (p90 182 ms); 20/20 successful | p50 169 ms (p90 181 ms); 20/20 successful | ✓ `analytics blocked` | ✓ `analytics blocked` | 7 / 11 | +0.2% | +1.0% |
-| A file upload, from bytes | p50 177 ms (p90 189 ms); 20/20 successful | p50 168 ms (p90 176 ms); 20/20 successful | ✓ `receipt.txt:4` | ✓ `receipt.txt:4` | 9 / 15 | +5.3% | +7.2% |
-| A response's body, from a click | p50 201 ms (p90 222 ms); 20/20 successful | p50 187 ms (p90 202 ms); 20/20 successful | ✓ `tea × 1` | ✓ `tea × 1` | 15 / 15 | +7.9% | +9.8% |
-| Waiting for the navigation a click causes | p50 283 ms (p90 305 ms); 20/20 successful | p50 268 ms (p90 277 ms); 20/20 successful | ✓ `Orders` | ✓ `Orders` | 8 / 11 | +5.5% | +10.0% |
-| A HAR recorded, then replayed | p50 337 ms (p90 359 ms); 20/20 successful | p50 309 ms (p90 320 ms); 20/20 successful | ✓ `42 sold` | ✓ `42 sold` | 17 / 21 | +9.1% | +12.2% |
-| The Internet's login | p50 430 ms (p90 537 ms); 20/20 successful | p50 442 ms (p90 563 ms); 20/20 successful | ✓ `Secure Area` | ✓ `Secure Area` | 12 / 15 | -2.6% | -4.6% |
-| The Internet's dynamic controls | p50 3317 ms (p90 3353 ms); 20/20 successful | p50 3577 ms (p90 3693 ms); 20/20 successful | ✓ `Strider` | ✓ `Strider` | 13 / 15 | -7.3% | -9.2% |
-| SauceDemo checkout workflow | p50 750 ms (p90 767 ms); 20/20 successful | p50 815 ms (p90 841 ms); 20/20 successful | ✓ `2 \| Total: $28.06 \| Thank you for your order!` | ✓ `2 \| Total: $28.06 \| Thank you for your order!` | 29 / 33 | -8.0% | -8.8% |
-| Books to Scrape paginated catalog | p50 839 ms (p90 982 ms); 20/20 successful | p50 865 ms (p90 886 ms); 20/20 successful | ✓ `58 books \| £1889.76 \| Sharp Objects .. A Spy's Devotion (The Regency Spies of London #1)` | ✓ `58 books \| £1889.76 \| Sharp Objects .. A Spy's Devotion (The Regency Spies of London #1)` | 27 / 29 | -3.0% | +10.9% |
-| TodoMVC React session | p50 1237 ms (p90 1285 ms); 20/20 successful | p50 1269 ms (p90 1334 ms); 20/20 successful | ✓ `active=13 completed=12 remaining=13 counter=13 items left! sample=Edited 16` | ✓ `active=13 completed=12 remaining=13 counter=13 items left! sample=Edited 16` | 35 / 39 | -2.5% | -3.7% |
-| The Internet's TinyMCE iframe editor | p50 813 ms (p90 849 ms); 20/20 successful | p50 685 ms (p90 717 ms); 20/20 successful | ✓ `Strider inside TinyMCE \| strong:Strider inside TinyMCE \| bold:true` | ✓ `Strider inside TinyMCE \| strong:Strider inside TinyMCE \| bold:true` | 20 / 24 | +18.7% | +18.4% |
-| The Internet's HTML drag and drop | p50 535 ms (p90 672 ms); 20/20 successful | p50 599 ms (p90 619 ms); 20/20 successful | ✓ `B-A,A-B,B-A` | ✓ `B-A,A-B,B-A` | 14 / 22 | -10.7% | +8.5% |
-| The Internet's infinite scroll | p50 452 ms (p90 601 ms); 20/20 successful | p50 450 ms (p90 483 ms); 20/20 successful | ✓ `5 \| Quis illo sed natus \| In rerum itaque aliquam` | ✓ `5 \| Quis illo sed natus \| In rerum itaque aliquam` | 20 / 24 | +0.4% | +24.3% |
-| The Internet's sortable data tables | p50 492 ms (p90 650 ms); 20/20 successful | p50 566 ms (p90 584 ms); 20/20 successful | ✓ `asc=Bach,Conway,Doe,Smith \| desc=Smith,Doe,Conway,Bach \| due=$50.00,$50.00,$51.00,$100.00 \| t2=Frank,Jason,John,Tim` | ✓ `asc=Bach,Conway,Doe,Smith \| desc=Smith,Doe,Conway,Bach \| due=$50.00,$50.00,$51.00,$100.00 \| t2=Frank,Jason,John,Tim` | 25 / 29 | -13.0% | +11.3% |
+| Launch, first page, and shutdown | p50 414 ms (p90 434 ms); 20/20 successful | p50 376 ms (p90 401 ms); 20/20 successful | ✓ `0` | ✓ `0` | 0 / – | +10.3% | +8.1% |
+| 20 pages in one context | p50 2198 ms (p90 2288 ms); 20/20 successful | p50 2261 ms (p90 2313 ms); 20/20 successful | ✓ `1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1` | ✓ `1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1` | 13 / 17 | -2.8% | -1.0% |
+| 20 pages in one context, emulating focus | p50 2232 ms (p90 2387 ms); 20/20 successful | p50 2297 ms (p90 2445 ms); 20/20 successful | ✓ `1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1` | ✓ `1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1` | 13 / 17 | -2.8% | -2.4% |
+| 300 actions in one session | p50 5200 ms (p90 5237 ms); 20/20 successful | p50 5200 ms (p90 5218 ms); 20/20 successful | ✓ `150:value-149` | ✓ `150:value-149` | 9 / 14 | -0.0% | +0.4% |
+| 4 parallel tests sharing one browser | p50 1722 ms (p90 1790 ms); 20/20 successful | p50 1805 ms (p90 1846 ms); 20/20 successful | ✓ `25:value-24,25:value-24,25:value-24,25:value-24` | ✓ `25:value-24,25:value-24,25:value-24,25:value-24` | 16 / 15 | -4.6% | -3.1% |
+| The README's program | p50 196 ms (p90 222 ms); 20/20 successful | p50 185 ms (p90 195 ms); 20/20 successful | ✓ `Added to cart` | ✓ `Added to cart` | 7 / 11 | +6.4% | +13.9% |
+| A login reused through storage state | p50 586 ms (p90 608 ms); 20/20 successful | p50 566 ms (p90 596 ms); 20/20 successful | ✓ `Signed in` | ✓ `Signed in` | 15 / 24 | +3.5% | +2.1% |
+| A popup with a dialog inside it | p50 301 ms (p90 310 ms); 20/20 successful | p50 296 ms (p90 306 ms); 20/20 successful | ✓ `Allowed` | ✓ `Allowed` | 11 / 15 | +1.6% | +1.4% |
+| A route that blocks analytics | p50 176 ms (p90 189 ms); 20/20 successful | p50 170 ms (p90 178 ms); 20/20 successful | ✓ `analytics blocked` | ✓ `analytics blocked` | 7 / 11 | +3.6% | +6.4% |
+| A file upload, from bytes | p50 180 ms (p90 194 ms); 20/20 successful | p50 168 ms (p90 175 ms); 20/20 successful | ✓ `receipt.txt:4` | ✓ `receipt.txt:4` | 9 / 15 | +6.8% | +10.9% |
+| A response's body, from a click | p50 200 ms (p90 213 ms); 20/20 successful | p50 184 ms (p90 212 ms); 20/20 successful | ✓ `tea × 1` | ✓ `tea × 1` | 15 / 15 | +8.5% | +0.4% |
+| Waiting for the navigation a click causes | p50 278 ms (p90 291 ms); 20/20 successful | p50 267 ms (p90 275 ms); 20/20 successful | ✓ `Orders` | ✓ `Orders` | 8 / 11 | +4.2% | +5.6% |
+| A HAR recorded, then replayed | p50 332 ms (p90 342 ms); 20/20 successful | p50 301 ms (p90 310 ms); 20/20 successful | ✓ `42 sold` | ✓ `42 sold` | 17 / 21 | +10.3% | +10.3% |
+| The Internet's login | p50 432 ms (p90 539 ms); 20/20 successful | p50 442 ms (p90 547 ms); 20/20 successful | ✓ `Secure Area` | ✓ `Secure Area` | 12 / 15 | -2.3% | -1.6% |
+| The Internet's dynamic controls | p50 3414 ms (p90 3449 ms); 20/20 successful | p50 3579 ms (p90 3597 ms); 20/20 successful | ✓ `Strider` | ✓ `Strider` | 13 / 15 | -4.6% | -4.1% |
+| SauceDemo checkout workflow | p50 733 ms (p90 761 ms); 20/20 successful | p50 773 ms (p90 805 ms); 20/20 successful | ✓ `2 \| Total: $28.06 \| Thank you for your order!` | ✓ `2 \| Total: $28.06 \| Thank you for your order!` | 29 / 33 | -5.2% | -5.5% |
+| Books to Scrape paginated catalog | p50 835 ms (p90 959 ms); 20/20 successful | p50 847 ms (p90 861 ms); 20/20 successful | ✓ `58 books \| £1889.76 \| Sharp Objects .. A Spy's Devotion (The Regency Spies of London #1)` | ✓ `58 books \| £1889.76 \| Sharp Objects .. A Spy's Devotion (The Regency Spies of London #1)` | 27 / 29 | -1.4% | +11.4% |
+| TodoMVC React session | p50 1203 ms (p90 1217 ms); 20/20 successful | p50 1217 ms (p90 1250 ms); 20/20 successful | ✓ `active=13 completed=12 remaining=13 counter=13 items left! sample=Edited 16` | ✓ `active=13 completed=12 remaining=13 counter=13 items left! sample=Edited 16` | 35 / 39 | -1.2% | -2.6% |
+| The Internet's TinyMCE iframe editor | p50 800 ms (p90 837 ms); 20/20 successful | p50 684 ms (p90 701 ms); 20/20 successful | ✓ `Strider inside TinyMCE \| strong:Strider inside TinyMCE \| bold:true` | ✓ `Strider inside TinyMCE \| strong:Strider inside TinyMCE \| bold:true` | 20 / 24 | +17.0% | +19.4% |
+| The Internet's HTML drag and drop | p50 537 ms (p90 689 ms); 20/20 successful | p50 599 ms (p90 616 ms); 20/20 successful | ✓ `B-A,A-B,B-A` | ✓ `B-A,A-B,B-A` | 14 / 22 | -10.2% | +11.8% |
+| The Internet's infinite scroll | p50 483 ms (p90 631 ms); 20/20 successful | p50 466 ms (p90 483 ms); 20/20 successful | ✓ `5 \| Quis illo sed natus \| In rerum itaque aliquam` | ✓ `5 \| Quis illo sed natus \| In rerum itaque aliquam` | 20 / 24 | +3.6% | +30.8% |
+| The Internet's sortable data tables | p50 508 ms (p90 651 ms); 20/20 successful | p50 575 ms (p90 598 ms); 20/20 successful | ✓ `asc=Bach,Conway,Doe,Smith \| desc=Smith,Doe,Conway,Bach \| due=$50.00,$50.00,$51.00,$100.00 \| t2=Frank,Jason,John,Tim` | ✓ `asc=Bach,Conway,Doe,Smith \| desc=Smith,Doe,Conway,Bach \| due=$50.00,$50.00,$51.00,$100.00 \| t2=Frank,Jason,John,Tim` | 25 / 29 | -11.7% | +8.8% |
 
 Gaps are (Strider / Playwright − 1) × 100, positive means Strider is slower. p50 uses the existing upper-median estimator and p90 the sorted sample at floor(0.9 × n). Gaps are withheld if either library failed. Timing counts are successful/attempted repetitions; failed attempts are excluded from statistics. Initial outcomes above are retained separately.
 
@@ -323,10 +328,10 @@ Strider evaluates a waiting expectation at every animation frame (QUIRKS.md, Q82
 
 | | Renderer CPU per second |
 |---|---|
-| Strider, idle | p50 396 ms (p90 403 ms) |
-| Strider, `Expect.toBeVisible` waiting | p50 458 ms (p90 474 ms) |
-| Playwright, idle | p50 397 ms (p90 403 ms) |
-| Playwright, `locator.waitFor()` waiting | p50 380 ms (p90 415 ms) |
+| Strider, idle | p50 410 ms (p90 433 ms) |
+| Strider, `Expect.toBeVisible` waiting | p50 482 ms (p90 484 ms) |
+| Playwright, idle | p50 407 ms (p90 430 ms) |
+| Playwright, `locator.waitFor()` waiting | p50 390 ms (p90 413 ms) |
 
 ### Chromium only: what an interceptor installed costs a load (Q103)
 
@@ -334,10 +339,10 @@ Strider keeps Chromium's `Fetch` interceptor enabled. The public page layer also
 
 | | Load |
 |---|---|
-| Strider, no user route (document challenge interception retained) | p50 332 ms (p90 362 ms) |
-| Strider, a route matching nothing on the page | p50 377 ms (p90 387 ms) |
-| Playwright, no route | p50 283 ms (p90 292 ms) |
-| Playwright, a route matching nothing on the page | p50 374 ms (p90 382 ms) |
+| Strider, no user route (document challenge interception retained) | p50 344 ms (p90 383 ms) |
+| Strider, a route matching nothing on the page | p50 392 ms (p90 410 ms) |
+| Playwright, no route | p50 293 ms (p90 316 ms) |
+| Playwright, a route matching nothing on the page | p50 385 ms (p90 392 ms) |
 
 ### What each leaves for a page to see
 
@@ -362,8 +367,8 @@ What a page's own script reads about the browser driving it (`/tells` in `src/si
 The arguments each launched Chromium with:
 
 ```
-Strider:    --no-first-run --no-default-browser-check --no-service-autorun --disable-infobars --disable-sync --disable-component-update --disable-background-networking --disable-default-apps --disable-client-side-phishing-detection --disable-domain-reliability --disable-breakpad --disable-hang-monitor --disable-prompt-on-repost --disable-component-extensions-with-background-pages --disable-features=Translate,MediaRouter,DialMediaRouteProvider,OptimizationHints,AutofillServerCommunication,AvoidCorsURLLoaderRestartOnRedirect,HttpsUpgrades,HttpsFirstBalancedMode --metrics-recording-only --password-store=basic --use-mock-keychain --headless --blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4 --remote-debugging-pipe --user-data-dir=/tmp/nix-shell.Tw5lPk/strider-chromium-MQ9Tkr --no-startup-window
-Playwright: --disable-field-trial-config --disable-background-networking --disable-background-timer-throttling --disable-backgrounding-occluded-windows --disable-back-forward-cache --disable-breakpad --disable-client-side-phishing-detection --disable-component-extensions-with-background-pages --disable-component-update --no-default-browser-check --disable-default-apps --disable-dev-shm-usage --disable-edgeupdater --disable-extensions --disable-features=AvoidUnnecessaryBeforeUnloadCheckSync,DestroyProfileOnBrowserClose,DialMediaRouteProvider,GlobalMediaControls,HttpsUpgrades,LensOverlay,MediaRouter,PaintHolding,ThirdPartyStoragePartitioning,BlockOriginHeaderModificationOnRedirect,AvoidCorsURLLoaderRestartOnRedirect,Translate,AutoDeElevate,OptimizationHints,NetworkTimeServiceQuerying,AimEnabled,msForceBrowserSignIn,msEdgeUpdateLaunchServicesPreferredVersion --enable-features=CDPScreenshotNewSurface --allow-pre-commit-input --disable-hang-monitor --disable-ipc-flooding-protection --disable-popup-blocking --disable-prompt-on-repost --disable-renderer-backgrounding --disable-updater-scheduler --force-color-profile=srgb --metrics-recording-only --no-first-run --password-store=basic --use-mock-keychain --no-service-autorun --export-tagged-pdf --disable-search-engine-choice-screen --unsafely-disable-devtools-self-xss-warnings --edge-skip-compat-layer-relaunch --disable-infobars --disable-search-engine-choice-screen --disable-sync --enable-unsafe-swiftshader --headless --hide-scrollbars --mute-audio --blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4 --no-sandbox --user-data-dir=/tmp/nix-shell.Tw5lPk/playwright_chromiumdev_profile-7vTqsJ --remote-debugging-pipe --no-startup-window
+Strider:    --no-first-run --no-default-browser-check --no-service-autorun --disable-infobars --disable-sync --disable-component-update --disable-background-networking --disable-default-apps --disable-client-side-phishing-detection --disable-domain-reliability --disable-breakpad --disable-hang-monitor --disable-prompt-on-repost --disable-component-extensions-with-background-pages --disable-features=Translate,MediaRouter,DialMediaRouteProvider,OptimizationHints,AutofillServerCommunication,AvoidCorsURLLoaderRestartOnRedirect,HttpsUpgrades,HttpsFirstBalancedMode --metrics-recording-only --password-store=basic --use-mock-keychain --headless --blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4 --remote-debugging-pipe --user-data-dir=/tmp/nix-shell.I54Bak/strider-chromium-34hK5u --no-startup-window
+Playwright: --disable-field-trial-config --disable-background-networking --disable-background-timer-throttling --disable-backgrounding-occluded-windows --disable-back-forward-cache --disable-breakpad --disable-client-side-phishing-detection --disable-component-extensions-with-background-pages --disable-component-update --no-default-browser-check --disable-default-apps --disable-dev-shm-usage --disable-edgeupdater --disable-extensions --disable-features=AvoidUnnecessaryBeforeUnloadCheckSync,DestroyProfileOnBrowserClose,DialMediaRouteProvider,GlobalMediaControls,HttpsUpgrades,LensOverlay,MediaRouter,PaintHolding,ThirdPartyStoragePartitioning,BlockOriginHeaderModificationOnRedirect,AvoidCorsURLLoaderRestartOnRedirect,Translate,AutoDeElevate,OptimizationHints,NetworkTimeServiceQuerying,AimEnabled,msForceBrowserSignIn,msEdgeUpdateLaunchServicesPreferredVersion --enable-features=CDPScreenshotNewSurface --allow-pre-commit-input --disable-hang-monitor --disable-ipc-flooding-protection --disable-popup-blocking --disable-prompt-on-repost --disable-renderer-backgrounding --disable-updater-scheduler --force-color-profile=srgb --metrics-recording-only --no-first-run --password-store=basic --use-mock-keychain --no-service-autorun --export-tagged-pdf --disable-search-engine-choice-screen --unsafely-disable-devtools-self-xss-warnings --edge-skip-compat-layer-relaunch --disable-infobars --disable-search-engine-choice-screen --disable-sync --enable-unsafe-swiftshader --headless --hide-scrollbars --mute-audio --blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4 --no-sandbox --user-data-dir=/tmp/nix-shell.I54Bak/playwright_chromiumdev_profile-qrLkO8 --remote-debugging-pipe --no-startup-window
 ```
 
 ### The code
@@ -1343,7 +1348,7 @@ const theInternetTablesPlaywright = async (browser: Playwright.Browser, _: strin
 
 ## firefox detailed report
 
-*Written by `pnpm scenarios` on 2026-12-25: headless, Strider at `21e345c` driving firefox 158.0, the integration environment's, and Playwright 1.64.1 through `playwright-core` driving its patched build, 157.0; Node v24.21.0; Intel(R) Xeon(R) 6975P-C, 4 threads, 15 GiB, Linux 7.0.0-1018-aws, load 1.5 1.9 1.9 at the end. Timings are each scenario's wall time over 20 scheduled runs after one that warms it up, which libraries take turns going first in; so they move with whatever else the machine runs. Regenerate from saved measurements with `pnpm scenarios:report`.*
+*Written by `pnpm scenarios` on 2026-12-26: headless, Strider at `b391255` driving firefox 158.0, the integration environment's, and Playwright 1.64.1 through `playwright-core` driving its patched build, 157.0; Node v24.21.0; Intel(R) Xeon(R) 6975P-C, 4 threads, 15 GiB, Linux 7.0.0-1018-aws, load 2.2 2.0 2.0 at the end. Timings are each scenario's wall time over 20 scheduled runs after one that warms it up, which libraries take turns going first in; so they move with whatever else the machine runs. Regenerate from saved measurements with `pnpm scenarios:report`.*
 
 ```json
 {
@@ -1361,14 +1366,14 @@ const theInternetTablesPlaywright = async (browser: Playwright.Browser, _: strin
       "--remote-debugging-port=0",
       "--no-remote",
       "--profile",
-      "/tmp/nix-shell.uZttbK/strider-firefox-B5ISyp"
+      "/tmp/nix-shell.mFafwP/strider-firefox-W6j6JO"
     ],
     "playwright": [
       "/nix/store/5hczwfnqbc2wb9n2j4na1d4jb01cqr0m-scenario-playwright-firefox-157.0-1555/firefox/firefox",
       "-no-remote",
       "-headless",
       "-profile",
-      "/tmp/nix-shell.uZttbK/playwright_firefoxdev_profile-mshDJB",
+      "/tmp/nix-shell.mFafwP/playwright_firefoxdev_profile-66D1hg",
       "-juggler-pipe",
       "-silent"
     ]
@@ -1393,11 +1398,11 @@ const theInternetTablesPlaywright = async (browser: Playwright.Browser, _: strin
     "browserVersion": "157.0",
     "title": "Firefox"
   },
-  "sourceCommit": "21e345cfaa680995c992358307f74c786cc88131",
+  "sourceCommit": "b391255657767320e22b93a11928217edd07a8e0",
   "sourceHashes": {
-    "bin.ts": "855f92344ced5168a2b22207739f8905e77326097e593b1f8feb1d2d67c6942f",
+    "bin.ts": "dcd6f3f42be99ee46bfe46f6b480d061f0af209711d86d324bdacd7cbb151cbd",
     "runner.ts": "3d0f4e2d86b7998b9661c8d20697a8737085fec1816d0752b59328a0b2900b4e",
-    "report.ts": "9760bdd4c38a9032fc8bcd8b5621a5474a445153de0a6329d5218a0f757a846e",
+    "report.ts": "d0074bdca0540df95415a166b3cfd149b9a4d5a13573ed29057b1b7909cd718d",
     "scenarios.ts": "9f69f1ec467c046317334056c8a05f9ec276bbc760372b8b131178027884cc13",
     "site.ts": "41a23341cb0981932e9b1f402adb26f0828a20e82a203abcafb2a08c4eb4993f",
     "recordings.ts": "dcfb5586b111d34c95f96056cf20d723bc2cca77f79a126a4210f8c09653d994",
@@ -1435,26 +1440,27 @@ Each scenario is written once with each library, doing the same work, against th
 
 | Scenario | Strider | Playwright | Strider read | Playwright read | Lines, Strider / Playwright | p50 gap | p90 gap |
 |---|---|---|---|---|---|---|---|
-| Launch, first page, and shutdown | p50 2034 ms (p90 2225 ms); 20/20 successful | p50 1180 ms (p90 1312 ms); 20/20 successful | ✓ `0` | ✓ `0` | 0 / – | +72.4% | +69.6% |
-| 20 pages in one context | p50 6411 ms (p90 6655 ms); 20/20 successful | p50 5812 ms (p90 7504 ms); 20/20 successful | ✓ `1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1` | ✓ `1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1` | 13 / 17 | +10.3% | -11.3% |
-| 300 actions in one session | p50 5400 ms (p90 5454 ms); 20/20 successful | p50 7762 ms (p90 7976 ms); 20/20 successful | ✓ `150:value-149` | ✓ `150:value-149` | 9 / 14 | -30.4% | -31.6% |
-| 4 parallel tests sharing one browser | p50 2317 ms (p90 2494 ms); 20/20 successful | p50 2575 ms (p90 3199 ms); 20/20 successful | ✓ `25:value-24,25:value-24,25:value-24,25:value-24` | ✓ `25:value-24,25:value-24,25:value-24,25:value-24` | 16 / 15 | -10.0% | -22.0% |
-| The README's program | p50 324 ms (p90 353 ms); 20/20 successful | p50 292 ms (p90 903 ms); 20/20 successful | ✓ `Added to cart` | ✓ `Added to cart` | 7 / 11 | +10.8% | -60.9% |
-| A login reused through storage state | p50 1028 ms (p90 1070 ms); 20/20 successful | p50 769 ms (p90 1716 ms); 20/20 successful | ✓ `Signed in` | ✓ `Signed in` | 15 / 24 | +33.7% | -37.6% |
-| A popup with a dialog inside it | p50 530 ms (p90 572 ms); 20/20 successful | p50 424 ms (p90 1222 ms); 20/20 successful | ✓ `Allowed` | ✓ `Allowed` | 11 / 15 | +25.1% | -53.2% |
-| A route that blocks analytics | p50 310 ms (p90 349 ms); 20/20 successful | p50 223 ms (p90 893 ms); 20/20 successful | ✓ `analytics blocked` | ✓ `analytics blocked` | 7 / 11 | +39.1% | -60.9% |
-| A file upload, from bytes | p50 263 ms (p90 321 ms); 20/20 successful | p50 224 ms (p90 892 ms); 20/20 successful | ✓ `receipt.txt:4` | ✓ `receipt.txt:4` | 9 / 15 | +17.4% | -64.0% |
-| A response's body, from a click | p50 347 ms (p90 396 ms); 20/20 successful | p50 289 ms (p90 953 ms); 20/20 successful | ✓ `tea × 1` | ✓ `tea × 1` | 15 / 15 | +20.2% | -58.4% |
-| Waiting for the navigation a click causes | p50 419 ms (p90 447 ms); 20/20 successful | p50 381 ms (p90 1014 ms); 20/20 successful | ✓ `Orders` | ✓ `Orders` | 8 / 11 | +9.9% | -55.9% |
-| A HAR recorded, then replayed | p50 607 ms (p90 741 ms); 20/20 successful | p50 460 ms (p90 1164 ms); 20/20 successful | ✓ `42 sold` | ✓ `42 sold` | 17 / 21 | +31.9% | -36.4% |
-| The Internet's login | p50 780 ms (p90 838 ms); 20/20 successful | p50 505 ms (p90 1040 ms); 20/20 successful | ✓ `Secure Area` | ✓ `Secure Area` | 12 / 15 | +54.5% | -19.4% |
-| The Internet's dynamic controls | p50 3476 ms (p90 3526 ms); 20/20 successful | p50 3641 ms (p90 3883 ms); 20/20 successful | ✓ `Strider` | ✓ `Strider` | 13 / 15 | -4.6% | -9.2% |
-| SauceDemo checkout workflow | p50 1061 ms (p90 1111 ms); 20/20 successful | p50 913 ms (p90 1436 ms); 20/20 successful | ✓ `2 \| Total: $28.06 \| Thank you for your order!` | ✓ `2 \| Total: $28.06 \| Thank you for your order!` | 29 / 33 | +16.3% | -22.7% |
-| Books to Scrape paginated catalog | p50 1846 ms (p90 1895 ms); 20/20 successful | p50 1207 ms (p90 1693 ms); 20/20 successful | ✓ `58 books \| £1889.76 \| Sharp Objects .. A Spy's Devotion (The Regency Spies of London #1)` | ✓ `58 books \| £1889.76 \| Sharp Objects .. A Spy's Devotion (The Regency Spies of London #1)` | 27 / 29 | +52.9% | +11.9% |
-| TodoMVC React session | p50 1688 ms (p90 1723 ms); 20/20 successful | p50 1747 ms (p90 2226 ms); 20/20 successful | ✓ `active=13 completed=12 remaining=13 counter=13 items left! sample=Edited 16` | ✓ `active=13 completed=12 remaining=13 counter=13 items left! sample=Edited 16` | 35 / 39 | -3.4% | -22.6% |
-| The Internet's TinyMCE iframe editor | p50 934 ms (p90 1041 ms); 20/20 successful | p50 709 ms (p90 1255 ms); 20/20 successful | ✓ `Strider inside TinyMCE \| strong:Strider inside TinyMCE \| bold:true` | ✓ `Strider inside TinyMCE \| strong:Strider inside TinyMCE \| bold:true` | 20 / 24 | +31.7% | -17.1% |
-| The Internet's infinite scroll | p50 709 ms (p90 749 ms); 20/20 successful | p50 561 ms (p90 1331 ms); 20/20 successful | ✓ `5 \| Quis illo sed natus \| In rerum itaque aliquam` | ✓ `5 \| Quis illo sed natus \| In rerum itaque aliquam` | 20 / 24 | +26.4% | -43.7% |
-| The Internet's sortable data tables | p50 652 ms (p90 709 ms); 20/20 successful | p50 612 ms (p90 1379 ms); 20/20 successful | ✓ `asc=Bach,Conway,Doe,Smith \| desc=Smith,Doe,Conway,Bach \| due=$50.00,$50.00,$51.00,$100.00 \| t2=Frank,Jason,John,Tim` | ✓ `asc=Bach,Conway,Doe,Smith \| desc=Smith,Doe,Conway,Bach \| due=$50.00,$50.00,$51.00,$100.00 \| t2=Frank,Jason,John,Tim` | 25 / 29 | +6.5% | -48.6% |
+| Launch, first page, and shutdown | p50 1734 ms (p90 1892 ms); 20/20 successful | p50 1286 ms (p90 1347 ms); 20/20 successful | ✓ `0` | ✓ `0` | 0 / – | +34.9% | +40.5% |
+| Launch, first page, and shutdown, with Strider's startup cache on | p50 1292 ms (p90 1330 ms); 20/20 successful | p50 1202 ms (p90 1309 ms); 20/20 successful | ✓ `0` | ✓ `0` | 0 / – | +7.5% | +1.6% |
+| 20 pages in one context | p50 6557 ms (p90 7075 ms); 20/20 successful | p50 6027 ms (p90 7454 ms); 20/20 successful | ✓ `1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1` | ✓ `1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1` | 13 / 17 | +8.8% | -5.1% |
+| 300 actions in one session | p50 5424 ms (p90 5508 ms); 20/20 successful | p50 7795 ms (p90 8017 ms); 20/20 successful | ✓ `150:value-149` | ✓ `150:value-149` | 9 / 14 | -30.4% | -31.3% |
+| 4 parallel tests sharing one browser | p50 2325 ms (p90 2516 ms); 20/20 successful | p50 2605 ms (p90 3351 ms); 20/20 successful | ✓ `25:value-24,25:value-24,25:value-24,25:value-24` | ✓ `25:value-24,25:value-24,25:value-24,25:value-24` | 16 / 15 | -10.8% | -24.9% |
+| The README's program | p50 330 ms (p90 391 ms); 20/20 successful | p50 288 ms (p90 915 ms); 20/20 successful | ✓ `Added to cart` | ✓ `Added to cart` | 7 / 11 | +14.7% | -57.3% |
+| A login reused through storage state | p50 1040 ms (p90 1096 ms); 20/20 successful | p50 789 ms (p90 1863 ms); 20/20 successful | ✓ `Signed in` | ✓ `Signed in` | 15 / 24 | +31.8% | -41.2% |
+| A popup with a dialog inside it | p50 551 ms (p90 604 ms); 20/20 successful | p50 441 ms (p90 1300 ms); 20/20 successful | ✓ `Allowed` | ✓ `Allowed` | 11 / 15 | +25.1% | -53.5% |
+| A route that blocks analytics | p50 311 ms (p90 370 ms); 20/20 successful | p50 222 ms (p90 937 ms); 20/20 successful | ✓ `analytics blocked` | ✓ `analytics blocked` | 7 / 11 | +40.3% | -60.5% |
+| A file upload, from bytes | p50 262 ms (p90 356 ms); 20/20 successful | p50 231 ms (p90 923 ms); 20/20 successful | ✓ `receipt.txt:4` | ✓ `receipt.txt:4` | 9 / 15 | +13.5% | -61.4% |
+| A response's body, from a click | p50 354 ms (p90 416 ms); 20/20 successful | p50 294 ms (p90 1027 ms); 20/20 successful | ✓ `tea × 1` | ✓ `tea × 1` | 15 / 15 | +20.5% | -59.5% |
+| Waiting for the navigation a click causes | p50 426 ms (p90 469 ms); 20/20 successful | p50 383 ms (p90 1080 ms); 20/20 successful | ✓ `Orders` | ✓ `Orders` | 8 / 11 | +11.2% | -56.6% |
+| A HAR recorded, then replayed | p50 640 ms (p90 773 ms); 20/20 successful | p50 486 ms (p90 1265 ms); 20/20 successful | ✓ `42 sold` | ✓ `42 sold` | 17 / 21 | +31.5% | -38.9% |
+| The Internet's login | p50 817 ms (p90 876 ms); 20/20 successful | p50 515 ms (p90 1067 ms); 20/20 successful | ✓ `Secure Area` | ✓ `Secure Area` | 12 / 15 | +58.5% | -17.9% |
+| The Internet's dynamic controls | p50 3477 ms (p90 3525 ms); 20/20 successful | p50 3669 ms (p90 4044 ms); 20/20 successful | ✓ `Strider` | ✓ `Strider` | 13 / 15 | -5.3% | -12.8% |
+| SauceDemo checkout workflow | p50 1073 ms (p90 1114 ms); 20/20 successful | p50 960 ms (p90 1408 ms); 20/20 successful | ✓ `2 \| Total: $28.06 \| Thank you for your order!` | ✓ `2 \| Total: $28.06 \| Thank you for your order!` | 29 / 33 | +11.7% | -20.9% |
+| Books to Scrape paginated catalog | p50 1853 ms (p90 1917 ms); 20/20 successful | p50 1274 ms (p90 1749 ms); 20/20 successful | ✓ `58 books \| £1889.76 \| Sharp Objects .. A Spy's Devotion (The Regency Spies of London #1)` | ✓ `58 books \| £1889.76 \| Sharp Objects .. A Spy's Devotion (The Regency Spies of London #1)` | 27 / 29 | +45.4% | +9.6% |
+| TodoMVC React session | p50 1785 ms (p90 1833 ms); 20/20 successful | p50 1766 ms (p90 2257 ms); 20/20 successful | ✓ `active=13 completed=12 remaining=13 counter=13 items left! sample=Edited 16` | ✓ `active=13 completed=12 remaining=13 counter=13 items left! sample=Edited 16` | 35 / 39 | +1.1% | -18.8% |
+| The Internet's TinyMCE iframe editor | p50 953 ms (p90 1050 ms); 20/20 successful | p50 716 ms (p90 1300 ms); 20/20 successful | ✓ `Strider inside TinyMCE \| strong:Strider inside TinyMCE \| bold:true` | ✓ `Strider inside TinyMCE \| strong:Strider inside TinyMCE \| bold:true` | 20 / 24 | +33.0% | -19.2% |
+| The Internet's infinite scroll | p50 702 ms (p90 802 ms); 20/20 successful | p50 581 ms (p90 1325 ms); 20/20 successful | ✓ `5 \| Quis illo sed natus \| In rerum itaque aliquam` | ✓ `5 \| Quis illo sed natus \| In rerum itaque aliquam` | 20 / 24 | +20.9% | -39.5% |
+| The Internet's sortable data tables | p50 674 ms (p90 753 ms); 20/20 successful | p50 612 ms (p90 1377 ms); 20/20 successful | ✓ `asc=Bach,Conway,Doe,Smith \| desc=Smith,Doe,Conway,Bach \| due=$50.00,$50.00,$51.00,$100.00 \| t2=Frank,Jason,John,Tim` | ✓ `asc=Bach,Conway,Doe,Smith \| desc=Smith,Doe,Conway,Bach \| due=$50.00,$50.00,$51.00,$100.00 \| t2=Frank,Jason,John,Tim` | 25 / 29 | +10.1% | -45.3% |
 
 Gaps are (Strider / Playwright − 1) × 100, positive means Strider is slower. p50 uses the existing upper-median estimator and p90 the sorted sample at floor(0.9 × n). Gaps are withheld if either library failed. Timing counts are successful/attempted repetitions; failed attempts are excluded from statistics. Initial outcomes above are retained separately.
 
@@ -1464,6 +1470,14 @@ Gaps are (Strider / Playwright − 1) × 100, positive means Strider is slower. 
 #### Launch, first page, and shutdown
 
 Launches a fresh browser, creates one page, loads and reads the local fixture, then closes the page/context and browser. Includes shutdown equally on both sides.
+
+```ts
+// Launch implementation: bin.ts in the retained source artifacts.
+```
+
+#### Launch, first page, and shutdown, with Strider's startup cache on
+
+The launch program with `startupCacheDirectory` on for Strider, its directory filled by a launch of its own before the row's first attempt. The "Launch, first page, and shutdown" row is without it, which is the default. Playwright's side is the same in both.
 
 ```ts
 // Launch implementation: bin.ts in the retained source artifacts.
