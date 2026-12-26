@@ -873,6 +873,122 @@ describe("ProtocolClient", () => {
       }))
   }
 
+  for (
+    const scenario of [
+      "the parent's snapshot is newer than it",
+      "the parent's sync fails",
+      "the parent ends first",
+      "the replay loses integrity partway",
+      "two parent syncs overlap"
+    ] as const
+  ) {
+    it.effect(`tells the fold once of a child's end held with its parent's events when ${scenario}`, () =>
+      Effect.gen(function*() {
+        const browser = yield* makeBrowser
+        const snapshot = yield* Deferred.make<number, string>()
+        const second = yield* Deferred.make<number, string>()
+        const resync = yield* Deferred.make<number, string>()
+        const synced = (through: Deferred.Deferred<number, string>) =>
+          Deferred.await(through).pipe(Effect.map((through) => ({ through, apply: Effect.void })))
+        const made = makeFold({
+          sync: (session) =>
+            session.key === "P" ? synced(snapshot) : Effect.succeed({ through: 0, apply: Effect.void }),
+          resync: () => Deferred.await(resync)
+        })
+        let control!: ProtocolClient.FoldControl
+        const client = yield* ProtocolClient.make(browser.transport, CdpWire.wire, {
+          fold: (value) => made.fold(control = value)
+        })
+        const parent = yield* attach(browser, client, "P")
+        if (scenario === "two parent syncs overlap") control.sync(parent, synced(second))
+        const fromParent = (method: string, params: object) => browser.receive({ method, params, sessionId: "P" })
+        yield* fromParent("Target.attachedToTarget", {
+          sessionId: "S1",
+          targetInfo: { targetId: "T-S1", type: "worker", title: "", url: "about:blank", attached: true },
+          waitingForDebugger: false
+        })
+        yield* browser.delivered
+        const child = client.session("S1" as Protocol.SessionKey)!
+        yield* load(browser, 1)
+        yield* load(browser, 2)
+        if (scenario === "the replay loses integrity partway") {
+          yield* fromParent("Page.loadEventFired", { timestamp: "bad" })
+        }
+        yield* fromParent("Target.detachedFromTarget", { sessionId: "S1", targetId: "T-S1" })
+        yield* fromParent("Page.loadEventFired", { timestamp: 9 })
+        // The end waits with the parent's events, without delaying the replies after it
+        const barrier = yield* client.root.send(Page.enable()).pipe(Effect.forkChild)
+        const command = yield* browser.next
+        yield* browser.receive({ id: command.id, result: {} })
+        yield* Fiber.join(barrier)
+        assert.deepStrictEqual(made.recorder.ended, [])
+
+        const detachParent = browser.receive({
+          method: "Target.detachedFromTarget",
+          params: { sessionId: "P", targetId: "T-P" }
+        })
+        let folded: Array<string>
+        if (scenario === "the parent's snapshot is newer than it") {
+          yield* Deferred.succeed(snapshot, Number.MAX_SAFE_INTEGER)
+          folded = []
+        } else if (scenario === "the parent's sync fails") {
+          yield* Deferred.fail(snapshot, "the target is gone")
+          folded = []
+        } else if (scenario === "the parent ends first") {
+          yield* detachParent
+          folded = ["1", "2", "9"]
+        } else if (scenario === "the replay loses integrity partway") {
+          yield* Deferred.succeed(snapshot, 0)
+          yield* Deferred.succeed(resync, 0)
+          folded = ["1", "2", "9"]
+        } else {
+          yield* Deferred.succeed(snapshot, 0)
+          yield* child.ended
+          yield* Deferred.succeed(second, 0)
+          // The parent's own event is replayed on each snapshot
+          folded = ["9", "1", "2", "9"]
+        }
+        yield* child.ended
+        if (scenario !== "the parent's sync fails" && scenario !== "the parent ends first") yield* detachParent
+        yield* parent.ended
+        const why = scenario === "the parent's sync fails" ? "modelUnavailable" : "detached"
+        assert.deepStrictEqual(made.recorder.ended, ["S1 detached", `P ${why}`])
+        assert.strictEqual(made.recorder.lost.length, scenario === "the replay loses integrity partway" ? 1 : 0)
+        assert.deepStrictEqual([...made.recorder.folded].sort(), [...folded].sort())
+      }))
+  }
+
+  it.effect("folds a child's end before its parent's when a grandparent's held events hold both attaches", () =>
+    Effect.gen(function*() {
+      const browser = yield* makeBrowser
+      const { fold, recorder } = makeFold({
+        sync: (session) => session.key === "G" ? Effect.never : Effect.succeed({ through: 0, apply: Effect.void })
+      })
+      const client = yield* ProtocolClient.make(browser.transport, CdpWire.wire, { fold })
+      const grandparent = yield* attach(browser, client, "G")
+      const child = (parent: string, method: string, sessionId: string) =>
+        browser.receive({
+          sessionId: parent,
+          method,
+          params: method === "Target.attachedToTarget"
+            ? {
+              sessionId,
+              targetInfo: { targetId: `T-${sessionId}`, type: "worker", title: "", url: "", attached: true },
+              waitingForDebugger: false
+            }
+            : { sessionId, targetId: `T-${sessionId}` }
+        })
+      yield* child("G", "Target.attachedToTarget", "P")
+      yield* child("P", "Target.attachedToTarget", "S1")
+      yield* load(browser, 1)
+      yield* child("P", "Target.detachedFromTarget", "S1")
+      yield* child("G", "Target.detachedFromTarget", "P")
+      yield* browser.receive({ method: "Target.detachedFromTarget", params: { sessionId: "G", targetId: "T-G" } })
+      yield* grandparent.ended
+      assert.deepStrictEqual(recorder.ended, ["S1 detached", "P detached", "G detached"])
+      assert.deepStrictEqual(recorder.folded, ["1"])
+    }))
+
   it.effect("keeps a queued parent detach's receive number for its children when the connection scope closes", () =>
     Effect.gen(function*() {
       const browser = yield* makeBrowser
@@ -1453,6 +1569,8 @@ describe("ProtocolClient", () => {
       // The parent's sync holds the child's attach and detach. The key is reused by a session attached at the root,
       // which outlives the parent.
       yield* attachChild
+      yield* browser.delivered
+      const first = client.session("S1" as Protocol.SessionKey)
       yield* child("Target.detachedFromTarget", { sessionId: "S1", targetId: "T-S1" })
       yield* browser.delivered
       const second = yield* attach(browser, client, "S1")
@@ -1463,7 +1581,8 @@ describe("ProtocolClient", () => {
       yield* parent.ended
       assert.strictEqual(client.session("S1" as Protocol.SessionKey), second)
       assert.strictEqual(attached.length, 1)
-      assert.notStrictEqual(attached[0], second)
+      assert.strictEqual(attached[0], first)
+      assert.notStrictEqual(first, second)
     }))
 
   for (const applied of ["neither snapshot", "the first snapshot"] as const) {

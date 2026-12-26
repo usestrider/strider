@@ -315,6 +315,8 @@ export interface Fold {
    * The session ended, after every event received before the end was folded and published, except those dropped
    * when its model became unavailable and couldn't be synced again before the end. `received` is the receive
    * sequence of the message that ended it; a child ended with its parent has the parent's, and is told of first.
+   * A child whose attach is still among its parent's held events is told of in its place among them, after the
+   * attach, and no later than its parent's end.
    */
   readonly ended: (session: Session, reason: Protocol.SessionEnded, received: number) => Effect.Effect<void>
 }
