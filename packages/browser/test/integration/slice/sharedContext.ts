@@ -5,17 +5,23 @@
  *
  * After each passing case, the context must hold no page, popup or worker; no route, grant, init script, emulation or
  * other declaration, its own or the browser's; and no cookie or storage. Where the backend's `cookies` capability is
- * `supported` (CDP and BiDi), the context's cookies are listed once, after the case. Where it isn't (stock WebKit, which
- * reports only what its open pages hold), the cookies and the storage of the documents open in the context are also
- * exported from each of the case's pages as it closes (under a detached 5-second deadline). Nor may any origin a document of the context committed at, under the top-level origin that partitions it, hold
- * `localStorage`, IndexedDB or a service-worker registration: each is read from the live realms of the closing page and
- * its frames, a top-level origin none of them reads by navigating the page back to it (or, once the case's pages are
- * gone, a page opened for it), and registrations by asking the origin, since Firefox and stock WebKit don't list
- * service workers among a context's workers. On every backend each of the case's pages is read this way as it closes,
- * under a detached 5-second deadline; where there is no export, a read that runs out of that time is noted as storage
- * that couldn't be read, after the probes of `probeStalledRead`. A case that leaves anything fails, naming what it left, and the next case
- * gets a new context, so one case's leftovers don't fail the rest; so does one whose frame's partition no live realm could
- * read, without failing.
+ * `supported` (CDP and BiDi), the context's cookies are listed once, after the case. Where it isn't (stock WebKit,
+ * which reports only what its open pages hold), the cookies and the storage of the documents open in the context are
+ * also exported from each of the case's pages as it closes (under a detached 5-second deadline). Nor may any origin a
+ * document of the context committed at, under the top-level origin that partitions it, hold `localStorage`, IndexedDB
+ * or a service-worker registration: each is read from the live realms of the closing page and its frames, a top-level
+ * origin none of them reads by navigating the page back to it (or, once the case's pages are gone, a page opened for
+ * it), and registrations by asking the origin, since Firefox and stock WebKit don't list service workers among a
+ * context's workers. On every backend each of the case's pages is read this way as it closes, under a detached 5-second
+ * deadline. A case that leaves anything fails, naming what it left, and the next case gets a new context, so one case's
+ * leftovers don't fail the rest.
+ *
+ * Where there is no export, a document already open on the closing page that isn't read before that deadline fails the
+ * case too, as storage that couldn't be read, after the probes of `probeStalledRead`. Running out of time later, while
+ * navigating back or reading the document that leads to, doesn't fail it: the origin stays unread, and like any
+ * partition no live realm could read, such as a gone frame's, it only gets the next case a new context. So does, on
+ * Chromium and Firefox, a cross-origin frame whose read fails, as where it replaced its own storage: there is no new
+ * document to read it from, and no export to name it.
  *
  * A case that skips itself (`context.skip()`) is checked as a passing one is, so it keeps the context when it left
  * nothing, and fails, naming what it left, when it did. One that also fails some other way, as in a finalizer after it
@@ -25,8 +31,8 @@
  * A case that fails or is interrupted resets the shared context uninterruptibly (`reset`), draining notes and replacing
  * the context (recycling the browser if at the page limit) without probing old origins or reading cookies, and without
  * masking the case's own failure. `newPage`'s finalizer skips its reads (the export, `shared.read` and stalled-read
- * probes) only when the scope exits with an interrupt; if the scope began closing with a non-interrupted exit and an interrupt
- * arrives during an earlier finalizer or during the storage read, `newPage`'s finalizer still receives that
+ * probes) only when the scope exits with an interrupt; if the scope began closing with a non-interrupted exit and an
+ * interrupt arrives during an earlier finalizer or during the storage read, `newPage`'s finalizer still receives that
  * non-interrupted exit and runs its bounded read and probes while `guard`'s `exclusive` turn lock holds the next
  * guarded case until `reset` completes. Concurrent recovery after a failed `reset` is serialized through one
  * acquisition so callers share the replacement context.
@@ -115,19 +121,23 @@ interface Held {
   readonly committed: Map<string, StorageLeft.Partition>
 }
 
-/**
- * Reads, from a page about to close, the storage of the partitions its context committed documents at
- * (`StorageLeft.storageLeft`): from the live realms of the page and its frames, then each top-level origin none of
- * them read by navigating the page back to it. Runs under its own detached 5-second deadline; a read that runs out of
- * time stops without issuing a late navigation, leaves unread partitions pending so `settle` replaces the context, and
- * returns the timeout as `stalled`.
- */
-const readPage = Effect.fnUntraced(
-  function*(held: Held, page: Page.Page) {
+/** What a page's storage read has done so far, kept where running out of time can't discard it. */
+interface Progress {
+  /** What each read that answered found. */
+  readonly found: Array<string>
+  /** How many documents already open on the page haven't been read; `undefined` before they are listed. */
+  open: number | undefined
+}
+
+const readInto = Effect.fnUntraced(
+  function*(held: Held, page: Page.Page, progress: Progress) {
     const record = yield* Operation.record
     return yield* record.bound(Effect.gen(function*() {
       const target = Handles.target(page)
-      if (target._tag !== "Page") return { found: [], stalled: undefined }
+      if (target._tag !== "Page") {
+        progress.open = 0
+        return undefined
+      }
       const { entry, runtime } = target.behind
       const { model } = runtime
       const pending = Array.from(held.committed.values())
@@ -151,14 +161,24 @@ const readPage = Effect.fnUntraced(
         Effect.map((url) => new URL(String(url)).origin),
         Effect.orElseSucceed(() => undefined)
       )
+      progress.open = realms.length
+      // `storageLeft` reads the open documents first, then those the page is navigated back to
+      let reads = 0
       const result = yield* StorageLeft.storageLeft({
         committed: pending,
         realms,
         top,
         read: (realm) =>
-          Effect.suspend(() =>
-            record.left() <= 0 ? Effect.succeed(undefined) : StorageLeft.readRealm(model.adapter.evaluate, realm)
-          ),
+          Effect.suspend(() => {
+            if (record.left() <= 0) return Effect.succeed(undefined)
+            const open = reads++ < realms.length
+            return Effect.tap(StorageLeft.readRealm(model.adapter.evaluate, realm), (read) =>
+              Effect.sync(() => {
+                // A read that failed because the time ran out left its document unread
+                if (open && (read !== undefined || record.left() > 0)) progress.open!--
+                if (read !== undefined && (!open || top !== undefined)) progress.found.push(...read.found)
+              }))
+          }),
         navigateBack: (origin) =>
           Effect.suspend(() =>
             record.left() <= 0
@@ -171,17 +191,30 @@ const readPage = Effect.fnUntraced(
         const key = StorageLeft.keyOf(partition)
         if (!unread.has(key)) held.committed.delete(key)
       }
-      const found: ReadonlyArray<string> = result.found
-      return { found, stalled: record.left() <= 0 ? record.timeout(Option.none()) : undefined }
+      return record.left() <= 0 ? record.timeout(Option.none()) : undefined
     }))
   },
   Operation.named("Test.sharedContextStorage"),
   Deadline.within("5 seconds"),
-  Effect.catchTag("InvalidInput", Effect.die),
-  // A read that didn't finish leaves its partitions pending, so the context is replaced after the case
-  Effect.catch((error) =>
-    Effect.succeed({ found: [] as ReadonlyArray<string>, stalled: isStalledRead(error) ? error : undefined })
-  ),
+  Effect.catchTag("InvalidInput", Effect.die)
+)
+
+/**
+ * Reads, from a page about to close, the storage of the partitions its context committed documents at
+ * (`StorageLeft.storageLeft`): from the live realms of the page and its frames, then each top-level origin none of
+ * them read by navigating the page back to it. Runs under its own detached 5-second deadline; a read that runs out of
+ * time stops without issuing a late navigation and leaves unread partitions pending so `settle` replaces the context.
+ * What was read before then is returned all the same. The timeout is returned as `stalled` only where a document that
+ * was already open went unread: a navigation back, or the read of the document it led to, only leaves its origin
+ * pending.
+ */
+const readPage = Effect.fnUntraced(
+  function*(held: Held, page: Page.Page) {
+    const progress: Progress = { found: [], open: undefined }
+    const error = yield* readInto(held, page, progress).pipe(Effect.catch((error) => Effect.succeed(error)))
+    const found: ReadonlyArray<string> = progress.found
+    return { found, stalled: progress.open !== 0 && isStalledRead(error) ? error : undefined }
+  },
   Operation.detached
 )
 
@@ -192,8 +225,8 @@ export class Shared extends Context.Service<Shared, {
   /** Whether a page's close also exports the context's cookies and storage: where `cookies` isn't `supported`. */
   readonly exportsStorage: boolean
   /**
-   * Reads, from a case's page about to close, the storage its context's documents committed at, and notes it. Returns
-   * the error where the read ran out of time, which it doesn't note.
+   * Reads, from a case's page about to close, the storage its context's documents committed at, and notes what it
+   * holds. Returns the error, which it doesn't note, where a document already open went unread for lack of time.
    */
   readonly read: (page: Page.Page) => Effect.Effect<Error | undefined>
   /** The scope that lives as long as the suite: background work the harness still owns runs in it. */
@@ -506,14 +539,15 @@ export const current = Effect.gen(function*() {
 })
 
 /**
- * A page in the shared context, closed with the scope. Before it closes, under a detached 5-second deadline, the storage
- * of the documents its context committed at is read through it (`shared.read`). Where `cookies` isn't `supported`, the
- * context's cookies and storage are first exported from it (`readStorage`, with a 5-second deadline of its own), and a
- * `shared.read` that runs out of time is left to that export to report; elsewhere it is noted as unreadable here. The
- * finalizer skips all of these, and the stalled-read probes, only when the scope exits with an interrupt; if the scope
- * began closing with a non-interrupted exit and an interrupt arrives during an earlier finalizer or during a read, the
- * finalizer still receives that non-interrupted exit and runs its bounded reads and probes while `guard`'s `exclusive`
- * turn lock holds the next guarded case until `reset` completes.
+ * A page in the shared context, closed with the scope. Before it closes, under a detached 5-second deadline, the
+ * storage of the documents its context committed at is read through it (`shared.read`). Where `cookies` isn't
+ * `supported`, the context's cookies and storage are first exported from it (`readStorage`, with a 5-second deadline of
+ * its own), and a `shared.read` that runs out of time is left to that export to report; elsewhere one that leaves an
+ * open document unread is noted as unreadable here. The finalizer skips all of these, and the stalled-read probes, only
+ * when the scope exits with an interrupt; if the scope began closing with a non-interrupted exit and an interrupt
+ * arrives during an earlier finalizer or during a read, the finalizer still receives that non-interrupted exit and runs
+ * its bounded reads and probes while `guard`'s `exclusive` turn lock holds the next guarded case until `reset`
+ * completes.
  */
 export const newPage = Effect.gen(function*() {
   const shared = yield* Shared

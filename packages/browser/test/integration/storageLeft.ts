@@ -27,14 +27,17 @@ export const holdsStorage = (origin: string) => /^https?:/.test(origin)
  * nothing. The JSON is put together by hand, which a replaced `JSON` can't change.
  */
 const storageRead = `async () => {
-  const native = (value) => typeof value === "function" && Function.prototype.toString.call(value).includes("[native code]")
+  const native = (value) =>
+    typeof value === "function" && Function.prototype.toString.call(value).includes("[native code]")
   const getter = (on, name) => Object.getOwnPropertyDescriptor(on, name)?.get
   const container = navigator.serviceWorker
   if (
     !native(getter(window, "localStorage")) || !native(getter(Storage.prototype, "length")) ||
     !native(getter(window, "indexedDB")) || !native(IDBFactory.prototype.databases) ||
     Object.hasOwn(indexedDB, "databases") ||
-    (container && (Object.hasOwn(container, "getRegistrations") || !native(ServiceWorkerContainer.prototype.getRegistrations)))
+    (container && (
+      Object.hasOwn(container, "getRegistrations") || !native(ServiceWorkerContainer.prototype.getRegistrations)
+    ))
   ) throw new Error("The page replaced its storage")
   const count = async (read) => {
     try {
@@ -47,7 +50,8 @@ const storageRead = `async () => {
   const local = await count(() => localStorage.length)
   const databases = await count(async () => (await indexedDB.databases()).length)
   const registrations = await count(async () => container ? (await container.getRegistrations()).length : 0)
-  return \`{"origin":"\${location.origin}","localStorage":\${local},"databases":\${databases},"registrations":\${registrations}}\`
+  return \`{"origin":"\${location.origin}","localStorage":\${local},\` +
+    \`"databases":\${databases},"registrations":\${registrations}}\`
 }`
 
 /** One realm's storage, named; `undefined` when the realm has gone or didn't answer. */
