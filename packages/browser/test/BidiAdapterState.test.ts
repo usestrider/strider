@@ -2335,47 +2335,51 @@ describe("BidiAdapter state", () => {
       }))
   }
 
-  it.effect("names no frame on a replaced window's late log when its first worker started during displacement", () =>
-    Effect.gen(function*() {
-      const { facts, page, realm, state } = yield* withPage({}, noSuchFrameCall)
-      const handlers = nextPageHandlers()
-      const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
-      const download = { context: page.bidi, navigation: "download", url: "http://example.test/file", timestamp: 1 }
-      event("browsingContext.navigationStarted", download)
-      event("browsingContext.downloadWillBegin", { ...download, download: "D1", suggestedFilename: "file.txt" })
-      event("browsingContext.navigationStarted", {
-        context: page.bidi,
-        navigation: "second",
-        url: "http://example.test/204",
-        timestamp: 2
-      })
-      event("script.realmCreated", { realm: "same-window", context: page.bidi, type: "window", origin: "null" })
-      yield* rejectCall(state, realm.id)
-      startWorker(handlers, state, "worker", realm.bidi)
-      Tree.endNavigation(state, state.navigations.get("second")!, {
-        _tag: "NoContent",
-        status: 204,
-        response: Option.none()
-      }, "bidi:network.fetchError")
-      const worker = state.realms.get("worker")!
-      assert.strictEqual(worker.owner?.bidi, "same-window")
-      commitNextPage(handlers, state, page.bidi)
-      event("log.entryAdded", {
-        type: "console",
-        level: "info",
-        method: "log",
-        args: [{ type: "string", value: "late" }],
-        text: "late",
-        timestamp: 3,
-        source: { realm: "same-window", context: page.bidi }
-      })
-      yield* state.buffer.flush
-      assert.isTrue(worker.ended)
-      assert.deepStrictEqual(
-        facts.filter((fact) => fact._tag === "ConsoleMessage").map((fact) => fact.message.frame),
-        [Option.none()]
-      )
-    }))
+  for (const ends of [false, true]) {
+    const ended = ends ? " and ended before recovery" : ""
+    it.effect(`names no frame on a replaced window's late log when its first worker started during displacement${ended}`, () =>
+      Effect.gen(function*() {
+        const { facts, page, realm, state } = yield* withPage({}, noSuchFrameCall)
+        const handlers = nextPageHandlers()
+        const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+        const download = { context: page.bidi, navigation: "download", url: "http://example.test/file", timestamp: 1 }
+        event("browsingContext.navigationStarted", download)
+        event("browsingContext.downloadWillBegin", { ...download, download: "D1", suggestedFilename: "file.txt" })
+        event("browsingContext.navigationStarted", {
+          context: page.bidi,
+          navigation: "second",
+          url: "http://example.test/204",
+          timestamp: 2
+        })
+        event("script.realmCreated", { realm: "same-window", context: page.bidi, type: "window", origin: "null" })
+        yield* rejectCall(state, realm.id)
+        startWorker(handlers, state, "worker", realm.bidi)
+        const worker = state.realms.get("worker")!
+        if (ends) event("script.realmDestroyed", { realm: "worker" })
+        Tree.endNavigation(state, state.navigations.get("second")!, {
+          _tag: "NoContent",
+          status: 204,
+          response: Option.none()
+        }, "bidi:network.fetchError")
+        if (!ends) assert.strictEqual(worker.owner?.bidi, "same-window")
+        commitNextPage(handlers, state, page.bidi)
+        event("log.entryAdded", {
+          type: "console",
+          level: "info",
+          method: "log",
+          args: [{ type: "string", value: "late" }],
+          text: "late",
+          timestamp: 3,
+          source: { realm: "same-window", context: page.bidi }
+        })
+        yield* state.buffer.flush
+        assert.isTrue(worker.ended)
+        assert.deepStrictEqual(
+          facts.filter((fact) => fact._tag === "ConsoleMessage").map((fact) => fact.message.frame),
+          [Option.none()]
+        )
+      }))
+  }
 
   it.effect("preserves older worker owner aliases across chained download displacements and recoveries", () =>
     Effect.gen(function*() {
