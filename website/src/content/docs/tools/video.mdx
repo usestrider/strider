@@ -142,4 +142,4 @@ in the directory its `video` option names.
 
 Chromium and WebKit recordings show the first captured picture from time zero, while keeping each captured
 frame at its original time and repeating the final picture at recording stop. A first picture that arrives after
-the recording stopped is stamped at the stop time, not its capture time.
+the recording stopped is stamped no later than the stop time, even if it was captured later.
