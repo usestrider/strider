@@ -359,9 +359,27 @@ const endInterrupted = (state: State, navigation: NavigationEntry, evidence: str
     navigation,
     navigation.interrupted?.by !== undefined
       ? { _tag: "Superseded", by: navigation.interrupted.by.id }
-      : { _tag: "Failed", error: "navigation failed", errorDocument: Option.none() },
+      : { _tag: "Failed", error: navigation.interrupted?.error ?? "navigation failed", errorDocument: Option.none() },
     evidence
   )
+
+/**
+ * Ends a navigation whose document request Firefox dropped, once no command of its own is unanswered: nothing more
+ * may come for it, as after `window.stop()`. As after a failure with no cause, the page is asked, since a navigation
+ * of its own may be about to replace this one. A 204 or 205 ends as having no content instead.
+ */
+export const settleDropped = (state: State, navigation: NavigationEntry) => {
+  const { documentDropped, navigable, status } = navigation
+  if (documentDropped === undefined || navigation.ended || status === 204 || status === 205) return
+  if (navigation.commandError === undefined && navigable.navigationCommands.has(navigation.id)) return
+  const error = navigation.commandError ?? documentDropped
+  if (navigation.interrupted !== undefined) {
+    navigation.interrupted.error ??= error
+    return
+  }
+  navigation.interrupted = { by: undefined, error }
+  state.buffer.later(askReplaced(state, navigable, navigation, navigation.interrupted))
+}
 
 /** A later command replaces the navigations still waiting to start for commands that have failed. */
 const replaceHeld = (state: State, navigable: NavigableEntry, by: PageNavigation.Id) =>
@@ -383,7 +401,7 @@ const askAhead = (state: State, navigable: NavigableEntry, held: HeldCommand, er
   askPage(state, navigable).pipe(
     Effect.andThen(state.buffer.run(() => {
       if (navigable.removed) return
-      const by = held.aborted ? aheadOf(navigable, held) : undefined
+      const by = held.dropped !== undefined ? aheadOf(navigable, held) : undefined
       if (by !== undefined) endHeld(state, navigable, held, { _tag: "Superseded", by }, evidence)
       else if (!inFlight(navigable)) {
         endHeld(state, navigable, held, { _tag: "Failed", error, errorDocument: Option.none() }, evidence)
@@ -392,7 +410,7 @@ const askAhead = (state: State, navigable: NavigableEntry, held: HeldCommand, er
   )
 
 /**
- * Ends a held navigation whose request was aborted after its command failed: superseded by the navigation ahead of
+ * Ends a held navigation whose request Firefox dropped after its command failed: superseded by the navigation ahead of
  * it, and with none, settled by the page's answer.
  */
 export const dropHeld = (state: State, navigable: NavigableEntry, held: HeldCommand, error: string) => {
@@ -414,7 +432,7 @@ const holdFailed = (state: State, navigable: NavigableEntry, held: HeldCommand, 
     return state.buffer.run(() => {
       held.error = error
       const later = navigable.sentCommands.slice(navigable.sentCommands.indexOf(held.expected.id) + 1)
-      const by = later[0] ?? (held.aborted ? aheadOf(navigable, held) : held.winner)
+      const by = later[0] ?? (held.dropped !== undefined ? aheadOf(navigable, held) : held.winner)
       const noContent = heldNoContent(held)
       if (noContent !== undefined) endHeld(state, navigable, held, noContent, evidence)
       else if (held.fetchFailed !== undefined) {
@@ -443,11 +461,11 @@ const started = (state: State, navigable: NavigableEntry, params: BrowsingContex
   const early = navigable.earlyDocumentRequests.get(params.navigation)
   navigable.earlyDocumentRequests.delete(params.navigation)
   // An interrupted navigation whose URL starts again, after the one that interrupted it was interrupted too, is
-  // that navigation restarted, unless its request was aborted or a document request of this identity says it is another
+  // that navigation restarted, unless its request was dropped or a document request of this identity says it is another
   const url = Kit.normalize(intended(params.url ?? ""))
   const restarted = pending.find((entry) =>
     entry.interrupted?.by?.interrupted !== undefined && !entry.interrupted.by.ended && !entry.interrupted.lost &&
-    !entry.documentAborted && Kit.normalize(entry.url) === url
+    entry.documentDropped === undefined && Kit.normalize(entry.url) === url
   )
   if (
     restarted !== undefined && !early?.urls.has(url) && navigable.expected.list.length === 0 &&
@@ -468,7 +486,7 @@ const started = (state: State, navigable: NavigableEntry, params: BrowsingContex
   const previous = pending.length === 1 ? pending[0] : undefined
   if (
     early === undefined &&
-    previous !== undefined && previous.documentHop !== undefined && !previous.documentAborted &&
+    previous !== undefined && previous.documentHop !== undefined && previous.documentDropped === undefined &&
     navigable.expected.list.length === 0 &&
     navigable.commandNavigations.size === 0 && navigable.navigationCommands.size <= 1 &&
     (navigable.navigationCommands.size === 0 || navigable.navigationCommands.has(previous.id)) &&
@@ -500,6 +518,8 @@ const started = (state: State, navigable: NavigableEntry, params: BrowsingContex
     navigation.documentHop = early.request.hop
     for (const url of early.urls) navigation.destinations.add(url)
   }
+  // One that took a held request already dropped, its command failed, hears nothing more about it
+  settleDropped(state, navigation)
 }
 
 /** Resolves attribution only; no deferred event can start a competing navigation or commit a document. */
@@ -605,18 +625,19 @@ export const register = (handlers: Kit.Handlers<Event>) => {
 /**
  * Ends the navigation a command started, if nothing else ended it, once the command is over: at its reply, after
  * the events received before it are folded, or when the command is interrupted, as at its deadline, with no reply
- * from Firefox. One whose document request failed ends with that error. One whose own request
- * was aborted and whose identity committed an earlier navigation's error page ends with the command's error, when
- * there is one: Firefox 158 commits that page under a navigation overlapping the earlier one, then sends nothing
- * more for it.
+ * from Firefox. One whose document request failed ends with that error. One whose own request was dropped and
+ * whose identity committed an earlier navigation's error page ends with the command's error, when there is one:
+ * Firefox 158 commits that page under a navigation overlapping the earlier one, then sends nothing more for it.
+ * Any other whose request was dropped is settled by the page's answer (`settleDropped`).
  */
 const commandSettled = (state: State, navigable: NavigableEntry, id: PageNavigation.Id, error?: string) => {
   if (navigable.removed) return
   const navigation = [...navigable.navigations.values()].find((entry) => entry.id === id)
   if (navigation === undefined || navigation.ended) return
+  navigation.commandError ??= error
   const failure = navigation.fetchFailed ??
-    (navigation.documentAborted && navigation.committedOthersErrorPage ? error : undefined)
-  if (failure === undefined) return
+    (navigation.documentDropped !== undefined && navigation.committedOthersErrorPage ? error : undefined)
+  if (failure === undefined) return settleDropped(state, navigation)
   endNavigation(
     state,
     navigation,

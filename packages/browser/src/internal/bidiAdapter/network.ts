@@ -16,7 +16,7 @@ import * as Timing from "../requestTiming.ts"
 import * as Urls from "../urls.ts"
 import * as Carry from "./carry.ts"
 import { bytesOf, fieldsOf, headersOf, resourceType } from "./mapping.ts"
-import { dropHeld } from "./navigation.ts"
+import { dropHeld, settleDropped } from "./navigation.ts"
 import { continued, pause, requestSnapshot, settled } from "./obligations.ts"
 import {
   type Event,
@@ -35,6 +35,15 @@ import {
 import { endHeld, endNavigation, heldNoContent, startNavigation } from "./tree.ts"
 
 // ── Events ────────────────────────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Whether Firefox dropped a request rather than failed to load it: its page navigated elsewhere or stopped loading.
+ * For a document response the page no longer has a channel for, Firefox 158 reports
+ * `NS_ERROR_DOCUMENT_LOAD_LISTENER_NO_PARENT_CHANNEL` in place of the abort, an outcome it calls expected rather
+ * than a failed load.
+ */
+const isDropped = (errorText: string) =>
+  errorText.includes("ABORTED") || errorText === "NS_ERROR_DOCUMENT_LOAD_LISTENER_NO_PARENT_CHANNEL"
 
 export const register = (handlers: Kit.Handlers<Event>) =>
   handlers
@@ -341,19 +350,19 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         hop: request.hop,
         error: params.errorText,
         ...request.headerBytes,
-        canceled: params.errorText.includes("ABORTED"),
+        canceled: isDropped(params.errorText),
         at: Adapter.now()
       })
       Deferred.doneUnsafe(request.finished, Effect.fail(params.errorText))
       state.retire(params.request.request)
       const held = heldBy(request)
       if (held !== undefined) {
-        const aborted = params.errorText.includes("ABORTED")
-        if (aborted) held.aborted = true
+        const dropped = isDropped(params.errorText)
+        if (dropped) held.dropped = params.errorText
         else held.fetchFailed = params.errorText
         if (held.error !== undefined) {
           const { navigable } = held.from
-          const outcome = heldNoContent(held) ?? (aborted
+          const outcome = heldNoContent(held) ?? (dropped
             ? undefined
             : { _tag: "Failed" as const, error: params.errorText, errorDocument: Option.none() })
           if (outcome === undefined) dropHeld(state, navigable, held, held.error)
@@ -369,13 +378,13 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           status: navigation.status,
           response: Option.fromUndefinedOr(navigation.documentHop)
         }, "bidi:network.fetchError")
-      } else if (params.errorText.includes("ABORTED")) {
-        navigation.documentAborted = true
+      } else if (isDropped(params.errorText)) {
+        navigation.documentDropped = params.errorText
         // Its request dropped, the navigation that interrupted it is the one that goes on
         const by = navigation.interrupted?.by
         if (by !== undefined && !navigation.interrupted!.lost) {
           endNavigation(state, navigation, { _tag: "Superseded", by: by.id }, "bidi:network.fetchError")
-        }
+        } else settleDropped(state, navigation)
       } else if (
         navigation.interrupted === undefined && navigation.navigable.navigationCommands.has(navigation.id)
       ) {

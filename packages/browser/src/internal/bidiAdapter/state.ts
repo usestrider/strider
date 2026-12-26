@@ -298,8 +298,8 @@ export interface HeldCommand {
   status?: number | undefined
   /** The request's own failure, which the navigation ends with. */
   fetchFailed?: string | undefined
-  /** The request was aborted: Firefox dropped the navigation. */
-  aborted?: boolean | undefined
+  /** The request's error when Firefox dropped it, and the navigation with it. */
+  dropped?: string | undefined
   /** The error the command failed with, once it has: the navigation is then open until it is seen which page wins. */
   error?: string | undefined
   /** A navigation that committed, or ended for a cause of its own, while this one waited. */
@@ -339,19 +339,23 @@ export interface NavigationEntry extends Kit.NavigationNode {
    * reply, whichever comes first.
    */
   fetchFailed?: string | undefined
-  /** Its document request was aborted. */
-  documentAborted?: boolean | undefined
+  /** Its document request's error when Firefox dropped it: it then ends once its command has failed (`settleDropped`). */
+  documentDropped?: string | undefined
+  /** The error its navigate or reload command failed with. */
+  commandError?: string | undefined
   /** It ended as a download, with no content, or in the same document, which leaves the page's document in place. */
   keptDocument?: boolean | undefined
   /** Its identity committed the error page of an earlier navigation, whose document it is. */
   committedOthersErrorPage?: boolean | undefined
   /**
-   * Firefox failed it without a cause, as it does just before naming the navigation that interrupted it, so it
-   * stays open: until the page answers with none started, or, once one has (`by`), until it is seen which of the
+   * Firefox failed it without a cause, as it does just before naming the navigation that interrupted it, or dropped
+   * its document request, so it stays open: until the page answers with none started, or, once one has (`by`), until it is seen which of the
    * two goes on.
    */
   interrupted?: {
     by: NavigationEntry | undefined
+    /** What it fails with if nothing replaces it, when a dropped request or its command gave an error. */
+    error?: string | undefined
     /** `by` restarted, so this one goes when that one ends. */
     lost?: boolean | undefined
   } | undefined

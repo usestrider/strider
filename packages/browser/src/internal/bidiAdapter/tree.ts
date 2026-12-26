@@ -375,7 +375,7 @@ export const aheadOf = (navigable: NavigableEntry, held: HeldCommand): PageNavig
 
 /** A held navigation whose request a 204 or 205 ended: it had no content, however Firefox ended the request. */
 export const heldNoContent = (held: HeldCommand): Adapter.NavigationOutcome | undefined =>
-  (held.status === 204 || held.status === 205) && (held.aborted === true || held.fetchFailed !== undefined)
+  (held.status === 204 || held.status === 205) && (held.dropped !== undefined || held.fetchFailed !== undefined)
     ? { _tag: "NoContent", status: held.status, response: Option.some(held.request.hop) }
     : undefined
 
@@ -856,7 +856,8 @@ export const startNavigation = (
     for (const destination of held.urls) navigation.destinations.add(destination)
     navigation.status = held.status
     navigation.fetchFailed = held.fetchFailed
-    navigation.documentAborted = held.aborted
+    navigation.documentDropped = held.dropped
+    navigation.commandError = held.error
   }
   // An unannounced terminal event can be older than a navigation already in flight,
   // even when its command reply supplied an identity. Only a start supersedes that navigation.
@@ -873,7 +874,7 @@ export const startNavigation = (
         // Firefox may still restart an interrupted one whose document request it sent, unless a command replaced it
         if (
           held.by === undefined && (expected === null || expected === undefined) &&
-          pending.documentHop !== undefined && !pending.documentAborted
+          pending.documentHop !== undefined && pending.documentDropped === undefined
         ) {
           held.by = navigation
           continue

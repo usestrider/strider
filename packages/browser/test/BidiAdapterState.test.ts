@@ -7754,14 +7754,13 @@ describe("BidiAdapter state", () => {
       }
     })
     /** Answers the page's evaluation, then returns how the navigation ended. */
-    const outcomes = (navigation: PageNavigation.Id) =>
-      Effect.gen(function*() {
-        yield* Deferred.succeed(answer, undefined)
-        for (let turn = 0; turn < 10; turn++) yield* Effect.yieldNow
-        yield* state.buffer.flush
-        return facts.filter((fact) => fact._tag === "NavigationEnded")
-          .filter((fact) => fact.navigation === navigation).map((fact) => fact.outcome)
-      })
+    const outcomes = Effect.fnUntraced(function*(navigation: PageNavigation.Id) {
+      yield* Deferred.succeed(answer, undefined)
+      for (let turn = 0; turn < 10; turn++) yield* Effect.yieldNow
+      yield* state.buffer.flush
+      return facts.filter((fact) => fact._tag === "NavigationEnded")
+        .filter((fact) => fact.navigation === navigation).map((fact) => fact.outcome)
+    })
     return { url, slow, event, facts, info, request, respond, drop, goto, outcomes, page, state }
   })
 
@@ -8144,11 +8143,12 @@ describe("BidiAdapter state", () => {
       const t = yield* abortedBeforeReply()
       const reserved = t.page.expected.list[0]!.id
       t.event("browsingContext.navigationStarted", t.info("M", at(908), t.url))
-      yield* t.reply
-      // With its request aborted, a later start at the same URL is another navigation, not this one restarted
+      // With its request aborted, a later start at the same URL is another navigation, not this one restarted. It
+      // comes before the reply: once the command has failed, the page's answer ends a goto nothing has replaced
       t.event("browsingContext.navigationStarted", t.info("R", at(920), t.url))
       const later = t.state.navigations.get("R")!.id
       assert.notStrictEqual(later, reserved)
+      yield* t.reply
       assert.deepStrictEqual((yield* t.ends).map((fact) => fact.outcome), [{ _tag: "Superseded", by: later }])
     }))
 
