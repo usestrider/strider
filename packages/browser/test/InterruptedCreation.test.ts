@@ -4,7 +4,7 @@
  * waits for that before it has closed.
  */
 import { assert, describe, it } from "@effect/vitest"
-import { Browser, Capability, type Page } from "@usestrider/browser"
+import { Browser, Capability, Deadline, type Page } from "@usestrider/browser"
 import * as Clock from "effect/Clock"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
@@ -147,6 +147,49 @@ describe("A creation whose caller is interrupted", () => {
         yield* Fiber.join(interrupting)
         assert.isDefined(made)
         assert.deepStrictEqual(gates.closed, [])
+      })
+    ))
+
+  it.effect("closes a page made uninterruptibly while its scope is closing", () =>
+    run((gates) =>
+      Effect.gen(function*() {
+        const context = yield* defaultContext
+        const scope = yield* Scope.make()
+        yield* context.newPage.pipe(Effect.uninterruptible, Scope.provide(scope), Effect.forkIn(scope))
+        yield* Deferred.await(gates.asked)
+        const closing = yield* Scope.close(scope, Exit.void).pipe(Effect.forkScoped)
+        yield* settle
+        assert.isUndefined(closing.pollUnsafe())
+        yield* Deferred.succeed(gates.page, undefined)
+        yield* Fiber.join(closing)
+        assert.deepStrictEqual(gates.closed, gates.made)
+      })
+    ))
+
+  it.effect("shares the cleanup wait when closing the scope interrupts several pending pages", () =>
+    run((gates) =>
+      Effect.gen(function*() {
+        const context = yield* defaultContext
+        const scope = yield* Scope.make()
+        const start = yield* Deferred.make<void>()
+        for (let i = 0; i < 4; i++) {
+          yield* Deferred.await(start).pipe(
+            Effect.andThen(context.newPage),
+            Deadline.within("5 minutes"),
+            Scope.provide(scope),
+            Effect.forkIn(scope)
+          )
+        }
+        yield* Deferred.succeed(start, undefined)
+        yield* settle
+        assert.strictEqual(gates.made.length, 4)
+        const closing = yield* Scope.close(scope, Exit.void).pipe(Effect.forkScoped)
+        yield* TestClock.adjust("60 seconds")
+        yield* settle
+        const done = closing.pollUnsafe()
+        yield* Deferred.succeed(gates.page, undefined)
+        yield* Fiber.join(closing)
+        assert.isDefined(done, "scope still waiting after the first budget and the shared budget")
       })
     ))
 
