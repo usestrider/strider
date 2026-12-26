@@ -2,11 +2,21 @@
  * The adapter conformance suite: one set of tests, written against the adapter
  * contract and the facts, run against every backend with a local site. A behavior a backend lacks is asserted
  * as `Unsupported`, never skipped silently.
+ *
+ * Each block's cases share one browser (`engineConnection.ts`), each with a site and a facts recorder of its own.
+ * A case opens its pages in the context the cases share (`shared`), or in contexts of its own (`own`) where it is
+ * about cookies, permissions, caches, certificates, downloads or popups, declares on its context, or closes its page
+ * or removes its context itself. One that reads launch facts or the default context, kills the browser or declares on
+ * the whole browser launches its own (`launched`), and is named in its block's `alone`.
+ *
+ * Chromium's two iframe cases that `iframeNativeProbe.ts` picks share the browser like the others, and launch their
+ * own only with `STRIDER_IFRAME_NATIVE_CAPTURE=1`.
  */
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import * as NodeSocket from "@effect/platform-node/NodeSocket"
 import { assert, describe, layer } from "@effect/vitest"
 import * as Cause from "effect/Cause"
+import * as Context from "effect/Context"
 import * as DateTime from "effect/DateTime"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
@@ -19,27 +29,89 @@ import * as Schedule from "effect/Schedule"
 import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
 import * as SubscriptionRef from "effect/SubscriptionRef"
+import { beforeEach } from "vitest"
 import type * as Adapter from "../../../src/internal/adapter.ts"
 import type * as PageNavigation from "../../../src/PageNavigation.ts"
 import * as Target from "../../../src/Target.ts"
+import type * as UserContext from "../../../src/UserContext.ts"
+import * as Connection from "./engineConnection.ts"
 import { type Backend, json, makeRecorder, type Recorder, type Site, site, tlsSite } from "./harness.ts"
 
 const timeout = 60_000
 
-/** A connected adapter, its facts and the site. */
+/** A connected adapter, its facts and the site, and how the case opens pages and contexts. */
 interface World {
   readonly adapter: Adapter.AdapterConnection
   readonly kill: Effect.Effect<void>
   readonly facts: Recorder
   readonly site: Site
+  readonly newPage: Effect.Effect<
+    { readonly context: UserContext.Id; readonly page: Target.NavigableId },
+    Effect.Error<ReturnType<Adapter.AdapterConnection["createUserContext" | "createPage"]>>
+  >
+  /** A context of the case's own, besides its pages'. */
+  readonly newContext: Effect.Effect<
+    UserContext.Id,
+    Effect.Error<ReturnType<Adapter.AdapterConnection["createUserContext"]>>
+  >
 }
 
-const setup = Effect.fnUntraced(function*(backend: Backend) {
+const contextOptions = { proxy: Option.none(), acceptInsecureCerts: false }
+
+/** A browser of the case's own, launched for it. */
+export const launched = Effect.fnUntraced(function*(backend: Backend) {
   const served = yield* site
   const facts = makeRecorder()
   const { adapter, kill } = yield* backend.connect(facts.sink)
-  return { adapter, kill, facts, site: served } satisfies World
+  const newContext = adapter.createUserContext(contextOptions)
+  const newPage = Effect.gen(function*() {
+    const context = yield* newContext
+    const page = yield* adapter.createPage(context)
+    return { context, page }
+  })
+  return { adapter, kill, facts, site: served, newPage, newContext } satisfies World
 })
+
+class Shared extends Context.Service<Shared, Effect.Success<ReturnType<typeof Connection.make>>>()(
+  "conformance/Shared"
+) {}
+
+const fromShared = Effect.fnUntraced(function*(backend: Backend, own: boolean) {
+  if (backend.ownBrowser?.() === true) return yield* launched(backend)
+  const connection = yield* Shared
+  // The site first, so it still serves while the case's pages close
+  const served = yield* site
+  const { newPage, ...opened } = yield* connection.conformance
+  return { ...opened, site: served, newPage: newPage(own) } satisfies World
+})
+
+/** The shared browser, with the case's pages in the context the cases share. */
+const shared = (backend: Backend) => fromShared(backend, false)
+
+/** The shared browser, with each of the case's pages in a context of its own. */
+const own = (backend: Backend) => fromShared(backend, true)
+
+/**
+ * A block's connection, disposed when its cases are done: connected in a hook, so a case's failure trace holds its
+ * own traffic alone, and closed before a case in `alone`, which launches a browser of its own.
+ */
+const sharedConnection = (backend: Backend, alone: ReadonlyArray<string> = []) => {
+  let connection: Effect.Success<ReturnType<typeof Connection.make>>
+  const fixture = Layer.effect(
+    Shared,
+    Effect.gen(function*() {
+      connection = yield* Connection.make(backend)
+      return connection
+    })
+  ).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeSocket.layerWebSocketConstructor)))
+  const prepare = () =>
+    beforeEach(({ task }) =>
+      Effect.runPromise(
+        alone.includes(task.name) || backend.ownBrowser?.() === true ? connection.reset : connection.prepare
+      )
+    )
+  return { fixture, prepare }
+}
 
 /** Whether the backend has a capability, in full or in part. One it lacks says so in its table. */
 const supports = Effect.fnUntraced(function*(world: World, name: string) {
@@ -126,19 +198,12 @@ const gotoLoaded = Effect.fnUntraced(function*(world: World, navigable: Target.N
   return { navigation, document: outcome.document }
 })
 
-const newPage = Effect.fnUntraced(function*(world: World) {
-  const context = yield* world.adapter.createUserContext({ proxy: Option.none(), acceptInsecureCerts: false })
-  const page = yield* world.adapter.createPage(context)
-  return { context, page }
-})
-
 /**
  * Cancels a download in progress, where the backend can, and checks the refusal where it can't. Shared with the
  * Firefox launched with system access, which can.
  */
-export const cancelsDownload = Effect.fnUntraced(function*(backend: Backend) {
-  const world = yield* setup(backend)
-  const { context, page } = yield* newPage(world)
+export const cancelsDownload = Effect.fnUntraced(function*(world: World) {
+  const { context, page } = yield* world.newPage
   const directory = (yield* Effect.promise(() => import("node:os"))).tmpdir() +
     `/strider-canceled-${process.pid}`
   const declared = world.adapter.declare({ _tag: "UserContext", context }, {
@@ -178,12 +243,17 @@ export const cancelsDownload = Effect.fnUntraced(function*(backend: Backend) {
 /** Registers the conformance suite for a backend. */
 export const conformance = (backend: Backend) =>
   describe(`${backend.name} adapter`, () => {
+    const alone = [
+      "connects: the browser, its default context and its capabilities",
+      "ends held navigables when the browser dies"
+    ]
+    const { fixture, prepare } = sharedConnection(backend, alone)
     // The real clock: these tests wait on a real browser.
-    layer(Layer.mergeAll(NodeServices.layer, NodeSocket.layerWebSocketConstructor), { excludeTestServices: true })(
+    layer(fixture, { excludeTestServices: true })(
       (it) => {
         it.effect("connects: the browser, its default context and its capabilities", () =>
           Effect.gen(function*() {
-            const world = yield* setup(backend)
+            const world = yield* launched(backend)
             assert.include(["cdp", "bidi", "webkit"], world.adapter.info.protocol)
             const added = yield* world.facts.when("UserContextAdded", (fact) => fact.isDefault)
             assert.strictEqual(added.context, world.adapter.defaultContext)
@@ -197,8 +267,8 @@ export const conformance = (backend: Backend) =>
 
         it.effect("creates a page: added, its initial document, then ready", () =>
           Effect.gen(function*() {
-            const world = yield* setup(backend)
-            const { context, page } = yield* newPage(world)
+            const world = yield* shared(backend)
+            const { context, page } = yield* world.newPage
             const added = yield* world.facts.when("PageAdded", (fact) => fact.page === page)
             assert.strictEqual(added.context, context)
             assert.deepStrictEqual(added.origin, { _tag: "Created" })
@@ -210,8 +280,8 @@ export const conformance = (backend: Backend) =>
 
         it.effect("navigates: started, request and response, committed, realm, readiness", () =>
           Effect.gen(function*() {
-            const world = yield* setup(backend)
-            const { page } = yield* newPage(world)
+            const world = yield* shared(backend)
+            const { page } = yield* world.newPage
             const url = `${world.site.origin}/hello`
             const { navigation, outcome } = yield* goto(world, page, url)
             const started = yield* world.facts.when("NavigationStarted", (fact) => fact.navigation === navigation)
@@ -239,8 +309,8 @@ export const conformance = (backend: Backend) =>
 
         it.effect("reports an EventSource's request with the eventSource resource type", () =>
           Effect.gen(function*() {
-            const world = yield* setup(backend)
-            const { page } = yield* newPage(world)
+            const world = yield* shared(backend)
+            const { page } = yield* world.newPage
             yield* gotoLoaded(world, page, `${world.site.origin}/hello`)
             const url = `${world.site.origin}/events?${crypto.randomUUID()}`
             yield* evaluate(world, page, `() => { window.source = new EventSource(${JSON.stringify(url)}) }`)
@@ -251,8 +321,8 @@ export const conformance = (backend: Backend) =>
 
         it.effect("ends a document's request as aborted when the next commit cuts its load off", () =>
           Effect.gen(function*() {
-            const world = yield* setup(backend)
-            const { page } = yield* newPage(world)
+            const world = yield* shared(backend)
+            const { page } = yield* world.newPage
             const query = `?${crypto.randomUUID()}`
             // The server sends the document's whole body and holds back its response's end
             const { outcome } = yield* goto(world, page, `${world.site.origin}/unended${query}`)
@@ -268,8 +338,8 @@ export const conformance = (backend: Backend) =>
 
         it.effect("ends a navigation another command replaces before its response as superseded by that one", () =>
           Effect.gen(function*() {
-            const world = yield* setup(backend)
-            const { page } = yield* newPage(world)
+            const world = yield* shared(backend)
+            const { page } = yield* world.newPage
             const query = `?${crypto.randomUUID()}`
             // The server answers the first document nothing until the case ends
             yield* Effect.addFinalizer(() =>
@@ -295,11 +365,11 @@ export const conformance = (backend: Backend) =>
 
         it.effect("reports same-document navigations with the document they changed", () =>
           Effect.gen(function*() {
-            const world = yield* setup(backend)
+            const world = yield* shared(backend)
             if (!(yield* supports(world, "navigation.sameDocument"))) {
               return
             }
-            const { page } = yield* newPage(world)
+            const { page } = yield* world.newPage
             const { outcome } = yield* goto(world, page, `${world.site.origin}/hello`)
             assert(outcome._tag === "Committed")
             yield* evaluate(world, page, "() => { location.hash = 'there' }")
@@ -317,8 +387,8 @@ export const conformance = (backend: Backend) =>
 
         it.effect("reports navigations that keep the old document: no content, failure", () =>
           Effect.gen(function*() {
-            const world = yield* setup(backend)
-            const { page } = yield* newPage(world)
+            const world = yield* shared(backend)
+            const { page } = yield* world.newPage
             yield* goto(world, page, `${world.site.origin}/hello`)
             const noContent = yield* goto(world, page, `${world.site.origin}/204`)
             assert(noContent.outcome._tag === "NoContent", String(noContent.outcome._tag))
@@ -331,8 +401,8 @@ export const conformance = (backend: Backend) =>
 
         it.effect("navigates again at once after a failure: the error page doesn't replace the next navigation", () =>
           Effect.gen(function*() {
-            const world = yield* setup(backend)
-            const { page } = yield* newPage(world)
+            const world = yield* shared(backend)
+            const { page } = yield* world.newPage
             const refused = yield* goto(world, page, "http://127.0.0.1:9/refused")
             assert.strictEqual(refused.outcome._tag, "Failed")
             const next = yield* goto(world, page, `${world.site.origin}/hello`)
@@ -358,8 +428,8 @@ export const conformance = (backend: Backend) =>
 
         it.effect("fails a navigation to a site whose certificate isn't trusted, at the URL it was going to", () =>
           Effect.gen(function*() {
-            const world = yield* setup(backend)
-            const { page } = yield* newPage(world)
+            const world = yield* own(backend)
+            const { page } = yield* world.newPage
             const { origin } = yield* tlsSite
             const url = `${origin}/secure`
             const { navigation, outcome } = yield* goto(world, page, url)
@@ -373,8 +443,8 @@ export const conformance = (backend: Backend) =>
 
         it.effect("reloads, and moves through history: back, forward, and nowhere past the end", () =>
           Effect.gen(function*() {
-            const world = yield* setup(backend)
-            const { page } = yield* newPage(world)
+            const world = yield* shared(backend)
+            const { page } = yield* world.newPage
             const first = yield* goto(world, page, `${world.site.origin}/hello`)
             assert(first.outcome._tag === "Committed")
             yield* goto(world, page, `${world.site.origin}/json`)
@@ -418,11 +488,11 @@ export const conformance = (backend: Backend) =>
 
         it.effect("gives a document traversal restores from the back/forward cache its realm, back and forward", () =>
           Effect.gen(function*() {
-            const world = yield* setup(backend)
+            const world = yield* shared(backend)
             if (!(yield* supports(world, "navigation.traverse"))) {
               return
             }
-            const { page } = yield* newPage(world)
+            const { page } = yield* world.newPage
             yield* gotoLoaded(world, page, `${world.site.origin}/hello`)
             // Still on the window only when the cache restores the document itself
             yield* evaluate(world, page, "() => { window.__kept = 1; return true }")
@@ -443,14 +513,14 @@ export const conformance = (backend: Backend) =>
 
         it.effect("says what served each response: the network, the cache, a service worker, a route", () =>
           Effect.gen(function*() {
-            const world = yield* setup(backend)
+            const world = yield* own(backend)
             const capabilities = yield* SubscriptionRef.get(world.adapter.capabilities)
             // Where a cache and a service worker look alike, the capability says so
             const entry = capabilities.entries.find((entry) =>
               entry.name === "network.servedBy"
             )
             const precise = entry?.status === "supported"
-            const { context, page } = yield* newPage(world)
+            const { context, page } = yield* world.newPage
             const script = `${world.site.origin}/cached.js`
             yield* goto(world, page, `${world.site.origin}/cache`)
             const fresh = yield* world.facts.when("ResponseReceived", (fact) =>
@@ -543,8 +613,8 @@ export const conformance = (backend: Backend) =>
           "reports a replaced document's realm removed before or after the document ends, as each backend does",
           () =>
             Effect.gen(function*() {
-              const world = yield* setup(backend)
-              const { page } = yield* newPage(world)
+              const world = yield* shared(backend)
+              const { page } = yield* world.newPage
               yield* goto(world, page, `${world.site.origin}/frames`)
               const frames = yield* Effect.all([
                 world.facts.next((fact): fact is Extract<Adapter.Fact, { _tag: "FrameAdded" }> =>
@@ -597,8 +667,8 @@ export const conformance = (backend: Backend) =>
 
         it.effect("follows a redirect as hops of one request", () =>
           Effect.gen(function*() {
-            const world = yield* setup(backend)
-            const { page } = yield* newPage(world)
+            const world = yield* shared(backend)
+            const { page } = yield* world.newPage
             const { outcome } = yield* goto(world, page, `${world.site.origin}/redirect`)
             assert(outcome._tag === "Committed")
             const committed = yield* world.facts.when("DocumentCommitted", (fact) => fact.document === outcome.document)
@@ -624,8 +694,8 @@ export const conformance = (backend: Backend) =>
 
         it.effect("tracks frames, in process and out, and ends the children of a replaced document", () =>
           Effect.gen(function*() {
-            const world = yield* setup(backend)
-            const { page } = yield* newPage(world)
+            const world = yield* shared(backend)
+            const { page } = yield* world.newPage
             yield* goto(world, page, `${world.site.origin}/frames`)
             const frames = yield* Effect.all([
               world.facts.when("FrameAdded", (fact) =>
@@ -666,8 +736,8 @@ export const conformance = (backend: Backend) =>
 
         it.effect("runs init scripts before author scripts, in pages and their popups", () =>
           Effect.gen(function*() {
-            const world = yield* setup(backend)
-            const { context, page } = yield* newPage(world)
+            const world = yield* own(backend)
+            const { context, page } = yield* world.newPage
             yield* world.adapter.declare({ _tag: "UserContext", context }, {
               _tag: "InitScript",
               source: "window.fromInit = 'yes'",
@@ -702,8 +772,8 @@ export const conformance = (backend: Backend) =>
 
         it.effect("evaluates: reads a thenable's then getter once", () =>
           Effect.gen(function*() {
-            const world = yield* setup(backend)
-            const { page } = yield* newPage(world)
+            const world = yield* shared(backend)
+            const { page } = yield* world.newPage
             yield* gotoLoaded(world, page, `${world.site.origin}/form`)
             assert.strictEqual(
               yield* evaluate(
@@ -725,8 +795,8 @@ export const conformance = (backend: Backend) =>
 
         it.effect("evaluates: awaiting preserves a strict function's receiver", () =>
           Effect.gen(function*() {
-            const world = yield* setup(backend)
-            const { page } = yield* newPage(world)
+            const world = yield* shared(backend)
+            const { page } = yield* world.newPage
             yield* gotoLoaded(world, page, `${world.site.origin}/form`)
             const realm = yield* mainRealm(world, page)
             const call = {
@@ -743,8 +813,8 @@ export const conformance = (backend: Backend) =>
 
         it.effect("evaluates: awaiting preserves global variable lookup", () =>
           Effect.gen(function*() {
-            const world = yield* setup(backend)
-            const { page } = yield* newPage(world)
+            const world = yield* shared(backend)
+            const { page } = yield* world.newPage
             yield* gotoLoaded(world, page, `${world.site.origin}/form`)
             yield* evaluate(world, page, "() => { globalThis.__strider_argument_0 = 42 }")
             const realm = yield* mainRealm(world, page)
@@ -760,8 +830,8 @@ export const conformance = (backend: Backend) =>
 
         it.effect("evaluates: values, exceptions, handles and nodes", () =>
           Effect.gen(function*() {
-            const world = yield* setup(backend)
-            const { page } = yield* newPage(world)
+            const world = yield* shared(backend)
+            const { page } = yield* world.newPage
             yield* gotoLoaded(world, page, `${world.site.origin}/form`)
             assert.deepStrictEqual(
               yield* evaluate(
@@ -855,8 +925,8 @@ export const conformance = (backend: Backend) =>
 
         it.effect("dispatches input: a click and typing", () =>
           Effect.gen(function*() {
-            const world = yield* setup(backend)
-            const { page } = yield* newPage(world)
+            const world = yield* shared(backend)
+            const { page } = yield* world.newPage
             yield* gotoLoaded(world, page, `${world.site.origin}/form`)
             const box = (yield* evaluate(
               world,
@@ -928,8 +998,8 @@ export const conformance = (backend: Backend) =>
 
         it.effect("carries the buttons held through a drag, and sends Enter as Enter", () =>
           Effect.gen(function*() {
-            const world = yield* setup(backend)
-            const { page } = yield* newPage(world)
+            const world = yield* shared(backend)
+            const { page } = yield* world.newPage
             yield* gotoLoaded(world, page, `${world.site.origin}/form`)
             yield* evaluate(
               world,
@@ -984,8 +1054,8 @@ export const conformance = (backend: Backend) =>
 
         it.effect("names an iframe's frame, passes a node across worlds, and sends input into a frame", () =>
           Effect.gen(function*() {
-            const world = yield* setup(backend)
-            const { page } = yield* newPage(world)
+            const world = yield* shared(backend)
+            const { page } = yield* world.newPage
             const fixture = (origin: string, html: string) =>
               `${origin}/fixture?html=${encodeURIComponent(html)}`
             const child =
@@ -1080,8 +1150,8 @@ export const conformance = (backend: Backend) =>
 
         it.effect("names the frame an object or embed element holds", () =>
           Effect.gen(function*() {
-            const world = yield* setup(backend)
-            const { page } = yield* newPage(world)
+            const world = yield* shared(backend)
+            const { page } = yield* world.newPage
             const fixture = (origin: string, html: string) =>
               `${origin}/fixture?html=${encodeURIComponent(html)}`
             const child = (name: string) =>
@@ -1161,8 +1231,8 @@ export const conformance = (backend: Backend) =>
         // iframe element
         it.effect("moves the hover across cross-site frame edges in both documents", () =>
           Effect.gen(function*() {
-            const world = yield* setup(backend)
-            const { page } = yield* newPage(world)
+            const world = yield* shared(backend)
+            const { page } = yield* world.newPage
             const fixture = (origin: string, html: string) => `${origin}/fixture?html=${encodeURIComponent(html)}`
             const child = (name: string) =>
               `<!doctype html><body style="margin:0" data-name="${name}"><button style="position:absolute;left:0;top:0;width:100%;height:100%" onmouseenter="parent.postMessage('${name}:enter', '*')" onmouseleave="parent.postMessage('${name}:leave', '*')">${name}</button><script>parent.postMessage('${name}:loaded', '*')</script></body>`
@@ -1425,8 +1495,8 @@ export const conformance = (backend: Backend) =>
 
         it.effect("sends input into a cross-site frame that has not drawn its first frame yet", () =>
           Effect.gen(function*() {
-            const world = yield* setup(backend)
-            const { page } = yield* newPage(world)
+            const world = yield* shared(backend)
+            const { page } = yield* world.newPage
             const fixture = (origin: string, html: string) =>
               `${origin}/fixture?html=${encodeURIComponent(html)}`
             // The child says it has loaded, then holds its main thread for a second, so it draws nothing
@@ -1483,8 +1553,8 @@ export const conformance = (backend: Backend) =>
           "sends input that names no frame into a cross-site frame that has not drawn its first frame yet",
           () =>
             Effect.gen(function*() {
-              const world = yield* setup(backend)
-              const { page } = yield* newPage(world)
+              const world = yield* shared(backend)
+              const { page } = yield* world.newPage
               const fixture = (origin: string, html: string) =>
                 `${origin}/fixture?html=${encodeURIComponent(html)}`
               // The child says it has loaded, then holds its main thread for a second, so it draws nothing
@@ -1550,8 +1620,8 @@ export const conformance = (backend: Backend) =>
         // second, which then navigates; after each, the release and the next click go to the page under the point
         it.effect("continues frameless input after the pressed frame detaches or navigates", () =>
           Effect.gen(function*() {
-            const world = yield* setup(backend)
-            const { page } = yield* newPage(world)
+            const world = yield* shared(backend)
+            const { page } = yield* world.newPage
             const fixture = (origin: string, html: string) =>
               `${origin}/fixture?html=${encodeURIComponent(html)}`
             const child = (name: string) =>
@@ -1625,8 +1695,8 @@ export const conformance = (backend: Backend) =>
           "keeps a frameless release with the pressed cross-site frame in a shadow root but routes wheels by their point",
           () =>
             Effect.gen(function*() {
-              const world = yield* setup(backend)
-              const { page } = yield* newPage(world)
+              const world = yield* shared(backend)
+              const { page } = yield* world.newPage
               const fixture = (origin: string, html: string) =>
                 `${origin}/fixture?html=${encodeURIComponent(html)}`
               const child =
@@ -1728,8 +1798,8 @@ export const conformance = (backend: Backend) =>
           "sends input to a transparent element in a cross-site frame that paints nothing but holds a painted frame",
           () =>
             Effect.gen(function*() {
-              const world = yield* setup(backend)
-              const { page } = yield* newPage(world)
+              const world = yield* shared(backend)
+              const { page } = yield* world.newPage
               const fixture = (origin: string, html: string) =>
                 `${origin}/fixture?html=${encodeURIComponent(html)}`
               // The wrapper paints nothing of its own: a borderless frame that paints, under a transparent element
@@ -1789,8 +1859,8 @@ export const conformance = (backend: Backend) =>
 
         it.effect("delivers a prompt as an obligation that takes one decision", () =>
           Effect.gen(function*() {
-            const world = yield* setup(backend)
-            const { page } = yield* newPage(world)
+            const world = yield* shared(backend)
+            const { page } = yield* world.newPage
             yield* goto(world, page, `${world.site.origin}/hello`)
             const realm = yield* mainRealm(world, page)
             const answer = yield* world.adapter.evaluate(realm, {
@@ -1819,8 +1889,8 @@ export const conformance = (backend: Backend) =>
 
         it.effect("intercepts requests: fulfill, fail, continue with new headers", () =>
           Effect.gen(function*() {
-            const world = yield* setup(backend)
-            const { context, page } = yield* newPage(world)
+            const world = yield* own(backend)
+            const { context, page } = yield* world.newPage
             yield* goto(world, page, `${world.site.origin}/hello`)
             yield* world.adapter.declare({ _tag: "UserContext", context }, {
               _tag: "Intercept",
@@ -1868,8 +1938,8 @@ export const conformance = (backend: Backend) =>
 
         it.effect("gives a paused request's body, a paused response's where it can, and asks about a challenge", () =>
           Effect.gen(function*() {
-            const world = yield* setup(backend)
-            const { context, page } = yield* newPage(world)
+            const world = yield* own(backend)
+            const { context, page } = yield* world.newPage
             const origin = world.site.origin
             yield* goto(world, page, `${origin}/hello`)
             const capabilities = yield* SubscriptionRef.get(world.adapter.capabilities)
@@ -1966,8 +2036,8 @@ export const conformance = (backend: Backend) =>
 
         it.effect("ends a navigation a route fails, and refuses what the backend can't do", () =>
           Effect.gen(function*() {
-            const world = yield* setup(backend)
-            const { context, page } = yield* newPage(world)
+            const world = yield* own(backend)
+            const { context, page } = yield* world.newPage
             const origin = world.site.origin
             const capabilities = yield* SubscriptionRef.get(world.adapter.capabilities)
             // A navigation whose request is failed, or aborted where the backend can, still ends
@@ -2030,8 +2100,8 @@ export const conformance = (backend: Backend) =>
 
         it.effect("runs an init script only after what it comes after ran, and reports one that throws", () =>
           Effect.gen(function*() {
-            const world = yield* setup(backend)
-            const { context, page } = yield* newPage(world)
+            const world = yield* own(backend)
+            const { context, page } = yield* world.newPage
             const script = (source: string, after: ReadonlyArray<Adapter.RegistrationId> = []) =>
               world.adapter.declare({ _tag: "UserContext", context }, {
                 _tag: "InitScript",
@@ -2058,8 +2128,8 @@ export const conformance = (backend: Backend) =>
 
         it.effect("restores the viewport when released immediately after applying it", () =>
           Effect.gen(function*() {
-            const world = yield* setup(backend)
-            const { context, page } = yield* newPage(world)
+            const world = yield* own(backend)
+            const { context, page } = yield* world.newPage
             yield* goto(world, page, `${world.site.origin}/hello`)
             const width = yield* evaluate(world, page, "() => innerWidth")
             yield* Effect.scoped(world.adapter.declare(
@@ -2074,8 +2144,8 @@ export const conformance = (backend: Backend) =>
 
         it.effect("applies overrides to pages in scope, and restores them when released", () =>
           Effect.gen(function*() {
-            const world = yield* setup(backend)
-            const { context, page } = yield* newPage(world)
+            const world = yield* own(backend)
+            const { context, page } = yield* world.newPage
             yield* goto(world, page, `${world.site.origin}/hello`)
             const scope = { _tag: "UserContext", context } as const
             // Each override takes effect, or fails with Unsupported naming what's missing; never silently
@@ -2143,8 +2213,8 @@ export const conformance = (backend: Backend) =>
 
         it.effect("reports console messages and uncaught exceptions", () =>
           Effect.gen(function*() {
-            const world = yield* setup(backend)
-            const { page } = yield* newPage(world)
+            const world = yield* shared(backend)
+            const { page } = yield* world.newPage
             const before = Date.now()
             yield* goto(world, page, `${world.site.origin}/console`)
             const hello = yield* world.facts.when("ConsoleMessage", (fact) =>
@@ -2183,8 +2253,8 @@ export const conformance = (backend: Backend) =>
 
         it.effect("renders a console message's objects as previews of their values", () =>
           Effect.gen(function*() {
-            const world = yield* setup(backend)
-            const { page } = yield* newPage(world)
+            const world = yield* shared(backend)
+            const { page } = yield* world.newPage
             yield* goto(world, page, `${world.site.origin}/console-previews`)
             const texts = (yield* world.facts.when("ConsoleMessage", (fact) => fact.message.text.startsWith("worker")))
               .message.text
@@ -2215,8 +2285,8 @@ export const conformance = (backend: Backend) =>
 
         it.effect("keeps console Error message lines and removes frames with parenthesized source URLs", () =>
           Effect.gen(function*() {
-            const world = yield* setup(backend)
-            const { page } = yield* newPage(world)
+            const world = yield* shared(backend)
+            const { page } = yield* world.newPage
             yield* gotoLoaded(world, page, `${world.site.origin}/hello`)
             yield* evaluate(
               world,
@@ -2245,8 +2315,8 @@ export const conformance = (backend: Backend) =>
 
         it.effect("captures overridden viewports and full pages beyond the native view", () =>
           Effect.gen(function*() {
-            const world = yield* setup(backend)
-            const { page } = yield* newPage(world)
+            const world = yield* shared(backend)
+            const { page } = yield* world.newPage
             yield* gotoLoaded(world, page, `${world.site.origin}/hello`)
             yield* evaluate(
               world,
@@ -2308,11 +2378,11 @@ export const conformance = (backend: Backend) =>
 
         it.effect("captures screencast frames at the overridden viewport's size", () =>
           Effect.gen(function*() {
-            const world = yield* setup(backend)
+            const world = yield* shared(backend)
             if (!(yield* supports(world, "capability.screencast"))) {
               return
             }
-            const { page } = yield* newPage(world)
+            const { page } = yield* world.newPage
             yield* gotoLoaded(world, page, `${world.site.origin}/hello`)
             yield* evaluate(
               world,
@@ -2345,8 +2415,8 @@ export const conformance = (backend: Backend) =>
         for (const scrolled of [false, true]) {
           it.effect(`keeps wrapped text layout in viewport clips (${scrolled ? "scrolled" : "initial"})`, () =>
             Effect.gen(function*() {
-              const world = yield* setup(backend)
-              const { page } = yield* newPage(world)
+              const world = yield* shared(backend)
+              const { page } = yield* world.newPage
               yield* gotoLoaded(world, page, `${world.site.origin}/hello`)
               const clip = (yield* evaluate(
                 world,
@@ -2397,8 +2467,8 @@ export const conformance = (backend: Backend) =>
 
         it.effect("captures distinct partly and wholly offscreen markers", () =>
           Effect.gen(function*() {
-            const world = yield* setup(backend)
-            const { page } = yield* newPage(world)
+            const world = yield* shared(backend)
+            const { page } = yield* world.newPage
             yield* gotoLoaded(world, page, `${world.site.origin}/hello`)
             const height = (yield* evaluate(
               world,
@@ -2445,8 +2515,8 @@ export const conformance = (backend: Backend) =>
 
         it.effect("captures screenshots and PDFs, and reads response bodies", () =>
           Effect.gen(function*() {
-            const world = yield* setup(backend)
-            const { page } = yield* newPage(world)
+            const world = yield* shared(backend)
+            const { page } = yield* world.newPage
             yield* world.adapter.declare({ _tag: "Page", page }, {
               _tag: "BodyCollection",
               bodies: ["response"],
@@ -2494,8 +2564,8 @@ export const conformance = (backend: Backend) =>
 
         it.effect("reads, sets and clears cookies, and grants permissions, per context", () =>
           Effect.gen(function*() {
-            const world = yield* setup(backend)
-            const { context, page } = yield* newPage(world)
+            const world = yield* own(backend)
+            const { context, page } = yield* world.newPage
             yield* goto(world, page, `${world.site.origin}/cookie`)
             const cookies = yield* world.adapter.cookies(context)
             const flavor = cookies.find((cookie) =>
@@ -2509,7 +2579,7 @@ export const conformance = (backend: Backend) =>
               value: Redacted.make("by-strider")
             }])
             assert.include(yield* evaluate(world, page, "() => document.cookie"), "set=by-strider")
-            const other = yield* world.adapter.createUserContext({ proxy: Option.none(), acceptInsecureCerts: false })
+            const other = yield* world.newContext
             assert.isEmpty(yield* world.adapter.cookies(other))
             yield* world.adapter.clearCookies(context)
             assert.isEmpty(yield* world.adapter.cookies(context))
@@ -2538,8 +2608,8 @@ export const conformance = (backend: Backend) =>
 
         it.effect("delivers a file chooser as an obligation, and sets its files", () =>
           Effect.gen(function*() {
-            const world = yield* setup(backend)
-            const { page } = yield* newPage(world)
+            const world = yield* shared(backend)
+            const { page } = yield* world.newPage
             const declared = world.adapter.declare({ _tag: "Page", page }, { _tag: "FileChooser" })
             if (!(yield* supports(world, "fileChooser"))) {
               const error = yield* Effect.flip(declared)
@@ -2585,8 +2655,8 @@ export const conformance = (backend: Backend) =>
 
         it.effect("allows downloads to a directory and reports them", () =>
           Effect.gen(function*() {
-            const world = yield* setup(backend)
-            const { context, page } = yield* newPage(world)
+            const world = yield* own(backend)
+            const { context, page } = yield* world.newPage
             const directory = (yield* Effect.promise(() => import("node:os"))).tmpdir() +
               `/strider-downloads-${process.pid}`
             const declared = world.adapter.declare({ _tag: "UserContext", context }, {
@@ -2613,8 +2683,8 @@ export const conformance = (backend: Backend) =>
 
         it.effect("reports workers as realms, with their console", () =>
           Effect.gen(function*() {
-            const world = yield* setup(backend)
-            const { context, page } = yield* newPage(world)
+            const world = yield* shared(backend)
+            const { context, page } = yield* world.newPage
             const before = Date.now()
             yield* goto(world, page, `${world.site.origin}/worker`)
             const realm = yield* world.facts.when("RealmAdded", (fact) => fact.kind._tag === "Worker")
@@ -2634,14 +2704,14 @@ export const conformance = (backend: Backend) =>
 
         it.effect("reports a WebSocket's frames", () =>
           Effect.gen(function*() {
-            const world = yield* setup(backend)
+            const world = yield* shared(backend)
             const capabilities = yield* SubscriptionRef.get(world.adapter.capabilities)
             if (!capabilities.has("webSocketFrames")) {
               const entry = capabilities.entries.find((entry) => entry.name === "webSocketFrames")
               assert.strictEqual(entry?.status, "unsupported", "a missing capability is said to be unsupported")
               return
             }
-            const { page } = yield* newPage(world)
+            const { page } = yield* world.newPage
             yield* goto(world, page, `${world.site.origin}/socket`)
             const opened = yield* world.facts.when("ConnectionOpened")
             assert.strictEqual(opened.kind, "webSocket")
@@ -2654,27 +2724,31 @@ export const conformance = (backend: Backend) =>
             assert.deepStrictEqual(frames.map((fact) => fact.frame.payload._tag), ["Text", "Text"])
           }), timeout)
 
-        it.effect("cancels a download in progress, where the protocol can", () => cancelsDownload(backend), timeout)
+        it.effect("cancels a download in progress, where the protocol can", () =>
+          Effect.flatMap(own(backend), cancelsDownload), timeout)
 
         it.effect("closes pages and removes contexts, with the reason", () =>
           Effect.gen(function*() {
-            const world = yield* setup(backend)
-            const { context, page } = yield* newPage(world)
+            const world = yield* own(backend)
+            const { context, page } = yield* world.newPage
             yield* goto(world, page, `${world.site.origin}/hello`)
             yield* world.adapter.closePage(page, { runBeforeUnload: false })
-            const removed = yield* world.facts.when("NavigableRemoved", (fact) => fact.navigable === page)
+            const removed = yield* world.facts.when("NavigableRemoved", (fact) =>
+              fact.navigable === page)
             assert.deepStrictEqual(removed.reason, new Target.PageClosed({ by: "command" }))
             const second = yield* world.adapter.createPage(context)
             yield* world.adapter.removeUserContext(context)
-            const gone = yield* world.facts.when("NavigableRemoved", (fact) => fact.navigable === second)
+            const gone = yield* world.facts.when("NavigableRemoved", (fact) =>
+              fact.navigable === second)
             assert.deepStrictEqual(gone.reason, new Target.PageClosed({ by: "userContextRemoved" }))
-            yield* world.facts.when("UserContextRemoved", (fact) => fact.context === context)
+            yield* world.facts.when("UserContextRemoved", (fact) =>
+              fact.context === context)
           }), timeout)
 
         it.effect("asks before closing a page with a beforeunload handler, when told to", () =>
           Effect.gen(function*() {
-            const world = yield* setup(backend)
-            const { page } = yield* newPage(world)
+            const world = yield* own(backend)
+            const { page } = yield* world.newPage
             yield* gotoLoaded(world, page, `${world.site.origin}/beforeunload`)
             if (!(yield* supports(world, "close.runBeforeUnload"))) {
               const error = yield* Effect.flip(world.adapter.closePage(page, { runBeforeUnload: true }))
@@ -2693,11 +2767,11 @@ export const conformance = (backend: Backend) =>
 
         it.effect("reports a close whose beforeunload prompt was accepted as the command's", () =>
           Effect.gen(function*() {
-            const world = yield* setup(backend)
+            const world = yield* own(backend)
             if (!(yield* supports(world, "close.runBeforeUnload"))) {
               return
             }
-            const { page } = yield* newPage(world)
+            const { page } = yield* world.newPage
             yield* gotoLoaded(world, page, `${world.site.origin}/beforeunload`)
             yield* activate(world, page)
             yield* world.adapter.closePage(page, { runBeforeUnload: true })
@@ -2712,11 +2786,11 @@ export const conformance = (backend: Backend) =>
 
         it.effect("reports context removal during a beforeunload close as the context's", () =>
           Effect.gen(function*() {
-            const world = yield* setup(backend)
+            const world = yield* own(backend)
             if (!(yield* supports(world, "close.runBeforeUnload"))) {
               return
             }
-            const { context, page } = yield* newPage(world)
+            const { context, page } = yield* world.newPage
             yield* gotoLoaded(world, page, `${world.site.origin}/beforeunload`)
             yield* activate(world, page)
             yield* world.adapter.closePage(page, { runBeforeUnload: true })
@@ -2731,11 +2805,11 @@ export const conformance = (backend: Backend) =>
 
         it.effect("reports a close that ran beforeunload on a page without a listener as the command's", () =>
           Effect.gen(function*() {
-            const world = yield* setup(backend)
+            const world = yield* own(backend)
             if (!(yield* supports(world, "close.runBeforeUnload"))) {
               return
             }
-            const { page } = yield* newPage(world)
+            const { page } = yield* world.newPage
             yield* goto(world, page, `${world.site.origin}/hello`)
             yield* world.adapter.closePage(page, { runBeforeUnload: true })
             const removed = yield* world.facts.when("NavigableRemoved", (fact) =>
@@ -2745,12 +2819,12 @@ export const conformance = (backend: Backend) =>
 
         it.effect("reports the page's own close, after a dismissed beforeunload prompt, as the script's", () =>
           Effect.gen(function*() {
-            const world = yield* setup(backend)
+            const world = yield* own(backend)
             if (!(yield* supports(world, "close.runBeforeUnload"))) {
               return
             }
             // A script may close only a page a script opened, so the page is a popup
-            const { page: opener } = yield* newPage(world)
+            const { page: opener } = yield* world.newPage
             yield* goto(world, opener, `${world.site.origin}/hello`)
             yield* evaluate(world, opener, `() => { window.open("/beforeunload") }`, true)
             const { page } = yield* world.facts.when("PageAdded", (fact) =>
@@ -2780,8 +2854,8 @@ export const conformance = (backend: Backend) =>
 
         it.effect("ends held navigables when the browser dies", () =>
           Effect.gen(function*() {
-            const world = yield* setup(backend)
-            const { page } = yield* newPage(world)
+            const world = yield* launched(backend)
+            const { page } = yield* world.newPage
             yield* goto(world, page, `${world.site.origin}/frames`)
             const frame = yield* world.facts.when("FrameAdded", (fact) =>
               fact.parent === page)
@@ -2801,6 +2875,7 @@ export const conformance = (backend: Backend) =>
           }), timeout)
       }
     )
+    prepare()
   })
 
 export type { Backend }
@@ -2808,14 +2883,17 @@ export type { Backend }
 /** Restoration across different scopes and release order. */
 export const viewportRestoration = (backend: Backend, options: { readonly nested?: boolean } = {}) =>
   describe(`${backend.name} viewport restoration`, () => {
-    layer(Layer.mergeAll(NodeServices.layer, NodeSocket.layerWebSocketConstructor), { excludeTestServices: true })(
+    const { fixture, prepare } = sharedConnection(backend, [
+      "preserves viewport precedence across broader replacements and creation"
+    ])
+    layer(fixture, { excludeTestServices: true })(
       (it) => {
         ;(options.nested === false ? it.effect.skip : it.effect)(
           "restores nested viewport overrides",
           () =>
             Effect.gen(function*() {
-              const world = yield* setup(backend)
-              const { context, page } = yield* newPage(world)
+              const world = yield* own(backend)
+              const { context, page } = yield* world.newPage
               yield* goto(world, page, `${world.site.origin}/hello`)
               const original = yield* evaluate(world, page, "() => [innerWidth, innerHeight]")
               yield* Effect.scoped(Effect.gen(function*() {
@@ -2836,12 +2914,35 @@ export const viewportRestoration = (backend: Backend, options: { readonly nested
           timeout
         )
 
+        it.effect("restores replaced viewport overrides released out of order", () =>
+          Effect.gen(function*() {
+            const world = yield* shared(backend)
+            const { page } = yield* world.newPage
+            yield* goto(world, page, `${world.site.origin}/hello`)
+            const original = yield* evaluate(world, page, "() => [innerWidth, innerHeight]")
+            const first = yield* Scope.make()
+            const second = yield* Scope.make()
+            yield* Effect.addFinalizer(() => Scope.close(first, Exit.void))
+            yield* Effect.addFinalizer(() => Scope.close(second, Exit.void))
+            const declare = (width: number, height: number) =>
+              world.adapter.declare({ _tag: "Page", page }, {
+                _tag: "Override",
+                override: { _tag: "Viewport", width, height, deviceScaleFactor: 1, mobile: false }
+              })
+            yield* declare(640, 480).pipe(Effect.provideService(Scope.Scope, first))
+            yield* declare(1000, 700).pipe(Effect.provideService(Scope.Scope, second))
+            yield* Scope.close(first, Exit.void)
+            assert.deepStrictEqual(yield* evaluate(world, page, "() => [innerWidth, innerHeight]"), [1000, 700])
+            yield* Scope.close(second, Exit.void)
+            assert.deepStrictEqual(yield* evaluate(world, page, "() => [innerWidth, innerHeight]"), original)
+          }), timeout)
+
         it.effect(
           "preserves viewport precedence across broader replacements and creation",
           () =>
             Effect.gen(function*() {
-              const world = yield* setup(backend)
-              const { context, page } = yield* newPage(world)
+              const world = yield* launched(backend)
+              const { context, page } = yield* world.newPage
               yield* goto(world, page, `${world.site.origin}/hello`)
               const measure = (target: Target.NavigableId) =>
                 evaluate(world, target, "() => [innerWidth, innerHeight, devicePixelRatio]")
@@ -2885,7 +2986,7 @@ export const viewportRestoration = (backend: Backend, options: { readonly nested
               const sibling = yield* world.adapter.createPage(context)
               yield* goto(world, sibling, `${world.site.origin}/hello`)
               assert.deepStrictEqual(yield* measure(sibling), [1000, 600, contextScale])
-              const other = yield* newPage(world)
+              const other = yield* world.newPage
               yield* goto(world, other.page, `${world.site.origin}/hello`)
               assert.deepStrictEqual(yield* measure(other.page), [1100, 600, 1])
               assert.deepStrictEqual(yield* measure(page), [640, 600, pageScale])
@@ -2901,43 +3002,22 @@ export const viewportRestoration = (backend: Backend, options: { readonly nested
             }),
           timeout
         )
-
-        it.effect("restores replaced viewport overrides released out of order", () =>
-          Effect.gen(function*() {
-            const world = yield* setup(backend)
-            const { page } = yield* newPage(world)
-            yield* goto(world, page, `${world.site.origin}/hello`)
-            const original = yield* evaluate(world, page, "() => [innerWidth, innerHeight]")
-            const first = yield* Scope.make()
-            const second = yield* Scope.make()
-            yield* Effect.addFinalizer(() => Scope.close(first, Exit.void))
-            yield* Effect.addFinalizer(() => Scope.close(second, Exit.void))
-            const declare = (width: number, height: number) =>
-              world.adapter.declare({ _tag: "Page", page }, {
-                _tag: "Override",
-                override: { _tag: "Viewport", width, height, deviceScaleFactor: 1, mobile: false }
-              })
-            yield* declare(640, 480).pipe(Effect.provideService(Scope.Scope, first))
-            yield* declare(1000, 700).pipe(Effect.provideService(Scope.Scope, second))
-            yield* Scope.close(first, Exit.void)
-            assert.deepStrictEqual(yield* evaluate(world, page, "() => [innerWidth, innerHeight]"), [1000, 700])
-            yield* Scope.close(second, Exit.void)
-            assert.deepStrictEqual(yield* evaluate(world, page, "() => [innerWidth, innerHeight]"), original)
-          }), timeout)
       }
     )
+    prepare()
   })
 
 /** CDP measurement is isolated from author globals and also works during target setup. */
 export const viewportMeasurement = (backend: Backend) =>
   describe(`${backend.name} viewport measurement`, () => {
-    layer(Layer.mergeAll(NodeServices.layer, NodeSocket.layerWebSocketConstructor), { excludeTestServices: true })(
+    const { fixture, prepare } = sharedConnection(backend)
+    layer(fixture, { excludeTestServices: true })(
       (it) => {
         for (const enabled of [true, false]) {
           it.effect(`restores a page created under a context viewport with JavaScript ${enabled ? "on" : "off"}`, () =>
             Effect.gen(function*() {
-              const world = yield* setup(backend)
-              const { context, page: control } = yield* newPage(world)
+              const world = yield* own(backend)
+              const { context, page: control } = yield* world.newPage
               yield* goto(world, control, `${world.site.origin}/hello`)
               const original = yield* evaluate(world, control, "() => [innerWidth, innerHeight]")
               yield* world.adapter.declare({ _tag: "UserContext", context }, {
@@ -2960,8 +3040,8 @@ export const viewportMeasurement = (backend: Backend) =>
         for (const shadow of ["\"wide\"", "123"]) {
           it.effect(`restores despite author dimension shadows ${shadow}`, () =>
             Effect.gen(function*() {
-              const world = yield* setup(backend)
-              const { page } = yield* newPage(world)
+              const world = yield* shared(backend)
+              const { page } = yield* world.newPage
               const html = `<script>let innerWidth = ${shadow}; let innerHeight = 456;</script>`
               yield* gotoLoaded(world, page, `${world.site.origin}/fixture?html=${encodeURIComponent(html)}`)
               const original = yield* evaluate(world, page, "() => [window.innerWidth, window.innerHeight]")
@@ -2977,8 +3057,8 @@ export const viewportMeasurement = (backend: Backend) =>
         }
         it.effect("restores a mobile viewport", () =>
           Effect.gen(function*() {
-            const world = yield* setup(backend)
-            const { page } = yield* newPage(world)
+            const world = yield* shared(backend)
+            const { page } = yield* world.newPage
             yield* goto(world, page, `${world.site.origin}/hello`)
             const original = yield* evaluate(world, page, "() => [innerWidth, innerHeight]")
             yield* Effect.scoped(Effect.gen(function*() {
@@ -2992,4 +3072,5 @@ export const viewportMeasurement = (backend: Backend) =>
           }), timeout)
       }
     )
+    prepare()
   })

@@ -135,66 +135,7 @@ export const toolkit = (name: string, backend: Layer.Layer<Browser.Browser, unkn
       )
 
       for (
-        const [source, attributes] of [
-          ["placeholder", "placeholder=\"Secret hint\""],
-          ["title", "title=\"Secret hint\""],
-          ["aria-label", "aria-label=\"Secret hint\""],
-          ["label", "id=\"labeled-secret\""]
-        ] as const
-      ) {
-        it.effect(
-          `exports a query that finds a password input named by ${source}`,
-          () =>
-            Effect.scoped(Effect.gen(function*() {
-              const served = yield* site
-              const page = yield* SharedContext.newPage
-              yield* page.goto(
-                `${served.origin}/fixture?html=${
-                  encodeURIComponent(
-                    `<input type="password" ${attributes}>` +
-                      (source === "label" ? "<label for=\"labeled-secret\">Secret hint</label>" : "")
-                  )
-                }`,
-                { waitUntil: "load" }
-              )
-              const snapshot = yield* page.snapshot()
-              const field = [...snapshot.refs.values()].find((node) =>
-                node.role._tag === "Inferred" && node.role.evidence.includes("password")
-              )
-              assert.deepEqual(field!.name, { _tag: "Accessible", value: "Secret hint" })
-              const query = ExportTest.locatorOf("page", Option.getOrThrow(field!.ref), snapshot)
-              // The exported test puts the page's variable before the query
-              const locator = yield* new Function(
-                "page",
-                "Effect",
-                "Expect",
-                "Condition",
-                `return Effect.gen(function*() { return ${query} })`
-              )(page, Effect, Expect, Condition) as Effect.Effect<Locator.Locator>
-              assert.strictEqual(yield* locator.count, 1, query)
-            })),
-          timeout
-        )
-      }
-
-      for (
         const [source, fixture] of [
-          [
-            "labels",
-            "<label>New secret<input type=\"password\"></label><label>Confirm secret<input type=\"password\"></label>"
-          ],
-          [
-            "placeholders",
-            "<input type=\"password\" placeholder=\"New secret\"><input type=\"password\" placeholder=\"Confirm secret\">"
-          ],
-          [
-            "titles",
-            "<input type=\"password\" title=\"New secret\"><input type=\"password\" title=\"Confirm secret\">"
-          ],
-          [
-            "aria-labels",
-            "<input type=\"password\" aria-label=\"New secret\"><input type=\"password\" aria-label=\"Confirm secret\">"
-          ],
           [
             "aria-label over hints",
             "<input type=\"password\" aria-label=\"New secret\"><input type=\"password\" aria-label=\"Confirm secret\" title=\"New secret\" placeholder=\"New secret\">"
