@@ -600,6 +600,54 @@ export const stalledNavigation = <E>(name: string, backend: Layer.Layer<Browser.
       )
 
       it.effect(
+        "closes a page holding several settings promptly while its script never yields",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const served = yield* stallingServer
+            const closing = yield* Scope.fork(yield* Effect.scope)
+            const page = yield* Browser.newPage().pipe(Scope.provide(closing))
+            yield* page.addInitScript(() => {}).pipe(Scope.provide(closing))
+            yield* page.route("**/routed", () => Route.abort()).pipe(Scope.provide(closing))
+            yield* page.exposeBinding("answer", { arguments: Schema.Tuple([]), result: Schema.Int }, () =>
+              Effect.succeed(1)).pipe(Scope.provide(closing))
+            yield* page.routeWebSocket(
+              "ws://example.invalid/socket",
+              (connection) =>
+                connection.open({
+                  fromPage: (message, reply) =>
+                    reply.send(message)
+                }),
+              { implementation: "script" }
+            ).pipe(Scope.provide(closing))
+            yield* page.goto(served.fixture("<p>start</p>"), { waitUntil: "load" })
+            yield* page.evaluateHandleInMainWorld(() => ({})).pipe(Scope.provide(closing))
+            yield* page.keyboard.hold("Shift").pipe(Scope.provide(closing))
+            yield* page.evaluateInMainWorld(() => {
+              const channel = new MessageChannel()
+              channel.port1.onmessage = () => {
+                // Says that the loop is about to start
+                void fetch("/looping")
+                for (;;) {
+                  // Nothing the page's main thread answers gets a turn.
+                }
+              }
+              channel.port2.postMessage(0)
+            })
+            yield* served.requested("/looping")
+            const failure = yield* page.mouse.click({ x: 1, y: 2 }, { modifiers: [] }).pipe(
+              Deadline.within("1 second"),
+              Effect.flip
+            )
+            assert.isTrue(Deadline.isTimeout(failure))
+            const { elapsed, exit } = yield* timed(Scope.close(closing, Exit.void))
+            yield* Effect.logInfo(`closed a looping page in ${elapsed} ms`)
+            assert(Exit.isSuccess(exit), `close: ${String(exit)} after ${elapsed} ms`)
+            assert.isBelow(elapsed, 5_000, `the close took ${elapsed} ms`)
+          })),
+        timeout
+      )
+
+      it.effect(
         "fails a routed connection's events with its page's reason when the page closes before its route",
         () =>
           Effect.scoped(Effect.gen(function*() {

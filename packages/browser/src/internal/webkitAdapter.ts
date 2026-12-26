@@ -222,8 +222,8 @@ export const connect = Effect.fnUntraced(
       textInsertion: "native",
       dispatchInput: refuse("input.native", "stock WebKit's inspector protocol has no Input domain"),
       resolve: (obligation, decision) => Obligations.resolve(state, obligation, decision),
-      closingPages: (closing) => {
-        state.pageClosing = closing
+      closingPages: (wait) => {
+        state.closingWait = wait
       },
       declare: (scope, declaration) => Declare.declare(state, scope, declaration),
       screenshot: (page, options) => Capture.screenshot(state, page, options),

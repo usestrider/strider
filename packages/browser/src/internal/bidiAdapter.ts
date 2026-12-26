@@ -711,6 +711,9 @@ export const connect = Effect.fnUntraced(
       pausedResponseBody: (obligation) => Obligations.pausedResponseBody(state, obligation),
       // A response change is continued, with the body as it arrives
       continuedResponseBody: () => Effect.succeed(Option.none()),
+      closingPages: (wait) => {
+        state.closingWait = wait
+      },
       declare: (scope, declaration) => Declare.declare(state, scope, declaration),
       captureGuard: { run: (page, effect) => CaptureGuard.guard(state, page, effect) },
       screenshot: (page, options) => Capture.screenshot(state, page, options),

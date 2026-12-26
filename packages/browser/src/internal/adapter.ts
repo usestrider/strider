@@ -1261,12 +1261,23 @@ export interface ClosePage {
 /** What a grant or a denial sets a permission to. */
 export type PermissionSetting = "granted" | "denied"
 
+/**
+ * The model's wait for a release that `pages` answer (`ownership.ts`, `whileAnswering`): `None` where the wait ended
+ * before the release did, which it does only where those pages are closing.
+ */
+export type ClosingWait = <A, E, R>(
+  pages: ReadonlyArray<Target.NavigableId>,
+  release: Effect.Effect<A, E, R>,
+  held: Effect.Effect<unknown>
+) => Effect.Effect<Option.Option<A>, E, R>
+
 export interface AdapterConnection {
   /**
-   * Gives the adapter the model's answer to whether a page is closing (`ownership.ts`), where releasing what was
-   * declared on a page can otherwise wait on a reply the browser holds until the page closes.
+   * Gives the adapter the model's wait for a release on a closing page (`ownership.ts`), where releasing what was
+   * declared on a page can otherwise wait on a reply the browser holds until the page closes. A release that is no
+   * longer waited for runs on, and may not have written its commands yet.
    */
-  readonly closingPages?: ((closing: (page: Target.NavigableId) => boolean) => void) | undefined
+  readonly closingPages?: ((wait: ClosingWait) => void) | undefined
   readonly ownership: "launched" | "attached"
   readonly claims?: Claims | undefined
   readonly info: Browser.Info

@@ -223,9 +223,11 @@ const releasing = (
   // A failed gesture's restore still in flight goes first, so the release follows the keys it presses again. Only
   // once the input is forgotten is it released: a call interrupted before then, while it waits, leaves the release to
   // the next call, such as its scope's finalizer, and one past it runs to the end.
+  // As a page closes, one that stops answering isn't waited for. The release keeps the input permit until it ends, so
+  // a later gesture follows it, and finds what it failed to release before holding anything of its own.
   const release = Effect.suspend(() => {
     if (released) return Effect.void
-    return owner.page.input.withPermit(Effect.andThen(
+    const releasing = owner.page.input.withPermit(Effect.andThen(
       Input.settle(owner.page.inputState),
       Effect.uninterruptible(Effect.suspend(() => {
         if (released) return Effect.void
@@ -248,6 +250,7 @@ const releasing = (
         )
       }))
     ))
+    return Effect.asVoid(owner.runtime.model.inPage(owner.page, releasing))
   })
   return release
 }

@@ -217,10 +217,11 @@ const remove = (runtime: Runtime.Runtime, page: Model.PageEntry, state: State, i
     const at = state.items.findIndex((each) => each.id === id)
     if (at < 0) return Effect.void
     state.items.splice(at, 1)
-    return draw(runtime, page, state).pipe(
+    const redraw = draw(runtime, page, state).pipe(
       Operation.apart("Capability.Overlay.remove", Duration.seconds(5)),
       Effect.ignore
     )
+    return Effect.asVoid(runtime.model.inPage(page, redraw))
   })
 
 /**
