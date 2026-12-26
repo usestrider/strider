@@ -34,7 +34,7 @@ import * as Envelope from "../webkitEnvelope.ts"
 import * as WebKitWire from "../webkitWire.ts"
 import { focusEmulated, pageHandleOf, viewportEmulated } from "./automation.ts"
 import { mainRealmOf } from "./console.ts"
-import { configureTarget, type Stage, unlessRefused } from "./declare.ts"
+import { configureTarget, type Stage } from "./declare.ts"
 import { cancelFrameDiscovery, flushFrameDiscovery } from "./frameDiscovery.ts"
 import { failProvisionalRequest, settleTransferred } from "./network.ts"
 import {
@@ -413,8 +413,8 @@ export const snapshot = Effect.fnUntraced(function*(
   const declarationReplies: Array<Effect.Effect<Option.Option<Protocol.ProtocolError>>> = []
   const stage: Stage = Effect.fnUntraced(function*(write) {
     const replies: Array<Effect.Effect<unknown, Protocol.ProtocolError>> = []
-    yield* write(Effect.fnUntraced(function*(command, refused) {
-      replies.push(unlessRefused(yield* start(command), refused))
+    yield* write(Effect.fnUntraced(function*(command) {
+      replies.push(yield* start(command))
     }))
     declarationReplies.push(
       Effect.all(replies, { concurrency: "unbounded", discard: true }).pipe(

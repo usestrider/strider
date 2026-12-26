@@ -235,6 +235,33 @@ describe("WebKit interception declarations", () => {
       assert.strictEqual(webkit.disabled.times, 1)
     }).pipe(Effect.scoped))
 
+  it.effect("adds a route again after its removal was refused as missing", () =>
+    Effect.gen(function*() {
+      const webkit = inspector()
+      const { state, scope } = make((method, params) =>
+        method === "Network.removeInterception"
+          ? Effect.fail(
+            new Protocol.ProtocolError({
+              reason: new Protocol.Rejected({
+                method,
+                reason: "Unrecognized",
+                code: -32000,
+                description: "Missing intercept for given url, given isRegex, and given stage"
+              })
+            })
+          )
+          : webkit.send(method, params)
+      )
+      Object.assign(state, { cleanupScope: yield* Effect.scope })
+      const first = yield* Scope.make()
+      yield* Declare.declare(state, scope, route).pipe(Scope.provide(first))
+      // The inspector no longer has the pattern
+      webkit.has.patterns = 0
+      yield* Scope.close(first, Exit.void)
+      yield* Declare.declare(state, scope, route).pipe(Scope.provide(yield* Scope.make()))
+      assert.deepStrictEqual(webkit.has, { enabled: true, patterns: 1 })
+    }).pipe(Effect.scoped))
+
   it.effect("does not restore a pattern on an old refusal after sending a newer removal", () =>
     Effect.gen(function*() {
       const webkit = inspector()

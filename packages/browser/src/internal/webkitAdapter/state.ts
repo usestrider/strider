@@ -146,7 +146,8 @@ export interface TargetEntry {
   mainFrameId: string | undefined
   /**
    * The patterns the target has been sent, and whether it has been told to intercept, whether or not it has answered:
-   * it carries a command out even where its sender stopped waiting. One it refuses is taken back out.
+   * it carries a command out even where its sender stopped waiting. A refusal leaves the record as it is: WebKit refuses
+   * these commands only where it's already as they ask, as with a second enable or a missing pattern.
    */
   readonly intercepts: Map<string, Intercepted>
   interceptionEnabled: boolean

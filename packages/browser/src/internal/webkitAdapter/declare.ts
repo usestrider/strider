@@ -83,33 +83,24 @@ const applyPageOverride = (
 }
 
 type Sender = <M extends string, P>(
-  command: Protocol.Command<M, P, void>,
-  refused?: () => void
+  command: Protocol.Command<M, P, void>
 ) => Effect.Effect<void, Protocol.ProtocolError>
 
 /**
  * Writes a group of commands and awaits their replies, during setup later, with the rest of the target's snapshot.
- * Its sender returns once a command is written, and runs `refused` if WebKit answers that command with an error.
+ * Its sender returns once a command is written. A reply that is an error fails the group.
  */
 export type Stage = (
   write: (send: Sender) => Effect.Effect<void, Protocol.ProtocolError | Adapter.AdapterError>
 ) => Effect.Effect<void, Protocol.ProtocolError | Adapter.AdapterError>
 
-/** A command's reply, running `refused` if it is WebKit's error. One that never comes leaves the command sent. */
-export const unlessRefused = <A>(reply: Effect.Effect<A, Protocol.ProtocolError>, refused?: () => void) =>
-  reply.pipe(
-    Effect.tapError((error) =>
-      error.reason._tag === "Rejected" && refused !== undefined ? Effect.sync(refused) : Effect.void
-    )
-  )
-
 const sendImmediately = (target: TargetEntry): Stage => (write) =>
   Effect.scoped(Effect.gen(function*() {
     const scope = yield* Effect.scope
     const replies: Array<Effect.Effect<unknown, Protocol.ProtocolError>> = []
-    yield* write((command, refused) =>
+    yield* write((command) =>
       Effect.map(target.session.start(command, scope), (reply) => {
-        replies.push(unlessRefused(reply, refused))
+        replies.push(reply)
       })
     )
     const exits = yield* Effect.forEach(replies, Effect.exit, { concurrency: "unbounded" })
@@ -221,25 +212,17 @@ const writeIntercepts = Effect.fnUntraced(function*(
   if (sent.size === wanted.size && [...wanted.keys()].every((each) => sent.has(each))) return
   for (const [each, entry] of sent) {
     if (wanted.has(each)) continue
-    yield* send(
-      Network.removeInterception({ url: entry.url, stage: entry.stage, isRegex: true }),
-      () => sent.set(each, entry)
-    )
+    yield* send(Network.removeInterception({ url: entry.url, stage: entry.stage, isRegex: true }))
     sent.delete(each)
     target.lastRemoval = removal
   }
   if (wanted.size > 0 && !target.interceptionEnabled) {
-    yield* send(Network.setInterceptionEnabled({ enabled: true }), () => {
-      target.interceptionEnabled = false
-    })
+    yield* send(Network.setInterceptionEnabled({ enabled: true }))
     target.interceptionEnabled = true
   }
   for (const [each, entry] of wanted) {
     if (sent.has(each)) continue
-    yield* send(
-      Network.addInterception({ url: entry.url, stage: entry.stage, isRegex: true }),
-      () => sent.delete(each)
-    )
+    yield* send(Network.addInterception({ url: entry.url, stage: entry.stage, isRegex: true }))
     sent.set(each, entry)
   }
 })
@@ -250,9 +233,7 @@ const disableUnused = Effect.fnUntraced(function*(state: State, target: TargetEn
     target.lastRemoval !== removal || !target.interceptionEnabled || target.intercepts.size > 0 ||
     wantedIntercepts(state, target).size > 0 || (state.pausedRequests.get(target) ?? 0) > 0
   ) return
-  yield* send(Network.setInterceptionEnabled({ enabled: false }), () => {
-    target.interceptionEnabled = true
-  })
+  yield* send(Network.setInterceptionEnabled({ enabled: false }))
   target.interceptionEnabled = false
 })
 
