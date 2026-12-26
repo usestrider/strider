@@ -5,10 +5,14 @@
  *
  * Each set is a directory of its own, named by a hash of the executable's path and one of its `compatibility.ini`. It is
  * made whole under another name and renamed into place, and never written again, so a launch can't mix the files of
- * two builds or copy part of a set being saved.
+ * two builds or copy part of a set being saved. It records its files' sizes, so that one cut short since, as by a
+ * partial restore, isn't used. The directory is the caller's: nothing is removed from it but a set Firefox couldn't
+ * use, and what saving one makes there.
  */
 import * as Effect from "effect/Effect"
 import * as FileSystem from "effect/FileSystem"
+import * as Option from "effect/Option"
+import * as Schema from "effect/Schema"
 import * as Browser from "../Browser.ts"
 import * as Ledger from "../Ledger.ts"
 import * as Launch from "./launch.ts"
@@ -23,6 +27,13 @@ const files = [
 
 const nameOf = (file: string) => file.slice(file.lastIndexOf("/") + 1)
 
+/** A set's record of its files' sizes, beside them and never copied into a profile. */
+const sizesName = "sizes.json"
+const Sizes = Schema.fromJsonString(Schema.Record(Schema.String, Schema.Number))
+
+const sizeOf = (file: string) =>
+  Effect.flatMap(FileSystem.FileSystem, (fs) => fs.stat(file)).pipe(Effect.map((info) => Number(info.size)))
+
 const hash = (text: string) =>
   Effect.map(
     Effect.promise(() => crypto.subtle.digest("SHA-256", new TextEncoder().encode(text))),
@@ -32,7 +43,7 @@ const hash = (text: string) =>
 /** A launch's use of the cache directory. */
 export interface StartupCache {
   readonly directory: string
-  /** What the names of this executable's sets start with. */
+  /** What the names of this executable's sets start with, before the hash of their `compatibility.ini`. */
   readonly prefix: string
   /** The name of the set found for this executable; `undefined` when there was none. */
   readonly found: string | undefined
@@ -50,8 +61,27 @@ const removeFromProfile = (profile: string) =>
 const copy = Effect.fnUntraced(function*(set: string, profile: string) {
   const fs = yield* FileSystem.FileSystem
   yield* fs.makeDirectory(`${profile}/startupCache`, { recursive: true })
-  for (const file of files) yield* fs.copyFile(`${set}/${nameOf(file)}`, `${profile}/${file}`)
+  const sizes = yield* Schema.decodeEffect(Sizes)(yield* fs.readFileString(`${set}/${sizesName}`))
+  for (const file of files) {
+    yield* fs.copyFile(`${set}/${nameOf(file)}`, `${profile}/${file}`)
+    if ((yield* sizeOf(`${profile}/${file}`)) !== sizes[nameOf(file)]) {
+      return yield* Effect.fail(`${nameOf(file)} isn't the size it was saved with`)
+    }
+  }
   return yield* fs.readFileString(`${profile}/compatibility.ini`)
+})
+
+/** The first set of this executable in the directory: a directory with a set's whole name. */
+const find = Effect.fnUntraced(function*(directory: string, prefix: string) {
+  const fs = yield* FileSystem.FileSystem
+  // A directory that can't be listed has no set to use
+  const entries = yield* fs.readDirectory(directory).pipe(Effect.orElseSucceed(() => []))
+  for (const entry of entries) {
+    if (!entry.startsWith(prefix) || !/^[0-9a-f]{16}$/.test(entry.slice(prefix.length))) continue
+    const info = yield* Effect.option(fs.stat(`${directory}/${entry}`))
+    if (Option.isSome(info) && info.value.type === "Directory") return entry
+  }
+  return undefined
 })
 
 /**
@@ -74,9 +104,7 @@ export const prepare = Effect.fnUntraced(function*(directory: string, executable
     )
   )
   const prefix = `${yield* hash(executable)}-`
-  // A directory that can't be listed has no set to use
-  const entries = yield* fs.readDirectory(resolved).pipe(Effect.orElseSucceed(() => []))
-  const found = entries.find((entry) => entry.startsWith(prefix))
+  const found = yield* find(resolved, prefix)
   const copied = found === undefined ? undefined : yield* copy(`${resolved}/${found}`, profile).pipe(
     Effect.catch(() => Effect.as(removeFromProfile(profile), undefined))
   )
@@ -96,8 +124,8 @@ export const accepted = (cache: StartupCache, profile: string) =>
     )
 
 /**
- * Saves the set of a Firefox that quit by itself, then drops this executable's other sets. `rejected` names a set that
- * couldn't be used, which is moved out of the way first, since the new one may take its name.
+ * Saves the set of a Firefox that quit by itself. `rejected` names the set this launch was given and couldn't use, which
+ * is removed: it is moved out of the way first, since the new one may take its name. Every other set stays.
  */
 export const save = Effect.fnUntraced(function*(cache: StartupCache, profile: string, rejected: string | undefined) {
   const fs = yield* FileSystem.FileSystem
@@ -116,15 +144,17 @@ export const save = Effect.fnUntraced(function*(cache: StartupCache, profile: st
   yield* ledger.add({ _tag: "Directory", path: scratch })
   const made = `${scratch}/set`
   yield* fs.makeDirectory(made, { mode: 0o700 })
-  for (const file of files) yield* fs.copyFile(`${profile}/${file}`, `${made}/${nameOf(file)}`)
+  const sizes: Record<string, number> = {}
+  for (const file of files) {
+    yield* fs.copyFile(`${profile}/${file}`, `${made}/${nameOf(file)}`)
+    const size = yield* sizeOf(`${made}/${nameOf(file)}`)
+    if (size === 0) return yield* Effect.fail(`Firefox left ${nameOf(file)} empty`)
+    sizes[nameOf(file)] = size
+  }
+  yield* fs.writeFileString(`${made}/${sizesName}`, yield* Schema.encodeEffect(Sizes)(sizes))
   if (rejected !== undefined) yield* Effect.ignore(fs.rename(`${directory}/${rejected}`, `${scratch}/rejected`))
   yield* fs.rename(made, set).pipe(
     // Another launch saved this build's set first, which is whole
     Effect.catch((error) => Effect.flatMap(fs.exists(set), (there) => there ? Effect.void : Effect.fail(error)))
   )
-  for (const entry of yield* fs.readDirectory(directory)) {
-    if (entry.startsWith(prefix) && `${directory}/${entry}` !== set) {
-      yield* Effect.ignore(fs.remove(`${directory}/${entry}`, { recursive: true, force: true }))
-    }
-  }
 }, Effect.scoped)
