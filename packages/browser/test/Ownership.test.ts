@@ -678,6 +678,27 @@ describe("a closing page's cleanup", () => {
       yield* Deferred.succeed(reply, undefined)
     }).pipe(Effect.scoped))
 
+  it.effect("waits for a responsive sibling's own release after a context release stalls", () =>
+    Effect.gen(function*() {
+      const ownership = yield* withClock(Ownership.make())
+      const lifetime = yield* Scope.make()
+      const busy = yield* pageOf(true)
+      const sibling = { ...yield* pageOf(true), id: "page-2" as Target.NavigableId, contextEntry: busy.contextEntry }
+      ownership.removedWith(busy.contextEntry, lifetime, () => true)
+      const reply = yield* Deferred.make<void>()
+      const { command, sent } = commands()
+      yield* Scope.addFinalizer(lifetime, ownership.inPage(sibling, command("sibling", reply)))
+      yield* Scope.addFinalizer(lifetime, ownership.whileAnswering([busy, sibling], Effect.never, Effect.never))
+      const closing = yield* Scope.close(lifetime, Exit.void).pipe(Effect.forkChild({ startImmediately: true }))
+      yield* TestClock.adjust("2 seconds")
+      yield* settle
+      assert.deepStrictEqual(sent, ["sibling"])
+      const beforeReply = closing.pollUnsafe()
+      yield* Deferred.succeed(reply, undefined)
+      yield* Fiber.join(closing)
+      assert.isUndefined(beforeReply, "the next finalizer can run before the sibling answers")
+    }).pipe(Effect.scoped))
+
   it.effect("waits again once the first is answered", () =>
     Effect.gen(function*() {
       const ownership = yield* withClock(Ownership.make())
