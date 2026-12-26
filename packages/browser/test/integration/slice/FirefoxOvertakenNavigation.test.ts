@@ -18,16 +18,25 @@ const backend = Firefox.layer({ executablePath: firefox.executable }).pipe(
   Layer.provide(Layer.mergeAll(NodeServices.layer, NodeSocket.layerWebSocketConstructor))
 )
 
-/** A server whose `/slow-page` answers after half a second, and `/late` after 300 ms. */
+/**
+ * A server whose `/slow-page` answers after half a second. `/held` is answered only once the page fetches `/busy`, and
+ * `/asked` says whether `/held` has been requested.
+ */
 const server = Effect.acquireRelease(
   Effect.callback<{ readonly origin: string; readonly close: () => void }>((resume) => {
+    let held: (() => void) | undefined
     const server = http.createServer((request, response) => {
       const answer = (title: string) => {
         response.writeHead(200, { "content-type": "text/html", "cache-control": "no-store" })
         response.end(`<title>${title}</title>`)
       }
       if (request.url === "/slow-page") return void setTimeout(() => answer("Slow"), 500)
-      if (request.url === "/late") return void setTimeout(() => answer("Late"), 300)
+      if (request.url === "/held") return void (held = () => answer("Held"))
+      if (request.url === "/asked") return answer(held === undefined ? "no" : "yes")
+      if (request.url === "/busy") {
+        answer("Busy")
+        return void held?.()
+      }
       answer(request.url === "/arrived" ? "Arrived" : "Start")
     })
     server.listen(0, "127.0.0.1", () =>
@@ -38,6 +47,29 @@ const server = Effect.acquireRelease(
   }),
   (site) => Effect.sync(site.close)
 )
+
+/**
+ * Has the page act once the server has the request for `/held`, so it acts while that navigation is in flight: it
+ * stops the load, or keeps itself busy as the response arrives and then navigates. It polls, since Firefox would
+ * cancel a request left waiting as the navigation starts.
+ */
+const onceHeldIsRequested = (page: Page.Page, act: "stop" | "navigate while busy") =>
+  page.evaluateInMainWorld((act: string) => {
+    const run = () => {
+      if (act === "stop") return window.stop()
+      // Sent as the page turns busy, and answered along with `/held`
+      void fetch("/busy")
+      const until = Date.now() + 500
+      while (Date.now() < until);
+      location.href = "/slow-page"
+    }
+    const poll = (): void =>
+      void fetch("/asked").then((response) => response.text()).then(
+        (asked) => asked === "yes" ? run() : setTimeout(poll, 10),
+        () => setTimeout(poll, 10)
+      )
+    poll()
+  }, act)
 
 describe("Firefox navigation overtaken by the page's own", () => {
   layer(backend, { excludeTestServices: true, timeout: 60_000 })((it) => {
@@ -88,14 +120,8 @@ describe("Firefox navigation overtaken by the page's own", () => {
         const { origin } = yield* server
         const page = yield* Browser.newPage()
         yield* page.goto(`${origin}/`, { waitUntil: "load" })
-        yield* page.evaluateInMainWorld(() => {
-          setTimeout(() => {
-            const until = Date.now() + 500
-            while (Date.now() < until);
-            location.href = "/slow-page"
-          }, 150)
-        })
-        const error = yield* page.goto(`${origin}/late`).pipe(Effect.flip)
+        yield* onceHeldIsRequested(page, "navigate while busy")
+        const error = yield* page.goto(`${origin}/held`).pipe(Effect.flip)
         assert(Page.isPageError(error) && error.reason._tag === "NavigationSuperseded", String(error))
         yield* page.url.waitFor((url) => url === `${origin}/slow-page`)
       })))
@@ -106,10 +132,8 @@ describe("Firefox navigation overtaken by the page's own", () => {
         const { origin } = yield* server
         const page = yield* Browser.newPage()
         yield* page.goto(`${origin}/`, { waitUntil: "load" })
-        yield* page.evaluateInMainWorld(() => {
-          setTimeout(() => window.stop(), 150)
-        })
-        const error = yield* page.goto(`${origin}/late`).pipe(Effect.flip)
+        yield* onceHeldIsRequested(page, "stop")
+        const error = yield* page.goto(`${origin}/held`).pipe(Effect.flip)
         assert(Page.isPageError(error) && error.reason._tag === "NavigationFailed", String(error))
         assert.include(String(error), "NS_BINDING_ABORTED")
       })))

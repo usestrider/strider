@@ -7492,7 +7492,9 @@ describe("BidiAdapter state", () => {
   // cases hold A's and N's events in the order three runs sent them.
   const overtakenGoto = Effect.fnUntraced(function*(
     description = "A new navigation interrupted an unfinished navigation",
-    method: "browsingContext.navigate" | "browsingContext.reload" = "browsingContext.navigate"
+    method: "browsingContext.navigate" | "browsingContext.reload" = "browsingContext.navigate",
+    // Holds the page's answer to an evaluation until it succeeds
+    answer?: Deferred.Deferred<void>
   ) {
     const url = "http://example.test/arrived"
     const slow = "http://example.test/slow-page"
@@ -7500,6 +7502,13 @@ describe("BidiAdapter state", () => {
     const release = yield* Deferred.make<void>()
     let commands = 0
     const { facts, page, sent, state } = yield* withPage({
+      ...(answer && {
+        "script.evaluate": Effect.as(Deferred.await(answer), {
+          type: "success",
+          realm: "R",
+          result: { type: "number", value: 0 }
+        })
+      }),
       [method]: Effect.gen(function*() {
         // A second command succeeds, naming the navigation "S"
         if (++commands > 1) return { navigation: "S", url }
@@ -8129,8 +8138,8 @@ describe("BidiAdapter state", () => {
     }))
 
   // The goto's request aborted before Firefox has answered the command
-  const abortedBeforeReply = Effect.fnUntraced(function*() {
-    const t = yield* overtakenGoto("Error: NS_BINDING_ABORTED")
+  const abortedBeforeReply = Effect.fnUntraced(function*(answer?: Deferred.Deferred<void>) {
+    const t = yield* overtakenGoto("Error: NS_BINDING_ABORTED", undefined, answer)
     t.event("browsingContext.navigationStarted", t.info("N", at(903), t.slow))
     t.event("network.beforeRequestSent", t.request("N", "goto", at(904), t.url))
     t.event("network.fetchError", { ...t.request("N", "goto", at(906), t.url), errorText: "NS_BINDING_ABORTED" })
@@ -8140,15 +8149,18 @@ describe("BidiAdapter state", () => {
 
   it.effect("keeps an overtaken goto's abort on the navigation that starts after it", () =>
     Effect.gen(function*() {
-      const t = yield* abortedBeforeReply()
+      const answer = yield* Deferred.make<void>()
+      const t = yield* abortedBeforeReply(answer)
       const reserved = t.page.expected.list[0]!.id
       t.event("browsingContext.navigationStarted", t.info("M", at(908), t.url))
-      // With its request aborted, a later start at the same URL is another navigation, not this one restarted. It
-      // comes before the reply: once the command has failed, the page's answer ends a goto nothing has replaced
+      yield* t.reply
+      // With its request aborted, a later start at the same URL is another navigation, not this one restarted. The
+      // page's answer, held until it has started, would otherwise end a goto nothing has replaced
       t.event("browsingContext.navigationStarted", t.info("R", at(920), t.url))
       const later = t.state.navigations.get("R")!.id
       assert.notStrictEqual(later, reserved)
-      yield* t.reply
+      yield* Deferred.succeed(answer, undefined)
+      for (let turn = 0; turn < 10; turn++) yield* Effect.yieldNow
       assert.deepStrictEqual((yield* t.ends).map((fact) => fact.outcome), [{ _tag: "Superseded", by: later }])
     }))
 
