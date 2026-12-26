@@ -233,7 +233,7 @@ const releasing = (
         const state = owner.page.inputState
         const sent = events(state)
         forget(state)
-        return owner.runtime.model.adapter.dispatchInput(owner.page.id, sent).pipe(
+        const dispatched = owner.runtime.model.adapter.dispatchInput(owner.page.id, sent).pipe(
           Effect.catch((error) =>
             Effect.sync(() => {
               // A page that is gone took its input with it, and a release the browser already accepted before a
@@ -246,6 +246,9 @@ const releasing = (
           // A release is cleanup, which no operation's deadline ends
           Operation.detached
         )
+        // A closing page whose script holds the reply isn't waited for, which frees its input permit; a reply that
+        // comes later still settles what the page is owed
+        return Effect.asVoid(owner.runtime.model.inPage(owner.page, dispatched))
       }))
     ))
   })
