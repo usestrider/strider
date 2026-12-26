@@ -40,13 +40,13 @@ const makeGates = Effect.gen(function*() {
 
 type Gates = Effect.Success<typeof makeGates>
 
-const held = (gates: Gates): Layer.Layer<Browser.Browser> =>
+const held = (gates: Gates, timeline = ""): Layer.Layer<Browser.Browser> =>
   Layer.unwrap(Clock.clockWith((clock) =>
     Effect.sync(() =>
       Layer.provideMerge(
         BrowserImpl.layer((sink) =>
           Effect.map(
-            Fake.connect([], {
+            Fake.connect(Fake.parse(timeline), {
               info: new Browser.Info(Fake.info),
               capabilities: new Browser.CapabilitySet({
                 entries: Fake.capabilities.map((entry) =>
@@ -546,6 +546,41 @@ describe("A creation whose caller is interrupted", () => {
       const finished = closing.pollUnsafe()
       yield* Deferred.succeed(gates.page, undefined)
       yield* Fiber.join(closing)
+      assert.isDefined(finished, "the scope waits beyond 30 seconds on the browser clock")
+    }))
+
+  it.effect("waits a full budget on the browser clock when a popup is released first outside the layer", () =>
+    Effect.gen(function*() {
+      const gates = yield* makeGates
+      const services = yield* Layer.build(held(gates, "-popup"))
+      // The browser clock is ahead of the live clock of the fiber closing the scope.
+      yield* TestClock.adjust("1 day")
+      const scope = yield* Scope.make()
+      yield* Effect.gen(function*() {
+        const context = yield* defaultContext
+        yield* Deferred.succeed(gates.page, undefined)
+        yield* context.newPage.pipe(Scope.provide(scope))
+        gates.page = yield* Deferred.make<void>()
+        gates.asked = yield* Deferred.make<void>()
+        const fiber = yield* context.newPage.pipe(Scope.provide(scope), Effect.forkScoped)
+        yield* Deferred.await(gates.asked)
+        yield* Fiber.interrupt(fiber)
+        // The opener's popup arrives after the interruption, so its release runs first.
+        yield* TestClock.adjust("1 second")
+        yield* settle
+      }).pipe(Effect.provideContext(services))
+      const closing = yield* Scope.close(scope, Exit.void).pipe(Effect.forkScoped)
+      yield* settle
+      yield* TestClock.adjust(29999)
+      yield* settle
+      const early = closing.pollUnsafe()
+      yield* TestClock.adjust(1)
+      yield* settle
+      const finished = closing.pollUnsafe()
+      yield* Deferred.succeed(gates.page, undefined)
+      yield* Fiber.join(closing)
+      assert.strictEqual(gates.closed[1], gates.made[0], "the opener should close after its popup")
+      assert.isUndefined(early, "the scope stopped waiting too early")
       assert.isDefined(finished, "the scope waits beyond 30 seconds on the browser clock")
     }))
 
