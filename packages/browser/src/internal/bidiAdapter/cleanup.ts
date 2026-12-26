@@ -3,9 +3,7 @@ import * as Context from "effect/Context"
 import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
-import * as Fiber from "effect/Fiber"
 import * as Option from "effect/Option"
-import type * as Scope from "effect/Scope"
 import type * as MonotonicInstant from "../../MonotonicInstant.ts"
 import * as Protocol from "../../protocol/Protocol.ts"
 import * as Adapter from "../adapter.ts"
@@ -96,17 +94,3 @@ export const report = <A, E, R>(effect: Effect.Effect<A, E, R>, message: string)
       yield* Effect.logWarning(message, error)
     })
   }))
-
-/** Owns recovery on the connection while bounding only the caller's wait by its operation. */
-export const owned = Effect.fnUntraced(function*<A>(effect: Effect.Effect<A>, scope: Scope.Scope) {
-  const caller = yield* Operation.current
-  const confirm = yield* DeclarationCleanup.Confirm
-  const unconfirmed = yield* DeclarationCleanup.Unconfirmed
-  if (scope.state._tag === "Closed") return yield* effect
-  const fiber = yield* effect.pipe(Effect.interruptible, Effect.forkIn(scope))
-  const joined = Fiber.join(fiber)
-  if (confirm || Option.isNone(caller)) return yield* joined
-  return yield* caller.value.bound(joined.pipe(Effect.interruptible)).pipe(
-    Effect.catchTag("Timeout", () => Effect.sync(unconfirmed))
-  )
-})

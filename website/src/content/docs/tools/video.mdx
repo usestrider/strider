@@ -122,7 +122,10 @@ in the directory its `video` option names.
 - **On Chromium and WebKit, a recording closed before its first frame still shows the page.** A static page sends Chromium no frame, and
   closing a WebKit recording at once leaves its first capture under way, so the recording takes the page's picture
   as it closes, or lets that capture finish, within the same default budget. The file shows that picture from start
-  to stop. If the page closes first or no picture comes in time, `file` fails; a capture that fails keeps its error.
+  to stop. On Chromium, a screenshot is preferred to a frame that arrives while it is taken, which can show the page
+  before it painted and is used only if there is no screenshot. If the page closes before any picture, or none comes
+  in time, `file` fails; a capture that fails with no picture keeps its error, and a lost connection fails `file`
+  either way.
   Firefox writes its own file, so a recording it stops before its first frame fails `file` instead,
   and so does the recording of a popup that closes before its scope does, whose frames Firefox doesn't write.
 - **A resize is fitted, not followed.** The recording carries on through a resize, but the file keeps its size:
@@ -132,10 +135,11 @@ in the directory its `video` option names.
   reconfiguring capture, no resized image is recorded unless a later repaint supplies a new frame, while passive
   refreshes remain blocked.
 - **A slow writer slows the frames, not the page.** Chromium holds its next frame until the writer takes the last
-  one.
+  one. A frame that arrives during the screenshot of a closing recording is taken at once.
 - **The recording ends with its page.** Closing the scope, page, or context ends it; a writer then has the
   [default budget](/docs/deadlines) in force when the recording started, 30 seconds unless set, counted on the
   browser's clock from the recording's end, to finish, and a writer that fails or runs out of time fails `file`.
 
 Chromium and WebKit recordings show the first captured picture from time zero, while keeping each captured
-frame at its original time and repeating the final picture at recording stop.
+frame at its original time and repeating the final picture at recording stop. A first picture that arrives after
+the recording stopped is stamped no later than the stop time, even if it was captured later.

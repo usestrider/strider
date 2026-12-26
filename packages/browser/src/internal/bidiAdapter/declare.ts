@@ -334,7 +334,7 @@ const applyScriptsSwitch = Effect.fnUntraced(function*(
 
 /** Reconciles surviving resources after a close/removal failed, independently for each native target. */
 export const recoverViewport = (state: State, scope: Adapter.DeclarationScope) =>
-  Cleanup.owned(
+  DeclarationCleanup.owned(
     applyViewport(state, scope, (command, target) =>
       Cleanup.report(Cleanup.bounded(command), `BiDi viewport recovery could not restore ${JSON.stringify(target)}`))
       .pipe(Operation.detached, Effect.provideService(ProtocolClient.CommandDeadline, Option.none())),
@@ -346,7 +346,7 @@ export const recoverScripts = (state: State, scope: Adapter.DeclarationScope): E
   if (state.systemAccess._tag !== "Present") return Effect.void
   const chrome = state.systemAccess.chrome
   const off = (override: Adapter.Override | undefined) => override?._tag === "JavaScriptEnabled" && !override.enabled
-  return Cleanup.owned(
+  return DeclarationCleanup.owned(
     SystemAccess.serialized(
       state,
       Effect.gen(function*() {
@@ -752,7 +752,7 @@ export const declare = Effect.fnUntraced(
           Effect.provideService(DeclarationCleanup.Unconfirmed, unconfirmed),
           Effect.interruptible
         )
-        yield* Cleanup.owned(work, state.cleanupScope)
+        yield* DeclarationCleanup.owned(work, state.cleanupScope)
       })
     )
     const applying = Effect.gen(function*() {

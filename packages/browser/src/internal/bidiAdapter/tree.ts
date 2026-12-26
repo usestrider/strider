@@ -204,7 +204,8 @@ export const displaceRealm = (state: State, realm: RealmEntry): boolean => {
     document,
     origin: realm.origin,
     main,
-    workers
+    workers,
+    hadWorker: realm.hadWorker === true
   }
   for (const worker of workers) {
     worker.owner = undefined
@@ -222,7 +223,8 @@ export const displaceRealm = (state: State, realm: RealmEntry): boolean => {
  * Removes a realm; one still pending, created and destroyed before its document committed, is never reported. The
  * dedicated workers it started, and theirs, end first, for its reason: they can't outlive it, and Firefox can send no
  * `script.realmDestroyed` for one, as when a cross-site frame is removed, or its page goes to another site while the
- * worker's script loads. One sent later finds no realm.
+ * worker's script loads. One sent later finds no realm. A commit that replaces a window's document ends its workers
+ * sooner, without removing the window's realm (`replaceDocument`).
  */
 export const removeRealm = (state: State, realm: RealmEntry, reason: L1Target.CloseReason): void => {
   let removed = false
@@ -324,6 +326,12 @@ export const endNavigation = (
       if (state.navigations.get(bidi) === navigation) state.navigations.delete(bidi)
     }
   })
+  // One interrupted by this navigation was replaced by it, however it ended, unless the interrupted one took over
+  const interrupted = navigation.overlaps
+  if (
+    ended && interrupted?.interrupted?.by === navigation &&
+    !(outcome._tag === "Superseded" && outcome.by === interrupted.id)
+  ) endNavigation(state, interrupted, { _tag: "Superseded", by: navigation.id }, evidence)
   if (ended) reclaimPendingSandboxes(state, navigation.navigable)
 }
 
@@ -401,6 +409,47 @@ export const removeNavigable = (
 
 // ── Documents and navigations ─────────────────────────────────────────────────────────────────────────────
 
+/**
+ * Ends what can't outlive the document a commit replaces, before the commit is reported, and returns the realms of
+ * it that carry over to the next one. Firefox reports the end of an old window, its workers, and its frames after
+ * the commit, or not at all. Every realm that doesn't carry over loses its dedicated workers, and theirs, but stays
+ * until Firefox ends it, since its `pagehide` listeners can still log. Unless the main realm carries over, the
+ * document's child frames end too. When it does, as the initial `about:blank`'s can, nothing proves the document was
+ * replaced, so its frames wait for their own `browsingContext.contextDestroyed`.
+ */
+const replaceDocument = (
+  state: State,
+  navigable: NavigableEntry,
+  old: DocumentEntry,
+  eligible: (realm: RealmEntry) => boolean,
+  evidence: string
+): ReadonlyArray<RealmEntry> => {
+  const displacedMain = old.displacedMain || Array.from(old.displaced).some((displaced) => displaced.main)
+  // Pending realms eligible for this commit or a displaced main realm prove replacement: old realms may remain
+  // live until after commit. Without replacement evidence Firefox can reuse the initial about:blank's realms
+  // (probe 2).
+  const replacement = navigable.pendingRealms.some(eligible) || displacedMain
+  const carried: Array<RealmEntry> = []
+  for (const realm of old.realms) {
+    for (const id of realm.aliasIds) {
+      if (state.regainedIds.get(id) === realm) state.regainedIds.delete(id)
+    }
+    realm.aliasIds.clear()
+    if (!replacement && eligible(realm)) carried.push(realm)
+    else {
+      realm.replaced = true
+      for (const worker of Array.from(realm.workers)) removeRealm(state, worker, new L1Target.RealmDestroyed({}))
+    }
+  }
+  endDocumentDisplaced(state, old, new L1Target.RealmDestroyed({}))
+  if (!carried.some((realm) => realm.world._tag === "Main")) {
+    for (const child of Array.from(navigable.children)) {
+      removeNavigable(state, child, new L1Target.FrameDetached({}), evidence)
+    }
+  }
+  return carried
+}
+
 export const commit = (
   state: State,
   navigable: NavigableEntry,
@@ -414,6 +463,9 @@ export const commit = (
   navigable.restorationAmbiguous = false
   navigable.navigationAmbiguous = false
   const old = navigable.document
+  const eligible = (realm: RealmEntry) =>
+    !realm.ended && (origin === "null" || realm.origin === "null" || realm.origin === origin)
+  const carried = old === undefined ? [] : replaceDocument(state, navigable, old, eligible, evidence)
   const document: DocumentEntry = {
     id: state.ids.document(),
     navigable,
@@ -442,25 +494,12 @@ export const commit = (
     replaced: Option.fromUndefinedOr(old?.id),
     evidence
   })
-  const eligible = (realm: RealmEntry) =>
-    !realm.ended && (origin === "null" || realm.origin === "null" || realm.origin === origin)
   if (old !== undefined) {
     old.emittedLogs.console.clear()
     old.emittedLogs.javascript.clear()
     state.documents.delete(old.id)
     navigable.past.set(old.url, old.id)
-    const displacedMain = old.displacedMain || Array.from(old.displaced).some((displaced) => displaced.main)
-    endDocumentDisplaced(state, old, new L1Target.RealmDestroyed({}))
-    // Pending realms eligible for this commit or a displaced main realm prove replacement: old realms may remain
-    // live until after commit. Without replacement evidence Firefox can reuse the initial about:blank's realms
-    // (probe 2).
-    const replacement = navigable.pendingRealms.some(eligible) || displacedMain
-    for (const realm of old.realms) {
-      for (const id of realm.aliasIds) {
-        if (state.regainedIds.get(id) === realm) state.regainedIds.delete(id)
-      }
-      realm.aliasIds.clear()
-      if (realm.ended || replacement || !eligible(realm)) continue
+    for (const realm of carried) {
       document.realms.add(realm)
       if (realm.world._tag === "Main") document.hadMainRealm = true
       state.buffer.emit({ _tag: "RealmDocumentAdded", realm: realm.id, document: document.id })
@@ -612,6 +651,7 @@ export const regainWindow = (state: State, navigable: NavigableEntry): boolean =
       main.workers.add(worker)
     }
     old.workers.clear()
+    if (old.hadWorker) main.hadWorker = true
     if (old !== main) old.regainedBy = main
     removeRealm(state, old, new L1Target.RealmDestroyed({}))
     for (const alias of aliases) recordAlias(alias)
@@ -628,6 +668,7 @@ export const regainWindow = (state: State, navigable: NavigableEntry): boolean =
       main.workers.add(worker)
     }
     displaced.workers.clear()
+    if (displaced.hadWorker) main.hadWorker = true
     for (const bidi of displaced.bidis) recordAlias(bidi)
     for (const id of displaced.ids) recordRegainedId(id)
   }
@@ -736,15 +777,27 @@ export const startNavigation = (
     // Another navigation of the page ends a reload's hold on the cache, which the reload's own keeps
     releaseCacheHold(state, navigable, (hold) => hold.navigation !== navigation.id)
     // A navigable has one cross-document navigation at a time: a new one replaces the one in flight
-    for (const pending of Array.from(navigable.navigations.values())) {
-      if (!pending.sameDocument) {
-        endNavigation(
-          state,
-          pending,
-          { _tag: "Superseded", by: navigation.id },
-          "bidi:browsingContext.navigationStarted"
-        )
+    for (const pending of new Set(navigable.navigations.values())) {
+      if (pending.sameDocument || pending.ended) continue
+      const held = pending.interrupted
+      if (held !== undefined) {
+        pending.overlaps = navigation
+        navigation.overlaps = pending
+        // Firefox may still restart an interrupted one whose document request it sent, unless a command replaced it
+        if (
+          held.by === undefined && (expected === null || expected === undefined) &&
+          pending.documentHop !== undefined && !pending.documentAborted
+        ) {
+          held.by = navigation
+          continue
+        }
       }
+      endNavigation(
+        state,
+        pending,
+        { _tag: "Superseded", by: held?.by?.id ?? navigation.id },
+        "bidi:browsingContext.navigationStarted"
+      )
     }
   }
   if (!sameDocument) navigable.crossDocumentStarts++

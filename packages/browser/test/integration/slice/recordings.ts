@@ -349,7 +349,7 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
       it.effect("associates an observed request with its response before and after arrival", () =>
         Effect.scoped(Effect.gen(function*() {
           const { origin } = yield* site
-          const page = yield* Browser.newPage()
+          const page = yield* SharedContext.newPage
           yield* page.goto(`${origin}/hello`)
           const release = yield* Deferred.make<void>()
           yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined))

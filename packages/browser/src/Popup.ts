@@ -6,6 +6,11 @@
  * before it loads, so a handler or route registered on it at once is in place for its first document. `next`,
  * `history`, and the context's `pages` give the same `Page` for it.
  *
+ * With a `url` filter, the popup is instead given once its first navigation has started. Pass one before calling
+ * `goto` on a popup that loads a page of its own: on Firefox, a `goto` sent before that load starts can fail. The
+ * popup's first request may then already be sent, so put a route or handler meant for its first document on the
+ * context, before the action that opens the popup. A popup that never navigates matches no `url`.
+ *
  * A popup's initial `about:blank` document can already be `interactive` or `complete` before the requested URL
  * commits. To wait for the destination document to be ready, match both its URL and readiness in
  * `popup.status.waitFor`. To wait for the URL alone, use `popup.url.waitFor`. To capture the navigation at commit,
@@ -39,7 +44,10 @@ import type * as Url from "./Url.ts"
 export interface Filter {
   /**
    * Match popups whose first URL matches this pattern: the URL of the popup's first navigation, which every
-   * browser reports after the popup appears. A popup that never navigates matches no pattern.
+   * browser reports after the popup appears. A matching popup is given once that navigation has started, not as
+   * soon as it appears, so its first request may already be sent: put a route or handler meant for its first
+   * document on the context, before the action that opens the popup. A popup that never navigates matches no
+   * pattern.
    *
    * @default any URL
    */
@@ -54,6 +62,12 @@ export interface Filter {
  *
  * On a backend without the `popups.opener` capability, such as WebKit, it fails at once with `SubscriptionError`,
  * reason `Unsupported`.
+ *
+ * On Firefox, a `goto` sent before a popup's first load starts can be dropped for that load and fail with
+ * `NavigationSuperseded`. Pass `url` before navigating a popup that loads a page of its own. The wait then gives
+ * the popup once that load has started, so its first request may already be sent: put a route or handler meant
+ * for its first document on the context, before the action that opens the popup. A popup that never navigates
+ * matches no `url`.
  *
  * **Example** (A popup with a dialog inside it)
  *

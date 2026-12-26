@@ -1794,6 +1794,276 @@ describe("BidiAdapter state", () => {
       }))
   }
 
+  // Firefox reports the next document's commit before the replaced window's `script.realmDestroyed`
+  const nextPage = "http://next.example/"
+
+  /** Commits `nextPage` with a realm of its own, pending until the commit, and no word yet of the old window's end. */
+  const commitNextPage = (handlers: Kit.Handlers<State.Event>, state: State.State, context: string) => {
+    const navigation = { context, navigation: "next", url: nextPage, timestamp: 2 }
+    handlers.apply("browsingContext.navigationStarted", navigation, { state })
+    handlers.apply("script.realmCreated", {
+      realm: "next-window",
+      context,
+      type: "window",
+      origin: "http://next.example"
+    }, { state })
+    handlers.apply("browsingContext.navigationCommitted", navigation, { state })
+  }
+
+  /** A download, after which Firefox reports the same window under the realm id `same-window`. */
+  const downloadInWindow = (handlers: Kit.Handlers<State.Event>, state: State.State, context: string) => {
+    const download = { context, navigation: "download", url: "http://127.0.0.1/download", timestamp: 1 }
+    handlers.apply("browsingContext.navigationStarted", download, { state })
+    handlers.apply("browsingContext.downloadWillBegin", {
+      ...download,
+      download: "D1",
+      suggestedFilename: "file.txt"
+    }, { state })
+    handlers.apply("script.realmCreated", { realm: "same-window", context, type: "window", origin: "null" }, { state })
+  }
+
+  /** The workers the facts leave on a page. */
+  const listedWorkers = (facts: ReadonlyArray<Adapter.Fact>, page: Target.NavigableId) => {
+    const listed = new Set<Target.RealmId>()
+    for (const fact of facts) {
+      if (fact._tag === "RealmAdded" && fact.kind._tag === "Worker") {
+        if (Option.getOrUndefined(fact.kind.page) === page) listed.add(fact.realm)
+      } else if (fact._tag === "RealmRemoved") listed.delete(fact.realm)
+    }
+    return [...listed]
+  }
+
+  const nextPageHandlers = () =>
+    Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+
+  for (const window of ["as first announced", "under a new realm id after a download"] as const) {
+    it.effect(`ends a replaced window's dedicated workers before the commit, the window ${window}`, () =>
+      Effect.gen(function*() {
+        const { facts, page, realm, state } = yield* withPage()
+        const handlers = nextPageHandlers()
+        startWorker(handlers, state, "outer", realm.bidi)
+        startWorker(handlers, state, "nested", "outer")
+        if (window === "under a new realm id after a download") {
+          downloadInWindow(handlers, state, page.bidi)
+          // Firefox still names the window's first realm id as the owner
+          startWorker(handlers, state, "second", realm.bidi)
+        }
+        const workers = [...state.workerPages.keys()]
+        commitNextPage(handlers, state, page.bidi)
+        yield* state.buffer.flush
+        const committed = facts.findIndex((fact) => fact._tag === "DocumentCommitted" && fact.url === nextPage)
+        assert.isAtLeast(committed, 0)
+        const removed = facts.slice(0, committed).flatMap((fact) => fact._tag === "RealmRemoved" ? [fact.realm] : [])
+        assert.deepStrictEqual(
+          workers.map((worker) => [worker.bidi, removed.includes(worker.id)]),
+          workers.map((worker) => [worker.bidi, true])
+        )
+        assert.isEmpty(listedWorkers(facts, page.id))
+      }))
+  }
+
+  for (const owner of ["own realm id", "earlier realm id"] as const) {
+    it.effect(`lists no worker announced after the commit that names a replaced window by its ${owner}`, () =>
+      Effect.gen(function*() {
+        const { facts, page, realm, state } = yield* withPage()
+        const handlers = nextPageHandlers()
+        if (owner === "earlier realm id") downloadInWindow(handlers, state, page.bidi)
+        commitNextPage(handlers, state, page.bidi)
+        startWorker(handlers, state, "late", realm.bidi)
+        yield* state.buffer.flush
+        assert.isEmpty(listedWorkers(facts, page.id))
+      }))
+  }
+
+  it.effect("keeps the worker of an initial about:blank whose realms the commit reuses", () =>
+    Effect.gen(function*() {
+      const { facts, page, realm, state } = yield* withPage()
+      const handlers = nextPageHandlers()
+      startWorker(handlers, state, "worker", realm.bidi)
+      const worker = state.realms.get("worker")!
+      const navigation = { context: page.bidi, navigation: "next", url: nextPage, timestamp: 2 }
+      handlers.apply("browsingContext.navigationStarted", navigation, { state })
+      handlers.apply("browsingContext.navigationCommitted", navigation, { state })
+      yield* state.buffer.flush
+      assert.isTrue(page.document!.realms.has(realm))
+      assert.deepStrictEqual(listedWorkers(facts, page.id), [worker.id])
+    }))
+
+  it.effect("keeps a worker of the next document's pending realm through its commit", () =>
+    Effect.gen(function*() {
+      const { facts, page, state } = yield* withPage()
+      const handlers = nextPageHandlers()
+      const navigation = { context: page.bidi, navigation: "next", url: nextPage, timestamp: 2 }
+      handlers.apply("browsingContext.navigationStarted", navigation, { state })
+      handlers.apply("script.realmCreated", {
+        realm: "next-window",
+        context: page.bidi,
+        type: "window",
+        origin: "http://next.example"
+      }, { state })
+      startWorker(handlers, state, "worker", "next-window")
+      const worker = state.realms.get("worker")!
+      handlers.apply("browsingContext.navigationCommitted", navigation, { state })
+      yield* state.buffer.flush
+      assert.isFalse(worker.ended)
+      assert.deepStrictEqual(listedWorkers(facts, page.id), [worker.id])
+    }))
+
+  for (const withWorker of [true, false]) {
+    const having = withWorker ? "had a dedicated worker" : "had no worker"
+    it.effect(`reports a replaced window's late console message when it ${having}`, () =>
+      Effect.gen(function*() {
+        const { facts, page, realm, state } = yield* withPage()
+        const handlers = nextPageHandlers()
+        if (withWorker) startWorker(handlers, state, "worker", realm.bidi)
+        commitNextPage(handlers, state, page.bidi)
+        handlers.apply("log.entryAdded", {
+          type: "console",
+          level: "info",
+          method: "log",
+          args: [{ type: "string", value: "late" }],
+          text: "late",
+          timestamp: 3,
+          source: { realm: realm.bidi, context: page.bidi }
+        }, { state })
+        yield* state.buffer.flush
+        assert.deepStrictEqual(
+          facts.flatMap((fact) =>
+            fact._tag === "ConsoleMessage" ? [{ text: fact.message.text, frame: fact.message.frame }] : []
+          ),
+          // A worker's messages come under its owner's realm, so that window's can't name a frame
+          [{ text: "late", frame: withWorker ? Option.none() : Option.some(page.id) }]
+        )
+      }))
+  }
+
+  it.effect("names no frame for a replaced window's console message when its worker was announced late", () =>
+    Effect.gen(function*() {
+      const { facts, page, realm, state } = yield* withPage()
+      const handlers = nextPageHandlers()
+      commitNextPage(handlers, state, page.bidi)
+      startWorker(handlers, state, "late", realm.bidi)
+      handlers.apply("log.entryAdded", {
+        type: "console",
+        level: "info",
+        method: "log",
+        args: [{ type: "string", value: "late" }],
+        text: "late",
+        timestamp: 3,
+        source: { realm: realm.bidi, context: page.bidi }
+      }, { state })
+      yield* state.buffer.flush
+      assert.deepStrictEqual(
+        facts.flatMap((fact) =>
+          fact._tag === "ConsoleMessage" ? [{ text: fact.message.text, frame: fact.message.frame }] : []
+        ),
+        [{ text: "late", frame: Option.none() }]
+      )
+    }))
+
+  /** An iframe under `parent`, with a window realm and a dedicated worker of its own, `<context>-worker`. */
+  const addFrame = (handlers: Kit.Handlers<State.Event>, state: State.State, context: string, parent: string) => {
+    handlers.apply("browsingContext.contextCreated", {
+      context,
+      parent,
+      userContext: "default",
+      originalOpener: null,
+      clientWindow: "window",
+      url: "about:blank",
+      children: null
+    }, { state })
+    handlers.apply("script.realmCreated", { realm: `${context}-window`, context, type: "window", origin: "null" }, {
+      state
+    })
+    startWorker(handlers, state, `${context}-worker`, `${context}-window`)
+    return { navigable: state.navigables.get(context)!, worker: state.realms.get(`${context}-worker`)! }
+  }
+
+  const destroyFrame = (handlers: Kit.Handlers<State.Event>, state: State.State, context: string, parent: string) =>
+    handlers.apply("browsingContext.contextDestroyed", {
+      context,
+      parent,
+      userContext: "default",
+      originalOpener: null,
+      clientWindow: "window",
+      url: "about:blank",
+      children: null
+    }, { state })
+
+  /** The navigables and workers removed before the fact at `end`. */
+  const removedBefore = (facts: ReadonlyArray<Adapter.Fact>, end: number) => ({
+    navigables: facts.slice(0, end).flatMap((fact) => fact._tag === "NavigableRemoved" ? [fact.navigable] : []),
+    realms: facts.slice(0, end).flatMap((fact) => fact._tag === "RealmRemoved" ? [fact.realm] : [])
+  })
+
+  const committedNextPage = (facts: ReadonlyArray<Adapter.Fact>) => {
+    const committed = facts.findIndex((fact) => fact._tag === "DocumentCommitted" && fact.url === nextPage)
+    assert.isAtLeast(committed, 0)
+    return committed
+  }
+
+  it.effect("ends a replaced page's iframes, nested ones, and their workers before the commit", () =>
+    Effect.gen(function*() {
+      const { facts, page, state } = yield* withPage()
+      const handlers = nextPageHandlers()
+      const child = addFrame(handlers, state, "F1", page.bidi)
+      const nested = addFrame(handlers, state, "F2", "F1")
+      // No `contextDestroyed` yet for either
+      commitNextPage(handlers, state, page.bidi)
+      yield* state.buffer.flush
+      const removed = removedBefore(facts, committedNextPage(facts))
+      assert.sameMembers(removed.navigables, [child.navigable.id, nested.navigable.id])
+      assert.includeMembers(removed.realms, [child.worker.id, nested.worker.id])
+      assert.isEmpty(listedWorkers(facts, page.id))
+    }))
+
+  it.effect("ends the iframes of a replaced iframe document, and both documents' workers, before its commit", () =>
+    Effect.gen(function*() {
+      const { facts, page, state } = yield* withPage()
+      const handlers = nextPageHandlers()
+      const child = addFrame(handlers, state, "F1", page.bidi)
+      const nested = addFrame(handlers, state, "F2", "F1")
+      commitNextPage(handlers, state, "F1")
+      yield* state.buffer.flush
+      const removed = removedBefore(facts, committedNextPage(facts))
+      assert.sameMembers(removed.navigables, [nested.navigable.id])
+      assert.includeMembers(removed.realms, [child.worker.id, nested.worker.id])
+      assert.isEmpty(listedWorkers(facts, page.id))
+    }))
+
+  it.effect("removes a replaced page's iframes once when their contextDestroyed comes after the commit", () =>
+    Effect.gen(function*() {
+      const { facts, page, state } = yield* withPage()
+      const handlers = nextPageHandlers()
+      const child = addFrame(handlers, state, "F1", page.bidi)
+      const nested = addFrame(handlers, state, "F2", "F1")
+      commitNextPage(handlers, state, page.bidi)
+      destroyFrame(handlers, state, "F2", "F1")
+      destroyFrame(handlers, state, "F1", page.bidi)
+      yield* state.buffer.flush
+      const removed = removedBefore(facts, facts.length)
+      assert.sameMembers(removed.navigables, [child.navigable.id, nested.navigable.id])
+      assert.sameMembers(
+        removed.realms.filter((realm) => realm === child.worker.id || realm === nested.worker.id),
+        [child.worker.id, nested.worker.id]
+      )
+    }))
+
+  it.effect("keeps the iframe of an initial about:blank whose realms the commit reuses", () =>
+    Effect.gen(function*() {
+      const { facts, page, state } = yield* withPage()
+      const handlers = nextPageHandlers()
+      const child = addFrame(handlers, state, "F1", page.bidi)
+      const navigation = { context: page.bidi, navigation: "next", url: nextPage, timestamp: 2 }
+      handlers.apply("browsingContext.navigationStarted", navigation, { state })
+      handlers.apply("browsingContext.navigationCommitted", navigation, { state })
+      yield* state.buffer.flush
+      committedNextPage(facts)
+      assert.isEmpty(removedBefore(facts, facts.length).navigables)
+      assert.strictEqual(state.navigables.get("F1"), child.navigable)
+      assert.deepStrictEqual(listedWorkers(facts, page.id), [child.worker.id])
+    }))
+
   it.effect("ends a dedicated worker whose owner ends before its document commits", () =>
     Effect.gen(function*() {
       const { facts, page, realm, state } = yield* withPage()
@@ -2065,6 +2335,52 @@ describe("BidiAdapter state", () => {
         event("script.realmDestroyed", { realm: "same-window" })
         assert.isTrue(late.ended)
         assert.isTrue(nested.ended)
+      }))
+  }
+
+  for (const ends of [false, true]) {
+    const ended = ends ? " and ended before recovery" : ""
+    it.effect(`names no frame on a replaced window's late log when its first worker started during displacement${ended}`, () =>
+      Effect.gen(function*() {
+        const { facts, page, realm, state } = yield* withPage({}, noSuchFrameCall)
+        const handlers = nextPageHandlers()
+        const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+        const download = { context: page.bidi, navigation: "download", url: "http://example.test/file", timestamp: 1 }
+        event("browsingContext.navigationStarted", download)
+        event("browsingContext.downloadWillBegin", { ...download, download: "D1", suggestedFilename: "file.txt" })
+        event("browsingContext.navigationStarted", {
+          context: page.bidi,
+          navigation: "second",
+          url: "http://example.test/204",
+          timestamp: 2
+        })
+        event("script.realmCreated", { realm: "same-window", context: page.bidi, type: "window", origin: "null" })
+        yield* rejectCall(state, realm.id)
+        startWorker(handlers, state, "worker", realm.bidi)
+        const worker = state.realms.get("worker")!
+        if (ends) event("script.realmDestroyed", { realm: "worker" })
+        Tree.endNavigation(state, state.navigations.get("second")!, {
+          _tag: "NoContent",
+          status: 204,
+          response: Option.none()
+        }, "bidi:network.fetchError")
+        if (!ends) assert.strictEqual(worker.owner?.bidi, "same-window")
+        commitNextPage(handlers, state, page.bidi)
+        event("log.entryAdded", {
+          type: "console",
+          level: "info",
+          method: "log",
+          args: [{ type: "string", value: "late" }],
+          text: "late",
+          timestamp: 3,
+          source: { realm: "same-window", context: page.bidi }
+        })
+        yield* state.buffer.flush
+        assert.isTrue(worker.ended)
+        assert.deepStrictEqual(
+          facts.filter((fact) => fact._tag === "ConsoleMessage").map((fact) => fact.message.frame),
+          [Option.none()]
+        )
       }))
   }
 
@@ -7169,6 +7485,358 @@ describe("BidiAdapter state", () => {
       assert.strictEqual(page.document!.url, url)
       assert.isEmpty(page.expected.list)
       assert.isEmpty(page.commandNavigations)
+    }))
+
+  // Firefox 158 over BiDi: a goto sent to a popup before the popup's own first load has started. Firefox starts
+  // the goto's navigation (A), fails it, starts the first load (N), and answers the command with an error. These
+  // cases hold A's and N's events in the order three runs sent them.
+  const overtakenGoto = Effect.fnUntraced(function*() {
+    const url = "http://example.test/arrived"
+    const slow = "http://example.test/slow-page"
+    const entered = yield* Deferred.make<void>()
+    const release = yield* Deferred.make<void>()
+    const { facts, page, state } = yield* withPage({
+      "browsingContext.navigate": Effect.gen(function*() {
+        yield* Deferred.succeed(entered, undefined)
+        yield* Deferred.await(release)
+        return yield* Effect.fail(
+          new Protocol.ProtocolError({
+            reason: new Protocol.Rejected({
+              method: "browsingContext.navigate",
+              reason: "Unrecognized",
+              code: "unknown error",
+              description: "A new navigation interrupted an unfinished navigation"
+            })
+          })
+        )
+      })
+    })
+    const handlers = Contexts.register(Network.register(Navigation.register(Kit.handlers<State.Event>())))
+    const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+    const info = (navigation: string, timestamp: number, eventUrl: string) => ({
+      context: "C1",
+      navigation,
+      url: eventUrl,
+      timestamp
+    })
+    const request = (navigation: string, id: string, timestamp: number, eventUrl: string) => ({
+      ...info(navigation, timestamp, eventUrl),
+      redirectCount: 0,
+      isBlocked: false,
+      request: { request: id, url: eventUrl, method: "GET", headers: [], destination: "document", bodySize: 0 }
+    })
+    const response = { url, status: 200, statusText: "OK", protocol: "HTTP/1.1", headers: [], fromCache: false }
+    const running = yield* Effect.forkChild(
+      Navigation.navigate(state, page.id, url, { referrer: Option.none(), referrerPolicy: Option.none() })
+    )
+    yield* Deferred.await(entered)
+    const reserved = page.expected.list.at(-1)!.id
+    const reply = Effect.gen(function*() {
+      yield* Deferred.succeed(release, undefined)
+      assert.strictEqual(yield* Fiber.join(running), reserved)
+    })
+    const ends = Effect.gen(function*() {
+      yield* state.buffer.flush
+      return facts.filter((fact) => fact._tag === "NavigationEnded").filter((fact) => fact.navigation === reserved)
+    })
+    return { url, slow, event, facts, info, request, response, reply, ends, page, state }
+  })
+
+  for (
+    const { day, slowRequest } of [
+      { day: 22, slowRequest: "before" },
+      { day: 25, slowRequest: "after" }
+    ] as const
+  ) {
+    it.effect(`commits a goto Firefox restarts after failing it, the first load's request ${slowRequest} the restart`, () =>
+      Effect.gen(function*() {
+        const { ends, event, info, page, reply, request, response, slow, state, url } = yield* overtakenGoto()
+        const at = day === 22
+          ? (millis: number) => 1797952075000 + millis
+          : (millis: number) => 1798212590000 + millis
+        const t = day === 22
+          ? { a: 921, aFailed: 923, n: 928, nFailed: 929, m: 929, aborted: 931, response: 931, completed: 934 }
+          : { a: 424, aFailed: 427, n: 436, nFailed: 434, m: 434, aborted: 436, response: 445, completed: 450 }
+        const [committed, contentLoaded, loaded] = day === 22 ? [939, 936, 937] : [455, 452, 453]
+        const started = day === 22 ? 923 : 427
+        event("browsingContext.navigationStarted", info("A", at(t.a), url))
+        event("network.beforeRequestSent", request("A", "goto", at(t.a), url))
+        event("browsingContext.navigationFailed", info("A", at(t.aFailed), url))
+        event("browsingContext.navigationStarted", info("N", at(started), slow))
+        yield* reply
+        if (slowRequest === "before") {
+          event("network.beforeRequestSent", request("N", "slow", at(t.n), slow))
+          event("browsingContext.navigationFailed", info("N", at(t.nFailed), slow))
+          event("browsingContext.navigationStarted", info("M", at(t.m), url))
+          event("network.fetchError", { ...request("N", "slow", at(t.aborted), slow), errorText: "NS_BINDING_ABORTED" })
+        } else {
+          // Firefox labels the first load's request with the restart's identity
+          event("browsingContext.navigationFailed", info("N", at(t.nFailed), slow))
+          event("browsingContext.navigationStarted", info("M", at(t.m), url))
+          event("network.beforeRequestSent", request("M", "slow", at(t.n), slow))
+          event("network.fetchError", { ...request("M", "slow", at(t.aborted), slow), errorText: "NS_BINDING_ABORTED" })
+        }
+        event("network.responseStarted", { ...request("A", "goto", at(t.response), url), response })
+        event("network.responseCompleted", { ...request("A", "goto", at(t.completed), url), response })
+        event("browsingContext.navigationCommitted", info("M", at(committed!), url))
+        event("browsingContext.domContentLoaded", info("M", at(contentLoaded!), url))
+        event("browsingContext.load", info("M", at(loaded!), url))
+        const ended = yield* ends
+        assert.deepStrictEqual(ended.map((fact) => fact.outcome), [{
+          _tag: "Committed",
+          document: page.document!.id,
+          response: Option.some(state.requests.get("goto")!.hop)
+        }])
+        assert.strictEqual(page.document!.url, url)
+        assert.isEmpty(page.expected.list)
+        assert.isEmpty(page.commandNavigations)
+      }))
+  }
+
+  it.effect("supersedes a goto Firefox fails and drops for the load that started after it", () =>
+    Effect.gen(function*() {
+      const { ends, event, info, reply, request, slow, state, url } = yield* overtakenGoto()
+      event("browsingContext.navigationStarted", info("A", 1796508684777, url))
+      event("network.beforeRequestSent", request("A", "goto", 1796508684777, url))
+      event("browsingContext.navigationFailed", info("A", 1796508684781, url))
+      event("browsingContext.navigationStarted", info("N", 1796508684781, slow))
+      const first = state.navigations.get("N")!.id
+      yield* reply
+      event("network.fetchError", { ...request("A", "goto", 1796508684785, url), errorText: "NS_BINDING_ABORTED" })
+      event("network.beforeRequestSent", request("N", "slow", 1796508684786, slow))
+      const ended = yield* ends
+      assert.deepStrictEqual(ended.map((fact) => fact.outcome), [{ _tag: "Superseded", by: first }])
+    }))
+
+  it.effect("fails a goto Firefox fails with no start after it, once the page has answered", () =>
+    Effect.gen(function*() {
+      const { ends, event, info, reply, request, url } = yield* overtakenGoto()
+      event("browsingContext.navigationStarted", info("A", 100, url))
+      event("network.beforeRequestSent", request("A", "goto", 100, url))
+      event("browsingContext.navigationFailed", info("A", 110, url))
+      yield* reply
+      let ended = yield* ends
+      while (ended.length === 0) {
+        yield* Effect.yieldNow
+        ended = yield* ends
+      }
+      assert.deepStrictEqual(ended.map((fact) => fact.outcome), [
+        { _tag: "Failed", error: "navigation failed", errorDocument: Option.none() }
+      ])
+    }))
+
+  for (
+    const { how, method } of [
+      { how: "commits", method: "browsingContext.navigationCommitted" },
+      { how: "fails for its own cause", method: "network.fetchError" }
+    ] as const
+  ) {
+    it.effect(`supersedes a held goto when the load that started after it ${how}`, () =>
+      Effect.gen(function*() {
+        const { ends, event, info, reply, request, slow, state, url } = yield* overtakenGoto()
+        event("browsingContext.navigationStarted", info("A", 100, url))
+        event("network.beforeRequestSent", request("A", "goto", 100, url))
+        event("browsingContext.navigationFailed", info("A", 110, url))
+        event("browsingContext.navigationStarted", info("N", 110, slow))
+        const first = state.navigations.get("N")!.id
+        event("network.beforeRequestSent", request("N", "slow", 111, slow))
+        yield* reply
+        assert.isEmpty(yield* ends)
+        event(
+          method,
+          method === "network.fetchError"
+            ? { ...request("N", "slow", 112, slow), errorText: "NS_ERROR_CONNECTION_REFUSED" }
+            : info("N", 112, slow)
+        )
+        // A failed request's navigation ends at its command's reply or here, with none
+        const ended = yield* ends
+        assert.deepStrictEqual(ended.map((fact) => fact.outcome), [{ _tag: "Superseded", by: first }])
+      }))
+  }
+
+  it.effect("keeps each request of a goto Firefox drops before sending it, whichever identity labels it", () =>
+    Effect.gen(function*() {
+      const { ends, event, facts, info, page, reply, request, response, slow, state, url } = yield* overtakenGoto()
+      event("browsingContext.navigationStarted", info("A", 100, url))
+      yield* reply
+      event("browsingContext.navigationFailed", info("A", 101, url))
+      event("browsingContext.navigationStarted", info("N", 101, slow))
+      const first = state.navigations.get("N")!.id
+      event("network.beforeRequestSent", request("N", "slow", 102, slow))
+      event("network.beforeRequestSent", request("N", "goto", 102, url))
+      event("network.fetchError", { ...request("N", "goto", 103, url), errorText: "NS_BINDING_ABORTED" })
+      event("network.responseStarted", {
+        ...request("N", "slow", 104, slow),
+        response: { ...response, url: slow }
+      })
+      event("browsingContext.navigationCommitted", info("N", 105, slow))
+      const ended = yield* ends
+      assert.deepStrictEqual(ended.map((fact) => fact.outcome), [{ _tag: "Superseded", by: first }])
+      const committed = facts.find((fact) => fact._tag === "NavigationEnded" && fact.navigation === first)
+      assert(committed?._tag === "NavigationEnded" && committed.outcome._tag === "Committed")
+      assert.deepStrictEqual(committed.outcome.response, Option.some(state.requests.get("slow")!.hop))
+      assert.strictEqual(page.document!.url, slow)
+    }))
+
+  // Firefox 158 on Linux, location.href = "/slow-page" followed by a timer setting it to "/arrived" 5 ms later.
+  // The slow request's abort arrives before the pair of navigation events stamped in the same millisecond.
+  it.effect("supersedes a page navigation whose request Firefox aborted before navigationFailed", () =>
+    Effect.gen(function*() {
+      const { facts, state } = yield* withPage()
+      const handlers = Contexts.register(Network.register(Navigation.register(Kit.handlers<State.Event>())))
+      const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+      const first = { context: "C1", navigation: "A", url: "http://example.test/slow-page" }
+      const second = { context: "C1", navigation: "N", url: "http://example.test/arrived" }
+      const request = (url: string) => ({
+        redirectCount: 0,
+        isBlocked: false,
+        request: { request: url, url, method: "GET", headers: [], destination: "document", bodySize: 0 }
+      })
+      event("browsingContext.navigationStarted", { ...first, timestamp: 1798222293327 })
+      const a = state.navigations.get("A")!.id
+      event("network.beforeRequestSent", { ...first, ...request(first.url), timestamp: 1798222293329 })
+      event("network.fetchError", {
+        ...first,
+        ...request(first.url),
+        timestamp: 1798222293333,
+        errorText: "NS_BINDING_ABORTED"
+      })
+      event("browsingContext.navigationFailed", { ...first, timestamp: 1798222293334 })
+      event("browsingContext.navigationStarted", { ...second, timestamp: 1798222293334 })
+      const n = state.navigations.get("N")!.id
+      event("network.beforeRequestSent", { ...second, ...request(second.url), timestamp: 1798222293335 })
+      event("browsingContext.navigationCommitted", { ...second, timestamp: 1798222293340 })
+      yield* state.buffer.flush
+      assert.deepStrictEqual(
+        facts.filter((fact) => fact._tag === "NavigationEnded").filter((fact) => fact.navigation === a)
+          .map((fact) => fact.outcome),
+        [{ _tag: "Superseded", by: n }]
+      )
+    }))
+
+  it.effect("commits a goto Firefox interrupts and restarts twice with one document request", () =>
+    Effect.gen(function*() {
+      const { ends, event, info, page, reply, request, response, slow, state, url } = yield* overtakenGoto()
+      event("browsingContext.navigationStarted", info("A", 100, url))
+      event("network.beforeRequestSent", request("A", "goto", 100, url))
+      event("browsingContext.navigationFailed", info("A", 101, url))
+      event("browsingContext.navigationStarted", info("N", 101, slow))
+      yield* reply
+      event("browsingContext.navigationFailed", info("N", 102, slow))
+      event("browsingContext.navigationStarted", info("M", 102, url))
+      event("browsingContext.navigationFailed", info("M", 103, url))
+      event("browsingContext.navigationStarted", info("P", 103, slow))
+      event("browsingContext.navigationFailed", info("P", 104, slow))
+      event("browsingContext.navigationStarted", info("Q", 104, url))
+      event("network.responseStarted", { ...request("A", "goto", 105, url), response })
+      event("browsingContext.navigationCommitted", info("Q", 106, url))
+      assert.deepStrictEqual((yield* ends).map((fact) => fact.outcome), [{
+        _tag: "Committed",
+        document: page.document!.id,
+        response: Option.some(state.requests.get("goto")!.hop)
+      }])
+    }))
+
+  for (const order of ["before", "after"] as const) {
+    it.effect(`identifies who superseded whom when a third navigation to the goto URL sends its request ${order} its start`, () =>
+      Effect.gen(function*() {
+        const { ends, event, facts, info, reply, request, slow, state, url } = yield* overtakenGoto()
+        event("browsingContext.navigationStarted", info("A", 100, url))
+        event("network.beforeRequestSent", request("A", "goto", 100, url))
+        event("browsingContext.navigationFailed", info("A", 101, url))
+        event("browsingContext.navigationStarted", info("N", 101, slow))
+        const n = state.navigations.get("N")!.id
+        yield* reply
+        event("network.beforeRequestSent", request("N", "slow", 102, slow))
+        event("browsingContext.navigationFailed", info("N", 103, slow))
+        if (order === "before") event("network.beforeRequestSent", request("M", "third", 103, url))
+        event("browsingContext.navigationStarted", info("M", 103, url))
+        if (order === "after") event("network.beforeRequestSent", request("M", "third", 104, url))
+        const m = state.navigations.get("M")!.id
+        event("browsingContext.navigationCommitted", info("M", 105, url))
+        assert.deepStrictEqual((yield* ends).map((fact) => fact.outcome), [{ _tag: "Superseded", by: n }])
+        assert.deepStrictEqual(
+          facts.filter((fact) => fact._tag === "NavigationEnded").filter((fact) => fact.navigation === n)
+            .map((fact) => fact.outcome),
+          [{ _tag: "Superseded", by: m }]
+        )
+      }))
+  }
+
+  it.effect("keeps the replacement provisional when the middle request aborts before the third request", () =>
+    Effect.gen(function*() {
+      const { ends, event, facts, info, reply, request, slow, state, url } = yield* overtakenGoto()
+      event("browsingContext.navigationStarted", info("A", 100, url))
+      event("network.beforeRequestSent", request("A", "goto", 100, url))
+      event("browsingContext.navigationFailed", info("A", 101, url))
+      event("browsingContext.navigationStarted", info("N", 101, slow))
+      const n = state.navigations.get("N")!.id
+      yield* reply
+      event("network.beforeRequestSent", request("N", "slow", 102, slow))
+      event("browsingContext.navigationFailed", info("N", 103, slow))
+      event("browsingContext.navigationStarted", info("M", 103, url))
+      // The abort says N lost, but only M's own request distinguishes M from a restart of A.
+      event("network.fetchError", { ...request("N", "slow", 104, slow), errorText: "NS_BINDING_ABORTED" })
+      event("network.beforeRequestSent", request("M", "third", 105, url))
+      const m = state.navigations.get("M")!.id
+      event("browsingContext.navigationCommitted", info("M", 106, url))
+      assert.deepStrictEqual((yield* ends).map((fact) => fact.outcome), [{ _tag: "Superseded", by: n }])
+      assert.deepStrictEqual(
+        facts.filter((fact) => fact._tag === "NavigationEnded").filter((fact) => fact.navigation === n)
+          .map((fact) => fact.outcome),
+        [{ _tag: "Superseded", by: m }]
+      )
+    }))
+
+  it.effect("keeps a same-URL start until its own request arrives after the evaluation reply", () =>
+    Effect.gen(function*() {
+      const { ends, event, facts, info, reply, request, url } = yield* overtakenGoto()
+      event("browsingContext.navigationStarted", info("A", 100, url))
+      event("network.beforeRequestSent", request("A", "goto", 100, url))
+      event("browsingContext.navigationFailed", info("A", 101, url))
+      event("browsingContext.navigationStarted", info("N", 101, url))
+      yield* reply
+      yield* Effect.yieldNow
+      event("network.beforeRequestSent", request("N", "second", 102, url))
+      event("browsingContext.navigationCommitted", info("N", 103, url))
+      const ended = yield* ends
+      const committed = facts.filter((fact) => fact._tag === "NavigationEnded").find((fact) =>
+        fact.outcome._tag === "Committed"
+      )
+      assert.isDefined(committed)
+      assert.deepStrictEqual(ended.map((fact) => fact.outcome), [{ _tag: "Superseded", by: committed.navigation }])
+    }))
+
+  it.effect("supersedes a page's own navigation that Firefox fails for another of its own", () =>
+    Effect.gen(function*() {
+      const first = "http://example.test/first"
+      const second = "http://example.test/second"
+      const { facts, state } = yield* withPage()
+      const handlers = Contexts.register(Network.register(Navigation.register(Kit.handlers<State.Event>())))
+      const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+      const info = (navigation: string, timestamp: number, url: string) => ({
+        context: "C1",
+        navigation,
+        url,
+        timestamp
+      })
+      event("browsingContext.navigationStarted", info("A", 100, first))
+      event("network.beforeRequestSent", {
+        ...info("A", 100, first),
+        redirectCount: 0,
+        isBlocked: false,
+        request: { request: "r", url: first, method: "GET", headers: [], destination: "document", bodySize: 0 }
+      })
+      const a = state.navigations.get("A")!.id
+      event("browsingContext.navigationFailed", info("A", 101, first))
+      event("browsingContext.navigationStarted", info("N", 101, second))
+      const n = state.navigations.get("N")!.id
+      event("browsingContext.navigationCommitted", info("N", 110, second))
+      yield* state.buffer.flush
+      assert.deepStrictEqual(
+        facts.filter((fact) => fact._tag === "NavigationEnded").map((fact) => [fact.navigation, fact.outcome._tag]),
+        [[n, "Committed"], [a, "Superseded"]]
+      )
     }))
 
   // Firefox 158 over BiDi: a goto overlapping the certificate error page the previous goto is still loading. Firefox

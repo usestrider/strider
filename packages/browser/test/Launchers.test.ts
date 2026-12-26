@@ -16,6 +16,7 @@ import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as FileSystem from "effect/FileSystem"
 import * as Layer from "effect/Layer"
+import * as Logger from "effect/Logger"
 import * as Option from "effect/Option"
 import * as PlatformError from "effect/PlatformError"
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner"
@@ -29,6 +30,7 @@ import * as Sink from "effect/Sink"
 import * as Socket from "effect/socket/Socket"
 import * as Stream from "effect/Stream"
 import * as TestClock from "effect/testing/TestClock"
+import * as Tracer from "effect/Tracer"
 import NodeFs from "node:fs"
 import { readFile } from "node:fs/promises"
 import { syncBuiltinESMExports } from "node:module"
@@ -51,6 +53,7 @@ import * as Launch from "../src/internal/launch.ts"
 import * as LaunchOptions from "../src/internal/launchOptions.ts"
 import * as Operation from "../src/internal/operation.ts"
 import * as WebKitAutomation from "../src/internal/webkitAutomation.ts"
+import * as Ledger from "../src/Ledger.ts"
 import * as Protocol from "../src/protocol/Protocol.ts"
 import * as SocketConnector from "../src/protocol/SocketConnector.ts"
 import * as Transport from "../src/protocol/Transport.ts"
@@ -2701,6 +2704,33 @@ user_pref("browser.startup.homepage", "https://example.com/");
           const own = FirefoxLauncher.prefsFor({ profilePrefs: { "ui.primaryPointerCapabilities": 2 } })
           assert.strictEqual(own["ui.primaryPointerCapabilities"], 2)
           assert.strictEqual(own["ui.allPointerCapabilities"], 6)
+        }))
+
+      it.effect("turns off experiment targeting telemetry in the automation and concurrent profiles", () =>
+        Effect.sync(() => {
+          const name = "nimbus.telemetry.targetingContextEnabled"
+          for (const profile of ["automation", "concurrent"] as const) {
+            assert.include(
+              FirefoxLauncher.userJs(FirefoxLauncher.prefsFor({ profile })),
+              `user_pref("${name}", false);`,
+              profile
+            )
+            assert.strictEqual(FirefoxLauncher.prefsFor({ profile, prefs: { [name]: true } })[name], true, profile)
+          }
+          assert.notProperty(FirefoxLauncher.prefsFor({ profile: "stock" }), name)
+          // These decide what enrolls and where enrollments are kept, so they stay Firefox's own defaults
+          for (const profile of ["stock", "automation", "concurrent"] as const) {
+            for (
+              const kept of [
+                "nimbus.rollouts.enabled",
+                "app.shield.optoutstudies.enabled",
+                "nimbus.validation.enabled",
+                "nimbus.profilesdatastoreservice.enabled"
+              ]
+            ) {
+              assert.notProperty(FirefoxLauncher.prefsFor({ profile }), kept, profile)
+            }
+          }
         }))
 
       it.effect("writes the caller's preferences last, over the profile's and Strider's own", () =>
@@ -5400,4 +5430,561 @@ describe("Launch proxies", () => {
       )
       assert.strictEqual(WebKitAutomation.refuseProxy(http)?.capability, "userContexts.proxy.bypassSuffix")
     }))
+})
+
+/** The files of a startup cache set, as they are in a profile. */
+const cacheFiles = [
+  "compatibility.ini",
+  "startupCache/scriptCache-child.bin",
+  "startupCache/scriptCache.bin",
+  "startupCache/startupCache.8.little"
+]
+
+/** A WebSocket that opens and then says nothing. */
+class SilentSocket extends EventTarget {
+  readyState = 0
+  constructor() {
+    super()
+    setTimeout(() => {
+      this.readyState = 1
+      this.dispatchEvent(new Event("open"))
+    })
+  }
+  send() {}
+  close() {
+    this.readyState = 3
+  }
+}
+
+/**
+ * A Firefox of one build, as far as its profile goes: as it starts it throws away a startup cache another build wrote,
+ * and as it quits by itself it writes its own, with files of its profile beside it.
+ */
+const startupCacheFirefox = Effect.gen(function*() {
+  const fs = yield* FileSystem.FileSystem
+  const root = yield* fs.makeTempDirectoryScoped({ prefix: "strider-startup-cache-" })
+  const executablePath = `${root}/firefox`
+  yield* fs.writeFileString(executablePath, "")
+  const state = {
+    build: "one",
+    /** What each started profile held of a cache before Firefox touched it. */
+    found: [] as Array<ReadonlyArray<string>>,
+    spans: [] as Array<Tracer.NativeSpan>,
+    warnings: [] as Array<string>
+  }
+  const directory = `${root}/cache/firefox`
+  /** Launches, then ends Firefox as `end` says, before the launch's scope closes. */
+  const launch = (
+    end: "quit" | "crash" | "running" | "asLaunched" = "asLaunched",
+    options: {
+      readonly leaves?: ReadonlyArray<string>
+      readonly empty?: string
+      readonly beforeQuit?: Effect.Effect<void>
+      readonly startupCacheDirectory?: string
+    } = {}
+  ) => {
+    let profile = ""
+    let code: number | undefined
+    const stderr = Stream.make(new TextEncoder().encode("WebDriver BiDi listening on ws://127.0.0.1:9222\n"))
+      .pipe(Stream.concat(Stream.never))
+    const spawner = ChildProcessSpawner.make((command) =>
+      Effect.gen(function*() {
+        assert(command._tag === "StandardCommand")
+        profile = String(command.args[command.args.indexOf("--profile") + 1])
+        const found: Array<string> = []
+        for (const file of [...cacheFiles, "sizes.json"]) {
+          if (yield* fs.exists(`${profile}/${file}`)) found.push(file)
+        }
+        state.found.push(found)
+        const ini = `${profile}/compatibility.ini`
+        const theirs = found.includes("compatibility.ini") ? yield* fs.readFileString(ini) : undefined
+        if (theirs !== state.build) {
+          yield* fs.remove(`${profile}/startupCache`, { recursive: true, force: true })
+          yield* fs.writeFileString(ini, state.build)
+        }
+        return makeHandle({
+          pid: ChildProcessSpawner.ProcessId(9000040),
+          exitCode: Effect.suspend(() =>
+            code === undefined ? Effect.never : Effect.succeed(ChildProcessSpawner.ExitCode(code))
+          ),
+          isRunning: Effect.sync(() => code === undefined),
+          kill: () => Effect.void,
+          stdin: Sink.drain,
+          stdout: Stream.empty,
+          stderr,
+          all: stderr,
+          getInputFd: () => Sink.drain,
+          getOutputFd: () => Stream.empty,
+          unref: Effect.succeed(Effect.void)
+        })
+      }).pipe(Effect.orDie)
+    )
+    const quit = Effect.gen(function*() {
+      yield* fs.makeDirectory(`${profile}/startupCache`, { recursive: true })
+      const written = options.leaves ??
+        [...cacheFiles.slice(1), "startupCache/webext.sc.lz4", "startupCache/urlCache.bin"]
+      for (const file of written) {
+        yield* fs.writeFileString(`${profile}/${file}`, file === options.empty ? "" : `${file} of ${state.build}`)
+      }
+    })
+    return Effect.gen(function*() {
+      const launched = yield* FirefoxLauncher.launch({
+        executablePath,
+        startupCacheDirectory: options.startupCacheDirectory ?? directory
+      })
+      // As the connection does: Firefox is asked to quit unless its profile is to be discarded
+      const how = end === "asLaunched" ? launched.temporaryProfile ? "running" : "quit" : end
+      if (how !== "running") {
+        if (options.beforeQuit) yield* options.beforeQuit
+        yield* quit
+        code = how === "quit" ? 0 : 11
+      }
+      return launched.temporaryProfile ? "signaled" : "asked to quit"
+    }).pipe(
+      Effect.scoped,
+      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+      Effect.provideService(Socket.WebSocketConstructor, () => new SilentSocket() as never),
+      Effect.withTracer(Tracer.make({
+        span: (spanOptions) => {
+          const span = new Tracer.NativeSpan(spanOptions)
+          state.spans.push(span)
+          return span
+        }
+      })),
+      Effect.provide(Logger.layer([Logger.make(({ logLevel, message }) => {
+        if (logLevel === "Warn") state.warnings.push(String(message))
+      })]))
+    )
+  }
+  /** Every file under the cache directory, with its content, by its path there. */
+  const kept = Effect.gen(function*() {
+    const files: Record<string, string> = {}
+    for (const entry of yield* fs.readDirectory(directory, { recursive: true })) {
+      if ((yield* fs.stat(`${directory}/${entry}`)).type === "File") {
+        files[entry] = yield* fs.readFileString(`${directory}/${entry}`)
+      }
+    }
+    return files
+  })
+  /** The one set's directory, checked to hold exactly the four files of a build and their sizes. */
+  const onlySet = Effect.fnUntraced(function*(build: string) {
+    const sets = yield* fs.readDirectory(directory)
+    assert.strictEqual(sets.length, 1, String(sets))
+    const { [`${sets[0]}/sizes.json`]: sizes, ...files } = yield* kept
+    const expected = cacheFiles.map((file) => ({
+      name: file.slice(file.lastIndexOf("/") + 1),
+      content: file === "compatibility.ini" ? build : `${file} of ${build}`
+    }))
+    assert.deepStrictEqual(
+      files,
+      Object.fromEntries(expected.map(({ content, name }) => [`${sets[0]}/${name}`, content]))
+    )
+    assert.deepStrictEqual(
+      JSON.parse(sizes ?? "null"),
+      Object.fromEntries(expected.map(({ content, name }) => [name, content.length]))
+    )
+    return `${directory}/${sets[0]}`
+  })
+  const cacheUse = () =>
+    state.spans.filter((span) => span.name === "Firefox.launch")
+      .map((span) => span.attributes.get("browser.launch.startupCache"))
+  return { fs, root, directory, executablePath, state, launch, kept, onlySet, cacheUse }
+})
+
+describe("Firefox startup cache", () => {
+  layer(Layer.mergeAll(NodeServices.layer, NodeSocket.layerWebSocketConstructor), { excludeTestServices: true })(
+    (it) => {
+      it.effect("fills an empty directory with four files, then launches from them and writes nothing", () =>
+        Effect.gen(function*() {
+          const firefox = yield* startupCacheFirefox
+          assert.strictEqual(yield* firefox.launch(), "asked to quit")
+          const set = yield* firefox.onlySet("one")
+          assert.strictEqual((yield* firefox.fs.stat(firefox.directory)).mode & 0o777, 0o700)
+          const before = (yield* firefox.fs.stat(set)).mtime
+          assert.strictEqual(yield* firefox.launch(), "signaled")
+          assert.deepStrictEqual(firefox.state.found, [[], cacheFiles])
+          assert.deepStrictEqual((yield* firefox.fs.stat(set)).mtime, before)
+          assert.strictEqual(yield* firefox.onlySet("one"), set)
+          assert.deepStrictEqual(firefox.cacheUse(), ["fill", "reuse"])
+          assert.deepStrictEqual(firefox.state.warnings, [])
+        }))
+
+      it.effect("fills again when Firefox rejects the set, and drops the old one", () =>
+        Effect.gen(function*() {
+          const firefox = yield* startupCacheFirefox
+          yield* firefox.launch()
+          firefox.state.build = "two"
+          assert.strictEqual(yield* firefox.launch(), "asked to quit")
+          yield* firefox.onlySet("two")
+          assert.deepStrictEqual(firefox.cacheUse(), ["fill", "fill"])
+          // A set whose own compatibility.ini is another's is replaced by the next one of its build
+          const set = yield* firefox.onlySet("two")
+          yield* firefox.fs.writeFileString(`${set}/compatibility.ini`, "three")
+          assert.strictEqual(yield* firefox.launch(), "asked to quit")
+          assert.match(set, /-1$/)
+          assert.strictEqual(yield* firefox.onlySet("two"), set.replace(/1$/, "2"))
+        }))
+
+      it.effect("leaves no part of a set it can't copy in the profile, and fills instead", () =>
+        Effect.gen(function*() {
+          const firefox = yield* startupCacheFirefox
+          yield* firefox.launch()
+          const set = yield* firefox.onlySet("one")
+          yield* firefox.fs.remove(`${set}/startupCache.8.little`)
+          assert.strictEqual(yield* firefox.launch(), "asked to quit")
+          assert.deepStrictEqual(firefox.state.found[1], [])
+          yield* firefox.onlySet("one")
+        }))
+
+      it.effect("refills a restored set whose script cache is empty despite a matching compatibility.ini", () =>
+        Effect.gen(function*() {
+          const firefox = yield* startupCacheFirefox
+          yield* firefox.launch()
+          const set = yield* firefox.onlySet("one")
+          yield* firefox.fs.writeFileString(`${set}/scriptCache.bin`, "")
+          assert.strictEqual(yield* firefox.launch(), "asked to quit")
+          yield* firefox.onlySet("one")
+        }))
+
+      it.effect("refills a set whose file was cut short", () =>
+        Effect.gen(function*() {
+          const firefox = yield* startupCacheFirefox
+          yield* firefox.launch()
+          const set = yield* firefox.onlySet("one")
+          yield* firefox.fs.writeFileString(`${set}/startupCache.8.little`, "cut")
+          assert.strictEqual(yield* firefox.launch(), "asked to quit")
+          assert.deepStrictEqual(firefox.state.found[1], [])
+          yield* firefox.onlySet("one")
+        }))
+
+      it.effect("saves no set with an empty file in it", () =>
+        Effect.gen(function*() {
+          const firefox = yield* startupCacheFirefox
+          yield* firefox.launch("quit", { empty: "startupCache/scriptCache.bin" })
+          assert.deepStrictEqual(yield* firefox.fs.readDirectory(firefox.directory), [])
+          assert.strictEqual(firefox.state.warnings.length, 1, String(firefox.state.warnings))
+        }))
+
+      it.effect("leaves one whole set when two launches fill an empty directory at once", () =>
+        Effect.gen(function*() {
+          const firefox = yield* startupCacheFirefox
+          const ends = yield* Effect.all([firefox.launch(), firefox.launch()], { concurrency: "unbounded" })
+          assert.deepStrictEqual(ends, ["asked to quit", "asked to quit"])
+          yield* firefox.onlySet("one")
+          assert.deepStrictEqual(firefox.state.warnings, [])
+        }))
+
+      it.effect("keeps a caller's backup beside a set when Firefox updates", () =>
+        Effect.gen(function*() {
+          const firefox = yield* startupCacheFirefox
+          yield* firefox.launch()
+          const backup = `${yield* firefox.onlySet("one")}.backup`
+          yield* firefox.fs.writeFileString(backup, "saved by the caller")
+          firefox.state.build = "two"
+          yield* firefox.launch()
+          assert.isTrue(yield* firefox.fs.exists(backup))
+        }))
+
+      it.effect("keeps the updated build's set when the earlier save finishes cleaning up last", () =>
+        Effect.gen(function*() {
+          const firefox = yield* startupCacheFirefox
+          const published = yield* Deferred.make<void>()
+          const resume = yield* Deferred.make<void>()
+          // Let the next launch replace the first set between its publication and cleanup.
+          const first = yield* firefox.launch().pipe(
+            Effect.provideService(FileSystem.FileSystem, {
+              ...firefox.fs,
+              rename: (from, to) =>
+                firefox.fs.rename(from, to).pipe(
+                  Effect.andThen(Deferred.succeed(published, undefined)),
+                  Effect.andThen(Deferred.await(resume))
+                )
+            }),
+            Effect.forkChild
+          )
+          yield* Deferred.await(published)
+          firefox.state.build = "two"
+          yield* firefox.launch().pipe(Effect.ensuring(Deferred.succeed(resume, undefined)))
+          yield* Fiber.join(first)
+          yield* firefox.onlySet("two")
+        }))
+
+      it.effect("keeps another launch's repair if publishing its own repair fails", () =>
+        Effect.gen(function*() {
+          const firefox = yield* startupCacheFirefox
+          yield* firefox.launch()
+          const set = yield* firefox.onlySet("one")
+          yield* firefox.fs.writeFileString(`${set}/scriptCache.bin`, "cut")
+          const ready = yield* Deferred.make<void>()
+          const resume = yield* Deferred.make<void>()
+          const first = yield* firefox.launch("quit", {
+            beforeQuit: Deferred.succeed(ready, undefined).pipe(Effect.andThen(Deferred.await(resume)))
+          }).pipe(
+            Effect.provideService(FileSystem.FileSystem, {
+              ...firefox.fs,
+              rename: (from, to) =>
+                from.endsWith("/set")
+                  ? Effect.fail(PlatformError.systemError({
+                    _tag: "PermissionDenied",
+                    module: "FileSystem",
+                    method: "rename",
+                    pathOrDescriptor: to
+                  }))
+                  : firefox.fs.rename(from, to)
+            }),
+            Effect.forkChild
+          )
+          yield* Deferred.await(ready)
+          // Both launches rejected the damaged directory, but the second finishes first.
+          yield* firefox.launch()
+          const repaired = yield* firefox.onlySet("one")
+          assert.notStrictEqual(repaired, set)
+          yield* Deferred.succeed(resume, undefined)
+          yield* Fiber.join(first)
+          assert.strictEqual(yield* firefox.onlySet("one"), repaired)
+        }))
+
+      it.effect("leaves one whole set, and warns of nothing, when two launches repair the same damaged set", () =>
+        Effect.gen(function*() {
+          const firefox = yield* startupCacheFirefox
+          yield* firefox.launch()
+          const set = yield* firefox.onlySet("one")
+          yield* firefox.fs.writeFileString(`${set}/scriptCache.bin`, "cut")
+          const ready = yield* Deferred.make<void>()
+          const resume = yield* Deferred.make<void>()
+          const first = yield* firefox.launch("quit", {
+            beforeQuit: Deferred.succeed(ready, undefined).pipe(Effect.andThen(Deferred.await(resume)))
+          }).pipe(Effect.forkChild)
+          yield* Deferred.await(ready)
+          yield* firefox.launch()
+          yield* Deferred.succeed(resume, undefined)
+          yield* Fiber.join(first)
+          assert.strictEqual(yield* firefox.onlySet("one"), set.replace(/1$/, "2"))
+          assert.deepStrictEqual(firefox.state.warnings, [])
+        }))
+
+      it.effect("starts from the set saved last, so an outdated one beside a damaged one doesn't block its repair", () =>
+        Effect.gen(function*() {
+          const firefox = yield* startupCacheFirefox
+          yield* firefox.launch()
+          const outdated = yield* firefox.onlySet("one")
+          const aside = `${firefox.root}/aside`
+          yield* firefox.fs.rename(outdated, aside)
+          firefox.state.build = "two"
+          yield* firefox.launch()
+          const current = yield* firefox.onlySet("two")
+          yield* firefox.fs.rename(aside, outdated)
+          yield* firefox.fs.utimes(outdated, new Date(0), new Date(0))
+          yield* firefox.fs.writeFileString(`${current}/scriptCache.bin`, "cut")
+          yield* firefox.launch()
+          assert.isTrue(yield* firefox.fs.exists(current.replace(/1$/, "2")))
+          assert.deepStrictEqual(firefox.state.warnings, [])
+        }))
+
+      it.effect("takes nothing from a set whose name another one took while it was copied", () =>
+        Effect.gen(function*() {
+          const firefox = yield* startupCacheFirefox
+          yield* firefox.launch()
+          const set = yield* firefox.onlySet("one")
+          const { fs } = firefox
+          let replaced = false
+          const replace = Effect.gen(function*() {
+            replaced = true
+            const aside = `${firefox.root}/aside`
+            yield* fs.rename(set, aside)
+            yield* fs.copy(aside, set)
+            yield* fs.utimes(set, new Date(0), new Date(0))
+          })
+          const end = yield* firefox.launch().pipe(
+            Effect.provideService(FileSystem.FileSystem, {
+              ...fs,
+              copyFile: (from, to) =>
+                fs.copyFile(from, to).pipe(
+                  Effect.andThen(replaced || !from.startsWith(set) ? Effect.void : replace)
+                )
+            })
+          )
+          assert.strictEqual(end, "asked to quit")
+          assert.deepStrictEqual(firefox.state.found[1], [])
+        }))
+
+      it.effect("preserves a caller's directory at a set's name even when it contains no cache files", () =>
+        Effect.gen(function*() {
+          const firefox = yield* startupCacheFirefox
+          yield* firefox.launch()
+          const set = yield* firefox.onlySet("one")
+          yield* firefox.fs.remove(set, { recursive: true })
+          yield* firefox.fs.makeDirectory(set)
+          const notes = `${set}/notes.txt`
+          yield* firefox.fs.writeFileString(notes, "caller notes")
+          yield* firefox.launch()
+          assert.isTrue(yield* firefox.fs.exists(notes))
+          assert.strictEqual(yield* firefox.fs.readFileString(notes), "caller notes")
+        }))
+
+      it.effect("keeps a caller's file beside the cache files when Firefox rejects the build", () =>
+        Effect.gen(function*() {
+          const firefox = yield* startupCacheFirefox
+          yield* firefox.launch()
+          const set = yield* firefox.onlySet("one")
+          const backup = `${set}/compatibility.ini.backup`
+          yield* firefox.fs.copyFile(`${set}/compatibility.ini`, backup)
+          firefox.state.build = "two"
+          yield* firefox.launch()
+          assert.isTrue(yield* firefox.fs.exists(backup))
+          assert.strictEqual(yield* firefox.fs.readFileString(backup), "one")
+        }))
+
+      it.effect("saves at the next number when a caller's file has a set's name, and leaves the file", () =>
+        Effect.gen(function*() {
+          const firefox = yield* startupCacheFirefox
+          yield* firefox.launch()
+          const set = yield* firefox.onlySet("one")
+          yield* firefox.fs.remove(set, { recursive: true })
+          yield* firefox.fs.writeFileString(set, "caller file")
+          assert.strictEqual(yield* firefox.launch(), "asked to quit")
+          assert.strictEqual(yield* firefox.fs.readFileString(set), "caller file")
+          assert.strictEqual(yield* firefox.launch(), "signaled")
+          assert.deepStrictEqual(firefox.state.found[2], cacheFiles)
+          assert.isTrue(yield* firefox.fs.exists(set.replace(/1$/, "2")))
+          assert.deepStrictEqual(firefox.state.warnings, [])
+        }))
+
+      it.effect("leaves a symbolic link at a set's name, and what it points to", () =>
+        Effect.gen(function*() {
+          const firefox = yield* startupCacheFirefox
+          yield* firefox.launch()
+          const set = yield* firefox.onlySet("one")
+          const elsewhere = `${firefox.root}/elsewhere`
+          yield* firefox.fs.rename(set, elsewhere)
+          yield* firefox.fs.symlink(elsewhere, set)
+          assert.strictEqual(yield* firefox.launch(), "asked to quit")
+          assert.strictEqual(yield* firefox.fs.readLink(set), elsewhere)
+          assert.strictEqual((yield* firefox.fs.readDirectory(elsewhere)).length, cacheFiles.length + 1)
+          assert.deepStrictEqual(firefox.state.warnings, [])
+        }))
+
+      it.effect("warns once when publishing fails with nothing at the name", () =>
+        Effect.gen(function*() {
+          const firefox = yield* startupCacheFirefox
+          yield* firefox.launch().pipe(
+            Effect.provideService(FileSystem.FileSystem, {
+              ...firefox.fs,
+              rename: (from, to) =>
+                from.endsWith("/set")
+                  ? Effect.fail(PlatformError.systemError({
+                    _tag: "PermissionDenied",
+                    module: "FileSystem",
+                    method: "rename",
+                    pathOrDescriptor: to
+                  }))
+                  : firefox.fs.rename(from, to)
+            })
+          )
+          assert.deepStrictEqual(yield* firefox.fs.readDirectory(firefox.directory), [])
+          assert.strictEqual(firefox.state.warnings.length, 1, String(firefox.state.warnings))
+        }))
+
+      it.effect("costs one slow launch when an outdated set is newer than a damaged current one", () =>
+        Effect.gen(function*() {
+          const firefox = yield* startupCacheFirefox
+          yield* firefox.launch()
+          const outdated = yield* firefox.onlySet("one")
+          const aside = `${firefox.root}/aside`
+          yield* firefox.fs.rename(outdated, aside)
+          firefox.state.build = "two"
+          yield* firefox.launch()
+          const current = yield* firefox.onlySet("two")
+          yield* firefox.fs.rename(aside, outdated)
+          const later = new Date(Date.now() + 60_000)
+          yield* firefox.fs.utimes(outdated, later, later)
+          yield* firefox.fs.writeFileString(`${current}/scriptCache.bin`, "cut")
+          assert.strictEqual(yield* firefox.launch(), "asked to quit")
+          assert.isFalse(yield* firefox.fs.exists(outdated))
+          assert.strictEqual(yield* firefox.launch(), "signaled")
+          assert.deepStrictEqual(firefox.state.found.at(-1), cacheFiles)
+          assert.deepStrictEqual(firefox.state.warnings, [])
+        }))
+
+      it.effect("leaves a rejected set that got a caller's file while Firefox ran", () =>
+        Effect.gen(function*() {
+          const firefox = yield* startupCacheFirefox
+          yield* firefox.launch()
+          const set = yield* firefox.onlySet("one")
+          firefox.state.build = "two"
+          const notes = `${set}/notes.txt`
+          yield* firefox.launch("quit", {
+            beforeQuit: firefox.fs.writeFileString(notes, "caller notes").pipe(Effect.orDie)
+          })
+          assert.strictEqual(yield* firefox.fs.readFileString(notes), "caller notes")
+          assert.strictEqual(yield* firefox.fs.readFileString(`${set}/compatibility.ini`), "one")
+          assert.strictEqual((yield* firefox.fs.readDirectory(firefox.directory)).length, 2)
+          assert.deepStrictEqual(firefox.state.warnings, [])
+        }))
+
+      it.effect("saves nothing from a Firefox that crashed, didn't exit, or didn't write all four files", () =>
+        Effect.gen(function*() {
+          const firefox = yield* startupCacheFirefox
+          yield* firefox.launch("crash")
+          yield* firefox.launch("running")
+          yield* firefox.launch("quit", { leaves: cacheFiles.slice(2) })
+          assert.deepStrictEqual(yield* firefox.fs.readDirectory(firefox.directory), [])
+          assert.strictEqual(firefox.state.warnings.length, 3, String(firefox.state.warnings))
+        }))
+
+      it.effect("refuses, before Firefox starts, a userDataDir beside it and a directory that can't be created", () =>
+        Effect.gen(function*() {
+          const firefox = yield* startupCacheFirefox
+          const both = yield* FirefoxLauncher.launch({
+            executablePath: firefox.executablePath,
+            startupCacheDirectory: firefox.directory,
+            userDataDir: `${firefox.root}/profile`
+          }).pipe(flipLaunch)
+          assert.strictEqual(both.reason._tag, "InvalidInput")
+          assert.isFalse(yield* firefox.fs.exists(firefox.directory))
+          const file = yield* firefox.launch("asLaunched", { startupCacheDirectory: firefox.executablePath }).pipe(
+            flipLaunch
+          )
+          assert.strictEqual(file.reason._tag, "ProfileUnavailable")
+          assert.deepStrictEqual(firefox.state.found, [])
+        }))
+
+      it.effect("records the directory a set is made in while it exists, for a program killed meanwhile", () =>
+        Effect.gen(function*() {
+          const firefox = yield* startupCacheFirefox
+          const recorded: Array<readonly [string, string, boolean]> = []
+          const record = (change: string) => (item: Ledger.Item) =>
+            item._tag === "Directory" && item.path.startsWith(`${firefox.directory}/`)
+              ? Effect.flatMap(firefox.fs.exists(item.path).pipe(Effect.orDie), (exists) =>
+                Effect.sync(() => {
+                  recorded.push([change, item.path.slice(firefox.directory.length + 1), exists])
+                }))
+              : Effect.void
+          yield* firefox.launch().pipe(
+            Effect.provideService(Ledger.CurrentLedger, { add: record("add"), remove: record("remove") })
+          )
+          yield* firefox.onlySet("one")
+          const name = recorded[0]?.[1] ?? ""
+          assert.match(name, /^\.saving-/)
+          assert.deepStrictEqual(recorded, [["add", name, true], ["remove", name, false]])
+        }))
+
+      it.effect.skipIf(process.getuid?.() === 0)(
+        "uses a set in a read-only directory, and only warns when it can't save one",
+        () =>
+          Effect.gen(function*() {
+            const firefox = yield* startupCacheFirefox
+            yield* firefox.fs.makeDirectory(firefox.directory, { recursive: true })
+            yield* firefox.fs.chmod(firefox.directory, 0o500)
+            yield* firefox.launch()
+            assert.strictEqual(firefox.state.warnings.length, 1, String(firefox.state.warnings))
+            yield* firefox.fs.chmod(firefox.directory, 0o700)
+            yield* firefox.launch()
+            yield* firefox.fs.chmod(firefox.directory, 0o500)
+            assert.strictEqual(yield* firefox.launch(), "signaled")
+            yield* firefox.fs.chmod(firefox.directory, 0o700)
+          })
+      )
+    }
+  )
 })

@@ -82,7 +82,15 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         retry = true
       } else if (request === undefined) {
         let navigation = params.navigation === null ? undefined : state.navigations.get(params.navigation)
+        const url = Kit.normalize(data.url)
+        const overlapped = navigation?.overlaps
         if (
+          overlapped !== undefined && resourceType(data) === "document" && params.redirectCount === 0 &&
+          !navigation!.destinations.has(url) && overlapped.destinations.has(url)
+        ) {
+          // Firefox can label a document request of two overlapping navigations with the other's identity
+          navigation = overlapped
+        } else if (
           navigation !== undefined && !navigation.ended && resourceType(data) === "document" &&
           params.navigation !== navigation.bidi && navigation.starts.has(params.navigation!) &&
           navigation.documentHop !== undefined && params.redirectCount === 0
@@ -91,6 +99,13 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           const timestamp = navigation.starts.get(params.navigation!)!
           navigation.navigable.navigations.delete(params.navigation!)
           state.navigations.delete(params.navigation!)
+          // Nor did it restart after all, so the one that interrupted it still stands
+          const lost = navigation.overlaps
+          if (lost?.interrupted?.lost) {
+            lost.interrupted.by = undefined
+            lost.interrupted.lost = false
+            navigation.interrupted = { by: lost }
+          }
           navigation = startNavigation(
             state,
             navigation.navigable,
@@ -311,7 +326,14 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         }, "bidi:network.fetchError")
       } else if (params.errorText.includes("ABORTED")) {
         navigation.documentAborted = true
-      } else if (navigation.navigable.navigationCommands.has(navigation.id)) {
+        // Its request dropped, the navigation that interrupted it is the one that goes on
+        const by = navigation.interrupted?.by
+        if (by !== undefined && !navigation.interrupted!.lost) {
+          endNavigation(state, navigation, { _tag: "Superseded", by: by.id }, "bidi:network.fetchError")
+        }
+      } else if (
+        navigation.interrupted === undefined && navigation.navigable.navigationCommands.has(navigation.id)
+      ) {
         // Firefox hasn't finished a navigation whose command is unanswered: its error page is still to commit, and
         // a navigation sent now would race it. The navigation ends at that commit, `navigationFailed`, or the
         // command's reply, whichever comes first.

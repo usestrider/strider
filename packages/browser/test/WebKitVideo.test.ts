@@ -448,48 +448,168 @@ describe("Shared video lifetime", () => {
       assert.isTrue(released)
     }))
 
-  it.effect("finishes with an arriving frame and cancels the pending still even when close is interrupted", () =>
+  /** A recording with a still, closed before its first frame, with the frame and the still the test hands it. */
+  const closedBeforeFirstFrame = Effect.fnUntraced(function*(options?: {
+    /** Answers the still; by default it never does. */
+    readonly still?: Effect.Effect<VideoWriter.Frame, Adapter.AdapterError> | undefined
+  }) {
+    let now = 0
+    const budget = yield* Deferred.make<void>()
+    const capturing = yield* Deferred.make<void>()
+    const arriving = yield* Deferred.make<Video.Delivery>()
+    const taken = yield* Deferred.make<void>()
+    const ended = yield* Deferred.make<void>()
+    const written: Array<VideoWriter.Frame> = []
+    const state = { released: false, taken: 0, sleeps: 0 }
+    const scope = yield* Scope.make()
+    const file = yield* Video.record(
+      Effect.succeed({
+        frames: Stream.concat(Stream.fromEffect(Deferred.await(arriving)), Stream.never),
+        ended: Deferred.await(ended),
+        still: Deferred.succeed(capturing, undefined).pipe(
+          Effect.andThen(options?.still ?? Effect.never),
+          Effect.ensuring(Effect.sync(() => {
+            state.released = true
+          }))
+        )
+      }),
+      {
+        write: (frames, destination) =>
+          frames.pipe(
+            Stream.runForEach((frame) => Effect.sync(() => written.push(frame))),
+            Effect.as(destination.path)
+          )
+      },
+      "/tmp"
+    ).pipe(
+      Scope.provide(scope),
+      Effect.provideService(BrowserClock.CurrentClock, {
+        now: () => now as ReturnType<BrowserClock.BrowserClock["now"]>,
+        // The first sleep is the wait for the first picture; the writer's own budget never passes.
+        sleep: () => state.sleeps++ === 0 ? Deferred.await(budget) : Effect.never
+      })
+    )
+    now = 300e6
+    const close = yield* Effect.forkChild(Scope.close(scope, Exit.void))
+    yield* Deferred.await(capturing)
+    // A screencast frame that arrives while the still is being taken, drawn after the recording stopped
+    now = 500e6
+    const arrive = Deferred.succeed(arriving, {
+      frame: { ...frame, at: 500e6 },
+      take: Effect.suspend(() => {
+        state.taken++
+        return Deferred.succeed(taken, undefined)
+      })
+    })
+    return { file, close, arrive, taken: Deferred.await(taken), budget, ended, written, state }
+  })
+
+  const stillFrame = { ...frame, format: "jpeg" as const, data: new Uint8Array([2]) }
+
+  it.effect("writes only the still when a frame arrives while it is being taken", () =>
     Effect.gen(function*() {
-      const capturing = yield* Deferred.make<void>()
+      const capture = yield* Deferred.make<VideoWriter.Frame>()
+      const recording = yield* closedBeforeFirstFrame({ still: Deferred.await(capture) })
+      yield* recording.arrive
+      // Taken before the still answers, so it holds up no other consumer of the page's frames
+      yield* recording.taken
+      yield* Deferred.succeed(capture, { ...stillFrame, at: 500e6 })
+      yield* Fiber.join(recording.close)
+      yield* recording.file
+      assert.deepStrictEqual(recording.written.map((frame) => [frame.at, frame.data[0]]), [
+        [0, 2],
+        [300e6, 2],
+        [300e6, 2]
+      ])
+      assert.strictEqual(recording.state.taken, 1)
+    }))
+
+  it.effect("writes no frame that arrives after the still", () =>
+    Effect.gen(function*() {
       const arriving = yield* Deferred.make<Video.Delivery>()
-      const written: Array<VideoWriter.Frame> = []
-      let released = false
+      const written: Array<number> = []
       let taken = 0
       const scope = yield* Scope.make()
       const file = yield* Video.record(
         Effect.succeed({
           frames: Stream.concat(Stream.fromEffect(Deferred.await(arriving)), Stream.never),
           ended: Effect.never,
-          still: Deferred.succeed(capturing, undefined).pipe(
-            Effect.andThen(Effect.never),
-            Effect.ensuring(Effect.sync(() => {
-              released = true
-            }))
-          )
+          still: Effect.sync(() => {
+            // Resumes the frame consumer only once the still has been delivered
+            Deferred.doneUnsafe(
+              arriving,
+              Effect.succeed({
+                frame,
+                take: Effect.sync(() => {
+                  taken++
+                })
+              })
+            )
+            return stillFrame
+          })
         }),
         {
           write: (frames, destination) =>
             frames.pipe(
-              Stream.runForEach((frame) => Effect.sync(() => written.push(frame))),
+              Stream.runForEach((frame) => Effect.sync(() => written.push(frame.data[0]!))),
               Effect.as(destination.path)
             )
         },
         "/tmp"
       ).pipe(Scope.provide(scope))
-      const close = yield* Effect.forkChild(Scope.close(scope, Exit.void))
-      yield* Deferred.await(capturing)
-      const interrupt = yield* Effect.forkChild(Fiber.interrupt(close))
-      yield* Deferred.succeed(arriving, {
-        frame,
-        take: Effect.sync(() => {
-          taken++
-        })
-      })
-      yield* Fiber.join(interrupt)
+      yield* Scope.close(scope, Exit.void)
       yield* file
-      assert.isTrue(released)
-      assert.strictEqual(taken, 1)
-      assert.isTrue(written.every((written) => written.data === frame.data))
+      assert.strictEqual(taken, 1, "the frame arrived")
+      assert.isTrue(written.every((data) => data === 2), `wrote ${written}`)
+    }))
+
+  for (const ending of ["the still fails", "the source ends"] as const) {
+    it.effect(`writes the frame that arrived during the still when ${ending}`, () =>
+      Effect.gen(function*() {
+        const capture = yield* Deferred.make<VideoWriter.Frame, Adapter.AdapterError>()
+        const recording = yield* closedBeforeFirstFrame({ still: Deferred.await(capture) })
+        yield* recording.arrive
+        yield* recording.taken
+        if (ending === "the source ends") yield* Deferred.succeed(recording.ended, undefined)
+        else {
+          yield* Deferred.fail(
+            capture,
+            new Adapter.AdapterError({
+              reason: new Reason.BackendFailure({
+                kind: "Rejected",
+                method: "Page.captureScreenshot",
+                hint: "capture failed"
+              })
+            })
+          )
+        }
+        yield* Fiber.join(recording.close)
+        yield* recording.file
+        assert.deepStrictEqual(recording.written.map((frame) => [frame.at, frame.data[0]]), [
+          [0, 1],
+          [300e6, 1],
+          [300e6, 1]
+        ])
+      }))
+  }
+
+  it.effect("writes the frame that arrived once the still's budget passes, even when close is interrupted", () =>
+    Effect.gen(function*() {
+      const recording = yield* closedBeforeFirstFrame()
+      const interrupt = yield* Effect.forkChild(Fiber.interrupt(recording.close))
+      yield* recording.arrive
+      yield* recording.taken
+      assert.strictEqual(recording.written.length, 0, "the still is still awaited")
+      yield* Deferred.succeed(recording.budget, undefined)
+      yield* Fiber.join(interrupt)
+      yield* recording.file
+      assert.isTrue(recording.state.released)
+      assert.strictEqual(recording.state.taken, 1)
+      assert.deepStrictEqual(recording.written.map((frame) => [frame.at, frame.data[0]]), [
+        [0, 1],
+        [300e6, 1],
+        [300e6, 1]
+      ])
     }))
 
   it.effect("keeps a failed first still's own error", () =>

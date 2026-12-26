@@ -59,6 +59,11 @@ export interface PageEntry {
   /** Document body reads still using this page’s resources, independent of the bounded request history. */
   readonly retaining: Set<RequestEntry>
   readonly popup: boolean
+  /**
+   * Set once the page is matched to a window Strider asked for. Unlike `popup`, which can be wrong, it's never set on
+   * a page another page opened.
+   */
+  openedByStrider?: boolean | undefined
   readonly ready: Deferred.Deferred<void, Adapter.AdapterError>
   /** The committed target, and the one a cross-site navigation is loading in. */
   target: TargetEntry | undefined
@@ -129,6 +134,11 @@ export interface FrameDiscovery {
   readonly done: Deferred.Deferred<void>
 }
 
+export interface Intercepted {
+  readonly url: string
+  readonly stage: "request" | "response"
+}
+
 export interface TargetEntry {
   event: Event
   readonly targetId: string
@@ -140,13 +150,22 @@ export interface TargetEntry {
   transferred?: TransferredLoad | undefined
   /** The main frame's key in this target's process (`frameKey`). */
   mainFrameId: string | undefined
-  /** The intercepts last applied, so that a change is applied once. */
-  intercepts: ReadonlyArray<{ readonly url: string; readonly stage: "request" | "response" }>
+  /**
+   * The patterns the target has been sent, and whether it has been told to intercept, whether or not it has answered:
+   * it carries a command out even where its sender stopped waiting. A refusal leaves the record as it is: WebKit refuses
+   * these commands only where it's already as they ask, as with a second enable or a missing pattern.
+   */
+  readonly intercepts: Map<string, Intercepted>
+  interceptionEnabled: boolean
   /** The last message, which a repeat count update repeats. */
   lastConsole: Console.ConsoleMessage | undefined
   ended: boolean
   /** Held from reading the bootstrap script's bundle through sending it. */
   bootstrapLock?: Semaphore.Semaphore | undefined
+  /** Held from comparing the intercepts wanted with those sent through writing the difference. */
+  interceptLock?: Semaphore.Semaphore | undefined
+  /** Identifies the reconciliation that wrote the last removal of a pattern. */
+  lastRemoval?: object | undefined
   /** Monotonic generation invalidating in-flight `Page.getResourceTree` discovery runs. */
   discoveryGeneration: number
   /** Active per-target frame discovery holding events until unknown frames resolve. */
@@ -393,6 +412,10 @@ export interface State extends Kit.Ending {
   readonly options: Adapter.ConnectOptions
   readonly ids: Kit.Ids
   readonly buffer: Kit.FactBuffer
+  /** Whether a page is closing, as the model says (`AdapterConnection.closingPages`). */
+  pageClosing?: ((page: L1Target.NavigableId) => boolean) | undefined
+  /** The connection's scope, which runs what a closing page's release leaves waiting. */
+  readonly cleanupScope: Scope.Scope
   readonly control: ProtocolClient.FoldControl
   /** The browser's session, once the client is made: the fold never needs it. */
   readonly root: () => ProtocolClient.Session
@@ -479,6 +502,7 @@ export const make = (options: {
   readonly handlers: Kit.Handlers<Event>
   readonly ids: Kit.Ids
   readonly buffer: Kit.FactBuffer
+  readonly cleanupScope: Scope.Scope
   readonly control: ProtocolClient.FoldControl
   readonly root: () => ProtocolClient.Session
   readonly capabilities: SubscriptionRef.SubscriptionRef<Browser.CapabilitySet>
@@ -495,6 +519,7 @@ export const make = (options: {
     options: options.connect,
     ids: options.ids,
     buffer: options.buffer,
+    cleanupScope: options.cleanupScope,
     control: options.control,
     root: options.root,
     capabilities: options.capabilities,

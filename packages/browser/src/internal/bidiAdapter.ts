@@ -162,7 +162,7 @@ export const capabilities = (
       ]),
       entry("console.frame", "partial", [
         "a frame's messages name no frame while it has a dedicated worker running, since Firefox sends the worker's " +
-        "messages as its owner's"
+        "messages as its owner's; nor do a replaced document's late messages if it had one"
       ]),
       entry("requests.cause", "partial", [
         "every request's cause is `Other`, since Firefox reports every request's initiator as `other`"
@@ -391,7 +391,7 @@ export interface ConnectOptions extends Adapter.ConnectOptions {
   /**
    * The launched process's exit. With it, a launched browser's connection closes the browser with
    * `browser.close` as its scope closes, and waits for the exit, so the browser writes its profile before anything
-   * signals it, unless `temporaryProfile`. Defaults to `launched.handle.exitCode` when `launched` is provided.
+   * signals it, unless `temporaryProfile` is set. Defaults to `launched.handle.exitCode` when `launched` is provided.
    */
   readonly exited?: Effect.Effect<unknown, unknown> | undefined
   /**
@@ -400,8 +400,9 @@ export interface ConnectOptions extends Adapter.ConnectOptions {
    */
   readonly launched?: Launch.Launched | undefined
   /**
-   * Whether the launched browser's profile is a temporary one, deleted once it exits. Its connection then signals the
-   * browser as its scope closes, in place of `browser.close` and `session.end`: there is no profile to keep.
+   * Whether the launched browser's profile is a temporary one that nothing is to be saved from, so not one whose startup
+   * cache is wanted. Its connection then signals the browser as its scope closes, in place of `browser.close` and
+   * `session.end`: there is nothing to keep.
    *
    * @default false
    */
@@ -639,7 +640,7 @@ export const connect = Effect.fnUntraced(
     // before `session.end`, and the connection stays open until the process exits
     const exited = options.exited ?? options.launched?.handle.exitCode
     if (options.ownership === "launched" && exited !== undefined) {
-      // Nothing of a temporary profile is kept, so its Firefox isn't asked to quit, which saves it, but signaled
+      // Where nothing of the profile is kept, Firefox isn't asked to quit, which saves it, but signaled
       const end: Effect.Effect<unknown, unknown> = discarded === undefined
         ? BidiBrowser.close().pipe(on)
         // Marked first, so the connection's loss isn't read as a crash. One that already exited, as after
