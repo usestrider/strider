@@ -1934,6 +1934,30 @@ describe("BidiAdapter state", () => {
       }))
   }
 
+  it.effect("names no frame for a replaced window's console message when its worker was announced late", () =>
+    Effect.gen(function*() {
+      const { facts, page, realm, state } = yield* withPage()
+      const handlers = nextPageHandlers()
+      commitNextPage(handlers, state, page.bidi)
+      startWorker(handlers, state, "late", realm.bidi)
+      handlers.apply("log.entryAdded", {
+        type: "console",
+        level: "info",
+        method: "log",
+        args: [{ type: "string", value: "late" }],
+        text: "late",
+        timestamp: 3,
+        source: { realm: realm.bidi, context: page.bidi }
+      }, { state })
+      yield* state.buffer.flush
+      assert.deepStrictEqual(
+        facts.flatMap((fact) =>
+          fact._tag === "ConsoleMessage" ? [{ text: fact.message.text, frame: fact.message.frame }] : []
+        ),
+        [{ text: "late", frame: Option.none() }]
+      )
+    }))
+
   /** An iframe under `parent`, with a window realm and a dedicated worker of its own, `<context>-worker`. */
   const addFrame = (handlers: Kit.Handlers<State.Event>, state: State.State, context: string, parent: string) => {
     handlers.apply("browsingContext.contextCreated", {
