@@ -302,6 +302,15 @@ const launchLayers = {
     Layer.provideMerge(NodeServices.layer)
   )
 }
+// The warmup that fills the directory. A save that fails only warns, so the set is looked for before the row is timed
+const fillStartupCache = async () => {
+  const runtime = ManagedRuntime.make(launchLayers["launch-cached"])
+  await runtime.runPromise(Effect.void)
+  await runtime.dispose()
+  const sets = fs.existsSync(startupCache) ? fs.readdirSync(startupCache) : []
+  if (!sets.some((name) => /^[0-9a-f]{16}-[0-9a-f]{16}$/.test(name))) throw new Error("Strider saved no startup cache")
+}
+if (engine === "firefox" && !remote) await fillStartupCache()
 const launchResults = await runScenarios(
   engine === "firefox" && !remote ? [launchScenario, launchCachedScenario] : [launchScenario],
   runs,
@@ -336,7 +345,6 @@ const launchResults = await runScenarios(
   log,
   onAttempt
 )
-if (launchResults.length > 1 && !fs.existsSync(startupCache)) throw new Error("Strider saved no startup cache")
 if (output !== undefined) fs.writeFileSync(path.join(output, "launch.json"), JSON.stringify(launchResults, null, 2))
 
 // One browser each from here on

@@ -33,7 +33,7 @@ const visit = Effect.fnUntraced(function*(startupCacheDirectory: string) {
   )
 })
 
-/** The one set in the directory, checked to hold the four files, and when and as what it was made. */
+/** The one set in the directory, checked to hold the four files and their sizes, and when and as what it was made. */
 const onlySet = Effect.fnUntraced(function*(directory: string) {
   const fs = yield* FileSystem.FileSystem
   const sets = yield* fs.readDirectory(directory)
@@ -43,6 +43,7 @@ const onlySet = Effect.fnUntraced(function*(directory: string) {
     "compatibility.ini",
     "scriptCache-child.bin",
     "scriptCache.bin",
+    "sizes.json",
     "startupCache.8.little"
   ])
   const { ino, mtime } = yield* fs.stat(set)
@@ -50,7 +51,7 @@ const onlySet = Effect.fnUntraced(function*(directory: string) {
 })
 
 layer(platform, { excludeTestServices: true, timeout: 60_000 })((it) => {
-  it.effect("fills the directory with nothing of the page, then starts from it", () =>
+  it.effect("fills the directory with nothing of the page, starts from it, and replaces another build's set", () =>
     Effect.gen(function*() {
       const fs = yield* FileSystem.FileSystem
       const directory = yield* fs.makeTempDirectoryScoped({ prefix: "strider-startup-cache-" })
@@ -64,17 +65,12 @@ layer(platform, { excludeTestServices: true, timeout: 60_000 })((it) => {
       // A launch Firefox rejected the set in would make it anew
       yield* visit(directory)
       assert.deepStrictEqual(yield* onlySet(directory), set)
-    }))
-
-  it.effect("replaces a set another build wrote", () =>
-    Effect.gen(function*() {
-      const fs = yield* FileSystem.FileSystem
-      const directory = yield* fs.makeTempDirectoryScoped({ prefix: "strider-startup-cache-" })
-      yield* visit(directory)
-      const set = yield* onlySet(directory)
       const ini = `${set.path}/compatibility.ini`
       const ours = yield* fs.readFileString(ini)
-      yield* fs.writeFileString(ini, ours.replace(/^LastVersion=.*$/m, "LastVersion=1.0_1/1"))
+      // Another build's, of the same length, so the recorded size still matches and Firefox is what turns it down
+      const theirs = ours.replace(/^(LastVersion=)./m, "$10")
+      assert.notStrictEqual(theirs, ours)
+      yield* fs.writeFileString(ini, theirs)
       yield* visit(directory)
       yield* onlySet(directory)
       assert.strictEqual(yield* fs.readFileString(ini), ours)

@@ -139,7 +139,7 @@ export const fillSummary = (fills: ReadonlyArray<Fill>): string => {
     ]
   })
   return [
-    `The launch that fills the directory, beside a plain head launch, in ${fills.length} untimed pairs.`,
+    `The launch that fills the directory, beside a plain head launch, in ${fills.length} pairs timed apart from the rounds.`,
     "",
     "| Phase | Plain | Filling | Filling − plain |",
     "|---|---|---|---|",
