@@ -120,6 +120,11 @@ it("excludes the Chromium-only scenarios from a Firefox run", () => {
   expect(supportedOn(selectScenarios(scenarios, "the-internet-drag", false), "firefox")).toEqual([])
 })
 
+it("rejects an unknown scenario name in an ordinary run", () => {
+  const { only } = parseOptions(["--only", "no-such-scenario"])
+  expect(() => selectScenarios(scenarios, only, false)).toThrow("Unknown scenarios: no-such-scenario")
+})
+
 it("applies the Firefox exclusion in the scenario runner", () => {
   // Execute the runner's selection before recording fetch or browser startup. Calling the helper directly would
   // miss a runner that accidentally stopped using it.
