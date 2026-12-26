@@ -17,9 +17,9 @@
  *   and then the fold hears of the end. Sessions that end with their parent are queued ahead of it, descendants
  *   first. The one exception: while a parent's held events still hold a child's attach, the fold doesn't know the
  *   child, so the child's end is held with them and folded in its place among them, or, if it isn't reached there,
- *   before its parent's end. A session's first sync starts even if its end is already queued, as when its attach and detach come in
- *   one read. A resync after the end is skipped, so if folding the held events loses integrity, the rest are
- *   dropped and the end is delivered.
+ *   before its parent's end. A session's first sync starts even if its end is already queued, as when its attach
+ *   and detach come in one read. A resync after the end is skipped, so if folding the held events loses integrity,
+ *   the rest are dropped and the end is delivered.
  * - **Overlapping syncs.** Syncs of one session may overlap, and each snapshot replaces the last one applied, in
  *   the order they complete. Every held event stays held until the last pending sync is done: a snapshot applied
  *   while another sync is pending has the held events after it folded on top, and keeps them for the next, so
