@@ -43,7 +43,7 @@ const runRecordingModes = async (args: ReadonlyArray<string>) => {
       Effect: { scoped: () => undefined },
       process: {
         stderr: { write: (text: string) => stderr += text },
-        exit: (code: number) => {
+        exit: (code = 0) => {
           status ??= code
           // Stops the lines there, as the process would
           throw new Error("process.exit")
