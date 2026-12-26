@@ -837,27 +837,30 @@ describe("SharedContext", () => {
           })
         })(sink).pipe(Effect.map((fake): Adapter.AdapterConnection => ({
           ...fake,
-          realm: (document) => Effect.succeed(Target.RealmId.make(String(document))),
-          evaluate: (realm) =>
-            String(realm) === String(child)
-              ? Deferred.succeed(entered, undefined).pipe(Effect.andThen(Effect.never))
-              : Effect.succeed({
-                _tag: "Value",
-                value: {
-                  type: "string",
-                  value: JSON.stringify({
-                    origin: "https://example.test",
-                    localStorage: reads++ === 0 ? 1 : 0,
-                    databases: 0,
-                    registrations: 0
-                  })
-                }
-              })
+          realm: (document) => Effect.succeed(Target.RealmId.make(String(document)))
         })))
       })
       yield* Effect.gen(function*() {
         const shared = yield* SharedContext.Shared
         const before = yield* shared.current
+        // Leave the enclosing five-second bound as the only timer. A separate adapter timeout could
+        // finish the frame read first and let the whole read return normally.
+        const { adapter } = modelOf(before)
+        ;(adapter as { evaluate: typeof adapter.evaluate }).evaluate = (realm) =>
+          String(realm) === String(child)
+            ? Deferred.succeed(entered, undefined).pipe(Effect.andThen(Effect.never))
+            : Effect.succeed({
+              _tag: "Value",
+              value: {
+                type: "string",
+                value: JSON.stringify({
+                  origin: "https://example.test",
+                  localStorage: reads++ === 0 ? 1 : 0,
+                  databases: 0,
+                  registrations: 0
+                })
+              }
+            })
         const running = yield* Effect.forkChild(guarded("stalled frame", () =>
           Effect.gen(function*() {
             const page = yield* SharedContext.newPage
