@@ -1,7 +1,8 @@
 /**
  * Navigations on BiDi: the `browsingContext` domain's navigation events as L1's navigations and documents, and
  * the commands that start them. A navigation command whose reply is an error may still have started a
- * navigation, whose outcome the events report; one that never started ends at once.
+ * navigation, whose outcome the events report; one that never started ends at once, unless its document request
+ * is already out under another navigation's identity (`HeldCommand`).
  */
 import * as Cause from "effect/Cause"
 import * as Deferred from "effect/Deferred"

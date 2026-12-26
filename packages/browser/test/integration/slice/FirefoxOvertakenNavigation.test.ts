@@ -9,6 +9,7 @@ import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as Layer from "effect/Layer"
+import * as Option from "effect/Option"
 import * as http from "node:http"
 import type { AddressInfo } from "node:net"
 import { assertPinned, firefox } from "../browsers.ts"
@@ -54,6 +55,8 @@ describe("Firefox navigation overtaken by the page's own", () => {
         const exit = yield* Effect.exit(page.goto(`${origin}/arrived`, { waitUntil: "load" }))
         yield* Fiber.join(navigating)
         if (Exit.isSuccess(exit)) {
+          assert(exit.value._tag === "Committed", exit.value._tag)
+          assert.strictEqual(Option.getOrThrow(exit.value.response).url, `${origin}/arrived`)
           assert.strictEqual(yield* page.evaluate(() => document.title), "Arrived")
         } else {
           const error = Cause.squash(exit.cause)

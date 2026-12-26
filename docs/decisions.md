@@ -738,7 +738,12 @@ correlation is released on completion or interruption, and all correlation state
 The one retained completed failure is not a live reservation and is cleared when its document arrives or a normal
 commit supersedes it after outstanding correlation finishes. No public operation or policy is added.
 
-BiDi wire navigation identities do not alone prove logical supersession. Firefox can restart a navigation under
+BiDi wire navigation identities do not alone prove logical supersession, nor does a command's error prove that
+its navigation failed. Firefox can send a command's document request before starting its navigation, labeled with
+another navigation in flight that isn't going there, and then fail the command. The command keeps that request and
+stays open: its navigation takes the request as it starts, or ends superseded if the request is aborted or the other
+navigation wins, or failed with the request's own error, or with the command's error once the page shows that nothing
+replaced the other. Failing it at the error reply was rejected, since Firefox then loads the page. Firefox can restart a navigation under
 another identity that sends no document request of its own and commits the first identity's response, as after a
 delayed load of the current document or over an interrupted load. A later start for the same destination, while one
 navigation is active with its document request, not aborted, and no competing reservation, is that navigation
