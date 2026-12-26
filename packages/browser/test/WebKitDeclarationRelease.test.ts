@@ -91,9 +91,13 @@ const route: Adapter.Declaration = { _tag: "Intercept", patterns: ["*/a"], phase
 const inspector = () => {
   const held = { replies: undefined as Deferred.Deferred<void> | undefined }
   const has = { enabled: false, patterns: 0 }
+  const disabled = { times: 0 }
   const send: Send = (method) => {
     const refused = method === "Network.setInterceptionEnabled" && has.enabled && enabling
-    if (method === "Network.setInterceptionEnabled") has.enabled = enabling
+    if (method === "Network.setInterceptionEnabled") {
+      has.enabled = enabling
+      if (!enabling) disabled.times++
+    }
     if (method === "Network.addInterception") has.patterns++
     if (method === "Network.removeInterception") has.patterns--
     const reply = refused
@@ -115,6 +119,7 @@ const inspector = () => {
   return {
     held,
     has,
+    disabled,
     send: (method: string, params?: unknown) => {
       enabling = (params as { readonly enabled?: boolean } | undefined)?.enabled === true
       return send(method)
@@ -156,6 +161,79 @@ describe("WebKit interception declarations", () => {
       yield* Declare.declare(state, scope, route).pipe(Scope.provide(yield* Scope.make()))
       assert.deepStrictEqual(webkit.has, { enabled: true, patterns: 1 })
     }))
+
+  it.effect("leaves interception enabled for a request paused before its removal is answered", () =>
+    Effect.gen(function*() {
+      const webkit = inspector()
+      const { state, scope } = make(webkit.send)
+      Object.assign(state, { cleanupScope: yield* Effect.scope })
+      const first = yield* Scope.make()
+      yield* Declare.declare(state, scope, route).pipe(Scope.provide(first))
+      const replies = yield* Deferred.make<void>()
+      webkit.held.replies = replies
+      const closing = yield* Scope.close(first, Exit.void).pipe(Effect.forkChild)
+      yield* settle
+      state.pausedRequests.set([...state.pages.values()][0]!.target!, 1)
+      yield* Deferred.succeed(replies, undefined)
+      yield* Fiber.join(closing)
+      assert.strictEqual(webkit.disabled.times, 0)
+    }).pipe(Effect.scoped))
+
+  it.effect("leaves interception enabled for a route declared once its removal is answered", () =>
+    Effect.gen(function*() {
+      const webkit = inspector()
+      const { state, scope } = make(webkit.send)
+      Object.assign(state, { cleanupScope: yield* Effect.scope })
+      const first = yield* Scope.make()
+      yield* Declare.declare(state, scope, route).pipe(Scope.provide(first))
+      const replies = yield* Deferred.make<void>()
+      webkit.held.replies = replies
+      const closing = yield* Scope.close(first, Exit.void).pipe(Effect.forkChild)
+      yield* settle
+      // Holds the target's permit, so the route is registered before anything more is decided
+      const lock = [...state.pages.values()][0]!.target!.interceptLock!
+      yield* lock.take(1)
+      webkit.held.replies = undefined
+      yield* Deferred.succeed(replies, undefined)
+      yield* settle
+      const declaring = yield* Declare.declare(state, scope, route).pipe(
+        Scope.provide(yield* Scope.make()),
+        Effect.forkChild
+      )
+      yield* settle
+      yield* lock.release(1)
+      yield* Fiber.join(closing)
+      yield* Fiber.join(declaring)
+      assert.strictEqual(webkit.disabled.times, 0)
+      assert.deepStrictEqual(webkit.has, { enabled: true, patterns: 1 })
+    }).pipe(Effect.scoped))
+
+  it.effect("leaves disabling to the reconciliation that wrote the last removal", () =>
+    Effect.gen(function*() {
+      const webkit = inspector()
+      const { state, scope } = make(webkit.send)
+      Object.assign(state, { cleanupScope: yield* Effect.scope })
+      const first = yield* Scope.make()
+      const second = yield* Scope.make()
+      yield* Declare.declare(state, scope, route).pipe(Scope.provide(first))
+      yield* Declare.declare(state, scope, { ...route, patterns: ["*/b"] }).pipe(Scope.provide(second))
+      const earlier = yield* Deferred.make<void>()
+      const later = yield* Deferred.make<void>()
+      webkit.held.replies = earlier
+      const closingFirst = yield* Scope.close(first, Exit.void).pipe(Effect.forkChild)
+      yield* settle
+      webkit.held.replies = later
+      const closingSecond = yield* Scope.close(second, Exit.void).pipe(Effect.forkChild)
+      yield* settle
+      webkit.held.replies = undefined
+      yield* Deferred.succeed(earlier, undefined)
+      yield* Fiber.join(closingFirst)
+      // A request paused by the second pattern may still be on its way
+      assert.strictEqual(webkit.disabled.times, 0)
+      yield* Deferred.succeed(later, undefined)
+      yield* Fiber.join(closingSecond)
+      assert.strictEqual(webkit.disabled.times, 1)
+    }).pipe(Effect.scoped))
 
   it.effect("adds a route again while its removal is unanswered", () =>
     Effect.gen(function*() {
