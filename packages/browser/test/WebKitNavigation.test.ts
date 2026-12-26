@@ -522,7 +522,8 @@ describe("WebKit provisional target load transfer", () => {
       method: "Target.targetCreated",
       params: { targetInfo: { targetId: "t1", type: "page", isProvisional: options?.firstProvisional } }
     })
-    const page = yield* until(options?.firstTree === undefined ? "PageReady" : "PageAdded")
+    const held = options?.firstTree !== undefined || options?.holdTreeFor?.has("t1") === true
+    const page = yield* until(held ? "PageAdded" : "PageReady")
     yield* drain
     seen.length = 0
 
@@ -735,6 +736,19 @@ describe("WebKit provisional target load transfer", () => {
       yield* f.drain
       assert.strictEqual(navigation.pollUnsafe()?._tag, "Failure")
     }))
+
+  for (const firstProvisional of [false, true]) {
+    const reported = firstProvisional ? " reported provisional" : ""
+    it.effect(`fails an attached page whose first target${reported} cannot read its resource tree`, () =>
+      Effect.gen(function*() {
+        const f = yield* makeCoopFixture({ firstProvisional, holdTreeFor: new Set(["t1"]), rejectTreeFor: "t1" })
+        yield* Deferred.await(f.treeStarted.get("t1")!)
+        yield* Deferred.succeed(f.heldTrees.get("t1")!, undefined)
+        const failed = yield* f.until("PageInitializationFailed")
+        assert.strictEqual(failed.page, f.pageId)
+        assert.isFalse(f.seen.some((fact) => fact._tag === "PageReady"))
+      }))
+  }
 
   it.effect("does not ready an attached page from a superseded first provisional target", () =>
     Effect.gen(function*() {
