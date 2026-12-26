@@ -20,15 +20,34 @@ export const keyOf = (partition: Partition) => `${partition.origin} under ${part
 /** Whether an origin can hold storage a later case would read: an http(s) one; an opaque origin has none. */
 export const holdsStorage = (origin: string) => /^https?:/.test(origin)
 
-/** The read, run in the realm: the realm's origin and how much of each kind of storage it reaches. */
+/**
+ * The read, run in the realm: the realm's origin and how much of each kind of storage it reaches. It runs in the page's
+ * own world (another would cost Firefox a wait for each), so it throws, leaving the realm unread and its origin to be
+ * read from a new document, where the page replaced what it reads or a read fails. An opaque origin's refusal holds
+ * nothing. The JSON is put together by hand, which a replaced `JSON` can't change.
+ */
 const storageRead = `async () => {
-  const count = async (read) => { try { return await read() } catch { return 0 } }
-  return JSON.stringify({
-    origin: location.origin,
-    localStorage: await count(() => localStorage.length),
-    databases: await count(async () => typeof indexedDB.databases === "function" ? (await indexedDB.databases()).length : 0),
-    registrations: await count(async () => navigator.serviceWorker ? (await navigator.serviceWorker.getRegistrations()).length : 0)
-  })
+  const native = (value) => typeof value === "function" && Function.prototype.toString.call(value).includes("[native code]")
+  const getter = (on, name) => Object.getOwnPropertyDescriptor(on, name)?.get
+  const container = navigator.serviceWorker
+  if (
+    !native(getter(window, "localStorage")) || !native(getter(Storage.prototype, "length")) ||
+    !native(getter(window, "indexedDB")) || !native(IDBFactory.prototype.databases) ||
+    Object.hasOwn(indexedDB, "databases") ||
+    (container && (Object.hasOwn(container, "getRegistrations") || !native(ServiceWorkerContainer.prototype.getRegistrations)))
+  ) throw new Error("The page replaced its storage")
+  const count = async (read) => {
+    try {
+      return await read()
+    } catch (error) {
+      if (error?.name === "SecurityError") return 0
+      throw error
+    }
+  }
+  const local = await count(() => localStorage.length)
+  const databases = await count(async () => (await indexedDB.databases()).length)
+  const registrations = await count(async () => container ? (await container.getRegistrations()).length : 0)
+  return \`{"origin":"\${location.origin}","localStorage":\${local},"databases":\${databases},"registrations":\${registrations}}\`
 }`
 
 /** One realm's storage, named; `undefined` when the realm has gone or didn't answer. */

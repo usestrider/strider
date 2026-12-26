@@ -148,24 +148,38 @@ export const sharedContextChecks = (name: string, backend: Layer.Layer<Browser.B
         timeout
       )
 
+      /** Leaves a `localStorage` item and an IndexedDB database in the page's own world. */
+      const leaveStorage = async () => {
+        localStorage.setItem("left", "1")
+        await new Promise<void>((resolve, reject) => {
+          const opening = indexedDB.open("left")
+          opening.onsuccess = () => {
+            opening.result.close()
+            resolve()
+          }
+          opening.onerror = () => reject(opening.error)
+        })
+      }
+      const storage = [/1 localStorage item\(s\) on /, /1 IndexedDB database\(s\) on /]
+
       const shown = {
         "a cookie": {
-          script: `document.cookie = "left=1; max-age=600"`,
+          leave: [() => {
+            document.cookie = "left=1; max-age=600"
+          }],
           named: [/a cookie left for /]
         },
-        "localStorage and IndexedDB": {
-          script:
-            `localStorage.setItem("left", "1"); await new Promise((resolve, reject) => { const opening = indexedDB.open("left"); opening.onsuccess = () => { opening.result.close(); resolve() }; opening.onerror = () => reject(opening.error) })`,
-          named: [/1 localStorage item\(s\) on /, /1 IndexedDB database\(s\) on /]
-        },
+        "localStorage and IndexedDB": { leave: [leaveStorage], named: storage },
         "storage behind a replaced localStorage and indexedDB": {
-          script:
-            `localStorage.setItem("left", "1"); await new Promise((resolve, reject) => { const opening = indexedDB.open("left"); opening.onsuccess = () => { opening.result.close(); resolve() }; opening.onerror = () => reject(opening.error) }); Object.defineProperty(window, "localStorage", { configurable: true, value: { length: 0 } }); IDBFactory.prototype.databases = async () => []; JSON.stringify = () => "{}"`,
-          named: [/1 localStorage item\(s\) on /, /1 IndexedDB database\(s\) on /]
+          leave: [leaveStorage, () => {
+            Object.defineProperty(window, "localStorage", { configurable: true, value: { length: 0 } })
+            IDBFactory.prototype.databases = () => Promise.resolve([])
+          }],
+          named: storage
         }
       }
 
-      for (const [what, { named, script }] of Object.entries(shown)) {
+      for (const [what, { leave, named }] of Object.entries(shown)) {
         it.effect(
           `names ${what} left by the page it shows, and replaces the shared context`,
           () =>
@@ -176,7 +190,7 @@ export const sharedContextChecks = (name: string, backend: Layer.Layer<Browser.B
               yield* Effect.scoped(Effect.gen(function*() {
                 const page = yield* SharedContext.newPage
                 yield* page.goto(fixtureUrl(origin, "<p>shown</p>"), { waitUntil: "load" })
-                yield* page.evaluateInMainWorld(`(async () => { ${script} })()`)
+                for (const each of leave) yield* page.evaluateInMainWorld(each)
               }))
               const left = (yield* shared.settle).join("; ")
               for (const each of named) assert.match(left, each)
