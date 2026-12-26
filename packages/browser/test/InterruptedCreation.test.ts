@@ -5,6 +5,7 @@
  */
 import { assert, describe, it } from "@effect/vitest"
 import { Browser, Capability, Deadline, type Page } from "@usestrider/browser"
+import * as Target from "@usestrider/browser/cdp/Target"
 import * as Clock from "effect/Clock"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
@@ -13,10 +14,13 @@ import * as Fiber from "effect/Fiber"
 import * as Layer from "effect/Layer"
 import * as Scope from "effect/Scope"
 import * as TestClock from "effect/testing/TestClock"
-import type * as Adapter from "../src/internal/adapter.ts"
+import * as Adapter from "../src/internal/adapter.ts"
 import * as BrowserImpl from "../src/internal/browser.ts"
 import * as BrowserClock from "../src/internal/browserClock.ts"
+import * as CdpWire from "../src/internal/cdpWire.ts"
 import * as Fake from "../src/internal/fake.ts"
+import * as ProtocolClient from "../src/internal/protocolClient.ts"
+import { makeBrowser } from "./utils/FakeBrowser.ts"
 
 /** Holds each creation, after the browser made it, until its gate opens, and keeps what was closed. */
 const makeGates = Effect.gen(function*() {
@@ -26,7 +30,11 @@ const makeGates = Effect.gen(function*() {
     authenticator: yield* Deferred.make<void>(),
     asked: yield* Deferred.make<void>(),
     closed: [] as Array<string>,
-    made: [] as Array<string>
+    made: [] as Array<string>,
+    /** When set, the next page is asked for with this command instead, which a test answers. */
+    command: undefined as Effect.Effect<never, Adapter.AdapterError> | undefined,
+    /** When set, the browser leaves every close of a page unanswered. */
+    silent: false
   }
 })
 
@@ -60,9 +68,9 @@ const held = (gates: Gates): Layer.Layer<Browser.Browser> =>
               return {
                 ...fake,
                 createPage: (context: Parameters<typeof fake.createPage>[0]) =>
-                  hold(gates.page, fake.createPage(context)),
+                  Effect.suspend(() => gates.command ?? hold(gates.page, fake.createPage(context))),
                 closePage: (...args: Parameters<typeof fake.closePage>) =>
-                  closing(String(args[0]), fake.closePage(...args)),
+                  Effect.suspend(() => gates.silent ? Effect.never : closing(String(args[0]), fake.closePage(...args))),
                 createUserContext: (options: Parameters<typeof fake.createUserContext>[0]) =>
                   hold(gates.context, fake.createUserContext(options)),
                 removeUserContext: (context: Parameters<typeof fake.removeUserContext>[0]) =>
@@ -89,6 +97,124 @@ const run = <A, E>(
 ) => Effect.flatMap(makeGates, (gates) => body(gates).pipe(Effect.provide(held(gates)), Effect.scoped))
 
 const defaultContext = Effect.flatMap(Browser.Browser, (browser) => browser.defaultContext.control)
+
+/**
+ * A `newPage` in a scope of its own whose command, sent by a protocol client over a scripted browser, gets no reply
+ * by its deadline: the `newPage` has timed out, and the test answers the command, or not.
+ */
+const timedOut = Effect.fnUntraced(function*(gates: Gates) {
+  const browser = yield* makeBrowser
+  const clock = yield* Effect.clockWith(Effect.succeed)
+  const client = yield* ProtocolClient.make(browser.transport, CdpWire.wire, {
+    replyClock: clock
+  })
+  const context = yield* defaultContext
+  const scope = yield* Scope.make()
+  gates.command = client.root.send(Target.createTarget({ url: "about:blank" })).pipe(
+    Effect.mapError((error) => new Adapter.AdapterError({ reason: { _tag: "Protocol", error } })),
+    // A test never answers with a target: the model has no page for one
+    Effect.andThen(Effect.never)
+  )
+  const fiber = yield* context.newPage.pipe(
+    Deadline.within("1 second"),
+    Effect.flip,
+    Scope.provide(scope),
+    Effect.forkScoped
+  )
+  const command = yield* browser.next
+  assert.strictEqual(command.method, "Target.createTarget")
+  yield* TestClock.adjust("1 second")
+  assert.isTrue(Deadline.isTimeout(yield* Fiber.join(fiber)))
+  const closing = yield* Scope.close(scope, Exit.void).pipe(Effect.forkScoped)
+  yield* settle
+  return { browser, command, closing }
+})
+
+describe("A creation that gets no reply by its deadline", () => {
+  it.effect("is waited for until what a late reply hands out is closed", () =>
+    run((gates) =>
+      Effect.gen(function*() {
+        const { browser, closing, command } = yield* timedOut(gates)
+        assert.isUndefined(closing.pollUnsafe(), "the scope closed before the reply")
+        yield* browser.receive({ id: command.id, result: { targetId: "T" } })
+        const close = yield* browser.next
+        assert.strictEqual(close.method, "Target.closeTarget")
+        assert.deepStrictEqual(close.params, { targetId: "T" })
+        yield* settle
+        assert.isUndefined(closing.pollUnsafe(), "the scope closed before the close was answered")
+        yield* browser.receive({ id: close.id, result: { success: true } })
+        yield* browser.delivered
+        yield* settle
+        assert.isDefined(closing.pollUnsafe())
+      })
+    ))
+
+  it.effect("is waited for no longer once the browser refuses it", () =>
+    run((gates) =>
+      Effect.gen(function*() {
+        const { browser, closing, command } = yield* timedOut(gates)
+        yield* browser.receive({ id: command.id, error: { code: -32000, message: "refused" } })
+        yield* browser.delivered
+        yield* settle
+        assert.isDefined(closing.pollUnsafe())
+      })
+    ))
+
+  it.effect("is waited for no longer once the connection is lost", () =>
+    run((gates) =>
+      Effect.gen(function*() {
+        const { browser, closing } = yield* timedOut(gates)
+        yield* browser.lose("gone")
+        yield* settle
+        assert.isDefined(closing.pollUnsafe())
+      })
+    ))
+
+  for (const first of ["the owned page", "the creation"] as const) {
+    it.effect(`costs one budget beside an owned page on a silent browser, ${first} first`, () =>
+      run((gates) =>
+        Effect.gen(function*() {
+          yield* Deferred.succeed(gates.page, undefined)
+          const context = yield* defaultContext
+          const scope = yield* Scope.make()
+          const browser = yield* makeBrowser
+          const clock = yield* Effect.clockWith(Effect.succeed)
+          const client = yield* ProtocolClient.make(browser.transport, CdpWire.wire, {
+            replyClock: clock
+          })
+          const owned = context.newPage.pipe(Scope.provide(scope))
+          const abandoned = Effect.gen(function*() {
+            gates.command = client.root.send(Target.createTarget({ url: "about:blank" })).pipe(
+              Effect.mapError((error) => new Adapter.AdapterError({ reason: { _tag: "Protocol", error } })),
+              Effect.andThen(Effect.never)
+            )
+            const fiber = yield* context.newPage.pipe(
+              Deadline.within("1 second"),
+              Effect.flip,
+              Scope.provide(scope),
+              Effect.forkScoped
+            )
+            yield* browser.next
+            yield* TestClock.adjust("1 second")
+            yield* Fiber.join(fiber)
+            gates.command = undefined
+          })
+          if (first === "the owned page") {
+            yield* owned
+            yield* abandoned
+          } else {
+            yield* abandoned
+            yield* owned
+          }
+          gates.silent = true
+          const closing = yield* Scope.close(scope, Exit.void).pipe(Effect.forkScoped)
+          yield* TestClock.adjust("30 seconds")
+          yield* settle
+          assert.isDefined(closing.pollUnsafe(), "the scope waits longer than one budget")
+        })
+      ))
+  }
+})
 
 describe("A creation whose caller is interrupted", () => {
   it.effect("newPage ends before its page is made, and the page is closed once it is", () =>
