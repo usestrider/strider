@@ -112,11 +112,7 @@ describe("CDP page resynchronization", () => {
         assert.isTrue(facts.some((fact) => fact._tag === "PageReady"))
         loader = "replacement"
         // An undecodable frame event invalidates the fold; the fresh tree is the only evidence of the new document.
-        yield* browser.receive({
-          sessionId: "S1",
-          method: "Page.frameNavigated",
-          params: { frame: {} }
-        })
+        yield* browser.receive({ sessionId: "S1", method: "Page.frameNavigated", params: { frame: {} } })
         yield* drain
         const commits = facts.filter((fact) => fact._tag === "DocumentCommitted")
         assert.lengthOf(commits, 2)
@@ -128,117 +124,92 @@ describe("CDP page resynchronization", () => {
 describe("CDP iframe session ending during its sync", () => {
   for (const answered of [false, true]) {
     const when = answered ? " whose replies arrive with its detach" : " whose replies never come"
-    it.effect(
-      `keeps the document the parent committed after the end of an iframe session${when}`,
-      () =>
-        withProtocolScheduler((drain) =>
-          Effect.gen(function*() {
-            const browser = yield* makeBrowser
-            const facts: Array<Adapter.Fact> = []
-            const frame = (id: string, loaderId: string, url: string, parentId?: string) => ({
-              id,
-              ...(parentId === undefined ? {} : { parentId }),
-              loaderId,
-              url,
-              securityOrigin: new URL(url).origin,
-              mimeType: "text/html"
-            })
-            const pending: Array<{ readonly id: number; readonly sessionId?: string | undefined }> = []
-            yield* Effect.gen(function*() {
-              while (true) {
-                const command = yield* browser.next
-                // The iframe's sync is still pending when its session ends
-                if (command.sessionId === "S2") {
-                  pending.push(command)
-                  continue
+    it.effect(`keeps the document the parent committed after the end of an iframe session${when}`, () =>
+      withProtocolScheduler((drain) =>
+        Effect.gen(function*() {
+          const browser = yield* makeBrowser
+          const facts: Array<Adapter.Fact> = []
+          const frame = (id: string, loaderId: string, url: string, parentId?: string) => ({
+            id,
+            ...(parentId === undefined ? {} : { parentId }),
+            loaderId,
+            url,
+            securityOrigin: new URL(url).origin,
+            mimeType: "text/html"
+          })
+          const pending: Array<{ readonly id: number; readonly sessionId?: string | undefined }> = []
+          yield* Effect.gen(function*() {
+            while (true) {
+              const command = yield* browser.next
+              // The iframe's sync is still pending when its session ends
+              if (command.sessionId === "S2") {
+                pending.push(command)
+                continue
+              }
+              const result = command.method === "Browser.getVersion"
+                ? {
+                  protocolVersion: "1.3",
+                  product: "Chrome/155.0.8059.79",
+                  revision: "test",
+                  userAgent: "HeadlessChrome",
+                  jsVersion: "test"
                 }
-                const result = command.method === "Browser.getVersion"
-                  ? {
-                    protocolVersion: "1.3",
-                    product: "Chrome/155.0.8059.79",
-                    revision: "test",
-                    userAgent: "HeadlessChrome",
-                    jsVersion: "test"
-                  }
-                  : command.method === "Target.getBrowserContexts"
-                  ? { browserContextIds: [] }
-                  : command.method === "Page.getFrameTree"
-                  ? { frameTree: { frame: frame("T1", "page", "http://127.0.0.1/") } }
-                  : {}
-                yield* browser.receive({ id: command.id, sessionId: command.sessionId, result })
-              }
-            }).pipe(Effect.forkScoped)
-            yield* CdpAdapter.connect(browser.transport, {
-              ownership: "attached",
-              sink: (fact) => Effect.sync(() => void facts.push(fact))
-            })
-            const attach = (sessionId: string, targetInfo: object, parent?: string) =>
-              browser.receive({
-                method: "Target.attachedToTarget",
-                ...(parent === undefined ? {} : { sessionId: parent }),
-                params: {
-                  sessionId,
-                  targetInfo: { title: "", attached: true, ...targetInfo },
-                  waitingForDebugger: false
-                }
-              })
-            yield* attach("S1", { targetId: "T1", type: "page", url: "http://127.0.0.1/" })
-            yield* drain
-            // An out-of-process iframe already running, as one found when attaching to a browser
-            yield* attach(
-              "S2",
-              {
-                targetId: "F1",
-                type: "iframe",
-                url: "http://localhost/cross",
-                parentFrameId: "T1"
-              },
-              "S1"
-            )
-            yield* drain
-            // The order recorded on Chromium 155: the iframe's commit, its detach, then the parent's commit for the frame
-            yield* browser.receive({
-              sessionId: "S2",
-              method: "Page.frameNavigated",
-              params: {
-                frame: frame("F1", "cross", "http://localhost/cross2", "T1"),
-                type: "Navigation"
-              }
-            })
-            // In one read, the replies are still unhandled when the parent's events are queued
-            if (answered) {
-              for (const command of pending.splice(0)) {
-                yield* browser.receive({
-                  id: command.id,
-                  sessionId: command.sessionId,
-                  result: {}
-                })
-              }
+                : command.method === "Target.getBrowserContexts"
+                ? { browserContextIds: [] }
+                : command.method === "Page.getFrameTree"
+                ? { frameTree: { frame: frame("T1", "page", "http://127.0.0.1/") } }
+                : {}
+              yield* browser.receive({ id: command.id, sessionId: command.sessionId, result })
             }
-            yield* browser.receive({
-              sessionId: "S1",
-              method: "Target.detachedFromTarget",
-              params: { sessionId: "S2", targetId: "F1" }
+          }).pipe(Effect.forkScoped)
+          yield* CdpAdapter.connect(browser.transport, {
+            ownership: "attached",
+            sink: (fact) => Effect.sync(() => void facts.push(fact))
+          })
+          const attach = (sessionId: string, targetInfo: object, parent?: string) =>
+            browser.receive({
+              method: "Target.attachedToTarget",
+              ...(parent === undefined ? {} : { sessionId: parent }),
+              params: { sessionId, targetInfo: { title: "", attached: true, ...targetInfo }, waitingForDebugger: false }
             })
-            yield* browser.receive({
-              sessionId: "S1",
-              method: "Page.frameNavigated",
-              params: {
-                frame: frame("F1", "back", "http://127.0.0.1/back", "T1"),
-                type: "Navigation"
-              }
-            })
-            yield* drain
-            const urls = facts.flatMap((fact) =>
-              fact._tag === "DocumentCommitted" && /cross|back/.test(fact.url) ? [fact.url] : []
-            )
-            assert.deepStrictEqual(urls.slice(-2), [
-              "http://localhost/cross2",
-              "http://127.0.0.1/back"
-            ])
-          }).pipe(Effect.scoped)
-        )
-    )
+          yield* attach("S1", { targetId: "T1", type: "page", url: "http://127.0.0.1/" })
+          yield* drain
+          // An out-of-process iframe already running, as one found when attaching to a browser
+          yield* attach(
+            "S2",
+            { targetId: "F1", type: "iframe", url: "http://localhost/cross", parentFrameId: "T1" },
+            "S1"
+          )
+          yield* drain
+          // The order recorded on Chromium 155: the iframe's commit, its detach, then the parent's commit for the frame
+          yield* browser.receive({
+            sessionId: "S2",
+            method: "Page.frameNavigated",
+            params: { frame: frame("F1", "cross", "http://localhost/cross2", "T1"), type: "Navigation" }
+          })
+          // In one read, the replies are still unhandled when the parent's events are queued
+          if (answered) {
+            for (const command of pending.splice(0)) {
+              yield* browser.receive({ id: command.id, sessionId: command.sessionId, result: {} })
+            }
+          }
+          yield* browser.receive({
+            sessionId: "S1",
+            method: "Target.detachedFromTarget",
+            params: { sessionId: "S2", targetId: "F1" }
+          })
+          yield* browser.receive({
+            sessionId: "S1",
+            method: "Page.frameNavigated",
+            params: { frame: frame("F1", "back", "http://127.0.0.1/back", "T1"), type: "Navigation" }
+          })
+          yield* drain
+          const urls = facts.flatMap((fact) =>
+            fact._tag === "DocumentCommitted" && /cross|back/.test(fact.url) ? [fact.url] : []
+          )
+          assert.deepStrictEqual(urls.slice(-2), ["http://localhost/cross2", "http://127.0.0.1/back"])
+        }).pipe(Effect.scoped)
+      ))
   }
 })
 
@@ -275,14 +246,11 @@ describe("CDP undecided pause recovery", () => {
               facts.push(fact)
             })
         })
-        yield* adapter.declare(
-          { _tag: "UserContext", context: adapter.defaultContext },
-          {
-            _tag: "Intercept",
-            patterns: ["*"],
-            phases: ["request"]
-          }
-        )
+        yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
+          _tag: "Intercept",
+          patterns: ["*"],
+          phases: ["request"]
+        })
         yield* browser.receive({
           method: "Target.attachedToTarget",
           params: {
@@ -319,15 +287,9 @@ describe("CDP undecided pause recovery", () => {
         yield* drain
         assert.strictEqual(facts.filter((fact) => fact._tag === "ObligationOpened").length, 0)
         // Schema-decode failure enters the same integrity-loss hook as dropped queued events.
-        yield* browser.receive({
-          sessionId: "SW",
-          method: "Network.requestWillBeSent",
-          params: {}
-        })
+        yield* browser.receive({ sessionId: "SW", method: "Network.requestWillBeSent", params: {} })
         yield* drain
-        const openedBeforeAnotherEvent = facts.filter(
-          (fact) => fact._tag === "ObligationOpened"
-        ).length
+        const openedBeforeAnotherEvent = facts.filter((fact) => fact._tag === "ObligationOpened").length
         // An unrelated event flushes the queued route notification: recovery must not depend on one arriving.
         yield* browser.receive({
           sessionId: "SW",
@@ -344,268 +306,120 @@ describe("CDP undecided pause recovery", () => {
       })
     ).pipe(Effect.scoped))
 
-  it.effect(
-    "flushes Fetch.continueRequest on worker integrity loss after the route is removed",
-    () =>
-      withProtocolScheduler((drain) =>
-        Effect.gen(function*() {
-          const browser = yield* makeBrowser
-          const facts: Array<Adapter.Fact> = []
-          const commands: Array<Sent> = []
-          yield* Effect.gen(function*() {
-            while (true) {
-              const command = yield* browser.next
-              commands.push(command)
-              yield* browser.receive({
-                id: command.id,
-                sessionId: command.sessionId,
-                result: command.method === "Browser.getVersion"
-                  ? {
-                    protocolVersion: "1.3",
-                    product: "Chrome/155.0.8059.79",
-                    revision: "test",
-                    userAgent: "HeadlessChrome",
-                    jsVersion: "test"
-                  }
-                  : command.method === "Target.getBrowserContexts"
-                  ? { browserContextIds: [], defaultBrowserContextId: "default" }
-                  : {}
-              })
-            }
-          }).pipe(Effect.forkScoped)
-          const adapter = yield* CdpAdapter.connect(browser.transport, {
-            ownership: "launched",
-            sink: (fact) =>
-              Effect.sync(() => {
-                facts.push(fact)
-              })
-          })
-          const routeScope = yield* Scope.make()
-          yield* Effect.addFinalizer(() => Scope.close(routeScope, Exit.void))
-          yield* adapter
-            .declare(
-              { _tag: "UserContext", context: adapter.defaultContext },
-              {
-                _tag: "Intercept",
-                patterns: ["*"],
-                phases: ["request"]
-              }
-            )
-            .pipe(Scope.provide(routeScope))
-          yield* browser.receive({
-            method: "Target.attachedToTarget",
-            params: {
-              sessionId: "SW",
-              targetInfo: {
-                targetId: "worker",
-                type: "service_worker",
-                title: "",
-                url: "https://worker.test/sw.js",
-                attached: true,
-                browserContextId: "default"
-              },
-              waitingForDebugger: true
-            }
-          })
-          yield* drain
-          yield* browser.receive({
-            sessionId: "SW",
-            method: "Fetch.requestPaused",
-            params: {
-              requestId: "F1",
-              networkId: "R1",
-              frameId: "T1",
-              resourceType: "Fetch",
-              request: {
-                url: "https://worker.test/favicon.ico",
-                method: "GET",
-                headers: {},
-                initialPriority: "High",
-                referrerPolicy: "strict-origin-when-cross-origin"
-              }
-            }
-          })
-          yield* drain
-          assert.strictEqual(facts.filter((fact) => fact._tag === "ObligationOpened").length, 0)
-          assert.isFalse(
-            commands.some(
-              (command) =>
-                command.sessionId === "SW" &&
-                command.method === "Fetch.continueRequest" &&
-                command.params?.requestId === "F1"
-            )
-          )
-          yield* Scope.close(routeScope, Exit.void)
-          yield* drain
-          // Schema-decode failure enters the same integrity-loss hook as dropped queued events.
-          yield* browser.receive({
-            sessionId: "SW",
-            method: "Network.requestWillBeSent",
-            params: {}
-          })
-          yield* drain
-          assert.strictEqual(facts.filter((fact) => fact._tag === "ObligationOpened").length, 0)
-          assert.isTrue(
-            commands.some(
-              (command) =>
-                command.sessionId === "SW" &&
-                command.method === "Fetch.continueRequest" &&
-                command.params?.requestId === "F1"
-            )
-          )
-        })
-      ).pipe(Effect.scoped)
-  )
-
-  it.effect(
-    "publishes a parent-held route when its dedicated worker loses events without another browser event",
-    () =>
-      withProtocolScheduler((drain) =>
-        Effect.gen(function*() {
-          const browser = yield* makeBrowser
-          const facts: Array<Adapter.Fact> = []
-          yield* Effect.gen(function*() {
-            while (true) {
-              const command = yield* browser.next
-              yield* browser.receive({
-                id: command.id,
-                sessionId: command.sessionId,
-                result: command.method === "Browser.getVersion"
-                  ? {
-                    protocolVersion: "1.3",
-                    product: "Chrome/155.0.8059.79",
-                    revision: "test",
-                    userAgent: "HeadlessChrome",
-                    jsVersion: "test"
-                  }
-                  : command.method === "Target.getBrowserContexts"
-                  ? { browserContextIds: [], defaultBrowserContextId: "default" }
-                  : command.method === "Page.getFrameTree"
-                  ? {
-                    frameTree: {
-                      frame: {
-                        id: "T1",
-                        loaderId: "L1",
-                        url: "https://page.test/",
-                        domainAndRegistry: "page.test",
-                        securityOrigin: "https://page.test",
-                        mimeType: "text/html"
-                      }
-                    }
-                  }
-                  : {}
-              })
-            }
-          }).pipe(Effect.forkScoped)
-          const adapter = yield* CdpAdapter.connect(browser.transport, {
-            ownership: "launched",
-            sink: (fact) =>
-              Effect.sync(() => {
-                facts.push(fact)
-              })
-          })
-          yield* adapter.declare(
-            { _tag: "UserContext", context: adapter.defaultContext },
-            {
-              _tag: "Intercept",
-              patterns: ["*"],
-              phases: ["request"]
-            }
-          )
-          yield* browser.receive({
-            method: "Target.attachedToTarget",
-            params: {
-              sessionId: "P1",
-              targetInfo: {
-                targetId: "T1",
-                type: "page",
-                title: "",
-                url: "https://page.test/",
-                attached: true,
-                browserContextId: "default"
-              },
-              waitingForDebugger: false
-            }
-          })
-          yield* drain
-          yield* browser.receive({
-            sessionId: "P1",
-            method: "Target.attachedToTarget",
-            params: {
-              sessionId: "W1",
-              targetInfo: {
-                targetId: "worker-1",
-                type: "worker",
-                title: "",
-                url: "https://page.test/worker.js",
-                attached: true,
-                parentFrameId: "T1"
-              },
-              waitingForDebugger: true
-            }
-          })
-          yield* drain
-          yield* browser.receive({
-            sessionId: "P1",
-            method: "Fetch.requestPaused",
-            params: {
-              requestId: "F1",
-              networkId: "R1",
-              frameId: "T1",
-              resourceType: "Fetch",
-              request: {
-                url: "https://page.test/favicon.ico",
-                method: "GET",
-                headers: {},
-                initialPriority: "High",
-                referrerPolicy: "strict-origin-when-cross-origin"
-              }
-            }
-          })
-          yield* drain
-          assert.strictEqual(facts.filter((fact) => fact._tag === "ObligationOpened").length, 0)
-          // Schema-decode failure enters the same integrity-loss hook as dropped queued events.
-          yield* browser.receive({
-            sessionId: "W1",
-            method: "Network.requestWillBeSent",
-            params: {}
-          })
-          yield* drain
-          assert.strictEqual(facts.filter((fact) => fact._tag === "ObligationOpened").length, 1)
-        })
-      ).pipe(Effect.scoped)
-  )
-})
-
-describe("CDP paused worker initialization", () => {
-  it.effect(
-    "waits for worker interception before detaching the page session when another gate command fails",
-    () =>
-      withProtocolScheduler((drain) =>
-        Effect.gen(function*() {
-          const browser = yield* makeBrowser
-          const pending = new Map<string, Sent>()
-          const detaches: Array<Sent> = []
-          const reply = (command: Sent, result: object = {}) =>
-            browser.receive({ id: command.id, sessionId: command.sessionId, result })
-          yield* Effect.gen(function*() {
-            while (true) {
-              const command = yield* browser.next
-              if (
-                command.sessionId === "SW" &&
-                !pending.has(command.method) &&
-                (command.method === "Fetch.enable" || command.method === "Log.enable")
-              ) {
-                pending.set(command.method, command)
-                continue
-              }
-              if (command.method === "Target.detachFromTarget") detaches.push(command)
-              const result = command.method === "Browser.getVersion"
+  it.effect("flushes Fetch.continueRequest on worker integrity loss after the route is removed", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const browser = yield* makeBrowser
+        const facts: Array<Adapter.Fact> = []
+        const commands: Array<Sent> = []
+        yield* Effect.gen(function*() {
+          while (true) {
+            const command = yield* browser.next
+            commands.push(command)
+            yield* browser.receive({
+              id: command.id,
+              sessionId: command.sessionId,
+              result: command.method === "Browser.getVersion"
                 ? {
                   protocolVersion: "1.3",
-                  product: "Chrome/155",
+                  product: "Chrome/155.0.8059.79",
                   revision: "test",
-                  userAgent: "Chrome",
+                  userAgent: "HeadlessChrome",
+                  jsVersion: "test"
+                }
+                : command.method === "Target.getBrowserContexts"
+                ? { browserContextIds: [], defaultBrowserContextId: "default" }
+                : {}
+            })
+          }
+        }).pipe(Effect.forkScoped)
+        const adapter = yield* CdpAdapter.connect(browser.transport, {
+          ownership: "launched",
+          sink: (fact) =>
+            Effect.sync(() => {
+              facts.push(fact)
+            })
+        })
+        const routeScope = yield* Scope.make()
+        yield* Effect.addFinalizer(() => Scope.close(routeScope, Exit.void))
+        yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
+          _tag: "Intercept",
+          patterns: ["*"],
+          phases: ["request"]
+        }).pipe(Scope.provide(routeScope))
+        yield* browser.receive({
+          method: "Target.attachedToTarget",
+          params: {
+            sessionId: "SW",
+            targetInfo: {
+              targetId: "worker",
+              type: "service_worker",
+              title: "",
+              url: "https://worker.test/sw.js",
+              attached: true,
+              browserContextId: "default"
+            },
+            waitingForDebugger: true
+          }
+        })
+        yield* drain
+        yield* browser.receive({
+          sessionId: "SW",
+          method: "Fetch.requestPaused",
+          params: {
+            requestId: "F1",
+            networkId: "R1",
+            frameId: "T1",
+            resourceType: "Fetch",
+            request: {
+              url: "https://worker.test/favicon.ico",
+              method: "GET",
+              headers: {},
+              initialPriority: "High",
+              referrerPolicy: "strict-origin-when-cross-origin"
+            }
+          }
+        })
+        yield* drain
+        assert.strictEqual(facts.filter((fact) => fact._tag === "ObligationOpened").length, 0)
+        assert.isFalse(
+          commands.some((command) =>
+            command.sessionId === "SW" && command.method === "Fetch.continueRequest" &&
+            command.params?.requestId === "F1"
+          )
+        )
+        yield* Scope.close(routeScope, Exit.void)
+        yield* drain
+        // Schema-decode failure enters the same integrity-loss hook as dropped queued events.
+        yield* browser.receive({ sessionId: "SW", method: "Network.requestWillBeSent", params: {} })
+        yield* drain
+        assert.strictEqual(facts.filter((fact) => fact._tag === "ObligationOpened").length, 0)
+        assert.isTrue(
+          commands.some((command) =>
+            command.sessionId === "SW" && command.method === "Fetch.continueRequest" &&
+            command.params?.requestId === "F1"
+          )
+        )
+      })
+    ).pipe(Effect.scoped))
+
+  it.effect("publishes a parent-held route when its dedicated worker loses events without another browser event", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const browser = yield* makeBrowser
+        const facts: Array<Adapter.Fact> = []
+        yield* Effect.gen(function*() {
+          while (true) {
+            const command = yield* browser.next
+            yield* browser.receive({
+              id: command.id,
+              sessionId: command.sessionId,
+              result: command.method === "Browser.getVersion"
+                ? {
+                  protocolVersion: "1.3",
+                  product: "Chrome/155.0.8059.79",
+                  revision: "test",
+                  userAgent: "HeadlessChrome",
                   jsVersion: "test"
                 }
                 : command.method === "Target.getBrowserContexts"
@@ -614,76 +428,178 @@ describe("CDP paused worker initialization", () => {
                 ? {
                   frameTree: {
                     frame: {
-                      id: "P1",
+                      id: "T1",
                       loaderId: "L1",
-                      url: "about:blank",
-                      securityOrigin: "://",
+                      url: "https://page.test/",
+                      domainAndRegistry: "page.test",
+                      securityOrigin: "https://page.test",
                       mimeType: "text/html"
                     }
                   }
                 }
-                : command.method === "Debugger.setInstrumentationBreakpoint"
-                ? { breakpointId: "before-script" }
                 : {}
-              yield* reply(command, result)
-            }
-          }).pipe(Effect.forkScoped)
-          const adapter = yield* CdpAdapter.connect(browser.transport, {
-            ownership: "attached",
-            sink: () => Effect.void
-          })
-          yield* adapter.declare(
-            { _tag: "UserContext", context: adapter.defaultContext },
-            {
-              _tag: "Intercept",
-              patterns: ["*/sw.js"],
-              phases: ["request"]
-            }
-          )
-          const attach = (type: string, targetId: string, sessionId: string, parent?: string) =>
-            browser.receive({
-              method: "Target.attachedToTarget",
-              sessionId: parent,
-              params: {
-                targetInfo: {
-                  type,
-                  targetId,
-                  title: "",
-                  url: type === "page" ? "about:blank" : "https://worker.test/sw.js",
-                  attached: true,
-                  browserContextId: "default"
-                },
-                sessionId,
-                waitingForDebugger: parent !== undefined
-              }
             })
-          yield* attach("page", "P1", "page")
-          yield* drain
-          yield* attach("service_worker", "W1", "SW")
-          yield* attach("service_worker", "W1", "page-worker", "page")
-          yield* drain
-          const log = pending.get("Log.enable")!
-          const fetch = pending.get("Fetch.enable")!
-          assert.isDefined(log)
-          assert.isDefined(fetch)
-          assert.isEmpty(detaches)
-          yield* browser.receive({
-            id: log.id,
-            sessionId: "SW",
-            error: { code: -32000, message: "Log.enable failed" }
+          }
+        }).pipe(Effect.forkScoped)
+        const adapter = yield* CdpAdapter.connect(browser.transport, {
+          ownership: "launched",
+          sink: (fact) =>
+            Effect.sync(() => {
+              facts.push(fact)
+            })
+        })
+        yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
+          _tag: "Intercept",
+          patterns: ["*"],
+          phases: ["request"]
+        })
+        yield* browser.receive({
+          method: "Target.attachedToTarget",
+          params: {
+            sessionId: "P1",
+            targetInfo: {
+              targetId: "T1",
+              type: "page",
+              title: "",
+              url: "https://page.test/",
+              attached: true,
+              browserContextId: "default"
+            },
+            waitingForDebugger: false
+          }
+        })
+        yield* drain
+        yield* browser.receive({
+          sessionId: "P1",
+          method: "Target.attachedToTarget",
+          params: {
+            sessionId: "W1",
+            targetInfo: {
+              targetId: "worker-1",
+              type: "worker",
+              title: "",
+              url: "https://page.test/worker.js",
+              attached: true,
+              parentFrameId: "T1"
+            },
+            waitingForDebugger: true
+          }
+        })
+        yield* drain
+        yield* browser.receive({
+          sessionId: "P1",
+          method: "Fetch.requestPaused",
+          params: {
+            requestId: "F1",
+            networkId: "R1",
+            frameId: "T1",
+            resourceType: "Fetch",
+            request: {
+              url: "https://page.test/favicon.ico",
+              method: "GET",
+              headers: {},
+              initialPriority: "High",
+              referrerPolicy: "strict-origin-when-cross-origin"
+            }
+          }
+        })
+        yield* drain
+        assert.strictEqual(facts.filter((fact) => fact._tag === "ObligationOpened").length, 0)
+        // Schema-decode failure enters the same integrity-loss hook as dropped queued events.
+        yield* browser.receive({ sessionId: "W1", method: "Network.requestWillBeSent", params: {} })
+        yield* drain
+        assert.strictEqual(facts.filter((fact) => fact._tag === "ObligationOpened").length, 1)
+      })
+    ).pipe(Effect.scoped))
+})
+
+describe("CDP paused worker initialization", () => {
+  it.effect("waits for worker interception before detaching the page session when another gate command fails", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const browser = yield* makeBrowser
+        const pending = new Map<string, Sent>()
+        const detaches: Array<Sent> = []
+        const reply = (command: Sent, result: object = {}) =>
+          browser.receive({ id: command.id, sessionId: command.sessionId, result })
+        yield* Effect.gen(function*() {
+          while (true) {
+            const command = yield* browser.next
+            if (
+              command.sessionId === "SW" && !pending.has(command.method) &&
+              (command.method === "Fetch.enable" || command.method === "Log.enable")
+            ) {
+              pending.set(command.method, command)
+              continue
+            }
+            if (command.method === "Target.detachFromTarget") detaches.push(command)
+            const result = command.method === "Browser.getVersion"
+              ? {
+                protocolVersion: "1.3",
+                product: "Chrome/155",
+                revision: "test",
+                userAgent: "Chrome",
+                jsVersion: "test"
+              }
+              : command.method === "Target.getBrowserContexts"
+              ? { browserContextIds: [], defaultBrowserContextId: "default" }
+              : command.method === "Page.getFrameTree"
+              ? {
+                frameTree: {
+                  frame: { id: "P1", loaderId: "L1", url: "about:blank", securityOrigin: "://", mimeType: "text/html" }
+                }
+              }
+              : command.method === "Debugger.setInstrumentationBreakpoint"
+              ? { breakpointId: "before-script" }
+              : {}
+            yield* reply(command, result)
+          }
+        }).pipe(Effect.forkScoped)
+        const adapter = yield* CdpAdapter.connect(browser.transport, { ownership: "attached", sink: () => Effect.void })
+        yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
+          _tag: "Intercept",
+          patterns: ["*/sw.js"],
+          phases: ["request"]
+        })
+        const attach = (type: string, targetId: string, sessionId: string, parent?: string) =>
+          browser.receive({
+            method: "Target.attachedToTarget",
+            sessionId: parent,
+            params: {
+              targetInfo: {
+                type,
+                targetId,
+                title: "",
+                url: type === "page" ? "about:blank" : "https://worker.test/sw.js",
+                attached: true,
+                browserContextId: "default"
+              },
+              sessionId,
+              waitingForDebugger: parent !== undefined
+            }
           })
-          yield* drain
-          const beforeFetchReply = detaches.slice()
-          yield* reply(fetch)
-          yield* drain
-          assert.isEmpty(beforeFetchReply, "detached while Fetch.enable was still unanswered")
-          assert.deepStrictEqual(
-            detaches.map((command) => [command.sessionId, command.params?.sessionId]),
-            [["page", "page-worker"]]
-          )
-        }).pipe(Effect.scoped)
-      )
-  )
+        yield* attach("page", "P1", "page")
+        yield* drain
+        yield* attach("service_worker", "W1", "SW")
+        yield* attach("service_worker", "W1", "page-worker", "page")
+        yield* drain
+        const log = pending.get("Log.enable")!
+        const fetch = pending.get("Fetch.enable")!
+        assert.isDefined(log)
+        assert.isDefined(fetch)
+        assert.isEmpty(detaches)
+        yield* browser.receive({ id: log.id, sessionId: "SW", error: { code: -32000, message: "Log.enable failed" } })
+        yield* drain
+        const beforeFetchReply = detaches.slice()
+        yield* reply(fetch)
+        yield* drain
+        assert.isEmpty(beforeFetchReply, "detached while Fetch.enable was still unanswered")
+        assert.deepStrictEqual(detaches.map((command) => [command.sessionId, command.params?.sessionId]), [[
+          "page",
+          "page-worker"
+        ]])
+      }).pipe(Effect.scoped)
+    ))
 
   it.effect("ends a service worker session when its gate command dies", () =>
     withProtocolScheduler((drain) =>
@@ -710,26 +626,21 @@ describe("CDP paused worker initialization", () => {
             yield* browser.receive({ id: command.id, sessionId: command.sessionId, result })
           }
         }).pipe(Effect.forkScoped)
-        yield* CdpAdapter.connect(
-          {
-            ...browser.transport,
-            send: (message) => {
-              const command: Sent = JSON.parse(message)
-              return command.sessionId === "SW" && command.method === "Log.enable"
-                ? Deferred.await(failLog).pipe(
-                  Effect.andThen(Effect.die(new Error("worker transport defect")))
-                )
-                : browser.transport.send(message)
-            }
-          },
-          {
-            ownership: "attached",
-            sink: (fact) =>
-              Effect.sync(() => {
-                facts.push(fact)
-              })
+        yield* CdpAdapter.connect({
+          ...browser.transport,
+          send: (message) => {
+            const command: Sent = JSON.parse(message)
+            return command.sessionId === "SW" && command.method === "Log.enable"
+              ? Deferred.await(failLog).pipe(Effect.andThen(Effect.die(new Error("worker transport defect"))))
+              : browser.transport.send(message)
           }
-        )
+        }, {
+          ownership: "attached",
+          sink: (fact) =>
+            Effect.sync(() => {
+              facts.push(fact)
+            })
+        })
         yield* browser.receive({
           method: "Target.attachedToTarget",
           params: {
@@ -755,9 +666,7 @@ describe("CDP paused worker initialization", () => {
         assert.isDefined(added)
         yield* Deferred.succeed(failLog, undefined)
         yield* drain
-        const removed = facts.find(
-          (fact) => fact._tag === "RealmRemoved" && fact.realm === added!.realm
-        )
+        const removed = facts.find((fact) => fact._tag === "RealmRemoved" && fact.realm === added!.realm)
         assert.isDefined(removed, "the defective gate left the worker realm live")
       }).pipe(Effect.scoped)
     ))
@@ -789,11 +698,7 @@ describe("CDP paused worker initialization", () => {
         while (true) {
           const command = yield* browser.next
           commands.push(command)
-          if (
-            !running &&
-            command.sessionId === "SW" &&
-            command.method !== "Runtime.runIfWaitingForDebugger"
-          ) {
+          if (!running && command.sessionId === "SW" && command.method !== "Runtime.runIfWaitingForDebugger") {
             held.push(command)
             continue
           }
@@ -809,13 +714,10 @@ describe("CDP paused worker initialization", () => {
         ownership: "launched",
         sink: () => Effect.void
       })
-      yield* adapter.declare(
-        { _tag: "UserContext", context: adapter.defaultContext },
-        {
-          _tag: "Override",
-          override: { _tag: "Offline", offline: true }
-        }
-      )
+      yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
+        _tag: "Override",
+        override: { _tag: "Offline", offline: true }
+      })
       yield* browser.receive({
         method: "Target.attachedToTarget",
         params: {
@@ -832,9 +734,7 @@ describe("CDP paused worker initialization", () => {
         }
       })
       yield* Deferred.await(resumed)
-      const methods = commands
-        .filter((command) => command.sessionId === "SW")
-        .map((command) => command.method)
+      const methods = commands.filter((command) => command.sessionId === "SW").map((command) => command.method)
       const beforeResume = methods.slice(0, methods.indexOf("Runtime.runIfWaitingForDebugger"))
       yield* browser.lose("test complete")
       assert.include(beforeResume, "Network.emulateNetworkConditionsByRule")
@@ -907,27 +807,22 @@ describe("CDP paused worker initialization", () => {
                 }
                 : {}
               yield* reply(command, result)
-              if (
-                command.sessionId === "W1" &&
-                command.method === "Runtime.runIfWaitingForDebugger"
-              ) {
+              if (command.sessionId === "W1" && command.method === "Runtime.runIfWaitingForDebugger") {
                 yield* Deferred.succeed(workerResumed, undefined)
               }
             }
           }).pipe(Effect.forkScoped)
 
-          const services = yield* Layer.build(
-            BrowserImpl.layer((sink) =>
-              CdpAdapter.connect(browser.transport, {
-                ownership: "attached",
-                sink: Effect.fnUntraced(function*(fact) {
-                  facts.push(fact)
-                  yield* sink(fact)
-                  if (fact._tag === "PageReady") yield* Deferred.succeed(ready, undefined)
-                })
+          const services = yield* Layer.build(BrowserImpl.layer((sink) =>
+            CdpAdapter.connect(browser.transport, {
+              ownership: "attached",
+              sink: Effect.fnUntraced(function*(fact) {
+                facts.push(fact)
+                yield* sink(fact)
+                if (fact._tag === "PageReady") yield* Deferred.succeed(ready, undefined)
               })
-            )
-          )
+            })
+          ))
 
           yield* browser.receive({
             method: "Target.attachedToTarget",
@@ -990,11 +885,7 @@ describe("CDP paused worker initialization", () => {
           yield* send("S1", "Network.requestWillBeSentExtraInfo", {
             requestId: "WREQ1",
             associatedCookies: [],
-            headers: {
-              Host: "127.0.0.1",
-              Cookie: "redirected=1",
-              "User-Agent": "HeadlessChrome/155.0.0.0"
-            },
+            headers: { Host: "127.0.0.1", Cookie: "redirected=1", "User-Agent": "HeadlessChrome/155.0.0.0" },
             connectTiming: { requestTime: 100.11 }
           })
           yield* send("S1", "Network.responseReceivedExtraInfo", {
@@ -1023,9 +914,7 @@ describe("CDP paused worker initialization", () => {
           yield* Deferred.await(workerResumed)
           yield* drain
 
-          const evaluation = yield* page
-            .evaluateInMainWorld(() => document.title)
-            .pipe(Effect.forkScoped)
+          const evaluation = yield* page.evaluateInMainWorld(() => document.title).pipe(Effect.forkScoped)
           const call = yield* Queue.take(calls)
 
           // Post-resume worker events arrive on the wire before the page command reply while Target.setAutoAttach is still unanswered.
@@ -1072,9 +961,7 @@ describe("CDP paused worker initialization", () => {
           assert.strictEqual(yield* Fiber.join(evaluation), "ready")
 
           const emittedStatuses = facts.flatMap((fact) =>
-            fact._tag === "ResponseReceived" && fact.response.url === workerUrl
-              ? [fact.response.status]
-              : []
+            fact._tag === "ResponseReceived" && fact.response.url === workerUrl ? [fact.response.status] : []
           )
           const history = yield* NetworkResponse.history(page, { url: workerUrl })
 
@@ -1082,10 +969,7 @@ describe("CDP paused worker initialization", () => {
           yield* browser.lose("test complete")
 
           assert.deepStrictEqual(emittedStatuses, [302, 200])
-          assert.deepStrictEqual(
-            history.entries.map((response) => response.status),
-            [302, 200]
-          )
+          assert.deepStrictEqual(history.entries.map((response) => response.status), [302, 200])
         }).pipe(Effect.scoped)
       )
   )
@@ -1150,29 +1034,24 @@ describe("CDP paused worker initialization", () => {
 
           const bridgeScope = yield* Scope.make()
           yield* Effect.addFinalizer(() => Scope.close(bridgeScope, Exit.void))
-          yield* adapter
-            .declare(
-              { _tag: "UserContext", context: adapter.defaultContext },
-              {
-                _tag: "InitScript",
-                hostBridge: {
-                  name: "__striderWebSocket",
-                  token: "token",
-                  scope: bridgeScope,
-                  captured: () => Effect.void,
-                  receive: () => false,
-                  ended: () => {},
-                  failed: () => {}
-                },
-                source: "self.bridged = true",
-                world: { _tag: "Main" },
-                phase: "user",
-                workers: true,
-                timing: "beforeAuthorScript",
-                after: []
-              }
-            )
-            .pipe(Scope.provide(bridgeScope))
+          yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
+            _tag: "InitScript",
+            hostBridge: {
+              name: "__striderWebSocket",
+              token: "token",
+              scope: bridgeScope,
+              captured: () => Effect.void,
+              receive: () => false,
+              ended: () => {},
+              failed: () => {}
+            },
+            source: "self.bridged = true",
+            world: { _tag: "Main" },
+            phase: "user",
+            workers: true,
+            timing: "beforeAuthorScript",
+            after: []
+          }).pipe(Scope.provide(bridgeScope))
 
           yield* browser.receive({
             method: "Target.attachedToTarget",
@@ -1214,14 +1093,10 @@ describe("CDP paused worker initialization", () => {
           yield* drain
           const added = facts.find(
             (fact): fact is Extract<Adapter.Fact, { _tag: "RealmAdded" }> =>
-              fact._tag === "RealmAdded" &&
-              fact.kind._tag === "Worker" &&
-              fact.kind.worker._tag === "Dedicated"
+              fact._tag === "RealmAdded" && fact.kind._tag === "Worker" && fact.kind.worker._tag === "Dedicated"
           )
           assert.isDefined(added)
-          assert.isUndefined(
-            facts.find((fact) => fact._tag === "RealmRemoved" && fact.realm === added.realm)
-          )
+          assert.isUndefined(facts.find((fact) => fact._tag === "RealmRemoved" && fact.realm === added.realm))
 
           yield* browser.receive({
             id: bindingCommand.id,
@@ -1230,9 +1105,7 @@ describe("CDP paused worker initialization", () => {
           })
           yield* drain
 
-          assert.isDefined(
-            facts.find((fact) => fact._tag === "RealmRemoved" && fact.realm === added.realm)
-          )
+          assert.isDefined(facts.find((fact) => fact._tag === "RealmRemoved" && fact.realm === added.realm))
           // A subsequent event on the ended worker session must be ignored.
           yield* send("W1", "Runtime.consoleAPICalled", {
             type: "log",
@@ -1324,126 +1197,108 @@ describe("CDP paused worker initialization", () => {
 
           assert.isDefined(
             facts.find(
-              (fact) =>
-                fact._tag === "RealmAdded" &&
-                fact.kind._tag === "Worker" &&
-                fact.kind.worker._tag === "Shared"
+              (fact) => fact._tag === "RealmAdded" && fact.kind._tag === "Worker" && fact.kind.worker._tag === "Shared"
             )
           )
-          assert.isDefined(
-            facts.find(
-              (fact) => fact._tag === "ConsoleMessage" && fact.message.text === "from shared"
-            )
-          )
+          assert.isDefined(facts.find((fact) => fact._tag === "ConsoleMessage" && fact.message.text === "from shared"))
           yield* reply(logEnable)
           yield* browser.lose("test complete")
         }).pipe(Effect.scoped)
       )
   )
 
-  it.effect(
-    "resumes a service worker attached after the browser auto-attach reply while connect is still running",
-    () =>
-      withProtocolScheduler((drain) =>
-        Effect.gen(function*() {
-          const browser = yield* makeBrowser
-          const parent = yield* Scheduler.Scheduler
-          let connectingFiber: Fiber.Fiber<unknown, unknown> | undefined
-          let yieldConnect = false
-          const workerSetup = yield* Deferred.make<void>()
-          const resumes: Array<string | undefined> = []
-          const attach = (sessionId: string, type: "page" | "service_worker") =>
-            browser.receive({
-              method: "Target.attachedToTarget",
-              params: {
-                sessionId,
-                targetInfo: {
-                  targetId: sessionId,
-                  type,
-                  title: "",
-                  url: "https://example.test/",
-                  attached: true
-                },
-                waitingForDebugger: false
-              }
+  it.effect("resumes a service worker attached after the browser auto-attach reply while connect is still running", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const browser = yield* makeBrowser
+        const parent = yield* Scheduler.Scheduler
+        let connectingFiber: Fiber.Fiber<unknown, unknown> | undefined
+        let yieldConnect = false
+        const workerSetup = yield* Deferred.make<void>()
+        const resumes: Array<string | undefined> = []
+        const attach = (sessionId: string, type: "page" | "service_worker") =>
+          browser.receive({
+            method: "Target.attachedToTarget",
+            params: {
+              sessionId,
+              targetInfo: { targetId: sessionId, type, title: "", url: "https://example.test/", attached: true },
+              waitingForDebugger: false
+            }
+          })
+        const transport = {
+          ...browser.transport,
+          send: (message: string) =>
+            Effect.withFiber((fiber) => {
+              const command: Sent = JSON.parse(message)
+              if (command.method === "Target.setAutoAttach" && command.sessionId === undefined) connectingFiber = fiber
+              return browser.transport.send(message)
             })
-          const transport = {
-            ...browser.transport,
-            send: (message: string) =>
-              Effect.withFiber((fiber) => {
-                const command: Sent = JSON.parse(message)
-                if (command.method === "Target.setAutoAttach" && command.sessionId === undefined) {
-                  connectingFiber = fiber
-                }
-                return browser.transport.send(message)
-              })
-          }
-          yield* Effect.gen(function*() {
-            while (true) {
-              const command = yield* browser.next
-              if (command.method === "Target.setAutoAttach" && command.sessionId === undefined) {
-                yield* attach("page", "page")
-                yield* attach("existing", "service_worker")
-                // Give the reader and the page gate time to run after this reply, before connect continues.
-                yieldConnect = true
+        }
+        yield* Effect.gen(function*() {
+          while (true) {
+            const command = yield* browser.next
+            if (command.method === "Target.setAutoAttach" && command.sessionId === undefined) {
+              yield* attach("page", "page")
+              yield* attach("existing", "service_worker")
+              // Give the reader and the page gate time to run after this reply, before connect continues.
+              yieldConnect = true
+            }
+            const result = command.method === "Browser.getVersion"
+              ? {
+                protocolVersion: "1.3",
+                product: "Chrome/155.0.8059.79",
+                revision: "test",
+                userAgent: "HeadlessChrome",
+                jsVersion: "test"
               }
-              const result = command.method === "Browser.getVersion"
-                ? {
-                  protocolVersion: "1.3",
-                  product: "Chrome/155.0.8059.79",
-                  revision: "test",
-                  userAgent: "HeadlessChrome",
-                  jsVersion: "test"
-                }
-                : command.method === "Target.getBrowserContexts"
-                ? { browserContextIds: [] }
-                : command.method === "Page.getFrameTree"
-                ? {
-                  frameTree: {
-                    frame: {
-                      id: "page",
-                      loaderId: "initial",
-                      url: "https://example.test/",
-                      securityOrigin: "https://example.test",
-                      mimeType: "text/html"
-                    }
+              : command.method === "Target.getBrowserContexts" ?
+              { browserContextIds: [] }
+              : command.method === "Page.getFrameTree"
+              ? {
+                frameTree: {
+                  frame: {
+                    id: "page",
+                    loaderId: "initial",
+                    url: "https://example.test/",
+                    securityOrigin: "https://example.test",
+                    mimeType: "text/html"
                   }
                 }
-                : command.method === "Debugger.setInstrumentationBreakpoint"
-                ? { breakpointId: "before-script" }
-                : {}
-              yield* browser.receive({ id: command.id, sessionId: command.sessionId, result })
-              if (command.method === "Target.setAutoAttach" && command.sessionId === "page") {
-                assert.strictEqual(command.params?.waitForDebuggerOnStart, true)
-                yield* attach("new", "service_worker")
               }
-              if (command.method === "Runtime.enable" && command.sessionId === "new") {
-                yield* Deferred.succeed(workerSetup, undefined)
-              }
-              if (command.method === "Runtime.runIfWaitingForDebugger") {
-                resumes.push(command.sessionId)
-              }
+              : command.method === "Debugger.setInstrumentationBreakpoint" ?
+              { breakpointId: "before-script" }
+              : {}
+            yield* browser.receive({ id: command.id, sessionId: command.sessionId, result })
+            if (command.method === "Target.setAutoAttach" && command.sessionId === "page") {
+              assert.strictEqual(command.params?.waitForDebuggerOnStart, true)
+              yield* attach("new", "service_worker")
             }
-          }).pipe(Effect.forkScoped)
-          const connecting = yield* CdpAdapter.connect(transport, {
-            ownership: "attached",
-            sink: () => Effect.void
-          }).pipe(
-            Effect.provideService(Scheduler.Scheduler, {
-              executionMode: parent.executionMode,
-              makeDispatcher: () => parent.makeDispatcher(),
-              shouldYield: (fiber) => (fiber === connectingFiber && yieldConnect) || parent.shouldYield(fiber)
-            }),
-            Effect.forkScoped
-          )
-          yield* Deferred.await(workerSetup)
-          yieldConnect = false
-          yield* Fiber.join(connecting)
-          yield* drain
-          assert.deepStrictEqual(resumes, ["new"])
-        }).pipe(Effect.scoped)
-      )
-  )
+            if (command.method === "Runtime.enable" && command.sessionId === "new") {
+              yield* Deferred.succeed(workerSetup, undefined)
+            }
+            if (command.method === "Runtime.runIfWaitingForDebugger") {
+              resumes.push(command.sessionId)
+            }
+          }
+        }).pipe(Effect.forkScoped)
+        const connecting = yield* CdpAdapter.connect(transport, {
+          ownership: "attached",
+          sink: () => Effect.void
+        }).pipe(
+          Effect.provideService(Scheduler.Scheduler, {
+            executionMode: parent.executionMode,
+            makeDispatcher: () => parent.makeDispatcher(),
+            shouldYield: (fiber) => (fiber === connectingFiber && yieldConnect) || parent.shouldYield(fiber)
+          }),
+          Effect.forkScoped
+        )
+        yield* Deferred.await(workerSetup)
+        yieldConnect = false
+        yield* Fiber.join(connecting)
+        yield* drain
+        assert.deepStrictEqual(resumes, ["new"])
+      }).pipe(Effect.scoped)
+    ))
 
   it.effect(
     "waits for connect-time service and shared workers to settle before connect returns",
@@ -1647,37 +1502,27 @@ describe("CDP paused worker initialization", () => {
           yield* drain
           const w1Realm = facts.find(
             (fact): fact is Extract<Adapter.Fact, { _tag: "RealmAdded" }> =>
-              fact._tag === "RealmAdded" &&
-              fact.kind._tag === "Worker" &&
-              fact.kind.worker._tag === "Dedicated"
+              fact._tag === "RealmAdded" && fact.kind._tag === "Worker" && fact.kind.worker._tag === "Dedicated"
           )
           assert.isDefined(w1Realm)
 
-          const evaluating = yield* adapter
-            .evaluate(w1Realm.realm, {
-              functionDeclaration: "() => 42",
-              arguments: [],
-              awaitPromise: false,
-              result: "value",
-              userActivation: false
-            })
-            .pipe(Effect.forkScoped)
+          const evaluating = yield* adapter.evaluate(w1Realm.realm, {
+            functionDeclaration: "() => 42",
+            arguments: [],
+            awaitPromise: false,
+            result: "value",
+            userActivation: false
+          }).pipe(Effect.forkScoped)
           yield* drain
           assert.isFalse(
-            commands.some(
-              (command) => command.sessionId === "W1" && command.method === "Runtime.callFunctionOn"
-            )
+            commands.some((command) => command.sessionId === "W1" && command.method === "Runtime.callFunctionOn")
           )
           assert.isUndefined(evaluating.pollUnsafe())
 
           yield* send("W1", "Inspector.workerScriptLoaded", {})
           const call = yield* Deferred.await(workerEval)
           yield* reply(call, {
-            result: {
-              type: "number",
-              value: 42,
-              deepSerializedValue: { type: "number", value: 42 }
-            }
+            result: { type: "number", value: 42, deepSerializedValue: { type: "number", value: 42 } }
           })
           const outcome = yield* Fiber.join(evaluating)
           assert.deepStrictEqual(outcome, { _tag: "Value", value: { type: "number", value: 42 } })
@@ -1700,21 +1545,17 @@ describe("CDP paused worker initialization", () => {
           yield* drain
           const w2Realm = facts.filter(
             (fact): fact is Extract<Adapter.Fact, { _tag: "RealmAdded" }> =>
-              fact._tag === "RealmAdded" &&
-              fact.kind._tag === "Worker" &&
-              fact.kind.worker._tag === "Dedicated"
+              fact._tag === "RealmAdded" && fact.kind._tag === "Worker" && fact.kind.worker._tag === "Dedicated"
           )[1]
           assert.isDefined(w2Realm)
 
-          const heldEval = yield* adapter
-            .evaluate(w2Realm.realm, {
-              functionDeclaration: "() => 1",
-              arguments: [],
-              awaitPromise: false,
-              result: "value",
-              userActivation: false
-            })
-            .pipe(Effect.flip, Effect.forkScoped)
+          const heldEval = yield* adapter.evaluate(w2Realm.realm, {
+            functionDeclaration: "() => 1",
+            arguments: [],
+            awaitPromise: false,
+            result: "value",
+            userActivation: false
+          }).pipe(Effect.flip, Effect.forkScoped)
           yield* drain
           assert.isUndefined(heldEval.pollUnsafe())
           yield* send("S1", "Target.detachedFromTarget", { sessionId: "W2", targetId: "WT2" })
@@ -1740,27 +1581,19 @@ describe("CDP paused worker initialization", () => {
           yield* drain
           const w3Realm = facts.filter(
             (fact): fact is Extract<Adapter.Fact, { _tag: "RealmAdded" }> =>
-              fact._tag === "RealmAdded" &&
-              fact.kind._tag === "Worker" &&
-              fact.kind.worker._tag === "Dedicated"
+              fact._tag === "RealmAdded" && fact.kind._tag === "Worker" && fact.kind.worker._tag === "Dedicated"
           )[2]
           assert.isDefined(w3Realm)
-          assert.isDefined(
-            facts.find((fact) => fact._tag === "RealmRemoved" && fact.realm === w3Realm.realm)
-          )
+          assert.isDefined(facts.find((fact) => fact._tag === "RealmRemoved" && fact.realm === w3Realm.realm))
           assert.isFalse(commands.some((command) => command.sessionId === "W3"))
-          const earlyDetachError = yield* adapter
-            .evaluate(w3Realm.realm, {
-              functionDeclaration: "() => 1",
-              arguments: [],
-              awaitPromise: false,
-              result: "value",
-              userActivation: false
-            })
-            .pipe(Effect.flip)
-          assert(
-            earlyDetachError._tag === "AdapterError" && earlyDetachError.reason._tag === "Gone"
-          )
+          const earlyDetachError = yield* adapter.evaluate(w3Realm.realm, {
+            functionDeclaration: "() => 1",
+            arguments: [],
+            awaitPromise: false,
+            result: "value",
+            userActivation: false
+          }).pipe(Effect.flip)
+          assert(earlyDetachError._tag === "AdapterError" && earlyDetachError.reason._tag === "Gone")
 
           yield* browser.lose("test complete")
         }).pipe(Effect.scoped)
@@ -1770,11 +1603,7 @@ describe("CDP paused worker initialization", () => {
 
 describe("CDP paused page initialization", () => {
   for (
-    const [rejected, bridged] of [
-      [false, false],
-      [true, false],
-      [false, true]
-    ] as const
+    const [rejected, bridged] of [[false, false], [true, false], [false, true]] as const
   ) {
     it.effect(
       `writes declarations before resume and handles the first request before renderer replies${
@@ -1793,8 +1622,7 @@ describe("CDP paused page initialization", () => {
             browser.receive({
               id: command.id,
               sessionId: command.sessionId,
-              ...(rejected &&
-                  command.method === "Page.addScriptToEvaluateOnNewDocument" &&
+              ...(rejected && command.method === "Page.addScriptToEvaluateOnNewDocument" &&
                   command.params?.worldName === "isolated"
                 ? { error: { code: -32000, message: "script installation rejected" } }
                 : {
@@ -1806,10 +1634,10 @@ describe("CDP paused page initialization", () => {
                       userAgent: "HeadlessChrome",
                       jsVersion: "test"
                     }
-                    : command.method === "Target.getBrowserContexts"
-                    ? { browserContextIds: [] }
-                    : command.method === "Page.getFrameTree"
-                    ? {
+                    : command.method === "Target.getBrowserContexts" ?
+                    { browserContextIds: [] }
+                    : command.method === "Page.getFrameTree" ?
+                    {
                       frameTree: {
                         frame: {
                           id: "T1",
@@ -1820,8 +1648,8 @@ describe("CDP paused page initialization", () => {
                         }
                       }
                     }
-                    : command.method === "Page.addScriptToEvaluateOnNewDocument"
-                    ? { identifier: `script-${command.id}` }
+                    : command.method === "Page.addScriptToEvaluateOnNewDocument" ?
+                    { identifier: `script-${command.id}` }
                     : command.method === "Page.getLayoutMetrics"
                     ? metrics
                     : {}
@@ -1831,11 +1659,7 @@ describe("CDP paused page initialization", () => {
             while (true) {
               const command = yield* browser.next
               commands.push(command)
-              if (
-                !resumed &&
-                command.sessionId === "S1" &&
-                command.method !== "Runtime.runIfWaitingForDebugger"
-              ) {
+              if (!resumed && command.sessionId === "S1" && command.method !== "Runtime.runIfWaitingForDebugger") {
                 held.push(command)
                 continue
               }
@@ -1893,50 +1717,43 @@ describe("CDP paused page initialization", () => {
           const scripts = yield* Scope.make()
           yield* Effect.addFinalizer(() => Scope.close(scripts, Exit.void))
           for (const world of [{ _tag: "Main" }, { _tag: "Isolated", name: "isolated" }] as const) {
-            yield* adapter
-              .declare(context, {
-                _tag: "InitScript",
-                source: "self.initialized = true",
-                world,
-                phase: "user",
-                workers: false,
-                timing: "beforeAuthorScript",
-                after: []
-              })
-              .pipe(Scope.provide(scripts))
+            yield* adapter.declare(context, {
+              _tag: "InitScript",
+              source: "self.initialized = true",
+              world,
+              phase: "user",
+              workers: false,
+              timing: "beforeAuthorScript",
+              after: []
+            }).pipe(Scope.provide(scripts))
           }
           if (bridged) {
             // A context's script WebSocket route: its bridge's binding and capture script go out before the resume too.
-            yield* adapter
-              .declare(context, {
-                _tag: "InitScript",
-                hostBridge: {
-                  name: "__striderWebSocket",
-                  token: "token",
-                  scope: scripts,
-                  captured: () => Effect.void,
-                  receive: () => false,
-                  ended: () => {},
-                  failed: () => {}
-                },
-                source: "self.bridged = true",
-                world: { _tag: "Main" },
-                phase: "environment",
-                workers: false,
-                timing: "beforeAuthorScript",
-                after: []
-              })
-              .pipe(Scope.provide(scripts))
+            yield* adapter.declare(context, {
+              _tag: "InitScript",
+              hostBridge: {
+                name: "__striderWebSocket",
+                token: "token",
+                scope: scripts,
+                captured: () => Effect.void,
+                receive: () => false,
+                ended: () => {},
+                failed: () => {}
+              },
+              source: "self.bridged = true",
+              world: { _tag: "Main" },
+              phase: "environment",
+              workers: false,
+              timing: "beforeAuthorScript",
+              after: []
+            }).pipe(Scope.provide(scripts))
           }
           yield* adapter.declare(context, {
             _tag: "Intercept",
             patterns: ["https://target.test/**"],
             phases: ["request"]
           })
-          yield* adapter.declare(context, {
-            _tag: "Override",
-            override: { _tag: "Locale", locale: "fr-FR" }
-          })
+          yield* adapter.declare(context, { _tag: "Override", override: { _tag: "Locale", locale: "fr-FR" } })
           yield* adapter.declare(context, {
             _tag: "Override",
             override: {
@@ -1956,14 +1773,9 @@ describe("CDP paused page initialization", () => {
             }
           })
           yield* Deferred.await(ready)
-          const sent = commands
-            .filter((command) => command.sessionId === "S1")
-            .map((command) => command.method)
+          const sent = commands.filter((command) => command.sessionId === "S1").map((command) => command.method)
           assert.strictEqual(sent.at(-1), "Runtime.runIfWaitingForDebugger")
-          assert.strictEqual(
-            sent.filter((method) => method === "Runtime.runIfWaitingForDebugger").length,
-            1
-          )
+          assert.strictEqual(sent.filter((method) => method === "Runtime.runIfWaitingForDebugger").length, 1)
           for (
             const method of [
               "Log.enable",
@@ -1993,136 +1805,115 @@ describe("CDP paused page initialization", () => {
             sent.indexOf("Emulation.setDeviceMetricsOverride"),
             sent.indexOf("Runtime.runIfWaitingForDebugger")
           )
-          assert.include(
-            facts.map((fact) => fact._tag),
-            rejected ? "PageInitializationFailed" : "PageReady"
-          )
+          assert.include(facts.map((fact) => fact._tag), rejected ? "PageInitializationFailed" : "PageReady")
           const firstScript = commands.find((command) => declaredScript(command))!
           yield* Scope.close(scripts, Exit.void).pipe(Effect.provideService(Cleanup.Confirm, true))
-          assert.isTrue(
-            commands.some(
-              (command) =>
-                command.method === "Page.removeScriptToEvaluateOnNewDocument" &&
-                command.params?.identifier === `script-${firstScript.id}`
-            )
-          )
+          assert.isTrue(commands.some((command) =>
+            command.method === "Page.removeScriptToEvaluateOnNewDocument" &&
+            command.params?.identifier === `script-${firstScript.id}`
+          ))
           // Tear down the connection before declarations release, so no renderer replies are needed by cleanup.
           yield* browser.lose("test complete")
         }).pipe(Effect.scoped)
     )
   }
 
-  it.effect(
-    "commits a paused popup's document when a setup reply follows the resume's reply and the commit",
-    () =>
-      Effect.gen(function*() {
-        const browser = yield* makeBrowser
-        const resumeSent = yield* Deferred.make<void>()
-        const setup: Array<Sent> = []
-        const facts: Array<Adapter.Fact> = []
-        const reply = (command: Sent) =>
-          browser.receive({
-            id: command.id,
-            sessionId: command.sessionId,
-            result: command.method === "Browser.getVersion"
-              ? {
-                protocolVersion: "1.3",
-                product: "Chrome/155.0.8059.79",
-                revision: "test",
-                userAgent: "HeadlessChrome",
-                jsVersion: "test"
+  it.effect("commits a paused popup's document when a setup reply follows the resume's reply and the commit", () =>
+    Effect.gen(function*() {
+      const browser = yield* makeBrowser
+      const resumeSent = yield* Deferred.make<void>()
+      const setup: Array<Sent> = []
+      const facts: Array<Adapter.Fact> = []
+      const reply = (command: Sent) =>
+        browser.receive({
+          id: command.id,
+          sessionId: command.sessionId,
+          result: command.method === "Browser.getVersion"
+            ? {
+              protocolVersion: "1.3",
+              product: "Chrome/155.0.8059.79",
+              revision: "test",
+              userAgent: "HeadlessChrome",
+              jsVersion: "test"
+            }
+            : command.method === "Target.getBrowserContexts"
+            ? { browserContextIds: [] }
+            : command.method === "Page.getFrameTree"
+            ? {
+              frameTree: {
+                frame: { id: "T1", loaderId: "initial", url: "", securityOrigin: "://", mimeType: "text/html" }
               }
-              : command.method === "Target.getBrowserContexts"
-              ? { browserContextIds: [] }
-              : command.method === "Page.getFrameTree"
-              ? {
-                frameTree: {
-                  frame: {
-                    id: "T1",
-                    loaderId: "initial",
-                    url: "",
-                    securityOrigin: "://",
-                    mimeType: "text/html"
-                  }
-                }
-              }
-              : {}
-          })
-        yield* Effect.gen(function*() {
-          while (true) {
-            const command = yield* browser.next
-            if (command.sessionId !== "S1") {
-              yield* reply(command)
-              continue
             }
-            setup.push(command)
-            if (command.method === "Runtime.runIfWaitingForDebugger") {
-              yield* Deferred.succeed(resumeSent, undefined)
-            }
-          }
-        }).pipe(Effect.forkScoped)
-        const adapter = yield* CdpAdapter.connect(browser.transport, {
-          ownership: "launched",
-          sink: (fact) => Effect.sync(() => void facts.push(fact))
+            : {}
         })
-        yield* adapter.declare(
-          { _tag: "UserContext", context: adapter.defaultContext },
-          { _tag: "BodyCollection", bodies: ["response"], maxBytes: 1024 }
-        )
-        yield* browser.receive({
-          method: "Target.attachedToTarget",
-          params: {
-            sessionId: "S1",
-            targetInfo: { targetId: "T1", type: "page", title: "", url: "", attached: true },
-            waitingForDebugger: true
+      yield* Effect.gen(function*() {
+        while (true) {
+          const command = yield* browser.next
+          if (command.sessionId !== "S1") {
+            yield* reply(command)
+            continue
           }
-        })
-        yield* Deferred.await(resumeSent)
-        const durable = setup.find(
-          (command) => command.method === "Network.configureDurableMessages"
-        )
-        assert.isDefined(durable)
-        // One burst: every other reply, the resume's among them, then the commit, and only then the durable one's. The
-        // initial document's lifecycle events come before `Page.setLifecycleEventsEnabled`'s reply, so the resume's reply
-        // has events to wait on.
-        for (const command of setup) {
-          if (command.method === "Page.setLifecycleEventsEnabled") {
-            for (const name of ["commit", "DOMContentLoaded", "networkAlmostIdle", "networkIdle"]) {
-              yield* browser.receive({
-                method: "Page.lifecycleEvent",
-                sessionId: "S1",
-                params: { frameId: "T1", loaderId: "initial", name, timestamp: 1 }
-              })
-            }
-          }
-          if (command !== durable) yield* reply(command)
+          setup.push(command)
+          if (command.method === "Runtime.runIfWaitingForDebugger") yield* Deferred.succeed(resumeSent, undefined)
         }
-        yield* browser.receive({
-          method: "Page.frameNavigated",
+      }).pipe(Effect.forkScoped)
+      const adapter = yield* CdpAdapter.connect(browser.transport, {
+        ownership: "launched",
+        sink: (fact) => Effect.sync(() => void facts.push(fact))
+      })
+      yield* adapter.declare(
+        { _tag: "UserContext", context: adapter.defaultContext },
+        { _tag: "BodyCollection", bodies: ["response"], maxBytes: 1024 }
+      )
+      yield* browser.receive({
+        method: "Target.attachedToTarget",
+        params: {
           sessionId: "S1",
-          params: {
-            frame: {
-              id: "T1",
-              loaderId: "popup",
-              url: "https://popup.test/",
-              securityOrigin: "https://popup.test",
-              mimeType: "text/html"
-            },
-            type: "Navigation"
+          targetInfo: { targetId: "T1", type: "page", title: "", url: "", attached: true },
+          waitingForDebugger: true
+        }
+      })
+      yield* Deferred.await(resumeSent)
+      const durable = setup.find((command) => command.method === "Network.configureDurableMessages")
+      assert.isDefined(durable)
+      // One burst: every other reply, the resume's among them, then the commit, and only then the durable one's. The
+      // initial document's lifecycle events come before `Page.setLifecycleEventsEnabled`'s reply, so the resume's reply
+      // has events to wait on.
+      for (const command of setup) {
+        if (command.method === "Page.setLifecycleEventsEnabled") {
+          for (const name of ["commit", "DOMContentLoaded", "networkAlmostIdle", "networkIdle"]) {
+            yield* browser.receive({
+              method: "Page.lifecycleEvent",
+              sessionId: "S1",
+              params: { frameId: "T1", loaderId: "initial", name, timestamp: 1 }
+            })
           }
-        })
-        yield* reply(durable)
-        yield* browser.delivered
-        for (let i = 0; i < 100; i++) yield* Effect.yieldNow
-        assert.isTrue(
-          facts.some(
-            (fact) => fact._tag === "DocumentCommitted" && fact.url === "https://popup.test/"
-          ),
-          "the popup's commit must reach the model"
-        )
-        yield* browser.lose("test complete")
-      }).pipe(Effect.scoped)
-  )
+        }
+        if (command !== durable) yield* reply(command)
+      }
+      yield* browser.receive({
+        method: "Page.frameNavigated",
+        sessionId: "S1",
+        params: {
+          frame: {
+            id: "T1",
+            loaderId: "popup",
+            url: "https://popup.test/",
+            securityOrigin: "https://popup.test",
+            mimeType: "text/html"
+          },
+          type: "Navigation"
+        }
+      })
+      yield* reply(durable)
+      yield* browser.delivered
+      for (let i = 0; i < 100; i++) yield* Effect.yieldNow
+      assert.isTrue(
+        facts.some((fact) => fact._tag === "DocumentCommitted" && fact.url === "https://popup.test/"),
+        "the popup's commit must reach the model"
+      )
+      yield* browser.lose("test complete")
+    }).pipe(Effect.scoped))
 
   it.effect("holds a paused page's script permit until the gate's identifiers arrive", () =>
     Effect.gen(function*() {
@@ -2166,11 +1957,7 @@ describe("CDP paused page initialization", () => {
         while (true) {
           const command = yield* browser.next
           commands.push(command)
-          if (
-            !resumed &&
-            command.sessionId === "S1" &&
-            command.method !== "Runtime.runIfWaitingForDebugger"
-          ) {
+          if (!resumed && command.sessionId === "S1" && command.method !== "Runtime.runIfWaitingForDebugger") {
             held.push(command)
             continue
           }
@@ -2195,40 +1982,36 @@ describe("CDP paused page initialization", () => {
       const scripts = yield* Scope.make()
       yield* Effect.addFinalizer(() => Scope.close(scripts, Exit.void))
       const initScript = (source: string, world: Adapter.World) =>
-        adapter
-          .declare(context, {
-            _tag: "InitScript",
-            source,
-            world,
-            phase: "user",
-            workers: false,
-            timing: "beforeAuthorScript",
-            after: []
-          })
-          .pipe(Scope.provide(scripts))
-      yield* initScript("self.initialized = true", { _tag: "Main" })
-      yield* initScript("self.isolated = true", { _tag: "Isolated", name: "isolated" })
-      // The bridge's binding and capture script are queued under the same permit
-      yield* adapter
-        .declare(context, {
+        adapter.declare(context, {
           _tag: "InitScript",
-          hostBridge: {
-            name: "__striderWebSocket",
-            token: "token",
-            scope: scripts,
-            captured: () => Effect.void,
-            receive: () => false,
-            ended: () => {},
-            failed: () => {}
-          },
-          source: "self.bridged = true",
-          world: { _tag: "Main" },
-          phase: "environment",
+          source,
+          world,
+          phase: "user",
           workers: false,
           timing: "beforeAuthorScript",
           after: []
-        })
-        .pipe(Scope.provide(scripts))
+        }).pipe(Scope.provide(scripts))
+      yield* initScript("self.initialized = true", { _tag: "Main" })
+      yield* initScript("self.isolated = true", { _tag: "Isolated", name: "isolated" })
+      // The bridge's binding and capture script are queued under the same permit
+      yield* adapter.declare(context, {
+        _tag: "InitScript",
+        hostBridge: {
+          name: "__striderWebSocket",
+          token: "token",
+          scope: scripts,
+          captured: () => Effect.void,
+          receive: () => false,
+          ended: () => {},
+          failed: () => {}
+        },
+        source: "self.bridged = true",
+        world: { _tag: "Main" },
+        phase: "environment",
+        workers: false,
+        timing: "beforeAuthorScript",
+        after: []
+      }).pipe(Scope.provide(scripts))
       const overlapping = yield* Deferred.await(resumeSeen).pipe(
         Effect.andThen(initScript("self.overlapping = true", { _tag: "Main" })),
         Effect.forkScoped
@@ -2246,9 +2029,7 @@ describe("CDP paused page initialization", () => {
       const onPage = commands.filter((command) => command.sessionId === "S1")
       // The overlapping declaration writes only once it holds the permit, and its first write replaces a script
       // the gate installed. Everything before that is the gate's initial setup, which ends with the one resume.
-      const replacing = onPage.findIndex(
-        (command) => command.method === "Page.removeScriptToEvaluateOnNewDocument"
-      )
+      const replacing = onPage.findIndex((command) => command.method === "Page.removeScriptToEvaluateOnNewDocument")
       assert.isAbove(replacing, 0)
       const initial = onPage.slice(0, replacing).map((command) => command.method)
       assert.strictEqual(initial.at(-1), "Runtime.runIfWaitingForDebugger")
@@ -2258,38 +2039,25 @@ describe("CDP paused page initialization", () => {
       )
       const installed = (from: number, to: number) => onPage.slice(from, to).filter(declaredScript)
       const gateScripts = installed(0, replacing)
-      assert.deepStrictEqual(
-        gateScripts.map((command) => command.params?.worldName),
-        [undefined, "isolated"]
-      )
+      assert.deepStrictEqual(gateScripts.map((command) => command.params?.worldName), [undefined, "isolated"])
       assert.include(initial, "Runtime.addBinding")
       // The overlapping write removes the identifiers the gate recorded, rather than leaving its scripts installed
       const removed = (from: number) =>
-        onPage
-          .slice(from)
-          .filter((command) => command.method === "Page.removeScriptToEvaluateOnNewDocument")
+        onPage.slice(from).filter((command) => command.method === "Page.removeScriptToEvaluateOnNewDocument")
           .map((command) => command.params?.identifier)
-      assert.includeMembers(
-        removed(replacing),
-        gateScripts.map((command) => `script-${command.id}`)
-      )
+      assert.includeMembers(removed(replacing), gateScripts.map((command) => `script-${command.id}`))
       // Closing the scripts' scope removes the identifiers installed last, by commands sent after the close
       const latest = new Map(
-        installed(replacing, onPage.length).map(
-          (command) => [command.params?.worldName, command] as const
-        )
+        installed(replacing, onPage.length).map((command) => [command.params?.worldName, command] as const)
       )
       assert.strictEqual(latest.size, 2)
       const closedAt = onPage.length
       yield* Scope.close(scripts, Exit.void).pipe(Effect.provideService(Cleanup.Confirm, true))
       const afterClose = commands.filter((command) => command.sessionId === "S1").slice(closedAt)
-      const removedAfterClose = afterClose
-        .filter((command) => command.method === "Page.removeScriptToEvaluateOnNewDocument")
-        .map((command) => command.params?.identifier)
-      assert.includeMembers(
-        removedAfterClose,
-        [...latest.values()].map((command) => `script-${command.id}`)
-      )
+      const removedAfterClose = afterClose.filter((command) =>
+        command.method === "Page.removeScriptToEvaluateOnNewDocument"
+      ).map((command) => command.params?.identifier)
+      assert.includeMembers(removedAfterClose, [...latest.values()].map((command) => `script-${command.id}`))
       yield* browser.lose("test complete")
     }).pipe(Effect.scoped))
 })
@@ -2336,218 +2104,189 @@ describe("CDP paused page viewport baseline", () => {
       }
     ] as const
   ) {
-    it.effect(`queues a paused page's size reading without awaiting it, and ${name}`, () =>
-      Effect.gen(function*() {
-        const browser = yield* makeBrowser
-        const ready = yield* Deferred.make<void>()
-        const commands: Array<Sent> = []
-        // The gate's reading, whose reply is held until the test releases it
-        const held = yield* Deferred.make<Sent>()
-        const isReading = (command: Sent) =>
-          command.method === "Runtime.evaluate" &&
-          command.params?.expression === "[innerWidth, innerHeight, screen.width, screen.height]" &&
-          command.params?.contextId === undefined
-        const reply = (command: Sent) =>
-          browser.receive({
-            id: command.id,
-            sessionId: command.sessionId,
-            result: command.method === "Browser.getVersion"
-              ? {
-                protocolVersion: "1.3",
-                product: "Chrome/155.0.8059.79",
-                revision: "test",
-                userAgent: "HeadlessChrome",
-                jsVersion: "test"
-              }
-              : command.method === "Target.getBrowserContexts"
-              ? { browserContextIds: [] }
-              : command.method === "Page.getFrameTree"
-              ? {
-                frameTree: {
-                  frame: {
-                    id: "T1",
-                    loaderId: "initial",
-                    url: "about:blank",
-                    securityOrigin: "://",
-                    mimeType: "text/html"
+    it.effect(
+      `queues a paused page's size reading without awaiting it, and ${name}`,
+      () =>
+        Effect.gen(function*() {
+          const browser = yield* makeBrowser
+          const ready = yield* Deferred.make<void>()
+          const commands: Array<Sent> = []
+          // The gate's reading, whose reply is held until the test releases it
+          const held = yield* Deferred.make<Sent>()
+          const isReading = (command: Sent) =>
+            command.method === "Runtime.evaluate" &&
+            command.params?.expression === "[innerWidth, innerHeight, screen.width, screen.height]" &&
+            command.params?.contextId === undefined
+          const reply = (command: Sent) =>
+            browser.receive({
+              id: command.id,
+              sessionId: command.sessionId,
+              result: command.method === "Browser.getVersion"
+                ? {
+                  protocolVersion: "1.3",
+                  product: "Chrome/155.0.8059.79",
+                  revision: "test",
+                  userAgent: "HeadlessChrome",
+                  jsVersion: "test"
+                }
+                : command.method === "Target.getBrowserContexts" ?
+                { browserContextIds: [] }
+                : command.method === "Page.getFrameTree" ?
+                {
+                  frameTree: {
+                    frame: {
+                      id: "T1",
+                      loaderId: "initial",
+                      url: "about:blank",
+                      securityOrigin: "://",
+                      mimeType: "text/html"
+                    }
                   }
                 }
+                : command.method === "Page.createIsolatedWorld" ?
+                { executionContextId: 7 }
+                : isReading(command) ?
+                { result: { type: "object", value: reading } }
+                : command.method === "Runtime.evaluate" ?
+                { result: { type: "object", value: [800, 600] } }
+                : {}
+            })
+          yield* Effect.gen(function*() {
+            while (true) {
+              const command = yield* browser.next
+              commands.push(command)
+              if (isReading(command)) yield* Deferred.succeed(held, command)
+              else yield* reply(command)
+            }
+          }).pipe(Effect.forkScoped)
+          const warnings: Array<unknown> = []
+          const loggers = yield* Logger.CurrentLoggers
+          const logger = Logger.make((entry) => {
+            if (entry.logLevel === "Warn") {
+              warnings.push(Array.isArray(entry.message) ? entry.message[0] : entry.message)
+            }
+            for (const existing of loggers) existing.log(entry)
+          })
+          const adapter = yield* CdpAdapter.connect(browser.transport, {
+            ownership: "launched",
+            sink: Effect.fnUntraced(function*(fact) {
+              if (fact._tag === "PageReady" || fact._tag === "PageInitializationFailed") {
+                yield* Deferred.succeed(ready, undefined)
               }
-              : command.method === "Page.createIsolatedWorld"
-              ? { executionContextId: 7 }
-              : isReading(command)
-              ? { result: { type: "object", value: reading } }
-              : command.method === "Runtime.evaluate"
-              ? { result: { type: "object", value: [800, 600] } }
-              : {}
+            })
           })
-        yield* Effect.gen(function*() {
-          while (true) {
-            const command = yield* browser.next
-            commands.push(command)
-            if (isReading(command)) yield* Deferred.succeed(held, command)
-            else yield* reply(command)
-          }
-        }).pipe(Effect.forkScoped)
-        const warnings: Array<unknown> = []
-        const loggers = yield* Logger.CurrentLoggers
-        const logger = Logger.make((entry) => {
-          if (entry.logLevel === "Warn") {
-            warnings.push(Array.isArray(entry.message) ? entry.message[0] : entry.message)
-          }
-          for (const existing of loggers) existing.log(entry)
-        })
-        const adapter = yield* CdpAdapter.connect(browser.transport, {
-          ownership: "launched",
-          sink: Effect.fnUntraced(function*(fact) {
-            if (fact._tag === "PageReady" || fact._tag === "PageInitializationFailed") {
-              yield* Deferred.succeed(ready, undefined)
+          const declared = yield* Scope.make()
+          yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
+            _tag: "Override",
+            override: { _tag: "Viewport", width, height, deviceScaleFactor: 1, mobile }
+          }).pipe(Scope.provide(declared))
+          yield* browser.receive({
+            method: "Target.attachedToTarget",
+            params: {
+              sessionId: "S1",
+              targetInfo: { targetId: "T1", type: "page", title: "", url: "about:blank", attached: true },
+              waitingForDebugger: true
             }
           })
-        })
-        const declared = yield* Scope.make()
-        yield* adapter
-          .declare(
-            { _tag: "UserContext", context: adapter.defaultContext },
-            {
-              _tag: "Override",
-              override: { _tag: "Viewport", width, height, deviceScaleFactor: 1, mobile }
-            }
+          // The override and the resume are written while the reading's reply is outstanding
+          const measurement = yield* Deferred.await(held)
+          while (!commands.some((command) => command.method === "Runtime.runIfWaitingForDebugger")) {
+            yield* Effect.yieldNow
+          }
+          const methods = commands.filter((command) => command.sessionId === "S1").map((command) => command.method)
+          const at = methods.indexOf("Runtime.evaluate")
+          assert.isBelow(at, methods.indexOf("Emulation.setDeviceMetricsOverride"))
+          assert.notInclude(methods, "Page.getLayoutMetrics")
+          assert.notInclude(methods, "Page.createIsolatedWorld")
+          yield* reply(measurement)
+          yield* Deferred.await(ready)
+          // Releasing the viewport confirms the recorded size, or warns at once that it is unknown
+          const release = Scope.close(declared, Exit.void).pipe(
+            Effect.provideService(Cleanup.Confirm, true),
+            Effect.provideService(Logger.CurrentLoggers, new Set([logger]))
           )
-          .pipe(Scope.provide(declared))
-        yield* browser.receive({
-          method: "Target.attachedToTarget",
-          params: {
-            sessionId: "S1",
-            targetInfo: {
-              targetId: "T1",
-              type: "page",
-              title: "",
-              url: "about:blank",
-              attached: true
-            },
-            waitingForDebugger: true
-          }
-        })
-        // The override and the resume are written while the reading's reply is outstanding
-        const measurement = yield* Deferred.await(held)
-        while (!commands.some((command) => command.method === "Runtime.runIfWaitingForDebugger")) {
-          yield* Effect.yieldNow
-        }
-        const methods = commands
-          .filter((command) => command.sessionId === "S1")
-          .map((command) => command.method)
-        const at = methods.indexOf("Runtime.evaluate")
-        assert.isBelow(at, methods.indexOf("Emulation.setDeviceMetricsOverride"))
-        assert.notInclude(methods, "Page.getLayoutMetrics")
-        assert.notInclude(methods, "Page.createIsolatedWorld")
-        yield* reply(measurement)
-        yield* Deferred.await(ready)
-        // Releasing the viewport confirms the recorded size, or warns at once that it is unknown
-        const release = Scope.close(declared, Exit.void).pipe(
-          Effect.provideService(Cleanup.Confirm, true),
-          Effect.provideService(Logger.CurrentLoggers, new Set([logger]))
-        )
-        // The failing mobile case must expose its attempted wait without spending the full cleanup budget.
-        yield* mobile ? release.pipe(Deadline.withDefaultBudget("100 millis")) : release
-        assert.include(
-          commands.map((command) => command.method),
-          "Emulation.clearDeviceMetricsOverride"
-        )
-        assert.deepStrictEqual(
-          warnings,
-          own
-            ? []
-            : ["CDP viewport restoration could not be verified: original dimensions are unknown"]
-        )
-        yield* browser.lose("test complete")
-      }).pipe(Effect.scoped))
+          // The failing mobile case must expose its attempted wait without spending the full cleanup budget.
+          yield* mobile ? release.pipe(Deadline.withDefaultBudget("100 millis")) : release
+          assert.include(
+            commands.map((command) => command.method),
+            "Emulation.clearDeviceMetricsOverride"
+          )
+          assert.deepStrictEqual(
+            warnings,
+            own ? [] : ["CDP viewport restoration could not be verified: original dimensions are unknown"]
+          )
+          yield* browser.lose("test complete")
+        }).pipe(Effect.scoped)
+    )
   }
 })
 
 describe("CDP combined locale and user-agent declarations", () => {
   for (const order of ["Locale first", "UserAgent first"] as const) {
     for (const timing of ["existing target", "new targets"] as const) {
-      it.effect(
-        `preserves both fields across precedence, replacement and release (${order}, ${timing})`,
-        () =>
-          Effect.gen(function*() {
-            const browser = yield* makeBrowser
-            const ready = yield* Queue.unbounded<Extract<Adapter.Fact, { _tag: "PageReady" }>>()
-            const commands: Array<Sent> = []
-            yield* Effect.gen(function*() {
-              while (true) {
-                const command = yield* browser.next
-                commands.push(command)
-                const result = command.method === "Browser.getVersion"
-                  ? {
-                    protocolVersion: "1.3",
-                    product: "Chrome/155.0.8059.79",
-                    revision: "test",
-                    userAgent: "HeadlessChrome",
-                    jsVersion: "test"
-                  }
-                  : command.method === "Target.getBrowserContexts"
-                  ? { browserContextIds: [] }
-                  : command.method === "Page.getFrameTree"
-                  ? {
-                    frameTree: {
-                      frame: {
-                        id: command.sessionId!.replace("S", "T"),
-                        loaderId: "initial",
-                        url: "about:blank",
-                        securityOrigin: "://",
-                        mimeType: "text/html"
-                      }
+      it.effect(`preserves both fields across precedence, replacement and release (${order}, ${timing})`, () =>
+        Effect.gen(function*() {
+          const browser = yield* makeBrowser
+          const ready = yield* Queue.unbounded<Extract<Adapter.Fact, { _tag: "PageReady" }>>()
+          const commands: Array<Sent> = []
+          yield* Effect.gen(function*() {
+            while (true) {
+              const command = yield* browser.next
+              commands.push(command)
+              const result = command.method === "Browser.getVersion"
+                ? {
+                  protocolVersion: "1.3",
+                  product: "Chrome/155.0.8059.79",
+                  revision: "test",
+                  userAgent: "HeadlessChrome",
+                  jsVersion: "test"
+                }
+                : command.method === "Target.getBrowserContexts"
+                ? { browserContextIds: [] }
+                : command.method === "Page.getFrameTree"
+                ? {
+                  frameTree: {
+                    frame: {
+                      id: command.sessionId!.replace("S", "T"),
+                      loaderId: "initial",
+                      url: "about:blank",
+                      securityOrigin: "://",
+                      mimeType: "text/html"
                     }
                   }
-                  : {}
-                yield* browser.receive({ id: command.id, sessionId: command.sessionId, result })
-              }
-            }).pipe(Effect.forkScoped)
-            const adapter = yield* CdpAdapter.connect(browser.transport, {
-              ownership: "attached",
-              sink: (fact) =>
-                fact._tag === "PageReady"
-                  ? Queue.offer(ready, fact).pipe(Effect.asVoid)
-                  : Effect.void
-            })
-            let target = 0
-            const attach = Effect.gen(function*() {
-              const id = ++target
-              yield* browser.receive({
-                method: "Target.attachedToTarget",
-                params: {
-                  sessionId: `S${id}`,
-                  targetInfo: {
-                    targetId: `T${id}`,
-                    type: "page",
-                    title: "",
-                    url: "about:blank",
-                    attached: true
-                  },
-                  waitingForDebugger: false
                 }
-              })
-              return (yield* Queue.take(ready)).page
+                : {}
+              yield* browser.receive({ id: command.id, sessionId: command.sessionId, result })
+            }
+          }).pipe(Effect.forkScoped)
+          const adapter = yield* CdpAdapter.connect(browser.transport, {
+            ownership: "attached",
+            sink: (fact) => fact._tag === "PageReady" ? Queue.offer(ready, fact).pipe(Effect.asVoid) : Effect.void
+          })
+          let target = 0
+          const attach = Effect.gen(function*() {
+            const id = ++target
+            yield* browser.receive({
+              method: "Target.attachedToTarget",
+              params: {
+                sessionId: `S${id}`,
+                targetInfo: { targetId: `T${id}`, type: "page", title: "", url: "about:blank", attached: true },
+                waitingForDebugger: false
+              }
             })
-            const page = timing === "existing target" ? yield* attach : undefined
-            const observed: Array<object> = []
-            const expected: Array<object> = []
-            const snapshot = Effect.fnUntraced(function*(
-              step: string,
-              userAgent: string,
-              locale?: string,
-              platform?: string
-            ) {
+            return (yield* Queue.take(ready)).page
+          })
+          const page = timing === "existing target" ? yield* attach : undefined
+          const observed: Array<object> = []
+          const expected: Array<object> = []
+          const snapshot = Effect.fnUntraced(
+            function*(step: string, userAgent: string, locale?: string, platform?: string) {
               if (timing === "new targets") yield* attach
               const sessionId = timing === "new targets" ? `S${target}` : "S1"
               observed.push({
                 step,
-                params: commands.findLast(
-                  (command) =>
-                    command.sessionId === sessionId &&
-                    command.method === "Emulation.setUserAgentOverride"
+                params: commands.findLast((command) =>
+                  command.sessionId === sessionId && command.method === "Emulation.setUserAgentOverride"
                 )?.params
               })
               expected.push({
@@ -2555,130 +2294,83 @@ describe("CDP combined locale and user-agent declarations", () => {
                 params: {
                   userAgent,
                   ...(locale === undefined ? {} : { acceptLanguage: locale }),
-                  ...(platform === undefined
-                    ? {}
-                    : { platform, userAgentMetadata: hints(platform) })
+                  ...(platform === undefined ? {} : { platform, userAgentMetadata: hints(platform) })
                 }
               })
-            })
-            const install = Effect.fnUntraced(function*(
-              scope: Adapter.DeclarationScope,
-              override: Adapter.Override
-            ) {
-              const lifetime = yield* Scope.make()
-              yield* Effect.addFinalizer(() => Scope.close(lifetime, Exit.void))
-              yield* adapter
-                .declare(scope, { _tag: "Override", override })
-                .pipe(Scope.provide(lifetime))
-              return Scope.close(lifetime, Exit.void).pipe(
-                Effect.provideService(Cleanup.Confirm, true)
-              )
-            })
-            const locale = (value: string): Adapter.Override => ({ _tag: "Locale", locale: value })
-            const ua = (value: string): Adapter.Override => ({
-              _tag: "UserAgent",
-              userAgent: `${value} UA`,
-              platform: Option.some(`${value} platform`),
-              clientHints: Option.some(hints(`${value} platform`))
-            })
-            const browserScope: Adapter.DeclarationScope = { _tag: "Browser" }
-            const contextScope: Adapter.DeclarationScope = {
-              _tag: "UserContext",
-              context: adapter.defaultContext
             }
-            const first = order === "Locale first" ? locale("en-GB") : ua("Browser")
-            const second = order === "Locale first" ? ua("Browser") : locale("en-GB")
-            const releaseFirst = yield* install(browserScope, first)
-            yield* snapshot(
-              "first kind",
-              order === "Locale first" ? "" : "Browser UA",
-              order === "Locale first" ? "en-GB" : undefined,
-              order === "Locale first" ? undefined : "Browser platform"
-            )
-            const releaseSecond = yield* install(browserScope, second)
-            yield* snapshot("both browser kinds", "Browser UA", "en-GB", "Browser platform")
-            const releaseContextLocale = yield* install(contextScope, locale("fr-FR"))
-            yield* snapshot(
-              "context locale over browser UA",
-              "Browser UA",
-              "fr-FR",
-              "Browser platform"
-            )
-            const releaseContextUa = yield* install(contextScope, ua("Context"))
-            yield* snapshot("both context kinds", "Context UA", "fr-FR", "Context platform")
-            // Later browser declarations must not beat the more specific context fields.
-            const releaseBrowserLocale = yield* install(browserScope, locale("de-DE"))
-            const releaseBrowserUa = yield* install(browserScope, ua("Later browser"))
-            yield* snapshot(
-              "later browser under context",
-              "Context UA",
-              "fr-FR",
-              "Context platform"
-            )
-            if (page !== undefined) {
-              const pageScope: Adapter.DeclarationScope = { _tag: "Page", page }
-              const releasePageLocale = yield* install(pageScope, locale("ja-JP"))
-              yield* snapshot(
-                "page locale over context UA",
-                "Context UA",
-                "ja-JP",
-                "Context platform"
-              )
-              const releasePageUa = yield* install(pageScope, ua("Page"))
-              yield* snapshot("both page kinds", "Page UA", "ja-JP", "Page platform")
-              yield* releasePageLocale
-              yield* snapshot("release page locale", "Page UA", "fr-FR", "Page platform")
-              yield* releasePageUa
-              yield* snapshot("release page UA", "Context UA", "fr-FR", "Context platform")
-            }
-            const releaseReplacementLocale = yield* install(contextScope, locale("it-IT"))
-            yield* snapshot("replace context locale", "Context UA", "it-IT", "Context platform")
-            const releaseReplacementUa = yield* install(contextScope, ua("Replacement"))
-            yield* snapshot(
-              "replace context UA",
-              "Replacement UA",
-              "it-IT",
-              "Replacement platform"
-            )
-            yield* releaseReplacementLocale
-            yield* snapshot(
-              "release replacement locale",
-              "Replacement UA",
-              "fr-FR",
-              "Replacement platform"
-            )
-            yield* releaseReplacementUa
-            yield* snapshot("release replacement UA", "Context UA", "fr-FR", "Context platform")
-            yield* releaseContextLocale
-            yield* snapshot("release context locale", "Context UA", "de-DE", "Context platform")
-            yield* releaseContextUa
-            yield* snapshot(
-              "release context UA",
-              "Later browser UA",
-              "de-DE",
-              "Later browser platform"
-            )
-            yield* releaseBrowserLocale
-            yield* releaseBrowserUa
-            yield* snapshot(
-              "release browser replacements",
-              "Browser UA",
-              "en-GB",
-              "Browser platform"
-            )
-            yield* releaseSecond
-            yield* snapshot(
-              "release second kind",
-              order === "Locale first" ? "" : "Browser UA",
-              order === "Locale first" ? "en-GB" : undefined,
-              order === "Locale first" ? undefined : "Browser platform"
-            )
-            // A fresh target with no declarations needs no command; restoration is checked on the existing target.
-            yield* releaseFirst
-            if (timing === "existing target") yield* snapshot("release last kind", "")
-            assert.deepStrictEqual(observed, expected)
+          )
+          const install = Effect.fnUntraced(function*(scope: Adapter.DeclarationScope, override: Adapter.Override) {
+            const lifetime = yield* Scope.make()
+            yield* Effect.addFinalizer(() => Scope.close(lifetime, Exit.void))
+            yield* adapter.declare(scope, { _tag: "Override", override }).pipe(Scope.provide(lifetime))
+            return Scope.close(lifetime, Exit.void).pipe(Effect.provideService(Cleanup.Confirm, true))
           })
-      )
+          const locale = (value: string): Adapter.Override => ({ _tag: "Locale", locale: value })
+          const ua = (value: string): Adapter.Override => ({
+            _tag: "UserAgent",
+            userAgent: `${value} UA`,
+            platform: Option.some(`${value} platform`),
+            clientHints: Option.some(hints(`${value} platform`))
+          })
+          const browserScope: Adapter.DeclarationScope = { _tag: "Browser" }
+          const contextScope: Adapter.DeclarationScope = { _tag: "UserContext", context: adapter.defaultContext }
+          const first = order === "Locale first" ? locale("en-GB") : ua("Browser")
+          const second = order === "Locale first" ? ua("Browser") : locale("en-GB")
+          const releaseFirst = yield* install(browserScope, first)
+          yield* snapshot(
+            "first kind",
+            order === "Locale first" ? "" : "Browser UA",
+            order === "Locale first" ? "en-GB" : undefined,
+            order === "Locale first" ? undefined : "Browser platform"
+          )
+          const releaseSecond = yield* install(browserScope, second)
+          yield* snapshot("both browser kinds", "Browser UA", "en-GB", "Browser platform")
+          const releaseContextLocale = yield* install(contextScope, locale("fr-FR"))
+          yield* snapshot("context locale over browser UA", "Browser UA", "fr-FR", "Browser platform")
+          const releaseContextUa = yield* install(contextScope, ua("Context"))
+          yield* snapshot("both context kinds", "Context UA", "fr-FR", "Context platform")
+          // Later browser declarations must not beat the more specific context fields.
+          const releaseBrowserLocale = yield* install(browserScope, locale("de-DE"))
+          const releaseBrowserUa = yield* install(browserScope, ua("Later browser"))
+          yield* snapshot("later browser under context", "Context UA", "fr-FR", "Context platform")
+          if (page !== undefined) {
+            const pageScope: Adapter.DeclarationScope = { _tag: "Page", page }
+            const releasePageLocale = yield* install(pageScope, locale("ja-JP"))
+            yield* snapshot("page locale over context UA", "Context UA", "ja-JP", "Context platform")
+            const releasePageUa = yield* install(pageScope, ua("Page"))
+            yield* snapshot("both page kinds", "Page UA", "ja-JP", "Page platform")
+            yield* releasePageLocale
+            yield* snapshot("release page locale", "Page UA", "fr-FR", "Page platform")
+            yield* releasePageUa
+            yield* snapshot("release page UA", "Context UA", "fr-FR", "Context platform")
+          }
+          const releaseReplacementLocale = yield* install(contextScope, locale("it-IT"))
+          yield* snapshot("replace context locale", "Context UA", "it-IT", "Context platform")
+          const releaseReplacementUa = yield* install(contextScope, ua("Replacement"))
+          yield* snapshot("replace context UA", "Replacement UA", "it-IT", "Replacement platform")
+          yield* releaseReplacementLocale
+          yield* snapshot("release replacement locale", "Replacement UA", "fr-FR", "Replacement platform")
+          yield* releaseReplacementUa
+          yield* snapshot("release replacement UA", "Context UA", "fr-FR", "Context platform")
+          yield* releaseContextLocale
+          yield* snapshot("release context locale", "Context UA", "de-DE", "Context platform")
+          yield* releaseContextUa
+          yield* snapshot("release context UA", "Later browser UA", "de-DE", "Later browser platform")
+          yield* releaseBrowserLocale
+          yield* releaseBrowserUa
+          yield* snapshot("release browser replacements", "Browser UA", "en-GB", "Browser platform")
+          yield* releaseSecond
+          yield* snapshot(
+            "release second kind",
+            order === "Locale first" ? "" : "Browser UA",
+            order === "Locale first" ? "en-GB" : undefined,
+            order === "Locale first" ? undefined : "Browser platform"
+          )
+          // A fresh target with no declarations needs no command; restoration is checked on the existing target.
+          yield* releaseFirst
+          if (timing === "existing target") yield* snapshot("release last kind", "")
+          assert.deepStrictEqual(observed, expected)
+        }))
     }
   }
 })
@@ -2686,88 +2378,69 @@ describe("CDP combined locale and user-agent declarations", () => {
 describe("CDP complete intermediate locale and user-agent payloads", () => {
   for (const order of ["Locale first", "UserAgent first"] as const) {
     for (const timing of ["existing target", "new targets"] as const) {
-      it.effect(
-        `omits a replaced platform and preserves every intermediate payload (${order}, ${timing})`,
-        () =>
-          Effect.gen(function*() {
-            const browser = yield* makeBrowser
-            const ready = yield* Queue.unbounded<Extract<Adapter.Fact, { _tag: "PageReady" }>>()
-            const commands: Array<Sent> = []
-            yield* Effect.gen(function*() {
-              while (true) {
-                const command = yield* browser.next
-                commands.push(command)
-                const result = command.method === "Browser.getVersion"
-                  ? {
-                    protocolVersion: "1.3",
-                    product: "Chrome/155.0.8059.79",
-                    revision: "test",
-                    userAgent: "HeadlessChrome",
-                    jsVersion: "test"
-                  }
-                  : command.method === "Target.getBrowserContexts"
-                  ? { browserContextIds: [] }
-                  : command.method === "Page.getFrameTree"
-                  ? {
-                    frameTree: {
-                      frame: {
-                        id: command.sessionId!.replace("S", "T"),
-                        loaderId: "initial",
-                        url: "about:blank",
-                        securityOrigin: "://",
-                        mimeType: "text/html"
-                      }
+      it.effect(`omits a replaced platform and preserves every intermediate payload (${order}, ${timing})`, () =>
+        Effect.gen(function*() {
+          const browser = yield* makeBrowser
+          const ready = yield* Queue.unbounded<Extract<Adapter.Fact, { _tag: "PageReady" }>>()
+          const commands: Array<Sent> = []
+          yield* Effect.gen(function*() {
+            while (true) {
+              const command = yield* browser.next
+              commands.push(command)
+              const result = command.method === "Browser.getVersion"
+                ? {
+                  protocolVersion: "1.3",
+                  product: "Chrome/155.0.8059.79",
+                  revision: "test",
+                  userAgent: "HeadlessChrome",
+                  jsVersion: "test"
+                }
+                : command.method === "Target.getBrowserContexts"
+                ? { browserContextIds: [] }
+                : command.method === "Page.getFrameTree"
+                ? {
+                  frameTree: {
+                    frame: {
+                      id: command.sessionId!.replace("S", "T"),
+                      loaderId: "initial",
+                      url: "about:blank",
+                      securityOrigin: "://",
+                      mimeType: "text/html"
                     }
                   }
-                  : {}
-                yield* browser.receive({ id: command.id, sessionId: command.sessionId, result })
-              }
-            }).pipe(Effect.forkScoped)
-            const adapter = yield* CdpAdapter.connect(browser.transport, {
-              ownership: "attached",
-              sink: (fact) =>
-                fact._tag === "PageReady"
-                  ? Queue.offer(ready, fact).pipe(Effect.asVoid)
-                  : Effect.void
-            })
-            let target = 0
-            const attach = Effect.gen(function*() {
-              const id = ++target
-              yield* browser.receive({
-                method: "Target.attachedToTarget",
-                params: {
-                  sessionId: `S${id}`,
-                  targetInfo: {
-                    targetId: `T${id}`,
-                    type: "page",
-                    title: "",
-                    url: "about:blank",
-                    attached: true
-                  },
-                  waitingForDebugger: false
                 }
-              })
-              return (yield* Queue.take(ready)).page
+                : {}
+              yield* browser.receive({ id: command.id, sessionId: command.sessionId, result })
+            }
+          }).pipe(Effect.forkScoped)
+          const adapter = yield* CdpAdapter.connect(browser.transport, {
+            ownership: "attached",
+            sink: (fact) => fact._tag === "PageReady" ? Queue.offer(ready, fact).pipe(Effect.asVoid) : Effect.void
+          })
+          let target = 0
+          const attach = Effect.gen(function*() {
+            const id = ++target
+            yield* browser.receive({
+              method: "Target.attachedToTarget",
+              params: {
+                sessionId: `S${id}`,
+                targetInfo: { targetId: `T${id}`, type: "page", title: "", url: "about:blank", attached: true },
+                waitingForDebugger: false
+              }
             })
-            if (timing === "existing target") yield* attach
-            let cursor = 0
-            const observed: Array<object> = []
-            const expected: Array<object> = []
-            const snapshot = Effect.fnUntraced(function*(
-              step: string,
-              userAgent: string,
-              locale?: string,
-              platform?: string
-            ) {
+            return (yield* Queue.take(ready)).page
+          })
+          if (timing === "existing target") yield* attach
+          let cursor = 0
+          const observed: Array<object> = []
+          const expected: Array<object> = []
+          const snapshot = Effect.fnUntraced(
+            function*(step: string, userAgent: string, locale?: string, platform?: string) {
               if (timing === "new targets") yield* attach
               const sessionId = timing === "new targets" ? `S${target}` : "S1"
-              const payloads = commands
-                .slice(cursor)
-                .filter(
-                  (command) =>
-                    command.sessionId === sessionId &&
-                    command.method === "Emulation.setUserAgentOverride"
-                )
+              const payloads = commands.slice(cursor).filter((command) =>
+                command.sessionId === sessionId && command.method === "Emulation.setUserAgentOverride"
+              )
               assert.isAbove(payloads.length, 0)
               cursor = commands.length
               observed.push({ step, params: payloads.map((command) => command.params) })
@@ -2779,63 +2452,56 @@ describe("CDP complete intermediate locale and user-agent payloads", () => {
                   ...(platform === undefined ? {} : { platform })
                 }))
               })
-            })
-            const install = Effect.fnUntraced(function*(
-              scope: Adapter.DeclarationScope,
-              override: Adapter.Override
-            ) {
-              const lifetime = yield* Scope.make()
-              yield* Effect.addFinalizer(() => Scope.close(lifetime, Exit.void))
-              yield* adapter
-                .declare(scope, { _tag: "Override", override })
-                .pipe(Scope.provide(lifetime))
-              return Scope.close(lifetime, Exit.void).pipe(
-                Effect.provideService(Cleanup.Confirm, true)
-              )
-            })
-            const locale = (value: string): Adapter.Override => ({ _tag: "Locale", locale: value })
-            const ua = (value: string): Adapter.Override => ({
-              _tag: "UserAgent",
-              userAgent: `${value} UA`,
-              platform: Option.some(`${value} platform`),
-              clientHints: Option.none()
-            })
-            const browserScope: Adapter.DeclarationScope = { _tag: "Browser" }
-            const first = order === "Locale first" ? locale("en-GB") : ua("Browser")
-            const second = order === "Locale first" ? ua("Browser") : locale("en-GB")
-            const releaseFirst = yield* install(browserScope, first)
-            yield* snapshot(
-              "first kind",
-              order === "Locale first" ? "" : "Browser UA",
-              order === "Locale first" ? "en-GB" : undefined,
-              order === "Locale first" ? undefined : "Browser platform"
-            )
-            const releaseSecond = yield* install(browserScope, second)
-            yield* snapshot("both browser kinds", "Browser UA", "en-GB", "Browser platform")
-            const releaseReplacement = yield* install(browserScope, {
-              _tag: "UserAgent",
-              userAgent: "Replacement UA",
-              platform: Option.none(),
-              clientHints: Option.none()
-            })
-            yield* snapshot("replace without platform", "Replacement UA", "en-GB")
-            const releaseLocale = yield* install(browserScope, locale("fr-FR"))
-            yield* snapshot("locale with platform absent", "Replacement UA", "fr-FR")
-            yield* releaseLocale
-            yield* snapshot("release locale replacement", "Replacement UA", "en-GB")
-            yield* releaseReplacement
-            yield* snapshot("restore platform", "Browser UA", "en-GB", "Browser platform")
-            yield* releaseSecond
-            yield* snapshot(
-              "release second kind",
-              order === "Locale first" ? "" : "Browser UA",
-              order === "Locale first" ? "en-GB" : undefined,
-              order === "Locale first" ? undefined : "Browser platform"
-            )
-            yield* releaseFirst
-            assert.deepStrictEqual(observed, expected)
+            }
+          )
+          const install = Effect.fnUntraced(function*(scope: Adapter.DeclarationScope, override: Adapter.Override) {
+            const lifetime = yield* Scope.make()
+            yield* Effect.addFinalizer(() => Scope.close(lifetime, Exit.void))
+            yield* adapter.declare(scope, { _tag: "Override", override }).pipe(Scope.provide(lifetime))
+            return Scope.close(lifetime, Exit.void).pipe(Effect.provideService(Cleanup.Confirm, true))
           })
-      )
+          const locale = (value: string): Adapter.Override => ({ _tag: "Locale", locale: value })
+          const ua = (value: string): Adapter.Override => ({
+            _tag: "UserAgent",
+            userAgent: `${value} UA`,
+            platform: Option.some(`${value} platform`),
+            clientHints: Option.none()
+          })
+          const browserScope: Adapter.DeclarationScope = { _tag: "Browser" }
+          const first = order === "Locale first" ? locale("en-GB") : ua("Browser")
+          const second = order === "Locale first" ? ua("Browser") : locale("en-GB")
+          const releaseFirst = yield* install(browserScope, first)
+          yield* snapshot(
+            "first kind",
+            order === "Locale first" ? "" : "Browser UA",
+            order === "Locale first" ? "en-GB" : undefined,
+            order === "Locale first" ? undefined : "Browser platform"
+          )
+          const releaseSecond = yield* install(browserScope, second)
+          yield* snapshot("both browser kinds", "Browser UA", "en-GB", "Browser platform")
+          const releaseReplacement = yield* install(browserScope, {
+            _tag: "UserAgent",
+            userAgent: "Replacement UA",
+            platform: Option.none(),
+            clientHints: Option.none()
+          })
+          yield* snapshot("replace without platform", "Replacement UA", "en-GB")
+          const releaseLocale = yield* install(browserScope, locale("fr-FR"))
+          yield* snapshot("locale with platform absent", "Replacement UA", "fr-FR")
+          yield* releaseLocale
+          yield* snapshot("release locale replacement", "Replacement UA", "en-GB")
+          yield* releaseReplacement
+          yield* snapshot("restore platform", "Browser UA", "en-GB", "Browser platform")
+          yield* releaseSecond
+          yield* snapshot(
+            "release second kind",
+            order === "Locale first" ? "" : "Browser UA",
+            order === "Locale first" ? "en-GB" : undefined,
+            order === "Locale first" ? undefined : "Browser platform"
+          )
+          yield* releaseFirst
+          assert.deepStrictEqual(observed, expected)
+        }))
     }
   }
 })
@@ -2843,152 +2509,115 @@ describe("CDP complete intermediate locale and user-agent payloads", () => {
 describe("CDP locale declaration release", () => {
   for (const holdLanguageReply of [false, true]) {
     for (const mode of ["reset", "remaining", "replacement"] as const) {
-      it.effect(
-        `does not reapply a released locale from an in-flight target configuration (${mode}, ${
-          holdLanguageReply ? "held release language reply" : "overtaking replies"
-        })`,
-        () =>
-          withProtocolScheduler((drain) =>
-            Effect.gen(function*() {
-              const remaining = mode === "reset" ? undefined : "de-DE"
-              const browser = yield* makeBrowser
-              const heldLocale = yield* Deferred.make<Sent>()
-              const resumeReplies = yield* Deferred.make<void>()
-              const ready = yield* Deferred.make<void>()
-              const commands: Array<Sent> = []
-              const reply = (command: Sent, result: object = {}) =>
-                browser.receive({ id: command.id, sessionId: command.sessionId, result })
-              yield* Effect.gen(function*() {
-                while (true) {
-                  const command = yield* browser.next
-                  commands.push(command)
-                  // Hold configuration at its locale command. Holding reset's language reply too
-                  // reproduces the observed FIFO overlap. With a remaining/replacement locale,
-                  // its locale reply overtakes this one before its language reply is held.
-                  if (
-                    command.method === "Emulation.setLocaleOverride" &&
-                    command.params?.locale === "fr-FR"
-                  ) {
-                    yield* Deferred.succeed(heldLocale, command)
-                    continue
+      it.effect(`does not reapply a released locale from an in-flight target configuration (${mode}, ${holdLanguageReply ? "held release language reply" : "overtaking replies"})`, () =>
+        withProtocolScheduler((drain) =>
+          Effect.gen(function*() {
+            const remaining = mode === "reset" ? undefined : "de-DE"
+            const browser = yield* makeBrowser
+            const heldLocale = yield* Deferred.make<Sent>()
+            const resumeReplies = yield* Deferred.make<void>()
+            const ready = yield* Deferred.make<void>()
+            const commands: Array<Sent> = []
+            const reply = (command: Sent, result: object = {}) =>
+              browser.receive({ id: command.id, sessionId: command.sessionId, result })
+            yield* Effect.gen(function*() {
+              while (true) {
+                const command = yield* browser.next
+                commands.push(command)
+                // Hold configuration at its locale command. Holding reset's language reply too
+                // reproduces the observed FIFO overlap. With a remaining/replacement locale,
+                // its locale reply overtakes this one before its language reply is held.
+                if (command.method === "Emulation.setLocaleOverride" && command.params?.locale === "fr-FR") {
+                  yield* Deferred.succeed(heldLocale, command)
+                  continue
+                }
+                if (
+                  holdLanguageReply && command.method === "Emulation.setUserAgentOverride" &&
+                  command.params?.acceptLanguage !== "fr-FR"
+                ) {
+                  yield* Deferred.await(resumeReplies)
+                }
+                const result = command.method === "Browser.getVersion"
+                  ? {
+                    protocolVersion: "1.3",
+                    product: "Chrome/155.0.8059.79",
+                    revision: "test",
+                    userAgent: "HeadlessChrome",
+                    jsVersion: "test"
                   }
-                  if (
-                    holdLanguageReply &&
-                    command.method === "Emulation.setUserAgentOverride" &&
-                    command.params?.acceptLanguage !== "fr-FR"
-                  ) {
-                    yield* Deferred.await(resumeReplies)
-                  }
-                  const result = command.method === "Browser.getVersion"
-                    ? {
-                      protocolVersion: "1.3",
-                      product: "Chrome/155.0.8059.79",
-                      revision: "test",
-                      userAgent: "HeadlessChrome",
-                      jsVersion: "test"
-                    }
-                    : command.method === "Target.getBrowserContexts"
-                    ? { browserContextIds: [] }
-                    : command.method === "Page.getFrameTree"
-                    ? {
-                      frameTree: {
-                        frame: {
-                          id: "T1",
-                          loaderId: "initial",
-                          url: "about:blank",
-                          securityOrigin: "://",
-                          mimeType: "text/html"
-                        }
+                  : command.method === "Target.getBrowserContexts"
+                  ? { browserContextIds: [] }
+                  : command.method === "Page.getFrameTree"
+                  ? {
+                    frameTree: {
+                      frame: {
+                        id: "T1",
+                        loaderId: "initial",
+                        url: "about:blank",
+                        securityOrigin: "://",
+                        mimeType: "text/html"
                       }
                     }
-                    : {}
-                  yield* reply(command, result)
-                }
-              }).pipe(Effect.forkScoped)
-              const adapter = yield* CdpAdapter.connect(browser.transport, {
-                ownership: "attached",
-                sink: (fact) =>
-                  fact._tag === "PageReady"
-                    ? Deferred.succeed(ready, undefined).pipe(Effect.asVoid)
-                    : Effect.void
-              })
-              if (mode === "remaining") {
-                yield* adapter.declare(
-                  { _tag: "UserContext", context: adapter.defaultContext },
-                  {
-                    _tag: "Override",
-                    override: { _tag: "Locale", locale: "de-DE" }
                   }
-                )
+                  : {}
+                yield* reply(command, result)
               }
-              const declarationScope = yield* Scope.make()
-              yield* Effect.addFinalizer(() => Scope.close(declarationScope, Exit.void))
-              // Installing before attachment makes configureTarget the sole source of fr-FR application.
-              yield* adapter
-                .declare(
-                  { _tag: "UserContext", context: adapter.defaultContext },
-                  {
-                    _tag: "Override",
-                    override: { _tag: "Locale", locale: "fr-FR" }
-                  }
-                )
-                .pipe(Scope.provide(declarationScope))
-              yield* browser.receive({
-                method: "Target.attachedToTarget",
-                params: {
-                  sessionId: "S1",
-                  targetInfo: {
-                    targetId: "T1",
-                    type: "page",
-                    title: "",
-                    url: "about:blank",
-                    attached: true
-                  },
-                  waitingForDebugger: false
-                }
-              })
-              const held = yield* Deferred.await(heldLocale)
-              const replacement = mode === "replacement"
-                ? yield* adapter
-                  .declare(
-                    { _tag: "UserContext", context: adapter.defaultContext },
-                    {
-                      _tag: "Override",
-                      override: { _tag: "Locale", locale: "de-DE" }
-                    }
-                  )
-                  .pipe(Effect.forkScoped)
-                : undefined
-              // Start release while configuration is awaiting its locale reply. Let runnable fibers drain:
-              // the unfixed adapter sends reset-UA here, matching the retained Chromium FIFO overlap.
-              const closing = yield* Scope.close(declarationScope, Exit.void).pipe(
-                Effect.provideService(Cleanup.Confirm, true),
-                Effect.forkChild
-              )
-              yield* drain
-              yield* reply(held)
-              yield* Deferred.succeed(resumeReplies, undefined)
-              yield* Fiber.join(closing)
-              if (replacement !== undefined) yield* Fiber.join(replacement)
-              yield* Deferred.await(ready)
-              const localeCommands = commands.filter(
-                (command) => command.method === "Emulation.setLocaleOverride"
-              )
-              assert.deepStrictEqual(
-                localeCommands.at(-1)?.params,
-                remaining === undefined ? {} : { locale: remaining }
-              )
-              const languageCommands = commands.filter(
-                (command) => command.method === "Emulation.setUserAgentOverride"
-              )
-              assert.deepStrictEqual(languageCommands.at(-1)?.params, {
-                userAgent: "",
-                ...(remaining === undefined ? {} : { acceptLanguage: remaining })
-              })
-              assert.strictEqual(languageCommands.at(-1)?.sessionId, "S1")
+            }).pipe(Effect.forkScoped)
+            const adapter = yield* CdpAdapter.connect(browser.transport, {
+              ownership: "attached",
+              sink: (fact) =>
+                fact._tag === "PageReady" ? Deferred.succeed(ready, undefined).pipe(Effect.asVoid) : Effect.void
             })
-          )
-      )
+            if (mode === "remaining") {
+              yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
+                _tag: "Override",
+                override: { _tag: "Locale", locale: "de-DE" }
+              })
+            }
+            const declarationScope = yield* Scope.make()
+            yield* Effect.addFinalizer(() => Scope.close(declarationScope, Exit.void))
+            // Installing before attachment makes configureTarget the sole source of fr-FR application.
+            yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
+              _tag: "Override",
+              override: { _tag: "Locale", locale: "fr-FR" }
+            }).pipe(Scope.provide(declarationScope))
+            yield* browser.receive({
+              method: "Target.attachedToTarget",
+              params: {
+                sessionId: "S1",
+                targetInfo: { targetId: "T1", type: "page", title: "", url: "about:blank", attached: true },
+                waitingForDebugger: false
+              }
+            })
+            const held = yield* Deferred.await(heldLocale)
+            const replacement = mode === "replacement"
+              ? yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
+                _tag: "Override",
+                override: { _tag: "Locale", locale: "de-DE" }
+              }).pipe(Effect.forkScoped)
+              : undefined
+            // Start release while configuration is awaiting its locale reply. Let runnable fibers drain:
+            // the unfixed adapter sends reset-UA here, matching the retained Chromium FIFO overlap.
+            const closing = yield* Scope.close(declarationScope, Exit.void).pipe(
+              Effect.provideService(Cleanup.Confirm, true),
+              Effect.forkChild
+            )
+            yield* drain
+            yield* reply(held)
+            yield* Deferred.succeed(resumeReplies, undefined)
+            yield* Fiber.join(closing)
+            if (replacement !== undefined) yield* Fiber.join(replacement)
+            yield* Deferred.await(ready)
+            const localeCommands = commands.filter((command) => command.method === "Emulation.setLocaleOverride")
+            assert.deepStrictEqual(localeCommands.at(-1)?.params, remaining === undefined ? {} : { locale: remaining })
+            const languageCommands = commands.filter((command) => command.method === "Emulation.setUserAgentOverride")
+            assert.deepStrictEqual(languageCommands.at(-1)?.params, {
+              userAgent: "",
+              ...(remaining === undefined ? {} : { acceptLanguage: remaining })
+            })
+            assert.strictEqual(languageCommands.at(-1)?.sessionId, "S1")
+          })
+        ))
     }
   }
   it.effect("reads current declarations when queued target configuration acquires the permit", () =>
@@ -3009,9 +2638,7 @@ describe("CDP locale declaration release", () => {
             // Hold installation's first locale reply; any stale configuration command must
             // still receive its reply so the regression reports an assertion, not a deadlock.
             if (
-              command.method === "Emulation.setLocaleOverride" &&
-              command.params?.locale === "fr-FR" &&
-              holdingLocale
+              command.method === "Emulation.setLocaleOverride" && command.params?.locale === "fr-FR" && holdingLocale
             ) {
               holdingLocale = false
               yield* Deferred.succeed(heldLocale, command)
@@ -3050,21 +2677,13 @@ describe("CDP locale declaration release", () => {
         const adapter = yield* CdpAdapter.connect(browser.transport, {
           ownership: "attached",
           sink: (fact) =>
-            fact._tag === "PageReady"
-              ? Deferred.succeed(ready, undefined).pipe(Effect.asVoid)
-              : Effect.void
+            fact._tag === "PageReady" ? Deferred.succeed(ready, undefined).pipe(Effect.asVoid) : Effect.void
         })
         yield* browser.receive({
           method: "Target.attachedToTarget",
           params: {
             sessionId: "S1",
-            targetInfo: {
-              targetId: "T1",
-              type: "page",
-              title: "",
-              url: "about:blank",
-              attached: true
-            },
+            targetInfo: { targetId: "T1", type: "page", title: "", url: "about:blank", attached: true },
             waitingForDebugger: false
           }
         })
@@ -3072,15 +2691,10 @@ describe("CDP locale declaration release", () => {
         const gate = yield* Deferred.await(heldGate)
         const scope = yield* Scope.make()
         yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
-        const installing = yield* adapter
-          .declare(
-            { _tag: "UserContext", context: adapter.defaultContext },
-            {
-              _tag: "Override",
-              override: { _tag: "Locale", locale: "fr-FR" }
-            }
-          )
-          .pipe(Scope.provide(scope), Effect.forkChild)
+        const installing = yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
+          _tag: "Override",
+          override: { _tag: "Locale", locale: "fr-FR" }
+        }).pipe(Scope.provide(scope), Effect.forkChild)
         const locale = yield* Deferred.await(heldLocale)
         // Installation holds the override permit. Configuration now queues behind it.
         yield* reply(gate)
@@ -3097,114 +2711,85 @@ describe("CDP locale declaration release", () => {
         yield* Deferred.await(ready)
         // Only installation may write fr-FR; a pre-permit snapshot makes configuration write it again.
         assert.strictEqual(
-          commands.filter(
-            (command) =>
-              command.method === "Emulation.setLocaleOverride" &&
-              command.params?.locale === "fr-FR"
+          commands.filter((command) =>
+            command.method === "Emulation.setLocaleOverride" && command.params?.locale === "fr-FR"
           ).length,
           1
         )
         assert.deepStrictEqual(
-          commands.findLast((command) => command.method === "Emulation.setUserAgentOverride")
-            ?.params,
+          commands.findLast((command) => command.method === "Emulation.setUserAgentOverride")?.params,
           { userAgent: "" }
         )
       })
     ))
 
-  it.effect(
-    "writes a declaration to a page in its initial sync only once the frame tree has replied",
-    () =>
-      withProtocolScheduler((drain) =>
-        Effect.gen(function*() {
-          const browser = yield* makeBrowser
-          const heldTree = yield* Deferred.make<Sent>()
-          const ready = yield* Deferred.make<void>()
-          const commands: Array<Sent> = []
-          const reply = (command: Sent, result: object = {}) =>
-            browser.receive({ id: command.id, sessionId: command.sessionId, result })
-          const tree = {
-            frameTree: {
-              frame: {
-                id: "T1",
-                loaderId: "initial",
-                url: "about:blank",
-                securityOrigin: "://",
-                mimeType: "text/html"
-              }
-            }
+  it.effect("writes a declaration to a page in its initial sync only once the frame tree has replied", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const browser = yield* makeBrowser
+        const heldTree = yield* Deferred.make<Sent>()
+        const ready = yield* Deferred.make<void>()
+        const commands: Array<Sent> = []
+        const reply = (command: Sent, result: object = {}) =>
+          browser.receive({ id: command.id, sessionId: command.sessionId, result })
+        const tree = {
+          frameTree: {
+            frame: { id: "T1", loaderId: "initial", url: "about:blank", securityOrigin: "://", mimeType: "text/html" }
           }
-          yield* Effect.gen(function*() {
-            while (true) {
-              const command = yield* browser.next
-              commands.push(command)
-              if (command.method === "Page.getFrameTree" && command.sessionId === "S1") {
-                yield* Deferred.succeed(heldTree, command)
-                continue
-              }
-              const result = command.method === "Browser.getVersion"
-                ? {
-                  protocolVersion: "1.3",
-                  product: "Chrome/155.0.8059.79",
-                  revision: "test",
-                  userAgent: "HeadlessChrome",
-                  jsVersion: "test"
-                }
-                : command.method === "Target.getBrowserContexts"
-                ? { browserContextIds: [] }
-                : {}
-              yield* reply(command, result)
+        }
+        yield* Effect.gen(function*() {
+          while (true) {
+            const command = yield* browser.next
+            commands.push(command)
+            if (command.method === "Page.getFrameTree" && command.sessionId === "S1") {
+              yield* Deferred.succeed(heldTree, command)
+              continue
             }
-          }).pipe(Effect.forkScoped)
-          const adapter = yield* CdpAdapter.connect(browser.transport, {
-            ownership: "attached",
-            sink: (fact) =>
-              fact._tag === "PageReady"
-                ? Deferred.succeed(ready, undefined).pipe(Effect.asVoid)
-                : Effect.void
-          })
-          yield* browser.receive({
-            method: "Target.attachedToTarget",
-            params: {
-              sessionId: "S1",
-              targetInfo: {
-                targetId: "T1",
-                type: "page",
-                title: "",
-                url: "about:blank",
-                attached: true
-              },
-              waitingForDebugger: false
-            }
-          })
-          const held = yield* Deferred.await(heldTree)
-          const installing = yield* adapter
-            .declare(
-              { _tag: "UserContext", context: adapter.defaultContext },
-              {
-                _tag: "Override",
-                override: { _tag: "Locale", locale: "fr-FR" }
+            const result = command.method === "Browser.getVersion"
+              ? {
+                protocolVersion: "1.3",
+                product: "Chrome/155.0.8059.79",
+                revision: "test",
+                userAgent: "HeadlessChrome",
+                jsVersion: "test"
               }
-            )
-            .pipe(Effect.forkScoped)
-          yield* drain
-          // Events received before the tree's reply are discarded, so nothing may cause one yet
-          assert.isFalse(
-            commands.some((command) => command.method === "Emulation.setLocaleOverride")
-          )
-          yield* reply(held, tree)
-          yield* Fiber.join(installing)
-          yield* Deferred.await(ready)
-          assert.isTrue(
-            commands.some(
-              (command) =>
-                command.method === "Emulation.setLocaleOverride" &&
-                command.params?.locale === "fr-FR"
-            )
-          )
+              : command.method === "Target.getBrowserContexts"
+              ? { browserContextIds: [] }
+              : {}
+            yield* reply(command, result)
+          }
+        }).pipe(Effect.forkScoped)
+        const adapter = yield* CdpAdapter.connect(browser.transport, {
+          ownership: "attached",
+          sink: (fact) =>
+            fact._tag === "PageReady" ? Deferred.succeed(ready, undefined).pipe(Effect.asVoid) : Effect.void
         })
-      )
-  )
+        yield* browser.receive({
+          method: "Target.attachedToTarget",
+          params: {
+            sessionId: "S1",
+            targetInfo: { targetId: "T1", type: "page", title: "", url: "about:blank", attached: true },
+            waitingForDebugger: false
+          }
+        })
+        const held = yield* Deferred.await(heldTree)
+        const installing = yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
+          _tag: "Override",
+          override: { _tag: "Locale", locale: "fr-FR" }
+        }).pipe(Effect.forkScoped)
+        yield* drain
+        // Events received before the tree's reply are discarded, so nothing may cause one yet
+        assert.isFalse(commands.some((command) => command.method === "Emulation.setLocaleOverride"))
+        yield* reply(held, tree)
+        yield* Fiber.join(installing)
+        yield* Deferred.await(ready)
+        assert.isTrue(
+          commands.some((command) =>
+            command.method === "Emulation.setLocaleOverride" && command.params?.locale === "fr-FR"
+          )
+        )
+      })
+    ))
 })
 
 describe("CDP viewport restoration", () => {
@@ -3254,51 +2839,31 @@ describe("CDP viewport restoration", () => {
         const adapter = yield* CdpAdapter.connect(browser.transport, {
           ownership: "attached",
           sink: (fact) =>
-            fact._tag === "PageReady"
-              ? Deferred.succeed(ready, undefined).pipe(Effect.asVoid)
-              : Effect.void
+            fact._tag === "PageReady" ? Deferred.succeed(ready, undefined).pipe(Effect.asVoid) : Effect.void
         })
         yield* browser.receive({
           method: "Target.attachedToTarget",
           params: {
             sessionId: "S1",
-            targetInfo: {
-              targetId: "T1",
-              type: "page",
-              title: "",
-              url: "about:blank",
-              attached: true
-            },
+            targetInfo: { targetId: "T1", type: "page", title: "", url: "about:blank", attached: true },
             waitingForDebugger: false
           }
         })
         yield* Deferred.await(ready)
         const context = { _tag: "UserContext", context: adapter.defaultContext } as const
         const viewportScope = yield* Scope.make()
-        yield* adapter
-          .declare(context, {
-            _tag: "Override",
-            override: {
-              _tag: "Viewport",
-              width: 400,
-              height: 300,
-              deviceScaleFactor: 1,
-              mobile: false
-            }
-          })
-          .pipe(Scope.provide(viewportScope))
+        yield* adapter.declare(context, {
+          _tag: "Override",
+          override: { _tag: "Viewport", width: 400, height: 300, deviceScaleFactor: 1, mobile: false }
+        }).pipe(Scope.provide(viewportScope))
         const restoring = yield* Scope.close(viewportScope, Exit.void).pipe(Effect.forkChild)
         yield* drain
-        const locale = yield* adapter
-          .declare(context, {
-            _tag: "Override",
-            override: { _tag: "Locale", locale: "fr-FR" }
-          })
-          .pipe(Effect.forkScoped)
+        const locale = yield* adapter.declare(context, {
+          _tag: "Override",
+          override: { _tag: "Locale", locale: "fr-FR" }
+        }).pipe(Effect.forkScoped)
         yield* drain
-        const sentWhileRestoring = commands.some(
-          (command) => command.method === "Emulation.setLocaleOverride"
-        )
+        const sentWhileRestoring = commands.some((command) => command.method === "Emulation.setLocaleOverride")
         // Let restoration finish, so a failure reports the assertion rather than a hung teardown.
         width = 800
         yield* browser.receive({ method: "Page.frameResized", params: {}, sessionId: "S1" })
@@ -3307,110 +2872,85 @@ describe("CDP viewport restoration", () => {
         assert.isTrue(sentWhileRestoring)
       })
     ))
-  it.effect(
-    "leaves other overrides free to apply while target configuration waits for viewport measurement",
-    () =>
-      withProtocolScheduler((drain) =>
-        Effect.gen(function*() {
-          const browser = yield* makeBrowser
-          const ready = yield* Deferred.make<void>()
-          const commands: Array<Sent> = []
-          const measurement = yield* Deferred.make<Sent>()
-          let holdMeasurement = true
-          yield* Effect.gen(function*() {
-            while (true) {
-              const command = yield* browser.next
-              commands.push(command)
-              if (command.method === "Page.createIsolatedWorld" && holdMeasurement) {
-                holdMeasurement = false
-                yield* Deferred.succeed(measurement, command)
-                continue
+  it.effect("leaves other overrides free to apply while target configuration waits for viewport measurement", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const browser = yield* makeBrowser
+        const ready = yield* Deferred.make<void>()
+        const commands: Array<Sent> = []
+        const measurement = yield* Deferred.make<Sent>()
+        let holdMeasurement = true
+        yield* Effect.gen(function*() {
+          while (true) {
+            const command = yield* browser.next
+            commands.push(command)
+            if (command.method === "Page.createIsolatedWorld" && holdMeasurement) {
+              holdMeasurement = false
+              yield* Deferred.succeed(measurement, command)
+              continue
+            }
+            const result = command.method === "Browser.getVersion"
+              ? {
+                protocolVersion: "1.3",
+                product: "Chrome/155.0.8059.79",
+                revision: "test",
+                userAgent: "HeadlessChrome",
+                jsVersion: "test"
               }
-              const result = command.method === "Browser.getVersion"
-                ? {
-                  protocolVersion: "1.3",
-                  product: "Chrome/155.0.8059.79",
-                  revision: "test",
-                  userAgent: "HeadlessChrome",
-                  jsVersion: "test"
-                }
-                : command.method === "Target.getBrowserContexts"
-                ? { browserContextIds: [] }
-                : command.method === "Page.getFrameTree"
-                ? {
-                  frameTree: {
-                    frame: {
-                      id: "T1",
-                      loaderId: "initial",
-                      url: "about:blank",
-                      securityOrigin: "://",
-                      mimeType: "text/html"
-                    }
+              : command.method === "Target.getBrowserContexts"
+              ? { browserContextIds: [] }
+              : command.method === "Page.getFrameTree"
+              ? {
+                frameTree: {
+                  frame: {
+                    id: "T1",
+                    loaderId: "initial",
+                    url: "about:blank",
+                    securityOrigin: "://",
+                    mimeType: "text/html"
                   }
                 }
-                : command.method === "Page.createIsolatedWorld"
-                ? { executionContextId: 7 }
-                : command.method === "Runtime.evaluate"
-                ? { result: { type: "object", value: [800, 600] } }
-                : {}
-              yield* browser.receive({ id: command.id, sessionId: command.sessionId, result })
-            }
-          }).pipe(Effect.forkScoped)
-          const adapter = yield* CdpAdapter.connect(browser.transport, {
-            ownership: "attached",
-            sink: (fact) =>
-              fact._tag === "PageReady"
-                ? Deferred.succeed(ready, undefined).pipe(Effect.asVoid)
-                : Effect.void
-          })
-          const context = { _tag: "UserContext", context: adapter.defaultContext } as const
-          // Installation before attachment means the blocked viewport operation belongs to configuration.
-          yield* adapter.declare(context, {
-            _tag: "Override",
-            override: {
-              _tag: "Viewport",
-              width: 400,
-              height: 300,
-              deviceScaleFactor: 1,
-              mobile: false
-            }
-          })
-          yield* browser.receive({
-            method: "Target.attachedToTarget",
-            params: {
-              sessionId: "S1",
-              targetInfo: {
-                targetId: "T1",
-                type: "page",
-                title: "",
-                url: "about:blank",
-                attached: true
-              },
-              waitingForDebugger: false
-            }
-          })
-          const held = yield* Deferred.await(measurement)
-          const locale = yield* adapter
-            .declare(context, {
-              _tag: "Override",
-              override: { _tag: "Locale", locale: "fr-FR" }
-            })
-            .pipe(Effect.forkScoped)
-          yield* drain
-          const sentWhileConfiguring = commands.some(
-            (command) => command.method === "Emulation.setLocaleOverride"
-          )
-          yield* browser.receive({
-            id: held.id,
-            sessionId: held.sessionId,
-            result: { executionContextId: 7 }
-          })
-          yield* Deferred.await(ready)
-          yield* Fiber.join(locale)
-          assert.isTrue(sentWhileConfiguring)
+              }
+              : command.method === "Page.createIsolatedWorld"
+              ? { executionContextId: 7 }
+              : command.method === "Runtime.evaluate"
+              ? { result: { type: "object", value: [800, 600] } }
+              : {}
+            yield* browser.receive({ id: command.id, sessionId: command.sessionId, result })
+          }
+        }).pipe(Effect.forkScoped)
+        const adapter = yield* CdpAdapter.connect(browser.transport, {
+          ownership: "attached",
+          sink: (fact) =>
+            fact._tag === "PageReady" ? Deferred.succeed(ready, undefined).pipe(Effect.asVoid) : Effect.void
         })
-      )
-  )
+        const context = { _tag: "UserContext", context: adapter.defaultContext } as const
+        // Installation before attachment means the blocked viewport operation belongs to configuration.
+        yield* adapter.declare(context, {
+          _tag: "Override",
+          override: { _tag: "Viewport", width: 400, height: 300, deviceScaleFactor: 1, mobile: false }
+        })
+        yield* browser.receive({
+          method: "Target.attachedToTarget",
+          params: {
+            sessionId: "S1",
+            targetInfo: { targetId: "T1", type: "page", title: "", url: "about:blank", attached: true },
+            waitingForDebugger: false
+          }
+        })
+        const held = yield* Deferred.await(measurement)
+        const locale = yield* adapter.declare(context, {
+          _tag: "Override",
+          override: { _tag: "Locale", locale: "fr-FR" }
+        }).pipe(Effect.forkScoped)
+        yield* drain
+        const sentWhileConfiguring = commands.some((command) => command.method === "Emulation.setLocaleOverride")
+        yield* browser.receive({ id: held.id, sessionId: held.sessionId, result: { executionContextId: 7 } })
+        yield* Deferred.await(ready)
+        yield* Fiber.join(locale)
+        assert.isTrue(sentWhileConfiguring)
+      })
+    ))
 })
 
 describe("CDP adapter redirect headers", () => {
@@ -3427,287 +2967,224 @@ describe("CDP adapter redirect headers", () => {
     ] as const
   ) {
     for (const assertion of ["per-hop headers", "JSON HAR body"] as const) {
-      it.effect(
-        `attributes redirected request ExtraInfo to its own hop: ${ordering}, ${assertion}`,
-        () =>
-          Effect.gen(function*() {
-            const browser = yield* makeBrowser
-            const ready = yield* Deferred.make<void>()
-            const finished = yield* Deferred.make<void>()
-            const settled = yield* Deferred.make<void>()
-            const facts: Array<Adapter.Fact> = []
-            // Answer only the handshake and target configuration; request events below are captured payloads.
-            yield* Effect.gen(function*() {
-              while (true) {
-                const command = yield* browser.next
-                const result = command.method === "Browser.getVersion"
-                  ? {
-                    protocolVersion: "1.3",
-                    product: "Chrome/155.0.8059.79",
-                    revision: "test",
-                    userAgent: "HeadlessChrome",
-                    jsVersion: "test"
-                  }
-                  : command.method === "Target.getBrowserContexts"
-                  ? { browserContextIds: [] }
-                  : command.method === "Page.getFrameTree"
-                  ? {
-                    frameTree: {
-                      frame: {
-                        id: "76F3487A52CF4F79FE4AD28961E44D32",
-                        loaderId: "initial",
-                        url: "about:blank",
-                        securityOrigin: "://",
-                        mimeType: "text/html"
-                      }
+      it.effect(`attributes redirected request ExtraInfo to its own hop: ${ordering}, ${assertion}`, () =>
+        Effect.gen(function*() {
+          const browser = yield* makeBrowser
+          const ready = yield* Deferred.make<void>()
+          const finished = yield* Deferred.make<void>()
+          const settled = yield* Deferred.make<void>()
+          const facts: Array<Adapter.Fact> = []
+          // Answer only the handshake and target configuration; request events below are captured payloads.
+          yield* Effect.gen(function*() {
+            while (true) {
+              const command = yield* browser.next
+              const result = command.method === "Browser.getVersion"
+                ? {
+                  protocolVersion: "1.3",
+                  product: "Chrome/155.0.8059.79",
+                  revision: "test",
+                  userAgent: "HeadlessChrome",
+                  jsVersion: "test"
+                }
+                : command.method === "Target.getBrowserContexts"
+                ? { browserContextIds: [] }
+                : command.method === "Page.getFrameTree"
+                ? {
+                  frameTree: {
+                    frame: {
+                      id: "76F3487A52CF4F79FE4AD28961E44D32",
+                      loaderId: "initial",
+                      url: "about:blank",
+                      securityOrigin: "://",
+                      mimeType: "text/html"
                     }
                   }
-                  : {}
-                yield* browser.receive({ id: command.id, sessionId: command.sessionId, result })
+                }
+                : {}
+              yield* browser.receive({ id: command.id, sessionId: command.sessionId, result })
+            }
+          }).pipe(Effect.forkScoped)
+          const adapter = yield* CdpAdapter.connect(browser.transport, {
+            ownership: "attached",
+            sink: Effect.fnUntraced(function*(fact) {
+              facts.push(fact)
+              if (fact._tag === "ConnectionOpened") yield* Deferred.succeed(settled, undefined)
+              if (fact._tag === "PageReady") {
+                yield* Deferred.succeed(ready, undefined)
               }
-            }).pipe(Effect.forkScoped)
-            const adapter = yield* CdpAdapter.connect(browser.transport, {
-              ownership: "attached",
-              sink: Effect.fnUntraced(function*(fact) {
-                facts.push(fact)
-                if (fact._tag === "ConnectionOpened") yield* Deferred.succeed(settled, undefined)
-                if (fact._tag === "PageReady") {
-                  yield* Deferred.succeed(ready, undefined)
-                }
-                if (
-                  (fact._tag === "RequestFinished" || fact._tag === "RequestFailed") &&
-                  facts.filter(
-                      (fact) => fact._tag === "RequestFinished" || fact._tag === "RequestFailed"
-                    ).length === 2
-                ) {
-                  yield* Deferred.succeed(finished, undefined)
-                }
-              })
-            })
-            yield* browser.receive({
-              method: "Target.attachedToTarget",
-              params: {
-                sessionId: "S1",
-                targetInfo: {
-                  targetId: "T1",
-                  type: "page",
-                  title: "",
-                  url: "about:blank",
-                  attached: true
-                },
-                waitingForDebugger: false
+              if (
+                (fact._tag === "RequestFinished" || fact._tag === "RequestFailed") &&
+                facts.filter((fact) => fact._tag === "RequestFinished" || fact._tag === "RequestFailed").length === 2
+              ) {
+                yield* Deferred.succeed(finished, undefined)
               }
             })
-            yield* Deferred.await(ready)
-            yield* adapter.declare(
-              { _tag: "UserContext", context: adapter.defaultContext },
-              {
-                _tag: "BodyCollection",
-                bodies: ["request"],
-                maxBytes: 1024
-              }
-            )
-            // Chromium 155 capture lines 63, 65–70, 72, 80, unchanged payloads.
-            // The vendored CDP requestWillBeSentExtraInfo contract permits either event to arrive first.
-            // Synthetic variants preserve each ExtraInfo stream's hop order and exercise the absence flags.
-            const events = structuredClone(captured)
-            // Give response headers distinct values so attribution cannot pass by matching identical headers.
-            Object.assign(events[2]!.params.headers!, { "x-hop": "first" })
-            Object.assign(events[5]!.params.headers!, { "x-hop": "last" })
-            let reordered = [...events]
-            if (ordering === "early ExtraInfo") {
-              reordered = [
-                events[0]!,
-                events[1]!,
-                events[2]!,
-                events[4]!,
-                events[3]!,
-                ...events.slice(5)
-              ]
-            }
-            if (ordering === "all early") {
-              reordered = [
-                events[1]!,
-                events[2]!,
-                events[4]!,
-                events[5]!,
-                events[0]!,
-                events[3]!,
-                ...events.slice(6)
-              ]
-            }
-            if (ordering === "all late") {
-              reordered = [
-                events[0]!,
-                events[3]!,
-                events[6]!,
-                events[1]!,
-                events[2]!,
-                events[4]!,
-                events[5]!,
-                ...events.slice(7)
-              ]
-            }
-            if (ordering === "first without ExtraInfo") {
-              Object.assign(events[3]!.params, { redirectHasExtraInfo: false })
-              reordered = [events[0]!, events[4]!, events[5]!, events[3]!, ...events.slice(6)]
-            }
-            if (ordering === "last without ExtraInfo") {
-              Object.assign(events[6]!.params, { hasExtraInfo: false })
-              Object.assign(events[3]!.params.request!.headers, {
-                "content-type": "application/json"
-              })
-              reordered = [events[0]!, events[3]!, events[1]!, events[2]!, ...events.slice(6)]
-            }
-            if (ordering === "failed last hop") {
-              reordered = events.slice(0, 6)
-            }
-            if (ordering === "ambiguous prefix") {
-              // Exactly the prefix used by the outstanding-response test below. Only later events reveal
-              // that this ExtraInfo belongs to the next hop, rather than the visible request.
-              for (const event of captured.slice(0, 2)) {
-                yield* browser.receive({
-                  method: event.method,
-                  params: event.params,
-                  sessionId: "S1"
-                })
-              }
-              yield* browser.receive({
-                method: "Network.webSocketCreated",
-                sessionId: "S1",
-                params: { requestId: "sentinel", url: "ws://127.0.0.1/" }
-              })
-              yield* Deferred.await(settled)
-              assert.deepStrictEqual(
-                facts.filter((fact) => fact._tag === "HopHeaders"),
-                []
-              )
-              Object.assign(events[3]!.params, { redirectHasExtraInfo: false })
-              Object.assign(events[3]!.params.redirectResponse!, {
-                fromDiskCache: true,
-                timing: undefined
-              })
-              reordered = [events[3]!, events[5]!, ...events.slice(6)]
-            }
-
-            for (const event of reordered) {
-              yield* browser.receive({
-                method: event.method,
-                params: event.params,
-                sessionId: "S1"
-              })
-            }
-            if (ordering === "failed last hop") {
-              yield* browser.receive({
-                method: "Network.loadingFailed",
-                sessionId: "S1",
-                params: {
-                  requestId: events[0]!.params.requestId,
-                  timestamp: 772297,
-                  type: "Fetch",
-                  errorText: "net::ERR_FAILED"
-                }
-              })
-            }
-            yield* Deferred.await(finished)
-            const requests = facts.filter((fact) => fact._tag === "RequestSent")
-            const headers = facts.filter(
-              (fact): fact is Extract<Adapter.Fact, { _tag: "HopHeaders" }> =>
-                fact._tag === "HopHeaders" && fact.phase === "request"
-            )
-            assert.strictEqual(requests.length, 2)
-            if (ordering === "ambiguous prefix") {
-              assert.deepStrictEqual(
-                headers.map((fact) => ({
-                  hop: fact.hop,
-                  cookie: HeaderFields.headersOf(fact.fields).cookie
-                })),
-                [
-                  { hop: requests[0]!.request.hop, cookie: undefined },
-                  { hop: requests[1]!.request.hop, cookie: "flavor=oat" }
-                ]
-              )
-            }
-            if (assertion === "per-hop headers") {
-              const received = facts.filter(
-                (fact): fact is Extract<Adapter.Fact, { _tag: "HopHeaders" }> =>
-                  fact._tag === "HopHeaders" && fact.phase === "response"
-              )
-              assert.deepStrictEqual(
-                received.map((fact) => ({
-                  hop: fact.hop,
-                  value: HeaderFields.headersOf(fact.fields)["x-hop"]
-                })),
-                ordering === "first without ExtraInfo" || ordering === "ambiguous prefix"
-                  ? [{ hop: requests[1]!.request.hop, value: "last" }]
-                  : ordering === "last without ExtraInfo"
-                  ? [{ hop: requests[0]!.request.hop, value: "first" }]
-                  : [
-                    { hop: requests[0]!.request.hop, value: "first" },
-                    { hop: requests[1]!.request.hop, value: "last" }
-                  ]
-              )
-              assert.deepStrictEqual(
-                headers.map((fact) => ({
-                  hop: fact.hop,
-                  contentType: HeaderFields.headersOf(fact.fields)["content-type"]
-                })),
-                [
-                  { hop: requests[0]!.request.hop, contentType: "application/json" },
-                  { hop: requests[1]!.request.hop, contentType: "application/json" }
-                ]
-              )
-            } else {
-              for (const { request } of requests) {
-                const body = yield* adapter.requestBody(request.hop)
-                assert.strictEqual(
-                  new TextDecoder().decode(Option.getOrThrow(body)),
-                  "{\"q\":\"hats\"}"
-                )
-                // Apply HopHeaders by hop as the model does; pass the adapter's actual body to the HAR exporter.
-                const { entry } = Har.entryOf(
-                  {
-                    request,
-                    hop: Option.some({
-                      request,
-                      state: Readable.of(
-                        yield* SubscriptionRef.make({
-                          response: Option.none(),
-                          received: Option.none(),
-                          continued: Option.none(),
-                          sent: Option.fromUndefinedOr(
-                            headers.findLast((fact) => fact.hop === request.hop)?.fields
-                          )
-                        })
-                      ),
-                      sentKnown: Deferred.makeUnsafe(),
-                      end: Deferred.makeUnsafe(),
-                      fulfilled: Option.none(),
-                      page: Option.none(),
-                      context: Option.none()
-                    }),
-                    end: Option.none(),
-                    body: Option.none(),
-                    requestBody: Option.some(body),
-                    frames: [],
-                    observedBy: Option.none(),
-                    done: Deferred.makeUnsafe()
-                  },
-                  { wall: 0, monotonic: request.at },
-                  {
-                    detail: "full",
-                    include: new Set(["requestBodies"]),
-                    bodies: { _tag: "Embed" }
-                  }
-                )
-                assert.deepStrictEqual((entry.request as Record<string, unknown>).postData, {
-                  mimeType: "application/json",
-                  text: "{\"q\":\"hats\"}"
-                })
-              }
+          })
+          yield* browser.receive({
+            method: "Target.attachedToTarget",
+            params: {
+              sessionId: "S1",
+              targetInfo: { targetId: "T1", type: "page", title: "", url: "about:blank", attached: true },
+              waitingForDebugger: false
             }
           })
-      )
+          yield* Deferred.await(ready)
+          yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
+            _tag: "BodyCollection",
+            bodies: ["request"],
+            maxBytes: 1024
+          })
+          // Chromium 155 capture lines 63, 65–70, 72, 80, unchanged payloads.
+          // The vendored CDP requestWillBeSentExtraInfo contract permits either event to arrive first.
+          // Synthetic variants preserve each ExtraInfo stream's hop order and exercise the absence flags.
+          const events = structuredClone(captured)
+          // Give response headers distinct values so attribution cannot pass by matching identical headers.
+          Object.assign(events[2]!.params.headers!, { "x-hop": "first" })
+          Object.assign(events[5]!.params.headers!, { "x-hop": "last" })
+          let reordered = [...events]
+          if (ordering === "early ExtraInfo") {
+            reordered = [events[0]!, events[1]!, events[2]!, events[4]!, events[3]!, ...events.slice(5)]
+          }
+          if (ordering === "all early") {
+            reordered = [events[1]!, events[2]!, events[4]!, events[5]!, events[0]!, events[3]!, ...events.slice(6)]
+          }
+          if (ordering === "all late") {
+            reordered = [
+              events[0]!,
+              events[3]!,
+              events[6]!,
+              events[1]!,
+              events[2]!,
+              events[4]!,
+              events[5]!,
+              ...events.slice(7)
+            ]
+          }
+          if (ordering === "first without ExtraInfo") {
+            Object.assign(events[3]!.params, { redirectHasExtraInfo: false })
+            reordered = [events[0]!, events[4]!, events[5]!, events[3]!, ...events.slice(6)]
+          }
+          if (ordering === "last without ExtraInfo") {
+            Object.assign(events[6]!.params, { hasExtraInfo: false })
+            Object.assign(events[3]!.params.request!.headers, { "content-type": "application/json" })
+            reordered = [events[0]!, events[3]!, events[1]!, events[2]!, ...events.slice(6)]
+          }
+          if (ordering === "failed last hop") {
+            reordered = events.slice(0, 6)
+          }
+          if (ordering === "ambiguous prefix") {
+            // Exactly the prefix used by the outstanding-response test below. Only later events reveal
+            // that this ExtraInfo belongs to the next hop, rather than the visible request.
+            for (const event of captured.slice(0, 2)) {
+              yield* browser.receive({ method: event.method, params: event.params, sessionId: "S1" })
+            }
+            yield* browser.receive({
+              method: "Network.webSocketCreated",
+              sessionId: "S1",
+              params: { requestId: "sentinel", url: "ws://127.0.0.1/" }
+            })
+            yield* Deferred.await(settled)
+            assert.deepStrictEqual(facts.filter((fact) => fact._tag === "HopHeaders"), [])
+            Object.assign(events[3]!.params, { redirectHasExtraInfo: false })
+            Object.assign(events[3]!.params.redirectResponse!, { fromDiskCache: true, timing: undefined })
+            reordered = [events[3]!, events[5]!, ...events.slice(6)]
+          }
+
+          for (const event of reordered) {
+            yield* browser.receive({ method: event.method, params: event.params, sessionId: "S1" })
+          }
+          if (ordering === "failed last hop") {
+            yield* browser.receive({
+              method: "Network.loadingFailed",
+              sessionId: "S1",
+              params: {
+                requestId: events[0]!.params.requestId,
+                timestamp: 772297,
+                type: "Fetch",
+                errorText: "net::ERR_FAILED"
+              }
+            })
+          }
+          yield* Deferred.await(finished)
+          const requests = facts.filter((fact) => fact._tag === "RequestSent")
+          const headers = facts.filter((fact): fact is Extract<Adapter.Fact, { _tag: "HopHeaders" }> =>
+            fact._tag === "HopHeaders" && fact.phase === "request"
+          )
+          assert.strictEqual(requests.length, 2)
+          if (ordering === "ambiguous prefix") {
+            assert.deepStrictEqual(
+              headers.map((fact) => ({ hop: fact.hop, cookie: HeaderFields.headersOf(fact.fields).cookie })),
+              [
+                { hop: requests[0]!.request.hop, cookie: undefined },
+                { hop: requests[1]!.request.hop, cookie: "flavor=oat" }
+              ]
+            )
+          }
+          if (assertion === "per-hop headers") {
+            const received = facts.filter((fact): fact is Extract<Adapter.Fact, { _tag: "HopHeaders" }> =>
+              fact._tag === "HopHeaders" && fact.phase === "response"
+            )
+            assert.deepStrictEqual(
+              received.map((fact) => ({ hop: fact.hop, value: HeaderFields.headersOf(fact.fields)["x-hop"] })),
+              (ordering === "first without ExtraInfo" || ordering === "ambiguous prefix") ?
+                [{ hop: requests[1]!.request.hop, value: "last" }]
+                : ordering === "last without ExtraInfo" ?
+                [{ hop: requests[0]!.request.hop, value: "first" }]
+                : [{ hop: requests[0]!.request.hop, value: "first" }, { hop: requests[1]!.request.hop, value: "last" }]
+            )
+            assert.deepStrictEqual(
+              headers.map((fact) => ({
+                hop: fact.hop,
+                contentType: HeaderFields.headersOf(fact.fields)["content-type"]
+              })),
+              [
+                { hop: requests[0]!.request.hop, contentType: "application/json" },
+                { hop: requests[1]!.request.hop, contentType: "application/json" }
+              ]
+            )
+          } else {for (const { request } of requests) {
+              const body = yield* adapter.requestBody(request.hop)
+              assert.strictEqual(new TextDecoder().decode(Option.getOrThrow(body)), "{\"q\":\"hats\"}")
+              // Apply HopHeaders by hop as the model does; pass the adapter's actual body to the HAR exporter.
+              const { entry } = Har.entryOf(
+                {
+                  request,
+                  hop: Option.some({
+                    request,
+                    state: Readable.of(
+                      yield* SubscriptionRef.make({
+                        response: Option.none(),
+                        received: Option.none(),
+                        continued: Option.none(),
+                        sent: Option.fromUndefinedOr(headers.findLast((fact) => fact.hop === request.hop)?.fields)
+                      })
+                    ),
+                    sentKnown: Deferred.makeUnsafe(),
+                    end: Deferred.makeUnsafe(),
+                    fulfilled: Option.none(),
+                    page: Option.none(),
+                    context: Option.none()
+                  }),
+                  end: Option.none(),
+                  body: Option.none(),
+                  requestBody: Option.some(body),
+                  frames: [],
+                  observedBy: Option.none(),
+                  done: Deferred.makeUnsafe()
+                },
+                { wall: 0, monotonic: request.at },
+                {
+                  detail: "full",
+                  include: new Set(["requestBodies"]),
+                  bodies: { _tag: "Embed" }
+                }
+              )
+              assert.deepStrictEqual((entry.request as Record<string, unknown>).postData, {
+                mimeType: "application/json",
+                text: "{\"q\":\"hats\"}"
+              })
+            }}
+        }))
     }
   }
 })
@@ -3731,252 +3208,225 @@ const metrics = {
   cssContentSize: { x: 0, y: 0, width: 900, height: 1800 }
 }
 /** Client hints named for the platform they describe. */
-const hints = (platform: string) => ({
-  platform,
-  platformVersion: "1",
-  architecture: "",
-  model: "",
-  mobile: false
-})
+const hints = (platform: string) => ({ platform, platformVersion: "1", architecture: "", model: "", mobile: false })
 
 const replyMetrics = (browser: Effect.Success<typeof makeBrowser>, command: Sent) =>
   browser.receive({ id: command.id, sessionId: command.sessionId, result: metrics })
 
 /** A synthetic CDP connection folded into the real public Browser layer. */
-const sentHeaders = Effect.fnUntraced(function*(
-  holdMetrics = false,
-  holdStart = false,
-  holdStop = false,
-  blockStop = false,
-  blockStart = false,
-  pdf: { holdPrint?: boolean; holdRead?: boolean; holdClose?: boolean } = {},
-  responseBodyError?: { readonly code: number; readonly message: string }
-) {
-  const browser = yield* makeBrowser
-  const ready = yield* Deferred.make<void>()
-  const settled = yield* Queue.unbounded<void>()
-  const obligationsEnded = yield* Queue.unbounded<Extract<Adapter.Fact, { readonly _tag: "ObligationEnded" }>>()
-  const facts: Array<Adapter.Fact> = []
-  const commands: Array<Sent> = []
-  const screenshotWork = yield* Queue.unbounded<Sent>()
-  const stops = yield* Queue.unbounded<Sent>()
-  const stopDeadlines: Array<Option.Option<number>> = []
-  const ackDeadlines: Array<Option.Option<number>> = []
-  const stopWrites = yield* Queue.unbounded<void>()
-  const stopWriteGate = yield* Deferred.make<void>()
-  const startWrites = yield* Queue.unbounded<void>()
-  const startWriteGate = yield* Deferred.make<void>()
-  const captures = yield* Queue.unbounded<Sent>()
-  const preparation = yield* Queue.unbounded<Sent>()
-  const pdfCloseDeadlines: Array<Option.Option<number>> = []
-  const pdfWork = yield* Queue.unbounded<Sent>()
-  let pdfReads = 0
-  yield* Effect.gen(function*() {
-    while (true) {
-      const command = yield* browser.next
-      commands.push(command)
-      if (
-        command.method === "Page.getLayoutMetrics" ||
-        command.method === "Page.captureScreenshot" ||
-        command.method === "Page.startScreencast"
-      ) {
-        yield* Queue.offer(screenshotWork, command)
-      }
-      if (command.method === "Page.getLayoutMetrics" && !holdMetrics) {
-        yield* replyMetrics(browser, command)
-        continue
-      }
-      if (command.method === "Page.captureScreenshot") {
-        yield* Queue.offer(captures, command)
-        continue
-      }
-      if (
-        command.method === "Page.getLayoutMetrics" ||
-        command.method === "Page.createIsolatedWorld" ||
-        (command.method === "Runtime.callFunctionOn" &&
-          command.params?.uniqueContextId === "capture-utility") ||
-        (command.method === "Emulation.setDefaultBackgroundColorOverride" &&
-          command.params?.color === undefined)
-      ) {
-        yield* Queue.offer(preparation, command)
-        continue
-      }
-      if (command.method === "Page.stopScreencast") {
-        yield* Queue.offer(stops, command)
-        if (holdStop) continue
-      }
-      if (holdStart && command.method === "Page.startScreencast") continue
-      if (command.method === "IO.close" && pdf.holdClose) continue
-      if (command.method === "Page.printToPDF" || command.method === "IO.read") {
-        yield* Queue.offer(pdfWork, command)
-        if (command.method === "Page.printToPDF" ? pdf.holdPrint : pdf.holdRead) continue
-      }
-      if (responseBodyError !== undefined && command.method === "Network.getResponseBody") {
-        yield* browser.receive({
-          id: command.id,
-          sessionId: command.sessionId,
-          error: responseBodyError
-        })
-        continue
-      }
-      const result = command.method === "Runtime.evaluate"
-        ? { result: { type: "number", value: 2 } }
-        : command.method === "Page.printToPDF"
-        ? command.params?.transferMode === "ReturnAsStream"
-          ? { data: "", stream: "pdf-1" }
-          : { data: "JVBERi0=" }
-        : command.method === "IO.read"
-        ? pdfReads++ === 0
-          ? { data: "JVBERi0=", base64Encoded: true, eof: false }
-          : { data: "1.7", eof: true }
-        : command.method === "Browser.getVersion"
-        ? {
-          protocolVersion: "1.3",
-          product: "Chrome/155.0.8059.79",
-          revision: "test",
-          userAgent: "HeadlessChrome",
-          jsVersion: "test"
+const sentHeaders = Effect.fnUntraced(
+  function*(
+    holdMetrics = false,
+    holdStart = false,
+    holdStop = false,
+    blockStop = false,
+    blockStart = false,
+    pdf: { holdPrint?: boolean; holdRead?: boolean; holdClose?: boolean } = {},
+    responseBodyError?: { readonly code: number; readonly message: string }
+  ) {
+    const browser = yield* makeBrowser
+    const ready = yield* Deferred.make<void>()
+    const settled = yield* Queue.unbounded<void>()
+    const obligationsEnded = yield* Queue.unbounded<Extract<Adapter.Fact, { readonly _tag: "ObligationEnded" }>>()
+    const facts: Array<Adapter.Fact> = []
+    const commands: Array<Sent> = []
+    const screenshotWork = yield* Queue.unbounded<Sent>()
+    const stops = yield* Queue.unbounded<Sent>()
+    const stopDeadlines: Array<Option.Option<number>> = []
+    const ackDeadlines: Array<Option.Option<number>> = []
+    const stopWrites = yield* Queue.unbounded<void>()
+    const stopWriteGate = yield* Deferred.make<void>()
+    const startWrites = yield* Queue.unbounded<void>()
+    const startWriteGate = yield* Deferred.make<void>()
+    const captures = yield* Queue.unbounded<Sent>()
+    const preparation = yield* Queue.unbounded<Sent>()
+    const pdfCloseDeadlines: Array<Option.Option<number>> = []
+    const pdfWork = yield* Queue.unbounded<Sent>()
+    let pdfReads = 0
+    yield* Effect.gen(function*() {
+      while (true) {
+        const command = yield* browser.next
+        commands.push(command)
+        if (
+          command.method === "Page.getLayoutMetrics" || command.method === "Page.captureScreenshot" ||
+          command.method === "Page.startScreencast"
+        ) {
+          yield* Queue.offer(screenshotWork, command)
         }
-        : command.method === "Target.getBrowserContexts"
-        ? { browserContextIds: [] }
-        : command.method === "Page.getFrameTree"
-        ? {
-          frameTree: {
-            frame: {
-              id: "76F3487A52CF4F79FE4AD28961E44D32",
-              loaderId: "initial",
-              url: "about:blank",
-              securityOrigin: "://",
-              mimeType: "text/html"
+        if (command.method === "Page.getLayoutMetrics" && !holdMetrics) {
+          yield* replyMetrics(browser, command)
+          continue
+        }
+        if (command.method === "Page.captureScreenshot") {
+          yield* Queue.offer(captures, command)
+          continue
+        }
+        if (
+          command.method === "Page.getLayoutMetrics" || command.method === "Page.createIsolatedWorld" ||
+          (command.method === "Runtime.callFunctionOn" && command.params?.uniqueContextId === "capture-utility") ||
+          (command.method === "Emulation.setDefaultBackgroundColorOverride" && command.params?.color === undefined)
+        ) {
+          yield* Queue.offer(preparation, command)
+          continue
+        }
+        if (command.method === "Page.stopScreencast") {
+          yield* Queue.offer(stops, command)
+          if (holdStop) continue
+        }
+        if (holdStart && command.method === "Page.startScreencast") continue
+        if (command.method === "IO.close" && pdf.holdClose) continue
+        if (command.method === "Page.printToPDF" || command.method === "IO.read") {
+          yield* Queue.offer(pdfWork, command)
+          if (command.method === "Page.printToPDF" ? pdf.holdPrint : pdf.holdRead) continue
+        }
+        if (responseBodyError !== undefined && command.method === "Network.getResponseBody") {
+          yield* browser.receive({ id: command.id, sessionId: command.sessionId, error: responseBodyError })
+          continue
+        }
+        const result = command.method === "Runtime.evaluate"
+          ? { result: { type: "number", value: 2 } }
+          : command.method === "Page.printToPDF"
+          ? command.params?.transferMode === "ReturnAsStream" ? { data: "", stream: "pdf-1" } : { data: "JVBERi0=" }
+          : command.method === "IO.read"
+          ? pdfReads++ === 0 ? { data: "JVBERi0=", base64Encoded: true, eof: false } : { data: "1.7", eof: true }
+          : command.method === "Browser.getVersion"
+          ? {
+            protocolVersion: "1.3",
+            product: "Chrome/155.0.8059.79",
+            revision: "test",
+            userAgent: "HeadlessChrome",
+            jsVersion: "test"
+          }
+          : command.method === "Target.getBrowserContexts"
+          ? { browserContextIds: [] }
+          : command.method === "Page.getFrameTree"
+          ? {
+            frameTree: {
+              frame: {
+                id: "76F3487A52CF4F79FE4AD28961E44D32",
+                loaderId: "initial",
+                url: "about:blank",
+                securityOrigin: "://",
+                mimeType: "text/html"
+              }
             }
           }
-        }
-        : {}
-      yield* browser.receive({ id: command.id, sessionId: command.sessionId, result })
-    }
-  }).pipe(Effect.forkScoped)
-  let connection!: Adapter.AdapterConnection
-  const services = yield* Layer.build(
-    BrowserImpl.layer((sink) =>
-      CdpAdapter.connect(
-        {
-          ...browser.transport,
-          send: Effect.fnUntraced(function*(message: string) {
-            if (JSON.parse(message).method === "IO.close") {
-              pdfCloseDeadlines.push(yield* ProtocolClient.CommandDeadline)
-            }
-            if (JSON.parse(message).method === "Page.startScreencast" && blockStart) {
-              yield* Queue.offer(startWrites, undefined)
-              yield* Deferred.await(startWriteGate)
-            }
-            if (JSON.parse(message).method === "Page.screencastFrameAck") {
-              ackDeadlines.push(yield* ProtocolClient.CommandDeadline)
-            }
-            if (JSON.parse(message).method === "Page.stopScreencast") {
-              stopDeadlines.push(yield* ProtocolClient.CommandDeadline)
-              yield* Queue.offer(stopWrites, undefined)
-              if (blockStop) yield* Deferred.await(stopWriteGate)
-            }
-            yield* browser.transport.send(message)
-          })
-        },
-        {
-          ownership: "attached",
-          sink: Effect.fnUntraced(function*(fact) {
-            yield* sink(fact)
-            facts.push(fact)
-            if (fact._tag === "PageReady") yield* Deferred.succeed(ready, undefined)
-            if (fact._tag === "ConnectionOpened") yield* Queue.offer(settled, undefined)
-            if (fact._tag === "ObligationEnded") yield* Queue.offer(obligationsEnded, fact)
-          })
-        }
-      ).pipe(
-        Effect.tap((adapter) =>
-          Effect.sync(() => {
-            connection = adapter
-          })
-        )
-      )
-    )
-  )
-  yield* browser.receive({
-    method: "Target.attachedToTarget",
-    params: {
-      sessionId: "S1",
-      targetInfo: {
-        targetId: "76F3487A52CF4F79FE4AD28961E44D32",
-        type: "page",
-        title: "",
-        url: "about:blank",
-        attached: true
-      },
-      waitingForDebugger: false
-    }
-  })
-  yield* Deferred.await(ready)
-  const service = Context.get(services, Browser.Browser)
-  const page = (yield* service.pages.waitFor((pages) => pages.length > 0))[0]!
-  const next = yield* NetworkRequest.next(page, { url: "**" })
-  const send = (event: (typeof captured)[number]) => browser.receive({ ...event, sessionId: "S1" })
-  const barrier = Effect.gen(function*() {
+          : {}
+        yield* browser.receive({ id: command.id, sessionId: command.sessionId, result })
+      }
+    }).pipe(Effect.forkScoped)
+    let connection!: Adapter.AdapterConnection
+    const services = yield* Layer.build(BrowserImpl.layer((sink) =>
+      CdpAdapter.connect({
+        ...browser.transport,
+        send: Effect.fnUntraced(function*(message: string) {
+          if (JSON.parse(message).method === "IO.close") {
+            pdfCloseDeadlines.push(yield* ProtocolClient.CommandDeadline)
+          }
+          if (JSON.parse(message).method === "Page.startScreencast" && blockStart) {
+            yield* Queue.offer(startWrites, undefined)
+            yield* Deferred.await(startWriteGate)
+          }
+          if (JSON.parse(message).method === "Page.screencastFrameAck") {
+            ackDeadlines.push(yield* ProtocolClient.CommandDeadline)
+          }
+          if (JSON.parse(message).method === "Page.stopScreencast") {
+            stopDeadlines.push(yield* ProtocolClient.CommandDeadline)
+            yield* Queue.offer(stopWrites, undefined)
+            if (blockStop) yield* Deferred.await(stopWriteGate)
+          }
+          yield* browser.transport.send(message)
+        })
+      }, {
+        ownership: "attached",
+        sink: Effect.fnUntraced(function*(fact) {
+          yield* sink(fact)
+          facts.push(fact)
+          if (fact._tag === "PageReady") yield* Deferred.succeed(ready, undefined)
+          if (fact._tag === "ConnectionOpened") yield* Queue.offer(settled, undefined)
+          if (fact._tag === "ObligationEnded") yield* Queue.offer(obligationsEnded, fact)
+        })
+      }).pipe(Effect.tap((adapter) =>
+        Effect.sync(() => {
+          connection = adapter
+        })
+      ))
+    ))
     yield* browser.receive({
-      method: "Network.webSocketCreated",
-      sessionId: "S1",
+      method: "Target.attachedToTarget",
       params: {
-        requestId: `sentinel-${facts.length}`,
-        url: "ws://127.0.0.1/"
+        sessionId: "S1",
+        targetInfo: {
+          targetId: "76F3487A52CF4F79FE4AD28961E44D32",
+          type: "page",
+          title: "",
+          url: "about:blank",
+          attached: true
+        },
+        waitingForDebugger: false
       }
     })
-    yield* Queue.take(settled)
-  })
-  yield* send(captured[0]!)
-  yield* barrier
-  const request = yield* next
-  return {
-    browser,
-    connection,
-    page,
-    request,
-    send,
-    barrier,
-    captures,
-    stops,
-    stopDeadlines,
-    ackDeadlines,
-    stopWrites,
-    stopWriteGate,
-    startWrites,
-    startWriteGate,
-    commands,
-    screenshotWork,
-    pdfWork,
-    pdfCloseDeadlines,
-    preparation,
-    obligationsEnded,
-    facts
+    yield* Deferred.await(ready)
+    const service = Context.get(services, Browser.Browser)
+    const page = (yield* service.pages.waitFor((pages) => pages.length > 0))[0]!
+    const next = yield* NetworkRequest.next(page, { url: "**" })
+    const send = (event: (typeof captured)[number]) => browser.receive({ ...event, sessionId: "S1" })
+    const barrier = Effect.gen(function*() {
+      yield* browser.receive({
+        method: "Network.webSocketCreated",
+        sessionId: "S1",
+        params: {
+          requestId: `sentinel-${facts.length}`,
+          url: "ws://127.0.0.1/"
+        }
+      })
+      yield* Queue.take(settled)
+    })
+    yield* send(captured[0]!)
+    yield* barrier
+    const request = yield* next
+    return {
+      browser,
+      connection,
+      page,
+      request,
+      send,
+      barrier,
+      captures,
+      stops,
+      stopDeadlines,
+      ackDeadlines,
+      stopWrites,
+      stopWriteGate,
+      startWrites,
+      startWriteGate,
+      commands,
+      screenshotWork,
+      pdfWork,
+      pdfCloseDeadlines,
+      preparation,
+      obligationsEnded,
+      facts
+    }
   }
-})
+)
 
 describe("Chromium PDF printing", () => {
   const printing = (commands: ReadonlyArray<Sent>) =>
-    commands
-      .filter(
-        (command) =>
-          command.sessionId === "S1" &&
-          (command.method === "Page.printToPDF" ||
-            command.method.startsWith("IO.") ||
-            String(command.params?.expression).includes("document.fonts"))
-      )
-      .map((command) =>
-        command.method === "Page.printToPDF"
-          ? [
-            command.method,
-            command.params?.generateTaggedPDF,
-            command.params?.generateDocumentOutline,
-            command.params?.transferMode
-          ]
-          : [command.method]
-      )
+    commands.filter((command) =>
+      command.sessionId === "S1" &&
+      (command.method === "Page.printToPDF" || command.method.startsWith("IO.") ||
+        String(command.params?.expression).includes("document.fonts"))
+    ).map((command) =>
+      command.method === "Page.printToPDF"
+        ? [
+          command.method,
+          command.params?.generateTaggedPDF,
+          command.params?.generateDocumentOutline,
+          command.params?.transferMode
+        ]
+        : [command.method]
+    )
 
   it.effect("sends tagging and the outline explicitly, waiting for fonts unless told not to", () =>
     Effect.gen(function*() {
@@ -3996,10 +3446,7 @@ describe("Chromium PDF printing", () => {
       const h = yield* sentHeaders()
       const page = yield* h.page.control
       const chunks = yield* Stream.runCollect(page.pdfStream({ waitForFonts: false }))
-      assert.deepStrictEqual(
-        chunks.map((chunk) => new TextDecoder().decode(chunk)),
-        ["%PDF-", "1.7"]
-      )
+      assert.deepStrictEqual(chunks.map((chunk) => new TextDecoder().decode(chunk)), ["%PDF-", "1.7"])
       yield* h.barrier
       assert.deepStrictEqual(printing(h.commands), [
         ["Page.printToPDF", false, false, "ReturnAsStream"],
@@ -4014,26 +3461,17 @@ describe("Chromium PDF printing", () => {
       const h = yield* sentHeaders(false, false, false, false, false, { holdPrint: true })
       const page = yield* h.page.control
       const pending = yield* Effect.forkScoped(
-        Stream.runDrain(page.pdfStream({ waitForFonts: false })).pipe(
-          Deadline.within("1 second"),
-          Effect.flip
-        )
+        Stream.runDrain(page.pdfStream({ waitForFonts: false })).pipe(Deadline.within("1 second"), Effect.flip)
       )
       const print = yield* Queue.take(h.pdfWork)
       yield* TestClock.adjust("1 second")
       const error = yield* Fiber.join(pending)
       assert.strictEqual(error._tag, "Timeout")
-      yield* h.browser.receive({
-        id: print.id,
-        sessionId: print.sessionId,
-        result: { data: "", stream: "late-pdf" }
-      })
+      yield* h.browser.receive({ id: print.id, sessionId: print.sessionId, result: { data: "", stream: "late-pdf" } })
       yield* h.barrier
       yield* TestClock.adjust("0 millis")
       assert.deepStrictEqual(
-        h.commands
-          .filter((command) => command.method === "IO.close")
-          .map((command) => command.params?.handle),
+        h.commands.filter((command) => command.method === "IO.close").map((command) => command.params?.handle),
         ["late-pdf"]
       )
     }).pipe(onTestClock))
@@ -4060,9 +3498,7 @@ describe("Chromium PDF printing", () => {
   const printed = (command: Sent, stream = "pdf-1") => ({
     id: command.id,
     sessionId: command.sessionId,
-    result: command.params?.transferMode === "ReturnAsStream"
-      ? { data: "", stream }
-      : { data: "JVBERi0=" }
+    result: command.params?.transferMode === "ReturnAsStream" ? { data: "", stream } : { data: "JVBERi0=" }
   })
   const prints = {
     pdf: (page: Page.Page) => Effect.asVoid(page.pdf({ waitForFonts: false })),
@@ -4094,9 +3530,7 @@ describe("Chromium PDF printing", () => {
       Effect.gen(function*() {
         const h = yield* held
         const page = yield* h.page.control
-        const one = yield* Effect.forkScoped(
-          Effect.exit(prints.pdfStream(page).pipe(Deadline.within("1 second")))
-        )
+        const one = yield* Effect.forkScoped(Effect.exit(prints.pdfStream(page).pipe(Deadline.within("1 second"))))
         const print = yield* nextPrint(h.pdfWork)
         const two = yield* Effect.forkScoped(prints.pdf(page))
         if (ending === "timed out") {
@@ -4112,9 +3546,7 @@ describe("Chromium PDF printing", () => {
         yield* Fiber.join(two)
         yield* h.barrier
         assert.deepStrictEqual(
-          h.commands
-            .filter((command) => command.method === "IO.close")
-            .map((command) => command.params?.handle),
+          h.commands.filter((command) => command.method === "IO.close").map((command) => command.params?.handle),
           ["late-pdf"]
         )
       }).pipe(onTestClock))
@@ -4122,10 +3554,7 @@ describe("Chromium PDF printing", () => {
 
   it.effect("sends the next print while Chromium closes an abandoned print's stream", () =>
     Effect.gen(function*() {
-      const h = yield* sentHeaders(false, false, false, false, false, {
-        holdPrint: true,
-        holdClose: true
-      })
+      const h = yield* sentHeaders(false, false, false, false, false, { holdPrint: true, holdClose: true })
       const page = yield* h.page.control
       const one = yield* Effect.forkScoped(prints.pdfStream(page))
       const print = yield* nextPrint(h.pdfWork)
@@ -4137,10 +3566,7 @@ describe("Chromium PDF printing", () => {
       yield* h.barrier
       yield* TestClock.adjust("0 millis")
       const closes = h.commands.filter((command) => command.method === "IO.close")
-      assert.deepStrictEqual(
-        closes.map((command) => command.params?.handle),
-        ["abandoned"]
-      )
+      assert.deepStrictEqual(closes.map((command) => command.params?.handle), ["abandoned"])
       const sentBeforeCloseReply = sentPrints(h.commands)
       yield* h.browser.receive({ id: closes[0]!.id, sessionId: closes[0]!.sessionId, result: {} })
       yield* h.browser.receive(printed(yield* nextPrint(h.pdfWork)))
@@ -4153,13 +3579,9 @@ describe("Chromium PDF printing", () => {
     Effect.gen(function*() {
       const h = yield* held
       const page = yield* h.page.control
-      const one = yield* Effect.forkScoped(
-        Effect.exit(
-          prints
-            .pdf(page)
-            .pipe(Deadline.within("100 millis"), Protocol.withCommandTimeout("500 millis"))
-        )
-      )
+      const one = yield* Effect.forkScoped(Effect.exit(
+        prints.pdf(page).pipe(Deadline.within("100 millis"), Protocol.withCommandTimeout("500 millis"))
+      ))
       yield* nextPrint(h.pdfWork)
       const two = yield* Effect.forkScoped(prints.pdf(page))
       yield* TestClock.adjust("100 millis")
@@ -4174,9 +3596,10 @@ describe("Chromium PDF printing", () => {
       const h = yield* held
       const page = yield* h.page.control
       const one = yield* Effect.forkScoped(
-        page
-          .pdf({ waitForFonts: false })
-          .pipe(Deadline.within("2 minutes"), Protocol.withCommandTimeout("100 millis"))
+        page.pdf({ waitForFonts: false }).pipe(
+          Deadline.within("2 minutes"),
+          Protocol.withCommandTimeout("100 millis")
+        )
       )
       const print = yield* nextPrint(h.pdfWork)
       yield* BrowserClock.onLive(Effect.sleep("400 millis"))
@@ -4201,25 +3624,22 @@ describe("Chromium PDF printing", () => {
       assert.strictEqual(sentPrints(h.commands), 1)
     }).pipe(onTestClock))
 
-  it.effect(
-    "sends nothing for a print interrupted while it is queued, and lets the next one go",
-    () =>
-      Effect.gen(function*() {
-        const h = yield* held
-        const page = yield* h.page.control
-        const one = yield* Effect.forkScoped(prints.pdf(page))
-        const print = yield* nextPrint(h.pdfWork)
-        const two = yield* Effect.forkScoped(prints.pdf(page))
-        yield* h.barrier
-        yield* Fiber.interrupt(two)
-        yield* h.browser.receive(printed(print))
-        yield* Fiber.join(one)
-        const three = yield* Effect.forkScoped(prints.pdf(page))
-        yield* h.browser.receive(printed(yield* nextPrint(h.pdfWork)))
-        yield* Fiber.join(three)
-        assert.strictEqual(sentPrints(h.commands), 2)
-      }).pipe(onTestClock)
-  )
+  it.effect("sends nothing for a print interrupted while it is queued, and lets the next one go", () =>
+    Effect.gen(function*() {
+      const h = yield* held
+      const page = yield* h.page.control
+      const one = yield* Effect.forkScoped(prints.pdf(page))
+      const print = yield* nextPrint(h.pdfWork)
+      const two = yield* Effect.forkScoped(prints.pdf(page))
+      yield* h.barrier
+      yield* Fiber.interrupt(two)
+      yield* h.browser.receive(printed(print))
+      yield* Fiber.join(one)
+      const three = yield* Effect.forkScoped(prints.pdf(page))
+      yield* h.browser.receive(printed(yield* nextPrint(h.pdfWork)))
+      yield* Fiber.join(three)
+      assert.strictEqual(sentPrints(h.commands), 2)
+    }).pipe(onTestClock))
 
   // Sent from a fiber that outlives its caller, with the caller's settings all the same
   for (
@@ -4247,22 +3667,13 @@ describe("Chromium PDF printing", () => {
           ? prints.pdfStream(page)
           : Effect.asVoid(page.screenshot({ caret: "initial" }))
         const fiber = yield* Effect.forkScoped(
-          call.pipe(
-            Effect.provideService(Browser.TraceProtocolCommands, true),
-            Effect.withTracer(tracer)
-          )
+          call.pipe(Effect.provideService(Browser.TraceProtocolCommands, true), Effect.withTracer(tracer))
         )
-        if (operation === "Page.screenshot") {
-          yield* replyCapture(h.browser, yield* Queue.take(h.captures))
-        }
+        if (operation === "Page.screenshot") yield* replyCapture(h.browser, yield* Queue.take(h.captures))
         yield* Fiber.join(fiber)
-        const parents = spans
-          .filter((span) => span.name === method)
-          .map((span) =>
-            Option.getOrUndefined(
-              Option.map(span.parent, (parent) => parent._tag === "Span" ? parent.name : undefined)
-            )
-          )
+        const parents = spans.filter((span) => span.name === method).map((span) =>
+          Option.getOrUndefined(Option.map(span.parent, (parent) => parent._tag === "Span" ? parent.name : undefined))
+        )
         assert.deepStrictEqual(parents, [operation])
       }).pipe(onTestClock))
   }
@@ -4272,9 +3683,7 @@ describe("Chromium PDF printing", () => {
       Effect.gen(function*() {
         const h = yield* sentHeaders(false, false, false, false, false, { holdRead: true })
         const page = yield* h.page.control
-        const pending = yield* Effect.forkScoped(
-          Effect.exit(Stream.runDrain(page.pdfStream({ waitForFonts: false })))
-        )
+        const pending = yield* Effect.forkScoped(Effect.exit(Stream.runDrain(page.pdfStream({ waitForFonts: false }))))
         yield* Queue.take(h.pdfWork)
         const read = yield* Queue.take(h.pdfWork)
         if (ending === "failure") {
@@ -4289,9 +3698,7 @@ describe("Chromium PDF printing", () => {
         }
         yield* h.barrier
         assert.deepStrictEqual(
-          h.commands
-            .filter((command) => command.method === "IO.close")
-            .map((command) => command.params?.handle),
+          h.commands.filter((command) => command.method === "IO.close").map((command) => command.params?.handle),
           ["pdf-1"]
         )
       }).pipe(onTestClock))
@@ -4320,10 +3727,7 @@ describe("Chromium WebSocket ends", () => {
     Effect.gen(function*() {
       const reason = yield* ended(true)
       assert(reason._tag === "NetworkConnectionFailed", reason._tag)
-      assert.strictEqual(
-        reason.error,
-        "Error during WebSocket handshake: Unexpected response code: 400"
-      )
+      assert.strictEqual(reason.error, "Error during WebSocket handshake: Unexpected response code: 400")
     }))
 
   it.effect("ends a socket that closed without an error as closed", () =>
@@ -4333,91 +3737,77 @@ describe("Chromium WebSocket ends", () => {
 })
 
 describe("Chromium public sent-header waiting", () => {
-  it.effect(
-    "returns the snapshot for a new lookup after eviction while releasing an existing waiter",
-    () =>
-      Effect.gen(function*() {
-        const { browser, page, request, barrier } = yield* sentHeaders()
-        const waiting = yield* Effect.forkScoped(NetworkRequest.headersSent(page, request))
-        yield* TestClock.adjust("0 millis")
-        assert.isUndefined(waiting.pollUnsafe())
-        for (let i = 0; i < Fold.maxHops; i++) {
-          yield* browser.receive({
-            ...captured[0]!,
-            sessionId: "S1",
-            params: { ...captured[0]!.params, requestId: `evict-${i}` }
-          })
-        }
-        yield* barrier
-        assert.deepStrictEqual(yield* NetworkRequest.headersSent(page, request), request.headers)
-        yield* TestClock.adjust("0 millis")
-        assert.isDefined(
-          waiting.pollUnsafe(),
-          "existing waiter must settle as well as the new snapshot lookup"
-        )
-        assert.deepStrictEqual(yield* Fiber.join(waiting), request.headers)
-      }).pipe(onTestClock)
-  )
-
-  it.effect(
-    "publishes late request ExtraInfo after loadingFailed without reopening settled waits",
-    () =>
-      Effect.gen(function*() {
-        const { browser, page, request, send, barrier, facts } = yield* sentHeaders()
-        const waiting = yield* Effect.forkScoped(NetworkRequest.headersSent(page, request))
-        yield* TestClock.adjust("0 millis")
+  it.effect("returns the snapshot for a new lookup after eviction while releasing an existing waiter", () =>
+    Effect.gen(function*() {
+      const { browser, page, request, barrier } = yield* sentHeaders()
+      const waiting = yield* Effect.forkScoped(NetworkRequest.headersSent(page, request))
+      yield* TestClock.adjust("0 millis")
+      assert.isUndefined(waiting.pollUnsafe())
+      for (let i = 0; i < Fold.maxHops; i++) {
         yield* browser.receive({
-          method: "Network.loadingFailed",
+          ...captured[0]!,
           sessionId: "S1",
-          params: {
-            requestId: captured[0]!.params.requestId,
-            timestamp: 772297,
-            type: "Fetch",
-            errorText: "net::ERR_FAILED"
-          }
+          params: { ...captured[0]!.params, requestId: `evict-${i}` }
         })
-        yield* barrier
-        yield* TestClock.adjust("0 millis")
-        assert.deepStrictEqual(yield* Fiber.join(waiting), request.headers)
-        yield* send(captured[1]!)
-        yield* barrier
-        // HopHeaders is the adapter feed shared by the model and recording consumers.
-        const late = facts.filter(
-          (fact) => fact._tag === "HopHeaders" && fact.phase === "request" && fact.hop === request.hop
-        )
-        const hop = Handles.target(page).behind.runtime.model.hop(request.hop)
-        const { entry } = Har.entryOf(
-          {
-            request,
-            hop,
-            end: Option.none(),
-            body: Option.none(),
-            requestBody: Option.none(),
-            frames: [],
-            observedBy: Option.none(),
-            done: Deferred.makeUnsafe()
-          },
-          { wall: 0, monotonic: request.at },
-          { detail: "full", include: new Set(), bodies: { _tag: "Embed" } }
-        )
-        const retained = Option.getOrThrow(hop)
-        assert.strictEqual(
-          HeaderFields.headersOf(Option.getOrThrow(retained.state.getUnsafe().sent)).cookie,
-          "flavor=oat"
-        )
-        assert.deepStrictEqual(yield* Fiber.join(waiting), request.headers)
-        const recorded = entry.request
-        assert.deepStrictEqual(
-          {
-            published: late.length,
-            recordedCookie: recorded.headers.find(
-              (header) => header.name.toLowerCase() === "cookie"
-            )?.value
-          },
-          { published: 1, recordedCookie: "flavor=REDACTED" }
-        )
-      }).pipe(onTestClock)
-  )
+      }
+      yield* barrier
+      assert.deepStrictEqual(yield* NetworkRequest.headersSent(page, request), request.headers)
+      yield* TestClock.adjust("0 millis")
+      assert.isDefined(waiting.pollUnsafe(), "existing waiter must settle as well as the new snapshot lookup")
+      assert.deepStrictEqual(yield* Fiber.join(waiting), request.headers)
+    }).pipe(onTestClock))
+
+  it.effect("publishes late request ExtraInfo after loadingFailed without reopening settled waits", () =>
+    Effect.gen(function*() {
+      const { browser, page, request, send, barrier, facts } = yield* sentHeaders()
+      const waiting = yield* Effect.forkScoped(NetworkRequest.headersSent(page, request))
+      yield* TestClock.adjust("0 millis")
+      yield* browser.receive({
+        method: "Network.loadingFailed",
+        sessionId: "S1",
+        params: {
+          requestId: captured[0]!.params.requestId,
+          timestamp: 772297,
+          type: "Fetch",
+          errorText: "net::ERR_FAILED"
+        }
+      })
+      yield* barrier
+      yield* TestClock.adjust("0 millis")
+      assert.deepStrictEqual(yield* Fiber.join(waiting), request.headers)
+      yield* send(captured[1]!)
+      yield* barrier
+      // HopHeaders is the adapter feed shared by the model and recording consumers.
+      const late = facts.filter((fact) =>
+        fact._tag === "HopHeaders" && fact.phase === "request" && fact.hop === request.hop
+      )
+      const hop = Handles.target(page).behind.runtime.model.hop(request.hop)
+      const { entry } = Har.entryOf(
+        {
+          request,
+          hop,
+          end: Option.none(),
+          body: Option.none(),
+          requestBody: Option.none(),
+          frames: [],
+          observedBy: Option.none(),
+          done: Deferred.makeUnsafe()
+        },
+        { wall: 0, monotonic: request.at },
+        { detail: "full", include: new Set(), bodies: { _tag: "Embed" } }
+      )
+      const retained = Option.getOrThrow(hop)
+      assert.strictEqual(
+        HeaderFields.headersOf(Option.getOrThrow(retained.state.getUnsafe().sent)).cookie,
+        "flavor=oat"
+      )
+      assert.deepStrictEqual(yield* Fiber.join(waiting), request.headers)
+      const recorded = entry.request
+      assert.deepStrictEqual({
+        published: late.length,
+        recordedCookie: recorded.headers.find((header) => header.name.toLowerCase() === "cookie")?.value
+      }, { published: 1, recordedCookie: "flavor=REDACTED" })
+    }).pipe(onTestClock))
 
   it.effect("gives late failure headers to earlier redirect obligations first", () =>
     Effect.gen(function*() {
@@ -4439,20 +3829,13 @@ describe("Chromium public sent-header waiting", () => {
       yield* send(captured[1]!)
       yield* barrier
       const headers = () =>
-        facts.filter(
-          (fact): fact is Extract<Adapter.Fact, { _tag: "HopHeaders" }> =>
-            fact._tag === "HopHeaders" && fact.phase === "request"
+        facts.filter((fact): fact is Extract<Adapter.Fact, { _tag: "HopHeaders" }> =>
+          fact._tag === "HopHeaders" && fact.phase === "request"
         )
-      assert.deepStrictEqual(
-        headers().map((fact) => fact.hop),
-        [request.hop]
-      )
+      assert.deepStrictEqual(headers().map((fact) => fact.hop), [request.hop])
       yield* send(captured[4]!)
       yield* barrier
-      assert.deepStrictEqual(
-        headers().map((fact) => fact.hop),
-        [request.hop, last.hop]
-      )
+      assert.deepStrictEqual(headers().map((fact) => fact.hop), [request.hop, last.hop])
     }).pipe(onTestClock))
 
   it.effect("waits for attribution, then returns the network headers", () =>
@@ -4492,217 +3875,180 @@ describe("Chromium public sent-header waiting", () => {
 
   // Chromium orders Fetch events apart from Network events: a route's response-stage pause can arrive after the
   // request's ExtraInfo but before its Network.requestWillBeSent (Chromium 155.0.8059.79, Linux, headless).
-  it.effect(
-    "waits in a response handler whose pause arrives before the request's Network event",
-    () =>
+  it.effect("waits in a response handler whose pause arrives before the request's Network event", () =>
+    Effect.gen(function*() {
+      const { page, send, barrier } = yield* sentHeaders()
+      const url = "http://127.0.0.1:33957/json"
+      const frameId = "76F3487A52CF4F79FE4AD28961E44D32"
+      const observed = yield* Deferred.make<Option.Option<Deadline.Timeout>>()
+      const control = yield* page.control
+      yield* control.route(url, ({ request }) =>
+        Effect.gen(function*() {
+          const timeout = yield* NetworkRequest.headersSent(page, request).pipe(
+            Deadline.within("100 millis"),
+            Effect.match({
+              onFailure: (error) => {
+                assert(Deadline.isTimeout(error), String(error))
+                return Option.some(error)
+              },
+              onSuccess: () => Option.none()
+            })
+          )
+          yield* Deferred.succeed(observed, timeout)
+          return yield* Route.continue
+        }), { phase: "response" })
+      const requestHeaders = {
+        Accept: "*/*",
+        Referer: "http://127.0.0.1:33957/hello",
+        "User-Agent": "HeadlessChrome/155.0.0.0"
+      }
+      yield* send({
+        method: "Network.requestWillBeSentExtraInfo",
+        params: {
+          requestId: "26637.3",
+          associatedCookies: [],
+          headers: { ...requestHeaders, Host: "127.0.0.1:33957", Connection: "keep-alive" },
+          connectTiming: { requestTime: 206.996694 }
+        }
+      } as never)
+      yield* send({
+        method: "Network.responseReceivedExtraInfo",
+        params: {
+          requestId: "26637.3",
+          blockedCookies: [],
+          headers: { "content-type": "application/json", "x-test": "yes" },
+          resourceIPAddressSpace: "Loopback",
+          statusCode: 200,
+          headersText: "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nx-test: yes\r\n\r\n",
+          cookiePartitionKeyOpaque: false,
+          exemptedCookies: []
+        }
+      } as never)
+      yield* send({
+        method: "Fetch.requestPaused",
+        params: {
+          requestId: "interception-job-3.0",
+          request: {
+            url,
+            method: "GET",
+            headers: requestHeaders,
+            initialPriority: "High",
+            referrerPolicy: "strict-origin-when-cross-origin"
+          },
+          frameId,
+          resourceType: "XHR",
+          responseStatusCode: 200,
+          responseStatusText: "OK",
+          responseHeaders: [{ name: "content-type", value: "application/json" }, { name: "x-test", value: "yes" }],
+          networkId: "26637.3"
+        }
+      } as never)
+      yield* barrier
+      yield* send({
+        method: "Network.requestWillBeSent",
+        params: {
+          requestId: "26637.3",
+          loaderId: "initial",
+          documentURL: "http://127.0.0.1:33957/hello",
+          request: {
+            url,
+            method: "GET",
+            headers: requestHeaders,
+            mixedContentType: "none",
+            initialPriority: "High",
+            referrerPolicy: "strict-origin-when-cross-origin",
+            isSameSite: true
+          },
+          timestamp: 206.995139,
+          wallTime: 1795492805.070907,
+          initiator: { type: "script" },
+          redirectHasExtraInfo: false,
+          type: "Fetch",
+          frameId,
+          hasUserGesture: false
+        }
+      } as never)
+      yield* barrier
+      yield* TestClock.adjust("100 millis")
+      // The response is still held by the handler, so the browser can't yet have said which headers it sent.
+      const timeout = yield* Deferred.await(observed)
+      assert(Option.isSome(timeout), "headersSent returned before the browser said which headers it sent")
+      assert(Deadline.isTimeout(timeout.value))
+      assert.strictEqual(timeout.value.phase, "waitingForEvent")
+    }).pipe(onTestClock))
+
+  // The same order as above: a route's request is the hop its later Network event reports, not one gone
+  for (const evict of [false, true]) {
+    it.effect(`ends the request a response handler got before the request's Network event${evict ? " after index eviction" : ""}`, () =>
       Effect.gen(function*() {
         const { page, send, barrier } = yield* sentHeaders()
         const url = "http://127.0.0.1:33957/json"
         const frameId = "76F3487A52CF4F79FE4AD28961E44D32"
-        const observed = yield* Deferred.make<Option.Option<Deadline.Timeout>>()
+        const scope = yield* Scope.make()
+        const acquired = yield* Deferred.make<
+          Exit.Exit<
+            Effect.Effect<NetworkRequest.End, NetworkRequest.RequestError | Deadline.Timeout>,
+            NetworkRequest.RequestError
+          >
+        >()
+        const routed = yield* Deferred.make<NetworkRequest.NetworkRequest>()
         const control = yield* page.control
-        yield* control.route(
-          url,
-          ({ request }) =>
-            Effect.gen(function*() {
-              const timeout = yield* NetworkRequest.headersSent(page, request).pipe(
-                Deadline.within("100 millis"),
-                Effect.match({
-                  onFailure: (error) => {
-                    assert(Deadline.isTimeout(error), String(error))
-                    return Option.some(error)
-                  },
-                  onSuccess: () => Option.none()
-                })
-              )
-              yield* Deferred.succeed(observed, timeout)
-              return yield* Route.continue
-            }),
-          { phase: "response" }
-        )
-        const requestHeaders = {
-          Accept: "*/*",
-          Referer: "http://127.0.0.1:33957/hello",
-          "User-Agent": "HeadlessChrome/155.0.0.0"
-        }
-        yield* send({
-          method: "Network.requestWillBeSentExtraInfo",
-          params: {
-            requestId: "26637.3",
-            associatedCookies: [],
-            headers: { ...requestHeaders, Host: "127.0.0.1:33957", Connection: "keep-alive" },
-            connectTiming: { requestTime: 206.996694 }
-          }
-        } as never)
-        yield* send({
-          method: "Network.responseReceivedExtraInfo",
-          params: {
-            requestId: "26637.3",
-            blockedCookies: [],
-            headers: { "content-type": "application/json", "x-test": "yes" },
-            resourceIPAddressSpace: "Loopback",
-            statusCode: 200,
-            headersText: "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nx-test: yes\r\n\r\n",
-            cookiePartitionKeyOpaque: false,
-            exemptedCookies: []
-          }
-        } as never)
+        yield* control.route(url, ({ request }) =>
+          Effect.gen(function*() {
+            yield* Deferred.succeed(routed, request)
+            yield* Deferred.succeed(
+              acquired,
+              yield* Effect.exit(Scope.provide(NetworkRequest.end(page, request), scope))
+            )
+            return yield* Route.continue
+          }), { phase: "response" })
+        const headers = { Accept: "*/*" }
         yield* send({
           method: "Fetch.requestPaused",
           params: {
             requestId: "interception-job-3.0",
-            request: {
-              url,
-              method: "GET",
-              headers: requestHeaders,
-              initialPriority: "High",
-              referrerPolicy: "strict-origin-when-cross-origin"
-            },
+            request: { url, method: "GET", headers, initialPriority: "High", referrerPolicy: "no-referrer" },
             frameId,
             resourceType: "XHR",
             responseStatusCode: 200,
             responseStatusText: "OK",
-            responseHeaders: [
-              { name: "content-type", value: "application/json" },
-              { name: "x-test", value: "yes" }
-            ],
+            responseHeaders: [{ name: "content-type", value: "application/json" }],
             networkId: "26637.3"
           }
         } as never)
         yield* barrier
+        const wait = yield* Deferred.await(acquired).pipe(Effect.flatten)
         yield* send({
           method: "Network.requestWillBeSent",
           params: {
             requestId: "26637.3",
             loaderId: "initial",
             documentURL: "http://127.0.0.1:33957/hello",
-            request: {
-              url,
-              method: "GET",
-              headers: requestHeaders,
-              mixedContentType: "none",
-              initialPriority: "High",
-              referrerPolicy: "strict-origin-when-cross-origin",
-              isSameSite: true
-            },
+            request: { url, method: "GET", headers, initialPriority: "High", referrerPolicy: "no-referrer" },
             timestamp: 206.995139,
             wallTime: 1795492805.070907,
             initiator: { type: "script" },
             redirectHasExtraInfo: false,
             type: "Fetch",
-            frameId,
-            hasUserGesture: false
+            frameId
           }
         } as never)
+        yield* send({
+          method: "Network.loadingFinished",
+          params: { requestId: "26637.3", timestamp: 207.1, encodedDataLength: 0 }
+        } as never)
         yield* barrier
-        yield* TestClock.adjust("100 millis")
-        // The response is still held by the handler, so the browser can't yet have said which headers it sent.
-        const timeout = yield* Deferred.await(observed)
-        assert(
-          Option.isSome(timeout),
-          "headersSent returned before the browser said which headers it sent"
-        )
-        assert(Deadline.isTimeout(timeout.value))
-        assert.strictEqual(timeout.value.phase, "waitingForEvent")
-      }).pipe(onTestClock)
-  )
-
-  // The same order as above: a route's request is the hop its later Network event reports, not one gone
-  for (const evict of [false, true]) {
-    it.effect(
-      `ends the request a response handler got before the request's Network event${
-        evict ? " after index eviction" : ""
-      }`,
-      () =>
-        Effect.gen(function*() {
-          const { page, send, barrier } = yield* sentHeaders()
-          const url = "http://127.0.0.1:33957/json"
-          const frameId = "76F3487A52CF4F79FE4AD28961E44D32"
-          const scope = yield* Scope.make()
-          const acquired = yield* Deferred.make<
-            Exit.Exit<
-              Effect.Effect<NetworkRequest.End, NetworkRequest.RequestError | Deadline.Timeout>,
-              NetworkRequest.RequestError
-            >
-          >()
-          const routed = yield* Deferred.make<NetworkRequest.NetworkRequest>()
-          const control = yield* page.control
-          yield* control.route(
-            url,
-            ({ request }) =>
-              Effect.gen(function*() {
-                yield* Deferred.succeed(routed, request)
-                yield* Deferred.succeed(
-                  acquired,
-                  yield* Effect.exit(Scope.provide(NetworkRequest.end(page, request), scope))
-                )
-                return yield* Route.continue
-              }),
-            { phase: "response" }
-          )
-          const headers = { Accept: "*/*" }
-          yield* send({
-            method: "Fetch.requestPaused",
-            params: {
-              requestId: "interception-job-3.0",
-              request: {
-                url,
-                method: "GET",
-                headers,
-                initialPriority: "High",
-                referrerPolicy: "no-referrer"
-              },
-              frameId,
-              resourceType: "XHR",
-              responseStatusCode: 200,
-              responseStatusText: "OK",
-              responseHeaders: [{ name: "content-type", value: "application/json" }],
-              networkId: "26637.3"
-            }
-          } as never)
-          yield* barrier
-          const wait = yield* Deferred.await(acquired).pipe(Effect.flatten)
-          yield* send({
-            method: "Network.requestWillBeSent",
-            params: {
-              requestId: "26637.3",
-              loaderId: "initial",
-              documentURL: "http://127.0.0.1:33957/hello",
-              request: {
-                url,
-                method: "GET",
-                headers,
-                initialPriority: "High",
-                referrerPolicy: "no-referrer"
-              },
-              timestamp: 206.995139,
-              wallTime: 1795492805.070907,
-              initiator: { type: "script" },
-              redirectHasExtraInfo: false,
-              type: "Fetch",
-              frameId
-            }
-          } as never)
-          yield* send({
-            method: "Network.loadingFinished",
-            params: { requestId: "26637.3", timestamp: 207.1, encodedDataLength: 0 }
-          } as never)
-          yield* barrier
-          if (evict) {
-            for (let i = 0; i < Fold.maxHops; i++) {
-              yield* send({
-                ...captured[0]!,
-                params: { ...captured[0]!.params, requestId: `evict-ended-${i}` }
-              } as never)
-            }
-            yield* barrier
+        if (evict) {
+          for (let i = 0; i < Fold.maxHops; i++) {
+            yield* send({ ...captured[0]!, params: { ...captured[0]!.params, requestId: `evict-ended-${i}` } } as never)
           }
-          const end = yield* wait.pipe(Deadline.within("100 millis"))
-          assert.strictEqual(end._tag, "Finished")
-          assert.strictEqual(end.request.hop, (yield* Deferred.await(routed)).hop)
-          yield* Scope.close(scope, Exit.void)
-        }).pipe(onTestClock)
-    )
+          yield* barrier
+        }
+        const end = yield* wait.pipe(Deadline.within("100 millis"))
+        assert.strictEqual(end._tag, "Finished")
+        assert.strictEqual(end.request.hop, (yield* Deferred.await(routed)).hop)
+        yield* Scope.close(scope, Exit.void)
+      }).pipe(onTestClock))
   }
 
   for (const terminal of ["release", "page", "connection"] as const) {
@@ -4719,30 +4065,20 @@ describe("Chromium public sent-header waiting", () => {
           >
         >()
         const control = yield* page.control
-        yield* control.route(
-          url,
-          ({ request }) =>
-            Effect.gen(function*() {
-              yield* Deferred.succeed(
-                acquired,
-                yield* Effect.exit(Scope.provide(NetworkRequest.end(page, request), scope))
-              )
-              return yield* Route.continue
-            }),
-          { phase: "response" }
-        )
+        yield* control.route(url, ({ request }) =>
+          Effect.gen(function*() {
+            yield* Deferred.succeed(
+              acquired,
+              yield* Effect.exit(Scope.provide(NetworkRequest.end(page, request), scope))
+            )
+            return yield* Route.continue
+          }), { phase: "response" })
         const headers = { Accept: "*/*" }
         yield* send({
           method: "Fetch.requestPaused",
           params: {
             requestId: "interception-job-3.0",
-            request: {
-              url,
-              method: "GET",
-              headers,
-              initialPriority: "High",
-              referrerPolicy: "no-referrer"
-            },
+            request: { url, method: "GET", headers, initialPriority: "High", referrerPolicy: "no-referrer" },
             frameId,
             resourceType: "XHR",
             responseStatusCode: 200,
@@ -4753,9 +4089,7 @@ describe("Chromium public sent-header waiting", () => {
         } as never)
         yield* barrier
         const wait = yield* Deferred.await(acquired).pipe(Effect.flatten)
-        const fiber = yield* Effect.forkScoped(
-          Effect.flip(wait.pipe(Deadline.within("100 millis")))
-        )
+        const fiber = yield* Effect.forkScoped(Effect.flip(wait.pipe(Deadline.within("100 millis"))))
         yield* TestClock.adjust("0 millis")
         if (terminal === "release") yield* Scope.close(scope, Exit.void)
         else if (terminal === "connection") {
@@ -4769,19 +4103,13 @@ describe("Chromium public sent-header waiting", () => {
           yield* page.closed
         }
         yield* TestClock.adjust("0 millis")
-        assert.isDefined(
-          fiber.pollUnsafe(),
-          "pending acquisition must settle without waiting for its deadline"
-        )
+        assert.isDefined(fiber.pollUnsafe(), "pending acquisition must settle without waiting for its deadline")
         const error = yield* Fiber.join(fiber)
         assert.strictEqual(error._tag, "RequestError")
         if (error._tag === "RequestError") {
           assert.strictEqual(error.reason._tag, "ResponseUnavailable")
           if (error.reason._tag === "ResponseUnavailable") {
-            assert.strictEqual(
-              error.reason.why,
-              terminal === "release" ? "released" : "targetClosed"
-            )
+            assert.strictEqual(error.reason.why, terminal === "release" ? "released" : "targetClosed")
           }
         }
         yield* Scope.close(scope, Exit.void)
@@ -4824,10 +4152,7 @@ describe("Chromium public sent-header waiting", () => {
           yield* barrier
         }
         yield* TestClock.adjust("0 millis")
-        assert.isDefined(
-          waiting.pollUnsafe(),
-          "the terminal event must settle headers without advancing the clock"
-        )
+        assert.isDefined(waiting.pollUnsafe(), "the terminal event must settle headers without advancing the clock")
         const headers = yield* Fiber.join(waiting)
         if (terminal === "fails") assert.strictEqual(headers.cookie, "flavor=oat")
         else assert.deepStrictEqual(headers, request.headers)
@@ -4865,12 +4190,10 @@ describe("Chromium fulfilled redirect bodies", () => {
           const releaseFinal = yield* Deferred.make<void>()
           const control = yield* page.control
           yield* control.route(redirectUrl, () =>
-            Route.fulfill(
-              HttpServerResponse.text("redirect body", {
-                status: 302,
-                headers: { location: finalUrl }
-              })
-            ))
+            Route.fulfill(HttpServerResponse.text("redirect body", {
+              status: 302,
+              headers: { location: finalUrl }
+            })))
           yield* control.route(finalUrl, () =>
             Effect.gen(function*() {
               yield* Deferred.succeed(finalEntered, undefined)
@@ -5042,12 +4365,10 @@ describe("Chromium fulfilled redirect bodies", () => {
           const pausedFinal = yield* Deferred.make<NetworkRequest.NetworkRequest>()
           const control = yield* page.control
           yield* control.route(redirectUrl, () =>
-            Route.fulfill(
-              HttpServerResponse.text("redirect body", {
-                status: 302,
-                headers: { location: finalUrl }
-              })
-            ))
+            Route.fulfill(HttpServerResponse.text("redirect body", {
+              status: 302,
+              headers: { location: finalUrl }
+            })))
           yield* control.route(finalUrl, ({ request }) =>
             Effect.gen(function*() {
               yield* Deferred.succeed(pausedFinal, request)
@@ -5118,9 +4439,7 @@ describe("Chromium fulfilled redirect bodies", () => {
           const paused = yield* Deferred.await(pausedFinal)
           const responseWait = yield* NetworkRequest.response(page, paused)
           const endWait = yield* NetworkRequest.end(page, paused)
-          const headersFiber = yield* NetworkRequest.headersSent(page, paused).pipe(
-            Effect.forkScoped
-          )
+          const headersFiber = yield* NetworkRequest.headersSent(page, paused).pipe(Effect.forkScoped)
           const finalWillBeSent = {
             method: "Network.requestWillBeSent",
             params: {
@@ -5226,12 +4545,8 @@ describe("Chromium fulfilled redirect bodies", () => {
           assert.strictEqual(Option.getOrThrow(response).status, 200)
           const end = yield* endWait
           assert.strictEqual(end._tag, "Finished")
-          const continuedFromPaused = Option.getOrThrow(
-            yield* NetworkRequest.continued(page, paused)
-          )
-          const continuedFromReported = Option.getOrThrow(
-            yield* NetworkRequest.continued(page, reported)
-          )
+          const continuedFromPaused = Option.getOrThrow(yield* NetworkRequest.continued(page, paused))
+          const continuedFromReported = Option.getOrThrow(yield* NetworkRequest.continued(page, reported))
           assert.strictEqual(continuedFromPaused.headers["x-added"], "yes")
           assert.strictEqual(continuedFromReported.headers["x-added"], "yes")
         }).pipe(onTestClock)
@@ -5248,10 +4563,7 @@ describe("Chromium route requests in native reads", () => {
     Exit.isSuccess(exit)
       ? { value: exit.value }
       : Exit.findErrorOption(exit).pipe(
-        Option.map((error) => ({
-          reason: error.reason._tag,
-          why: (error.reason as { why?: string }).why
-        })),
+        Option.map((error) => ({ reason: error.reason._tag, why: (error.reason as { why?: string }).why })),
         Option.getOrElse(() => ({ defect: String(exit) }))
       )
   for (const mode of ["provisional", "fallback"] as const) {
@@ -5271,12 +4583,10 @@ describe("Chromium route requests in native reads", () => {
           const pausedFinal = yield* Deferred.make<NetworkRequest.NetworkRequest>()
           const control = yield* page.control
           yield* control.route(redirectUrl, () =>
-            Route.fulfill(
-              HttpServerResponse.text("redirect body", {
-                status: 302,
-                headers: { location: finalUrl }
-              })
-            ))
+            Route.fulfill(HttpServerResponse.text("redirect body", {
+              status: 302,
+              headers: { location: finalUrl }
+            })))
           yield* control.route(finalUrl, ({ request }) =>
             Deferred.succeed(pausedFinal, request).pipe(Effect.andThen(Route.continue)))
           if (mode === "fallback") {
@@ -5289,12 +4599,7 @@ describe("Chromium route requests in native reads", () => {
           const finalReported = yield* NetworkRequest.next(page, { url: finalUrl })
           yield* send({
             method: "Page.frameStartedNavigating",
-            params: {
-              frameId,
-              url: redirectUrl,
-              loaderId: networkId,
-              navigationType: "differentDocument"
-            }
+            params: { frameId, url: redirectUrl, loaderId: networkId, navigationType: "differentDocument" }
           } as never)
           yield* send({
             method: "Network.requestWillBeSent",
@@ -5428,13 +4733,7 @@ describe("Chromium route requests in native reads", () => {
           yield* send({
             method: "Page.frameNavigated",
             params: {
-              frame: {
-                id: frameId,
-                loaderId: networkId,
-                url: finalUrl,
-                securityOrigin: origin,
-                mimeType: "text/html"
-              },
+              frame: { id: frameId, loaderId: networkId, url: finalUrl, securityOrigin: origin, mimeType: "text/html" },
               type: "Navigation"
             }
           } as never)
@@ -5454,7 +4753,7 @@ describe("Chromium route requests in native reads", () => {
           if (mode === "fallback") {
             assert.strictEqual(paused.headers["x-chain"], "1")
           }
-          assert.strictEqual((yield* yield* NetworkRequest.end(page, reported))._tag, "Finished")
+          assert.strictEqual((yield* (yield* NetworkRequest.end(page, reported)))._tag, "Finished")
           // The page's context has neither option, so both reads give the same refusal once the request is accepted.
           assert.deepStrictEqual(
             summary(yield* Effect.exit(NetworkRequest.timing(page, paused))),
@@ -5501,9 +4800,7 @@ describe("Chromium route requests in native reads", () => {
             ] as const
           ) {
             assert.deepStrictEqual(
-              summary(
-                yield* Effect.exit(read as Effect.Effect<unknown, NetworkRequest.RequestError>)
-              ),
+              summary(yield* Effect.exit(read as Effect.Effect<unknown, NetworkRequest.RequestError>)),
               { reason: "RequestUnavailable", why: "notRetained" },
               name
             )
@@ -5556,35 +4853,23 @@ for (const mode of ["live", "absent", "ended", "effect-disabled", "browser-disab
     const test = withProtocolScheduler((drain) =>
       Effect.gen(function*() {
         // The worker inherits connection-time services, including a setup span which may end before an event.
-        const h = yield* mode === "absent" || mode === "live" || mode === "browser-disabled"
+        const h = yield* (mode === "absent" || mode === "live" || mode === "browser-disabled"
           ? sentHeaders()
-          : (mode === "effect-disabled"
-            ? sentHeaders().pipe(Effect.withTracerEnabled(false))
-            : sentHeaders()).pipe(Effect.withSpan("connecting"))
+          : (mode === "effect-disabled" ? sentHeaders().pipe(Effect.withTracerEnabled(false)) : sentHeaders()).pipe(
+            Effect.withSpan("connecting")
+          ))
         const page = yield* h.page.control
         const event = replacementEvent()
-        yield* h.browser.receive({
-          ...event,
-          params: { frame: { ...event.params.frame, url: "nope" } }
-        })
+        yield* h.browser.receive({ ...event, params: { frame: { ...event.params.frame, url: "nope" } } })
         yield* drain
         yield* page.activate
         assert.strictEqual(h.commands.at(-1)?.method, "Page.bringToFront")
-        assert.strictEqual(
-          h.facts.findLast((fact) => fact._tag === "DocumentCommitted")?.url,
-          "about:blank"
-        )
-        const malformedWarnings = warnings.filter(
-          (entry) => entry["browser.url.reported"] === "REDACTED"
-        )
+        assert.strictEqual(h.facts.findLast((fact) => fact._tag === "DocumentCommitted")?.url, "about:blank")
+        const malformedWarnings = warnings.filter((entry) => entry["browser.url.reported"] === "REDACTED")
         assert.strictEqual(malformedWarnings.length, 2)
-        for (const warning of malformedWarnings) {
-          assert.strictEqual(warning["test.ingestion"], "captured")
-        }
+        for (const warning of malformedWarnings) assert.strictEqual(warning["test.ingestion"], "captured")
         assert.deepStrictEqual(late, [])
-        const diagnostics = spans.filter(
-          (span) => span.name === "diagnostic:browser.url.malformed"
-        )
+        const diagnostics = spans.filter((span) => span.name === "diagnostic:browser.url.malformed")
         assert.strictEqual(diagnostics.length, enabled ? 2 : 0)
         for (const span of diagnostics) {
           assert.strictEqual(span.status._tag, "Ended")
@@ -5599,23 +4884,18 @@ for (const mode of ["live", "absent", "ended", "effect-disabled", "browser-disab
         }
       })
     )
-    let program = mode === "live" || mode === "browser-disabled"
-      ? test.pipe(Effect.withSpan("connecting"))
-      : test
+    let program = mode === "live" || mode === "browser-disabled" ? test.pipe(Effect.withSpan("connecting")) : test
     if (mode === "browser-disabled") {
       program = program.pipe(
-        Effect.provideService(
-          Browser.TracerDisabledWhen,
-          (operation) => operation.name === "browser.url.malformed"
-        )
+        Effect.provideService(Browser.TracerDisabledWhen, (operation) => operation.name === "browser.url.malformed")
       )
     }
     return program.pipe(
       Effect.withTracer(tracer),
-      Effect.provideService(Browser.SpanNameGenerator, (operation) =>
-        operation.name === "browser.url.malformed"
-          ? `diagnostic:${operation.name}`
-          : operation.name),
+      Effect.provideService(
+        Browser.SpanNameGenerator,
+        (operation) => operation.name === "browser.url.malformed" ? `diagnostic:${operation.name}` : operation.name
+      ),
       Effect.annotateLogs({ "test.ingestion": "captured" }),
       Effect.provideService(Logger.CurrentLoggers, new Set([logger])),
       onTestClock
@@ -5641,10 +4921,7 @@ describe("Chromium pauses for removed frames", () => {
       const networkId = "3327668.4"
       const requestHeaders = { Accept: "*/*", Referer: `${origin}/leaving` }
       const control = yield* page.control
-      yield* send({
-        method: "Page.frameAttached",
-        params: { frameId, parentFrameId: mainFrame }
-      } as never)
+      yield* send({ method: "Page.frameAttached", params: { frameId, parentFrameId: mainFrame } } as never)
       yield* barrier
       const iframe = (yield* control.frames).children[0]
       assert.isDefined(iframe)
@@ -5704,10 +4981,7 @@ describe("Chromium pauses for removed frames", () => {
       yield* send({ method: "Page.frameDetached", params: { frameId, reason: "remove" } } as never)
       yield* barrier
       assert.lengthOf((yield* control.frames).children, 0)
-      assert.deepStrictEqual(
-        NetworkRequest.frame(yield* Deferred.await(first)),
-        Option.some(iframe.id)
-      )
+      assert.deepStrictEqual(NetworkRequest.frame(yield* Deferred.await(first)), Option.some(iframe.id))
       yield* Queue.take(obligationsEnded)
       yield* send({
         method: "Fetch.requestPaused",
@@ -5740,9 +5014,7 @@ describe("Chromium capture document replacement", () => {
         yield* h.browser.receive(replacementEvent())
         yield* h.barrier
         let reset = yield* Queue.take(h.preparation)
-        while (reset.method !== "Emulation.setDefaultBackgroundColorOverride") {
-          reset = yield* Queue.take(h.preparation)
-        }
+        while (reset.method !== "Emulation.setDefaultBackgroundColorOverride") reset = yield* Queue.take(h.preparation)
         yield* drain
         assert.isUndefined(pending.pollUnsafe(), "invalidation returns after the background reset")
         yield* h.browser.receive({ id: reset.id, sessionId: reset.sessionId, result: {} })
@@ -5765,11 +5037,7 @@ describe("Chromium capture document replacement", () => {
         yield* h.barrier
         const next = yield* Effect.forkScoped(page.screenshot({ caret: "initial" }))
         yield* drain
-        assert.strictEqual(
-          yield* Queue.size(h.captures),
-          1,
-          "replacement capture must not wait for the old document"
-        )
+        assert.strictEqual(yield* Queue.size(h.captures), 1, "replacement capture must not wait for the old document")
         yield* replyCapture(h.browser, yield* Queue.take(h.captures))
         assert.deepStrictEqual(Array.from(yield* Fiber.join(next)), [0])
       })
@@ -5780,19 +5048,12 @@ describe("Chromium capture document replacement", () => {
       Effect.gen(function*() {
         const h = yield* sentHeaders()
         const page = yield* h.page.control
-        const pending = yield* Effect.forkScoped(
-          page.screenshot({ caret: "initial", omitBackground: true })
-        )
+        const pending = yield* Effect.forkScoped(page.screenshot({ caret: "initial", omitBackground: true }))
         yield* replyCapture(h.browser, yield* Queue.take(h.captures))
         let reset = yield* Queue.take(h.preparation)
-        while (reset.method !== "Emulation.setDefaultBackgroundColorOverride") {
-          reset = yield* Queue.take(h.preparation)
-        }
+        while (reset.method !== "Emulation.setDefaultBackgroundColorOverride") reset = yield* Queue.take(h.preparation)
         yield* drain
-        assert.isUndefined(
-          pending.pollUnsafe(),
-          "the screenshot returns after its background reset"
-        )
+        assert.isUndefined(pending.pollUnsafe(), "the screenshot returns after its background reset")
         yield* h.browser.receive({ id: reset.id, sessionId: reset.sessionId, result: {} })
         assert.deepStrictEqual(Array.from(yield* Fiber.join(pending)), [0])
       })
@@ -5808,11 +5069,7 @@ describe("Chromium capture document replacement", () => {
         yield* Fiber.interrupt(first)
         const second = yield* Effect.forkScoped(page.screenshot({ caret: "initial" }))
         yield* drain
-        assert.strictEqual(
-          yield* Queue.size(h.captures),
-          0,
-          "the first native command has not replied"
-        )
+        assert.strictEqual(yield* Queue.size(h.captures), 0, "the first native command has not replied")
         yield* replyCapture(h.browser, command)
         yield* replyCapture(h.browser, yield* Queue.take(h.captures))
         assert.deepStrictEqual(Array.from(yield* Fiber.join(second)), [0])
@@ -5845,34 +5102,29 @@ describe("Chromium capture document replacement", () => {
         const h = yield* sentHeaders(preparation === "layout")
         const reader = yield* h.page.control
         const pending = yield* Effect.forkScoped(
-          reader
-            .screenshot(
-              preparation === "layout"
-                ? { caret: "initial", area: "fullPage" }
-                : preparation === "element"
-                ? { caret: "initial", area: { element: reader.locator("main") } }
-                : { caret: "initial" }
-            )
-            .pipe(Effect.flip)
+          reader.screenshot(
+            preparation === "layout"
+              ? { caret: "initial", area: "fullPage" }
+              : preparation === "element"
+              ? { caret: "initial", area: { element: reader.locator("main") } }
+              : { caret: "initial" }
+          ).pipe(Effect.flip)
         )
         yield* Queue.take(preparation !== "native" ? h.preparation : h.captures)
         yield* h.browser.receive(replacementEvent())
         yield* h.barrier
         yield* TestClock.adjust("0 millis")
-        assert.isDefined(
-          pending.pollUnsafe(),
-          "capture must fail on commit without advancing its deadline"
-        )
+        assert.isDefined(pending.pollUnsafe(), "capture must fail on commit without advancing its deadline")
         const error = yield* Fiber.join(pending)
         assert.strictEqual(error._tag, "PageError")
         if (error._tag === "PageError") {
           assert.strictEqual(error.reason._tag, "CaptureInvalidated")
           if (error.reason._tag === "CaptureInvalidated") {
             const documents = h.facts.filter((fact) => fact._tag === "DocumentCommitted")
-            assert.deepStrictEqual(
-              [error.reason.document, error.reason.replacement],
-              [documents.at(-2)?.document, documents.at(-1)?.document]
-            )
+            assert.deepStrictEqual([error.reason.document, error.reason.replacement], [
+              documents.at(-2)?.document,
+              documents.at(-1)?.document
+            ])
           }
         }
         if (preparation !== "native") assert.strictEqual(yield* Queue.size(h.captures), 0)
@@ -5892,51 +5144,42 @@ describe("Chromium capture document replacement", () => {
     }).pipe(onTestClock))
 
   for (const errorReply of [false, true]) {
-    it.effect(
-      `keeps an earlier native ${errorReply ? "error" : "success"} receipt while background cleanup is pending`,
-      () =>
-        Effect.gen(function*() {
-          const h = yield* sentHeaders()
-          const page = yield* h.page.control
-          const pending = yield* Effect.forkScoped(
-            Effect.exit(page.screenshot({ caret: "initial", omitBackground: true }))
-          )
-          const command = yield* Queue.take(h.captures)
-          yield* h.browser.receive({
-            id: command.id,
-            sessionId: command.sessionId,
-            ...(errorReply
-              ? { error: { code: -32000, message: "capture failed" } }
-              : { result: { data: "AA==" } })
-          })
-          const cleanup = yield* Queue.take(h.preparation)
-          yield* h.browser.receive(replacementEvent())
-          yield* h.barrier
-          yield* h.browser.receive({ id: cleanup.id, sessionId: cleanup.sessionId, result: {} })
-          const exit = yield* Fiber.join(pending)
-          if (errorReply) {
-            assert(Exit.isFailure(exit))
-            const error = Exit.findErrorOption(exit)
-            assert(Option.isSome(error))
-            assert.strictEqual(error.value._tag, "PageError")
-            if (error.value._tag === "PageError") {
-              assert.strictEqual(error.value.reason._tag, "BackendFailure")
-            }
-          } else {
-            assert(Exit.isSuccess(exit))
-            assert.deepStrictEqual(Array.from(exit.value), [0])
-          }
-        }).pipe(onTestClock)
-    )
+    it.effect(`keeps an earlier native ${errorReply ? "error" : "success"} receipt while background cleanup is pending`, () =>
+      Effect.gen(function*() {
+        const h = yield* sentHeaders()
+        const page = yield* h.page.control
+        const pending = yield* Effect.forkScoped(
+          Effect.exit(page.screenshot({ caret: "initial", omitBackground: true }))
+        )
+        const command = yield* Queue.take(h.captures)
+        yield* h.browser.receive({
+          id: command.id,
+          sessionId: command.sessionId,
+          ...(errorReply ? { error: { code: -32000, message: "capture failed" } } : { result: { data: "AA==" } })
+        })
+        const cleanup = yield* Queue.take(h.preparation)
+        yield* h.browser.receive(replacementEvent())
+        yield* h.barrier
+        yield* h.browser.receive({ id: cleanup.id, sessionId: cleanup.sessionId, result: {} })
+        const exit = yield* Fiber.join(pending)
+        if (errorReply) {
+          assert(Exit.isFailure(exit))
+          const error = Exit.findErrorOption(exit)
+          assert(Option.isSome(error))
+          assert.strictEqual(error.value._tag, "PageError")
+          if (error.value._tag === "PageError") assert.strictEqual(error.value.reason._tag, "BackendFailure")
+        } else {
+          assert(Exit.isSuccess(exit))
+          assert.deepStrictEqual(Array.from(exit.value), [0])
+        }
+      }).pipe(onTestClock))
   }
 
   it.effect("keeps a native error reply received before replacement terminal", () =>
     Effect.gen(function*() {
       const h = yield* sentHeaders()
       const page = yield* h.page.control
-      const pending = yield* Effect.forkScoped(
-        page.screenshot({ caret: "initial" }).pipe(Effect.flip)
-      )
+      const pending = yield* Effect.forkScoped(page.screenshot({ caret: "initial" }).pipe(Effect.flip))
       const command = yield* Queue.take(h.captures)
       yield* h.browser.receive({
         id: command.id,
@@ -5954,9 +5197,7 @@ describe("Chromium capture document replacement", () => {
     Effect.gen(function*() {
       const h = yield* sentHeaders()
       const page = yield* h.page.control
-      const pending = yield* Effect.forkScoped(
-        page.screenshot({ caret: "initial" }).pipe(Effect.flip)
-      )
+      const pending = yield* Effect.forkScoped(page.screenshot({ caret: "initial" }).pipe(Effect.flip))
       const command = yield* Queue.take(h.captures)
       yield* h.browser.receive(replacementEvent())
       yield* h.browser.receive({
@@ -5974,9 +5215,7 @@ describe("Chromium capture document replacement", () => {
     Effect.gen(function*() {
       const h = yield* sentHeaders()
       const page = yield* h.page.control
-      const pending = yield* Effect.forkScoped(
-        page.screenshot({ caret: "initial" }).pipe(Effect.flip)
-      )
+      const pending = yield* Effect.forkScoped(page.screenshot({ caret: "initial" }).pipe(Effect.flip))
       yield* Queue.take(h.captures)
       yield* h.browser.receive({ method: "Inspector.targetCrashed", sessionId: "S1", params: {} })
       const error = yield* Fiber.join(pending)
@@ -5988,9 +5227,7 @@ describe("Chromium capture document replacement", () => {
     Effect.gen(function*() {
       const h = yield* sentHeaders()
       const page = yield* h.page.control
-      const pending = yield* Effect.forkScoped(
-        page.screenshot({ caret: "initial" }).pipe(Effect.flip)
-      )
+      const pending = yield* Effect.forkScoped(page.screenshot({ caret: "initial" }).pipe(Effect.flip))
       const command = yield* Queue.take(h.captures)
       yield* h.browser.receive(replacementEvent())
       yield* replyCapture(h.browser, command)
@@ -6004,13 +5241,7 @@ describe("Chromium capture document replacement", () => {
       assert.deepStrictEqual(Array.from(yield* Fiber.join(next)), [0])
     }).pipe(onTestClock))
 
-  for (
-    const method of [
-      "Page.navigatedWithinDocument",
-      "Page.frameStartedLoading",
-      "Page.frameStoppedLoading"
-    ]
-  ) {
+  for (const method of ["Page.navigatedWithinDocument", "Page.frameStartedLoading", "Page.frameStoppedLoading"]) {
     it.effect(`does not invalidate for ${method}`, () =>
       Effect.gen(function*() {
         const h = yield* sentHeaders()
@@ -6054,40 +5285,30 @@ describe("Chromium capture document replacement", () => {
     Effect.gen(function*() {
       const h = yield* sentHeaders()
       const page = yield* h.page.control
-      const pending = yield* Effect.forkScoped(
-        page.screenshot({ caret: "initial" }).pipe(Effect.flip)
-      )
+      const pending = yield* Effect.forkScoped(page.screenshot({ caret: "initial" }).pipe(Effect.flip))
       yield* Queue.take(h.captures)
       const event = replacementEvent()
-      yield* h.browser.receive({
-        ...event,
-        params: { frame: { ...event.params.frame, url: "about:blank" } }
-      })
+      yield* h.browser.receive({ ...event, params: { frame: { ...event.params.frame, url: "about:blank" } } })
       yield* h.barrier
       const error = yield* Fiber.join(pending)
       assert.strictEqual(error._tag, "PageError")
       if (error._tag === "PageError") assert.strictEqual(error.reason._tag, "CaptureInvalidated")
     }).pipe(onTestClock))
 
-  it.effect(
-    "reports the page gone, not document invalidation, when the session ends under the capture",
-    () =>
-      Effect.gen(function*() {
-        const h = yield* sentHeaders()
-        const page = yield* h.page.control
-        const pending = yield* Effect.forkScoped(
-          page.screenshot({ caret: "initial" }).pipe(Effect.flip)
-        )
-        yield* Queue.take(h.captures)
-        yield* h.browser.receive({
-          method: "Target.detachedFromTarget",
-          params: { sessionId: "S1", targetId: "76F3487A52CF4F79FE4AD28961E44D32" }
-        })
-        const error = yield* Fiber.join(pending)
-        assert.strictEqual(error._tag, "TargetGone")
-        if (error._tag === "TargetGone") assert.strictEqual(error.reason._tag, "PageClosed")
-      }).pipe(onTestClock)
-  )
+  it.effect("reports the page gone, not document invalidation, when the session ends under the capture", () =>
+    Effect.gen(function*() {
+      const h = yield* sentHeaders()
+      const page = yield* h.page.control
+      const pending = yield* Effect.forkScoped(page.screenshot({ caret: "initial" }).pipe(Effect.flip))
+      yield* Queue.take(h.captures)
+      yield* h.browser.receive({
+        method: "Target.detachedFromTarget",
+        params: { sessionId: "S1", targetId: "76F3487A52CF4F79FE4AD28961E44D32" }
+      })
+      const error = yield* Fiber.join(pending)
+      assert.strictEqual(error._tag, "TargetGone")
+      if (error._tag === "TargetGone") assert.strictEqual(error.reason._tag, "PageClosed")
+    }).pipe(onTestClock))
 
   it.effect("retains an already expired deadline across later replacement", () =>
     Effect.gen(function*() {
@@ -6110,22 +5331,13 @@ describe("Chromium capture document replacement", () => {
 
 describe("Chromium empty screenshot errors", () => {
   for (
-    const variant of [
-      "empty",
-      "otherCode",
-      "otherMessage",
-      "metrics",
-      "replacementBefore",
-      "replacementAfter"
-    ] as const
+    const variant of ["empty", "otherCode", "otherMessage", "metrics", "replacementBefore", "replacementAfter"] as const
   ) {
     it.effect(`preserves native cause and ordering for ${variant}`, () =>
       Effect.gen(function*() {
         const h = yield* sentHeaders(variant === "metrics")
         const page = yield* h.page.control
-        const pending = yield* Effect.forkScoped(
-          page.screenshot({ caret: "initial" }).pipe(Effect.flip)
-        )
+        const pending = yield* Effect.forkScoped(page.screenshot({ caret: "initial" }).pipe(Effect.flip))
         const command = yield* Queue.take(variant === "metrics" ? h.preparation : h.captures)
         const code = variant === "otherCode" ? -32001 : -32000
         const description = variant === "otherMessage" ? "capture failed" : "Unable to capture screenshot"
@@ -6171,9 +5383,7 @@ describe("Chromium empty screenshot errors", () => {
   }
 })
 
-const replyScreenshotGeometry = Effect.fnUntraced(function*(
-  h: Effect.Success<ReturnType<typeof sentHeaders>>
-) {
+const replyScreenshotGeometry = Effect.fnUntraced(function*(h: Effect.Success<ReturnType<typeof sentHeaders>>) {
   const world = yield* Queue.take(h.preparation)
   assert.strictEqual(world.method, "Page.createIsolatedWorld")
   assert.strictEqual(world.params?.frameId, "76F3487A52CF4F79FE4AD28961E44D32")
@@ -6192,11 +5402,7 @@ const replyScreenshotGeometry = Effect.fnUntraced(function*(
       }
     }
   })
-  yield* h.browser.receive({
-    id: world.id,
-    sessionId: world.sessionId,
-    result: { executionContextId: 7 }
-  })
+  yield* h.browser.receive({ id: world.id, sessionId: world.sessionId, result: { executionContextId: 7 } })
   const read = yield* Queue.take(h.preparation)
   assert.strictEqual(read.method, "Runtime.callFunctionOn")
   yield* h.browser.receive({
@@ -6206,10 +5412,7 @@ const replyScreenshotGeometry = Effect.fnUntraced(function*(
       result: {
         type: "object",
         subtype: "array",
-        deepSerializedValue: {
-          type: "array",
-          value: [2, 800, 600].map((value) => ({ type: "number", value }))
-        }
+        deepSerializedValue: { type: "array", value: [2, 800, 600].map((value) => ({ type: "number", value })) }
       }
     }
   })
@@ -6221,27 +5424,19 @@ describe("Chromium screenshot viewport containment", () => {
       const h = yield* sentHeaders()
       const ready = h.facts.find((fact) => fact._tag === "PageReady")!
       assert(ready._tag === "PageReady")
-      const pending = yield* Effect.forkScoped(
-        h.connection.screenshot(ready.page, {
-          format: "png",
-          quality: Option.none(),
-          fullPage: false,
-          scale: "css",
-          omitBackground: false,
-          clipScale: 3,
-          clip: Option.some({ x: 10, y: 20, width: 40, height: 30 })
-        })
-      )
+      const pending = yield* Effect.forkScoped(h.connection.screenshot(ready.page, {
+        format: "png",
+        quality: Option.none(),
+        fullPage: false,
+        scale: "css",
+        omitBackground: false,
+        clipScale: 3,
+        clip: Option.some({ x: 10, y: 20, width: 40, height: 30 })
+      }))
       yield* replyScreenshotGeometry(h)
       const capture = yield* Queue.take(h.captures)
       // The peer reports devicePixelRatio 2: three output pixels per CSS pixel means native scale 1.5.
-      assert.deepStrictEqual(capture.params?.clip, {
-        x: 10,
-        y: 20,
-        width: 40,
-        height: 30,
-        scale: 1.5
-      })
+      assert.deepStrictEqual(capture.params?.clip, { x: 10, y: 20, width: 40, height: 30, scale: 1.5 })
       yield* replyCapture(h.browser, capture)
       yield* Fiber.join(pending)
     }).pipe(onTestClock))
@@ -6261,17 +5456,15 @@ describe("Chromium screenshot viewport containment", () => {
         const h = yield* sentHeaders()
         const ready = h.facts.find((fact) => fact._tag === "PageReady")!
         assert(ready._tag === "PageReady")
-        const pending = yield* Effect.forkScoped(
-          h.connection.screenshot(ready.page, {
-            format: "png",
-            quality: Option.none(),
-            fullPage: false,
-            scale: "device",
-            omitBackground: false,
-            clipScale: 1,
-            clip: Option.some(clip)
-          })
-        )
+        const pending = yield* Effect.forkScoped(h.connection.screenshot(ready.page, {
+          format: "png",
+          quality: Option.none(),
+          fullPage: false,
+          scale: "device",
+          omitBackground: false,
+          clipScale: 1,
+          clip: Option.some(clip)
+        }))
         yield* replyScreenshotGeometry(h)
         const capture = yield* Queue.take(h.captures)
         assert.strictEqual(capture.params?.captureBeyondViewport, beyond)
@@ -6282,20 +5475,8 @@ describe("Chromium screenshot viewport containment", () => {
 
   for (
     const [name, fullPage, scale, clip, beyond] of [
-      [
-        "generated full-page clip",
-        true,
-        "device",
-        { x: 0, y: 0, width: 900, height: 1800, scale: 1 },
-        true
-      ],
-      [
-        "generated CSS-scale viewport clip",
-        false,
-        "css",
-        { x: 10, y: 20, width: 800, height: 600, scale: 0.5 },
-        false
-      ]
+      ["generated full-page clip", true, "device", { x: 0, y: 0, width: 900, height: 1800, scale: 1 }, true],
+      ["generated CSS-scale viewport clip", false, "css", { x: 10, y: 20, width: 800, height: 600, scale: 0.5 }, false]
     ] as const
   ) {
     it.effect(name, () =>
@@ -6303,17 +5484,15 @@ describe("Chromium screenshot viewport containment", () => {
         const h = yield* sentHeaders()
         const ready = h.facts.find((fact) => fact._tag === "PageReady")!
         assert(ready._tag === "PageReady")
-        const pending = yield* Effect.forkScoped(
-          h.connection.screenshot(ready.page, {
-            format: "png",
-            quality: Option.none(),
-            fullPage,
-            scale,
-            omitBackground: false,
-            clipScale: 1,
-            clip: Option.none()
-          })
-        )
+        const pending = yield* Effect.forkScoped(h.connection.screenshot(ready.page, {
+          format: "png",
+          quality: Option.none(),
+          fullPage,
+          scale,
+          omitBackground: false,
+          clipScale: 1,
+          clip: Option.none()
+        }))
         if (scale === "css") yield* replyScreenshotGeometry(h)
         const capture = yield* Queue.take(h.captures)
         assert.deepStrictEqual(capture.params?.clip, clip)
@@ -6328,31 +5507,25 @@ describe("Chromium screenshot viewport containment", () => {
       const h = yield* sentHeaders()
       const ready = h.facts.find((fact) => fact._tag === "PageReady")!
       assert(ready._tag === "PageReady")
-      const pending = yield* Effect.forkScoped(
-        h.connection.screenshot(ready.page, {
-          format: "jpeg",
-          quality: Option.some(90),
-          fullPage: false,
-          scale: "device",
-          omitBackground: true,
-          clipScale: 1,
-          clip: Option.none()
-        })
-      )
+      const pending = yield* Effect.forkScoped(h.connection.screenshot(ready.page, {
+        format: "jpeg",
+        quality: Option.some(90),
+        fullPage: false,
+        scale: "device",
+        omitBackground: true,
+        clipScale: 1,
+        clip: Option.none()
+      }))
       const capture = yield* Queue.take(h.captures)
       assert.strictEqual(capture.params?.format, "jpeg")
       assert.deepStrictEqual(
-        h.commands.filter(
-          (command) => command.method === "Emulation.setDefaultBackgroundColorOverride"
-        ),
+        h.commands.filter((command) => command.method === "Emulation.setDefaultBackgroundColorOverride"),
         []
       )
       yield* replyCapture(h.browser, capture)
       assert.deepStrictEqual(Array.from(yield* Fiber.join(pending)), [0])
       assert.deepStrictEqual(
-        h.commands.filter(
-          (command) => command.method === "Emulation.setDefaultBackgroundColorOverride"
-        ),
+        h.commands.filter((command) => command.method === "Emulation.setDefaultBackgroundColorOverride"),
         []
       )
     }).pipe(onTestClock))
@@ -6368,28 +5541,24 @@ describe("Chromium screenshot viewport containment", () => {
         const h = yield* sentHeaders()
         const ready = h.facts.find((fact) => fact._tag === "PageReady")!
         assert(ready._tag === "PageReady")
-        const pending = yield* Effect.forkScoped(
-          h.connection.screenshot(ready.page, {
-            format,
-            quality,
-            fullPage: false,
-            scale: "device",
-            omitBackground: true,
-            clipScale: 1,
-            clip: Option.none()
-          })
-        )
+        const pending = yield* Effect.forkScoped(h.connection.screenshot(ready.page, {
+          format,
+          quality,
+          fullPage: false,
+          scale: "device",
+          omitBackground: true,
+          clipScale: 1,
+          clip: Option.none()
+        }))
         const capture = yield* Queue.take(h.captures)
         assert.strictEqual(capture.params?.format, format)
         yield* replyCapture(h.browser, capture)
         let reset = yield* Queue.take(h.preparation)
-        while (reset.method !== "Emulation.setDefaultBackgroundColorOverride") {
-          reset = yield* Queue.take(h.preparation)
-        }
+        while (reset.method !== "Emulation.setDefaultBackgroundColorOverride") reset = yield* Queue.take(h.preparation)
         yield* h.browser.receive({ id: reset.id, sessionId: reset.sessionId, result: {} })
         assert.deepStrictEqual(Array.from(yield* Fiber.join(pending)), [0])
-        const overrides = h.commands.filter(
-          (command) => command.method === "Emulation.setDefaultBackgroundColorOverride"
+        const overrides = h.commands.filter((command) =>
+          command.method === "Emulation.setDefaultBackgroundColorOverride"
         )
         assert.deepStrictEqual(
           overrides.map((command) => command.params),
@@ -6404,9 +5573,7 @@ describe("Chromium screenshot renderer readiness", () => {
     Effect.gen(function*() {
       const h = yield* sentHeaders(true)
       const page = yield* h.page.control
-      const pending = yield* Effect.forkScoped(
-        page.screenshot({ caret: "initial" }).pipe(Effect.flip)
-      )
+      const pending = yield* Effect.forkScoped(page.screenshot({ caret: "initial" }).pipe(Effect.flip))
       const readiness = yield* Queue.take(h.preparation)
       yield* h.browser.receive(replacementEvent())
       yield* h.browser.receive({
@@ -6420,37 +5587,25 @@ describe("Chromium screenshot renderer readiness", () => {
     }).pipe(onTestClock))
 
   for (const replace of [false, true]) {
-    it.effect(
-      `handles a malformed metrics reply ${replace ? "after replacement" : "without replacement"}`,
-      () =>
-        Effect.gen(function*() {
-          const h = yield* sentHeaders(true)
-          const page = yield* h.page.control
-          const pending = yield* Effect.forkScoped(
-            page.screenshot({ caret: "initial" }).pipe(Effect.flip)
-          )
-          const readiness = yield* Queue.take(h.preparation)
-          if (replace) yield* h.browser.receive(replacementEvent())
-          yield* h.browser.receive({
-            id: readiness.id,
-            sessionId: readiness.sessionId,
-            result: {}
-          })
-          const error = yield* Fiber.join(pending)
-          assert.strictEqual(error._tag, "PageError")
-          if (error._tag === "PageError") {
-            assert.strictEqual(
-              error.reason._tag,
-              replace ? "CaptureInvalidated" : "BackendFailure"
-            )
-            if (error.reason._tag === "BackendFailure") {
-              assert.strictEqual(error.reason.kind, "IncompatibleResponse")
-              assert.strictEqual(error.reason.method, "Page.getLayoutMetrics")
-            }
+    it.effect(`handles a malformed metrics reply ${replace ? "after replacement" : "without replacement"}`, () =>
+      Effect.gen(function*() {
+        const h = yield* sentHeaders(true)
+        const page = yield* h.page.control
+        const pending = yield* Effect.forkScoped(page.screenshot({ caret: "initial" }).pipe(Effect.flip))
+        const readiness = yield* Queue.take(h.preparation)
+        if (replace) yield* h.browser.receive(replacementEvent())
+        yield* h.browser.receive({ id: readiness.id, sessionId: readiness.sessionId, result: {} })
+        const error = yield* Fiber.join(pending)
+        assert.strictEqual(error._tag, "PageError")
+        if (error._tag === "PageError") {
+          assert.strictEqual(error.reason._tag, replace ? "CaptureInvalidated" : "BackendFailure")
+          if (error.reason._tag === "BackendFailure") {
+            assert.strictEqual(error.reason.kind, "IncompatibleResponse")
+            assert.strictEqual(error.reason.method, "Page.getLayoutMetrics")
           }
-          assert.strictEqual(yield* Queue.size(h.captures), 0)
-        }).pipe(onTestClock)
-    )
+        }
+        assert.strictEqual(yield* Queue.size(h.captures), 0)
+      }).pipe(onTestClock))
   }
 
   for (const sizing of ["viewport", "fullPage", "css", "fullPageCss"] as const) {
@@ -6458,37 +5613,24 @@ describe("Chromium screenshot renderer readiness", () => {
       Effect.gen(function*() {
         const h = yield* sentHeaders(true)
         const page = yield* h.page.control
-        const pending = yield* Effect.forkScoped(
-          page.screenshot({
-            caret: "initial",
-            ...(sizing === "fullPage" || sizing === "fullPageCss"
-              ? { area: "fullPage" as const }
-              : {}),
-            scale: sizing === "css" || sizing === "fullPageCss" ? "css" : "device"
-          })
-        )
+        const pending = yield* Effect.forkScoped(page.screenshot({
+          caret: "initial",
+          ...(sizing === "fullPage" || sizing === "fullPageCss" ? { area: "fullPage" as const } : {}),
+          scale: sizing === "css" || sizing === "fullPageCss" ? "css" : "device"
+        }))
         const first = yield* Queue.take(h.screenshotWork)
-        assert.strictEqual(
-          first.method,
-          "Page.getLayoutMetrics",
-          "renderer metrics must precede capture"
-        )
+        assert.strictEqual(first.method, "Page.getLayoutMetrics", "renderer metrics must precede capture")
         assert.strictEqual(yield* Queue.size(h.captures), 0)
         const readiness = yield* Queue.take(h.preparation)
         assert.strictEqual(readiness.method, "Page.getLayoutMetrics")
         yield* replyMetrics(h.browser, readiness)
         if (sizing === "css" || sizing === "fullPageCss") yield* replyScreenshotGeometry(h)
         const capture = yield* Queue.take(h.captures)
-        const clip = sizing === "viewport"
-          ? undefined
-          : sizing === "css"
+        const clip = sizing === "viewport" ? undefined : sizing === "css"
           ? { x: 10, y: 20, width: 800, height: 600, scale: 0.5 }
           : { x: 0, y: 0, width: 900, height: 1800, scale: sizing === "fullPageCss" ? 0.5 : 1 }
         assert.deepStrictEqual(capture.params?.clip, clip)
-        assert.strictEqual(
-          h.commands.filter((c) => c.method === "Page.getLayoutMetrics").length,
-          1
-        )
+        assert.strictEqual(h.commands.filter((c) => c.method === "Page.getLayoutMetrics").length, 1)
         yield* replyCapture(h.browser, capture)
         assert.deepStrictEqual(Array.from(yield* Fiber.join(pending)), [0])
       }).pipe(onTestClock))
@@ -6503,11 +5645,7 @@ describe("Chromium screenshot renderer readiness", () => {
           Effect.exit(page.screenshot({ caret: "initial" }).pipe(Deadline.within("1 second")))
         )
         const first = yield* Queue.take(h.screenshotWork)
-        assert.strictEqual(
-          first.method,
-          "Page.getLayoutMetrics",
-          "viewport capture must await renderer readiness"
-        )
+        assert.strictEqual(first.method, "Page.getLayoutMetrics", "viewport capture must await renderer readiness")
         const readiness = yield* Queue.take(h.preparation)
         if (terminal === "timeout") yield* TestClock.adjust("1 second")
         if (terminal === "interrupt") yield* Fiber.interrupt(pending)
@@ -6561,11 +5699,7 @@ describe("Chromium screenshot renderer readiness", () => {
         yield* replyMetrics(h.browser, readiness)
         yield* h.browser.delivered
         yield* TestClock.adjust("0 millis")
-        assert.strictEqual(
-          yield* Queue.size(h.captures),
-          0,
-          "late readiness must never resume capture"
-        )
+        assert.strictEqual(yield* Queue.size(h.captures), 0, "late readiness must never resume capture")
       }).pipe(onTestClock))
   }
 })
@@ -6597,15 +5731,13 @@ describe("Chromium video writer lifetime", () => {
   it.effect("refuses invalid video options before starting a screencast or writer", () =>
     Effect.gen(function*() {
       let writes = 0
-      const h = yield* sentHeaders().pipe(
-        Effect.provideService(VideoWriter.VideoWriter, {
-          write: (_frames, target) =>
-            Effect.sync(() => {
-              writes++
-              return target.path
-            })
-        })
-      )
+      const h = yield* sentHeaders().pipe(Effect.provideService(VideoWriter.VideoWriter, {
+        write: (_frames, target) =>
+          Effect.sync(() => {
+            writes++
+            return target.path
+          })
+      }))
       const page = yield* h.page.control
       for (
         const options of [
@@ -6625,35 +5757,24 @@ describe("Chromium video writer lifetime", () => {
   it.effect("does not retain the acquisition protocol deadline in recording work", () =>
     Effect.gen(function*() {
       const deadline = yield* Deferred.make<Option.Option<number>>()
-      const h = yield* sentHeaders().pipe(
-        Effect.provideService(VideoWriter.VideoWriter, {
-          write: Effect.fnUntraced(function*(
-            _frames: Stream.Stream<VideoWriter.Frame>,
-            target: VideoWriter.Destination
-          ) {
-            yield* Deferred.succeed(deadline, yield* ProtocolClient.CommandDeadline)
-            return target.path
-          })
+      const h = yield* sentHeaders().pipe(Effect.provideService(VideoWriter.VideoWriter, {
+        write: Effect.fnUntraced(function*(_frames: Stream.Stream<VideoWriter.Frame>, target: VideoWriter.Destination) {
+          yield* Deferred.succeed(deadline, yield* ProtocolClient.CommandDeadline)
+          return target.path
         })
-      )
-      yield* h.connection.declare(
-        { _tag: "UserContext", context: h.connection.defaultContext },
-        {
-          _tag: "Downloads",
-          behavior: { _tag: "Allow", directory: "/tmp" }
-        }
-      )
+      }))
+      yield* h.connection.declare({ _tag: "UserContext", context: h.connection.defaultContext }, {
+        _tag: "Downloads",
+        behavior: { _tag: "Allow", directory: "/tmp" }
+      })
       const page = yield* h.page.control
-      const video = yield* page
-        .capability(Capability.Video, { size: { width: 800, height: 600 } })
-        .pipe(Deadline.within("1 second"))
+      const video = yield* page.capability(Capability.Video, { size: { width: 800, height: 600 } }).pipe(
+        Deadline.within("1 second")
+      )
       yield* frame(h, 70)
       const recordedDeadline = yield* Deferred.await(deadline)
       yield* video.file
-      assert.isTrue(
-        Option.isNone(recordedDeadline),
-        "recording and preparation outlive the acquisition deadline"
-      )
+      assert.isTrue(Option.isNone(recordedDeadline), "recording and preparation outlive the acquisition deadline")
       assert.strictEqual(h.ackDeadlines.length, 1)
       assert.isTrue(
         h.ackDeadlines.every(Option.isNone),
@@ -6663,57 +5784,41 @@ describe("Chromium video writer lifetime", () => {
 
   it.effect("prepares default-sized video without acquiring a document realm", () =>
     Effect.gen(function*() {
-      const h = yield* sentHeaders(true).pipe(
-        Effect.provideService(VideoWriter.VideoWriter, {
-          write: (_frames, target) => Effect.succeed(target.path)
-        })
-      )
-      yield* h.connection.declare(
-        { _tag: "UserContext", context: h.connection.defaultContext },
-        {
-          _tag: "Downloads",
-          behavior: { _tag: "Allow", directory: "/tmp" }
-        }
-      )
+      const h = yield* sentHeaders(true).pipe(Effect.provideService(VideoWriter.VideoWriter, {
+        write: (_frames, target) => Effect.succeed(target.path)
+      }))
+      yield* h.connection.declare({ _tag: "UserContext", context: h.connection.defaultContext }, {
+        _tag: "Downloads",
+        behavior: { _tag: "Allow", directory: "/tmp" }
+      })
       const page = yield* h.page.control
       yield* page.capability(Capability.Video).pipe(Effect.forkScoped)
       // No realm has been announced. Navigation can replace it while the page session survives.
       const preparation = yield* Queue.take(h.preparation)
       assert.strictEqual(preparation.method, "Page.getLayoutMetrics")
-      assert.notInclude(
-        h.commands.map((command) => command.method),
-        "Page.createIsolatedWorld"
-      )
+      assert.notInclude(h.commands.map((command) => command.method), "Page.createIsolatedWorld")
     }).pipe(onTestClock))
 
   it.effect("keeps idle images until the recording scope closes", () =>
     Effect.gen(function*() {
       const written = yield* Queue.unbounded<VideoWriter.Frame>()
       const destination = yield* Deferred.make<VideoWriter.Destination>()
-      const h = yield* sentHeaders().pipe(
-        Effect.provideService(VideoWriter.VideoWriter, {
-          write: Effect.fnUntraced(function*(
-            frames: Stream.Stream<VideoWriter.Frame>,
-            target: VideoWriter.Destination
-          ) {
-            yield* Deferred.succeed(destination, target)
-            yield* frames.pipe(Stream.runForEach((image) => Queue.offer(written, image)))
-            return target.path
-          })
+      const h = yield* sentHeaders().pipe(Effect.provideService(VideoWriter.VideoWriter, {
+        write: Effect.fnUntraced(function*(frames: Stream.Stream<VideoWriter.Frame>, target: VideoWriter.Destination) {
+          yield* Deferred.succeed(destination, target)
+          yield* frames.pipe(Stream.runForEach((image) => Queue.offer(written, image)))
+          return target.path
         })
-      )
-      yield* h.connection.declare(
-        { _tag: "UserContext", context: h.connection.defaultContext },
-        {
-          _tag: "Downloads",
-          behavior: { _tag: "Allow", directory: "/tmp" }
-        }
-      )
+      }))
+      yield* h.connection.declare({ _tag: "UserContext", context: h.connection.defaultContext }, {
+        _tag: "Downloads",
+        behavior: { _tag: "Allow", directory: "/tmp" }
+      })
       const page = yield* h.page.control
       const scope = yield* Scope.make()
-      const video = yield* page
-        .capability(Capability.Video, { size: { width: 800, height: 600 } })
-        .pipe(Scope.provide(scope))
+      const video = yield* page.capability(Capability.Video, { size: { width: 800, height: 600 } }).pipe(
+        Scope.provide(scope)
+      )
       yield* frame(h, 51, 1000)
       assert.match((yield* Deferred.await(destination)).path, /^\/tmp\/strider-.*\.webm$/)
       const first = yield* Queue.take(written)
@@ -6735,27 +5840,22 @@ describe("Chromium video writer lifetime", () => {
   it.effect("keeps the stop-time tail local after a forward browser clock jump", () =>
     Effect.gen(function*() {
       const written = yield* Queue.unbounded<VideoWriter.Frame>()
-      const h = yield* sentHeaders().pipe(
-        Effect.provideService(VideoWriter.VideoWriter, {
-          write: (frames, target) =>
-            frames.pipe(
-              Stream.runForEach((image) => Queue.offer(written, image)),
-              Effect.as(target.path)
-            )
-        })
-      )
-      yield* h.connection.declare(
-        { _tag: "UserContext", context: h.connection.defaultContext },
-        {
-          _tag: "Downloads",
-          behavior: { _tag: "Allow", directory: "/tmp" }
-        }
-      )
+      const h = yield* sentHeaders().pipe(Effect.provideService(VideoWriter.VideoWriter, {
+        write: (frames, target) =>
+          frames.pipe(
+            Stream.runForEach((image) => Queue.offer(written, image)),
+            Effect.as(target.path)
+          )
+      }))
+      yield* h.connection.declare({ _tag: "UserContext", context: h.connection.defaultContext }, {
+        _tag: "Downloads",
+        behavior: { _tag: "Allow", directory: "/tmp" }
+      })
       const page = yield* h.page.control
       const scope = yield* Scope.make()
-      const video = yield* page
-        .capability(Capability.Video, { size: { width: 800, height: 600 } })
-        .pipe(Scope.provide(scope))
+      const video = yield* page.capability(Capability.Video, { size: { width: 800, height: 600 } }).pipe(
+        Scope.provide(scope)
+      )
       yield* frame(h, 81, 1000)
       assert.strictEqual((yield* Queue.take(written)).at, 0)
       yield* TestClock.adjust("40 millis")
@@ -6764,106 +5864,77 @@ describe("Chromium video writer lifetime", () => {
       yield* TestClock.adjust("60 millis")
       yield* Scope.close(scope, Exit.void)
       const tail = yield* Queue.take(written)
-      assert.strictEqual(
-        tail.at,
-        100e6,
-        "the wall-clock jump must not extend the recording past stop"
-      )
+      assert.strictEqual(tail.at, 100e6, "the wall-clock jump must not extend the recording past stop")
       assert.strictEqual(jumped.at, 40e6)
       yield* video.file
     }).pipe(onTestClock))
 
   for (const epoch of [1000, 4000000000, "local"] as const) {
     for (const missing of [false, true]) {
-      it.effect(
-        `maps browser epoch ${epoch} with ${missing ? "missing timestamp transitions" : "backward source times"}`,
-        () =>
-          Effect.gen(function*() {
-            const written = yield* Queue.unbounded<VideoWriter.Frame>()
-            const h = yield* sentHeaders().pipe(
-              Effect.provideService(VideoWriter.VideoWriter, {
-                write: (frames, target) =>
-                  frames.pipe(
-                    Stream.runForEach((image) => Queue.offer(written, image)),
-                    Effect.as(target.path)
-                  )
-              })
+      it.effect(`maps browser epoch ${epoch} with ${missing ? "missing timestamp transitions" : "backward source times"}`, () =>
+        Effect.gen(function*() {
+          const written = yield* Queue.unbounded<VideoWriter.Frame>()
+          const h = yield* sentHeaders().pipe(Effect.provideService(VideoWriter.VideoWriter, {
+            write: (frames, target) =>
+              frames.pipe(
+                Stream.runForEach((image) => Queue.offer(written, image)),
+                Effect.as(target.path)
+              )
+          }))
+          yield* h.connection.declare({ _tag: "UserContext", context: h.connection.defaultContext }, {
+            _tag: "Downloads",
+            behavior: { _tag: "Allow", directory: "/tmp" }
+          })
+          const page = yield* h.page.control
+          // Reusing the page after a complete stop must establish a new clock mapping.
+          for (const shift of [0, 3600]) {
+            const scope = yield* Scope.make()
+            const video = yield* page.capability(Capability.Video, { size: { width: 800, height: 600 } }).pipe(
+              Scope.provide(scope)
             )
-            yield* h.connection.declare(
-              { _tag: "UserContext", context: h.connection.defaultContext },
-              {
-                _tag: "Downloads",
-                behavior: { _tag: "Allow", directory: "/tmp" }
-              }
-            )
-            const page = yield* h.page.control
-            // Reusing the page after a complete stop must establish a new clock mapping.
-            for (const shift of [0, 3600]) {
-              const scope = yield* Scope.make()
-              const video = yield* page
-                .capability(Capability.Video, { size: { width: 800, height: 600 } })
-                .pipe(Scope.provide(scope))
-              const clock = yield* BrowserClock.CurrentClock
-              const base = typeof epoch === "number"
-                ? epoch + shift
-                : (performance.timeOrigin + clock.now() / 1e6) / 1000
-              const samples = missing
-                ? epoch === "local"
-                  ? ([
-                    [0, base, 0],
-                    [100, undefined, 100],
-                    [110, base + 0.005, 100],
-                    [4100, base + 4, 4000]
-                  ] as const)
-                  : ([
-                    [0, undefined, 0],
-                    [10, base, 10],
-                    [20, base + 0.005, 15],
-                    [30, undefined, 30],
-                    [40, base + 0.02, 30],
-                    [4100, base + 4, 4010]
-                  ] as const)
-                : ([
-                  [0, base, 0],
-                  [10, base + 0.005, 5],
-                  [20, base + 0.003, 5],
-                  [4100, base + 4, 4000]
-                ] as const)
-              let previous = 0
-              for (const [receipt, timestamp, expected] of samples) {
-                yield* TestClock.adjust(receipt - previous)
-                previous = receipt
-                yield* frame(h, receipt + 1, timestamp)
-                assert.closeTo((yield* Queue.take(written)).at, expected * 1e6, 1000)
-              }
-              yield* Scope.close(scope, Exit.void)
-              assert.closeTo((yield* Queue.take(written)).at, 4100e6, 1000)
-              yield* video.file
+            const clock = yield* BrowserClock.CurrentClock
+            const base = typeof epoch === "number"
+              ? epoch + shift
+              : (performance.timeOrigin + clock.now() / 1e6) / 1000
+            const samples = missing
+              ? epoch === "local"
+                ? [[0, base, 0], [100, undefined, 100], [110, base + 0.005, 100], [4100, base + 4, 4000]] as const
+                : [
+                  [0, undefined, 0],
+                  [10, base, 10],
+                  [20, base + 0.005, 15],
+                  [30, undefined, 30],
+                  [40, base + 0.020, 30],
+                  [4100, base + 4, 4010]
+                ] as const
+              : [[0, base, 0], [10, base + 0.005, 5], [20, base + 0.003, 5], [4100, base + 4, 4000]] as const
+            let previous = 0
+            for (const [receipt, timestamp, expected] of samples) {
+              yield* TestClock.adjust(receipt - previous)
+              previous = receipt
+              yield* frame(h, receipt + 1, timestamp)
+              assert.closeTo((yield* Queue.take(written)).at, expected * 1e6, 1000)
             }
-          }).pipe(onTestClock)
-      )
+            yield* Scope.close(scope, Exit.void)
+            assert.closeTo((yield* Queue.take(written)).at, 4100e6, 1000)
+            yield* video.file
+          }
+        }).pipe(onTestClock))
     }
   }
 
   it.effect("propagates a writer failure before the recording scope closes", () =>
     Effect.gen(function*() {
       const failed = new VideoWriter.VideoWriterError({
-        reason: new Reason.BackendFailure({
-          kind: "Rejected",
-          method: "fake writer",
-          hint: "encoder failed"
-        })
+        reason: new Reason.BackendFailure({ kind: "Rejected", method: "fake writer", hint: "encoder failed" })
       })
       const h = yield* sentHeaders().pipe(
         Effect.provideService(VideoWriter.VideoWriter, { write: () => Effect.fail(failed) })
       )
-      yield* h.connection.declare(
-        { _tag: "UserContext", context: h.connection.defaultContext },
-        {
-          _tag: "Downloads",
-          behavior: { _tag: "Allow", directory: "/tmp" }
-        }
-      )
+      yield* h.connection.declare({ _tag: "UserContext", context: h.connection.defaultContext }, {
+        _tag: "Downloads",
+        behavior: { _tag: "Allow", directory: "/tmp" }
+      })
       const page = yield* h.page.control
       const video = yield* page.capability(Capability.Video, { size: { width: 800, height: 600 } })
       yield* frame(h, 52)
@@ -6877,34 +5948,28 @@ describe("Chromium video writer lifetime", () => {
       Effect.gen(function*() {
         const started = yield* Deferred.make<void>()
         const unblock = yield* Deferred.make<void>()
-        const h = yield* sentHeaders().pipe(
-          Effect.provideService(VideoWriter.VideoWriter, {
-            write: Effect.fnUntraced(function*(
-              frames: Stream.Stream<VideoWriter.Frame>,
-              target: VideoWriter.Destination
-            ) {
+        const h = yield* sentHeaders().pipe(Effect.provideService(VideoWriter.VideoWriter, {
+          write: Effect.fnUntraced(
+            function*(frames: Stream.Stream<VideoWriter.Frame>, target: VideoWriter.Destination) {
               yield* Deferred.succeed(started, undefined)
               yield* Deferred.await(unblock)
               yield* Stream.runDrain(frames)
               return target.path
-            })
-          })
-        )
-        yield* h.connection.declare(
-          { _tag: "UserContext", context: h.connection.defaultContext },
-          {
-            _tag: "Downloads",
-            behavior: { _tag: "Allow", directory: "/tmp" }
-          }
-        )
+            }
+          )
+        }))
+        yield* h.connection.declare({ _tag: "UserContext", context: h.connection.defaultContext }, {
+          _tag: "Downloads",
+          behavior: { _tag: "Allow", directory: "/tmp" }
+        })
         const page = yield* h.page.control
         const castScope = yield* Scope.make()
         const cast = yield* page.capability(Capability.Screencast).pipe(Scope.provide(castScope))
         yield* cast.frames.pipe(Stream.runDrain, Effect.forkIn(castScope))
         const videoScope = yield* Scope.make()
-        const video = yield* page
-          .capability(Capability.Video, { size: { width: 800, height: 600 } })
-          .pipe(Scope.provide(videoScope))
+        const video = yield* page.capability(Capability.Video, { size: { width: 800, height: 600 } }).pipe(
+          Scope.provide(videoScope)
+        )
         yield* frame(h, 61)
         yield* Deferred.await(started)
         yield* drain
@@ -6914,14 +5979,8 @@ describe("Chromium video writer lifetime", () => {
         yield* TestClock.adjust("80 millis")
         yield* drain
         const acks = () =>
-          h.commands
-            .filter((c) => c.method === "Page.screencastFrameAck")
-            .map((c) => c.params?.sessionId)
-        assert.deepStrictEqual(
-          acks(),
-          [],
-          "the fast screencast cannot acknowledge the writer's waiting frame"
-        )
+          h.commands.filter((c) => c.method === "Page.screencastFrameAck").map((c) => c.params?.sessionId)
+        assert.deepStrictEqual(acks(), [], "the fast screencast cannot acknowledge the writer's waiting frame")
         yield* Deferred.succeed(unblock, undefined)
         yield* TestClock.adjust("120 millis")
         yield* drain
@@ -6935,79 +5994,56 @@ describe("Chromium video writer lifetime", () => {
       })
     ).pipe(onTestClock))
 
-  it.effect(
-    "writes a viewport still when a recording closes before the screencast sent a frame",
-    () =>
-      withProtocolScheduler((drain) =>
-        Effect.gen(function*() {
-          const written: Array<VideoWriter.Frame> = []
-          const h = yield* sentHeaders().pipe(
-            Effect.provideService(VideoWriter.VideoWriter, {
-              write: (frames, target) =>
-                frames.pipe(
-                  Stream.runForEach((frame) => Effect.sync(() => written.push(frame))),
-                  Effect.as(target.path)
-                )
-            })
-          )
-          yield* h.connection.declare(
-            { _tag: "UserContext", context: h.connection.defaultContext },
-            {
-              _tag: "Downloads",
-              behavior: { _tag: "Allow", directory: "/tmp" }
-            }
-          )
-          const page = yield* h.page.control
-          const scope = yield* Scope.make()
-          const video = yield* page
-            .capability(Capability.Video, { size: { width: 800, height: 600 } })
-            .pipe(Scope.provide(scope))
-          yield* drain
-          // No Page.screencastFrame arrives before the scope closes, as for a static page that doesn't repaint.
-          const closing = yield* Effect.forkScoped(Scope.close(scope, Exit.void))
-          yield* drain
-          const still = yield* Queue.take(h.captures)
-          assert.deepStrictEqual(still.params, { format: "jpeg", quality: 90, fromSurface: true })
-          yield* h.browser.receive({
-            id: still.id,
-            sessionId: still.sessionId,
-            result: { data: "/9j/2Q==" }
-          })
-          yield* drain
-          yield* Fiber.join(closing)
-          assert.match(yield* video.file, /^\/tmp\/strider-.*\.webm$/)
-          assert.isAbove(written.length, 0)
-          assert.strictEqual(written[0]!.at, 0)
-          assert.isTrue(written.every((frame) => frame.format === "jpeg"))
+  it.effect("writes a viewport still when a recording closes before the screencast sent a frame", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const written: Array<VideoWriter.Frame> = []
+        const h = yield* sentHeaders().pipe(Effect.provideService(VideoWriter.VideoWriter, {
+          write: (frames, target) =>
+            frames.pipe(Stream.runForEach((frame) => Effect.sync(() => written.push(frame))), Effect.as(target.path))
+        }))
+        yield* h.connection.declare({ _tag: "UserContext", context: h.connection.defaultContext }, {
+          _tag: "Downloads",
+          behavior: { _tag: "Allow", directory: "/tmp" }
         })
-      ).pipe(onTestClock)
-  )
+        const page = yield* h.page.control
+        const scope = yield* Scope.make()
+        const video = yield* page.capability(Capability.Video, { size: { width: 800, height: 600 } }).pipe(
+          Scope.provide(scope)
+        )
+        yield* drain
+        // No Page.screencastFrame arrives before the scope closes, as for a static page that doesn't repaint.
+        const closing = yield* Effect.forkScoped(Scope.close(scope, Exit.void))
+        yield* drain
+        const still = yield* Queue.take(h.captures)
+        assert.deepStrictEqual(still.params, { format: "jpeg", quality: 90, fromSurface: true })
+        yield* h.browser.receive({ id: still.id, sessionId: still.sessionId, result: { data: "/9j/2Q==" } })
+        yield* drain
+        yield* Fiber.join(closing)
+        assert.match(yield* video.file, /^\/tmp\/strider-.*\.webm$/)
+        assert.isAbove(written.length, 0)
+        assert.strictEqual(written[0]!.at, 0)
+        assert.isTrue(written.every((frame) => frame.format === "jpeg"))
+      })
+    ).pipe(onTestClock))
 
   it.effect("writes the still, not a screencast frame that arrives while it is being taken", () =>
     withProtocolScheduler((drain) =>
       Effect.gen(function*() {
         const written: Array<VideoWriter.Frame> = []
-        const h = yield* sentHeaders().pipe(
-          Effect.provideService(VideoWriter.VideoWriter, {
-            write: (frames, target) =>
-              frames.pipe(
-                Stream.runForEach((frame) => Effect.sync(() => written.push(frame))),
-                Effect.as(target.path)
-              )
-          })
-        )
-        yield* h.connection.declare(
-          { _tag: "UserContext", context: h.connection.defaultContext },
-          {
-            _tag: "Downloads",
-            behavior: { _tag: "Allow", directory: "/tmp" }
-          }
-        )
+        const h = yield* sentHeaders().pipe(Effect.provideService(VideoWriter.VideoWriter, {
+          write: (frames, target) =>
+            frames.pipe(Stream.runForEach((frame) => Effect.sync(() => written.push(frame))), Effect.as(target.path))
+        }))
+        yield* h.connection.declare({ _tag: "UserContext", context: h.connection.defaultContext }, {
+          _tag: "Downloads",
+          behavior: { _tag: "Allow", directory: "/tmp" }
+        })
         const page = yield* h.page.control
         const scope = yield* Scope.make()
-        const video = yield* page
-          .capability(Capability.Video, { size: { width: 800, height: 600 } })
-          .pipe(Scope.provide(scope))
+        const video = yield* page.capability(Capability.Video, { size: { width: 800, height: 600 } }).pipe(
+          Scope.provide(scope)
+        )
         yield* drain
         const closing = yield* Effect.forkScoped(Scope.close(scope, Exit.void))
         yield* drain
@@ -7016,16 +6052,10 @@ describe("Chromium video writer lifetime", () => {
         yield* frame(h, 71)
         yield* drain
         assert.deepStrictEqual(
-          h.commands
-            .filter((c) => c.method === "Page.screencastFrameAck")
-            .map((c) => c.params?.sessionId),
+          h.commands.filter((c) => c.method === "Page.screencastFrameAck").map((c) => c.params?.sessionId),
           [71]
         )
-        yield* h.browser.receive({
-          id: still.id,
-          sessionId: still.sessionId,
-          result: { data: "/9j//gAC/9k=" }
-        })
+        yield* h.browser.receive({ id: still.id, sessionId: still.sessionId, result: { data: "/9j//gAC/9k=" } })
         yield* drain
         yield* Fiber.join(closing)
         assert.match(yield* video.file, /^\/tmp\/strider-.*\.webm$/)
@@ -7040,23 +6070,18 @@ describe("Chromium video writer lifetime", () => {
   it.effect("keeps the connection error when a frame arrives during the closing screenshot", () =>
     withProtocolScheduler((drain) =>
       Effect.gen(function*() {
-        const h = yield* sentHeaders().pipe(
-          Effect.provideService(VideoWriter.VideoWriter, {
-            write: (frames, target) => Stream.runDrain(frames).pipe(Effect.as(target.path))
-          })
-        )
-        yield* h.connection.declare(
-          { _tag: "UserContext", context: h.connection.defaultContext },
-          {
-            _tag: "Downloads",
-            behavior: { _tag: "Allow", directory: "/tmp" }
-          }
-        )
+        const h = yield* sentHeaders().pipe(Effect.provideService(VideoWriter.VideoWriter, {
+          write: (frames, target) => Stream.runDrain(frames).pipe(Effect.as(target.path))
+        }))
+        yield* h.connection.declare({ _tag: "UserContext", context: h.connection.defaultContext }, {
+          _tag: "Downloads",
+          behavior: { _tag: "Allow", directory: "/tmp" }
+        })
         const page = yield* h.page.control
         const scope = yield* Scope.make()
-        const video = yield* page
-          .capability(Capability.Video, { size: { width: 800, height: 600 } })
-          .pipe(Scope.provide(scope))
+        const video = yield* page.capability(Capability.Video, { size: { width: 800, height: 600 } }).pipe(
+          Scope.provide(scope)
+        )
         yield* drain
         const closing = yield* Effect.forkScoped(Scope.close(scope, Exit.void))
         yield* drain
@@ -7064,19 +6089,14 @@ describe("Chromium video writer lifetime", () => {
         yield* frame(h, 71)
         yield* drain
         assert.deepStrictEqual(
-          h.commands
-            .filter((c) => c.method === "Page.screencastFrameAck")
-            .map((c) => c.params?.sessionId),
+          h.commands.filter((c) => c.method === "Page.screencastFrameAck").map((c) => c.params?.sessionId),
           [71]
         )
         yield* h.browser.lose("video transport lost")
         yield* drain
         yield* Fiber.join(closing)
         const outcome = yield* Effect.exit(video.file)
-        assert.isTrue(
-          Exit.isFailure(outcome),
-          "a lost connection must fail the recording even with a frame in hand"
-        )
+        assert.isTrue(Exit.isFailure(outcome), "a lost connection must fail the recording even with a frame in hand")
         const error = yield* Effect.flip(outcome)
         assert(Capability.isCapabilityError(error))
         assert.strictEqual(error.reason._tag, "BackendFailure")
@@ -7088,27 +6108,19 @@ describe("Chromium video writer lifetime", () => {
     withProtocolScheduler((drain) =>
       Effect.gen(function*() {
         const written: Array<VideoWriter.Frame> = []
-        const h = yield* sentHeaders().pipe(
-          Effect.provideService(VideoWriter.VideoWriter, {
-            write: (frames, target) =>
-              frames.pipe(
-                Stream.runForEach((frame) => Effect.sync(() => written.push(frame))),
-                Effect.as(target.path)
-              )
-          })
-        )
-        yield* h.connection.declare(
-          { _tag: "UserContext", context: h.connection.defaultContext },
-          {
-            _tag: "Downloads",
-            behavior: { _tag: "Allow", directory: "/tmp" }
-          }
-        )
+        const h = yield* sentHeaders().pipe(Effect.provideService(VideoWriter.VideoWriter, {
+          write: (frames, target) =>
+            frames.pipe(Stream.runForEach((frame) => Effect.sync(() => written.push(frame))), Effect.as(target.path))
+        }))
+        yield* h.connection.declare({ _tag: "UserContext", context: h.connection.defaultContext }, {
+          _tag: "Downloads",
+          behavior: { _tag: "Allow", directory: "/tmp" }
+        })
         const page = yield* h.page.control
         const scope = yield* Scope.make()
-        const video = yield* page
-          .capability(Capability.Video, { size: { width: 800, height: 600 } })
-          .pipe(Scope.provide(scope))
+        const video = yield* page.capability(Capability.Video, { size: { width: 800, height: 600 } }).pipe(
+          Scope.provide(scope)
+        )
         yield* drain
         // No Page.screencastFrame arrives before the scope closes, as for a static page that doesn't repaint.
         const closing = yield* Effect.forkScoped(Scope.close(scope, Exit.void))
@@ -7126,300 +6138,78 @@ describe("Chromium video writer lifetime", () => {
       })
     ).pipe(onTestClock))
 
-  it.effect(
-    "fails a frameless recording whose still never answers once the finish budget passes",
-    () =>
-      withProtocolScheduler((drain) =>
-        Effect.gen(function*() {
-          let writes = 0
-          const h = yield* sentHeaders().pipe(
-            Effect.provideService(VideoWriter.VideoWriter, {
-              write: (_frames, target) => Effect.sync(() => writes++).pipe(Effect.as(target.path))
-            })
-          )
-          yield* h.connection.declare(
-            { _tag: "UserContext", context: h.connection.defaultContext },
-            {
-              _tag: "Downloads",
-              behavior: { _tag: "Allow", directory: "/tmp" }
-            }
-          )
-          const page = yield* h.page.control
-          const scope = yield* Scope.make()
-          const video = yield* page
-            .capability(Capability.Video, { size: { width: 800, height: 600 } })
-            .pipe(Scope.provide(scope))
-          yield* drain
-          const closing = yield* Effect.forkScoped(Scope.close(scope, Exit.void))
-          yield* drain
-          yield* Queue.take(h.captures)
-          yield* TestClock.adjust("31 seconds")
-          yield* drain
-          yield* Fiber.join(closing)
-          assert.strictEqual(writes, 0)
-          const error = yield* Effect.flip(video.file)
-          assert(Capability.isCapabilityError(error))
-          assert.match(error.message, /before receiving a frame, and none arrived within 30s/)
+  it.effect("fails a frameless recording whose still never answers once the finish budget passes", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        let writes = 0
+        const h = yield* sentHeaders().pipe(Effect.provideService(VideoWriter.VideoWriter, {
+          write: (_frames, target) => Effect.sync(() => writes++).pipe(Effect.as(target.path))
+        }))
+        yield* h.connection.declare({ _tag: "UserContext", context: h.connection.defaultContext }, {
+          _tag: "Downloads",
+          behavior: { _tag: "Allow", directory: "/tmp" }
         })
-      ).pipe(onTestClock)
-  )
+        const page = yield* h.page.control
+        const scope = yield* Scope.make()
+        const video = yield* page.capability(Capability.Video, { size: { width: 800, height: 600 } }).pipe(
+          Scope.provide(scope)
+        )
+        yield* drain
+        const closing = yield* Effect.forkScoped(Scope.close(scope, Exit.void))
+        yield* drain
+        yield* Queue.take(h.captures)
+        yield* TestClock.adjust("31 seconds")
+        yield* drain
+        yield* Fiber.join(closing)
+        assert.strictEqual(writes, 0)
+        const error = yield* Effect.flip(video.file)
+        assert(Capability.isCapabilityError(error))
+        assert.match(error.message, /before receiving a frame, and none arrived within 30s/)
+      })
+    ).pipe(onTestClock))
 
-  for (
-    const mode of [
-      "empty",
-      "started",
-      "blocked",
-      "failure",
-      "blockedFailure",
-      "connection"
-    ] as const
-  ) {
-    it.effect(
-      `settles video on ${
-        mode.endsWith("Failure") || mode === "failure" ? `source failure (${mode})` : `session end (${mode})`
-      } while its scope stays open`,
-      () =>
-        withProtocolScheduler((drain) =>
-          Effect.gen(function*() {
-            const started = yield* Deferred.make<void>()
-            let writes = 0
-            let released = false
-            const h = yield* sentHeaders().pipe(
-              Effect.provideService(VideoWriter.VideoWriter, {
-                write: Effect.fnUntraced(function*(
-                  frames: Stream.Stream<VideoWriter.Frame>,
-                  destination: VideoWriter.Destination
-                ) {
-                  writes++
-                  yield* Deferred.succeed(started, undefined)
-                  return yield* (
-                    mode === "blocked"
-                      ? Effect.never
-                      : Stream.runDrain(frames).pipe(Effect.as(destination.path))
-                  ).pipe(
-                    Effect.ensuring(
-                      Effect.sync(() => {
-                        released = true
-                      })
-                    )
-                  )
-                })
-              })
-            )
-            yield* h.connection.declare(
-              { _tag: "UserContext", context: h.connection.defaultContext },
-              {
-                _tag: "Downloads",
-                behavior: { _tag: "Allow", directory: "/tmp" }
-              }
-            )
-            const page = yield* h.page.control
-            const recordingScope = yield* Scope.make()
-            const video = yield* page
-              .capability(Capability.Video, { size: { width: 800, height: 600 } })
-              .pipe(Scope.provide(recordingScope))
-            const file = yield* Effect.forkScoped(Effect.exit(video.file))
-            if (mode !== "empty") {
-              yield* frame(h, 71)
-              yield* Deferred.await(started)
-            }
-            if (mode === "failure" || mode === "blockedFailure") {
-              yield* h.browser.receive({
-                method: "Page.screencastFrame",
-                sessionId: "S1",
-                params: {
-                  data: "!",
-                  sessionId: 72,
-                  metadata: {
-                    offsetTop: 0,
-                    pageScaleFactor: 1,
-                    deviceWidth: 800,
-                    deviceHeight: 600,
-                    scrollOffsetX: 0,
-                    scrollOffsetY: 0
-                  }
-                }
-              })
-            } else if (mode === "connection") {
-              yield* h.browser.lose("video transport lost")
-            } else {
-              yield* h.browser.receive({
-                method: "Target.detachedFromTarget",
-                params: {
-                  sessionId: "S1",
-                  targetId: "76F3487A52CF4F79FE4AD28961E44D32"
-                }
-              })
-            }
-            yield* drain
-            if (mode === "blocked") {
-              yield* TestClock.adjust("30 seconds")
-              yield* drain
-            }
-            const settled = file.pollUnsafe() !== undefined
-            if (!settled) {
-              // Ensure even the pre-fix regression releases its fibers before asserting.
-              yield* Fiber.interrupt(file)
-            }
-            const releasedAtFile = released
-            const closing = yield* Effect.forkScoped(Scope.close(recordingScope, Exit.void))
-            yield* drain
-            yield* TestClock.adjust("30 seconds")
-            yield* Fiber.join(closing)
-            assert.isTrue(
-              settled,
-              "source termination must settle file without closing the caller scope"
-            )
-            const outcome = yield* Fiber.join(file)
-            if (mode === "started") {
-              assert.isTrue(Exit.isSuccess(outcome))
-            } else {
-              const error = yield* Effect.flip(outcome)
-              assert(Capability.isCapabilityError(error))
-              assert.strictEqual(error.reason._tag, "BackendFailure")
-              if (
-                (mode === "failure" || mode === "blockedFailure") &&
-                error.reason._tag === "BackendFailure"
-              ) {
-                assert.strictEqual(error.reason.method, "Page.screencastFrame")
-              }
-              if (mode === "connection" && error.reason._tag === "BackendFailure") {
-                assert.notStrictEqual(error.reason.method, "VideoWriter.write")
-              }
-              if (mode === "empty") {
-                assert.strictEqual(writes, 0)
-                assert.match(error.message, /no frame|before.*frame/i)
-              }
-            }
-            if (mode !== "empty") {
-              assert.isTrue(releasedAtFile, "the writer must release before file settles")
-            }
-          })
-        ).pipe(onTestClock)
-    )
-  }
-
-  it.effect(
-    "bounds an unresponsive writer finish by the default budget read when video is acquired",
-    () =>
+  for (const mode of ["empty", "started", "blocked", "failure", "blockedFailure", "connection"] as const) {
+    it.effect(`settles video on ${mode.endsWith("Failure") || mode === "failure" ? `source failure (${mode})` : `session end (${mode})`} while its scope stays open`, () =>
       withProtocolScheduler((drain) =>
         Effect.gen(function*() {
           const started = yield* Deferred.make<void>()
-          const h = yield* sentHeaders().pipe(
-            Effect.provideService(VideoWriter.VideoWriter, {
-              write: () => Deferred.succeed(started, undefined).pipe(Effect.andThen(Effect.never))
-            })
-          )
-          yield* h.connection.declare(
-            { _tag: "UserContext", context: h.connection.defaultContext },
-            {
-              _tag: "Downloads",
-              behavior: { _tag: "Allow", directory: "/tmp" }
-            }
-          )
+          let writes = 0
+          let released = false
+          const h = yield* sentHeaders().pipe(Effect.provideService(VideoWriter.VideoWriter, {
+            write: Effect.fnUntraced(
+              function*(frames: Stream.Stream<VideoWriter.Frame>, destination: VideoWriter.Destination) {
+                writes++
+                yield* Deferred.succeed(started, undefined)
+                return yield* (mode === "blocked"
+                  ? Effect.never
+                  : Stream.runDrain(frames).pipe(Effect.as(destination.path)))
+                  .pipe(Effect.ensuring(Effect.sync(() => {
+                    released = true
+                  })))
+              }
+            )
+          }))
+          yield* h.connection.declare({ _tag: "UserContext", context: h.connection.defaultContext }, {
+            _tag: "Downloads",
+            behavior: { _tag: "Allow", directory: "/tmp" }
+          })
           const page = yield* h.page.control
-          const scope = yield* Scope.make()
-          const video = yield* page
-            .capability(Capability.Video, { size: { width: 800, height: 600 } })
-            .pipe(Scope.provide(scope), Deadline.withDefaultBudget("2 seconds"))
-          yield* frame(h, 53)
-          yield* Deferred.await(started)
-          const closing = yield* Effect.forkScoped(Scope.close(scope, Exit.void))
-          yield* drain
-          yield* TestClock.adjust("2 seconds")
-          yield* Fiber.join(closing)
-          const error = yield* Effect.flip(video.file)
-          assert(Capability.isCapabilityError(error))
-          assert.strictEqual(error.reason._tag, "BackendFailure")
-          assert.match(error.message, /did not finish within 2s/)
-        })
-      ).pipe(onTestClock)
-  )
-})
-
-describe("Chromium screencast renderer readiness", () => {
-  it.effect(
-    "acknowledges each shared frame once after every consumer takes it and replays it to an idle join",
-    () =>
-      Effect.gen(function*() {
-        const h = yield* sentHeaders()
-        const page = yield* h.page.control
-        const fast = yield* page.capability(Capability.Screencast)
-        const slow = yield* page.capability(Capability.Screencast)
-        const reading = yield* Effect.forkScoped(
-          fast.frames.pipe(Stream.take(1), Stream.runCollect)
-        )
-        yield* h.browser.receive({
-          method: "Page.screencastFrame",
-          sessionId: "S1",
-          params: {
-            data: "/9j/2Q==",
-            sessionId: 37,
-            metadata: {
-              offsetTop: 0,
-              pageScaleFactor: 1,
-              deviceWidth: 800,
-              deviceHeight: 600,
-              scrollOffsetX: 0,
-              scrollOffsetY: 0
-            }
+          const recordingScope = yield* Scope.make()
+          const video = yield* page.capability(Capability.Video, { size: { width: 800, height: 600 } }).pipe(
+            Scope.provide(recordingScope)
+          )
+          const file = yield* Effect.forkScoped(Effect.exit(video.file))
+          if (mode !== "empty") {
+            yield* frame(h, 71)
+            yield* Deferred.await(started)
           }
-        })
-        yield* Fiber.join(reading)
-        yield* h.barrier
-        assert.strictEqual(
-          h.commands.filter((c) => c.method === "Page.screencastFrameAck").length,
-          0,
-          "a fast consumer must not acknowledge the slow consumer's frame"
-        )
-        yield* slow.frames.pipe(Stream.take(1), Stream.runDrain)
-        yield* h.barrier
-        assert.strictEqual(
-          h.commands.filter((c) => c.method === "Page.screencastFrameAck").length,
-          1
-        )
-        const idle = yield* page.capability(Capability.Screencast)
-        const cached = yield* idle.frames.pipe(Stream.take(1), Stream.runCollect)
-        assert.strictEqual(
-          cached.length,
-          1,
-          "joining an idle session delivers its last image without a repaint"
-        )
-        yield* h.barrier
-        assert.strictEqual(
-          h.commands.filter((c) => c.method === "Page.screencastFrameAck").length,
-          1,
-          "replaying a cached frame must not acknowledge it twice"
-        )
-      }).pipe(onTestClock)
-  )
-
-  it.effect(
-    "holds start until one valid metrics reply, then acknowledges frames and stops normally",
-    () =>
-      Effect.gen(function*() {
-        const h = yield* sentHeaders(true)
-        const page = yield* h.page.control
-        const closedFrames = yield* Effect.scoped(
-          Effect.gen(function*() {
-            const pending = yield* Effect.forkScoped(page.capability(Capability.Screencast))
-            const first = yield* Queue.take(h.screenshotWork)
-            assert.strictEqual(first.method, "Page.getLayoutMetrics")
-            assert.strictEqual(
-              h.commands.filter((c) => c.method === "Page.startScreencast").length,
-              0
-            )
-            yield* replyMetrics(h.browser, first)
-            const acquired = yield* Fiber.join(pending)
-            const collecting = yield* Effect.forkScoped(
-              acquired.frames.pipe(Stream.take(1), Stream.runCollect)
-            )
+          if (mode === "failure" || mode === "blockedFailure") {
             yield* h.browser.receive({
               method: "Page.screencastFrame",
               sessionId: "S1",
               params: {
-                data: "/9j/2Q==",
-                sessionId: 7,
+                data: "!",
+                sessionId: 72,
                 metadata: {
                   offsetTop: 0,
                   pageScaleFactor: 1,
@@ -7430,35 +6220,181 @@ describe("Chromium screencast renderer readiness", () => {
                 }
               }
             })
-            assert.strictEqual((yield* Fiber.join(collecting)).length, 1)
-            return acquired.frames
-          })
+          } else if (mode === "connection") {
+            yield* h.browser.lose("video transport lost")
+          } else {
+            yield* h.browser.receive({
+              method: "Target.detachedFromTarget",
+              params: {
+                sessionId: "S1",
+                targetId: "76F3487A52CF4F79FE4AD28961E44D32"
+              }
+            })
+          }
+          yield* drain
+          if (mode === "blocked") {
+            yield* TestClock.adjust("30 seconds")
+            yield* drain
+          }
+          const settled = file.pollUnsafe() !== undefined
+          if (!settled) {
+            // Ensure even the pre-fix regression releases its fibers before asserting.
+            yield* Fiber.interrupt(file)
+          }
+          const releasedAtFile = released
+          const closing = yield* Effect.forkScoped(Scope.close(recordingScope, Exit.void))
+          yield* drain
+          yield* TestClock.adjust("30 seconds")
+          yield* Fiber.join(closing)
+          assert.isTrue(settled, "source termination must settle file without closing the caller scope")
+          const outcome = yield* Fiber.join(file)
+          if (mode === "started") {
+            assert.isTrue(Exit.isSuccess(outcome))
+          } else {
+            const error = yield* Effect.flip(outcome)
+            assert(Capability.isCapabilityError(error))
+            assert.strictEqual(error.reason._tag, "BackendFailure")
+            if ((mode === "failure" || mode === "blockedFailure") && error.reason._tag === "BackendFailure") {
+              assert.strictEqual(error.reason.method, "Page.screencastFrame")
+            }
+            if (mode === "connection" && error.reason._tag === "BackendFailure") {
+              assert.notStrictEqual(error.reason.method, "VideoWriter.write")
+            }
+            if (mode === "empty") {
+              assert.strictEqual(writes, 0)
+              assert.match(error.message, /no frame|before.*frame/i)
+            }
+          }
+          if (mode !== "empty") {
+            assert.isTrue(releasedAtFile, "the writer must release before file settles")
+          }
+        })
+      ).pipe(onTestClock))
+  }
+
+  it.effect("bounds an unresponsive writer finish by the default budget read when video is acquired", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const started = yield* Deferred.make<void>()
+        const h = yield* sentHeaders().pipe(Effect.provideService(VideoWriter.VideoWriter, {
+          write: () => Deferred.succeed(started, undefined).pipe(Effect.andThen(Effect.never))
+        }))
+        yield* h.connection.declare({ _tag: "UserContext", context: h.connection.defaultContext }, {
+          _tag: "Downloads",
+          behavior: { _tag: "Allow", directory: "/tmp" }
+        })
+        const page = yield* h.page.control
+        const scope = yield* Scope.make()
+        const video = yield* page.capability(Capability.Video, { size: { width: 800, height: 600 } }).pipe(
+          Scope.provide(scope),
+          Deadline.withDefaultBudget("2 seconds")
         )
-        assert.deepStrictEqual(
-          yield* Stream.runCollect(closedFrames),
-          [],
-          "caller scope closes the frame subscription"
-        )
-        assert.strictEqual(
-          h.commands.filter((c) => c.method === "Page.getLayoutMetrics").length,
-          1
-        )
-        assert.strictEqual(h.commands.filter((c) => c.method === "Page.startScreencast").length, 1)
-        assert.deepStrictEqual(
-          h.commands.find((c) => c.method === "Page.screencastFrameAck")?.params,
-          { sessionId: 7 }
-        )
-        assert.strictEqual(h.commands.filter((c) => c.method === "Page.stopScreencast").length, 1)
-      }).pipe(onTestClock)
-  )
+        yield* frame(h, 53)
+        yield* Deferred.await(started)
+        const closing = yield* Effect.forkScoped(Scope.close(scope, Exit.void))
+        yield* drain
+        yield* TestClock.adjust("2 seconds")
+        yield* Fiber.join(closing)
+        const error = yield* Effect.flip(video.file)
+        assert(Capability.isCapabilityError(error))
+        assert.strictEqual(error.reason._tag, "BackendFailure")
+        assert.match(error.message, /did not finish within 2s/)
+      })
+    ).pipe(onTestClock))
+})
+
+describe("Chromium screencast renderer readiness", () => {
+  it.effect("acknowledges each shared frame once after every consumer takes it and replays it to an idle join", () =>
+    Effect.gen(function*() {
+      const h = yield* sentHeaders()
+      const page = yield* h.page.control
+      const fast = yield* page.capability(Capability.Screencast)
+      const slow = yield* page.capability(Capability.Screencast)
+      const reading = yield* Effect.forkScoped(fast.frames.pipe(Stream.take(1), Stream.runCollect))
+      yield* h.browser.receive({
+        method: "Page.screencastFrame",
+        sessionId: "S1",
+        params: {
+          data: "/9j/2Q==",
+          sessionId: 37,
+          metadata: {
+            offsetTop: 0,
+            pageScaleFactor: 1,
+            deviceWidth: 800,
+            deviceHeight: 600,
+            scrollOffsetX: 0,
+            scrollOffsetY: 0
+          }
+        }
+      })
+      yield* Fiber.join(reading)
+      yield* h.barrier
+      assert.strictEqual(
+        h.commands.filter((c) => c.method === "Page.screencastFrameAck").length,
+        0,
+        "a fast consumer must not acknowledge the slow consumer's frame"
+      )
+      yield* slow.frames.pipe(Stream.take(1), Stream.runDrain)
+      yield* h.barrier
+      assert.strictEqual(h.commands.filter((c) => c.method === "Page.screencastFrameAck").length, 1)
+      const idle = yield* page.capability(Capability.Screencast)
+      const cached = yield* idle.frames.pipe(Stream.take(1), Stream.runCollect)
+      assert.strictEqual(cached.length, 1, "joining an idle session delivers its last image without a repaint")
+      yield* h.barrier
+      assert.strictEqual(
+        h.commands.filter((c) => c.method === "Page.screencastFrameAck").length,
+        1,
+        "replaying a cached frame must not acknowledge it twice"
+      )
+    }).pipe(onTestClock))
+
+  it.effect("holds start until one valid metrics reply, then acknowledges frames and stops normally", () =>
+    Effect.gen(function*() {
+      const h = yield* sentHeaders(true)
+      const page = yield* h.page.control
+      const closedFrames = yield* Effect.scoped(Effect.gen(function*() {
+        const pending = yield* Effect.forkScoped(page.capability(Capability.Screencast))
+        const first = yield* Queue.take(h.screenshotWork)
+        assert.strictEqual(first.method, "Page.getLayoutMetrics")
+        assert.strictEqual(h.commands.filter((c) => c.method === "Page.startScreencast").length, 0)
+        yield* replyMetrics(h.browser, first)
+        const acquired = yield* Fiber.join(pending)
+        const collecting = yield* Effect.forkScoped(acquired.frames.pipe(Stream.take(1), Stream.runCollect))
+        yield* h.browser.receive({
+          method: "Page.screencastFrame",
+          sessionId: "S1",
+          params: {
+            data: "/9j/2Q==",
+            sessionId: 7,
+            metadata: {
+              offsetTop: 0,
+              pageScaleFactor: 1,
+              deviceWidth: 800,
+              deviceHeight: 600,
+              scrollOffsetX: 0,
+              scrollOffsetY: 0
+            }
+          }
+        })
+        assert.strictEqual((yield* Fiber.join(collecting)).length, 1)
+        return acquired.frames
+      }))
+      assert.deepStrictEqual(yield* Stream.runCollect(closedFrames), [], "caller scope closes the frame subscription")
+      assert.strictEqual(h.commands.filter((c) => c.method === "Page.getLayoutMetrics").length, 1)
+      assert.strictEqual(h.commands.filter((c) => c.method === "Page.startScreencast").length, 1)
+      assert.deepStrictEqual(h.commands.find((c) => c.method === "Page.screencastFrameAck")?.params, { sessionId: 7 })
+      assert.strictEqual(h.commands.filter((c) => c.method === "Page.stopScreencast").length, 1)
+    }).pipe(onTestClock))
 
   it.effect("spends the same acquisition deadline on metrics and start", () =>
     Effect.gen(function*() {
       const h = yield* sentHeaders(true, true)
       const page = yield* h.page.control
-      const pending = yield* Effect.forkScoped(
-        Effect.exit(page.capability(Capability.Screencast).pipe(Deadline.within("1 second")))
-      )
+      const pending = yield* Effect.forkScoped(Effect.exit(
+        page.capability(Capability.Screencast).pipe(
+          Deadline.within("1 second")
+        )
+      ))
       const first = yield* Queue.take(h.screenshotWork)
       assert.strictEqual(first.method, "Page.getLayoutMetrics")
       yield* TestClock.adjust("750 millis")
@@ -7479,13 +6415,12 @@ describe("Chromium screencast renderer readiness", () => {
           const h = yield* sentHeaders(false, true)
           const page = yield* h.page.control
           const scope = yield* Scope.make()
-          const pending = yield* Effect.forkScoped(
-            Effect.exit(
-              page
-                .capability(Capability.Screencast)
-                .pipe(Deadline.within("1 second"), Effect.provideService(Scope.Scope, scope))
+          const pending = yield* Effect.forkScoped(Effect.exit(
+            page.capability(Capability.Screencast).pipe(
+              Deadline.within("1 second"),
+              Effect.provideService(Scope.Scope, scope)
             )
-          )
+          ))
           assert.strictEqual((yield* Queue.take(h.screenshotWork)).method, "Page.getLayoutMetrics")
           const start = yield* Queue.take(h.screenshotWork)
           assert.strictEqual(start.method, "Page.startScreencast")
@@ -7508,39 +6443,31 @@ describe("Chromium screencast renderer readiness", () => {
           yield* TestClock.adjust("0 millis")
           if (replyAt === "before scope close") yield* Scope.close(scope, Exit.void)
           yield* TestClock.adjust("0 millis")
-          assert.strictEqual(
-            h.commands.filter((c) => c.method === "Page.stopScreencast").length,
-            2
-          )
+          assert.strictEqual(h.commands.filter((c) => c.method === "Page.stopScreencast").length, 2)
         }).pipe(onTestClock))
     }
   }
 
-  it.effect(
-    "waits for stop confirmation when the acquisition deadline expired before scope closure",
-    () =>
-      Effect.gen(function*() {
-        const h = yield* sentHeaders(false, false, true)
-        const page = yield* h.page.control
-        const scope = yield* Scope.make()
-        yield* page
-          .capability(Capability.Screencast)
-          .pipe(Deadline.within("1 second"), Effect.provideService(Scope.Scope, scope))
-        yield* TestClock.adjust("2 seconds")
-        const closing = yield* Effect.forkScoped(Scope.close(scope, Exit.void))
-        const stop = yield* Queue.take(h.stops)
-        yield* TestClock.adjust("0 millis")
-        assert.isUndefined(closing.pollUnsafe(), "cleanup must wait for the held stop reply")
-        const deadline = h.stopDeadlines[0]!
-        const now = (yield* BrowserClock.CurrentClock).now()
-        assert(
-          Option.isNone(deadline) || deadline.value > now,
-          "cleanup command deadline must still be usable"
-        )
-        yield* h.browser.receive({ id: stop.id, sessionId: stop.sessionId, result: {} })
-        yield* Fiber.join(closing)
-      }).pipe(onTestClock)
-  )
+  it.effect("waits for stop confirmation when the acquisition deadline expired before scope closure", () =>
+    Effect.gen(function*() {
+      const h = yield* sentHeaders(false, false, true)
+      const page = yield* h.page.control
+      const scope = yield* Scope.make()
+      yield* page.capability(Capability.Screencast).pipe(
+        Deadline.within("1 second"),
+        Effect.provideService(Scope.Scope, scope)
+      )
+      yield* TestClock.adjust("2 seconds")
+      const closing = yield* Effect.forkScoped(Scope.close(scope, Exit.void))
+      const stop = yield* Queue.take(h.stops)
+      yield* TestClock.adjust("0 millis")
+      assert.isUndefined(closing.pollUnsafe(), "cleanup must wait for the held stop reply")
+      const deadline = h.stopDeadlines[0]!
+      const now = (yield* BrowserClock.CurrentClock).now()
+      assert(Option.isNone(deadline) || deadline.value > now, "cleanup command deadline must still be usable")
+      yield* h.browser.receive({ id: stop.id, sessionId: stop.sessionId, result: {} })
+      yield* Fiber.join(closing)
+    }).pipe(onTestClock))
 
   it.effect("stops exactly once when interruption follows start reply delivery", () =>
     Effect.gen(function*() {
@@ -7548,7 +6475,9 @@ describe("Chromium screencast renderer readiness", () => {
       const page = yield* h.page.control
       const scope = yield* Scope.make()
       const pending = yield* Effect.forkScoped(
-        page.capability(Capability.Screencast).pipe(Effect.provideService(Scope.Scope, scope))
+        page.capability(Capability.Screencast).pipe(
+          Effect.provideService(Scope.Scope, scope)
+        )
       )
       yield* Queue.take(h.screenshotWork)
       const start = yield* Queue.take(h.screenshotWork)
@@ -7566,7 +6495,9 @@ describe("Chromium screencast renderer readiness", () => {
       const page = yield* h.page.control
       const scope = yield* Scope.make()
       const pending = yield* Effect.forkScoped(
-        page.capability(Capability.Screencast).pipe(Effect.provideService(Scope.Scope, scope))
+        page.capability(Capability.Screencast).pipe(
+          Effect.provideService(Scope.Scope, scope)
+        )
       )
       yield* Queue.take(h.screenshotWork)
       const start = yield* Queue.take(h.screenshotWork)
@@ -7588,9 +6519,10 @@ describe("Chromium screencast renderer readiness", () => {
       const h = yield* sentHeaders(false, false, true)
       const page = yield* h.page.control
       const scope = yield* Scope.make()
-      yield* page
-        .capability(Capability.Screencast)
-        .pipe(Deadline.within("1 second"), Effect.provideService(Scope.Scope, scope))
+      yield* page.capability(Capability.Screencast).pipe(
+        Deadline.within("1 second"),
+        Effect.provideService(Scope.Scope, scope)
+      )
       const closing = yield* Effect.forkScoped(Scope.close(scope, Exit.void))
       yield* Queue.take(h.stops)
       yield* TestClock.adjust("0 millis")
@@ -7600,65 +6532,53 @@ describe("Chromium screencast renderer readiness", () => {
       assert.strictEqual(h.commands.filter((c) => c.method === "Page.stopScreencast").length, 1)
     }).pipe(onTestClock))
 
-  it.effect(
-    "closing the acquisition scope interrupts a pending metrics read before any start",
-    () =>
-      Effect.gen(function*() {
-        const h = yield* sentHeaders(true)
-        const page = yield* h.page.control
-        const scope = yield* Scope.make()
-        const acquiring = yield* Effect.forkScoped(
-          page.capability(Capability.Screencast).pipe(Effect.provideService(Scope.Scope, scope))
-        )
-        const metrics = yield* Queue.take(h.screenshotWork)
-        yield* Scope.close(scope, Exit.void)
-        yield* TestClock.adjust("0 millis")
-        const closedExit = acquiring.pollUnsafe()
-        yield* replyMetrics(h.browser, metrics)
-        yield* Fiber.await(acquiring)
-        yield* TestClock.adjust("1 second")
-        assert.isDefined(
-          closedExit,
-          "scope closure must interrupt acquisition without waiting for a metrics reply"
-        )
-        assert(Exit.hasInterrupts(closedExit!))
-        assert.strictEqual(h.commands.filter((c) => c.method === "Page.startScreencast").length, 0)
-        assert.strictEqual(h.commands.filter((c) => c.method === "Page.stopScreencast").length, 0)
-      }).pipe(onTestClock)
-  )
+  it.effect("closing the acquisition scope interrupts a pending metrics read before any start", () =>
+    Effect.gen(function*() {
+      const h = yield* sentHeaders(true)
+      const page = yield* h.page.control
+      const scope = yield* Scope.make()
+      const acquiring = yield* Effect.forkScoped(
+        page.capability(Capability.Screencast).pipe(Effect.provideService(Scope.Scope, scope))
+      )
+      const metrics = yield* Queue.take(h.screenshotWork)
+      yield* Scope.close(scope, Exit.void)
+      yield* TestClock.adjust("0 millis")
+      const closedExit = acquiring.pollUnsafe()
+      yield* replyMetrics(h.browser, metrics)
+      yield* Fiber.await(acquiring)
+      yield* TestClock.adjust("1 second")
+      assert.isDefined(closedExit, "scope closure must interrupt acquisition without waiting for a metrics reply")
+      assert(Exit.hasInterrupts(closedExit!))
+      assert.strictEqual(h.commands.filter((c) => c.method === "Page.startScreencast").length, 0)
+      assert.strictEqual(h.commands.filter((c) => c.method === "Page.stopScreencast").length, 0)
+    }).pipe(onTestClock))
 
-  it.effect(
-    "closing the acquisition scope cancels a blocked start write before cleanup can be overtaken",
-    () =>
-      Effect.gen(function*() {
-        const h = yield* sentHeaders(false, false, false, false, true)
-        const page = yield* h.page.control
-        const scope = yield* Scope.make()
-        const acquiring = yield* Effect.forkScoped(
-          page.capability(Capability.Screencast).pipe(Effect.provideService(Scope.Scope, scope))
-        )
-        yield* Queue.take(h.screenshotWork)
-        yield* Queue.take(h.startWrites)
-        yield* Scope.close(scope, Exit.void)
-        yield* TestClock.adjust("0 millis")
-        const closedExit = acquiring.pollUnsafe()
-        yield* TestClock.adjust("1 second")
-        yield* Deferred.succeed(h.startWriteGate, undefined)
-        yield* Fiber.await(acquiring)
-        yield* TestClock.adjust("0 millis")
-        assert.isDefined(
-          closedExit,
-          "scope closure must interrupt acquisition without waiting for the blocked write"
-        )
-        assert(Exit.hasInterrupts(closedExit!))
-        assert.strictEqual(
-          h.commands.filter((c) => c.method === "Page.startScreencast").length,
-          0,
-          "a canceled write must not dispatch start after its cleanup"
-        )
-        assert.strictEqual(h.commands.filter((c) => c.method === "Page.stopScreencast").length, 1)
-      }).pipe(onTestClock)
-  )
+  it.effect("closing the acquisition scope cancels a blocked start write before cleanup can be overtaken", () =>
+    Effect.gen(function*() {
+      const h = yield* sentHeaders(false, false, false, false, true)
+      const page = yield* h.page.control
+      const scope = yield* Scope.make()
+      const acquiring = yield* Effect.forkScoped(
+        page.capability(Capability.Screencast).pipe(Effect.provideService(Scope.Scope, scope))
+      )
+      yield* Queue.take(h.screenshotWork)
+      yield* Queue.take(h.startWrites)
+      yield* Scope.close(scope, Exit.void)
+      yield* TestClock.adjust("0 millis")
+      const closedExit = acquiring.pollUnsafe()
+      yield* TestClock.adjust("1 second")
+      yield* Deferred.succeed(h.startWriteGate, undefined)
+      yield* Fiber.await(acquiring)
+      yield* TestClock.adjust("0 millis")
+      assert.isDefined(closedExit, "scope closure must interrupt acquisition without waiting for the blocked write")
+      assert(Exit.hasInterrupts(closedExit!))
+      assert.strictEqual(
+        h.commands.filter((c) => c.method === "Page.startScreencast").length,
+        0,
+        "a canceled write must not dispatch start after its cleanup"
+      )
+      assert.strictEqual(h.commands.filter((c) => c.method === "Page.stopScreencast").length, 1)
+    }).pipe(onTestClock))
 
   it.effect("bounds a blocked stop write and lets a new acquisition proceed afterward", () =>
     Effect.gen(function*() {
@@ -7672,13 +6592,13 @@ describe("Chromium screencast renderer readiness", () => {
       const closing = yield* Effect.forkScoped(Scope.close(first, Exit.void))
       yield* Queue.take(h.stopWrites)
       const acquiring = yield* Effect.forkScoped(
-        page.capability(Capability.Screencast).pipe(Effect.provideService(Scope.Scope, second))
+        page.capability(Capability.Screencast).pipe(
+          Effect.provideService(Scope.Scope, second)
+        )
       )
       assert.strictEqual((yield* Queue.take(h.screenshotWork)).method, "Page.getLayoutMetrics")
       yield* TestClock.adjust("0 millis")
-      const startsBeforeBudget = h.commands.filter(
-        (c) => c.method === "Page.startScreencast"
-      ).length
+      const startsBeforeBudget = h.commands.filter((c) => c.method === "Page.startScreencast").length
       const earlyClose = closing.pollUnsafe()
       yield* TestClock.adjust("1 second")
       const boundedClose = closing.pollUnsafe()
@@ -7687,60 +6607,38 @@ describe("Chromium screencast renderer readiness", () => {
       yield* TestClock.adjust("0 millis")
       yield* Fiber.join(closing)
       yield* Fiber.join(acquiring)
-      const stopsBeforeLastRelease = h.commands.filter(
-        (c) => c.method === "Page.stopScreencast"
-      ).length
+      const stopsBeforeLastRelease = h.commands.filter((c) => c.method === "Page.stopScreencast").length
       yield* Scope.close(second, Exit.void)
-      assert.isDefined(
-        boundedClose,
-        "the whole stop exchange, including its write, must be bounded"
-      )
-      assert.strictEqual(
-        startsBeforeBudget,
-        1,
-        "a new start must wait for the previous stop exchange"
-      )
+      assert.isDefined(boundedClose, "the whole stop exchange, including its write, must be bounded")
+      assert.strictEqual(startsBeforeBudget, 1, "a new start must wait for the previous stop exchange")
       assert.isUndefined(earlyClose)
-      assert.strictEqual(
-        stopsBeforeLastRelease,
-        0,
-        "releasing the write gate cannot resurrect the canceled stop"
-      )
+      assert.strictEqual(stopsBeforeLastRelease, 0, "releasing the write gate cannot resurrect the canceled stop")
       assert.strictEqual(h.commands.filter((c) => c.method === "Page.stopScreencast").length, 1)
     }).pipe(onTestClock))
 
-  it.effect(
-    "interrupts acquisition promptly while a stop write is blocked without retaining ownership",
-    () =>
-      Effect.gen(function*() {
-        const h = yield* sentHeaders(false, false, false, true)
-        const page = yield* h.page.control
-        const first = yield* Scope.make()
-        yield* page
-          .capability(Capability.Screencast)
-          .pipe(Effect.provideService(Scope.Scope, first))
-        yield* Queue.take(h.screenshotWork)
-        yield* Queue.take(h.screenshotWork)
-        const closing = yield* Effect.forkScoped(Scope.close(first, Exit.void))
-        yield* Queue.take(h.stopWrites)
-        const acquiring = yield* Effect.forkScoped(page.capability(Capability.Screencast))
-        yield* Queue.take(h.screenshotWork)
-        // This must finish before advancing time or releasing the blocked write.
-        yield* Fiber.interrupt(acquiring)
-        yield* TestClock.adjust("1 second")
-        const boundedClose = closing.pollUnsafe()
-        yield* Deferred.succeed(h.stopWriteGate, undefined)
-        yield* Fiber.join(closing)
-        yield* TestClock.adjust("1 second")
-        assert.isDefined(boundedClose)
-        assert.strictEqual(
-          h.stopDeadlines.length,
-          1,
-          "a canceled waiter never dispatched start and needs no later stop"
-        )
-        assert.strictEqual(h.commands.filter((c) => c.method === "Page.startScreencast").length, 1)
-      }).pipe(onTestClock)
-  )
+  it.effect("interrupts acquisition promptly while a stop write is blocked without retaining ownership", () =>
+    Effect.gen(function*() {
+      const h = yield* sentHeaders(false, false, false, true)
+      const page = yield* h.page.control
+      const first = yield* Scope.make()
+      yield* page.capability(Capability.Screencast).pipe(Effect.provideService(Scope.Scope, first))
+      yield* Queue.take(h.screenshotWork)
+      yield* Queue.take(h.screenshotWork)
+      const closing = yield* Effect.forkScoped(Scope.close(first, Exit.void))
+      yield* Queue.take(h.stopWrites)
+      const acquiring = yield* Effect.forkScoped(page.capability(Capability.Screencast))
+      yield* Queue.take(h.screenshotWork)
+      // This must finish before advancing time or releasing the blocked write.
+      yield* Fiber.interrupt(acquiring)
+      yield* TestClock.adjust("1 second")
+      const boundedClose = closing.pollUnsafe()
+      yield* Deferred.succeed(h.stopWriteGate, undefined)
+      yield* Fiber.join(closing)
+      yield* TestClock.adjust("1 second")
+      assert.isDefined(boundedClose)
+      assert.strictEqual(h.stopDeadlines.length, 1, "a canceled waiter never dispatched start and needs no later stop")
+      assert.strictEqual(h.commands.filter((c) => c.method === "Page.startScreencast").length, 1)
+    }).pipe(onTestClock))
 
   it.effect("waits for an in-flight stop confirmation before dispatching a newer start", () =>
     Effect.gen(function*() {
@@ -7754,7 +6652,9 @@ describe("Chromium screencast renderer readiness", () => {
       const closing = yield* Effect.forkScoped(Scope.close(first, Exit.void))
       const stop = yield* Queue.take(h.stops)
       const acquiring = yield* Effect.forkScoped(
-        page.capability(Capability.Screencast).pipe(Effect.provideService(Scope.Scope, second))
+        page.capability(Capability.Screencast).pipe(
+          Effect.provideService(Scope.Scope, second)
+        )
       )
       yield* Queue.take(h.screenshotWork)
       yield* TestClock.adjust("0 millis")
@@ -7781,63 +6681,49 @@ describe("Chromium screencast renderer readiness", () => {
       assert.strictEqual(h.commands.filter((c) => c.method === "Page.stopScreencast").length, 1)
     }).pipe(onTestClock))
 
-  it.effect(
-    "cleans a late successful start observed during an earlier unconfirmed cleanup exchange",
-    () =>
-      Effect.gen(function*() {
-        const h = yield* sentHeaders(false, true, true)
-        const page = yield* h.page.control
-        const a = yield* Effect.forkScoped(page.capability(Capability.Screencast))
-        yield* Queue.take(h.screenshotWork)
-        const start = yield* Queue.take(h.screenshotWork)
-        yield* Fiber.interrupt(a)
-        const uncertainStop = yield* Queue.take(h.stops)
-        yield* h.browser.receive({ id: start.id, sessionId: start.sessionId, result: {} })
-        yield* h.browser.delivered
-        yield* h.browser.receive({
-          id: uncertainStop.id,
-          sessionId: uncertainStop.sessionId,
-          result: {}
-        })
-        yield* h.browser.delivered
-        yield* TestClock.adjust("0 millis")
-        const stops = h.commands.filter((c) => c.method === "Page.stopScreencast")
-        // Settle all held commands before asserting, including when this regresses to just one stop.
-        for (const stop of stops.slice(1)) {
-          yield* h.browser.receive({ id: stop.id, sessionId: stop.sessionId, result: {} })
-        }
-        yield* h.browser.delivered
-        assert.strictEqual(
-          stops.length,
-          2,
-          "new success evidence during cleanup needs release after that exchange"
-        )
-      }).pipe(onTestClock)
-  )
+  it.effect("cleans a late successful start observed during an earlier unconfirmed cleanup exchange", () =>
+    Effect.gen(function*() {
+      const h = yield* sentHeaders(false, true, true)
+      const page = yield* h.page.control
+      const a = yield* Effect.forkScoped(page.capability(Capability.Screencast))
+      yield* Queue.take(h.screenshotWork)
+      const start = yield* Queue.take(h.screenshotWork)
+      yield* Fiber.interrupt(a)
+      const uncertainStop = yield* Queue.take(h.stops)
+      yield* h.browser.receive({ id: start.id, sessionId: start.sessionId, result: {} })
+      yield* h.browser.delivered
+      yield* h.browser.receive({ id: uncertainStop.id, sessionId: uncertainStop.sessionId, result: {} })
+      yield* h.browser.delivered
+      yield* TestClock.adjust("0 millis")
+      const stops = h.commands.filter((c) => c.method === "Page.stopScreencast")
+      // Settle all held commands before asserting, including when this regresses to just one stop.
+      for (const stop of stops.slice(1)) {
+        yield* h.browser.receive({ id: stop.id, sessionId: stop.sessionId, result: {} })
+      }
+      yield* h.browser.delivered
+      assert.strictEqual(stops.length, 2, "new success evidence during cleanup needs release after that exchange")
+    }).pipe(onTestClock))
 
-  it.effect(
-    "does not repeat cleanup of an unconfirmed start already covered by the last consumer's stop",
-    () =>
-      Effect.gen(function*() {
-        const h = yield* sentHeaders(false, true)
-        const page = yield* h.page.control
-        const a = yield* Effect.forkScoped(page.capability(Capability.Screencast))
-        yield* Queue.take(h.screenshotWork)
-        yield* Queue.take(h.screenshotWork)
-        const scope = yield* Scope.make()
-        const b = yield* Effect.forkScoped(
-          page.capability(Capability.Screencast).pipe(Effect.provideService(Scope.Scope, scope))
-        )
-        yield* Queue.take(h.screenshotWork)
-        const start = yield* Queue.take(h.screenshotWork)
-        yield* Fiber.interrupt(a)
-        yield* h.browser.receive({ id: start.id, sessionId: start.sessionId, result: {} })
-        yield* Fiber.join(b)
-        yield* Scope.close(scope, Exit.void)
-        yield* TestClock.adjust("0 millis")
-        assert.strictEqual(h.commands.filter((c) => c.method === "Page.stopScreencast").length, 1)
-      }).pipe(onTestClock)
-  )
+  it.effect("does not repeat cleanup of an unconfirmed start already covered by the last consumer's stop", () =>
+    Effect.gen(function*() {
+      const h = yield* sentHeaders(false, true)
+      const page = yield* h.page.control
+      const a = yield* Effect.forkScoped(page.capability(Capability.Screencast))
+      yield* Queue.take(h.screenshotWork)
+      yield* Queue.take(h.screenshotWork)
+      const scope = yield* Scope.make()
+      const b = yield* Effect.forkScoped(
+        page.capability(Capability.Screencast).pipe(Effect.provideService(Scope.Scope, scope))
+      )
+      yield* Queue.take(h.screenshotWork)
+      const start = yield* Queue.take(h.screenshotWork)
+      yield* Fiber.interrupt(a)
+      yield* h.browser.receive({ id: start.id, sessionId: start.sessionId, result: {} })
+      yield* Fiber.join(b)
+      yield* Scope.close(scope, Exit.void)
+      yield* TestClock.adjust("0 millis")
+      assert.strictEqual(h.commands.filter((c) => c.method === "Page.stopScreencast").length, 1)
+    }).pipe(onTestClock))
 
   it.effect("drops an abandoned start on detach without scheduling further cleanup", () =>
     Effect.gen(function*() {
@@ -7869,18 +6755,16 @@ describe("Chromium screencast renderer readiness", () => {
         const scope = yield* Scope.make()
         let replies = 0
         let interrupt: () => void = () => {}
-        const pending = yield* Effect.forkScoped(
-          Effect.withFiber((fiber) => {
-            interrupt = () => fiber.interruptUnsafe()
-            return page.capability(Capability.Screencast).pipe(
-              Effect.provideService(Scope.Scope, scope),
-              Effect.provideService(ProtocolClient.ReplyReceived, () => {
-                if (++replies === 2 && interruptAt === "receipt") interrupt()
-              }),
-              Effect.tap(() => (interruptAt === "consumed" ? Effect.sync(interrupt) : Effect.void))
-            )
-          })
-        )
+        const pending = yield* Effect.forkScoped(Effect.withFiber((fiber) => {
+          interrupt = () => fiber.interruptUnsafe()
+          return page.capability(Capability.Screencast).pipe(
+            Effect.provideService(Scope.Scope, scope),
+            Effect.provideService(ProtocolClient.ReplyReceived, () => {
+              if (++replies === 2 && interruptAt === "receipt") interrupt()
+            }),
+            Effect.tap(() => interruptAt === "consumed" ? Effect.sync(interrupt) : Effect.void)
+          )
+        }))
         yield* Queue.take(h.screenshotWork)
         const start = yield* Queue.take(h.screenshotWork)
         yield* h.browser.receive({ id: start.id, sessionId: start.sessionId, result: {} })
@@ -7894,40 +6778,35 @@ describe("Chromium screencast renderer readiness", () => {
       }).pipe(onTestClock))
   }
 
-  it.effect(
-    "retains the stream during another consumer's metrics read and releases it if that read fails",
-    () =>
-      Effect.gen(function*() {
-        const h = yield* sentHeaders(true)
-        const page = yield* h.page.control
-        const first = yield* Scope.make()
-        const second = yield* Scope.make()
-        const a = yield* Effect.forkScoped(
-          page.capability(Capability.Screencast).pipe(Effect.provideService(Scope.Scope, first))
-        )
-        yield* replyMetrics(h.browser, yield* Queue.take(h.screenshotWork))
-        yield* Queue.take(h.screenshotWork)
-        yield* Fiber.join(a)
-        const b = yield* Effect.forkScoped(
-          Effect.exit(
-            page.capability(Capability.Screencast).pipe(Effect.provideService(Scope.Scope, second))
-          )
-        )
-        const read = yield* Queue.take(h.screenshotWork)
-        yield* Scope.close(first, Exit.void)
-        const prematureStops = h.commands.filter((c) => c.method === "Page.stopScreencast").length
-        yield* h.browser.receive({
-          id: read.id,
-          sessionId: read.sessionId,
-          error: { code: -32000, message: "metrics rejected" }
-        })
-        assert(Exit.isFailure(yield* Fiber.join(b)))
-        yield* Scope.close(second, Exit.void)
-        yield* TestClock.adjust("0 millis")
-        assert.strictEqual(prematureStops, 0)
-        assert.strictEqual(h.commands.filter((c) => c.method === "Page.stopScreencast").length, 1)
-      }).pipe(onTestClock)
-  )
+  it.effect("retains the stream during another consumer's metrics read and releases it if that read fails", () =>
+    Effect.gen(function*() {
+      const h = yield* sentHeaders(true)
+      const page = yield* h.page.control
+      const first = yield* Scope.make()
+      const second = yield* Scope.make()
+      const a = yield* Effect.forkScoped(
+        page.capability(Capability.Screencast).pipe(Effect.provideService(Scope.Scope, first))
+      )
+      yield* replyMetrics(h.browser, yield* Queue.take(h.screenshotWork))
+      yield* Queue.take(h.screenshotWork)
+      yield* Fiber.join(a)
+      const b = yield* Effect.forkScoped(
+        Effect.exit(page.capability(Capability.Screencast).pipe(Effect.provideService(Scope.Scope, second)))
+      )
+      const read = yield* Queue.take(h.screenshotWork)
+      yield* Scope.close(first, Exit.void)
+      const prematureStops = h.commands.filter((c) => c.method === "Page.stopScreencast").length
+      yield* h.browser.receive({
+        id: read.id,
+        sessionId: read.sessionId,
+        error: { code: -32000, message: "metrics rejected" }
+      })
+      assert(Exit.isFailure(yield* Fiber.join(b)))
+      yield* Scope.close(second, Exit.void)
+      yield* TestClock.adjust("0 millis")
+      assert.strictEqual(prematureStops, 0)
+      assert.strictEqual(h.commands.filter((c) => c.method === "Page.stopScreencast").length, 1)
+    }).pipe(onTestClock))
 
   it.effect("preserves a live consumer when an overlapping pending start is rejected", () =>
     Effect.gen(function*() {
@@ -7941,9 +6820,7 @@ describe("Chromium screencast renderer readiness", () => {
       yield* Queue.take(h.screenshotWork)
       const startA = yield* Queue.take(h.screenshotWork)
       const b = yield* Effect.forkScoped(
-        Effect.exit(
-          page.capability(Capability.Screencast).pipe(Effect.provideService(Scope.Scope, second))
-        )
+        Effect.exit(page.capability(Capability.Screencast).pipe(Effect.provideService(Scope.Scope, second)))
       )
       yield* Queue.take(h.screenshotWork)
       const startB = yield* Queue.take(h.screenshotWork)
@@ -7961,82 +6838,68 @@ describe("Chromium screencast renderer readiness", () => {
       assert.strictEqual(h.commands.filter((c) => c.method === "Page.stopScreencast").length, 1)
     }).pipe(onTestClock))
 
-  it.effect(
-    "requires a native start outcome before joining an abandoned start whose reply never arrived",
-    () =>
-      Effect.gen(function*() {
-        const h = yield* sentHeaders(true, true)
-        const page = yield* h.page.control
-        const a = yield* Effect.forkScoped(page.capability(Capability.Screencast))
-        yield* replyMetrics(h.browser, yield* Queue.take(h.screenshotWork))
-        yield* Queue.take(h.screenshotWork)
-        const scope = yield* Scope.make()
-        const b = yield* Effect.forkScoped(
-          page.capability(Capability.Screencast).pipe(Effect.provideService(Scope.Scope, scope))
-        )
-        const metrics = yield* Queue.take(h.screenshotWork)
-        yield* Fiber.interrupt(a)
-        yield* replyMetrics(h.browser, metrics)
-        yield* h.browser.delivered
-        yield* TestClock.adjust("0 millis")
-        const starts = h.commands.filter((c) => c.method === "Page.startScreencast")
-        if (starts.length > 1) {
-          const start = starts[1]!
-          yield* h.browser.receive({
-            id: start.id,
-            sessionId: start.sessionId,
-            error: { code: -32000, message: "Screencast is already active" }
-          })
-        }
-        yield* Fiber.join(b)
-        yield* Scope.close(scope, Exit.void)
-        assert.strictEqual(
-          starts.length,
-          2,
-          "an unconfirmed stream cannot be reused without native evidence"
-        )
-        assert.strictEqual(h.commands.filter((c) => c.method === "Page.stopScreencast").length, 1)
-      }).pipe(onTestClock)
-  )
+  it.effect("requires a native start outcome before joining an abandoned start whose reply never arrived", () =>
+    Effect.gen(function*() {
+      const h = yield* sentHeaders(true, true)
+      const page = yield* h.page.control
+      const a = yield* Effect.forkScoped(page.capability(Capability.Screencast))
+      yield* replyMetrics(h.browser, yield* Queue.take(h.screenshotWork))
+      yield* Queue.take(h.screenshotWork)
+      const scope = yield* Scope.make()
+      const b = yield* Effect.forkScoped(
+        page.capability(Capability.Screencast).pipe(Effect.provideService(Scope.Scope, scope))
+      )
+      const metrics = yield* Queue.take(h.screenshotWork)
+      yield* Fiber.interrupt(a)
+      yield* replyMetrics(h.browser, metrics)
+      yield* h.browser.delivered
+      yield* TestClock.adjust("0 millis")
+      const starts = h.commands.filter((c) => c.method === "Page.startScreencast")
+      if (starts.length > 1) {
+        const start = starts[1]!
+        yield* h.browser.receive({
+          id: start.id,
+          sessionId: start.sessionId,
+          error: { code: -32000, message: "Screencast is already active" }
+        })
+      }
+      yield* Fiber.join(b)
+      yield* Scope.close(scope, Exit.void)
+      assert.strictEqual(starts.length, 2, "an unconfirmed stream cannot be reused without native evidence")
+      assert.strictEqual(h.commands.filter((c) => c.method === "Page.stopScreencast").length, 1)
+    }).pipe(onTestClock))
 
-  it.effect(
-    "requires a fresh start when an abandoned success predates an already dispatched stop",
-    () =>
-      Effect.gen(function*() {
-        const h = yield* sentHeaders(true, true)
-        const page = yield* h.page.control
-        const a = yield* Effect.forkScoped(page.capability(Capability.Screencast))
-        yield* replyMetrics(h.browser, yield* Queue.take(h.screenshotWork))
-        const oldStart = yield* Queue.take(h.screenshotWork)
-        yield* Fiber.interrupt(a)
-        yield* TestClock.adjust("0 millis")
-        assert.strictEqual(h.commands.filter((c) => c.method === "Page.stopScreencast").length, 1)
-        const scope = yield* Scope.make()
-        const b = yield* Effect.forkScoped(
-          page.capability(Capability.Screencast).pipe(Effect.provideService(Scope.Scope, scope))
-        )
-        const metrics = yield* Queue.take(h.screenshotWork)
-        yield* h.browser.receive({ id: oldStart.id, sessionId: oldStart.sessionId, result: {} })
-        yield* h.browser.delivered
-        yield* replyMetrics(h.browser, metrics)
-        yield* h.browser.delivered
-        yield* TestClock.adjust("0 millis")
-        const starts = h.commands.filter((c) => c.method === "Page.startScreencast")
-        if (starts.length > 1) {
-          const fresh = starts[1]!
-          yield* h.browser.receive({ id: fresh.id, sessionId: fresh.sessionId, result: {} })
-        }
-        yield* Fiber.join(b)
-        assert.strictEqual(h.commands.filter((c) => c.method === "Page.stopScreencast").length, 1)
-        yield* Scope.close(scope, Exit.void)
-        assert.strictEqual(
-          starts.length,
-          2,
-          "a stop after the old start invalidates sharing its late success"
-        )
-        assert.strictEqual(h.commands.filter((c) => c.method === "Page.stopScreencast").length, 2)
-      }).pipe(onTestClock)
-  )
+  it.effect("requires a fresh start when an abandoned success predates an already dispatched stop", () =>
+    Effect.gen(function*() {
+      const h = yield* sentHeaders(true, true)
+      const page = yield* h.page.control
+      const a = yield* Effect.forkScoped(page.capability(Capability.Screencast))
+      yield* replyMetrics(h.browser, yield* Queue.take(h.screenshotWork))
+      const oldStart = yield* Queue.take(h.screenshotWork)
+      yield* Fiber.interrupt(a)
+      yield* TestClock.adjust("0 millis")
+      assert.strictEqual(h.commands.filter((c) => c.method === "Page.stopScreencast").length, 1)
+      const scope = yield* Scope.make()
+      const b = yield* Effect.forkScoped(
+        page.capability(Capability.Screencast).pipe(Effect.provideService(Scope.Scope, scope))
+      )
+      const metrics = yield* Queue.take(h.screenshotWork)
+      yield* h.browser.receive({ id: oldStart.id, sessionId: oldStart.sessionId, result: {} })
+      yield* h.browser.delivered
+      yield* replyMetrics(h.browser, metrics)
+      yield* h.browser.delivered
+      yield* TestClock.adjust("0 millis")
+      const starts = h.commands.filter((c) => c.method === "Page.startScreencast")
+      if (starts.length > 1) {
+        const fresh = starts[1]!
+        yield* h.browser.receive({ id: fresh.id, sessionId: fresh.sessionId, result: {} })
+      }
+      yield* Fiber.join(b)
+      assert.strictEqual(h.commands.filter((c) => c.method === "Page.stopScreencast").length, 1)
+      yield* Scope.close(scope, Exit.void)
+      assert.strictEqual(starts.length, 2, "a stop after the old start invalidates sharing its late success")
+      assert.strictEqual(h.commands.filter((c) => c.method === "Page.stopScreencast").length, 2)
+    }).pipe(onTestClock))
 
   it.effect("joins a confirmed session stream without sending another native start", () =>
     Effect.gen(function*() {
@@ -8045,9 +6908,7 @@ describe("Chromium screencast renderer readiness", () => {
       const first = yield* Scope.make()
       const second = yield* Scope.make()
       yield* page.capability(Capability.Screencast).pipe(Effect.provideService(Scope.Scope, first))
-      yield* page
-        .capability(Capability.Screencast)
-        .pipe(Effect.provideService(Scope.Scope, second))
+      yield* page.capability(Capability.Screencast).pipe(Effect.provideService(Scope.Scope, second))
       yield* Scope.close(first, Exit.void)
       const earlyStops = h.commands.filter((c) => c.method === "Page.stopScreencast").length
       yield* Scope.close(second, Exit.void)
@@ -8097,9 +6958,7 @@ describe("Chromium screencast renderer readiness", () => {
       const page = yield* h.page.control
       const scope = yield* Scope.make()
       const acquiring = yield* Effect.forkScoped(
-        Effect.exit(
-          page.capability(Capability.Screencast).pipe(Effect.provideService(Scope.Scope, scope))
-        )
+        Effect.exit(page.capability(Capability.Screencast).pipe(Effect.provideService(Scope.Scope, scope)))
       )
       yield* Queue.take(h.screenshotWork)
       const start = yield* Queue.take(h.screenshotWork)
@@ -8128,11 +6987,7 @@ describe("Chromium screencast renderer readiness", () => {
       yield* Fiber.interrupt(abandoned)
       yield* TestClock.adjust("0 millis")
       const beforeRetry = h.commands.filter((c) => c.method === "Page.stopScreencast").length
-      assert.strictEqual(
-        beforeRetry,
-        1,
-        "abandonment cleans uncertainty before a future consumer exists"
-      )
+      assert.strictEqual(beforeRetry, 1, "abandonment cleans uncertainty before a future consumer exists")
 
       const scope = yield* Scope.make()
       const retry = yield* Effect.forkScoped(
@@ -8156,10 +7011,7 @@ describe("Chromium screencast renderer readiness", () => {
 
       yield* Scope.close(scope, Exit.void)
       yield* TestClock.adjust("0 millis")
-      assert.strictEqual(
-        h.commands.filter((c) => c.method === "Page.stopScreencast").length,
-        beforeRetry + 1
-      )
+      assert.strictEqual(h.commands.filter((c) => c.method === "Page.stopScreencast").length, beforeRetry + 1)
     }).pipe(onTestClock))
 
   it.effect("keeps a second acquisition streaming when the first one's scope closes", () =>
@@ -8169,9 +7021,7 @@ describe("Chromium screencast renderer readiness", () => {
       const first = yield* Scope.make()
       const second = yield* Scope.make()
       yield* page.capability(Capability.Screencast).pipe(Effect.provideService(Scope.Scope, first))
-      yield* page
-        .capability(Capability.Screencast)
-        .pipe(Effect.provideService(Scope.Scope, second))
+      yield* page.capability(Capability.Screencast).pipe(Effect.provideService(Scope.Scope, second))
       yield* Scope.close(first, Exit.void)
       yield* TestClock.adjust("0 millis")
       assert.strictEqual(
@@ -8189,13 +7039,12 @@ describe("Chromium screencast renderer readiness", () => {
       const h = yield* sentHeaders(false, true)
       const page = yield* h.page.control
       const scope = yield* Scope.make()
-      const pending = yield* Effect.forkScoped(
-        Effect.exit(
-          page
-            .capability(Capability.Screencast)
-            .pipe(Deadline.within("1 second"), Effect.provideService(Scope.Scope, scope))
+      const pending = yield* Effect.forkScoped(Effect.exit(
+        page.capability(Capability.Screencast).pipe(
+          Deadline.within("1 second"),
+          Effect.provideService(Scope.Scope, scope)
         )
-      )
+      ))
       yield* Queue.take(h.screenshotWork)
       const start = yield* Queue.take(h.screenshotWork)
       assert.strictEqual(start.method, "Page.startScreencast")
@@ -8214,77 +7063,62 @@ describe("Chromium screencast renderer readiness", () => {
     }).pipe(onTestClock))
 
   for (const terminal of ["reject", "malformed", "detach", "deadline", "interrupt"] as const) {
-    it.effect(
-      `prevents start after metrics ${terminal} and a late reply, closing the caller scope`,
-      () =>
-        Effect.gen(function*() {
-          const h = yield* sentHeaders(true)
-          const page = yield* h.page.control
-          const scope = yield* Scope.make()
-          const pending = yield* Effect.forkScoped(
-            Effect.exit(
-              page
-                .capability(Capability.Screencast)
-                .pipe(Deadline.within("1 second"), Effect.provideService(Scope.Scope, scope))
-            )
+    it.effect(`prevents start after metrics ${terminal} and a late reply, closing the caller scope`, () =>
+      Effect.gen(function*() {
+        const h = yield* sentHeaders(true)
+        const page = yield* h.page.control
+        const scope = yield* Scope.make()
+        const pending = yield* Effect.forkScoped(Effect.exit(
+          page.capability(Capability.Screencast).pipe(
+            Deadline.within("1 second"),
+            Effect.provideService(Scope.Scope, scope)
           )
-          const first = yield* Queue.take(h.screenshotWork)
-          assert.strictEqual(first.method, "Page.getLayoutMetrics")
-          if (terminal === "deadline") yield* TestClock.adjust("1 second")
-          if (terminal === "interrupt") yield* Fiber.interrupt(pending)
-          if (terminal === "detach") {
-            yield* h.browser.receive({
-              method: "Target.detachedFromTarget",
-              params: { sessionId: "S1", targetId: "76F3487A52CF4F79FE4AD28961E44D32" }
-            })
-          }
-          if (terminal === "reject") {
-            yield* h.browser.receive({
-              id: first.id,
-              sessionId: first.sessionId,
-              error: { code: -32000, message: "renderer metrics failed" }
-            })
-          }
-          if (terminal === "malformed") {
-            yield* h.browser.receive({ id: first.id, sessionId: first.sessionId, result: {} })
-          }
-          if (terminal !== "interrupt") {
-            const exit = yield* Fiber.join(pending)
-            assert(Exit.isFailure(exit))
-            const error = Exit.findErrorOption(exit)
-            assert(Option.isSome(error))
-            if (terminal === "deadline") {
-              assert(Deadline.isTimeout(error.value))
-              assert.strictEqual(error.value.phase, "dispatchedUnconfirmed")
-            } else {
-              assert(Capability.isCapabilityError(error.value))
-              assert.strictEqual(error.value.reason._tag, "BackendFailure")
-              if (error.value.reason._tag === "BackendFailure") {
-                assert.strictEqual(
-                  error.value.reason.method,
-                  terminal === "detach" ? "unknown" : "Page.getLayoutMetrics"
-                )
-                assert.strictEqual(
-                  error.value.reason.kind,
-                  terminal === "malformed" ? "IncompatibleResponse" : "Rejected"
-                )
-              }
+        ))
+        const first = yield* Queue.take(h.screenshotWork)
+        assert.strictEqual(first.method, "Page.getLayoutMetrics")
+        if (terminal === "deadline") yield* TestClock.adjust("1 second")
+        if (terminal === "interrupt") yield* Fiber.interrupt(pending)
+        if (terminal === "detach") {
+          yield* h.browser.receive({
+            method: "Target.detachedFromTarget",
+            params: { sessionId: "S1", targetId: "76F3487A52CF4F79FE4AD28961E44D32" }
+          })
+        }
+        if (terminal === "reject") {
+          yield* h.browser.receive({
+            id: first.id,
+            sessionId: first.sessionId,
+            error: { code: -32000, message: "renderer metrics failed" }
+          })
+        }
+        if (terminal === "malformed") yield* h.browser.receive({ id: first.id, sessionId: first.sessionId, result: {} })
+        if (terminal !== "interrupt") {
+          const exit = yield* Fiber.join(pending)
+          assert(Exit.isFailure(exit))
+          const error = Exit.findErrorOption(exit)
+          assert(Option.isSome(error))
+          if (terminal === "deadline") {
+            assert(Deadline.isTimeout(error.value))
+            assert.strictEqual(error.value.phase, "dispatchedUnconfirmed")
+          } else {
+            assert(Capability.isCapabilityError(error.value))
+            assert.strictEqual(error.value.reason._tag, "BackendFailure")
+            if (error.value.reason._tag === "BackendFailure") {
+              assert.strictEqual(error.value.reason.method, terminal === "detach" ? "unknown" : "Page.getLayoutMetrics")
+              assert.strictEqual(
+                error.value.reason.kind,
+                terminal === "malformed" ? "IncompatibleResponse" : "Rejected"
+              )
             }
           }
-          yield* Scope.close(scope, Exit.void)
-          yield* replyMetrics(h.browser, first)
-          yield* h.browser.delivered
-          yield* TestClock.adjust("0 millis")
-          assert.strictEqual(
-            h.commands.filter((c) => c.method === "Page.startScreencast").length,
-            0
-          )
-          assert.strictEqual(
-            h.commands.filter((c) => c.method === "Page.stopScreencast").length,
-            0
-          )
-        }).pipe(onTestClock)
-    )
+        }
+        yield* Scope.close(scope, Exit.void)
+        yield* replyMetrics(h.browser, first)
+        yield* h.browser.delivered
+        yield* TestClock.adjust("0 millis")
+        assert.strictEqual(h.commands.filter((c) => c.method === "Page.startScreencast").length, 0)
+        assert.strictEqual(h.commands.filter((c) => c.method === "Page.stopScreencast").length, 0)
+      }).pipe(onTestClock))
   }
 })
 
@@ -8328,10 +7162,7 @@ describe("CDP owned Chromium shutdown", () => {
                 continue
               }
               if (mode === "failed handshake") {
-                yield* browser.receive({
-                  id: command.id,
-                  error: { code: -1, message: "handshake rejected" }
-                })
+                yield* browser.receive({ id: command.id, error: { code: -1, message: "handshake rejected" } })
                 continue
               }
               const result = command.method === "Browser.getVersion"
@@ -8349,7 +7180,7 @@ describe("CDP owned Chromium shutdown", () => {
             }
           }).pipe(Effect.forkScoped)
           const options = {
-            ownership: mode === "attached" ? ("attached" as const) : ("launched" as const),
+            ownership: mode === "attached" ? "attached" as const : "launched" as const,
             sink: () => Effect.void,
             exited: Deferred.await(exited)
           }
@@ -8373,7 +7204,7 @@ describe("CDP owned Chromium shutdown", () => {
             ),
             Effect.forkScoped
           )
-          const closing = yield* mode === "interrupted caller"
+          const closing = yield* (mode === "interrupted caller"
             ? Effect.gen(function*() {
               yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
               return yield* Effect.never
@@ -8381,7 +7212,7 @@ describe("CDP owned Chromium shutdown", () => {
             : Scope.close(scope, Exit.void).pipe(
               mode === "expired deadline" ? Deadline.within("0 millis") : (self) => self,
               Effect.forkChild
-            )
+            ))
           yield* drain
           const interrupted = mode === "interrupted caller"
             ? yield* Fiber.interrupt(closing).pipe(Effect.forkChild)
@@ -8454,13 +7285,7 @@ const initScriptPage = Effect.fnUntraced(function*(browserContextId?: string) {
         : command.method === "Page.getFrameTree"
         ? {
           frameTree: {
-            frame: {
-              id: "T1",
-              loaderId: "initial",
-              url: "about:blank",
-              securityOrigin: "://",
-              mimeType: "text/html"
-            }
+            frame: { id: "T1", loaderId: "initial", url: "about:blank", securityOrigin: "://", mimeType: "text/html" }
           }
         }
         : command.method === "Page.getLayoutMetrics"
@@ -8485,17 +7310,15 @@ const initScriptPage = Effect.fnUntraced(function*(browserContextId?: string) {
       yield* reply
     }
   }).pipe(Effect.forkScoped)
-  const services = yield* Layer.build(
-    BrowserImpl.layer((sink) =>
-      CdpAdapter.connect(browser.transport, {
-        ownership: "attached",
-        sink: Effect.fnUntraced(function*(fact) {
-          yield* sink(fact)
-          if (fact._tag === "PageReady") yield* Deferred.succeed(ready, undefined)
-        })
+  const services = yield* Layer.build(BrowserImpl.layer((sink) =>
+    CdpAdapter.connect(browser.transport, {
+      ownership: "attached",
+      sink: Effect.fnUntraced(function*(fact) {
+        yield* sink(fact)
+        if (fact._tag === "PageReady") yield* Deferred.succeed(ready, undefined)
       })
-    )
-  )
+    })
+  ))
   yield* browser.receive({
     method: "Target.attachedToTarget",
     params: {
@@ -8525,9 +7348,7 @@ const initScriptPage = Effect.fnUntraced(function*(browserContextId?: string) {
      * order the commands arrived, and returns it.
      */
     hold: (method: string) =>
-      Effect.sync(() => holding.set(method, (holding.get(method) ?? 0) + 1)).pipe(
-        Effect.as(Queue.take(held))
-      )
+      Effect.sync(() => holding.set(method, (holding.get(method) ?? 0) + 1)).pipe(Effect.as(Queue.take(held)))
   }
 })
 
@@ -8541,13 +7362,7 @@ describe("Chromium WebUI navigation diagnostics", () => {
         assert(error._tag === "PageError" && error.reason._tag === "Unsupported", String(error))
         assert.strictEqual(error.reason.capability, "navigation to chrome://settings")
         assert.include(error.message, error.reason.capability)
-        for (
-          const marker of [
-            "webui-password-marker",
-            "webui-query-marker",
-            "webui-fragment-marker"
-          ]
-        ) {
+        for (const marker of ["webui-password-marker", "webui-query-marker", "webui-fragment-marker"]) {
           assert.notInclude(error.message, marker)
         }
       }).pipe(onTestClock))
@@ -8555,233 +7370,192 @@ describe("Chromium WebUI navigation diagnostics", () => {
 })
 
 describe("Chromium init-script writes cut short by a deadline", () => {
-  it.effect(
-    "keeps the next declaration working after a remove whose reply came after the deadline",
-    () =>
-      Effect.gen(function*() {
-        const h = yield* initScriptPage()
-        yield* h.page.addInitScript({ source: "self.first = true" })
-        const remove = yield* h.hold("Page.removeScriptToEvaluateOnNewDocument")
-        const replacing = yield* Effect.forkScoped(
-          h.page
-            .addInitScript({ source: "self.second = true" })
-            .pipe(Deadline.within("1 second"), Effect.flip)
-        )
-        const reply = yield* remove
-        yield* TestClock.adjust("1 second")
-        assert(Deadline.isTimeout(yield* Fiber.join(replacing)))
-        // Chromium has carried out the remove; only its reply comes after the deadline.
-        yield* reply
-        yield* TestClock.adjust("0 millis")
-        const next = yield* Effect.exit(h.page.addInitScript({ source: "self.third = true" }))
-        assert(
-          Exit.isSuccess(next),
-          `the next declaration failed: ${Exit.isFailure(next) ? String(next.cause) : ""}`
-        )
-        assert.deepStrictEqual(h.rejected, [], "a script was removed twice")
-      }).pipe(onTestClock)
-  )
+  it.effect("keeps the next declaration working after a remove whose reply came after the deadline", () =>
+    Effect.gen(function*() {
+      const h = yield* initScriptPage()
+      yield* h.page.addInitScript({ source: "self.first = true" })
+      const remove = yield* h.hold("Page.removeScriptToEvaluateOnNewDocument")
+      const replacing = yield* Effect.forkScoped(
+        h.page.addInitScript({ source: "self.second = true" }).pipe(Deadline.within("1 second"), Effect.flip)
+      )
+      const reply = yield* remove
+      yield* TestClock.adjust("1 second")
+      assert(Deadline.isTimeout(yield* Fiber.join(replacing)))
+      // Chromium has carried out the remove; only its reply comes after the deadline.
+      yield* reply
+      yield* TestClock.adjust("0 millis")
+      const next = yield* Effect.exit(h.page.addInitScript({ source: "self.third = true" }))
+      assert(Exit.isSuccess(next), `the next declaration failed: ${Exit.isFailure(next) ? String(next.cause) : ""}`)
+      assert.deepStrictEqual(h.rejected, [], "a script was removed twice")
+    }).pipe(onTestClock))
 
   // The replacing declaration's caller gives its commands 10 ms. That write's removal gets no reply in time, so the
   // declaration fails, and its release rewrites the scripts under the same caller's timeout: it asks for the removal
   // again, and that reply is held too. Holding both leaves no reply to race the real 10 ms timer.
-  it.effect(
-    "keeps the next declaration working after a remove whose reply also misses CommandTimeout",
-    () =>
-      Effect.gen(function*() {
-        const h = yield* initScriptPage()
-        yield* h.page.addInitScript({ source: "self.first = true" })
-        const remove = yield* h.hold("Page.removeScriptToEvaluateOnNewDocument")
-        const reask = yield* h.hold("Page.removeScriptToEvaluateOnNewDocument")
-        const replacing = yield* Effect.forkScoped(
-          h.page
-            .addInitScript({ source: "self.second = true" })
-            .pipe(Protocol.withCommandTimeout("10 millis"), Effect.exit)
+  it.effect("keeps the next declaration working after a remove whose reply also misses CommandTimeout", () =>
+    Effect.gen(function*() {
+      const h = yield* initScriptPage()
+      yield* h.page.addInitScript({ source: "self.first = true" })
+      const remove = yield* h.hold("Page.removeScriptToEvaluateOnNewDocument")
+      const reask = yield* h.hold("Page.removeScriptToEvaluateOnNewDocument")
+      const replacing = yield* Effect.forkScoped(
+        h.page.addInitScript({ source: "self.second = true" }).pipe(
+          Protocol.withCommandTimeout("10 millis"),
+          Effect.exit
         )
-        const removed = yield* remove
-        const rejectedLate = yield* reask
-        // Wait for the independent writes' real command timers, not the operation's test clock.
-        assert(Exit.isFailure(yield* Fiber.join(replacing)))
-        // Chromium removed the script; its reply comes after the command wait ended.
-        yield* removed
-        yield* TestClock.adjust("0 millis")
-        const next = yield* Effect.exit(h.page.addInitScript({ source: "self.third = true" }))
-        assert(
-          Exit.isSuccess(next),
-          `the next declaration failed: ${Exit.isFailure(next) ? String(next.cause) : ""}`
-        )
-        // Chromium's rejection of the release's re-ask came after its command wait ended too, so the removal was still
-        // unconfirmed; the next declaration asked once more, and that answer settled it.
-        yield* rejectedLate
-        yield* TestClock.adjust("0 millis")
-        assert.deepStrictEqual(
-          h.rejected,
-          ["script-1", "script-1"],
-          "the unanswered removal was not settled"
-        )
-        yield* h.page.addInitScript({ source: "self.fourth = true" })
-        assert.deepStrictEqual(
-          h.rejected,
-          ["script-1", "script-1"],
-          "a settled removal was sent again"
-        )
-      }).pipe(onTestClock)
-  )
+      )
+      const removed = yield* remove
+      const rejectedLate = yield* reask
+      // Wait for the independent writes' real command timers, not the operation's test clock.
+      assert(Exit.isFailure(yield* Fiber.join(replacing)))
+      // Chromium removed the script; its reply comes after the command wait ended.
+      yield* removed
+      yield* TestClock.adjust("0 millis")
+      const next = yield* Effect.exit(h.page.addInitScript({ source: "self.third = true" }))
+      assert(Exit.isSuccess(next), `the next declaration failed: ${Exit.isFailure(next) ? String(next.cause) : ""}`)
+      // Chromium's rejection of the release's re-ask came after its command wait ended too, so the removal was still
+      // unconfirmed; the next declaration asked once more, and that answer settled it.
+      yield* rejectedLate
+      yield* TestClock.adjust("0 millis")
+      assert.deepStrictEqual(h.rejected, ["script-1", "script-1"], "the unanswered removal was not settled")
+      yield* h.page.addInitScript({ source: "self.fourth = true" })
+      assert.deepStrictEqual(h.rejected, ["script-1", "script-1"], "a settled removal was sent again")
+    }).pipe(onTestClock))
 
-  it.effect(
-    "removes on release the script an add whose reply came after the deadline installed",
-    () =>
-      Effect.gen(function*() {
-        const h = yield* initScriptPage()
-        const scope = yield* Scope.make()
-        const add = yield* h.hold("Page.addScriptToEvaluateOnNewDocument")
-        const adding = yield* Effect.forkScoped(
-          h.page
-            .addInitScript({ source: "self.cutShort = true" })
-            .pipe(Deadline.within("1 second"), Scope.provide(scope), Effect.flip)
+  it.effect("removes on release the script an add whose reply came after the deadline installed", () =>
+    Effect.gen(function*() {
+      const h = yield* initScriptPage()
+      const scope = yield* Scope.make()
+      const add = yield* h.hold("Page.addScriptToEvaluateOnNewDocument")
+      const adding = yield* Effect.forkScoped(
+        h.page.addInitScript({ source: "self.cutShort = true" }).pipe(
+          Deadline.within("1 second"),
+          Scope.provide(scope),
+          Effect.flip
         )
-        const reply = yield* add
-        yield* TestClock.adjust("1 second")
-        assert(Deadline.isTimeout(yield* Fiber.join(adding)))
-        // Chromium has installed the script; only its reply comes after the deadline.
-        yield* reply
-        yield* TestClock.adjust("0 millis")
-        yield* Scope.close(scope, Exit.void)
-        // A later write on the target waits for any earlier one, so once it returns the record has settled.
-        yield* h.page.addInitScript({ source: "self.later = true" })
-        yield* TestClock.adjust("0 millis")
-        const installed = [...h.live].filter(([, source]) => source.includes("self.cutShort"))
-        assert.deepStrictEqual(
-          installed,
-          [],
-          "the script the timed-out add installed is still in Chromium"
-        )
-        assert.deepStrictEqual(h.rejected, [], "a script was removed twice")
-      }).pipe(onTestClock)
-  )
+      )
+      const reply = yield* add
+      yield* TestClock.adjust("1 second")
+      assert(Deadline.isTimeout(yield* Fiber.join(adding)))
+      // Chromium has installed the script; only its reply comes after the deadline.
+      yield* reply
+      yield* TestClock.adjust("0 millis")
+      yield* Scope.close(scope, Exit.void)
+      // A later write on the target waits for any earlier one, so once it returns the record has settled.
+      yield* h.page.addInitScript({ source: "self.later = true" })
+      yield* TestClock.adjust("0 millis")
+      const installed = [...h.live].filter(([, source]) => source.includes("self.cutShort"))
+      assert.deepStrictEqual(installed, [], "the script the timed-out add installed is still in Chromium")
+      assert.deepStrictEqual(h.rejected, [], "a script was removed twice")
+    }).pipe(onTestClock))
 })
 
 describe("CDP WebSocket bridge", () => {
-  it.effect(
-    "delivers a binding call that arrived while its target's session was held, once the sync folds its realm",
-    () =>
-      Effect.gen(function*() {
-        const browser = yield* makeBrowser
-        const received = yield* Deferred.make<string>()
-        const bridgeScope = yield* Scope.make()
-        yield* Effect.addFinalizer(() => Scope.close(bridgeScope, Exit.void))
-        const bridge: Adapter.HostBridge = {
-          name: "__striderWebSocketTest",
-          token: "token",
-          scope: bridgeScope,
-          captured: () => Effect.void,
-          receive: (realm) => {
-            Deferred.doneUnsafe(received, Effect.succeed(realm))
-            return true
-          },
-          ended: () => {},
-          failed: () => {}
-        }
-        const ready = yield* Deferred.make<void>()
-        yield* Effect.gen(function*() {
-          while (true) {
-            const command = yield* browser.next
-            if (command.sessionId === "S1" && command.method === "Runtime.addBinding") {
-              // The realm and a call through the binding arrive while the session's sync is still running, and
-              // nothing arrives for the session after it
-              yield* browser.receive({
-                sessionId: "S1",
-                method: "Runtime.executionContextCreated",
-                params: {
-                  context: {
-                    id: 1,
-                    uniqueId: "context-1",
-                    origin: "https://target.test",
-                    name: "",
-                    auxData: { frameId: "T1", isDefault: true, type: "default" }
-                  }
-                }
-              })
-              yield* browser.receive({
-                sessionId: "S1",
-                method: "Runtime.bindingCalled",
-                params: { name: bridge.name, payload: "{}", executionContextId: 1 }
-              })
-            }
+  it.effect("delivers a binding call that arrived while its target's session was held, once the sync folds its realm", () =>
+    Effect.gen(function*() {
+      const browser = yield* makeBrowser
+      const received = yield* Deferred.make<string>()
+      const bridgeScope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(bridgeScope, Exit.void))
+      const bridge: Adapter.HostBridge = {
+        name: "__striderWebSocketTest",
+        token: "token",
+        scope: bridgeScope,
+        captured: () => Effect.void,
+        receive: (realm) => {
+          Deferred.doneUnsafe(received, Effect.succeed(realm))
+          return true
+        },
+        ended: () => {},
+        failed: () => {}
+      }
+      const ready = yield* Deferred.make<void>()
+      yield* Effect.gen(function*() {
+        while (true) {
+          const command = yield* browser.next
+          if (command.sessionId === "S1" && command.method === "Runtime.addBinding") {
+            // The realm and a call through the binding arrive while the session's sync is still running, and
+            // nothing arrives for the session after it
             yield* browser.receive({
-              id: command.id,
-              sessionId: command.sessionId,
-              result: command.method === "Browser.getVersion"
-                ? {
-                  protocolVersion: "1.3",
-                  product: "Chrome/155.0.8059.79",
-                  revision: "test",
-                  userAgent: "HeadlessChrome",
-                  jsVersion: "test"
+              sessionId: "S1",
+              method: "Runtime.executionContextCreated",
+              params: {
+                context: {
+                  id: 1,
+                  uniqueId: "context-1",
+                  origin: "https://target.test",
+                  name: "",
+                  auxData: { frameId: "T1", isDefault: true, type: "default" }
                 }
-                : command.method === "Target.getBrowserContexts"
-                ? { browserContextIds: [] }
-                : command.method === "Page.getFrameTree"
-                ? {
-                  frameTree: {
-                    frame: {
-                      id: "T1",
-                      loaderId: "initial",
-                      url: "https://target.test/",
-                      securityOrigin: "https://target.test",
-                      mimeType: "text/html"
-                    }
-                  }
-                }
-                : command.method === "Page.addScriptToEvaluateOnNewDocument"
-                ? { identifier: `script-${command.id}` }
-                : {}
+              }
+            })
+            yield* browser.receive({
+              sessionId: "S1",
+              method: "Runtime.bindingCalled",
+              params: { name: bridge.name, payload: "{}", executionContextId: 1 }
             })
           }
-        }).pipe(Effect.forkScoped)
-        const adapter = yield* CdpAdapter.connect(browser.transport, {
-          ownership: "launched",
-          sink: (fact) =>
-            fact._tag === "PageReady" || fact._tag === "PageInitializationFailed"
-              ? Deferred.succeed(ready, undefined).pipe(Effect.asVoid)
-              : Effect.void
-        })
-        yield* adapter.declare(
-          { _tag: "UserContext", context: adapter.defaultContext },
-          {
-            _tag: "InitScript",
-            hostBridge: bridge,
-            source: "",
-            world: { _tag: "Main" },
-            phase: "user",
-            workers: false,
-            timing: "beforeAuthorScript",
-            after: []
-          }
-        )
-        yield* browser.receive({
-          method: "Target.attachedToTarget",
-          params: {
-            sessionId: "S1",
-            targetInfo: {
-              targetId: "T1",
-              type: "page",
-              title: "",
-              url: "https://target.test/",
-              attached: true
-            },
-            waitingForDebugger: false
-          }
-        })
-        yield* Deferred.await(ready)
-        const realm = yield* Deferred.await(received).pipe(
-          Effect.timeoutOption("1 second"),
-          TestClock.withLive
-        )
-        assert.isTrue(Option.isSome(realm), "the parked binding call must reach the bridge")
-        yield* browser.lose("test complete")
-      }).pipe(Effect.scoped)
-  )
+          yield* browser.receive({
+            id: command.id,
+            sessionId: command.sessionId,
+            result: command.method === "Browser.getVersion"
+              ? {
+                protocolVersion: "1.3",
+                product: "Chrome/155.0.8059.79",
+                revision: "test",
+                userAgent: "HeadlessChrome",
+                jsVersion: "test"
+              }
+              : command.method === "Target.getBrowserContexts"
+              ? { browserContextIds: [] }
+              : command.method === "Page.getFrameTree"
+              ? {
+                frameTree: {
+                  frame: {
+                    id: "T1",
+                    loaderId: "initial",
+                    url: "https://target.test/",
+                    securityOrigin: "https://target.test",
+                    mimeType: "text/html"
+                  }
+                }
+              }
+              : command.method === "Page.addScriptToEvaluateOnNewDocument"
+              ? { identifier: `script-${command.id}` }
+              : {}
+          })
+        }
+      }).pipe(Effect.forkScoped)
+      const adapter = yield* CdpAdapter.connect(browser.transport, {
+        ownership: "launched",
+        sink: (fact) =>
+          fact._tag === "PageReady" || fact._tag === "PageInitializationFailed"
+            ? Deferred.succeed(ready, undefined).pipe(Effect.asVoid)
+            : Effect.void
+      })
+      yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
+        _tag: "InitScript",
+        hostBridge: bridge,
+        source: "",
+        world: { _tag: "Main" },
+        phase: "user",
+        workers: false,
+        timing: "beforeAuthorScript",
+        after: []
+      })
+      yield* browser.receive({
+        method: "Target.attachedToTarget",
+        params: {
+          sessionId: "S1",
+          targetInfo: { targetId: "T1", type: "page", title: "", url: "https://target.test/", attached: true },
+          waitingForDebugger: false
+        }
+      })
+      yield* Deferred.await(ready)
+      const realm = yield* Deferred.await(received).pipe(Effect.timeoutOption("1 second"), TestClock.withLive)
+      assert.isTrue(Option.isSome(realm), "the parked binding call must reach the bridge")
+      yield* browser.lose("test complete")
+    }).pipe(Effect.scoped))
 
   it.effect(
     "holds host-bridge captures and binding calls until RealmAdded reaches the sink after a held document response",
@@ -8863,30 +7637,21 @@ describe("CDP WebSocket bridge", () => {
                 }
               })
           })
-          yield* adapter.declare(
-            { _tag: "UserContext", context: adapter.defaultContext },
-            {
-              _tag: "InitScript",
-              hostBridge: bridge,
-              source: "",
-              world: { _tag: "Main" },
-              phase: "user",
-              workers: false,
-              timing: "beforeAuthorScript",
-              after: []
-            }
-          )
+          yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
+            _tag: "InitScript",
+            hostBridge: bridge,
+            source: "",
+            world: { _tag: "Main" },
+            phase: "user",
+            workers: false,
+            timing: "beforeAuthorScript",
+            after: []
+          })
           yield* browser.receive({
             method: "Target.attachedToTarget",
             params: {
               sessionId: "S1",
-              targetInfo: {
-                targetId: "T1",
-                type: "page",
-                title: "",
-                url: "https://target.test/",
-                attached: true
-              },
+              targetInfo: { targetId: "T1", type: "page", title: "", url: "https://target.test/", attached: true },
               waitingForDebugger: false
             }
           })
@@ -8995,18 +7760,11 @@ describe("CDP WebSocket bridge", () => {
             JSON.stringify({ token: "token", sequence: 4, type: "socketClosed", id: "observed-1" })
           ]
           for (const payload of expectedPayloads) {
-            yield* send("Runtime.bindingCalled", {
-              name: bridge.name,
-              payload,
-              executionContextId: 3
-            })
+            yield* send("Runtime.bindingCalled", { name: bridge.name, payload, executionContextId: 3 })
           }
           yield* browser.delivered
           yield* drain
-          assert.isUndefined(
-            fixtureRealm,
-            "RealmAdded must still be held before ExtraInfo arrives"
-          )
+          assert.isUndefined(fixtureRealm, "RealmAdded must still be held before ExtraInfo arrives")
           assert.deepStrictEqual(
             [...timeline],
             [],
@@ -9025,10 +7783,7 @@ describe("CDP WebSocket bridge", () => {
           })
           yield* browser.delivered
           yield* drain
-          assert.isDefined(
-            fixtureRealm,
-            "RealmAdded must reach the sink once ExtraInfo releases the hold"
-          )
+          assert.isDefined(fixtureRealm, "RealmAdded must reach the sink once ExtraInfo releases the hold")
           assert.strictEqual(
             timeline[0],
             "RealmAdded",
@@ -9108,24 +7863,21 @@ describe("CDP WebSocket bridge", () => {
                 }
                 : command.method === "Page.addScriptToEvaluateOnNewDocument"
                 ? { identifier: `script-${command.id}` }
-                : command.method === "Runtime.callFunctionOn" ||
-                    command.method === "Runtime.evaluate"
+                : command.method === "Runtime.callFunctionOn" || command.method === "Runtime.evaluate"
                 ? { result: { type: "object", objectId: "initial-holder" } }
                 : {}
               yield* browser.receive({ id: command.id, sessionId: command.sessionId, result })
             }
           }).pipe(Effect.forkScoped)
-          const services = yield* Layer.build(
-            BrowserImpl.layer((sink) =>
-              CdpAdapter.connect(browser.transport, {
-                ownership: "launched",
-                sink: Effect.fnUntraced(function*(fact) {
-                  yield* sink(fact)
-                  if (fact._tag === "PageReady") yield* Deferred.succeed(ready, undefined)
-                })
+          const services = yield* Layer.build(BrowserImpl.layer((sink) =>
+            CdpAdapter.connect(browser.transport, {
+              ownership: "launched",
+              sink: Effect.fnUntraced(function*(fact) {
+                yield* sink(fact)
+                if (fact._tag === "PageReady") yield* Deferred.succeed(ready, undefined)
               })
-            )
-          )
+            })
+          ))
           yield* browser.receive({
             method: "Target.attachedToTarget",
             params: {
@@ -9148,10 +7900,7 @@ describe("CDP WebSocket bridge", () => {
           assert.isDefined(bindingName, "observeWebSockets must add its CDP binding")
           assert.isDefined(bridgeToken, "observeWebSockets must install its preload script")
 
-          const watched = yield* NetworkConnection.next(page, {
-            kind: "webSocket",
-            observedBy: "script"
-          })
+          const watched = yield* NetworkConnection.next(page, { kind: "webSocket", observedBy: "script" })
           const waiting = yield* Effect.forkScoped(watched)
           const fixtureUrl = "http://127.0.0.1/fixture"
           yield* send("Page.frameStartedNavigating", {
@@ -9239,13 +7988,7 @@ describe("CDP WebSocket bridge", () => {
           for (
             const payload of [
               { token: bridgeToken, sequence: 1, type: "ready", id: "" },
-              {
-                token: bridgeToken,
-                sequence: 2,
-                type: "socketCreated",
-                id: "observed-1",
-                url: "ws://127.0.0.1/ws"
-              },
+              { token: bridgeToken, sequence: 2, type: "socketCreated", id: "observed-1", url: "ws://127.0.0.1/ws" },
               { token: bridgeToken, sequence: 3, type: "socketOpened", id: "observed-1" },
               {
                 token: bridgeToken,
@@ -9380,30 +8123,21 @@ describe("CDP WebSocket bridge", () => {
                 }
               })
           })
-          yield* adapter.declare(
-            { _tag: "UserContext", context: adapter.defaultContext },
-            {
-              _tag: "InitScript",
-              hostBridge: bridge,
-              source: "",
-              world: { _tag: "Main" },
-              phase: "user",
-              workers: false,
-              timing: "beforeAuthorScript",
-              after: []
-            }
-          )
+          yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
+            _tag: "InitScript",
+            hostBridge: bridge,
+            source: "",
+            world: { _tag: "Main" },
+            phase: "user",
+            workers: false,
+            timing: "beforeAuthorScript",
+            after: []
+          })
           yield* browser.receive({
             method: "Target.attachedToTarget",
             params: {
               sessionId: "S1",
-              targetInfo: {
-                targetId: "T1",
-                type: "page",
-                title: "",
-                url: "https://target.test/",
-                attached: true
-              },
+              targetInfo: { targetId: "T1", type: "page", title: "", url: "https://target.test/", attached: true },
               waitingForDebugger: false
             }
           })
@@ -9494,11 +8228,7 @@ describe("CDP WebSocket bridge", () => {
           })
           const expected = Array.from({ length: 100 }, (_, i) => JSON.stringify({ seq: i + 1 }))
           for (const payload of expected) {
-            yield* send("Runtime.bindingCalled", {
-              name: bridge.name,
-              payload,
-              executionContextId: 3
-            })
+            yield* send("Runtime.bindingCalled", { name: bridge.name, payload, executionContextId: 3 })
           }
           yield* browser.delivered
           yield* drain
@@ -9517,11 +8247,7 @@ describe("CDP WebSocket bridge", () => {
           })
           yield* browser.delivered
           yield* drain
-          assert.deepStrictEqual(
-            failed,
-            [],
-            "a burst of 100 binding calls must fit within the 4096 parking bound"
-          )
+          assert.deepStrictEqual(failed, [], "a burst of 100 binding calls must fit within the 4096 parking bound")
           assert.strictEqual(timeline[0], "RealmAdded")
           assert.deepStrictEqual(
             timeline.filter((entry) => entry.startsWith("captured:")),
@@ -9613,30 +8339,21 @@ describe("CDP WebSocket bridge", () => {
                 : Effect.void
             }
           })
-          yield* adapter.declare(
-            { _tag: "UserContext", context: adapter.defaultContext },
-            {
-              _tag: "InitScript",
-              hostBridge: bridge,
-              source: "",
-              world: { _tag: "Main" },
-              phase: "user",
-              workers: false,
-              timing: "beforeAuthorScript",
-              after: []
-            }
-          )
+          yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
+            _tag: "InitScript",
+            hostBridge: bridge,
+            source: "",
+            world: { _tag: "Main" },
+            phase: "user",
+            workers: false,
+            timing: "beforeAuthorScript",
+            after: []
+          })
           yield* browser.receive({
             method: "Target.attachedToTarget",
             params: {
               sessionId: "S1",
-              targetInfo: {
-                targetId: "T1",
-                type: "page",
-                title: "",
-                url: "https://target.test/",
-                attached: true
-              },
+              targetInfo: { targetId: "T1", type: "page", title: "", url: "https://target.test/", attached: true },
               waitingForDebugger: false
             }
           })
@@ -9727,16 +8444,8 @@ describe("CDP WebSocket bridge", () => {
               timestamp: 100.12
             })
           yield* capture("holder-discard")
-          yield* send("Runtime.bindingCalled", {
-            name: bridge.name,
-            payload: "one",
-            executionContextId: 3
-          })
-          yield* send("Runtime.bindingCalled", {
-            name: bridge.name,
-            payload: "two",
-            executionContextId: 3
-          })
+          yield* send("Runtime.bindingCalled", { name: bridge.name, payload: "one", executionContextId: 3 })
+          yield* send("Runtime.bindingCalled", { name: bridge.name, payload: "two", executionContextId: 3 })
           yield* browser.delivered
           yield* drain
           if (closing === "realm") {
@@ -9785,174 +8494,145 @@ describe("CDP WebSocket bridge", () => {
 })
 
 describe("CDP context publication", () => {
-  const lateCreation = Effect.fnUntraced(function*(
-    refuseDisposal: boolean,
-    stallDisposalWrite = false,
-    stallRelease = false
-  ) {
-    const wire = yield* makeBrowser
-    const queued = yield* Deferred.make<void>()
-    const deliver = yield* Deferred.make<void>()
-    const finished = yield* Deferred.make<void>()
-    const releasing = yield* Deferred.make<void>()
-    const resumeRelease = yield* Deferred.make<void>()
-    const disposalWriting = yield* Deferred.make<void>()
-    const resumeDisposalWrite = yield* Deferred.make<void>()
-    let initializationFailure: Adapter.AdapterError | Deadline.Timeout | undefined
-    const sent: Array<string> = []
-    let createdId: (Adapter.Fact & { readonly _tag: "UserContextAdded" }) | undefined
-    yield* Effect.gen(function*() {
-      while (true) {
-        const command = yield* wire.next
-        sent.push(command.method)
-        // The new context's initialization fails
-        if (
-          command.method === "Browser.setDownloadBehavior" &&
-          (command.params as { browserContextId?: string } | undefined)?.browserContextId ===
-            "late-context"
-        ) {
-          yield* wire.receive({
-            id: command.id,
-            error: { code: -32000, message: "refused in the test" }
-          })
-          continue
-        }
-        if (refuseDisposal && command.method === "Target.disposeBrowserContext") {
-          yield* wire.receive({
-            id: command.id,
-            error: { code: -32000, message: "refused in the test" }
-          })
-          continue
-        }
-        yield* wire.receive({
-          id: command.id,
-          sessionId: command.sessionId,
-          result: command.method === "Browser.getVersion"
-            ? {
-              protocolVersion: "1.3",
-              product: "Chrome/155.0.8059.79",
-              revision: "test",
-              userAgent: "HeadlessChrome",
-              jsVersion: "test"
-            }
-            : command.method === "Target.getBrowserContexts"
-            ? { browserContextIds: [] }
-            : command.method === "Target.createBrowserContext"
-            ? { browserContextId: "late-context" }
-            : {}
-        })
-      }
-    }).pipe(Effect.forkScoped)
-    const services = yield* Layer.build(
-      BrowserImpl.layer((sink) =>
-        CdpAdapter.connect(
-          {
-            ...wire.transport,
-            send: (message) => {
-              const command = JSON.parse(message) as Sent
-              return stallDisposalWrite && command.method === "Target.disposeBrowserContext"
-                ? Deferred.succeed(disposalWriting, undefined).pipe(
-                  Effect.andThen(Deferred.await(resumeDisposalWrite)),
-                  Effect.andThen(wire.transport.send(message))
-                )
-                : wire.transport.send(message)
-            }
-          },
-          {
-            ownership: "attached",
-            sink: Effect.fnUntraced(function*(fact) {
-              if (fact._tag === "UserContextAdded" && fact.created) {
-                createdId = fact
-                // Hold delivery in the fold worker across the caller's deadline.
-                yield* Deferred.succeed(queued, undefined)
-                yield* Deferred.await(deliver)
-              }
-              if (stallRelease && fact._tag === "UserContextReleased") {
-                yield* Deferred.succeed(releasing, undefined)
-                yield* Deferred.await(resumeRelease)
-              }
-              yield* sink(fact)
-            })
+  const lateCreation = Effect.fnUntraced(
+    function*(refuseDisposal: boolean, stallDisposalWrite = false, stallRelease = false) {
+      const wire = yield* makeBrowser
+      const queued = yield* Deferred.make<void>()
+      const deliver = yield* Deferred.make<void>()
+      const finished = yield* Deferred.make<void>()
+      const releasing = yield* Deferred.make<void>()
+      const resumeRelease = yield* Deferred.make<void>()
+      const disposalWriting = yield* Deferred.make<void>()
+      const resumeDisposalWrite = yield* Deferred.make<void>()
+      let initializationFailure: Adapter.AdapterError | Deadline.Timeout | undefined
+      const sent: Array<string> = []
+      let createdId: Adapter.Fact & { readonly _tag: "UserContextAdded" } | undefined
+      yield* Effect.gen(function*() {
+        while (true) {
+          const command = yield* wire.next
+          sent.push(command.method)
+          // The new context's initialization fails
+          if (
+            command.method === "Browser.setDownloadBehavior" &&
+            (command.params as { browserContextId?: string } | undefined)?.browserContextId === "late-context"
+          ) {
+            yield* wire.receive({ id: command.id, error: { code: -32000, message: "refused in the test" } })
+            continue
           }
-        ).pipe(
-          Effect.map((adapter) => ({
-            ...adapter,
-            createUserContext: (options: Adapter.UserContextOptions) =>
-              adapter.createUserContext(options).pipe(
-                Effect.tapError((error) =>
-                  Effect.sync(() => {
-                    initializationFailure = error
-                  })
-                ),
-                Effect.ensuring(Deferred.succeed(finished, undefined))
+          if (refuseDisposal && command.method === "Target.disposeBrowserContext") {
+            yield* wire.receive({ id: command.id, error: { code: -32000, message: "refused in the test" } })
+            continue
+          }
+          yield* wire.receive({
+            id: command.id,
+            sessionId: command.sessionId,
+            result: command.method === "Browser.getVersion"
+              ? {
+                protocolVersion: "1.3",
+                product: "Chrome/155.0.8059.79",
+                revision: "test",
+                userAgent: "HeadlessChrome",
+                jsVersion: "test"
+              }
+              : command.method === "Target.getBrowserContexts"
+              ? { browserContextIds: [] }
+              : command.method === "Target.createBrowserContext"
+              ? { browserContextId: "late-context" }
+              : {}
+          })
+        }
+      }).pipe(Effect.forkScoped)
+      const services = yield* Layer.build(BrowserImpl.layer((sink) =>
+        CdpAdapter.connect({
+          ...wire.transport,
+          send: (message) => {
+            const command = JSON.parse(message) as Sent
+            return stallDisposalWrite && command.method === "Target.disposeBrowserContext"
+              ? Deferred.succeed(disposalWriting, undefined).pipe(
+                Effect.andThen(Deferred.await(resumeDisposalWrite)),
+                Effect.andThen(wire.transport.send(message))
               )
-          }))
-        )
-      )
-    )
-    const browser = Context.get(services, Browser.Browser)
-    const creating = yield* browser
-      .newContext()
-      .pipe(
+              : wire.transport.send(message)
+          }
+        }, {
+          ownership: "attached",
+          sink: Effect.fnUntraced(function*(fact) {
+            if (fact._tag === "UserContextAdded" && fact.created) {
+              createdId = fact
+              // Hold delivery in the fold worker across the caller's deadline.
+              yield* Deferred.succeed(queued, undefined)
+              yield* Deferred.await(deliver)
+            }
+            if (stallRelease && fact._tag === "UserContextReleased") {
+              yield* Deferred.succeed(releasing, undefined)
+              yield* Deferred.await(resumeRelease)
+            }
+            yield* sink(fact)
+          })
+        }).pipe(Effect.map((adapter) => ({
+          ...adapter,
+          createUserContext: (options: Adapter.UserContextOptions) =>
+            adapter.createUserContext(options).pipe(
+              Effect.tapError((error) =>
+                Effect.sync(() => {
+                  initializationFailure = error
+                })
+              ),
+              Effect.ensuring(Deferred.succeed(finished, undefined))
+            )
+        })))
+      ))
+      const browser = Context.get(services, Browser.Browser)
+      const creating = yield* browser.newContext().pipe(
         Deadline.within("100 millis"),
         Effect.exit,
         Effect.forkChild({ startImmediately: true })
       )
-    yield* Deferred.await(queued)
-    yield* TestClock.adjust("100 millis")
-    assert.isTrue(Exit.isFailure(yield* Fiber.join(creating)))
-    assert.strictEqual((yield* browser.contexts).length, 1)
-    yield* Deferred.succeed(deliver, undefined)
-    if (stallRelease) {
-      yield* Deferred.await(releasing)
-      yield* TestClock.adjust("5 seconds")
-      const endedWithinBudget = yield* Deferred.isDone(finished)
-      yield* Deferred.succeed(resumeRelease, undefined)
+      yield* Deferred.await(queued)
+      yield* TestClock.adjust("100 millis")
+      assert.isTrue(Exit.isFailure(yield* Fiber.join(creating)))
+      assert.strictEqual((yield* browser.contexts).length, 1)
+      yield* Deferred.succeed(deliver, undefined)
+      if (stallRelease) {
+        yield* Deferred.await(releasing)
+        yield* TestClock.adjust("5 seconds")
+        const endedWithinBudget = yield* Deferred.isDone(finished)
+        yield* Deferred.succeed(resumeRelease, undefined)
+        yield* Deferred.await(finished)
+        assert.isTrue(endedWithinBudget, "release notification must not extend rollback beyond its budget")
+      }
+      if (stallDisposalWrite) {
+        yield* Deferred.await(disposalWriting)
+        yield* TestClock.adjust("5 seconds")
+        const endedWithinBudget = yield* Deferred.isDone(finished)
+        // Drain even a failing implementation so the regression never leaves an uninterruptible writer behind.
+        yield* Deferred.succeed(resumeDisposalWrite, undefined)
+        yield* Deferred.await(finished)
+        assert.isTrue(endedWithinBudget, "rollback must stop waiting for a transport write at its five-second budget")
+      }
+      // Its initialization fails, and the creation removes the context under a budget of its own
       yield* Deferred.await(finished)
-      assert.isTrue(
-        endedWithinBudget,
-        "release notification must not extend rollback beyond its budget"
-      )
-    }
-    if (stallDisposalWrite) {
-      yield* Deferred.await(disposalWriting)
-      yield* TestClock.adjust("5 seconds")
-      const endedWithinBudget = yield* Deferred.isDone(finished)
-      // Drain even a failing implementation so the regression never leaves an uninterruptible writer behind.
-      yield* Deferred.succeed(resumeDisposalWrite, undefined)
-      yield* Deferred.await(finished)
-      assert.isTrue(
-        endedWithinBudget,
-        "rollback must stop waiting for a transport write at its five-second budget"
-      )
-    }
-    // Its initialization fails, and the creation removes the context under a budget of its own
-    yield* Deferred.await(finished)
-    assert.isDefined(
-      initializationFailure,
-      "CDP initialization must fail after the expired deadline"
-    )
-    assert.isDefined(createdId)
-    if (!stallDisposalWrite) assert.include(sent, "Target.disposeBrowserContext")
-    // A refused removal's release is delivered in the connection's scope, after the creation ends
-    const listed = refuseDisposal
-      ? yield* browser.contexts.waitFor((list) => list.length === 2)
-      : yield* browser.contexts
-    return { listed, context: createdId!.context }
-  }, onTestClock)
+      assert.isDefined(initializationFailure, "CDP initialization must fail after the expired deadline")
+      assert.isDefined(createdId)
+      if (!stallDisposalWrite) assert.include(sent, "Target.disposeBrowserContext")
+      // A refused removal's release is delivered in the connection's scope, after the creation ends
+      const listed = refuseDisposal
+        ? yield* browser.contexts.waitFor((list) => list.length === 2)
+        : yield* browser.contexts
+      return { listed, context: createdId!.context }
+    },
+    onTestClock
+  )
 
   it.effect("bounds rollback when release fact delivery stalls", () => lateCreation(true, false, true))
 
   it.effect("bounds rollback when its disposal transport write stalls", () => lateCreation(false, true))
 
-  it.effect(
-    "removes a context whose fact arrives after caller timeout and whose initialization fails",
-    () =>
-      Effect.gen(function*() {
-        const { listed } = yield* lateCreation(false)
-        assert.strictEqual(listed.length, 1, "the failed creation's context is removed")
-      })
-  )
+  it.effect("removes a context whose fact arrives after caller timeout and whose initialization fails", () =>
+    Effect.gen(function*() {
+      const { listed } = yield* lateCreation(false)
+      assert.strictEqual(listed.length, 1, "the failed creation's context is removed")
+    }))
 
   it.effect("lists that context as observed when the browser refuses its removal", () =>
     Effect.gen(function*() {
@@ -9966,125 +8646,105 @@ describe("CDP context publication", () => {
 describe("CDP navigation of a tab attached while it loads", () => {
   // Chromium 155's order on a tab opened just before attaching: its startup navigation starts before the frame
   // tree is read, so the adapter never sees it start, and commits after the next navigation has started
-  it.effect(
-    "does not supersede a later navigation when an earlier one it never saw start commits",
-    () =>
-      withProtocolScheduler((drain) =>
-        Effect.gen(function*() {
-          const browser = yield* makeBrowser
-          const heldTree = yield* Deferred.make<Sent>()
-          const heldNavigate = yield* Deferred.make<Sent>()
-          const ready = yield* Deferred.make<Extract<Adapter.Fact, { _tag: "PageReady" }>["page"]>()
-          const facts: Array<Adapter.Fact> = []
-          const reply = (command: Sent, result: object = {}) =>
-            browser.receive({ id: command.id, sessionId: command.sessionId, result })
-          const startup = "http://127.0.0.1/fixture?html=Second"
-          const edit = "http://127.0.0.1/fixture?html=Edit"
-          const frame = (loaderId: string, url: string) => ({
-            id: "T1",
-            loaderId,
-            url,
-            securityOrigin: url === "" ? "://" : "http://127.0.0.1",
-            mimeType: "text/html"
-          })
-          yield* Effect.gen(function*() {
-            while (true) {
-              const command = yield* browser.next
-              if (command.method === "Page.getFrameTree" && command.sessionId === "S1") {
-                yield* Deferred.succeed(heldTree, command)
-                continue
-              }
-              if (command.method === "Page.navigate") {
-                yield* Deferred.succeed(heldNavigate, command)
-                continue
-              }
-              const result = command.method === "Browser.getVersion"
-                ? {
-                  protocolVersion: "1.3",
-                  product: "Chrome/155.0.8059.79",
-                  revision: "test",
-                  userAgent: "HeadlessChrome",
-                  jsVersion: "test"
-                }
-                : command.method === "Target.getBrowserContexts"
-                ? { browserContextIds: [] }
-                : {}
-              yield* reply(command, result)
-            }
-          }).pipe(Effect.forkScoped)
-          const adapter = yield* CdpAdapter.connect(browser.transport, {
-            ownership: "attached",
-            sink: (fact) =>
-              Effect.suspend(() => {
-                facts.push(fact)
-                return fact._tag === "PageReady"
-                  ? Deferred.succeed(ready, fact.page).pipe(Effect.asVoid)
-                  : Effect.void
-              })
-          })
-          yield* browser.receive({
-            method: "Target.attachedToTarget",
-            params: {
-              sessionId: "S1",
-              targetInfo: { targetId: "T1", type: "page", title: "", url: startup, attached: true },
-              waitingForDebugger: false
-            }
-          })
-          const tree = yield* Deferred.await(heldTree)
-          // The startup navigation starts before the frame tree's reply, so the adapter doesn't know the frame yet
-          yield* browser.receive({
-            method: "Page.frameStartedNavigating",
-            sessionId: "S1",
-            params: {
-              frameId: "T1",
-              url: startup,
-              loaderId: "STARTUP",
-              navigationType: "differentDocument"
-            }
-          })
-          yield* drain
-          yield* reply(tree, { frameTree: { frame: frame("INITIAL", "") } })
-          const page = yield* Deferred.await(ready)
-          const going = yield* adapter
-            .navigate(page, edit, { referrer: Option.none(), referrerPolicy: Option.none() })
-            .pipe(Effect.forkScoped)
-          const navigate = yield* Deferred.await(heldNavigate)
-          yield* browser.receive({
-            method: "Page.frameStartedNavigating",
-            sessionId: "S1",
-            params: {
-              frameId: "T1",
-              url: edit,
-              loaderId: "EDIT",
-              navigationType: "differentDocument"
-            }
-          })
-          // The startup navigation was already committing: it commits, and the later one goes on
-          yield* browser.receive({
-            method: "Page.frameNavigated",
-            sessionId: "S1",
-            params: { frame: frame("STARTUP", startup), type: "Navigation" }
-          })
-          yield* reply(navigate, { frameId: "T1", loaderId: "EDIT" })
-          const id = yield* Fiber.join(going)
-          yield* browser.receive({
-            method: "Page.frameNavigated",
-            sessionId: "S1",
-            params: { frame: frame("EDIT", edit), type: "Navigation" }
-          })
-          yield* browser.delivered
-          yield* drain
-          const ended = facts.filter(
-            (fact): fact is Extract<Adapter.Fact, { _tag: "NavigationEnded" }> =>
-              fact._tag === "NavigationEnded" && fact.navigation === id
-          )
-          assert.deepStrictEqual(
-            ended.map((fact) => fact.outcome._tag),
-            ["Committed"]
-          )
+  it.effect("does not supersede a later navigation when an earlier one it never saw start commits", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const browser = yield* makeBrowser
+        const heldTree = yield* Deferred.make<Sent>()
+        const heldNavigate = yield* Deferred.make<Sent>()
+        const ready = yield* Deferred.make<Extract<Adapter.Fact, { _tag: "PageReady" }>["page"]>()
+        const facts: Array<Adapter.Fact> = []
+        const reply = (command: Sent, result: object = {}) =>
+          browser.receive({ id: command.id, sessionId: command.sessionId, result })
+        const startup = "http://127.0.0.1/fixture?html=Second"
+        const edit = "http://127.0.0.1/fixture?html=Edit"
+        const frame = (loaderId: string, url: string) => ({
+          id: "T1",
+          loaderId,
+          url,
+          securityOrigin: url === "" ? "://" : "http://127.0.0.1",
+          mimeType: "text/html"
         })
-      )
-  )
+        yield* Effect.gen(function*() {
+          while (true) {
+            const command = yield* browser.next
+            if (command.method === "Page.getFrameTree" && command.sessionId === "S1") {
+              yield* Deferred.succeed(heldTree, command)
+              continue
+            }
+            if (command.method === "Page.navigate") {
+              yield* Deferred.succeed(heldNavigate, command)
+              continue
+            }
+            const result = command.method === "Browser.getVersion"
+              ? {
+                protocolVersion: "1.3",
+                product: "Chrome/155.0.8059.79",
+                revision: "test",
+                userAgent: "HeadlessChrome",
+                jsVersion: "test"
+              }
+              : command.method === "Target.getBrowserContexts"
+              ? { browserContextIds: [] }
+              : {}
+            yield* reply(command, result)
+          }
+        }).pipe(Effect.forkScoped)
+        const adapter = yield* CdpAdapter.connect(browser.transport, {
+          ownership: "attached",
+          sink: (fact) =>
+            Effect.suspend(() => {
+              facts.push(fact)
+              return fact._tag === "PageReady" ? Deferred.succeed(ready, fact.page).pipe(Effect.asVoid) : Effect.void
+            })
+        })
+        yield* browser.receive({
+          method: "Target.attachedToTarget",
+          params: {
+            sessionId: "S1",
+            targetInfo: { targetId: "T1", type: "page", title: "", url: startup, attached: true },
+            waitingForDebugger: false
+          }
+        })
+        const tree = yield* Deferred.await(heldTree)
+        // The startup navigation starts before the frame tree's reply, so the adapter doesn't know the frame yet
+        yield* browser.receive({
+          method: "Page.frameStartedNavigating",
+          sessionId: "S1",
+          params: { frameId: "T1", url: startup, loaderId: "STARTUP", navigationType: "differentDocument" }
+        })
+        yield* drain
+        yield* reply(tree, { frameTree: { frame: frame("INITIAL", "") } })
+        const page = yield* Deferred.await(ready)
+        const going = yield* adapter.navigate(page, edit, { referrer: Option.none(), referrerPolicy: Option.none() })
+          .pipe(Effect.forkScoped)
+        const navigate = yield* Deferred.await(heldNavigate)
+        yield* browser.receive({
+          method: "Page.frameStartedNavigating",
+          sessionId: "S1",
+          params: { frameId: "T1", url: edit, loaderId: "EDIT", navigationType: "differentDocument" }
+        })
+        // The startup navigation was already committing: it commits, and the later one goes on
+        yield* browser.receive({
+          method: "Page.frameNavigated",
+          sessionId: "S1",
+          params: { frame: frame("STARTUP", startup), type: "Navigation" }
+        })
+        yield* reply(navigate, { frameId: "T1", loaderId: "EDIT" })
+        const id = yield* Fiber.join(going)
+        yield* browser.receive({
+          method: "Page.frameNavigated",
+          sessionId: "S1",
+          params: { frame: frame("EDIT", edit), type: "Navigation" }
+        })
+        yield* browser.delivered
+        yield* drain
+        const ended = facts.filter((fact): fact is Extract<Adapter.Fact, { _tag: "NavigationEnded" }> =>
+          fact._tag === "NavigationEnded" && fact.navigation === id
+        )
+        assert.deepStrictEqual(ended.map((fact) => fact.outcome._tag), ["Committed"])
+      })
+    ))
 
   // Synthetic variant of the captured attachment race: the same URL, with the old commit before the new start.
   it.effect("does not give a pending command the earlier commit to the same URL", () =>
@@ -10136,9 +8796,7 @@ describe("CDP navigation of a tab attached while it loads", () => {
           sink: (fact) =>
             Effect.suspend(() => {
               facts.push(fact)
-              return fact._tag === "PageReady"
-                ? Deferred.succeed(ready, fact.page).pipe(Effect.asVoid)
-                : Effect.void
+              return fact._tag === "PageReady" ? Deferred.succeed(ready, fact.page).pipe(Effect.asVoid) : Effect.void
             })
         })
         yield* browser.receive({
@@ -10154,18 +8812,12 @@ describe("CDP navigation of a tab attached while it loads", () => {
         yield* browser.receive({
           method: "Page.frameStartedNavigating",
           sessionId: "S1",
-          params: {
-            frameId: "T1",
-            url: startup,
-            loaderId: "STARTUP",
-            navigationType: "differentDocument"
-          }
+          params: { frameId: "T1", url: startup, loaderId: "STARTUP", navigationType: "differentDocument" }
         })
         yield* drain
         yield* reply(tree, { frameTree: { frame: frame("INITIAL", "") } })
         const page = yield* Deferred.await(ready)
-        const going = yield* adapter
-          .navigate(page, edit, { referrer: Option.none(), referrerPolicy: Option.none() })
+        const going = yield* adapter.navigate(page, edit, { referrer: Option.none(), referrerPolicy: Option.none() })
           .pipe(Effect.forkScoped)
         const navigate = yield* Deferred.await(heldNavigate)
         // The old load commits while the command is pending, before the new load announces its start
@@ -10177,12 +8829,7 @@ describe("CDP navigation of a tab attached while it loads", () => {
         yield* browser.receive({
           method: "Page.frameStartedNavigating",
           sessionId: "S1",
-          params: {
-            frameId: "T1",
-            url: edit,
-            loaderId: "EDIT",
-            navigationType: "differentDocument"
-          }
+          params: { frameId: "T1", url: edit, loaderId: "EDIT", navigationType: "differentDocument" }
         })
         yield* reply(navigate, { frameId: "T1", loaderId: "EDIT" })
         const id = yield* Fiber.join(going)
@@ -10193,14 +8840,10 @@ describe("CDP navigation of a tab attached while it loads", () => {
         })
         yield* browser.delivered
         yield* drain
-        const ended = facts.filter(
-          (fact): fact is Extract<Adapter.Fact, { _tag: "NavigationEnded" }> =>
-            fact._tag === "NavigationEnded" && fact.navigation === id
+        const ended = facts.filter((fact): fact is Extract<Adapter.Fact, { _tag: "NavigationEnded" }> =>
+          fact._tag === "NavigationEnded" && fact.navigation === id
         )
-        assert.deepStrictEqual(
-          ended.map((fact) => fact.outcome._tag),
-          ["Committed"]
-        )
+        assert.deepStrictEqual(ended.map((fact) => fact.outcome._tag), ["Committed"])
         const committed = facts.filter((fact) => fact._tag === "DocumentCommitted")
         const outcome = ended[0]!.outcome
         assert(outcome._tag === "Committed")
@@ -10216,9 +8859,7 @@ describe("CDP navigation of a tab attached while it loads", () => {
 describe("CDP popup attachment", () => {
   const popupHarness = Effect.fn("popupHarness")(function*(
     ownership: "launched" | "attached",
-    windows: Readonly<
-      Record<string, { readonly windowId: number; readonly width: number; readonly height: number }>
-    >,
+    windows: Readonly<Record<string, { readonly windowId: number; readonly width: number; readonly height: number }>>,
     userAgent =
       "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/155.0.0.0 Safari/537.36"
   ) {
@@ -10226,10 +8867,7 @@ describe("CDP popup attachment", () => {
     const commands: Array<Sent> = []
     const added: Array<Extract<Adapter.Fact, { readonly _tag: "PageAdded" }>> = []
     const ready = yield* Queue.unbounded<string>()
-    const frames = new Map<
-      string,
-      { readonly id: string; readonly parentId?: string | undefined }
-    >()
+    const frames = new Map<string, { readonly id: string; readonly parentId?: string | undefined }>()
     const resumed = new Map<string, Deferred.Deferred<void>>()
     const reply = (command: Sent, result: object = {}) =>
       browser.receive({ id: command.id, sessionId: command.sessionId, result })
@@ -10238,10 +8876,7 @@ describe("CDP popup attachment", () => {
         const command = yield* browser.next
         commands.push(command)
         const targetId = typeof command.params?.targetId === "string" ? command.params.targetId : undefined
-        if (
-          command.method === "Browser.getWindowForTarget" &&
-          (targetId === undefined || !(targetId in windows))
-        ) {
+        if (command.method === "Browser.getWindowForTarget" && (targetId === undefined || !(targetId in windows))) {
           yield* browser.receive({
             id: command.id,
             sessionId: command.sessionId,
@@ -10263,12 +8898,7 @@ describe("CDP popup attachment", () => {
           : command.method === "Browser.getWindowForTarget"
           ? {
             windowId: windows[targetId!]!.windowId,
-            bounds: {
-              left: 0,
-              top: 0,
-              width: windows[targetId!]!.width,
-              height: windows[targetId!]!.height
-            }
+            bounds: { left: 0, top: 0, width: windows[targetId!]!.width, height: windows[targetId!]!.height }
           }
           : command.method === "Page.getFrameTree"
           ? {
@@ -10289,10 +8919,7 @@ describe("CDP popup attachment", () => {
           ? { result: { type: "object", value: [800, 600] } }
           : {}
         yield* reply(command, result)
-        if (
-          command.method === "Runtime.runIfWaitingForDebugger" &&
-          command.sessionId !== undefined
-        ) {
+        if (command.method === "Runtime.runIfWaitingForDebugger" && command.sessionId !== undefined) {
           const waiter = resumed.get(command.sessionId)
           if (waiter !== undefined) {
             resumed.delete(command.sessionId)
@@ -10305,36 +8932,27 @@ describe("CDP popup attachment", () => {
       ownership,
       sink: (fact) => {
         if (fact._tag === "PageAdded") added.push(fact)
-        return fact._tag === "PageReady"
-          ? Queue.offer(ready, fact.page).pipe(Effect.asVoid)
-          : Effect.void
+        return fact._tag === "PageReady" ? Queue.offer(ready, fact.page).pipe(Effect.asVoid) : Effect.void
       }
     })
-    const attach = (
-      sessionId: string,
-      targetId: string,
-      waitingForDebugger: boolean,
-      openerId?: string
-    ) => {
+    const attach = (sessionId: string, targetId: string, waitingForDebugger: boolean, openerId?: string) => {
       frames.set(sessionId, { id: targetId })
-      return browser
-        .receive({
-          method: "Target.attachedToTarget",
-          params: {
-            sessionId,
-            targetInfo: {
-              targetId,
-              type: "page",
-              title: "",
-              url: "https://example.test/",
-              attached: true,
-              browserContextId: "default",
-              ...(openerId === undefined ? {} : { openerId })
-            },
-            waitingForDebugger
-          }
-        })
-        .pipe(Effect.andThen(Queue.take(ready)))
+      return browser.receive({
+        method: "Target.attachedToTarget",
+        params: {
+          sessionId,
+          targetInfo: {
+            targetId,
+            type: "page",
+            title: "",
+            url: "https://example.test/",
+            attached: true,
+            browserContextId: "default",
+            ...(openerId === undefined ? {} : { openerId })
+          },
+          waitingForDebugger
+        }
+      }).pipe(Effect.andThen(Queue.take(ready)))
     }
     const attachIframe = Effect.fnUntraced(function*(
       parentSessionId: string,
@@ -10366,36 +8984,25 @@ describe("CDP popup attachment", () => {
       if (done !== undefined) yield* Deferred.await(done)
     })
     const viewports = (sessionId: string) =>
-      commands
-        .filter(
-          (command) =>
-            command.sessionId === sessionId &&
-            command.method === "Emulation.setDeviceMetricsOverride"
-        )
-        .map((command) => command.params)
+      commands.filter((command) =>
+        command.sessionId === sessionId && command.method === "Emulation.setDeviceMetricsOverride"
+      ).map((command) => command.params)
     return { adapter, browser, commands, attach, attachIframe, viewports, added }
   })
 
-  it.effect(
-    "reports the crashed opener's page id when the popup attaches after its session ends",
-    () =>
-      withProtocolScheduler((drain) =>
-        Effect.gen(function*() {
-          const { added, attach, browser } = yield* popupHarness("launched", {})
-          const opener = yield* attach("S1", "T1", true)
-          yield* browser.receive({
-            method: "Inspector.targetCrashed",
-            sessionId: "S1",
-            params: {}
-          })
-          yield* drain
-          const popup = yield* attach("S2", "T2", true, "T1")
-          const fact = added.find((each) => each.page === popup)
-          assert(fact?.origin._tag === "Opened")
-          assert.deepStrictEqual(fact.origin.opener, Option.some(opener))
-        }).pipe(Effect.scoped)
-      )
-  )
+  it.effect("reports the crashed opener's page id when the popup attaches after its session ends", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const { added, attach, browser } = yield* popupHarness("launched", {})
+        const opener = yield* attach("S1", "T1", true)
+        yield* browser.receive({ method: "Inspector.targetCrashed", sessionId: "S1", params: {} })
+        yield* drain
+        const popup = yield* attach("S2", "T2", true, "T1")
+        const fact = added.find((each) => each.page === popup)
+        assert(fact?.origin._tag === "Opened")
+        assert.deepStrictEqual(fact.origin.opener, Option.some(opener))
+      }).pipe(Effect.scoped)
+    ))
 
   it.effect("forgets crashed opener targets when the default context ends on disconnect", () =>
     withProtocolScheduler((drain) =>
@@ -10405,11 +9012,7 @@ describe("CDP popup attachment", () => {
           const { adapter, attach, browser } = yield* popupHarness("attached", {})
           const state = make.mock.results[0]!.value as CdpState.State
           yield* attach("S1", "T1", false)
-          yield* browser.receive({
-            method: "Inspector.targetCrashed",
-            sessionId: "S1",
-            params: {}
-          })
+          yield* browser.receive({ method: "Inspector.targetCrashed", sessionId: "S1", params: {} })
           yield* drain
           assert.isTrue(state.crashedTargets.has("T1"))
           yield* browser.lose("test disconnect")
@@ -10422,71 +9025,48 @@ describe("CDP popup attachment", () => {
       }).pipe(Effect.scoped)
     ))
 
-  it.effect(
-    "keeps the context's viewport for a tab in the opener's own window after a matching blocked open",
-    () =>
-      Effect.gen(function*() {
-        const { adapter, attach, browser, viewports } = yield* popupHarness("launched", {
-          T1: { windowId: 1, width: 800, height: 600 },
-          T2: { windowId: 1, width: 800, height: 600 }
-        })
-        yield* adapter.declare(
-          { _tag: "UserContext", context: adapter.defaultContext },
-          {
-            _tag: "Override",
-            override: {
-              _tag: "Viewport",
-              width: 700,
-              height: 700,
-              deviceScaleFactor: 2,
-              mobile: false
-            }
-          }
-        )
-        yield* attach("S1", "T1", true)
-        yield* browser.receive({
-          sessionId: "S1",
-          method: "Page.windowOpen",
-          params: {
-            url: "https://example.test/blocked",
-            windowName: "",
-            windowFeatures: ["width=800", "height=566"],
-            userGesture: false
-          }
-        })
-        yield* attach("S2", "T2", true, "T1")
-        yield* browser.lose("test complete")
-        assert.deepStrictEqual(viewports("S2"), [
-          {
-            width: 700,
-            height: 700,
-            deviceScaleFactor: 2,
-            mobile: false,
-            screenWidth: 700,
-            screenHeight: 700
-          }
-        ])
-      }).pipe(Effect.scoped)
-  )
+  it.effect("keeps the context's viewport for a tab in the opener's own window after a matching blocked open", () =>
+    Effect.gen(function*() {
+      const { adapter, attach, browser, viewports } = yield* popupHarness("launched", {
+        T1: { windowId: 1, width: 800, height: 600 },
+        T2: { windowId: 1, width: 800, height: 600 }
+      })
+      yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
+        _tag: "Override",
+        override: { _tag: "Viewport", width: 700, height: 700, deviceScaleFactor: 2, mobile: false }
+      })
+      yield* attach("S1", "T1", true)
+      yield* browser.receive({
+        sessionId: "S1",
+        method: "Page.windowOpen",
+        params: {
+          url: "https://example.test/blocked",
+          windowName: "",
+          windowFeatures: ["width=800", "height=566"],
+          userGesture: false
+        }
+      })
+      yield* attach("S2", "T2", true, "T1")
+      yield* browser.lose("test complete")
+      assert.deepStrictEqual(viewports("S2"), [{
+        width: 700,
+        height: 700,
+        deviceScaleFactor: 2,
+        mobile: false,
+        screenWidth: 700,
+        screenHeight: 700
+      }])
+    }).pipe(Effect.scoped))
 
   it.effect("keeps the context's viewport when a live opener's window cannot be read", () =>
     Effect.gen(function*() {
       const { adapter, attach, browser, viewports } = yield* popupHarness("launched", {
         T2: { windowId: 2, width: 600, height: 334 }
       })
-      yield* adapter.declare(
-        { _tag: "UserContext", context: adapter.defaultContext },
-        {
-          _tag: "Override",
-          override: {
-            _tag: "Viewport",
-            width: 700,
-            height: 700,
-            deviceScaleFactor: 2,
-            mobile: false
-          }
-        }
-      )
+      yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
+        _tag: "Override",
+        override: { _tag: "Viewport", width: 700, height: 700, deviceScaleFactor: 2, mobile: false }
+      })
       yield* attach("S1", "T1", true)
       yield* browser.receive({
         sessionId: "S1",
@@ -10500,87 +9080,61 @@ describe("CDP popup attachment", () => {
       })
       yield* attach("S2", "T2", true, "T1")
       yield* browser.lose("test complete")
-      assert.deepStrictEqual(viewports("S2"), [
-        {
-          width: 700,
-          height: 700,
-          deviceScaleFactor: 2,
-          mobile: false,
-          screenWidth: 700,
-          screenHeight: 700
-        }
-      ])
+      assert.deepStrictEqual(viewports("S2"), [{
+        width: 700,
+        height: 700,
+        deviceScaleFactor: 2,
+        mobile: false,
+        screenWidth: 700,
+        screenHeight: 700
+      }])
     }).pipe(Effect.scoped))
 
-  it.effect(
-    "gives an attached-mode popup its asked size under a context viewport and drains its opener's queue",
-    () =>
-      Effect.gen(function*() {
-        const { adapter, attach, browser, commands, viewports } = yield* popupHarness("attached", {
-          T1: { windowId: 1, width: 800, height: 600 },
-          T2: { windowId: 2, width: 600, height: 334 },
-          T3: { windowId: 3, width: 600, height: 334 }
-        })
-        yield* adapter.declare(
-          { _tag: "UserContext", context: adapter.defaultContext },
-          {
-            _tag: "Override",
-            override: {
-              _tag: "Viewport",
-              width: 700,
-              height: 700,
-              deviceScaleFactor: 2,
-              mobile: false
-            }
-          }
-        )
-        yield* attach("S1", "T1", false)
-        yield* browser.receive({
-          sessionId: "S1",
-          method: "Page.windowOpen",
-          params: {
-            url: "https://example.test/popup",
-            windowName: "",
-            windowFeatures: ["width=600", "height=300"],
-            userGesture: true
-          }
-        })
-        yield* attach("S2", "T2", false, "T1")
-        const beforeSecond = commands.filter(
-          (command) => command.method === "Browser.getWindowForTarget"
-        ).length
-        yield* attach("S3", "T3", false, "T1")
-        const afterSecond = commands.filter(
-          (command) => command.method === "Browser.getWindowForTarget"
-        ).length
-        yield* browser.lose("test complete")
-        assert.deepStrictEqual(viewports("S2"), [
-          {
-            width: 600,
-            height: 300,
-            deviceScaleFactor: 2,
-            mobile: false,
-            screenWidth: 600,
-            screenHeight: 300
-          }
-        ])
-        assert.deepStrictEqual(viewports("S3"), [
-          {
-            width: 700,
-            height: 700,
-            deviceScaleFactor: 2,
-            mobile: false,
-            screenWidth: 700,
-            screenHeight: 700
-          }
-        ])
-        assert.strictEqual(
-          afterSecond,
-          beforeSecond,
-          "draining the opener's queue skips window lookups for later popups"
-        )
-      }).pipe(Effect.scoped)
-  )
+  it.effect("gives an attached-mode popup its asked size under a context viewport and drains its opener's queue", () =>
+    Effect.gen(function*() {
+      const { adapter, attach, browser, commands, viewports } = yield* popupHarness("attached", {
+        T1: { windowId: 1, width: 800, height: 600 },
+        T2: { windowId: 2, width: 600, height: 334 },
+        T3: { windowId: 3, width: 600, height: 334 }
+      })
+      yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
+        _tag: "Override",
+        override: { _tag: "Viewport", width: 700, height: 700, deviceScaleFactor: 2, mobile: false }
+      })
+      yield* attach("S1", "T1", false)
+      yield* browser.receive({
+        sessionId: "S1",
+        method: "Page.windowOpen",
+        params: {
+          url: "https://example.test/popup",
+          windowName: "",
+          windowFeatures: ["width=600", "height=300"],
+          userGesture: true
+        }
+      })
+      yield* attach("S2", "T2", false, "T1")
+      const beforeSecond = commands.filter((command) => command.method === "Browser.getWindowForTarget").length
+      yield* attach("S3", "T3", false, "T1")
+      const afterSecond = commands.filter((command) => command.method === "Browser.getWindowForTarget").length
+      yield* browser.lose("test complete")
+      assert.deepStrictEqual(viewports("S2"), [{
+        width: 600,
+        height: 300,
+        deviceScaleFactor: 2,
+        mobile: false,
+        screenWidth: 600,
+        screenHeight: 300
+      }])
+      assert.deepStrictEqual(viewports("S3"), [{
+        width: 700,
+        height: 700,
+        deviceScaleFactor: 2,
+        mobile: false,
+        screenWidth: 700,
+        screenHeight: 700
+      }])
+      assert.strictEqual(afterSecond, beforeSecond, "draining the opener's queue skips window lookups for later popups")
+    }).pipe(Effect.scoped))
 
   it.effect("keeps an attached-mode popup's asked size under a late context viewport", () =>
     Effect.gen(function*() {
@@ -10601,40 +9155,27 @@ describe("CDP popup attachment", () => {
       })
       yield* attach("S2", "T2", false, "T1")
       assert.deepStrictEqual(viewports("S2"), [])
-      yield* adapter.declare(
-        { _tag: "UserContext", context: adapter.defaultContext },
-        {
-          _tag: "Override",
-          override: {
-            _tag: "Viewport",
-            width: 700,
-            height: 700,
-            deviceScaleFactor: 2,
-            mobile: false
-          }
-        }
-      )
+      yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
+        _tag: "Override",
+        override: { _tag: "Viewport", width: 700, height: 700, deviceScaleFactor: 2, mobile: false }
+      })
       yield* browser.lose("test complete")
-      assert.deepStrictEqual(viewports("S1"), [
-        {
-          width: 700,
-          height: 700,
-          deviceScaleFactor: 2,
-          mobile: false,
-          screenWidth: 700,
-          screenHeight: 700
-        }
-      ])
-      assert.deepStrictEqual(viewports("S2"), [
-        {
-          width: 600,
-          height: 300,
-          deviceScaleFactor: 2,
-          mobile: false,
-          screenWidth: 600,
-          screenHeight: 300
-        }
-      ])
+      assert.deepStrictEqual(viewports("S1"), [{
+        width: 700,
+        height: 700,
+        deviceScaleFactor: 2,
+        mobile: false,
+        screenWidth: 700,
+        screenHeight: 700
+      }])
+      assert.deepStrictEqual(viewports("S2"), [{
+        width: 600,
+        height: 300,
+        deviceScaleFactor: 2,
+        mobile: false,
+        screenWidth: 600,
+        screenHeight: 300
+      }])
     }).pipe(Effect.scoped))
 
   it.effect("uses a sized popup's own shape for screen size and mobile orientation", () =>
@@ -10643,19 +9184,10 @@ describe("CDP popup attachment", () => {
         T1: { windowId: 1, width: 800, height: 600 },
         T2: { windowId: 2, width: 600, height: 334 }
       })
-      yield* adapter.declare(
-        { _tag: "UserContext", context: adapter.defaultContext },
-        {
-          _tag: "Override",
-          override: {
-            _tag: "Viewport",
-            width: 390,
-            height: 844,
-            deviceScaleFactor: 3,
-            mobile: true
-          }
-        }
-      )
+      yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
+        _tag: "Override",
+        override: { _tag: "Viewport", width: 390, height: 844, deviceScaleFactor: 3, mobile: true }
+      })
       yield* attach("S1", "T1", true)
       yield* browser.receive({
         sessionId: "S1",
@@ -10669,17 +9201,15 @@ describe("CDP popup attachment", () => {
       })
       yield* attach("S2", "T2", true, "T1")
       yield* browser.lose("test complete")
-      assert.deepStrictEqual(viewports("S2"), [
-        {
-          width: 600,
-          height: 300,
-          deviceScaleFactor: 3,
-          mobile: true,
-          screenWidth: 600,
-          screenHeight: 300,
-          screenOrientation: { type: "landscapePrimary", angle: 90 }
-        }
-      ])
+      assert.deepStrictEqual(viewports("S2"), [{
+        width: 600,
+        height: 300,
+        deviceScaleFactor: 3,
+        mobile: true,
+        screenWidth: 600,
+        screenHeight: 300,
+        screenOrientation: { type: "landscapePrimary", angle: 90 }
+      }])
     }).pipe(Effect.scoped))
 
   it.effect("confirms macOS headless popups with a 62 px frame and rejects 34 px bounds", () =>
@@ -10693,19 +9223,10 @@ describe("CDP popup attachment", () => {
         },
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/155.0.0.0 Safari/537.36"
       )
-      yield* adapter.declare(
-        { _tag: "UserContext", context: adapter.defaultContext },
-        {
-          _tag: "Override",
-          override: {
-            _tag: "Viewport",
-            width: 700,
-            height: 700,
-            deviceScaleFactor: 2,
-            mobile: false
-          }
-        }
-      )
+      yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
+        _tag: "Override",
+        override: { _tag: "Viewport", width: 700, height: 700, deviceScaleFactor: 2, mobile: false }
+      })
       yield* attach("S1", "T1", true)
       yield* browser.receive({
         sessionId: "S1",
@@ -10740,286 +9261,71 @@ describe("CDP popup attachment", () => {
       })
       yield* attach("S3", "T3", true, "T1")
       yield* browser.lose("test complete")
-      assert.deepStrictEqual(viewports("S2"), [
-        {
-          width: 600,
-          height: 300,
-          deviceScaleFactor: 2,
-          mobile: false,
-          screenWidth: 600,
-          screenHeight: 300
-        }
-      ])
-      assert.deepStrictEqual(viewports("S3"), [
-        {
-          width: 700,
-          height: 700,
-          deviceScaleFactor: 2,
-          mobile: false,
-          screenWidth: 700,
-          screenHeight: 700
-        }
-      ])
+      assert.deepStrictEqual(viewports("S2"), [{
+        width: 600,
+        height: 300,
+        deviceScaleFactor: 2,
+        mobile: false,
+        screenWidth: 600,
+        screenHeight: 300
+      }])
+      assert.deepStrictEqual(viewports("S3"), [{
+        width: 700,
+        height: 700,
+        deviceScaleFactor: 2,
+        mobile: false,
+        screenWidth: 700,
+        screenHeight: 700
+      }])
     }).pipe(Effect.scoped))
 
-  it.effect(
-    "falls back to the context viewport without confirmation lookups on headed and unmeasured platforms",
-    () =>
-      Effect.forEach(
-        [
-          "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36",
-          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/155.0.0.0 Safari/537.36",
-          "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/155.0.0.0 Mobile Safari/537.36"
-        ],
-        (userAgent) =>
-          Effect.gen(function*() {
-            yield* Effect.gen(function*() {
-              const { adapter, attach, browser, viewports } = yield* popupHarness(
-                "launched",
-                {
-                  T1: { windowId: 1, width: 800, height: 600 },
-                  T2: { windowId: 2, width: 600, height: 334 }
-                },
-                userAgent
-              )
-              yield* adapter.declare(
-                { _tag: "UserContext", context: adapter.defaultContext },
-                {
-                  _tag: "Override",
-                  override: {
-                    _tag: "Viewport",
-                    width: 700,
-                    height: 700,
-                    deviceScaleFactor: 2,
-                    mobile: false
-                  }
-                }
-              )
-              yield* attach("S1", "T1", true)
-              yield* browser.receive({
-                sessionId: "S1",
-                method: "Page.windowOpen",
-                params: {
-                  url: "https://example.test/popup",
-                  windowName: "",
-                  windowFeatures: ["width=600", "height=300"],
-                  userGesture: true
-                }
-              })
-              yield* attach("S2", "T2", true, "T1")
-              yield* browser.lose("test complete")
-              assert.deepStrictEqual(viewports("S2"), [
-                {
-                  width: 700,
-                  height: 700,
-                  deviceScaleFactor: 2,
-                  mobile: false,
-                  screenWidth: 700,
-                  screenHeight: 700
-                }
-              ])
-            }).pipe(Effect.scoped)
-
-            yield* Effect.gen(function*() {
-              const { adapter, attach, browser, commands, viewports } = yield* popupHarness(
-                "launched",
-                {
-                  T1: { windowId: 1, width: 800, height: 600 },
-                  T2: { windowId: 2, width: 600, height: 334 }
-                },
-                userAgent
-              )
-              yield* attach("S1", "T1", true)
-              yield* browser.receive({
-                sessionId: "S1",
-                method: "Page.windowOpen",
-                params: {
-                  url: "https://example.test/popup",
-                  windowName: "",
-                  windowFeatures: ["width=600", "height=300"],
-                  userGesture: true
-                }
-              })
-              yield* attach("S2", "T2", true, "T1")
-              assert.deepStrictEqual(
-                commands.filter((command) => command.method === "Browser.getWindowForTarget"),
-                [],
-                `expected no confirmation window lookup for ${userAgent}`
-              )
-              yield* adapter.declare(
-                { _tag: "UserContext", context: adapter.defaultContext },
-                {
-                  _tag: "Override",
-                  override: {
-                    _tag: "Viewport",
-                    width: 700,
-                    height: 700,
-                    deviceScaleFactor: 2,
-                    mobile: false
-                  }
-                }
-              )
-              yield* browser.lose("test complete")
-              assert.deepStrictEqual(viewports("S2"), [
-                {
-                  width: 700,
-                  height: 700,
-                  deviceScaleFactor: 2,
-                  mobile: false,
-                  screenWidth: 700,
-                  screenHeight: 700
-                }
-              ])
-            }).pipe(Effect.scoped)
-          }),
-        { discard: true }
-      )
-  )
-
-  it.effect(
-    "confirms requested popup sizes from out-of-process and nested iframes on the owning page",
-    () =>
-      Effect.gen(function*() {
-        const { adapter, attach, attachIframe, browser, viewports } = yield* popupHarness(
-          "launched",
-          {
-            T1: { windowId: 1, width: 800, height: 600 },
-            T2: { windowId: 2, width: 600, height: 334 },
-            T3: { windowId: 3, width: 520, height: 314 },
-            T4: { windowId: 4, width: 450, height: 384 },
-            T5: { windowId: 1, width: 800, height: 600 }
-          }
-        )
-        yield* adapter.declare(
-          { _tag: "UserContext", context: adapter.defaultContext },
-          {
-            _tag: "Override",
-            override: {
-              _tag: "Viewport",
+  it.effect("falls back to the context viewport without confirmation lookups on headed and unmeasured platforms", () =>
+    Effect.forEach(
+      [
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36",
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/155.0.0.0 Safari/537.36",
+        "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/155.0.0.0 Mobile Safari/537.36"
+      ],
+      (userAgent) =>
+        Effect.gen(function*() {
+          yield* Effect.gen(function*() {
+            const { adapter, attach, browser, viewports } = yield* popupHarness(
+              "launched",
+              {
+                T1: { windowId: 1, width: 800, height: 600 },
+                T2: { windowId: 2, width: 600, height: 334 }
+              },
+              userAgent
+            )
+            yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
+              _tag: "Override",
+              override: { _tag: "Viewport", width: 700, height: 700, deviceScaleFactor: 2, mobile: false }
+            })
+            yield* attach("S1", "T1", true)
+            yield* browser.receive({
+              sessionId: "S1",
+              method: "Page.windowOpen",
+              params: {
+                url: "https://example.test/popup",
+                windowName: "",
+                windowFeatures: ["width=600", "height=300"],
+                userGesture: true
+              }
+            })
+            yield* attach("S2", "T2", true, "T1")
+            yield* browser.lose("test complete")
+            assert.deepStrictEqual(viewports("S2"), [{
               width: 700,
               height: 700,
               deviceScaleFactor: 2,
-              mobile: false
-            }
-          }
-        )
-        yield* attach("S1", "T1", true)
-        yield* attachIframe("S1", "IF1", "F1", "T1")
-        yield* attachIframe("IF1", "IF2", "F2", "F1")
-        // Preceding blocked call from the owning page is dropped when the OOPIF's popup confirms
-        yield* browser.receive({
-          sessionId: "S1",
-          method: "Page.windowOpen",
-          params: {
-            url: "https://example.test/blocked-page",
-            windowName: "",
-            windowFeatures: ["width=450", "height=350"],
-            userGesture: false
-          }
-        })
-        yield* browser.receive({
-          sessionId: "IF1",
-          method: "Page.windowOpen",
-          params: {
-            url: "https://cross-site.test/popup",
-            windowName: "",
-            windowFeatures: ["width=600", "height=300"],
-            userGesture: true
-          }
-        })
-        yield* attach("S2", "T2", true, "T1")
-        // Preceding blocked call from the outer OOPIF is dropped when the nested OOPIF's popup confirms
-        yield* browser.receive({
-          sessionId: "IF1",
-          method: "Page.windowOpen",
-          params: {
-            url: "https://cross-site.test/blocked-iframe",
-            windowName: "",
-            windowFeatures: ["width=500", "height=250"],
-            userGesture: false
-          }
-        })
-        yield* browser.receive({
-          sessionId: "IF2",
-          method: "Page.windowOpen",
-          params: {
-            url: "https://nested.test/popup",
-            windowName: "",
-            windowFeatures: ["width=520", "height=280"],
-            userGesture: true
-          }
-        })
-        yield* attach("S3", "T3", true, "T1")
-        // A later popup matching the earlier dropped blocked call does not confirm
-        yield* attach("S4", "T4", true, "T1")
-        // A same-window tab opened after an iframe windowOpen keeps the context's viewport
-        yield* browser.receive({
-          sessionId: "IF1",
-          method: "Page.windowOpen",
-          params: {
-            url: "https://cross-site.test/tab",
-            windowName: "",
-            windowFeatures: ["width=800", "height=566"],
-            userGesture: false
-          }
-        })
-        yield* attach("S5", "T5", true, "T1")
-        yield* browser.lose("test complete")
-        assert.deepStrictEqual(viewports("S2"), [
-          {
-            width: 600,
-            height: 300,
-            deviceScaleFactor: 2,
-            mobile: false,
-            screenWidth: 600,
-            screenHeight: 300
-          }
-        ])
-        assert.deepStrictEqual(viewports("S3"), [
-          {
-            width: 520,
-            height: 280,
-            deviceScaleFactor: 2,
-            mobile: false,
-            screenWidth: 520,
-            screenHeight: 280
-          }
-        ])
-        assert.deepStrictEqual(viewports("S4"), [
-          {
-            width: 700,
-            height: 700,
-            deviceScaleFactor: 2,
-            mobile: false,
-            screenWidth: 700,
-            screenHeight: 700
-          }
-        ])
-        assert.deepStrictEqual(viewports("S5"), [
-          {
-            width: 700,
-            height: 700,
-            deviceScaleFactor: 2,
-            mobile: false,
-            screenWidth: 700,
-            screenHeight: 700
-          }
-        ])
-      }).pipe(Effect.scoped)
-  )
+              mobile: false,
+              screenWidth: 700,
+              screenHeight: 700
+            }])
+          }).pipe(Effect.scoped)
 
-  it.effect(
-    "ignores iframe windowOpen events without confirmation lookups on headed and unmeasured platforms",
-    () =>
-      Effect.forEach(
-        [
-          "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36",
-          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/155.0.0.0 Safari/537.36",
-          "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/155.0.0.0 Mobile Safari/537.36"
-        ],
-        (userAgent) =>
-          Effect.gen(function*() {
-            const { adapter, attach, attachIframe, browser, commands, viewports } = yield* popupHarness(
+          yield* Effect.gen(function*() {
+            const { adapter, attach, browser, commands, viewports } = yield* popupHarness(
               "launched",
               {
                 T1: { windowId: 1, width: 800, height: 600 },
@@ -11028,12 +9334,11 @@ describe("CDP popup attachment", () => {
               userAgent
             )
             yield* attach("S1", "T1", true)
-            yield* attachIframe("S1", "IF1", "F1", "T1")
             yield* browser.receive({
-              sessionId: "IF1",
+              sessionId: "S1",
               method: "Page.windowOpen",
               params: {
-                url: "https://cross-site.test/popup",
+                url: "https://example.test/popup",
                 windowName: "",
                 windowFeatures: ["width=600", "height=300"],
                 userGesture: true
@@ -11045,43 +9350,189 @@ describe("CDP popup attachment", () => {
               [],
               `expected no confirmation window lookup for ${userAgent}`
             )
-            yield* adapter.declare(
-              { _tag: "UserContext", context: adapter.defaultContext },
-              {
-                _tag: "Override",
-                override: {
-                  _tag: "Viewport",
-                  width: 700,
-                  height: 700,
-                  deviceScaleFactor: 2,
-                  mobile: false
-                }
-              }
-            )
+            yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
+              _tag: "Override",
+              override: { _tag: "Viewport", width: 700, height: 700, deviceScaleFactor: 2, mobile: false }
+            })
             yield* browser.lose("test complete")
-            assert.deepStrictEqual(viewports("S2"), [
-              {
-                width: 700,
-                height: 700,
-                deviceScaleFactor: 2,
-                mobile: false,
-                screenWidth: 700,
-                screenHeight: 700
-              }
-            ])
-          }).pipe(Effect.scoped),
-        { discard: true }
-      )
-  )
+            assert.deepStrictEqual(viewports("S2"), [{
+              width: 700,
+              height: 700,
+              deviceScaleFactor: 2,
+              mobile: false,
+              screenWidth: 700,
+              screenHeight: 700
+            }])
+          }).pipe(Effect.scoped)
+        }),
+      { discard: true }
+    ))
+
+  it.effect("confirms requested popup sizes from out-of-process and nested iframes on the owning page", () =>
+    Effect.gen(function*() {
+      const { adapter, attach, attachIframe, browser, viewports } = yield* popupHarness("launched", {
+        T1: { windowId: 1, width: 800, height: 600 },
+        T2: { windowId: 2, width: 600, height: 334 },
+        T3: { windowId: 3, width: 520, height: 314 },
+        T4: { windowId: 4, width: 450, height: 384 },
+        T5: { windowId: 1, width: 800, height: 600 }
+      })
+      yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
+        _tag: "Override",
+        override: { _tag: "Viewport", width: 700, height: 700, deviceScaleFactor: 2, mobile: false }
+      })
+      yield* attach("S1", "T1", true)
+      yield* attachIframe("S1", "IF1", "F1", "T1")
+      yield* attachIframe("IF1", "IF2", "F2", "F1")
+      // Preceding blocked call from the owning page is dropped when the OOPIF's popup confirms
+      yield* browser.receive({
+        sessionId: "S1",
+        method: "Page.windowOpen",
+        params: {
+          url: "https://example.test/blocked-page",
+          windowName: "",
+          windowFeatures: ["width=450", "height=350"],
+          userGesture: false
+        }
+      })
+      yield* browser.receive({
+        sessionId: "IF1",
+        method: "Page.windowOpen",
+        params: {
+          url: "https://cross-site.test/popup",
+          windowName: "",
+          windowFeatures: ["width=600", "height=300"],
+          userGesture: true
+        }
+      })
+      yield* attach("S2", "T2", true, "T1")
+      // Preceding blocked call from the outer OOPIF is dropped when the nested OOPIF's popup confirms
+      yield* browser.receive({
+        sessionId: "IF1",
+        method: "Page.windowOpen",
+        params: {
+          url: "https://cross-site.test/blocked-iframe",
+          windowName: "",
+          windowFeatures: ["width=500", "height=250"],
+          userGesture: false
+        }
+      })
+      yield* browser.receive({
+        sessionId: "IF2",
+        method: "Page.windowOpen",
+        params: {
+          url: "https://nested.test/popup",
+          windowName: "",
+          windowFeatures: ["width=520", "height=280"],
+          userGesture: true
+        }
+      })
+      yield* attach("S3", "T3", true, "T1")
+      // A later popup matching the earlier dropped blocked call does not confirm
+      yield* attach("S4", "T4", true, "T1")
+      // A same-window tab opened after an iframe windowOpen keeps the context's viewport
+      yield* browser.receive({
+        sessionId: "IF1",
+        method: "Page.windowOpen",
+        params: {
+          url: "https://cross-site.test/tab",
+          windowName: "",
+          windowFeatures: ["width=800", "height=566"],
+          userGesture: false
+        }
+      })
+      yield* attach("S5", "T5", true, "T1")
+      yield* browser.lose("test complete")
+      assert.deepStrictEqual(viewports("S2"), [{
+        width: 600,
+        height: 300,
+        deviceScaleFactor: 2,
+        mobile: false,
+        screenWidth: 600,
+        screenHeight: 300
+      }])
+      assert.deepStrictEqual(viewports("S3"), [{
+        width: 520,
+        height: 280,
+        deviceScaleFactor: 2,
+        mobile: false,
+        screenWidth: 520,
+        screenHeight: 280
+      }])
+      assert.deepStrictEqual(viewports("S4"), [{
+        width: 700,
+        height: 700,
+        deviceScaleFactor: 2,
+        mobile: false,
+        screenWidth: 700,
+        screenHeight: 700
+      }])
+      assert.deepStrictEqual(viewports("S5"), [{
+        width: 700,
+        height: 700,
+        deviceScaleFactor: 2,
+        mobile: false,
+        screenWidth: 700,
+        screenHeight: 700
+      }])
+    }).pipe(Effect.scoped))
+
+  it.effect("ignores iframe windowOpen events without confirmation lookups on headed and unmeasured platforms", () =>
+    Effect.forEach(
+      [
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36",
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/155.0.0.0 Safari/537.36",
+        "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/155.0.0.0 Mobile Safari/537.36"
+      ],
+      (userAgent) =>
+        Effect.gen(function*() {
+          const { adapter, attach, attachIframe, browser, commands, viewports } = yield* popupHarness(
+            "launched",
+            {
+              T1: { windowId: 1, width: 800, height: 600 },
+              T2: { windowId: 2, width: 600, height: 334 }
+            },
+            userAgent
+          )
+          yield* attach("S1", "T1", true)
+          yield* attachIframe("S1", "IF1", "F1", "T1")
+          yield* browser.receive({
+            sessionId: "IF1",
+            method: "Page.windowOpen",
+            params: {
+              url: "https://cross-site.test/popup",
+              windowName: "",
+              windowFeatures: ["width=600", "height=300"],
+              userGesture: true
+            }
+          })
+          yield* attach("S2", "T2", true, "T1")
+          assert.deepStrictEqual(
+            commands.filter((command) => command.method === "Browser.getWindowForTarget"),
+            [],
+            `expected no confirmation window lookup for ${userAgent}`
+          )
+          yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
+            _tag: "Override",
+            override: { _tag: "Viewport", width: 700, height: 700, deviceScaleFactor: 2, mobile: false }
+          })
+          yield* browser.lose("test complete")
+          assert.deepStrictEqual(viewports("S2"), [{
+            width: 700,
+            height: 700,
+            deviceScaleFactor: 2,
+            mobile: false,
+            screenWidth: 700,
+            screenHeight: 700
+          }])
+        }).pipe(Effect.scoped),
+      { discard: true }
+    ))
 })
 
 describe("CDP readiness with a stylesheet awaiting received headers", () => {
-  const navigations = [
-    "goto(load)",
-    "reload(domContentLoaded)",
-    "goto(load) with headers after its failure"
-  ] as const
-  const checkReadiness = (navigation: (typeof navigations)[number]) =>
+  const navigations = ["goto(load)", "reload(domContentLoaded)", "goto(load) with headers after its failure"] as const
+  const checkReadiness = (navigation: typeof navigations[number]) =>
     withProtocolScheduler((drain) =>
       Effect.gen(function*() {
         const browser = yield* makeBrowser
@@ -11124,26 +9575,22 @@ describe("CDP readiness with a stylesheet awaiting received headers", () => {
               : command.method === "Page.getFrameTree"
               ? {
                 frameTree: {
-                  frame: command.sessionId === "S2"
-                    ? frame("other", origin, "T2")
-                    : frame("previous", url)
+                  frame: command.sessionId === "S2" ? frame("other", origin, "T2") : frame("previous", url)
                 }
               }
               : {}
             yield* reply(command, result)
           }
         }).pipe(Effect.forkScoped)
-        const services = yield* Layer.build(
-          BrowserImpl.layer((sink) =>
-            CdpAdapter.connect(browser.transport, {
-              ownership: "attached",
-              sink: Effect.fnUntraced(function*(fact) {
-                yield* sink(fact)
-                if (fact._tag === "PageReady") yield* Queue.offer(ready, undefined)
-              })
+        const services = yield* Layer.build(BrowserImpl.layer((sink) =>
+          CdpAdapter.connect(browser.transport, {
+            ownership: "attached",
+            sink: Effect.fnUntraced(function*(fact) {
+              yield* sink(fact)
+              if (fact._tag === "PageReady") yield* Queue.offer(ready, undefined)
             })
-          )
-        )
+          })
+        ))
         yield* browser.receive({
           method: "Target.attachedToTarget",
           params: {
@@ -11156,16 +9603,14 @@ describe("CDP readiness with a stylesheet awaiting received headers", () => {
         const service = Context.get(services, Browser.Browser)
         const observed = (yield* service.pages.waitFor((pages) => pages.length > 0))[0]!
         const page = yield* observed.control
-        const atReadiness = yield* (
-          reload
-            ? page.reload({ waitUntil: "domContentLoaded" })
-            : page.goto(url, { waitUntil: "load" })
-        ).pipe(
-          Effect.andThen(NetworkResponse.history(page, { url: stylesheet })),
-          Deadline.within("1 second"),
-          Effect.exit,
-          Effect.forkScoped
-        )
+        const atReadiness = yield* (reload
+          ? page.reload({ waitUntil: "domContentLoaded" })
+          : page.goto(url, { waitUntil: "load" })).pipe(
+            Effect.andThen(NetworkResponse.history(page, { url: stylesheet })),
+            Deadline.within("1 second"),
+            Effect.exit,
+            Effect.forkScoped
+          )
 
         const command = yield* Deferred.await(navigate)
         yield* send("Page.frameStartedNavigating", {
@@ -11222,11 +9667,7 @@ describe("CDP readiness with a stylesheet awaiting received headers", () => {
           frameId: "T1"
         })
         if (!failed) {
-          yield* send("Network.loadingFinished", {
-            requestId,
-            timestamp: 1.01,
-            encodedDataLength: 251
-          })
+          yield* send("Network.loadingFinished", { requestId, timestamp: 1.01, encodedDataLength: 251 })
         }
         if (!reload) yield* send("Page.loadEventFired", { timestamp: 1.03 })
         yield* send("Page.lifecycleEvent", {
@@ -11252,8 +9693,8 @@ describe("CDP readiness with a stylesheet awaiting received headers", () => {
           }
         })
         yield* Queue.take(ready)
-        const other = (yield* service.pages.waitFor((pages) => pages.length === 2)).find(
-          (other) => other.id !== observed.id
+        const other = (yield* service.pages.waitFor((pages) => pages.length === 2)).find((other) =>
+          other.id !== observed.id
         )!
         yield* browser.receive({
           sessionId: "S2",
@@ -11268,14 +9709,8 @@ describe("CDP readiness with a stylesheet awaiting received headers", () => {
         yield* browser.delivered
         yield* drain
         const otherStatus = yield* other.status
-        assert.strictEqual(
-          otherStatus._tag === "Open" && otherStatus.document.readiness,
-          "complete"
-        )
-        assert.isUndefined(
-          atReadiness.pollUnsafe(),
-          "the other page can become ready while the headers are pending"
-        )
+        assert.strictEqual(otherStatus._tag === "Open" && otherStatus.document.readiness, "complete")
+        assert.isUndefined(atReadiness.pollUnsafe(), "the other page can become ready while the headers are pending")
 
         const extraInfo = Effect.gen(function*() {
           yield* send("Network.requestWillBeSentExtraInfo", {
@@ -11310,19 +9745,11 @@ describe("CDP readiness with a stylesheet awaiting received headers", () => {
           assert.isFalse(pending._tag === "Open" && pending.document.readiness === "complete")
           assert.isEmpty((yield* NetworkResponse.history(page, { url: stylesheet })).entries)
           yield* extraInfo
-          yield* page.status.waitFor(
-            (status) => status._tag === "Open" && status.document.readiness === "complete"
-          )
+          yield* page.status.waitFor((status) => status._tag === "Open" && status.document.readiness === "complete")
           const responses = (yield* NetworkResponse.history(page, { url: stylesheet })).entries
-          assert.deepStrictEqual(
-            responses.map(({ hop, status }) => [hop, status]),
-            [[requests[0]!.hop, status]]
-          )
+          assert.deepStrictEqual(responses.map(({ hop, status }) => [hop, status]), [[requests[0]!.hop, status]])
           const entry = Option.getOrThrow(Handles.page(page).runtime.model.hop(requests[0]!.hop))
-          assert.isTrue(
-            Deferred.isDoneUnsafe(entry.end),
-            "the hop has already failed when readiness is published"
-          )
+          assert.isTrue(Deferred.isDoneUnsafe(entry.end), "the hop has already failed when readiness is published")
           return
         }
 
@@ -11337,44 +9764,25 @@ describe("CDP readiness with a stylesheet awaiting received headers", () => {
             servedBy: response.servedBy,
             headerFields: response.headerFields.map(({ name, value }) => [name, value])
           })),
-          [
-            {
-              hop: requests[0]!.hop,
-              status,
-              servedBy: "network",
-              headerFields: [
-                ["content-type", "text/css"],
-                ["x-test-reply", "3"]
-              ]
-            }
-          ],
+          [{
+            hop: requests[0]!.hop,
+            status,
+            servedBy: "network",
+            headerFields: [["content-type", "text/css"], ["x-test-reply", "3"]]
+          }],
           "stylesheet responses when navigation returns"
         )
         yield* drain
         const later = (yield* NetworkResponse.history(page, { url: stylesheet })).entries
-        assert.deepStrictEqual(
-          later,
-          responses,
-          "the late headers must not publish a duplicate response"
-        )
+        assert.deepStrictEqual(later, responses, "the late headers must not publish a duplicate response")
       })
     ).pipe(onTestClock)
-  it.effect.each(navigations)(
-    "orders document readiness and stylesheet history for %s",
-    checkReadiness
-  )
+  it.effect.each(navigations)("orders document readiness and stylesheet history for %s", checkReadiness)
 })
 
 describe("CDP readiness with a child frame's stylesheet awaiting received headers", () => {
-  const scenarios = [
-    "child",
-    "nested",
-    "detach",
-    "replace",
-    "reopen child",
-    "domContentLoaded"
-  ] as const
-  const checkReadiness = (scenario: (typeof scenarios)[number]) =>
+  const scenarios = ["child", "nested", "detach", "replace", "reopen child", "domContentLoaded"] as const
+  const checkReadiness = (scenario: typeof scenarios[number]) =>
     withProtocolScheduler((drain) =>
       Effect.gen(function*() {
         const browser = yield* makeBrowser
@@ -11418,20 +9826,16 @@ describe("CDP readiness with a child frame's stylesheet awaiting received header
             yield* reply(command, result)
           }
         }).pipe(Effect.forkScoped)
-        const services = yield* Layer.build(
-          BrowserImpl.layer((sink) =>
-            CdpAdapter.connect(browser.transport, {
-              ownership: "attached",
-              sink: Effect.fnUntraced(function*(fact) {
-                yield* sink(fact)
-                if (fact._tag === "PageReady") yield* Deferred.succeed(ready, undefined)
-                if (fact._tag === "DocumentReadiness" && fact.readiness === "complete") {
-                  loaded.push(fact.document)
-                }
-              })
+        const services = yield* Layer.build(BrowserImpl.layer((sink) =>
+          CdpAdapter.connect(browser.transport, {
+            ownership: "attached",
+            sink: Effect.fnUntraced(function*(fact) {
+              yield* sink(fact)
+              if (fact._tag === "PageReady") yield* Deferred.succeed(ready, undefined)
+              if (fact._tag === "DocumentReadiness" && fact.readiness === "complete") loaded.push(fact.document)
             })
-          )
-        )
+          })
+        ))
         yield* browser.receive({
           method: "Target.attachedToTarget",
           params: {
@@ -11445,12 +9849,10 @@ describe("CDP readiness with a child frame's stylesheet awaiting received header
         const observed = (yield* service.pages.waitFor((pages) => pages.length > 0))[0]!
         const page = yield* observed.control
         const interactive = scenario === "domContentLoaded"
-        const atReadiness = yield* page
-          .goto(url, { waitUntil: interactive ? "domContentLoaded" : "load" })
-          .pipe(
-            Effect.andThen(NetworkResponse.history(page, { url: stylesheet })),
-            Effect.forkScoped
-          )
+        const atReadiness = yield* page.goto(url, { waitUntil: interactive ? "domContentLoaded" : "load" }).pipe(
+          Effect.andThen(NetworkResponse.history(page, { url: stylesheet })),
+          Effect.forkScoped
+        )
 
         const command = yield* Deferred.await(navigate)
         yield* send("Page.frameStartedNavigating", {
@@ -11522,11 +9924,7 @@ describe("CDP readiness with a child frame's stylesheet awaiting received header
           hasExtraInfo: true,
           frameId: requestFrame
         })
-        yield* send("Network.loadingFinished", {
-          requestId,
-          timestamp: 1.01,
-          encodedDataLength: 251
-        })
+        yield* send("Network.loadingFinished", { requestId, timestamp: 1.01, encodedDataLength: 251 })
         if (nested) {
           yield* send("Page.lifecycleEvent", {
             frameId: requestFrame,
@@ -11535,17 +9933,10 @@ describe("CDP readiness with a child frame's stylesheet awaiting received header
             timestamp: 1.024
           })
         }
-        yield* send("Page.lifecycleEvent", {
-          frameId: "C1",
-          loaderId: "CL1",
-          name: "load",
-          timestamp: 1.025
-        })
+        yield* send("Page.lifecycleEvent", { frameId: "C1", loaderId: "CL1", name: "load", timestamp: 1.025 })
         yield* send("Page.frameStoppedLoading", { frameId: "C1" })
         if (scenario === "reopen child") {
-          yield* send("Page.documentOpened", {
-            frame: { ...frame("CL1", child), id: "C1", parentId: "T1" }
-          })
+          yield* send("Page.documentOpened", { frame: { ...frame("CL1", child), id: "C1", parentId: "T1" } })
         }
         if (!interactive) yield* send("Page.loadEventFired", { timestamp: 1.03 })
         yield* send("Page.lifecycleEvent", {
@@ -11561,10 +9952,7 @@ describe("CDP readiness with a child frame's stylesheet awaiting received header
         assert.lengthOf(requests, 1)
 
         if (interactive || scenario === "reopen child") {
-          assert.isDefined(
-            atReadiness.pollUnsafe(),
-            "readiness has no dependency on the held response"
-          )
+          assert.isDefined(atReadiness.pollUnsafe(), "readiness has no dependency on the held response")
           assert.isEmpty((yield* Fiber.join(atReadiness)).entries)
           assert.lengthOf(loaded, interactive ? 0 : 1)
           return
@@ -11574,30 +9962,18 @@ describe("CDP readiness with a child frame's stylesheet awaiting received header
           if (scenario === "detach") {
             yield* send("Page.frameDetached", { frameId: "C1", reason: "remove" })
           } else {
-            yield* send("Page.frameNavigated", {
-              frame: frame("L2", origin + "/replacement"),
-              type: "Navigation"
-            })
+            yield* send("Page.frameNavigated", { frame: frame("L2", origin + "/replacement"), type: "Navigation" })
           }
           yield* browser.delivered
           yield* drain
           if (scenario === "replace") {
-            assert.isEmpty(
-              loaded,
-              "releasing the child response cannot publish the old parent's load"
-            )
+            assert.isEmpty(loaded, "releasing the child response cannot publish the old parent's load")
           } else {
-            assert.isDefined(
-              atReadiness.pollUnsafe(),
-              "removing the frame must release the parent's load"
-            )
+            assert.isDefined(atReadiness.pollUnsafe(), "removing the frame must release the parent's load")
             assert.lengthOf(loaded, 1, "only the surviving parent can publish load")
           }
           const responses = (yield* NetworkResponse.history(page, { url: stylesheet })).entries
-          assert.deepStrictEqual(
-            responses.map(({ hop, status }) => [hop, status]),
-            [[requests[0]!.hop, 304]]
-          )
+          assert.deepStrictEqual(responses.map(({ hop, status }) => [hop, status]), [[requests[0]!.hop, 304]])
           return
         }
 
@@ -11622,37 +9998,23 @@ describe("CDP readiness with a child frame's stylesheet awaiting received header
             servedBy: response.servedBy,
             headerFields: response.headerFields.map(({ name, value }) => [name, value])
           })),
-          [
-            {
-              hop: requests[0]!.hop,
-              status: 304,
-              servedBy: "network",
-              headerFields: [
-                ["content-type", "text/css"],
-                ["x-test-reply", "3"]
-              ]
-            }
-          ],
+          [{
+            hop: requests[0]!.hop,
+            status: 304,
+            servedBy: "network",
+            headerFields: [["content-type", "text/css"], ["x-test-reply", "3"]]
+          }],
           "stylesheet responses at goto(load) return"
         )
         yield* drain
         const later = (yield* NetworkResponse.history(page, { url: stylesheet })).entries
-        assert.deepStrictEqual(
-          later,
-          responses,
-          "the late headers must not publish a duplicate response"
-        )
+        assert.deepStrictEqual(later, responses, "the late headers must not publish a duplicate response")
         assert.lengthOf(loaded, nested ? 3 : 2)
       })
     )
-  it.effect(
-    "includes a child frame's revalidated stylesheet in response history when goto(load) returns",
-    () => checkReadiness("child")
-  )
-  it.effect.each(scenarios.slice(1))(
-    "handles a held descendant stylesheet with %s",
-    checkReadiness
-  )
+  it.effect("includes a child frame's revalidated stylesheet in response history when goto(load) returns", () =>
+    checkReadiness("child"))
+  it.effect.each(scenarios.slice(1))("handles a held descendant stylesheet with %s", checkReadiness)
 })
 
 describe("CDP evaluation returning while a document response waits for ExtraInfo", () => {
@@ -11661,280 +10023,256 @@ describe("CDP evaluation returning while a document response waits for ExtraInfo
   // Runtime.callFunctionOn reply that awaited frame.onload. Because the document's held response keeps
   // DocumentCommitted and NavigationEnded behind an unfilled FactBuffer place, returning before delivery lets
   // PageNavigation.history and page.frames observe the frame before the commit that evaluation awaited.
-  it.effect(
-    "holds evaluateInMainWorld until a child frame's held document commit and navigation reach the model",
-    () =>
-      withProtocolScheduler((drain) =>
-        Effect.gen(function*() {
-          const browser = yield* makeBrowser
-          const ready = yield* Deferred.make<void>()
-          const calls = yield* Queue.unbounded<Sent>()
-          const top = "http://127.0.0.1/top"
-          const first = "http://127.0.0.1/first"
-          const second = "http://127.0.0.1/second"
-          const reply = (command: Sent, result: object = {}) =>
-            browser.receive({ id: command.id, sessionId: command.sessionId, result })
-          const send = (method: string, params: object) => browser.receive({ sessionId: "S1", method, params })
-          yield* Effect.gen(function*() {
-            while (true) {
-              const command = yield* browser.next
-              if (command.method === "Runtime.callFunctionOn") {
-                yield* Queue.offer(calls, command)
-                continue
-              }
-              if (command.method === "Runtime.enable" && command.sessionId === "S1") {
-                yield* send("Runtime.executionContextCreated", {
-                  context: {
-                    id: 1,
-                    origin: "http://127.0.0.1",
-                    name: "",
-                    uniqueId: "main-1",
-                    auxData: { isDefault: true, type: "default", frameId: "T1" }
-                  }
-                })
-              }
-              const result = command.method === "Browser.getVersion"
-                ? {
-                  protocolVersion: "1.3",
-                  product: "Chrome/155.0.8059.79",
-                  revision: "test",
-                  userAgent: "HeadlessChrome",
-                  jsVersion: "test"
-                }
-                : command.method === "Target.getBrowserContexts"
-                ? { browserContextIds: [] }
-                : command.method === "Page.getFrameTree"
-                ? {
-                  frameTree: {
-                    frame: {
-                      id: "T1",
-                      loaderId: "TOP",
-                      url: top,
-                      securityOrigin: "http://127.0.0.1",
-                      mimeType: "text/html"
-                    }
-                  }
-                }
-                : {}
-              yield* reply(command, result)
+  it.effect("holds evaluateInMainWorld until a child frame's held document commit and navigation reach the model", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const browser = yield* makeBrowser
+        const ready = yield* Deferred.make<void>()
+        const calls = yield* Queue.unbounded<Sent>()
+        const top = "http://127.0.0.1/top"
+        const first = "http://127.0.0.1/first"
+        const second = "http://127.0.0.1/second"
+        const reply = (command: Sent, result: object = {}) =>
+          browser.receive({ id: command.id, sessionId: command.sessionId, result })
+        const send = (method: string, params: object) => browser.receive({ sessionId: "S1", method, params })
+        yield* Effect.gen(function*() {
+          while (true) {
+            const command = yield* browser.next
+            if (command.method === "Runtime.callFunctionOn") {
+              yield* Queue.offer(calls, command)
+              continue
             }
-          }).pipe(Effect.forkScoped)
-          const services = yield* Layer.build(
-            BrowserImpl.layer((sink) =>
-              CdpAdapter.connect(browser.transport, {
-                ownership: "attached",
-                sink: Effect.fnUntraced(function*(fact) {
-                  yield* sink(fact)
-                  if (fact._tag === "PageReady") yield* Deferred.succeed(ready, undefined)
-                })
+            if (command.method === "Runtime.enable" && command.sessionId === "S1") {
+              yield* send("Runtime.executionContextCreated", {
+                context: {
+                  id: 1,
+                  origin: "http://127.0.0.1",
+                  name: "",
+                  uniqueId: "main-1",
+                  auxData: { isDefault: true, type: "default", frameId: "T1" }
+                }
               })
-            )
-          )
-          yield* browser.receive({
-            method: "Target.attachedToTarget",
-            params: {
-              sessionId: "S1",
-              targetInfo: { targetId: "T1", type: "page", title: "", url: top, attached: true },
-              waitingForDebugger: false
             }
-          })
-          yield* Deferred.await(ready)
-          const service = Context.get(services, Browser.Browser)
-          const observed = (yield* service.pages.waitFor((pages) => pages.length > 0))[0]!
-          const page = yield* observed.control
-
-          const deliverChildLoad = Effect.fnUntraced(function*(
-            call: Sent,
-            options: {
-              readonly attach: boolean
-              readonly loaderId: string
-              readonly url: string
-              readonly timestamp: number
-            }
-          ) {
-            if (options.attach) {
-              yield* send("Page.frameAttached", { frameId: "C1", parentFrameId: "T1" })
-            }
-            yield* send("Page.frameStartedNavigating", {
-              frameId: "C1",
-              url: options.url,
-              loaderId: options.loaderId,
-              navigationType: "differentDocument"
-            })
-            yield* send("Network.requestWillBeSent", {
-              requestId: options.loaderId,
-              loaderId: options.loaderId,
-              documentURL: options.url,
-              request: {
-                url: options.url,
-                method: "GET",
-                headers: { "User-Agent": "HeadlessChrome/155.0.0.0" },
-                mixedContentType: "none",
-                initialPriority: "VeryHigh",
-                referrerPolicy: "strict-origin-when-cross-origin",
-                isSameSite: true
-              },
-              timestamp: options.timestamp,
-              wallTime: 1795492800 + options.timestamp,
-              initiator: { type: "script" },
-              redirectHasExtraInfo: false,
-              type: "Document",
-              frameId: "C1",
-              hasUserGesture: false
-            })
-            yield* send("Network.responseReceived", {
-              requestId: options.loaderId,
-              loaderId: options.loaderId,
-              timestamp: options.timestamp + 0.01,
-              type: "Document",
-              response: {
-                url: options.url,
-                status: 200,
-                statusText: "OK",
-                headers: { "content-type": "text/html; charset=utf-8" },
-                mimeType: "text/html",
-                charset: "utf-8",
-                connectionReused: true,
-                connectionId: 1,
-                remoteIPAddress: "127.0.0.1",
-                remotePort: 80,
-                fromDiskCache: false,
-                fromServiceWorker: false,
-                fromPrefetchCache: false,
-                encodedDataLength: 100,
-                protocol: "http/1.1",
-                securityState: "insecure"
-              },
-              hasExtraInfo: true,
-              frameId: "C1"
-            })
-            yield* send("Page.frameNavigated", {
-              frame: {
-                id: "C1",
-                parentId: "T1",
-                loaderId: options.loaderId,
-                name: "",
-                url: options.url,
-                securityOrigin: "http://127.0.0.1",
-                mimeType: "text/html"
-              },
-              type: "Navigation"
-            })
-            yield* send("Network.loadingFinished", {
-              requestId: options.loaderId,
-              timestamp: options.timestamp + 0.02,
-              encodedDataLength: 120
-            })
-            yield* send("Page.lifecycleEvent", {
-              frameId: "C1",
-              loaderId: options.loaderId,
-              name: "DOMContentLoaded",
-              timestamp: options.timestamp + 0.021
-            })
-            yield* reply(call, { result: { type: "undefined" } })
-          })
-
-          const deliverExtraInfo = Effect.fnUntraced(function*(
-            requestId: string,
-            cookie: string,
-            requestTime: number
-          ) {
-            yield* send("Network.requestWillBeSentExtraInfo", {
-              requestId,
-              associatedCookies: [],
-              headers: { Host: "127.0.0.1", "User-Agent": "HeadlessChrome/155.0.0.0" },
-              connectTiming: { requestTime }
-            })
-            yield* send("Network.responseReceivedExtraInfo", {
-              requestId,
-              blockedCookies: [],
-              headers: { "content-type": "text/html; charset=utf-8", "set-cookie": cookie },
-              resourceIPAddressSpace: "Loopback",
-              statusCode: 200,
-              headersText: `HTTP/1.1 200 OK\r\ncontent-type: text/html; charset=utf-8\r\nset-cookie: ${cookie}\r\n\r\n`,
-              cookiePartitionKeyOpaque: false,
-              exemptedCookies: []
-            })
-          })
-
-          const eval1 = yield* page.evaluateInMainWorld(() => undefined).pipe(Effect.forkScoped)
-          const call1 = yield* Queue.take(calls)
-          yield* deliverChildLoad(call1, {
-            attach: true,
-            loaderId: "L1",
-            url: first,
-            timestamp: 100.1
-          })
-          yield* browser.delivered
-          yield* drain
-          const eval1ReturnedEarly = eval1.pollUnsafe() !== undefined
-          let before: number
-          let framesAfterFirst: ReadonlyArray<string>
-          if (eval1ReturnedEarly) {
-            yield* Fiber.join(eval1)
-            before = (yield* PageNavigation.history(page, { frames: "all" })).entries.length
-            framesAfterFirst = (yield* page.frames).children.map((child) => child.url)
-            yield* deliverExtraInfo("L1", "first=1", 100.1)
-            yield* browser.delivered
-            yield* drain
-          } else {
-            yield* deliverExtraInfo("L1", "first=1", 100.1)
-            yield* Fiber.join(eval1)
-            before = (yield* PageNavigation.history(page, { frames: "all" })).entries.length
-            framesAfterFirst = (yield* page.frames).children.map((child) => child.url)
+            const result = command.method === "Browser.getVersion"
+              ? {
+                protocolVersion: "1.3",
+                product: "Chrome/155.0.8059.79",
+                revision: "test",
+                userAgent: "HeadlessChrome",
+                jsVersion: "test"
+              }
+              : command.method === "Target.getBrowserContexts"
+              ? { browserContextIds: [] }
+              : command.method === "Page.getFrameTree"
+              ? {
+                frameTree: {
+                  frame: {
+                    id: "T1",
+                    loaderId: "TOP",
+                    url: top,
+                    securityOrigin: "http://127.0.0.1",
+                    mimeType: "text/html"
+                  }
+                }
+              }
+              : {}
+            yield* reply(command, result)
           }
-
-          const eval2 = yield* page.evaluateInMainWorld(() => undefined).pipe(Effect.forkScoped)
-          const call2 = yield* Queue.take(calls)
-          yield* deliverChildLoad(call2, {
-            attach: false,
-            loaderId: "L2",
-            url: second,
-            timestamp: 100.2
+        }).pipe(Effect.forkScoped)
+        const services = yield* Layer.build(BrowserImpl.layer((sink) =>
+          CdpAdapter.connect(browser.transport, {
+            ownership: "attached",
+            sink: Effect.fnUntraced(function*(fact) {
+              yield* sink(fact)
+              if (fact._tag === "PageReady") yield* Deferred.succeed(ready, undefined)
+            })
           })
-          yield* browser.delivered
-          yield* drain
-          const eval2ReturnedEarly = eval2.pollUnsafe() !== undefined
-          let afterHistory: ReadonlyArray<PageNavigation.PageNavigation>
-          let framesAfterSecond: ReadonlyArray<string>
-          if (eval2ReturnedEarly) {
-            yield* Fiber.join(eval2)
-            afterHistory = (yield* PageNavigation.history(page, { frames: "all" })).entries
-            framesAfterSecond = (yield* page.frames).children.map((child) => child.url)
-            yield* deliverExtraInfo("L2", "second=2", 100.2)
-            yield* browser.delivered
-            yield* drain
-          } else {
-            yield* deliverExtraInfo("L2", "second=2", 100.2)
-            yield* Fiber.join(eval2)
-            afterHistory = (yield* PageNavigation.history(page, { frames: "all" })).entries
-            framesAfterSecond = (yield* page.frames).children.map((child) => child.url)
+        ))
+        yield* browser.receive({
+          method: "Target.attachedToTarget",
+          params: {
+            sessionId: "S1",
+            targetInfo: { targetId: "T1", type: "page", title: "", url: top, attached: true },
+            waitingForDebugger: false
           }
-          const after = afterHistory.slice(before)
-
-          assert.deepStrictEqual(
-            after.map((entry) => entry.url),
-            [second]
-          )
-          assert.isFalse(
-            eval1ReturnedEarly,
-            "first evaluation returned before its child frame's ExtraInfo arrived"
-          )
-          assert.isFalse(
-            eval2ReturnedEarly,
-            "second evaluation returned before its child frame's ExtraInfo arrived"
-          )
-          assert.deepStrictEqual(framesAfterFirst, [first])
-          assert.deepStrictEqual(framesAfterSecond, [second])
-          const cookies = afterHistory.map((entry) => {
-            assert(entry._tag === "Committed")
-            assert(Option.isSome(entry.response))
-            return entry.response.value.headers["set-cookie"]
-          })
-          assert.deepStrictEqual(cookies, ["first=1", "second=2"])
         })
-      ).pipe(onTestClock)
-  )
+        yield* Deferred.await(ready)
+        const service = Context.get(services, Browser.Browser)
+        const observed = (yield* service.pages.waitFor((pages) => pages.length > 0))[0]!
+        const page = yield* observed.control
+
+        const deliverChildLoad = Effect.fnUntraced(function*(
+          call: Sent,
+          options: {
+            readonly attach: boolean
+            readonly loaderId: string
+            readonly url: string
+            readonly timestamp: number
+          }
+        ) {
+          if (options.attach) {
+            yield* send("Page.frameAttached", { frameId: "C1", parentFrameId: "T1" })
+          }
+          yield* send("Page.frameStartedNavigating", {
+            frameId: "C1",
+            url: options.url,
+            loaderId: options.loaderId,
+            navigationType: "differentDocument"
+          })
+          yield* send("Network.requestWillBeSent", {
+            requestId: options.loaderId,
+            loaderId: options.loaderId,
+            documentURL: options.url,
+            request: {
+              url: options.url,
+              method: "GET",
+              headers: { "User-Agent": "HeadlessChrome/155.0.0.0" },
+              mixedContentType: "none",
+              initialPriority: "VeryHigh",
+              referrerPolicy: "strict-origin-when-cross-origin",
+              isSameSite: true
+            },
+            timestamp: options.timestamp,
+            wallTime: 1795492800 + options.timestamp,
+            initiator: { type: "script" },
+            redirectHasExtraInfo: false,
+            type: "Document",
+            frameId: "C1",
+            hasUserGesture: false
+          })
+          yield* send("Network.responseReceived", {
+            requestId: options.loaderId,
+            loaderId: options.loaderId,
+            timestamp: options.timestamp + 0.01,
+            type: "Document",
+            response: {
+              url: options.url,
+              status: 200,
+              statusText: "OK",
+              headers: { "content-type": "text/html; charset=utf-8" },
+              mimeType: "text/html",
+              charset: "utf-8",
+              connectionReused: true,
+              connectionId: 1,
+              remoteIPAddress: "127.0.0.1",
+              remotePort: 80,
+              fromDiskCache: false,
+              fromServiceWorker: false,
+              fromPrefetchCache: false,
+              encodedDataLength: 100,
+              protocol: "http/1.1",
+              securityState: "insecure"
+            },
+            hasExtraInfo: true,
+            frameId: "C1"
+          })
+          yield* send("Page.frameNavigated", {
+            frame: {
+              id: "C1",
+              parentId: "T1",
+              loaderId: options.loaderId,
+              name: "",
+              url: options.url,
+              securityOrigin: "http://127.0.0.1",
+              mimeType: "text/html"
+            },
+            type: "Navigation"
+          })
+          yield* send("Network.loadingFinished", {
+            requestId: options.loaderId,
+            timestamp: options.timestamp + 0.02,
+            encodedDataLength: 120
+          })
+          yield* send("Page.lifecycleEvent", {
+            frameId: "C1",
+            loaderId: options.loaderId,
+            name: "DOMContentLoaded",
+            timestamp: options.timestamp + 0.021
+          })
+          yield* reply(call, { result: { type: "undefined" } })
+        })
+
+        const deliverExtraInfo = Effect.fnUntraced(function*(
+          requestId: string,
+          cookie: string,
+          requestTime: number
+        ) {
+          yield* send("Network.requestWillBeSentExtraInfo", {
+            requestId,
+            associatedCookies: [],
+            headers: { Host: "127.0.0.1", "User-Agent": "HeadlessChrome/155.0.0.0" },
+            connectTiming: { requestTime }
+          })
+          yield* send("Network.responseReceivedExtraInfo", {
+            requestId,
+            blockedCookies: [],
+            headers: { "content-type": "text/html; charset=utf-8", "set-cookie": cookie },
+            resourceIPAddressSpace: "Loopback",
+            statusCode: 200,
+            headersText: `HTTP/1.1 200 OK\r\ncontent-type: text/html; charset=utf-8\r\nset-cookie: ${cookie}\r\n\r\n`,
+            cookiePartitionKeyOpaque: false,
+            exemptedCookies: []
+          })
+        })
+
+        const eval1 = yield* page.evaluateInMainWorld(() => undefined).pipe(Effect.forkScoped)
+        const call1 = yield* Queue.take(calls)
+        yield* deliverChildLoad(call1, { attach: true, loaderId: "L1", url: first, timestamp: 100.1 })
+        yield* browser.delivered
+        yield* drain
+        const eval1ReturnedEarly = eval1.pollUnsafe() !== undefined
+        let before: number
+        let framesAfterFirst: ReadonlyArray<string>
+        if (eval1ReturnedEarly) {
+          yield* Fiber.join(eval1)
+          before = (yield* PageNavigation.history(page, { frames: "all" })).entries.length
+          framesAfterFirst = (yield* page.frames).children.map((child) => child.url)
+          yield* deliverExtraInfo("L1", "first=1", 100.1)
+          yield* browser.delivered
+          yield* drain
+        } else {
+          yield* deliverExtraInfo("L1", "first=1", 100.1)
+          yield* Fiber.join(eval1)
+          before = (yield* PageNavigation.history(page, { frames: "all" })).entries.length
+          framesAfterFirst = (yield* page.frames).children.map((child) => child.url)
+        }
+
+        const eval2 = yield* page.evaluateInMainWorld(() => undefined).pipe(Effect.forkScoped)
+        const call2 = yield* Queue.take(calls)
+        yield* deliverChildLoad(call2, { attach: false, loaderId: "L2", url: second, timestamp: 100.2 })
+        yield* browser.delivered
+        yield* drain
+        const eval2ReturnedEarly = eval2.pollUnsafe() !== undefined
+        let afterHistory: ReadonlyArray<PageNavigation.PageNavigation>
+        let framesAfterSecond: ReadonlyArray<string>
+        if (eval2ReturnedEarly) {
+          yield* Fiber.join(eval2)
+          afterHistory = (yield* PageNavigation.history(page, { frames: "all" })).entries
+          framesAfterSecond = (yield* page.frames).children.map((child) => child.url)
+          yield* deliverExtraInfo("L2", "second=2", 100.2)
+          yield* browser.delivered
+          yield* drain
+        } else {
+          yield* deliverExtraInfo("L2", "second=2", 100.2)
+          yield* Fiber.join(eval2)
+          afterHistory = (yield* PageNavigation.history(page, { frames: "all" })).entries
+          framesAfterSecond = (yield* page.frames).children.map((child) => child.url)
+        }
+        const after = afterHistory.slice(before)
+
+        assert.deepStrictEqual(after.map((entry) => entry.url), [second])
+        assert.isFalse(eval1ReturnedEarly, "first evaluation returned before its child frame's ExtraInfo arrived")
+        assert.isFalse(eval2ReturnedEarly, "second evaluation returned before its child frame's ExtraInfo arrived")
+        assert.deepStrictEqual(framesAfterFirst, [first])
+        assert.deepStrictEqual(framesAfterSecond, [second])
+        const cookies = afterHistory.map((entry) => {
+          assert(entry._tag === "Committed")
+          assert(Option.isSome(entry.response))
+          return entry.response.value.headers["set-cookie"]
+        })
+        assert.deepStrictEqual(cookies, ["first=1", "second=2"])
+      })
+    ).pipe(onTestClock))
 
   it.effect(
     "times out evaluateHandleInMainWorld with Deadline.Timeout and releases its remote object when held ExtraInfo never arrives",
@@ -11998,17 +10336,15 @@ describe("CDP evaluation returning while a document response waits for ExtraInfo
               yield* reply(command, result)
             }
           }).pipe(Effect.forkScoped)
-          const services = yield* Layer.build(
-            BrowserImpl.layer((sink) =>
-              CdpAdapter.connect(browser.transport, {
-                ownership: "attached",
-                sink: Effect.fnUntraced(function*(fact) {
-                  yield* sink(fact)
-                  if (fact._tag === "PageReady") yield* Deferred.succeed(ready, undefined)
-                })
+          const services = yield* Layer.build(BrowserImpl.layer((sink) =>
+            CdpAdapter.connect(browser.transport, {
+              ownership: "attached",
+              sink: Effect.fnUntraced(function*(fact) {
+                yield* sink(fact)
+                if (fact._tag === "PageReady") yield* Deferred.succeed(ready, undefined)
               })
-            )
-          )
+            })
+          ))
           yield* browser.receive({
             method: "Target.attachedToTarget",
             params: {
@@ -12019,12 +10355,13 @@ describe("CDP evaluation returning while a document response waits for ExtraInfo
           })
           yield* Deferred.await(ready)
           const service = Context.get(services, Browser.Browser)
-          const page = yield* (yield* service.pages.waitFor((pages) => pages.length > 0))[0]!
-            .control
+          const page = yield* (yield* service.pages.waitFor((pages) => pages.length > 0))[0]!.control
 
-          const evaluating = yield* page
-            .evaluateHandleInMainWorld(() => ({ ok: true }))
-            .pipe(Deadline.within("1 second"), Effect.flip, Effect.forkScoped)
+          const evaluating = yield* page.evaluateHandleInMainWorld(() => ({ ok: true })).pipe(
+            Deadline.within("1 second"),
+            Effect.flip,
+            Effect.forkScoped
+          )
           const call = yield* Queue.take(calls)
           yield* send("Page.frameAttached", { frameId: "C1", parentFrameId: "T1" })
           yield* send("Page.frameStartedNavigating", {
@@ -12092,14 +10429,8 @@ describe("CDP evaluation returning while a document response waits for ExtraInfo
             },
             type: "Navigation"
           })
-          yield* send("Network.loadingFinished", {
-            requestId: "L1",
-            timestamp: 100.12,
-            encodedDataLength: 120
-          })
-          yield* reply(call, {
-            result: { type: "object", objectId: "held-handle-1", description: "Object" }
-          })
+          yield* send("Network.loadingFinished", { requestId: "L1", timestamp: 100.12, encodedDataLength: 120 })
+          yield* reply(call, { result: { type: "object", objectId: "held-handle-1", description: "Object" } })
           yield* browser.delivered
           yield* drain
           assert.isUndefined(evaluating.pollUnsafe())
@@ -12115,197 +10446,175 @@ describe("CDP evaluation returning while a document response waits for ExtraInfo
       ).pipe(onTestClock)
   )
 
-  it.effect(
-    "does not block closePage while a document response is held and unblocks a waiting evaluation",
-    () =>
-      withProtocolScheduler((drain) =>
-        Effect.gen(function*() {
-          const browser = yield* makeBrowser
-          const ready = yield* Deferred.make<void>()
-          const calls = yield* Queue.unbounded<Sent>()
-          const top = "http://127.0.0.1/top"
-          const child = "http://127.0.0.1/child"
-          const reply = (command: Sent, result: object = {}) =>
-            browser.receive({ id: command.id, sessionId: command.sessionId, result })
-          const send = (method: string, params: object) => browser.receive({ sessionId: "S1", method, params })
-          yield* Effect.gen(function*() {
-            while (true) {
-              const command = yield* browser.next
-              if (command.method === "Runtime.callFunctionOn") {
-                yield* Queue.offer(calls, command)
-                continue
-              }
-              if (command.method === "Runtime.enable" && command.sessionId === "S1") {
-                yield* send("Runtime.executionContextCreated", {
-                  context: {
-                    id: 1,
-                    origin: "http://127.0.0.1",
-                    name: "",
-                    uniqueId: "main-1",
-                    auxData: { isDefault: true, type: "default", frameId: "T1" }
-                  }
-                })
-              }
-              if (command.method === "Target.closeTarget") {
-                yield* reply(command, { success: true })
-                yield* browser.receive({
-                  method: "Target.detachedFromTarget",
-                  params: { sessionId: "S1", targetId: "T1" }
-                })
-                continue
-              }
-              const result = command.method === "Browser.getVersion"
-                ? {
-                  protocolVersion: "1.3",
-                  product: "Chrome/155.0.8059.79",
-                  revision: "test",
-                  userAgent: "HeadlessChrome",
-                  jsVersion: "test"
-                }
-                : command.method === "Target.getBrowserContexts"
-                ? { browserContextIds: [] }
-                : command.method === "Page.getFrameTree"
-                ? {
-                  frameTree: {
-                    frame: {
-                      id: "T1",
-                      loaderId: "TOP",
-                      url: top,
-                      securityOrigin: "http://127.0.0.1",
-                      mimeType: "text/html"
-                    }
-                  }
-                }
-                : command.method === "Page.getNavigationHistory"
-                ? {
-                  currentIndex: 0,
-                  entries: [
-                    {
-                      id: 1,
-                      url: top,
-                      userTypedURL: top,
-                      title: "",
-                      transitionType: "typed"
-                    }
-                  ]
-                }
-                : {}
-              yield* reply(command, result)
+  it.effect("does not block closePage while a document response is held and unblocks a waiting evaluation", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const browser = yield* makeBrowser
+        const ready = yield* Deferred.make<void>()
+        const calls = yield* Queue.unbounded<Sent>()
+        const top = "http://127.0.0.1/top"
+        const child = "http://127.0.0.1/child"
+        const reply = (command: Sent, result: object = {}) =>
+          browser.receive({ id: command.id, sessionId: command.sessionId, result })
+        const send = (method: string, params: object) => browser.receive({ sessionId: "S1", method, params })
+        yield* Effect.gen(function*() {
+          while (true) {
+            const command = yield* browser.next
+            if (command.method === "Runtime.callFunctionOn") {
+              yield* Queue.offer(calls, command)
+              continue
             }
-          }).pipe(Effect.forkScoped)
-          const services = yield* Layer.build(
-            BrowserImpl.layer((sink) =>
-              CdpAdapter.connect(browser.transport, {
-                ownership: "attached",
-                sink: Effect.fnUntraced(function*(fact) {
-                  yield* sink(fact)
-                  if (fact._tag === "PageReady") yield* Deferred.succeed(ready, undefined)
-                })
+            if (command.method === "Runtime.enable" && command.sessionId === "S1") {
+              yield* send("Runtime.executionContextCreated", {
+                context: {
+                  id: 1,
+                  origin: "http://127.0.0.1",
+                  name: "",
+                  uniqueId: "main-1",
+                  auxData: { isDefault: true, type: "default", frameId: "T1" }
+                }
               })
-            )
-          )
-          yield* browser.receive({
-            method: "Target.attachedToTarget",
-            params: {
-              sessionId: "S1",
-              targetInfo: { targetId: "T1", type: "page", title: "", url: top, attached: true },
-              waitingForDebugger: false
             }
-          })
-          yield* Deferred.await(ready)
-          const service = Context.get(services, Browser.Browser)
-          const page = yield* (yield* service.pages.waitFor((pages) => pages.length > 0))[0]!
-            .control
-
-          const evaluating = yield* page.evaluateInMainWorld(() => "done").pipe(Effect.forkScoped)
-          const call = yield* Queue.take(calls)
-          yield* send("Page.frameAttached", { frameId: "C1", parentFrameId: "T1" })
-          yield* send("Page.frameStartedNavigating", {
-            frameId: "C1",
-            url: child,
-            loaderId: "L1",
-            navigationType: "differentDocument"
-          })
-          yield* send("Network.requestWillBeSent", {
-            requestId: "L1",
-            loaderId: "L1",
-            documentURL: child,
-            request: {
-              url: child,
-              method: "GET",
-              headers: {},
-              mixedContentType: "none",
-              initialPriority: "VeryHigh",
-              referrerPolicy: "strict-origin-when-cross-origin",
-              isSameSite: true
-            },
-            timestamp: 100.1,
-            wallTime: 1795492900.1,
-            initiator: { type: "script" },
-            redirectHasExtraInfo: false,
-            type: "Document",
-            frameId: "C1",
-            hasUserGesture: false
-          })
-          yield* send("Network.responseReceived", {
-            requestId: "L1",
-            loaderId: "L1",
-            timestamp: 100.11,
-            type: "Document",
-            response: {
-              url: child,
-              status: 200,
-              statusText: "OK",
-              headers: { "content-type": "text/html" },
-              mimeType: "text/html",
-              charset: "utf-8",
-              connectionReused: true,
-              connectionId: 1,
-              remoteIPAddress: "127.0.0.1",
-              remotePort: 80,
-              fromDiskCache: false,
-              fromServiceWorker: false,
-              fromPrefetchCache: false,
-              encodedDataLength: 100,
-              protocol: "http/1.1",
-              securityState: "insecure"
-            },
-            hasExtraInfo: true,
-            frameId: "C1"
-          })
-          yield* send("Page.frameNavigated", {
-            frame: {
-              id: "C1",
-              parentId: "T1",
-              loaderId: "L1",
-              name: "",
-              url: child,
-              securityOrigin: "http://127.0.0.1",
-              mimeType: "text/html"
-            },
-            type: "Navigation"
-          })
-          yield* send("Network.loadingFinished", {
-            requestId: "L1",
-            timestamp: 100.12,
-            encodedDataLength: 120
-          })
-          yield* reply(call, {
-            result: {
-              type: "string",
-              value: "done",
-              deepSerializedValue: { type: "string", value: "done" }
+            if (command.method === "Target.closeTarget") {
+              yield* reply(command, { success: true })
+              yield* browser.receive({
+                method: "Target.detachedFromTarget",
+                params: { sessionId: "S1", targetId: "T1" }
+              })
+              continue
             }
+            const result = command.method === "Browser.getVersion"
+              ? {
+                protocolVersion: "1.3",
+                product: "Chrome/155.0.8059.79",
+                revision: "test",
+                userAgent: "HeadlessChrome",
+                jsVersion: "test"
+              }
+              : command.method === "Target.getBrowserContexts"
+              ? { browserContextIds: [] }
+              : command.method === "Page.getFrameTree"
+              ? {
+                frameTree: {
+                  frame: {
+                    id: "T1",
+                    loaderId: "TOP",
+                    url: top,
+                    securityOrigin: "http://127.0.0.1",
+                    mimeType: "text/html"
+                  }
+                }
+              }
+              : command.method === "Page.getNavigationHistory"
+              ? {
+                currentIndex: 0,
+                entries: [{ id: 1, url: top, userTypedURL: top, title: "", transitionType: "typed" }]
+              }
+              : {}
+            yield* reply(command, result)
+          }
+        }).pipe(Effect.forkScoped)
+        const services = yield* Layer.build(BrowserImpl.layer((sink) =>
+          CdpAdapter.connect(browser.transport, {
+            ownership: "attached",
+            sink: Effect.fnUntraced(function*(fact) {
+              yield* sink(fact)
+              if (fact._tag === "PageReady") yield* Deferred.succeed(ready, undefined)
+            })
           })
-          yield* browser.delivered
-          yield* drain
-          assert.isUndefined(evaluating.pollUnsafe())
-
-          yield* page.close().pipe(Deadline.within("1 second"))
-          assert.strictEqual(yield* Fiber.join(evaluating), "done")
+        ))
+        yield* browser.receive({
+          method: "Target.attachedToTarget",
+          params: {
+            sessionId: "S1",
+            targetInfo: { targetId: "T1", type: "page", title: "", url: top, attached: true },
+            waitingForDebugger: false
+          }
         })
-      ).pipe(onTestClock)
-  )
+        yield* Deferred.await(ready)
+        const service = Context.get(services, Browser.Browser)
+        const page = yield* (yield* service.pages.waitFor((pages) => pages.length > 0))[0]!.control
+
+        const evaluating = yield* page.evaluateInMainWorld(() => "done").pipe(Effect.forkScoped)
+        const call = yield* Queue.take(calls)
+        yield* send("Page.frameAttached", { frameId: "C1", parentFrameId: "T1" })
+        yield* send("Page.frameStartedNavigating", {
+          frameId: "C1",
+          url: child,
+          loaderId: "L1",
+          navigationType: "differentDocument"
+        })
+        yield* send("Network.requestWillBeSent", {
+          requestId: "L1",
+          loaderId: "L1",
+          documentURL: child,
+          request: {
+            url: child,
+            method: "GET",
+            headers: {},
+            mixedContentType: "none",
+            initialPriority: "VeryHigh",
+            referrerPolicy: "strict-origin-when-cross-origin",
+            isSameSite: true
+          },
+          timestamp: 100.1,
+          wallTime: 1795492900.1,
+          initiator: { type: "script" },
+          redirectHasExtraInfo: false,
+          type: "Document",
+          frameId: "C1",
+          hasUserGesture: false
+        })
+        yield* send("Network.responseReceived", {
+          requestId: "L1",
+          loaderId: "L1",
+          timestamp: 100.11,
+          type: "Document",
+          response: {
+            url: child,
+            status: 200,
+            statusText: "OK",
+            headers: { "content-type": "text/html" },
+            mimeType: "text/html",
+            charset: "utf-8",
+            connectionReused: true,
+            connectionId: 1,
+            remoteIPAddress: "127.0.0.1",
+            remotePort: 80,
+            fromDiskCache: false,
+            fromServiceWorker: false,
+            fromPrefetchCache: false,
+            encodedDataLength: 100,
+            protocol: "http/1.1",
+            securityState: "insecure"
+          },
+          hasExtraInfo: true,
+          frameId: "C1"
+        })
+        yield* send("Page.frameNavigated", {
+          frame: {
+            id: "C1",
+            parentId: "T1",
+            loaderId: "L1",
+            name: "",
+            url: child,
+            securityOrigin: "http://127.0.0.1",
+            mimeType: "text/html"
+          },
+          type: "Navigation"
+        })
+        yield* send("Network.loadingFinished", { requestId: "L1", timestamp: 100.12, encodedDataLength: 120 })
+        yield* reply(call, {
+          result: { type: "string", value: "done", deepSerializedValue: { type: "string", value: "done" } }
+        })
+        yield* browser.delivered
+        yield* drain
+        assert.isUndefined(evaluating.pollUnsafe())
+
+        yield* page.close().pipe(Deadline.within("1 second"))
+        assert.strictEqual(yield* Fiber.join(evaluating), "done")
+      })
+    ).pipe(onTestClock))
 
   it.effect(
     "waits in dispatchInput for held facts on single-click and general paths without sending a duplicate mouseReleased on timeout",
@@ -12452,55 +10761,22 @@ describe("CDP evaluation returning while a document response waits for ExtraInfo
             },
             type: "Navigation"
           })
-          yield* send("Network.loadingFinished", {
-            requestId: "L1",
-            timestamp: 100.12,
-            encodedDataLength: 120
-          })
+          yield* send("Network.loadingFinished", { requestId: "L1", timestamp: 100.12, encodedDataLength: 120 })
           yield* browser.delivered
           yield* drain
 
           const none = { alt: false, control: false, meta: false, shift: false }
           const click: ReadonlyArray<Adapter.InputEvent> = [
-            {
-              _tag: "Mouse",
-              type: "move",
-              x: 10,
-              y: 10,
-              button: "none",
-              clickCount: 0,
-              modifiers: none,
-              buttons: 0
-            },
-            {
-              _tag: "Mouse",
-              type: "down",
-              x: 10,
-              y: 10,
-              button: "left",
-              clickCount: 1,
-              modifiers: none,
-              buttons: 1
-            },
-            {
-              _tag: "Mouse",
-              type: "up",
-              x: 10,
-              y: 10,
-              button: "left",
-              clickCount: 1,
-              modifiers: none,
-              buttons: 0
-            }
+            { _tag: "Mouse", type: "move", x: 10, y: 10, button: "none", clickCount: 0, modifiers: none, buttons: 0 },
+            { _tag: "Mouse", type: "down", x: 10, y: 10, button: "left", clickCount: 1, modifiers: none, buttons: 1 },
+            { _tag: "Mouse", type: "up", x: 10, y: 10, button: "left", clickCount: 1, modifiers: none, buttons: 0 }
           ]
           const at = yield* BrowserClock.after(1000)
-          const timedOut = yield* adapter
-            .dispatchInput(pageId, click)
-            .pipe(
-              Effect.provideService(ProtocolClient.CommandDeadline, Option.some(at)),
-              Effect.flip,
-              Effect.forkScoped
-            )
+          const timedOut = yield* adapter.dispatchInput(pageId, click).pipe(
+            Effect.provideService(ProtocolClient.CommandDeadline, Option.some(at)),
+            Effect.flip,
+            Effect.forkScoped
+          )
           yield* drain
           assert.deepStrictEqual(mouseTypes, ["mouseMoved", "mousePressed", "mouseReleased"])
           assert.isUndefined(timedOut.pollUnsafe())
@@ -12508,9 +10784,7 @@ describe("CDP evaluation returning while a document response waits for ExtraInfo
           yield* drain
           const error = yield* Fiber.join(timedOut)
           assert.strictEqual(error.reason._tag, "Protocol")
-          if (error.reason._tag === "Protocol") {
-            assert.strictEqual(error.reason.error.reason._tag, "NoReply")
-          }
+          if (error.reason._tag === "Protocol") assert.strictEqual(error.reason.error.reason._tag, "NoReply")
           // Delivery timeout happens after the click's onError block, so no duplicate mouseReleased is sent.
           assert.deepStrictEqual(mouseTypes, ["mouseMoved", "mousePressed", "mouseReleased"])
 
@@ -12525,9 +10799,7 @@ describe("CDP evaluation returning while a document response waits for ExtraInfo
             statusCode: 200
           })
           yield* Fiber.join(clicking)
-          assert.isTrue(
-            facts.some((fact) => fact._tag === "DocumentCommitted" && fact.url === next)
-          )
+          assert.isTrue(facts.some((fact) => fact._tag === "DocumentCommitted" && fact.url === next))
 
           // Now hold a child frame's document response and verify the general dispatchInput path waits too.
           yield* send("Page.frameAttached", { frameId: "C1", parentFrameId: "T1" })
@@ -12596,27 +10868,19 @@ describe("CDP evaluation returning while a document response waits for ExtraInfo
             },
             type: "Navigation"
           })
-          yield* send("Network.loadingFinished", {
-            requestId: "L2",
-            timestamp: 100.22,
-            encodedDataLength: 120
-          })
+          yield* send("Network.loadingFinished", { requestId: "L2", timestamp: 100.22, encodedDataLength: 120 })
           yield* browser.delivered
           yield* drain
 
-          const keying = yield* adapter
-            .dispatchInput(pageId, [
-              {
-                _tag: "Key",
-                type: "down",
-                key: "a",
-                code: "KeyA",
-                text: Option.some("a"),
-                modifiers: none,
-                autoRepeat: false
-              }
-            ])
-            .pipe(Effect.forkScoped)
+          const keying = yield* adapter.dispatchInput(pageId, [{
+            _tag: "Key",
+            type: "down",
+            key: "a",
+            code: "KeyA",
+            text: Option.some("a"),
+            modifiers: none,
+            autoRepeat: false
+          }]).pipe(Effect.forkScoped)
           yield* drain
           assert.isUndefined(keying.pollUnsafe())
           yield* send("Network.responseReceivedExtraInfo", {
@@ -12627,9 +10891,7 @@ describe("CDP evaluation returning while a document response waits for ExtraInfo
             statusCode: 200
           })
           yield* Fiber.join(keying)
-          assert.isTrue(
-            facts.some((fact) => fact._tag === "DocumentCommitted" && fact.url === child)
-          )
+          assert.isTrue(facts.some((fact) => fact._tag === "DocumentCommitted" && fact.url === child))
         })
       ).pipe(onTestClock)
   )
@@ -12676,13 +10938,7 @@ describe("CDP evaluation returning while a document response waits for ExtraInfo
                 method: "Target.attachedToTarget",
                 params: {
                   sessionId: "S2",
-                  targetInfo: {
-                    targetId: "T2",
-                    type: "page",
-                    title: "",
-                    url: "about:blank",
-                    attached: true
-                  },
+                  targetInfo: { targetId: "T2", type: "page", title: "", url: "about:blank", attached: true },
                   waitingForDebugger: false
                 }
               })
@@ -12717,13 +10973,7 @@ describe("CDP evaluation returning while a document response waits for ExtraInfo
               ? {
                 frameTree: {
                   frame: command.sessionId === "S2"
-                    ? {
-                      id: "T2",
-                      loaderId: "TOP2",
-                      url: "about:blank",
-                      securityOrigin: "null",
-                      mimeType: "text/html"
-                    }
+                    ? { id: "T2", loaderId: "TOP2", url: "about:blank", securityOrigin: "null", mimeType: "text/html" }
                     : {
                       id: "T1",
                       loaderId: "TOP",
@@ -12769,9 +11019,7 @@ describe("CDP evaluation returning while a document response waits for ExtraInfo
         })
         yield* Deferred.await(ready)
         const pageReady = facts.find((fact) => fact._tag === "PageReady")
-        const topCommitted = facts.find(
-          (fact) => fact._tag === "DocumentCommitted" && fact.url === top
-        )
+        const topCommitted = facts.find((fact) => fact._tag === "DocumentCommitted" && fact.url === top)
         assert(pageReady !== undefined && pageReady._tag === "PageReady")
         assert(topCommitted !== undefined && topCommitted._tag === "DocumentCommitted")
         const pageId = pageReady.page
@@ -12844,22 +11092,14 @@ describe("CDP evaluation returning while a document response waits for ExtraInfo
           },
           type: "Navigation"
         })
-        yield* send("S1", "Network.loadingFinished", {
-          requestId: "L1",
-          timestamp: 100.12,
-          encodedDataLength: 120
-        })
+        yield* send("S1", "Network.loadingFinished", { requestId: "L1", timestamp: 100.12, encodedDataLength: 120 })
         yield* browser.delivered
         yield* drain
 
         const creating = yield* adapter.createPage(adapter.defaultContext).pipe(Effect.forkScoped)
         const settling = yield* adapter.settled(pageId, Option.none()).pipe(Effect.forkScoped)
-        const framing = yield* adapter
-          .contentFrame({ document: topDocId, binding: "42" })
-          .pipe(Effect.forkScoped)
-        const realming = yield* adapter
-          .realm(topDocId, { _tag: "Isolated", name: "iso" })
-          .pipe(Effect.forkScoped)
+        const framing = yield* adapter.contentFrame({ document: topDocId, binding: "42" }).pipe(Effect.forkScoped)
+        const realming = yield* adapter.realm(topDocId, { _tag: "Isolated", name: "iso" }).pipe(Effect.forkScoped)
         yield* browser.delivered
         yield* drain
 
@@ -12867,9 +11107,7 @@ describe("CDP evaluation returning while a document response waits for ExtraInfo
         assert.isUndefined(settling.pollUnsafe())
         assert.isUndefined(framing.pollUnsafe())
         assert.isUndefined(realming.pollUnsafe())
-        assert.isFalse(
-          facts.some((fact) => fact._tag === "DocumentCommitted" && fact.url === child)
-        )
+        assert.isFalse(facts.some((fact) => fact._tag === "DocumentCommitted" && fact.url === child))
 
         yield* send("S1", "Network.responseReceivedExtraInfo", {
           requestId: "L1",
@@ -12884,9 +11122,7 @@ describe("CDP evaluation returning while a document response waits for ExtraInfo
         const isoRealm = yield* Fiber.join(realming)
 
         assert.isTrue(Option.isSome(childFrame))
-        assert.isTrue(
-          facts.some((fact) => fact._tag === "DocumentCommitted" && fact.url === child)
-        )
+        assert.isTrue(facts.some((fact) => fact._tag === "DocumentCommitted" && fact.url === child))
         assert.isTrue(facts.some((fact) => fact._tag === "PageReady" && fact.page === createdPage))
         assert.isTrue(facts.some((fact) => fact._tag === "RealmAdded" && fact.realm === isoRealm))
       })
@@ -13037,30 +11273,18 @@ describe("CDP evaluation returning while a document response waits for ExtraInfo
           },
           type: "Navigation"
         })
-        yield* send("Network.loadingFinished", {
-          requestId: "L1",
-          timestamp: 100.12,
-          encodedDataLength: 120
-        })
+        yield* send("Network.loadingFinished", { requestId: "L1", timestamp: 100.12, encodedDataLength: 120 })
         yield* browser.delivered
         yield* drain
-        assert.isFalse(
-          facts.some((fact) => fact._tag === "ResponseReceived" && fact.response.url === child)
-        )
-        assert.isFalse(
-          facts.some((fact) => fact._tag === "DocumentCommitted" && fact.url === child)
-        )
+        assert.isFalse(facts.some((fact) => fact._tag === "ResponseReceived" && fact.response.url === child))
+        assert.isFalse(facts.some((fact) => fact._tag === "DocumentCommitted" && fact.url === child))
 
         // An undecodable required event invokes fold.lost, which releases held responses and flushes immediately.
         yield* send("Page.frameAttached", { frameId: 123 })
         yield* Deferred.await(resyncStarted)
         yield* drain
-        assert.isTrue(
-          facts.some((fact) => fact._tag === "ResponseReceived" && fact.response.url === child)
-        )
-        assert.isTrue(
-          facts.some((fact) => fact._tag === "DocumentCommitted" && fact.url === child)
-        )
+        assert.isTrue(facts.some((fact) => fact._tag === "ResponseReceived" && fact.response.url === child))
+        assert.isTrue(facts.some((fact) => fact._tag === "DocumentCommitted" && fact.url === child))
       })
     ).pipe(onTestClock))
 })
@@ -13068,296 +11292,272 @@ describe("CDP evaluation returning while a document response waits for ExtraInfo
 describe("CDP paused cross-site iframe initialization", () => {
   // Replays the recorded cross-site OOPIF sequence where Chromium commits, swaps, loads and answers the parent
   // page's awaiting evaluation in one burst upon receiving `Runtime.runIfWaitingForDebugger` on the iframe session.
-  it.effect(
-    "commits the cross-site document before the parent page's awaiting evaluation returns",
-    () =>
-      withProtocolScheduler(() =>
-        Effect.gen(function*() {
-          const browser = yield* makeBrowser
-          const ready = yield* Deferred.make<Extract<Adapter.Fact, { _tag: "PageReady" }>["page"]>()
-          const pageRealm = yield* Deferred.make<Extract<Adapter.Fact, { _tag: "RealmAdded" }>["realm"]>()
-          const heldEval = yield* Deferred.make<Sent>()
-          const facts: Array<Adapter.Fact> = []
-          let child: Extract<Adapter.Fact, { _tag: "FrameAdded" }>["frame"] | undefined
-          const pageUrl = "http://127.0.0.1:52990/fixture?html=%3Cp%3Emain%3C%2Fp%3E"
-          const crossSiteUrl = "http://localhost:52990/fixture?html=%3Cp%3Ecross%20site%3C%2Fp%3E"
-          const reply = (command: Sent, result: object = {}) =>
-            browser.receive({ id: command.id, sessionId: command.sessionId, result })
-          yield* Effect.gen(function*() {
-            while (true) {
-              const command = yield* browser.next
-              if (command.method === "Runtime.callFunctionOn" && command.sessionId === "S1") {
-                yield* Deferred.succeed(heldEval, command)
-                continue
-              }
-              if (command.method === "Runtime.enable" && command.sessionId === "S1") {
-                yield* browser.receive({
-                  sessionId: "S1",
-                  method: "Runtime.executionContextCreated",
-                  params: {
-                    context: {
-                      id: 1,
-                      origin: "http://127.0.0.1:52990",
-                      name: "",
-                      uniqueId: "main-1",
-                      auxData: { isDefault: true, type: "default", frameId: "T1" }
-                    }
-                  }
-                })
-                yield* reply(command)
-                continue
-              }
-              if (
-                command.method === "Page.setLifecycleEventsEnabled" &&
-                command.sessionId === "S2"
-              ) {
-                yield* browser.receive({
-                  sessionId: "S2",
-                  method: "Page.lifecycleEvent",
-                  params: {
-                    frameId: "F2",
-                    loaderId: "INITIAL_F2",
-                    name: "commit",
-                    timestamp: 100.01
-                  }
-                })
-                yield* browser.receive({
-                  sessionId: "S2",
-                  method: "Page.lifecycleEvent",
-                  params: {
-                    frameId: "F2",
-                    loaderId: "INITIAL_F2",
-                    name: "DOMContentLoaded",
-                    timestamp: 100.02
-                  }
-                })
-                yield* reply(command)
-                continue
-              }
-              if (
-                command.method === "Runtime.runIfWaitingForDebugger" &&
-                command.sessionId === "S2"
-              ) {
-                const pendingEval = yield* Deferred.await(heldEval)
-                // Deliver commit, swap, resume reply, load lifecycle, and parent evaluation reply in one burst.
-                yield* browser.receive({
-                  sessionId: "S2",
-                  method: "Page.frameNavigated",
-                  params: {
-                    frame: {
-                      id: "F2",
-                      parentId: "T1",
-                      loaderId: "L2",
-                      url: crossSiteUrl,
-                      securityOrigin: "http://localhost:52990",
-                      mimeType: "text/html"
-                    },
-                    type: "Navigation"
-                  }
-                })
-                yield* browser.receive({
-                  sessionId: "S1",
-                  method: "Page.frameDetached",
-                  params: { frameId: "F2", reason: "swap" }
-                })
-                yield* reply(command)
-                yield* browser.receive({
-                  sessionId: "S2",
-                  method: "Page.loadEventFired",
-                  params: { timestamp: 100.2 }
-                })
-                yield* browser.receive({
-                  sessionId: "S2",
-                  method: "Page.lifecycleEvent",
-                  params: { frameId: "F2", loaderId: "L2", name: "load", timestamp: 100.2 }
-                })
-                yield* browser.receive({
-                  sessionId: "S2",
-                  method: "Page.frameStoppedLoading",
-                  params: { frameId: "F2" }
-                })
-                yield* reply(pendingEval, { result: { type: "undefined" } })
-                continue
-              }
-              const result = command.method === "Browser.getVersion"
-                ? {
-                  protocolVersion: "1.3",
-                  product: "Chrome/155.0.8059.79",
-                  revision: "test",
-                  userAgent: "HeadlessChrome",
-                  jsVersion: "test"
-                }
-                : command.method === "Target.getBrowserContexts"
-                ? { browserContextIds: [] }
-                : command.method === "Page.getFrameTree" && command.sessionId === "S1"
-                ? {
-                  frameTree: {
-                    frame: {
-                      id: "T1",
-                      loaderId: "L1",
-                      url: pageUrl,
-                      securityOrigin: "http://127.0.0.1:52990",
-                      mimeType: "text/html"
-                    }
-                  }
-                }
-                : command.method === "Page.getFrameTree" && command.sessionId === "S2"
-                ? {
-                  frameTree: {
-                    frame: {
-                      id: "F2",
-                      parentId: "T1",
-                      loaderId: "INITIAL_F2",
-                      url: "",
-                      securityOrigin: "://",
-                      mimeType: ""
-                    }
-                  }
-                }
-                : command.method === "Page.addScriptToEvaluateOnNewDocument"
-                ? { identifier: `script-${command.id}` }
-                : {}
-              yield* reply(command, result)
+  it.effect("commits the cross-site document before the parent page's awaiting evaluation returns", () =>
+    withProtocolScheduler(() =>
+      Effect.gen(function*() {
+        const browser = yield* makeBrowser
+        const ready = yield* Deferred.make<Extract<Adapter.Fact, { _tag: "PageReady" }>["page"]>()
+        const pageRealm = yield* Deferred.make<Extract<Adapter.Fact, { _tag: "RealmAdded" }>["realm"]>()
+        const heldEval = yield* Deferred.make<Sent>()
+        const facts: Array<Adapter.Fact> = []
+        let child: Extract<Adapter.Fact, { _tag: "FrameAdded" }>["frame"] | undefined
+        const pageUrl = "http://127.0.0.1:52990/fixture?html=%3Cp%3Emain%3C%2Fp%3E"
+        const crossSiteUrl = "http://localhost:52990/fixture?html=%3Cp%3Ecross%20site%3C%2Fp%3E"
+        const reply = (command: Sent, result: object = {}) =>
+          browser.receive({ id: command.id, sessionId: command.sessionId, result })
+        yield* Effect.gen(function*() {
+          while (true) {
+            const command = yield* browser.next
+            if (command.method === "Runtime.callFunctionOn" && command.sessionId === "S1") {
+              yield* Deferred.succeed(heldEval, command)
+              continue
             }
-          }).pipe(Effect.forkScoped)
-          const adapter = yield* CdpAdapter.connect(browser.transport, {
-            ownership: "launched",
-            sink: (fact) =>
-              Effect.suspend(() => {
-                facts.push(fact)
-                if (fact._tag === "PageReady") {
-                  return Deferred.succeed(ready, fact.page).pipe(Effect.asVoid)
+            if (command.method === "Runtime.enable" && command.sessionId === "S1") {
+              yield* browser.receive({
+                sessionId: "S1",
+                method: "Runtime.executionContextCreated",
+                params: {
+                  context: {
+                    id: 1,
+                    origin: "http://127.0.0.1:52990",
+                    name: "",
+                    uniqueId: "main-1",
+                    auxData: { isDefault: true, type: "default", frameId: "T1" }
+                  }
                 }
-                if (fact._tag === "RealmAdded" && fact.kind._tag === "Window") {
-                  return Deferred.succeed(pageRealm, fact.realm).pipe(Effect.asVoid)
-                }
-                if (fact._tag === "FrameAdded") child = fact.frame
-                return Effect.void
               })
-          })
-          yield* browser.receive({
-            method: "Target.attachedToTarget",
-            params: {
-              sessionId: "S1",
-              targetInfo: { targetId: "T1", type: "page", title: "", url: pageUrl, attached: true },
-              waitingForDebugger: false
+              yield* reply(command)
+              continue
             }
-          })
-          yield* Deferred.await(ready)
-          const realm = yield* Deferred.await(pageRealm)
-          const evaluating = yield* adapter
-            .evaluate(realm, {
-              functionDeclaration: "async () => {}",
-              arguments: [],
-              awaitPromise: true,
-              result: "value",
-              userActivation: false
+            if (command.method === "Page.setLifecycleEventsEnabled" && command.sessionId === "S2") {
+              yield* browser.receive({
+                sessionId: "S2",
+                method: "Page.lifecycleEvent",
+                params: { frameId: "F2", loaderId: "INITIAL_F2", name: "commit", timestamp: 100.01 }
+              })
+              yield* browser.receive({
+                sessionId: "S2",
+                method: "Page.lifecycleEvent",
+                params: { frameId: "F2", loaderId: "INITIAL_F2", name: "DOMContentLoaded", timestamp: 100.02 }
+              })
+              yield* reply(command)
+              continue
+            }
+            if (command.method === "Runtime.runIfWaitingForDebugger" && command.sessionId === "S2") {
+              const pendingEval = yield* Deferred.await(heldEval)
+              // Deliver commit, swap, resume reply, load lifecycle, and parent evaluation reply in one burst.
+              yield* browser.receive({
+                sessionId: "S2",
+                method: "Page.frameNavigated",
+                params: {
+                  frame: {
+                    id: "F2",
+                    parentId: "T1",
+                    loaderId: "L2",
+                    url: crossSiteUrl,
+                    securityOrigin: "http://localhost:52990",
+                    mimeType: "text/html"
+                  },
+                  type: "Navigation"
+                }
+              })
+              yield* browser.receive({
+                sessionId: "S1",
+                method: "Page.frameDetached",
+                params: { frameId: "F2", reason: "swap" }
+              })
+              yield* reply(command)
+              yield* browser.receive({
+                sessionId: "S2",
+                method: "Page.loadEventFired",
+                params: { timestamp: 100.2 }
+              })
+              yield* browser.receive({
+                sessionId: "S2",
+                method: "Page.lifecycleEvent",
+                params: { frameId: "F2", loaderId: "L2", name: "load", timestamp: 100.2 }
+              })
+              yield* browser.receive({
+                sessionId: "S2",
+                method: "Page.frameStoppedLoading",
+                params: { frameId: "F2" }
+              })
+              yield* reply(pendingEval, { result: { type: "undefined" } })
+              continue
+            }
+            const result = command.method === "Browser.getVersion"
+              ? {
+                protocolVersion: "1.3",
+                product: "Chrome/155.0.8059.79",
+                revision: "test",
+                userAgent: "HeadlessChrome",
+                jsVersion: "test"
+              }
+              : command.method === "Target.getBrowserContexts"
+              ? { browserContextIds: [] }
+              : command.method === "Page.getFrameTree" && command.sessionId === "S1"
+              ? {
+                frameTree: {
+                  frame: {
+                    id: "T1",
+                    loaderId: "L1",
+                    url: pageUrl,
+                    securityOrigin: "http://127.0.0.1:52990",
+                    mimeType: "text/html"
+                  }
+                }
+              }
+              : command.method === "Page.getFrameTree" && command.sessionId === "S2"
+              ? {
+                frameTree: {
+                  frame: {
+                    id: "F2",
+                    parentId: "T1",
+                    loaderId: "INITIAL_F2",
+                    url: "",
+                    securityOrigin: "://",
+                    mimeType: ""
+                  }
+                }
+              }
+              : command.method === "Page.addScriptToEvaluateOnNewDocument"
+              ? { identifier: `script-${command.id}` }
+              : {}
+            yield* reply(command, result)
+          }
+        }).pipe(Effect.forkScoped)
+        const adapter = yield* CdpAdapter.connect(browser.transport, {
+          ownership: "launched",
+          sink: (fact) =>
+            Effect.suspend(() => {
+              facts.push(fact)
+              if (fact._tag === "PageReady") return Deferred.succeed(ready, fact.page).pipe(Effect.asVoid)
+              if (fact._tag === "RealmAdded" && fact.kind._tag === "Window") {
+                return Deferred.succeed(pageRealm, fact.realm).pipe(Effect.asVoid)
+              }
+              if (fact._tag === "FrameAdded") child = fact.frame
+              return Effect.void
             })
-            .pipe(Effect.forkScoped)
-          yield* Deferred.await(heldEval)
-          // Cross-site iframe attach sequence on the page session while the parent's evaluation awaits its load.
-          yield* browser.receive({
-            sessionId: "S1",
-            method: "Page.frameAttached",
-            params: { frameId: "F2", parentFrameId: "T1" }
-          })
-          yield* browser.receive({
-            sessionId: "S1",
-            method: "Page.frameStartedNavigating",
-            params: {
-              frameId: "F2",
-              url: crossSiteUrl,
-              loaderId: "L2",
-              navigationType: "differentDocument"
-            }
-          })
-          yield* browser.receive({
-            sessionId: "S1",
-            method: "Network.requestWillBeSent",
-            params: {
-              requestId: "L2",
-              loaderId: "L2",
-              documentURL: crossSiteUrl,
-              request: {
-                url: crossSiteUrl,
-                method: "GET",
-                headers: {},
-                initialPriority: "High",
-                referrerPolicy: "strict-origin-when-cross-origin"
-              },
-              timestamp: 100.0,
-              wallTime: 1795492800.0,
-              initiator: { type: "other" },
-              type: "Document",
-              frameId: "F2"
-            }
-          })
-          yield* browser.receive({
-            sessionId: "S1",
-            method: "Network.responseReceived",
-            params: {
-              requestId: "L2",
-              loaderId: "L2",
-              timestamp: 100.005,
-              type: "Document",
-              response: {
-                url: crossSiteUrl,
-                status: 200,
-                statusText: "OK",
-                headers: { "content-type": "text/html" },
-                mimeType: "text/html",
-                charset: "utf-8",
-                connectionReused: false,
-                connectionId: 1,
-                encodedDataLength: 20,
-                securityState: "insecure"
-              },
-              hasExtraInfo: true,
-              frameId: "F2"
-            }
-          })
-          yield* browser.receive({
-            sessionId: "S1",
-            method: "Target.attachedToTarget",
-            params: {
-              sessionId: "S2",
-              targetInfo: {
-                targetId: "F2",
-                type: "iframe",
-                title: "",
-                url: "",
-                attached: true,
-                parentFrameId: "T1"
-              },
-              waitingForDebugger: true
-            }
-          })
-          yield* browser.receive({
-            sessionId: "S1",
-            method: "Network.responseReceivedExtraInfo",
-            params: {
-              requestId: "L2",
-              blockedCookies: [],
-              headers: { "content-type": "text/html" },
-              resourceIPAddressSpace: "Loopback",
-              statusCode: 200,
-              headersText: "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\n\r\n",
-              cookiePartitionKeyOpaque: false,
-              exemptedCookies: []
-            }
-          })
-          yield* Fiber.join(evaluating)
-          // Immediately after adapter.evaluate returns, the child frame's cross-site commit must already be applied.
-          assert.isDefined(child)
-          const committed = facts.filter(
-            (fact): fact is Extract<Adapter.Fact, { _tag: "DocumentCommitted" }> =>
-              fact._tag === "DocumentCommitted" && fact.navigable === child
-          )
-          yield* browser.lose("test complete")
-          assert.strictEqual(committed.at(-1)?.url, crossSiteUrl)
         })
-      )
-  )
+        yield* browser.receive({
+          method: "Target.attachedToTarget",
+          params: {
+            sessionId: "S1",
+            targetInfo: { targetId: "T1", type: "page", title: "", url: pageUrl, attached: true },
+            waitingForDebugger: false
+          }
+        })
+        yield* Deferred.await(ready)
+        const realm = yield* Deferred.await(pageRealm)
+        const evaluating = yield* adapter.evaluate(realm, {
+          functionDeclaration: "async () => {}",
+          arguments: [],
+          awaitPromise: true,
+          result: "value",
+          userActivation: false
+        }).pipe(Effect.forkScoped)
+        yield* Deferred.await(heldEval)
+        // Cross-site iframe attach sequence on the page session while the parent's evaluation awaits its load.
+        yield* browser.receive({
+          sessionId: "S1",
+          method: "Page.frameAttached",
+          params: { frameId: "F2", parentFrameId: "T1" }
+        })
+        yield* browser.receive({
+          sessionId: "S1",
+          method: "Page.frameStartedNavigating",
+          params: {
+            frameId: "F2",
+            url: crossSiteUrl,
+            loaderId: "L2",
+            navigationType: "differentDocument"
+          }
+        })
+        yield* browser.receive({
+          sessionId: "S1",
+          method: "Network.requestWillBeSent",
+          params: {
+            requestId: "L2",
+            loaderId: "L2",
+            documentURL: crossSiteUrl,
+            request: {
+              url: crossSiteUrl,
+              method: "GET",
+              headers: {},
+              initialPriority: "High",
+              referrerPolicy: "strict-origin-when-cross-origin"
+            },
+            timestamp: 100.0,
+            wallTime: 1795492800.0,
+            initiator: { type: "other" },
+            type: "Document",
+            frameId: "F2"
+          }
+        })
+        yield* browser.receive({
+          sessionId: "S1",
+          method: "Network.responseReceived",
+          params: {
+            requestId: "L2",
+            loaderId: "L2",
+            timestamp: 100.005,
+            type: "Document",
+            response: {
+              url: crossSiteUrl,
+              status: 200,
+              statusText: "OK",
+              headers: { "content-type": "text/html" },
+              mimeType: "text/html",
+              charset: "utf-8",
+              connectionReused: false,
+              connectionId: 1,
+              encodedDataLength: 20,
+              securityState: "insecure"
+            },
+            hasExtraInfo: true,
+            frameId: "F2"
+          }
+        })
+        yield* browser.receive({
+          sessionId: "S1",
+          method: "Target.attachedToTarget",
+          params: {
+            sessionId: "S2",
+            targetInfo: {
+              targetId: "F2",
+              type: "iframe",
+              title: "",
+              url: "",
+              attached: true,
+              parentFrameId: "T1"
+            },
+            waitingForDebugger: true
+          }
+        })
+        yield* browser.receive({
+          sessionId: "S1",
+          method: "Network.responseReceivedExtraInfo",
+          params: {
+            requestId: "L2",
+            blockedCookies: [],
+            headers: { "content-type": "text/html" },
+            resourceIPAddressSpace: "Loopback",
+            statusCode: 200,
+            headersText: "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\n\r\n",
+            cookiePartitionKeyOpaque: false,
+            exemptedCookies: []
+          }
+        })
+        yield* Fiber.join(evaluating)
+        // Immediately after adapter.evaluate returns, the child frame's cross-site commit must already be applied.
+        assert.isDefined(child)
+        const committed = facts.filter((fact): fact is Extract<Adapter.Fact, { _tag: "DocumentCommitted" }> =>
+          fact._tag === "DocumentCommitted" && fact.navigable === child
+        )
+        yield* browser.lose("test complete")
+        assert.strictEqual(committed.at(-1)?.url, crossSiteUrl)
+      })
+    ))
 
   it.effect("resumes a paused iframe when its gate setup fails", () =>
     Effect.gen(function*() {
@@ -13413,10 +11613,7 @@ describe("CDP paused cross-site iframe initialization", () => {
       }).pipe(Effect.forkScoped)
       yield* CdpAdapter.connect(browser.transport, {
         ownership: "launched",
-        sink: (fact) =>
-          fact._tag === "PageReady"
-            ? Deferred.succeed(ready, undefined).pipe(Effect.asVoid)
-            : Effect.void
+        sink: (fact) => fact._tag === "PageReady" ? Deferred.succeed(ready, undefined).pipe(Effect.asVoid) : Effect.void
       })
       yield* browser.receive({
         method: "Target.attachedToTarget",
@@ -13457,10 +11654,7 @@ describe("CDP paused cross-site iframe initialization", () => {
       yield* Effect.gen(function*() {
         while (true) {
           const command = yield* browser.next
-          if (
-            command.method === "Runtime.runIfWaitingForDebugger" &&
-            command.sessionId === "OTHER"
-          ) {
+          if (command.method === "Runtime.runIfWaitingForDebugger" && command.sessionId === "OTHER") {
             yield* Deferred.succeed(resumed, command)
             continue
           }
@@ -13481,9 +11675,7 @@ describe("CDP paused cross-site iframe initialization", () => {
       yield* CdpAdapter.connect(browser.transport, {
         ownership: "launched",
         sink: (fact) =>
-          fact._tag === "PageAdded"
-            ? Deferred.succeed(pageAdded, undefined).pipe(Effect.asVoid)
-            : Effect.void
+          fact._tag === "PageAdded" ? Deferred.succeed(pageAdded, undefined).pipe(Effect.asVoid) : Effect.void
       })
       yield* browser.receive({
         method: "Target.attachedToTarget",
@@ -13500,13 +11692,7 @@ describe("CDP paused cross-site iframe initialization", () => {
         method: "Target.attachedToTarget",
         params: {
           sessionId: "P1",
-          targetInfo: {
-            targetId: "T1",
-            type: "page",
-            title: "",
-            url: "about:blank",
-            attached: true
-          },
+          targetInfo: { targetId: "T1", type: "page", title: "", url: "about:blank", attached: true },
           waitingForDebugger: false
         }
       })
@@ -13554,11 +11740,7 @@ describe("CDP paused cross-site iframe initialization", () => {
       yield* CdpAdapter.connect(browser.transport, {
         ownership: "launched",
         sink: (fact) => {
-          if (
-            fact._tag === "RealmAdded" &&
-            fact.kind._tag === "Worker" &&
-            fact.kind.worker._tag === "Service"
-          ) {
+          if (fact._tag === "RealmAdded" && fact.kind._tag === "Worker" && fact.kind.worker._tag === "Service") {
             if (firstRealm === undefined) {
               firstRealm = fact.realm
               return Deferred.succeed(initialRealm, fact.realm).pipe(Effect.asVoid)
@@ -13600,18 +11782,10 @@ describe("CDP paused cross-site iframe initialization", () => {
       })
       const first = yield* Deferred.await(initialRealm)
       yield* browser.receive({ sessionId: "SW", method: "Inspector.targetCrashed", params: {} })
-      yield* browser.receive({
-        sessionId: "SW",
-        method: "Inspector.targetReloadedAfterCrash",
-        params: {}
-      })
+      yield* browser.receive({ sessionId: "SW", method: "Inspector.targetReloadedAfterCrash", params: {} })
       const resumeCommand = yield* Deferred.await(secondResume)
       // Events emitted while the restart resume reply is still outstanding must fold immediately
-      yield* browser.receive({
-        sessionId: "SW",
-        method: "Runtime.executionContextsCleared",
-        params: {}
-      })
+      yield* browser.receive({ sessionId: "SW", method: "Runtime.executionContextsCleared", params: {} })
       yield* browser.receive({
         sessionId: "SW",
         method: "Runtime.executionContextCreated",
@@ -13631,236 +11805,216 @@ describe("CDP paused cross-site iframe initialization", () => {
       yield* browser.lose("test complete")
     }).pipe(Effect.scoped))
 
-  it.effect(
-    "logs live-session service-worker watch arming errors without interrupting resume or warning on session end",
-    () => {
-      const warnings: Array<string> = []
-      const logger = Logger.make((entry) => {
-        if (entry.logLevel === "Warn") {
-          warnings.push(String(Array.isArray(entry.message) ? entry.message[0] : entry.message))
-        }
-      })
-      return withProtocolScheduler((drain) =>
-        Effect.gen(function*() {
-          const browser = yield* makeBrowser
-          const commands: Array<Sent> = []
-          const attachResume = yield* Deferred.make<Sent>()
-          const runningNetworkEnable = yield* Deferred.make<Sent>()
-          const realms: Array<Extract<Adapter.Fact, { _tag: "RealmAdded" }>> = []
-          let phase: "attach" | "restart" = "attach"
-          const reply = (command: Sent, result: object = {}) =>
-            browser.receive({ id: command.id, sessionId: command.sessionId, result })
-          yield* Effect.gen(function*() {
-            while (true) {
-              const command = yield* browser.next
-              commands.push(command)
-              if (command.sessionId === "SW2") continue
-              if (command.sessionId === "SW3") {
-                if (command.method === "Runtime.addBinding") {
-                  yield* browser.receive({
-                    id: command.id,
-                    sessionId: command.sessionId,
-                    error: { code: -32000, message: "binding rejected" }
-                  })
-                  continue
-                }
-                if (command.method === "Network.enable") {
-                  yield* Deferred.succeed(runningNetworkEnable, command)
-                  continue
-                }
+  it.effect("logs live-session service-worker watch arming errors without interrupting resume or warning on session end", () => {
+    const warnings: Array<string> = []
+    const logger = Logger.make((entry) => {
+      if (entry.logLevel === "Warn") {
+        warnings.push(String(Array.isArray(entry.message) ? entry.message[0] : entry.message))
+      }
+    })
+    return withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const browser = yield* makeBrowser
+        const commands: Array<Sent> = []
+        const attachResume = yield* Deferred.make<Sent>()
+        const runningNetworkEnable = yield* Deferred.make<Sent>()
+        const realms: Array<Extract<Adapter.Fact, { _tag: "RealmAdded" }>> = []
+        let phase: "attach" | "restart" = "attach"
+        const reply = (command: Sent, result: object = {}) =>
+          browser.receive({ id: command.id, sessionId: command.sessionId, result })
+        yield* Effect.gen(function*() {
+          while (true) {
+            const command = yield* browser.next
+            commands.push(command)
+            if (command.sessionId === "SW2") continue
+            if (command.sessionId === "SW3") {
+              if (command.method === "Runtime.addBinding") {
+                yield* browser.receive({
+                  id: command.id,
+                  sessionId: command.sessionId,
+                  error: { code: -32000, message: "binding rejected" }
+                })
+                continue
               }
-              if (command.sessionId === "SW" && phase === "attach") {
-                if (command.method === "Runtime.addBinding") {
-                  yield* browser.receive({
-                    id: command.id,
-                    sessionId: command.sessionId,
-                    error: { code: -32000, message: "binding rejected" }
-                  })
-                  continue
-                }
-                if (command.method === "Runtime.runIfWaitingForDebugger") {
-                  yield* Deferred.succeed(attachResume, command)
-                  continue
-                }
-              }
-              if (command.sessionId === "SW" && phase === "restart") {
-                if (
-                  command.method === "Debugger.enable" ||
-                  command.method === "Debugger.setInstrumentationBreakpoint"
-                ) {
-                  yield* browser.receive({
-                    id: command.id,
-                    sessionId: command.sessionId,
-                    error: { code: -32000, message: `${command.method} rejected` }
-                  })
-                  continue
-                }
-              }
-              const result = command.method === "Browser.getVersion"
-                ? {
-                  protocolVersion: "1.3",
-                  product: "Chrome/155.0.8059.79",
-                  revision: "test",
-                  userAgent: "HeadlessChrome",
-                  jsVersion: "test"
-                }
-                : command.method === "Target.getBrowserContexts"
-                ? { browserContextIds: [] }
-                : command.method === "Debugger.setInstrumentationBreakpoint"
-                ? { breakpointId: "bp-1" }
-                : command.method === "Runtime.evaluate"
-                ? { result: { type: "string", value: "installed" } }
-                : {}
-              yield* reply(command, result)
-            }
-          }).pipe(Effect.forkScoped)
-          yield* CdpAdapter.connect(browser.transport, {
-            ownership: "launched",
-            sink: (fact) =>
-              Effect.sync(() => {
-                if (
-                  fact._tag === "RealmAdded" &&
-                  fact.kind._tag === "Worker" &&
-                  fact.kind.worker._tag === "Service"
-                ) {
-                  realms.push(fact)
-                }
-              })
-          })
-          yield* browser.receive({
-            method: "Target.attachedToTarget",
-            params: {
-              sessionId: "SW",
-              targetInfo: {
-                targetId: "W1",
-                type: "service_worker",
-                title: "",
-                url: "https://worker.test/sw.js",
-                attached: true,
-                browserContextId: "default"
-              },
-              waitingForDebugger: true
-            }
-          })
-          // Post-connect paused service workers unhold before `workerGate`, so events fold immediately even while
-          // `attachResume` is held; `attachResume` being sent proves the failing arm command did not interrupt resume.
-          yield* browser.receive({
-            sessionId: "SW",
-            method: "Runtime.executionContextCreated",
-            params: {
-              context: {
-                id: 1,
-                origin: "https://worker.test",
-                name: "",
-                uniqueId: "sw-1"
+              if (command.method === "Network.enable") {
+                yield* Deferred.succeed(runningNetworkEnable, command)
+                continue
               }
             }
-          })
-          yield* drain
-          const firstResume = yield* Deferred.await(attachResume)
-          assert.strictEqual(realms.length, 1)
-          assert.strictEqual(warnings.length, 1)
-          assert.include(warnings[0], "W1")
-          yield* reply(firstResume)
-          yield* drain
-
-          // Already-running post-connect service worker: a failing arm command must not abort `workerGate` early,
-          // so `Synced.after`'s `watch` (`Runtime.evaluate`) still waits for the held sibling `Network.enable` reply.
-          yield* browser.receive({
-            method: "Target.attachedToTarget",
-            params: {
-              sessionId: "SW3",
-              targetInfo: {
-                targetId: "W3",
-                type: "service_worker",
-                title: "",
-                url: "https://worker.test/sw3.js",
-                attached: true,
-                browserContextId: "default"
-              },
-              waitingForDebugger: false
+            if (command.sessionId === "SW" && phase === "attach") {
+              if (command.method === "Runtime.addBinding") {
+                yield* browser.receive({
+                  id: command.id,
+                  sessionId: command.sessionId,
+                  error: { code: -32000, message: "binding rejected" }
+                })
+                continue
+              }
+              if (command.method === "Runtime.runIfWaitingForDebugger") {
+                yield* Deferred.succeed(attachResume, command)
+                continue
+              }
             }
-          })
-          // `Debugger.enable` reports the script the running worker already has
-          yield* browser.receive({
-            sessionId: "SW3",
-            method: "Debugger.scriptParsed",
-            params: {
-              scriptId: "1",
-              url: "https://worker.test/sw3.js",
-              startLine: 0,
-              startColumn: 0,
-              endLine: 0,
-              endColumn: 0,
-              executionContextId: 1,
-              hash: "",
-              buildId: ""
+            if (command.sessionId === "SW" && phase === "restart") {
+              if (
+                command.method === "Debugger.enable" ||
+                command.method === "Debugger.setInstrumentationBreakpoint"
+              ) {
+                yield* browser.receive({
+                  id: command.id,
+                  sessionId: command.sessionId,
+                  error: { code: -32000, message: `${command.method} rejected` }
+                })
+                continue
+              }
             }
-          })
-          const heldSw3Network = yield* Deferred.await(runningNetworkEnable)
-          yield* drain
-          assert.strictEqual(warnings.length, 2)
-          assert.include(warnings[1], "W3")
-          assert.isFalse(
-            commands.some(
-              (command) => command.sessionId === "SW3" && command.method === "Runtime.evaluate"
-            )
-          )
-          yield* reply(heldSw3Network)
-          yield* drain
-          assert.isTrue(
-            commands.some(
-              (command) => command.sessionId === "SW3" && command.method === "Runtime.evaluate"
-            )
-          )
-
-          // Restarting on the same session: arming failures log warnings while `Runtime.runIfWaitingForDebugger` runs.
-          phase = "restart"
-          yield* browser.receive({
-            sessionId: "SW",
-            method: "Inspector.targetCrashed",
-            params: {}
-          })
-          yield* browser.receive({
-            sessionId: "SW",
-            method: "Inspector.targetReloadedAfterCrash",
-            params: {}
-          })
-          yield* drain
-          const swResumes = commands.filter(
-            (command) => command.sessionId === "SW" && command.method === "Runtime.runIfWaitingForDebugger"
-          )
-          assert.strictEqual(swResumes.length, 2)
-          assert.strictEqual(warnings.length, 4)
-
-          // Ending a session while its arming commands are in flight logs no warning.
-          yield* browser.receive({
-            method: "Target.attachedToTarget",
-            params: {
-              sessionId: "SW2",
-              targetInfo: {
-                targetId: "W2",
-                type: "service_worker",
-                title: "",
-                url: "https://worker.test/sw2.js",
-                attached: true,
-                browserContextId: "default"
-              },
-              waitingForDebugger: true
-            }
-          })
-          yield* drain
-          yield* browser.receive({
-            method: "Target.detachedFromTarget",
-            params: { sessionId: "SW2", targetId: "W2" }
-          })
-          yield* drain
-          assert.strictEqual(warnings.length, 4)
-          yield* browser.lose("test complete")
+            const result = command.method === "Browser.getVersion"
+              ? {
+                protocolVersion: "1.3",
+                product: "Chrome/155.0.8059.79",
+                revision: "test",
+                userAgent: "HeadlessChrome",
+                jsVersion: "test"
+              }
+              : command.method === "Target.getBrowserContexts"
+              ? { browserContextIds: [] }
+              : command.method === "Debugger.setInstrumentationBreakpoint"
+              ? { breakpointId: "bp-1" }
+              : command.method === "Runtime.evaluate"
+              ? { result: { type: "string", value: "installed" } }
+              : {}
+            yield* reply(command, result)
+          }
+        }).pipe(Effect.forkScoped)
+        yield* CdpAdapter.connect(browser.transport, {
+          ownership: "launched",
+          sink: (fact) =>
+            Effect.sync(() => {
+              if (fact._tag === "RealmAdded" && fact.kind._tag === "Worker" && fact.kind.worker._tag === "Service") {
+                realms.push(fact)
+              }
+            })
         })
-      ).pipe(Effect.scoped, Effect.provideService(Logger.CurrentLoggers, new Set([logger])))
-    }
-  )
+        yield* browser.receive({
+          method: "Target.attachedToTarget",
+          params: {
+            sessionId: "SW",
+            targetInfo: {
+              targetId: "W1",
+              type: "service_worker",
+              title: "",
+              url: "https://worker.test/sw.js",
+              attached: true,
+              browserContextId: "default"
+            },
+            waitingForDebugger: true
+          }
+        })
+        // Post-connect paused service workers unhold before `workerGate`, so events fold immediately even while
+        // `attachResume` is held; `attachResume` being sent proves the failing arm command did not interrupt resume.
+        yield* browser.receive({
+          sessionId: "SW",
+          method: "Runtime.executionContextCreated",
+          params: {
+            context: {
+              id: 1,
+              origin: "https://worker.test",
+              name: "",
+              uniqueId: "sw-1"
+            }
+          }
+        })
+        yield* drain
+        const firstResume = yield* Deferred.await(attachResume)
+        assert.strictEqual(realms.length, 1)
+        assert.strictEqual(warnings.length, 1)
+        assert.include(warnings[0], "W1")
+        yield* reply(firstResume)
+        yield* drain
+
+        // Already-running post-connect service worker: a failing arm command must not abort `workerGate` early,
+        // so `Synced.after`'s `watch` (`Runtime.evaluate`) still waits for the held sibling `Network.enable` reply.
+        yield* browser.receive({
+          method: "Target.attachedToTarget",
+          params: {
+            sessionId: "SW3",
+            targetInfo: {
+              targetId: "W3",
+              type: "service_worker",
+              title: "",
+              url: "https://worker.test/sw3.js",
+              attached: true,
+              browserContextId: "default"
+            },
+            waitingForDebugger: false
+          }
+        })
+        // `Debugger.enable` reports the script the running worker already has
+        yield* browser.receive({
+          sessionId: "SW3",
+          method: "Debugger.scriptParsed",
+          params: {
+            scriptId: "1",
+            url: "https://worker.test/sw3.js",
+            startLine: 0,
+            startColumn: 0,
+            endLine: 0,
+            endColumn: 0,
+            executionContextId: 1,
+            hash: "",
+            buildId: ""
+          }
+        })
+        const heldSw3Network = yield* Deferred.await(runningNetworkEnable)
+        yield* drain
+        assert.strictEqual(warnings.length, 2)
+        assert.include(warnings[1], "W3")
+        assert.isFalse(commands.some((command) => command.sessionId === "SW3" && command.method === "Runtime.evaluate"))
+        yield* reply(heldSw3Network)
+        yield* drain
+        assert.isTrue(commands.some((command) => command.sessionId === "SW3" && command.method === "Runtime.evaluate"))
+
+        // Restarting on the same session: arming failures log warnings while `Runtime.runIfWaitingForDebugger` runs.
+        phase = "restart"
+        yield* browser.receive({ sessionId: "SW", method: "Inspector.targetCrashed", params: {} })
+        yield* browser.receive({ sessionId: "SW", method: "Inspector.targetReloadedAfterCrash", params: {} })
+        yield* drain
+        const swResumes = commands.filter((command) =>
+          command.sessionId === "SW" && command.method === "Runtime.runIfWaitingForDebugger"
+        )
+        assert.strictEqual(swResumes.length, 2)
+        assert.strictEqual(warnings.length, 4)
+
+        // Ending a session while its arming commands are in flight logs no warning.
+        yield* browser.receive({
+          method: "Target.attachedToTarget",
+          params: {
+            sessionId: "SW2",
+            targetInfo: {
+              targetId: "W2",
+              type: "service_worker",
+              title: "",
+              url: "https://worker.test/sw2.js",
+              attached: true,
+              browserContextId: "default"
+            },
+            waitingForDebugger: true
+          }
+        })
+        yield* drain
+        yield* browser.receive({
+          method: "Target.detachedFromTarget",
+          params: { sessionId: "SW2", targetId: "W2" }
+        })
+        yield* drain
+        assert.strictEqual(warnings.length, 4)
+        yield* browser.lose("test complete")
+      })
+    ).pipe(
+      Effect.scoped,
+      Effect.provideService(Logger.CurrentLoggers, new Set([logger]))
+    )
+  })
 
   it.effect(
     "uses a per-connection non-identifier service-worker redundancy binding and ignores unrelated binding calls",
@@ -13912,8 +12066,8 @@ describe("CDP paused cross-site iframe initialization", () => {
               }
             })
             yield* drain
-            const addBinding = commands.find(
-              (command) => command.sessionId === "SW" && command.method === "Runtime.addBinding"
+            const addBinding = commands.find((command) =>
+              command.sessionId === "SW" && command.method === "Runtime.addBinding"
             )
             assert.isDefined(addBinding)
             const name = addBinding.params?.name
@@ -13939,28 +12093,20 @@ describe("CDP paused cross-site iframe initialization", () => {
             params: { callFrames: [], reason: "instrumentation" }
           })
           yield* drain
-          const evaluate = first.commands.find(
-            (command) => command.sessionId === "SW" && command.method === "Runtime.evaluate"
+          const evaluate = first.commands.find((command) =>
+            command.sessionId === "SW" && command.method === "Runtime.evaluate"
           )
           assert.isDefined(evaluate)
           const expression = evaluate.params?.expression
           assert.isString(expression)
           if (typeof expression !== "string") throw new Error("expected string expression")
-          const runWatch = new Function(`return ${expression}`) as (
-            this: Record<string, unknown>
-          ) => unknown
+          const runWatch = new Function(`return ${expression}`) as (this: Record<string, unknown>) => unknown
 
-          const pendingGlobal: Record<string, unknown> = {
-            [first.name]: () => {},
-            serviceWorker: null
-          }
+          const pendingGlobal: Record<string, unknown> = { [first.name]: () => {}, serviceWorker: null }
           assert.strictEqual(runWatch.call(pendingGlobal), "pending")
           assert.isTrue(Object.hasOwn(pendingGlobal, first.name))
 
-          const hoistedGlobal: Record<string, unknown> = {
-            [first.name]: () => {},
-            serviceWorker: function() {}
-          }
+          const hoistedGlobal: Record<string, unknown> = { [first.name]: () => {}, serviceWorker: function() {} }
           assert.throws(() => runWatch.call(hoistedGlobal))
           assert.isFalse(Object.hasOwn(hoistedGlobal, first.name))
 
@@ -13972,10 +12118,7 @@ describe("CDP paused cross-site iframe initialization", () => {
             }
           }
           assert.throws(() => runWatch.call(runningGlobal), "version unavailable")
-          assert.isFalse(
-            Object.hasOwn(runningGlobal, first.name),
-            "a failed version read left the binding installed"
-          )
+          assert.isFalse(Object.hasOwn(runningGlobal, first.name), "a failed version read left the binding installed")
 
           let state = "activated"
           const listeners: Array<() => void> = []
@@ -14036,250 +12179,223 @@ describe("CDP paused cross-site iframe initialization", () => {
 })
 
 describe("CDP worker beforeScriptExecution pause", () => {
-  it.effect(
-    "exits a service-worker instrumentation pause with Debugger.disable alone when watch finishes",
-    () => {
-      const warnings: Array<string> = []
-      const logger = Logger.make((entry) => {
-        if (entry.logLevel === "Warn") {
-          warnings.push(String(Array.isArray(entry.message) ? entry.message[0] : entry.message))
-        }
-      })
-      return withProtocolScheduler((drain) =>
-        Effect.gen(function*() {
-          const browser = yield* makeBrowser
-          const commands: Array<Sent> = []
-          yield* Effect.gen(function*() {
-            while (true) {
-              const command = yield* browser.next
-              commands.push(command)
-              if (command.method === "Runtime.evaluate") {
-                if (command.sessionId === "SW_INSTALLED") {
-                  yield* browser.receive({
-                    id: command.id,
-                    sessionId: command.sessionId,
-                    result: { result: { type: "string", value: "installed" } }
-                  })
-                  continue
-                }
-                if (command.sessionId === "SW_ABSENT") {
-                  yield* browser.receive({
-                    id: command.id,
-                    sessionId: command.sessionId,
-                    result: { result: { type: "string", value: "absent" } }
-                  })
-                  continue
-                }
-                if (command.sessionId === "SW_EXC") {
-                  yield* browser.receive({
-                    id: command.id,
-                    sessionId: command.sessionId,
-                    result: {
-                      result: { type: "object" },
-                      exceptionDetails: {
-                        exceptionId: 1,
-                        text: "Uncaught",
-                        lineNumber: 0,
-                        columnNumber: 0,
-                        exception: {
-                          type: "object",
-                          description: "TypeError: shadowed serviceWorker"
-                        }
-                      }
-                    }
-                  })
-                  continue
-                }
-                if (command.sessionId === "SW_ERR") {
-                  yield* browser.receive({
-                    id: command.id,
-                    sessionId: command.sessionId,
-                    error: { code: -32000, message: "evaluation failed" }
-                  })
-                  continue
-                }
+  it.effect("exits a service-worker instrumentation pause with Debugger.disable alone when watch finishes", () => {
+    const warnings: Array<string> = []
+    const logger = Logger.make((entry) => {
+      if (entry.logLevel === "Warn") {
+        warnings.push(String(Array.isArray(entry.message) ? entry.message[0] : entry.message))
+      }
+    })
+    return withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const browser = yield* makeBrowser
+        const commands: Array<Sent> = []
+        yield* Effect.gen(function*() {
+          while (true) {
+            const command = yield* browser.next
+            commands.push(command)
+            if (command.method === "Runtime.evaluate") {
+              if (command.sessionId === "SW_INSTALLED") {
+                yield* browser.receive({
+                  id: command.id,
+                  sessionId: command.sessionId,
+                  result: { result: { type: "string", value: "installed" } }
+                })
+                continue
               }
-              const result = command.method === "Browser.getVersion"
-                ? {
-                  protocolVersion: "1.3",
-                  product: "Chrome/155.0.8059.79",
-                  revision: "test",
-                  userAgent: "HeadlessChrome",
-                  jsVersion: "test"
-                }
-                : command.method === "Target.getBrowserContexts"
-                ? { browserContextIds: [] }
-                : command.method === "Debugger.setInstrumentationBreakpoint"
-                ? { breakpointId: "bp-1" }
-                : {}
-              yield* browser.receive({ id: command.id, sessionId: command.sessionId, result })
-            }
-          }).pipe(Effect.forkScoped)
-          yield* CdpAdapter.connect(browser.transport, {
-            ownership: "launched",
-            sink: () => Effect.void
-          })
-          const sessions = [
-            ["SW_INSTALLED", "W1"],
-            ["SW_ABSENT", "W2"],
-            ["SW_EXC", "W3"],
-            ["SW_ERR", "W4"]
-          ] as const
-          for (const [sessionId, targetId] of sessions) {
-            yield* browser.receive({
-              method: "Target.attachedToTarget",
-              params: {
-                sessionId,
-                targetInfo: {
-                  targetId,
-                  type: "service_worker",
-                  title: "",
-                  url: `https://worker.test/${targetId}.js`,
-                  attached: true,
-                  browserContextId: "default"
-                },
-                waitingForDebugger: true
+              if (command.sessionId === "SW_ABSENT") {
+                yield* browser.receive({
+                  id: command.id,
+                  sessionId: command.sessionId,
+                  result: { result: { type: "string", value: "absent" } }
+                })
+                continue
               }
-            })
-          }
-          yield* drain
-          for (const [sessionId] of sessions) {
-            yield* browser.receive({
-              sessionId,
-              method: "Debugger.paused",
-              params: { callFrames: [], reason: "instrumentation" }
-            })
-          }
-          yield* drain
-          // A further pause once `watched` is already true skips `watch` and exits with `Debugger.disable` alone.
-          yield* browser.receive({
-            sessionId: "SW_INSTALLED",
-            method: "Debugger.paused",
-            params: { callFrames: [], reason: "instrumentation" }
-          })
-          yield* drain
-
-          const methodsFor = (sessionId: string) =>
-            commands
-              .filter((command) => command.sessionId === sessionId)
-              .map((command) => command.method)
-
-          for (const [sessionId] of sessions) {
-            const methods = methodsFor(sessionId)
-            assert.notInclude(methods, "Debugger.resume", sessionId)
-            assert.strictEqual(
-              methods.filter((method) => method === "Debugger.disable").length,
-              sessionId === "SW_INSTALLED" ? 2 : 1,
-              sessionId
-            )
-            assert.strictEqual(
-              methods.filter((method) => method === "Runtime.evaluate").length,
-              1,
-              sessionId
-            )
-          }
-          assert.strictEqual(warnings.length, 3)
-          yield* browser.lose("test complete")
-        })
-      ).pipe(Effect.scoped, Effect.provideService(Logger.CurrentLoggers, new Set([logger])))
-    }
-  )
-
-  it.effect(
-    "keeps a pending service-worker breakpoint armed with Debugger.resume alone until watch installs",
-    () =>
-      withProtocolScheduler((drain) =>
-        Effect.gen(function*() {
-          const browser = yield* makeBrowser
-          const commands: Array<Sent> = []
-          let watchCalls = 0
-          yield* Effect.gen(function*() {
-            while (true) {
-              const command = yield* browser.next
-              commands.push(command)
-              const result = command.method === "Browser.getVersion"
-                ? {
-                  protocolVersion: "1.3",
-                  product: "Chrome/155.0.8059.79",
-                  revision: "test",
-                  userAgent: "HeadlessChrome",
-                  jsVersion: "test"
-                }
-                : command.method === "Target.getBrowserContexts"
-                ? { browserContextIds: [] }
-                : command.method === "Debugger.setInstrumentationBreakpoint"
-                ? { breakpointId: "bp-1" }
-                : command.method === "Runtime.evaluate"
-                ? {
+              if (command.sessionId === "SW_EXC") {
+                yield* browser.receive({
+                  id: command.id,
+                  sessionId: command.sessionId,
                   result: {
-                    type: "string",
-                    value: ++watchCalls === 1 ? "pending" : "installed"
+                    result: { type: "object" },
+                    exceptionDetails: {
+                      exceptionId: 1,
+                      text: "Uncaught",
+                      lineNumber: 0,
+                      columnNumber: 0,
+                      exception: { type: "object", description: "TypeError: shadowed serviceWorker" }
+                    }
                   }
-                }
-                : {}
-              yield* browser.receive({ id: command.id, sessionId: command.sessionId, result })
+                })
+                continue
+              }
+              if (command.sessionId === "SW_ERR") {
+                yield* browser.receive({
+                  id: command.id,
+                  sessionId: command.sessionId,
+                  error: { code: -32000, message: "evaluation failed" }
+                })
+                continue
+              }
             }
-          }).pipe(Effect.forkScoped)
-          yield* CdpAdapter.connect(browser.transport, {
-            ownership: "launched",
-            sink: () => Effect.void
-          })
+            const result = command.method === "Browser.getVersion"
+              ? {
+                protocolVersion: "1.3",
+                product: "Chrome/155.0.8059.79",
+                revision: "test",
+                userAgent: "HeadlessChrome",
+                jsVersion: "test"
+              }
+              : command.method === "Target.getBrowserContexts"
+              ? { browserContextIds: [] }
+              : command.method === "Debugger.setInstrumentationBreakpoint"
+              ? { breakpointId: "bp-1" }
+              : {}
+            yield* browser.receive({ id: command.id, sessionId: command.sessionId, result })
+          }
+        }).pipe(Effect.forkScoped)
+        yield* CdpAdapter.connect(browser.transport, {
+          ownership: "launched",
+          sink: () => Effect.void
+        })
+        const sessions = [
+          ["SW_INSTALLED", "W1"],
+          ["SW_ABSENT", "W2"],
+          ["SW_EXC", "W3"],
+          ["SW_ERR", "W4"]
+        ] as const
+        for (const [sessionId, targetId] of sessions) {
           yield* browser.receive({
             method: "Target.attachedToTarget",
             params: {
-              sessionId: "SW",
+              sessionId,
               targetInfo: {
-                targetId: "W1",
+                targetId,
                 type: "service_worker",
                 title: "",
-                url: "https://worker.test/sw.js",
+                url: `https://worker.test/${targetId}.js`,
                 attached: true,
                 browserContextId: "default"
               },
               waitingForDebugger: true
             }
           })
-          yield* drain
-
-          // First pause: `serviceWorker` is still null (`pending`), so only `Debugger.resume` goes out.
+        }
+        yield* drain
+        for (const [sessionId] of sessions) {
           yield* browser.receive({
-            sessionId: "SW",
+            sessionId,
             method: "Debugger.paused",
             params: { callFrames: [], reason: "instrumentation" }
           })
-          yield* drain
-          const swMethods = () =>
-            commands
-              .filter((command) => command.sessionId === "SW")
-              .map((command) => command.method)
-          assert.strictEqual(
-            swMethods().filter((method) => method === "Debugger.resume").length,
-            1
-          )
-          assert.strictEqual(
-            swMethods().filter((method) => method === "Debugger.disable").length,
-            0
-          )
-
-          // Second pause: watch installs, so `Debugger.disable` goes out alone without another `Debugger.resume`.
-          yield* browser.receive({
-            sessionId: "SW",
-            method: "Debugger.paused",
-            params: { callFrames: [], reason: "instrumentation" }
-          })
-          yield* drain
-          assert.strictEqual(
-            swMethods().filter((method) => method === "Debugger.resume").length,
-            1
-          )
-          assert.strictEqual(
-            swMethods().filter((method) => method === "Debugger.disable").length,
-            1
-          )
-          yield* browser.lose("test complete")
+        }
+        yield* drain
+        // A further pause once `watched` is already true skips `watch` and exits with `Debugger.disable` alone.
+        yield* browser.receive({
+          sessionId: "SW_INSTALLED",
+          method: "Debugger.paused",
+          params: { callFrames: [], reason: "instrumentation" }
         })
-      ).pipe(Effect.scoped)
-  )
+        yield* drain
+
+        const methodsFor = (sessionId: string) =>
+          commands.filter((command) => command.sessionId === sessionId).map((command) => command.method)
+
+        for (const [sessionId] of sessions) {
+          const methods = methodsFor(sessionId)
+          assert.notInclude(methods, "Debugger.resume", sessionId)
+          assert.strictEqual(
+            methods.filter((method) => method === "Debugger.disable").length,
+            sessionId === "SW_INSTALLED" ? 2 : 1,
+            sessionId
+          )
+          assert.strictEqual(
+            methods.filter((method) => method === "Runtime.evaluate").length,
+            1,
+            sessionId
+          )
+        }
+        assert.strictEqual(warnings.length, 3)
+        yield* browser.lose("test complete")
+      })
+    ).pipe(
+      Effect.scoped,
+      Effect.provideService(Logger.CurrentLoggers, new Set([logger]))
+    )
+  })
+
+  it.effect("keeps a pending service-worker breakpoint armed with Debugger.resume alone until watch installs", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const browser = yield* makeBrowser
+        const commands: Array<Sent> = []
+        let watchCalls = 0
+        yield* Effect.gen(function*() {
+          while (true) {
+            const command = yield* browser.next
+            commands.push(command)
+            const result = command.method === "Browser.getVersion"
+              ? {
+                protocolVersion: "1.3",
+                product: "Chrome/155.0.8059.79",
+                revision: "test",
+                userAgent: "HeadlessChrome",
+                jsVersion: "test"
+              }
+              : command.method === "Target.getBrowserContexts"
+              ? { browserContextIds: [] }
+              : command.method === "Debugger.setInstrumentationBreakpoint"
+              ? { breakpointId: "bp-1" }
+              : command.method === "Runtime.evaluate"
+              ? { result: { type: "string", value: ++watchCalls === 1 ? "pending" : "installed" } }
+              : {}
+            yield* browser.receive({ id: command.id, sessionId: command.sessionId, result })
+          }
+        }).pipe(Effect.forkScoped)
+        yield* CdpAdapter.connect(browser.transport, {
+          ownership: "launched",
+          sink: () => Effect.void
+        })
+        yield* browser.receive({
+          method: "Target.attachedToTarget",
+          params: {
+            sessionId: "SW",
+            targetInfo: {
+              targetId: "W1",
+              type: "service_worker",
+              title: "",
+              url: "https://worker.test/sw.js",
+              attached: true,
+              browserContextId: "default"
+            },
+            waitingForDebugger: true
+          }
+        })
+        yield* drain
+
+        // First pause: `serviceWorker` is still null (`pending`), so only `Debugger.resume` goes out.
+        yield* browser.receive({
+          sessionId: "SW",
+          method: "Debugger.paused",
+          params: { callFrames: [], reason: "instrumentation" }
+        })
+        yield* drain
+        const swMethods = () =>
+          commands.filter((command) => command.sessionId === "SW").map((command) => command.method)
+        assert.strictEqual(swMethods().filter((method) => method === "Debugger.resume").length, 1)
+        assert.strictEqual(swMethods().filter((method) => method === "Debugger.disable").length, 0)
+
+        // Second pause: watch installs, so `Debugger.disable` goes out alone without another `Debugger.resume`.
+        yield* browser.receive({
+          sessionId: "SW",
+          method: "Debugger.paused",
+          params: { callFrames: [], reason: "instrumentation" }
+        })
+        yield* drain
+        assert.strictEqual(swMethods().filter((method) => method === "Debugger.resume").length, 1)
+        assert.strictEqual(swMethods().filter((method) => method === "Debugger.disable").length, 1)
+        yield* browser.lose("test complete")
+      })
+    ).pipe(Effect.scoped))
 
   it.effect.each(["succeeds", "is rejected"] as const)(
     "exits a dedicated-worker init-script pause with Debugger.disable alone and releases held evaluations when the bundle evaluation %s",
@@ -14293,11 +12409,7 @@ describe("CDP worker beforeScriptExecution pause", () => {
             while (true) {
               const command = yield* browser.next
               commands.push(command)
-              if (
-                evaluation === "is rejected" &&
-                command.sessionId === "W1" &&
-                command.method === "Runtime.evaluate"
-              ) {
+              if (evaluation === "is rejected" && command.sessionId === "W1" && command.method === "Runtime.evaluate") {
                 yield* browser.receive({
                   id: command.id,
                   sessionId: command.sessionId,
@@ -14335,13 +12447,7 @@ describe("CDP worker beforeScriptExecution pause", () => {
                 : command.method === "Runtime.evaluate"
                 ? { result: { type: "undefined" } }
                 : command.method === "Runtime.callFunctionOn"
-                ? {
-                  result: {
-                    type: "boolean",
-                    value: true,
-                    deepSerializedValue: { type: "boolean", value: true }
-                  }
-                }
+                ? { result: { type: "boolean", value: true, deepSerializedValue: { type: "boolean", value: true } } }
                 : {}
               yield* browser.receive({ id: command.id, sessionId: command.sessionId, result })
             }
@@ -14349,24 +12455,19 @@ describe("CDP worker beforeScriptExecution pause", () => {
           const adapter = yield* CdpAdapter.connect(browser.transport, {
             ownership: "launched",
             sink: (fact) =>
-              fact._tag === "RealmAdded" &&
-                fact.kind._tag === "Worker" &&
-                fact.kind.worker._tag === "Dedicated"
+              fact._tag === "RealmAdded" && fact.kind._tag === "Worker" && fact.kind.worker._tag === "Dedicated"
                 ? Deferred.succeed(workerRealm, fact.realm).pipe(Effect.asVoid)
                 : Effect.void
           })
-          yield* adapter.declare(
-            { _tag: "UserContext", context: adapter.defaultContext },
-            {
-              _tag: "InitScript",
-              source: "self.__initRan = true",
-              world: { _tag: "Main" },
-              phase: "user",
-              workers: true,
-              timing: "beforeAuthorScript",
-              after: []
-            }
-          )
+          yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
+            _tag: "InitScript",
+            source: "self.__initRan = true",
+            world: { _tag: "Main" },
+            phase: "user",
+            workers: true,
+            timing: "beforeAuthorScript",
+            after: []
+          })
           yield* browser.receive({
             method: "Target.attachedToTarget",
             params: {
@@ -14413,20 +12514,16 @@ describe("CDP worker beforeScriptExecution pause", () => {
           })
           yield* drain
           const realm = yield* Deferred.await(workerRealm)
-          const evaluating = yield* adapter
-            .evaluate(realm, {
-              functionDeclaration: evaluation === "succeeds" ? "() => self.__initRan" : "() => true",
-              arguments: [],
-              awaitPromise: false,
-              result: "value",
-              userActivation: false
-            })
-            .pipe(Effect.forkScoped)
+          const evaluating = yield* adapter.evaluate(realm, {
+            functionDeclaration: evaluation === "succeeds" ? "() => self.__initRan" : "() => true",
+            arguments: [],
+            awaitPromise: false,
+            result: "value",
+            userActivation: false
+          }).pipe(Effect.forkScoped)
           yield* drain
           assert.isFalse(
-            commands.some(
-              (command) => command.sessionId === "W1" && command.method === "Runtime.callFunctionOn"
-            ),
+            commands.some((command) => command.sessionId === "W1" && command.method === "Runtime.callFunctionOn"),
             "evaluation went out before the init-script pause completed"
           )
 
@@ -14437,24 +12534,16 @@ describe("CDP worker beforeScriptExecution pause", () => {
           })
           yield* drain
           const outcome = yield* Fiber.join(evaluating)
-          assert.deepStrictEqual(outcome, {
-            _tag: "Value",
-            value: { type: "boolean", value: true }
-          })
+          assert.deepStrictEqual(outcome, { _tag: "Value", value: { type: "boolean", value: true } })
 
           const workerCommands = commands.filter((command) => command.sessionId === "W1")
-          const evalIndex = workerCommands.findIndex(
-            (command) =>
-              command.method === "Runtime.evaluate" &&
-              typeof command.params?.expression === "string" &&
-              command.params.expression.includes("self.__initRan = true")
+          const evalIndex = workerCommands.findIndex((command) =>
+            command.method === "Runtime.evaluate" &&
+            typeof command.params?.expression === "string" &&
+            command.params.expression.includes("self.__initRan = true")
           )
-          const disableIndex = workerCommands.findIndex(
-            (command) => command.method === "Debugger.disable"
-          )
-          const callIndex = workerCommands.findIndex(
-            (command) => command.method === "Runtime.callFunctionOn"
-          )
+          const disableIndex = workerCommands.findIndex((command) => command.method === "Debugger.disable")
+          const callIndex = workerCommands.findIndex((command) => command.method === "Runtime.callFunctionOn")
           assert.notStrictEqual(evalIndex, -1)
           assert.isAbove(disableIndex, evalIndex)
           assert.isAbove(callIndex, disableIndex)
@@ -14475,9 +12564,7 @@ describe("Chromium certificate capability notes", () => {
     })
     for (const ownership of ["launched", "attached"] as const) {
       const capabilities = CdpAdapter.capabilities(info, ownership, true)
-      const acceptInsecure = capabilities.entries.find(
-        (entry) => entry.name === "acceptInsecureCerts"
-      )
+      const acceptInsecure = capabilities.entries.find((entry) => entry.name === "acceptInsecureCerts")
       assert.isDefined(acceptInsecure)
       assert.strictEqual(acceptInsecure.status, "partial")
       const acceptNotes = acceptInsecure.limitations.join(" ")
@@ -14496,10 +12583,7 @@ describe("Chromium certificate capability notes", () => {
       assert.include(clientNotes, "dedicated workers")
       assert.include(clientNotes, "service-worker registration on proxied HTTPS origins")
       assert.include(clientNotes, "service-worker HTTPS fetches")
-      assert.include(
-        clientNotes,
-        "shared worker's fetches to HTTPS origins its creating page hasn't already loaded"
-      )
+      assert.include(clientNotes, "shared worker's fetches to HTTPS origins its creating page hasn't already loaded")
     }
   })
 })
