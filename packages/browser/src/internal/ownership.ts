@@ -89,8 +89,8 @@ export interface Ownership {
   readonly release: (page: Model.PageEntry, by?: Scope.Scope) => Effect.Effect<void>
   /**
    * Has `scope` wait, as it closes, for the cleanup of a creation of a `what` that would have been its own, which began
-   * at `started`: until the default budget has run out from then, or from when the scope began releasing if that is
-   * later. The budget, its clock and the warnings' logger are those in force where this is called, not where `scope` is
+   * at `started`: until its caller's default budget has run out from then, or from when the scope began releasing if
+   * that is later. The budget, its clock and the warnings' logger are those in force where this is called, not where `scope` is
    * closed. The wait holds up none of the scope's releases.
    */
   readonly abandoned: (
@@ -145,10 +145,10 @@ interface Releases {
   /** Whether one of them stopped with its target still open for want of an answer. */
   gaveUp: boolean
   /**
-   * The default budget from when the scope began releasing: when the wait for an abandoned creation ends, unless the
-   * creation began so late that its own budget runs longer.
+   * When the scope began releasing, on the browser's clock: the wait for an abandoned creation runs its creator's
+   * default budget from then, or from the creation's start if that is later.
    */
-  deadline: MonotonicInstant.MonotonicInstant | undefined
+  began: MonotonicInstant.MonotonicInstant | undefined
   /** Whether the finalizer that waits for those handed on has started: one from then on waits alone. */
   waiting: boolean
   readonly handedOn: Array<Effect.Effect<unknown>>
@@ -261,15 +261,15 @@ const awaitEnd = Effect.fnUntraced(function*(
   return unanswered(exit)
 })
 
-/** Says when `shared`'s scope began releasing, if nothing has, so that its abandoned creations are waited for at least from then. */
+/**
+ * When `shared`'s scope began releasing, which the first call sets to now. It holds no budget: each abandoned creation
+ * is waited for under its own creator's.
+ */
 const releasing = (shared: Releases) =>
   Effect.suspend(() =>
-    shared.deadline !== undefined
-      ? Effect.succeed(shared.deadline)
-      : Effect.map(
-        Effect.flatMap(Operation.budget, (budget) => BrowserClock.after(Duration.toMillis(budget.budget))),
-        (deadline) => shared.deadline ??= deadline
-      )
+    shared.began !== undefined
+      ? Effect.succeed(shared.began)
+      : Effect.map(BrowserClock.after(0), (now) => shared.began ??= now)
   )
 
 /**
@@ -327,7 +327,7 @@ export const make = Effect.fnUntraced(function*() {
     Effect.suspend(() => {
       const known = releases.get(scope)
       if (known !== undefined) return Effect.succeed(known)
-      const shared: Releases = { gaveUp: false, deadline: undefined, waiting: false, handedOn: [] }
+      const shared: Releases = { gaveUp: false, began: undefined, waiting: false, handedOn: [] }
       releases.set(scope, shared)
       return Effect.as(
         Scope.addFinalizer(
@@ -398,10 +398,11 @@ export const make = Effect.fnUntraced(function*() {
         waiting,
         Effect.gen(function*() {
           if (cleanup.pollUnsafe() !== undefined) return
-          const released = yield* releasing(shared)
+          const began = yield* releasing(shared)
           const { budget } = yield* Operation.budget
-          const own = (started + Duration.toMillis(budget) * 1e6) as MonotonicInstant.MonotonicInstant
-          const wait = awaitCleanup(cleanup, what, own > released ? own : released)
+          const from = started > began ? started : began
+          const deadline = (from + Duration.toMillis(budget) * 1e6) as MonotonicInstant.MonotonicInstant
+          const wait = awaitCleanup(cleanup, what, deadline)
           // The cleanup is under way, so nothing later has to wait for it: it is handed on, to be waited for with the
           // others. Once that wait has started, as when the scope's closing interrupted the creation, it is here
           if (shared.waiting) return yield* wait
@@ -421,13 +422,13 @@ export const make = Effect.fnUntraced(function*() {
       const held = yield* Scope.fork(scope)
       // Done once the context's scope has closed, or its removal has given up
       const moved = yield* Deferred.make<void>()
-      // The finalizer runs with the closing fiber's context: the end the scope's waits share is the creator's to time
+      // The finalizer runs with the closing fiber's context: when the releasing began is read on the creator's clock
       const context = yield* Effect.context<never>()
       // Added after the fork, so it runs before the fork's own finalizer, which then finds the scope closed
       const acquired = Scope.addFinalizerExit(
         scope,
         Effect.fnUntraced(function*(exit) {
-          yield* releasing(shared).pipe(Operation.detached, Effect.provideContext(context))
+          yield* releasing(shared).pipe(Effect.provideContext(context))
           // In a fiber of its own, which carries on with what follows the removal once its wait is handed on
           const closing = yield* Scope.close(held, exit).pipe(
             Effect.ensuring(Deferred.succeed(moved, undefined)),
