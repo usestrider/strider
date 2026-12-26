@@ -378,10 +378,9 @@ describe("A creation whose caller is interrupted", () => {
         const pending = gates.made.slice(1)
         yield* Deferred.succeed(gates.page, undefined)
         yield* settle
-        if (pending.length > 0) {
-          assert.isUndefined(finished, "the scope closed before the new page could be closed")
-          assert.deepStrictEqual(gates.closed, pending)
-        }
+        assert.strictEqual(pending.length, 1, "the fork's page wasn't asked for")
+        assert.isUndefined(finished, "the scope closed before the new page could be closed")
+        assert.deepStrictEqual(gates.closed, pending)
       })
     ))
 
@@ -549,4 +548,41 @@ describe("A creation whose caller is interrupted", () => {
       yield* Fiber.join(closing)
       assert.isDefined(finished, "the scope waits beyond 30 seconds on the browser clock")
     }))
+
+  for (
+    const { budget, closes, name } of [
+      { name: "clock", closes: 30_000, budget: <A, E, R>(self: Effect.Effect<A, E, R>) => self },
+      { name: "default budget", closes: 10_000, budget: Deadline.withDefaultBudget("10 seconds") }
+    ]
+  ) {
+    it.effect(`waits on the creator's ${name} beside a context when the scope closes outside it`, () =>
+      Effect.gen(function*() {
+        const gates = yield* makeGates
+        // The test clock stays at its start, behind the live clock of the fiber closing the scope.
+        const services = yield* Layer.build(held(gates))
+        const scope = yield* Scope.make()
+        yield* Deferred.succeed(gates.context, undefined)
+        yield* Effect.gen(function*() {
+          const context = yield* defaultContext
+          const fiber = yield* context.newPage.pipe(Scope.provide(scope), Effect.forkScoped)
+          yield* Deferred.await(gates.asked)
+          yield* Fiber.interrupt(fiber)
+          // Made after the abandoned page, so its removal is the first of the scope's releases
+          const browser = yield* Browser.Browser
+          yield* browser.newContext().pipe(Scope.provide(scope))
+        }).pipe(budget, Effect.provideContext(services))
+        const closing = yield* Scope.close(scope, Exit.void).pipe(Effect.forkScoped)
+        yield* settle
+        yield* TestClock.adjust(closes - 1)
+        yield* settle
+        const early = closing.pollUnsafe()
+        yield* TestClock.adjust(1)
+        yield* settle
+        const finished = closing.pollUnsafe()
+        yield* Deferred.succeed(gates.page, undefined)
+        yield* Fiber.join(closing)
+        assert.isUndefined(early, "the scope stopped waiting too early")
+        assert.isDefined(finished, `the scope waits beyond ${closes / 1000} seconds on the browser clock`)
+      }))
+  }
 })
