@@ -128,10 +128,21 @@ export interface Ownership {
    */
   readonly isClosing: (page: Model.PageEntry) => boolean
   /**
-   * Runs a page's cleanup that its renderer answers, and says whether the wait for it was held. A page that is closing
-   * may hold the answer until it has closed, while a navigation is pending in it or a dialog is open on it, and its
-   * close comes after the cleanup: the cleanup is sent, and runs on in the model's scope, but once either holds the
-   * wait ends. A page that stays open is waited for.
+   * Runs a cleanup that the renderers of `pages` answer: `None` where its wait ended before the cleanup did. A page
+   * that is closing may hold the answer until it has closed, and its close comes after the cleanup. So where all of
+   * `pages` are closing, the cleanup runs in the model's scope, sent before the caller goes on, and the wait for it
+   * ends once `held` does, or once the cleanup has gone 2 s unfinished, which marks the pages as not answering. While
+   * a cleanup that marked a page is still unfinished, the page's later ones aren't waited for. A page that stays open
+   * is waited for.
+   */
+  readonly whileAnswering: <A, E, R>(
+    pages: ReadonlyArray<Model.PageEntry>,
+    cleanup: Effect.Effect<A, E, R>,
+    held: Effect.Effect<unknown>
+  ) => Effect.Effect<Option.Option<A>, E, R>
+  /**
+   * `whileAnswering` for a cleanup inside one page's documents, held while a navigation is pending in the page or a
+   * dialog is open on it. Says whether the wait ended before the cleanup did.
    */
   readonly inPage: <A, E, R>(
     page: Model.PageEntry,
@@ -260,6 +271,9 @@ const awaitEnd = Effect.fnUntraced(function*(
   return unanswered(exit)
 })
 
+/** How long a closing page's cleanup goes unfinished before the page counts as not answering, in milliseconds. */
+const unansweredAfter = 2_000
+
 /**
  * Waits for the cleanup of an abandoned creation of a `what` until `deadline`, warning half the default budget before
  * it and on giving up.
@@ -345,21 +359,55 @@ export const make = Effect.fnUntraced(function*() {
     const remover = removers.get(page.contextEntry)
     return remover !== undefined && closed(remover.scope) && remover.removes()
   }
+  /** How many unfinished cleanups of a page have gone unanswered for too long: none is a page not listed. */
+  const unanswering = new Map<Model.PageEntry, number>()
+  const count = (pages: ReadonlyArray<Model.PageEntry>, by: 1 | -1) => {
+    for (const page of pages) {
+      const left = (unanswering.get(page) ?? 0) + by
+      if (left === 0) unanswering.delete(page)
+      else unanswering.set(page, left)
+    }
+  }
+  const whileAnswering = <A, E, R>(
+    pages: ReadonlyArray<Model.PageEntry>,
+    cleanup: Effect.Effect<A, E, R>,
+    held: Effect.Effect<unknown>
+  ) =>
+    Effect.suspend((): Effect.Effect<Option.Option<A>, E, R> => {
+      if (pages.length === 0 || !pages.every(isClosing) || closed(modelScope)) return Effect.asSome(cleanup)
+      // Started at once, so that its command is written before whatever the caller sends next
+      return Effect.flatMap(Effect.forkIn(cleanup, modelScope, { startImmediately: true }), (running) => {
+        const done = Effect.asSome(Fiber.join(running))
+        if (running.pollUnsafe() !== undefined) return done
+        if (pages.some((page) => unanswering.has(page))) return Effect.succeedNone
+        const overdue = Effect.andThen(
+          clock.sleep(unansweredAfter),
+          Effect.sync(() => {
+            if (running.pollUnsafe() !== undefined) return
+            count(pages, 1)
+            running.addObserver(() => count(pages, -1))
+          })
+        )
+        return Effect.raceFirst(done, Effect.as(Effect.raceFirst(held, overdue), Option.none()))
+      })
+    })
   const ownership: Ownership = {
     isClosing,
+    whileAnswering,
     inPage: <A, E, R>(page: Model.PageEntry, cleanup: Effect.Effect<A, E, R>) =>
-      Effect.suspend(() => {
-        if (!isClosing(page) || closed(modelScope)) return Effect.as(cleanup, false)
-        const held = page.state.changes.pipe(
-          Stream.filter((state) => state.navigating.length > 0 || Option.isSome(state.dialog)),
-          Stream.runHead,
-          Effect.as(true)
+      Effect.suspend(() =>
+        Effect.map(
+          whileAnswering(
+            [page],
+            cleanup,
+            page.state.changes.pipe(
+              Stream.filter((state) => state.navigating.length > 0 || Option.isSome(state.dialog)),
+              Stream.runHead
+            )
+          ),
+          Option.isNone
         )
-        return Effect.flatMap(
-          Effect.forkIn(cleanup, modelScope),
-          (running) => Effect.raceFirst(Effect.as(Fiber.join(running), false), held)
-        )
-      }),
+      ),
     removedWith: (context, scope, removes) => {
       removers.set(context, { scope, removes })
     },
