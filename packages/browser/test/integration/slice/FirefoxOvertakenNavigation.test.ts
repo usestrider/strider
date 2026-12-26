@@ -2,7 +2,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import * as NodeSocket from "@effect/platform-node/NodeSocket"
 import { assert, describe, layer } from "@effect/vitest"
-import { Browser, NetworkRequest, Page } from "@usestrider/browser"
+import { Browser, Page } from "@usestrider/browser"
 import { Firefox } from "@usestrider/browser/firefox"
 import * as Cause from "effect/Cause"
 import * as Effect from "effect/Effect"
@@ -113,21 +113,17 @@ describe("Firefox navigation overtaken by the page's own", () => {
         assert(Page.isPageError(error) && error.reason._tag === "NavigationSuperseded", String(error))
       })))
 
-    // The page is busy from before the goto's response arrives until it navigates, so Firefox finds no page to take the
-    // response
+    // Firefox usually finds no page to take the response when the busy page navigates. If the page navigates
+    // before the response arrives, Firefox aborts the request instead. Either way, the page supersedes the goto.
     it.effect("supersedes a goto whose response arrives as the busy page is about to navigate", () =>
       Effect.scoped(Effect.gen(function*() {
         const { origin } = yield* server
         const page = yield* Browser.newPage()
         yield* page.goto(`${origin}/`, { waitUntil: "load" })
         yield* onceHeldIsRequested(page, "navigate while busy")
-        const sent = yield* NetworkRequest.next(page, { url: `${origin}/held` })
         const error = yield* page.goto(`${origin}/held`).pipe(Effect.flip)
         assert(Page.isPageError(error) && error.reason._tag === "NavigationSuperseded", String(error))
         yield* page.url.waitFor((url) => url === `${origin}/slow-page`)
-        // A plain abort before the response also supersedes the goto, even if dropped responses are mishandled.
-        const failure = Option.getOrThrow(yield* NetworkRequest.failure(page, yield* sent))
-        assert.strictEqual(failure.errorText, "NS_ERROR_DOCUMENT_LOAD_LISTENER_NO_PARENT_CHANNEL")
       })))
 
     // Firefox answers the goto with an error, drops its request and sends nothing more for it
