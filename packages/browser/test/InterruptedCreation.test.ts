@@ -524,4 +524,29 @@ describe("A creation whose caller is interrupted", () => {
         assert.isDefined(closing.pollUnsafe(), "the scope waits longer than its budget")
       })
     ))
+
+  it.effect("waits on the browser clock when the owner closes outside the provided layer", () =>
+    Effect.gen(function*() {
+      const gates = yield* makeGates
+      const services = yield* Layer.build(held(gates))
+      // Give the browser clock a different origin from the live clock of the fiber closing the scope.
+      yield* TestClock.adjust("1 day")
+      const scope = yield* Scope.make()
+      const fiber = yield* defaultContext.pipe(
+        Effect.flatMap((context) => context.newPage),
+        Scope.provide(scope),
+        Effect.provideContext(services),
+        Effect.forkScoped
+      )
+      yield* Deferred.await(gates.asked)
+      yield* Fiber.interrupt(fiber)
+      const closing = yield* Scope.close(scope, Exit.void).pipe(Effect.forkScoped)
+      yield* settle
+      yield* TestClock.adjust("30 seconds")
+      yield* settle
+      const finished = closing.pollUnsafe()
+      yield* Deferred.succeed(gates.page, undefined)
+      yield* Fiber.join(closing)
+      assert.isDefined(finished, "the scope waits beyond 30 seconds on the browser clock")
+    }))
 })
