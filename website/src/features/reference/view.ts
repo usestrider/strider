@@ -225,23 +225,27 @@ export const moduleView = async (entry: Entry, entries: ReadonlyArray<Entry>): P
   const context: Context = { packageName: data.packageName, source: data.source, href }
 
   // Inline code naming a declaration: `ReadonlyPage` or `Page.goto` in this module, or `Expect.toBeVisible` in
-  // another module of the package. Protocol domains share names with Strider's modules, Effect's services and the
-  // web's APIs, so a name alone links to a module of this page's section, or else to a public one, never to another
-  // section's domain; on the raw protocol's pages, a name a public module and a domain share stays plain. A member's
-  // name links to the module that declares it: this section's, then a public one, then a domain if only one does.
+  // another module of the package. Where modules share a name, this page's entry point (top level, `experimental`,
+  // `cdp`, …) comes first, then a top-level module, then another entry point's. Protocol domains also share names
+  // with Effect's services and the web's APIs, so a name alone never links to another section's domain; on the raw
+  // protocol's pages, a name a public module and a domain share stays plain. A member's name links to the first
+  // module in that order that declares it, and to another section's domain only if just one of them does.
   const siblings = new Map<string, Array<Entry>>()
   for (const e of entries) {
     if (e.data.packageName !== data.packageName) continue
     siblings.set(e.data.name, [...siblings.get(e.data.name) ?? [], e])
   }
+  const entryPointOf = (e: Entry) => e.data.path.slice(0, Math.max(e.data.path.lastIndexOf("/"), 0))
   const resolve: Resolve = (name) => {
     if (!/^[A-Za-z_$][\w$]*(\.[A-Za-z_$][\w$]*)*$/.test(name)) return undefined
     if (local.has(name)) return `#${name}`
     const [head, ...rest] = name.split(".")
     const named = siblings.get(head!) ?? []
     const isDomain = (e: Entry) => sections[e.data.section as SectionKey].generated
-    const own = named.filter((e) => e.data.section === data.section)
-    const others = named.filter((e) => e.data.section !== data.section)
+    const own = named.filter((e) => entryPointOf(e) === entryPointOf(entry))
+    // Top-level modules before those under another entry point
+    const others = named.filter((e) => !own.includes(e))
+      .sort((a, b) => Number(entryPointOf(a) !== "") - Number(entryPointOf(b) !== ""))
     const shared = others.filter((e) => !isDomain(e))
     const domains = others.filter(isDomain)
     if (rest.length === 0) {

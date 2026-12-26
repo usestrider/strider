@@ -166,11 +166,12 @@ the Versioning guide, with what they say beneath the signature (`packages/tools/
 small `exp` mark, read as "experimental", which the filter's results keep, and a section whose modules are all
 experimental says so once in its heading; a module's name wraps, after a `/` first, rather than being cut off.
 
-Inline code that names a declaration links to it (`view.ts`). The generated protocol domains share names with
-Strider's modules, Effect's services, and the web's APIs, so a name alone (`Browser`) links to a module of the
-page's own section, or else to a public one, never to another section's domain; on `protocol` pages, a name that a
-public module and a domain share stays plain. `Head.member` links to the module that declares the member: this
-section's, then a public one, then a domain if exactly one declares it.
+Inline code that names a declaration links to it (`view.ts`). Where modules share a name, one of the page's own
+entry point (top level, `experimental`, `cdp`, and so on) comes first, then a top-level one, then another entry
+point's. The generated protocol domains also share names with Effect's services and the web's APIs, so a name alone
+(`Browser`) never links to another section's domain; on `protocol` pages, a name that a public module and a domain
+share stays plain. `Head.member` links to the first module in that order that declares the member, and to another
+section's domain only if exactly one declares it.
 
 The dataset also holds `code.json`: what TypeScript read in every example and guide block (each identifier's
 classification, quick info, and the declaration it names). The site doesn't use it yet; an Expressive Code plugin
