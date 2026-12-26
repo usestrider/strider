@@ -1066,6 +1066,78 @@ describe("ProtocolClient", () => {
       assert.deepStrictEqual(folded, ["1", "2", "targetDestroyed"])
     }))
 
+  it.effect("folds a WebKit worker's events before its end when its parent's sync still holds its creation", () =>
+    Effect.gen(function*() {
+      const browser = yield* makeBrowser
+      const ended = yield* Deferred.make<void>()
+      const targetAnnounced = yield* Deferred.make<void>()
+      const releaseTarget = yield* Deferred.make<void>()
+      const folded: Array<string> = []
+      const event = (method: string) => ({ method, Params: undefined }) as unknown as Protocol.EventDef<string, any>
+      const worker = WebKitWire.workerKey(WebKitWire.route(WebKitWire.targetKey("5", "t")), "w")!
+      const client = yield* ProtocolClient.make(browser.transport, WebKitWire.wire, {
+        fold: (control) => {
+          const announced: Record<string, Protocol.SessionKey> = {
+            "Envelope.pageProxyCreated": WebKitWire.pageProxyKey("5"),
+            "Target.targetCreated": WebKitWire.targetKey("5", "t"),
+            "Worker.workerCreated": worker
+          }
+          return {
+            events: new Map(
+              [...Object.keys(announced), "Page.loadEventFired"].map((method) => [method, event(method)])
+            ),
+            apply: (_session, method, params) =>
+              Effect.sync(() => {
+                const key = announced[method]
+                if (key === undefined) {
+                  folded.push(String((params as Page.LoadEventFiredParams).timestamp))
+                  return
+                }
+                const session = control.session(key)
+                if (session === undefined) return
+                const snapshot = { through: 0, apply: Effect.void }
+                if (method !== "Target.targetCreated") return control.sync(session, Effect.succeed(snapshot))
+                // The page's target stays held in its gate until the test releases it
+                control.sync(session, Effect.as(Deferred.await(releaseTarget), snapshot))
+                Deferred.doneUnsafe(targetAnnounced, Effect.void)
+              }),
+            lost: () => Effect.void,
+            ended: (session, reason) =>
+              session.key === worker
+                ? Effect.andThen(Effect.sync(() => folded.push(reason.why)), Deferred.succeed(ended, undefined))
+                : Effect.void
+          }
+        }
+      })
+      const fromTarget = (message: object) => ({
+        pageProxyId: "5",
+        method: "Target.dispatchMessageFromTarget",
+        params: { targetId: "t", message: JSON.stringify(message) }
+      })
+      const fromWorker = (message: object) =>
+        fromTarget({
+          method: "Worker.dispatchMessageFromWorker",
+          params: { workerId: "w", message: JSON.stringify(message) }
+        })
+      yield* browser.receive({ method: "Envelope.pageProxyCreated", params: { pageProxyId: "5" } })
+      yield* browser.receive({
+        pageProxyId: "5",
+        method: "Target.targetCreated",
+        params: { targetInfo: { targetId: "t", type: "page" } }
+      })
+      yield* Deferred.await(targetAnnounced)
+      // A worker that logs and closes at once, while its page is still in its gate
+      yield* browser.receive(fromTarget({ method: "Worker.workerCreated", params: { workerId: "w", url: "" } }))
+      yield* browser.receive(fromWorker({ method: "Page.loadEventFired", params: { timestamp: 1 } }))
+      yield* browser.receive(fromWorker({ method: "Page.loadEventFired", params: { timestamp: 2 } }))
+      yield* browser.receive(fromTarget({ method: "Worker.workerTerminated", params: { workerId: "w" } }))
+      yield* browser.delivered
+      assert.strictEqual(client.session(worker), undefined)
+      yield* Deferred.succeed(releaseTarget, undefined)
+      yield* Deferred.await(ended)
+      assert.deepStrictEqual(folded, ["1", "2", "targetDestroyed"])
+    }))
+
   it.effect("folds a WebKit worker end before the replacing commit while its initialization reply is pending", () =>
     Effect.gen(function*() {
       const browser = yield* makeBrowser
@@ -1073,7 +1145,7 @@ describe("ProtocolClient", () => {
       const workerEnded = yield* Deferred.make<void>()
       const committed = yield* Deferred.make<void>()
       const order: Array<string> = []
-      const workerKey = WebKitWire.workerKey("5", "t", "w")
+      const workerKey = WebKitWire.workerKey(WebKitWire.route(WebKitWire.targetKey("5", "t")), "w")!
       const targetKey = WebKitWire.targetKey("5", "t")
       const event = (method: string) => ({ method, Params: undefined }) as unknown as Protocol.EventDef<string, any>
       const client = yield* ProtocolClient.make(browser.transport, WebKitWire.wire, {
