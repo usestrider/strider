@@ -890,7 +890,11 @@ describe("ProtocolClient", () => {
         const resync = yield* Deferred.make<number, string>()
         const synced = (through: Deferred.Deferred<number, string>) =>
           Deferred.await(through).pipe(Effect.map((through) => ({ through, apply: Effect.void })))
+        // The events folded and the ends told, in order
+        const order: Array<string> = []
         const made = makeFold({
+          apply: ({ timestamp }) => Effect.sync(() => void order.push(String(timestamp))),
+          ended: (session) => Effect.sync(() => void order.push(`end ${session.key}`)),
           sync: (session) =>
             session.key === "P" ? synced(snapshot) : Effect.succeed({ through: 0, apply: Effect.void }),
           resync: () => Deferred.await(resync)
@@ -927,26 +931,24 @@ describe("ProtocolClient", () => {
           method: "Target.detachedFromTarget",
           params: { sessionId: "P", targetId: "T-P" }
         })
-        let folded: Array<string>
+        let folded: Array<string> = ["1", "2", "end S1", "9"]
         if (scenario === "the parent's snapshot is newer than it") {
           yield* Deferred.succeed(snapshot, Number.MAX_SAFE_INTEGER)
-          folded = []
+          folded = ["end S1"]
         } else if (scenario === "the parent's sync fails") {
           yield* Deferred.fail(snapshot, "the target is gone")
-          folded = []
+          folded = ["end S1"]
         } else if (scenario === "the parent ends first") {
           yield* detachParent
-          folded = ["1", "2", "9"]
         } else if (scenario === "the replay loses integrity partway") {
           yield* Deferred.succeed(snapshot, 0)
           yield* Deferred.succeed(resync, 0)
-          folded = ["1", "2", "9"]
         } else {
           yield* Deferred.succeed(snapshot, 0)
           yield* child.ended
           yield* Deferred.succeed(second, 0)
           // The parent's own event is replayed on each snapshot
-          folded = ["9", "1", "2", "9"]
+          folded = ["1", "2", "end S1", "9", "9"]
         }
         yield* child.ended
         if (scenario !== "the parent's sync fails" && scenario !== "the parent ends first") yield* detachParent
@@ -954,7 +956,7 @@ describe("ProtocolClient", () => {
         const why = scenario === "the parent's sync fails" ? "modelUnavailable" : "detached"
         assert.deepStrictEqual(made.recorder.ended, ["S1 detached", `P ${why}`])
         assert.strictEqual(made.recorder.lost.length, scenario === "the replay loses integrity partway" ? 1 : 0)
-        assert.deepStrictEqual([...made.recorder.folded].sort(), [...folded].sort())
+        assert.deepStrictEqual(order, [...folded, "end P"])
       }))
   }
 
