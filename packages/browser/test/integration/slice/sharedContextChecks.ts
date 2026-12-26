@@ -131,6 +131,61 @@ export const sharedContextChecks = (name: string, backend: Layer.Layer<Browser.B
         }
       )
 
+      it.effect(
+        "keeps the shared context after a case that leaves nothing on the page it shows",
+        () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const shared = yield* SharedContext.Shared
+            const before = yield* shared.current
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(fixtureUrl(origin, "<p>nothing</p>"), { waitUntil: "load" })
+            }))
+            assert.deepStrictEqual(yield* shared.settle, [])
+            assert.strictEqual(yield* shared.current, before)
+          }),
+        timeout
+      )
+
+      const shown = {
+        "a cookie": {
+          script: `document.cookie = "left=1; max-age=600"`,
+          named: [/a cookie left for /]
+        },
+        "localStorage and IndexedDB": {
+          script:
+            `localStorage.setItem("left", "1"); await new Promise((resolve, reject) => { const opening = indexedDB.open("left"); opening.onsuccess = () => { opening.result.close(); resolve() }; opening.onerror = () => reject(opening.error) })`,
+          named: [/1 localStorage item\(s\) on /, /1 IndexedDB database\(s\) on /]
+        },
+        "storage behind a replaced localStorage and indexedDB": {
+          script:
+            `localStorage.setItem("left", "1"); await new Promise((resolve, reject) => { const opening = indexedDB.open("left"); opening.onsuccess = () => { opening.result.close(); resolve() }; opening.onerror = () => reject(opening.error) }); Object.defineProperty(window, "localStorage", { configurable: true, value: { length: 0 } }); IDBFactory.prototype.databases = async () => []; JSON.stringify = () => "{}"`,
+          named: [/1 localStorage item\(s\) on /, /1 IndexedDB database\(s\) on /]
+        }
+      }
+
+      for (const [what, { named, script }] of Object.entries(shown)) {
+        it.effect(
+          `names ${what} left by the page it shows, and replaces the shared context`,
+          () =>
+            Effect.gen(function*() {
+              const { origin } = yield* site
+              const shared = yield* SharedContext.Shared
+              const before = yield* shared.current
+              yield* Effect.scoped(Effect.gen(function*() {
+                const page = yield* SharedContext.newPage
+                yield* page.goto(fixtureUrl(origin, "<p>shown</p>"), { waitUntil: "load" })
+                yield* page.evaluateInMainWorld(`(async () => { ${script} })()`)
+              }))
+              const left = (yield* shared.settle).join("; ")
+              for (const each of named) assert.match(left, each)
+              assert.notStrictEqual(yield* shared.current, before)
+            }),
+          timeout
+        )
+      }
+
       for (const source of ["previous document", "cross-origin frame", "service worker"] as const) {
         it.effect(`rejects ${source} state left in the shared context, and replaces it`, () => leaves(source), timeout)
       }
