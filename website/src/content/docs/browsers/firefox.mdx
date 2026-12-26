@@ -80,8 +80,38 @@ const AdasFirefox = Firefox.layer({
   fails with [`ProfileUnavailable`](/docs/api/browser/Browser#ProfileUnavailable).
 - Closing the layer's scope on a `userDataDir` asks Firefox to quit and waits up to five seconds for it to exit,
   since Firefox writes cookies and localStorage to the profile as it quits. A Firefox still running after that is
-  stopped with signals. A temporary profile is deleted anyway, so its Firefox is stopped with signals at once. For it
+  stopped with signals. A temporary profile is deleted anyway, so its Firefox is stopped with signals at once, unless
+  its [startup cache](#startup-cache) is to be saved. For it
   to quit by itself, run `browser.close` on the `Browser` service before the layer closes.
+
+### Startup cache
+
+`startupCacheDirectory` names a directory to keep Firefox's compiled code in, so that later launches start faster.
+Without it, every temporary profile starts empty:
+
+```ts
+import { NodeServices, NodeSocket } from "@effect/platform-node"
+import { Firefox } from "@usestrider/browser/firefox"
+import { Layer } from "effect"
+
+const CachedFirefox = Firefox.layer({
+  executablePath: "/usr/bin/firefox",
+  startupCacheDirectory: "./.cache/firefox"
+}).pipe(Layer.provide([NodeServices.layer, NodeSocket.layerWebSocketConstructor]))
+```
+
+- The first launch finds nothing there, so closing it asks Firefox to quit, which is slower, and saves the files.
+  Later launches copy them into their temporary profile. After a Firefox update, the next launch saves new ones.
+- It keeps one set for each Firefox executable path, about 20 MB: `compatibility.ini`, `scriptCache.bin`,
+  `scriptCache-child.bin`, and `startupCache.8.little`, with their sizes in `sizes.json`, and nothing else of a
+  profile. A set that doesn't match its sizes isn't used.
+- Programs can share the directory, and it's safe to delete while no launch is using it.
+- A CI job that starts from an empty disk gains only from its second launch, unless it restores the directory.
+- Anyone who can write to the directory can run code in the Firefoxes launched with it, so restore one only from
+  somewhere you trust. Strider creates it readable by its owner only; one that's already there keeps its permissions.
+- A save that doesn't happen, as when Firefox crashed, logs a warning, and the close succeeds. With `userDataDir`,
+  the launch fails with [`InvalidInput`](/docs/errors#three-kinds-of-failure), and a directory that can't be created
+  fails it with [`ProfileUnavailable`](/docs/api/browser/Browser#ProfileUnavailable).
 
 ### Preferences
 

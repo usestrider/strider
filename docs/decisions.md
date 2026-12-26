@@ -1681,6 +1681,19 @@ replaces the whole profile and can't override what a launch writes after it. Str
 `dom.testing.testutils.enabled`, give way rather than refuse the launch: overriding one turns off what it gives, which
 the option's documentation names.
 
+## Firefox's startup cache is kept only in a directory the caller names
+
+`Firefox.LaunchOptions.startupCacheDirectory` keeps what a new profile would otherwise build again: Firefox's compiled
+code. A launch copies it into its temporary profile before Firefox starts, and a launch Firefox can't use it in saves
+it anew after quitting. It's off by default, since the library writes nothing outside temporary directories unasked; a
+cache in the user's cache directory, on by default, was rejected for that. Only `compatibility.ini`, `scriptCache.bin`,
+`scriptCache-child.bin`, and `startupCache.8.little` are kept, with a record of their sizes, which turns away a set
+cut short since, as by a partial restore: checking only for empty files would pass those. The four files come from the
+build alone. The rest of a profile holds IDs and state that launches would then share, `webext.sc.lz4` among them with
+its add-on UUIDs, so keeping a whole prepared profile was rejected. Strider may replace or remove a set only
+while it contains nothing but files Strider wrote. Clearing out every other set was rejected because the cache
+directory belongs to the caller.
+
 ## A Firefox launch takes back its preferences as it closes
 
 In a profile directory the caller keeps, the preferences a Firefox launch writes last as long as the launch, as
@@ -1762,7 +1775,8 @@ five-second force-kill fallback follow, so a hung process can take roughly ten s
 This best effort helps preserve recent supplied-profile storage without promising durability on crashes or forced
 termination. A Firefox on a temporary profile is signaled in place of being asked, under the same five seconds: the
 profile is deleted once it exits, so quitting saves nothing, and takes about 300 ms longer than the signal does;
-`browser.close` still asks it, for a program that wants its shutdown. Signal-only teardown of every profile was
+`browser.close` still asks it, for a program that wants its shutdown. One launch on a temporary profile is asked too:
+one that is to save its startup cache, which Firefox writes as it quits. Signal-only teardown of every profile was
 rejected because the reproduced normal shutdown lost a recent write on both browsers; an unbounded wait could hang
 scope closure, and a caller-configurable budget would add public configuration for a bounded internal cleanup policy.
 Attached browsers and failed connections retain their existing release behavior.
@@ -1928,7 +1942,7 @@ or normal source termination ends input and allows `Deadline.DefaultBudget`, as 
 acquired, on the browser clock to finish a started writer, even while the caller scope stays open. The finish stays
 bounded because scope close waits for the writer; a fixed five seconds is rejected because what is left to encode
 at the end depends on the machine's load, not on Strider, and a limit only while input is read is rejected because
-the writer's progress after input ends is not visible. A recording that ends before its first image while its source is live gets one, a Chromium screenshot or WebKit's capture in flight, within the same budget and stamped no later than the stop time, so a static page or a short recording still writes a file that runs from start to stop; failing at once is rejected because whether a frame has arrived is a race the caller can't control. A source that ended before any image fails without starting a writer; source failures
+the writer's progress after input ends is not visible. A recording that ends before its first image while its source is live gets one, a Chromium screenshot or WebKit's capture in flight, within the same budget and stamped no later than the stop time, so a static page or a short recording still writes a file that runs from start to stop. Chromium's screenshot wins over a screencast frame that arrives while it is taken, which is kept only for when there is no screenshot, and dropped when the connection was lost: the screenshot makes the page draw, while the frame can be a copy of the surface from before the first paint; taking whichever arrives first is rejected for that reason, though it would end the close sooner; failing at once is rejected because whether a frame has arrived is a race the caller can't control. A source that ended before any image fails without starting a writer; source failures
 retain their errors. A failed or unfinished writer fails
 `file` with `BackendFailure`. Native traces select video when available. Rejected: adding the writer to the
 capability's requirement channel, which would require Firefox callers to provide an unused service; naming the
