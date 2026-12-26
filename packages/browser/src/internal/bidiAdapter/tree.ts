@@ -360,6 +360,12 @@ const concludeHeld = (
   }
 }
 
+/** A held navigation whose request a 204 or 205 ended: it had no content, however Firefox ended the request. */
+export const heldNoContent = (held: HeldCommand): Adapter.NavigationOutcome | undefined =>
+  (held.status === 204 || held.status === 205) && (held.aborted === true || held.fetchFailed !== undefined)
+    ? { _tag: "NoContent", status: held.status, response: Option.some(held.request.hop) }
+    : undefined
+
 /** Ends a command's navigation that Firefox never started, reporting it started and ended. */
 export const endHeld = (
   state: State,
@@ -386,6 +392,8 @@ export const endHeld = (
   state.buffer.emit({ _tag: "NavigationEnded", navigation: expected.id, outcome, evidence })
   if (outcome._tag === "Failed") navigable.failedNavigation = expected
   releaseCacheHold(state, navigable, (hold) => hold.navigation === expected.id)
+  // No content leaves the page's document in place
+  if (outcome._tag === "NoContent") regainWindow(state, navigable)
   reclaimPendingSandboxes(state, navigable)
 }
 
@@ -802,7 +810,6 @@ export const startNavigation = (
     for (const destination of held.urls) navigation.destinations.add(destination)
     navigation.status = held.status
     navigation.fetchFailed = held.fetchFailed
-    navigation.commandFailed = held.error !== undefined
   }
   // An unannounced terminal event can be older than a navigation already in flight,
   // even when its command reply supplied an identity. Only a start supersedes that navigation.

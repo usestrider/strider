@@ -29,7 +29,7 @@ import {
   settleChallenge,
   type State
 } from "./state.ts"
-import { endHeld, endNavigation, startNavigation } from "./tree.ts"
+import { endHeld, endNavigation, heldNoContent, startNavigation } from "./tree.ts"
 
 // ── Events ────────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -353,9 +353,9 @@ export const register = (handlers: Kit.Handlers<Event>) =>
             state,
             held.from.navigable,
             held,
-            aborted
+            heldNoContent(held) ?? (aborted
               ? { _tag: "Superseded", by: held.winner ?? held.from.id }
-              : { _tag: "Failed", error: params.errorText, errorDocument: Option.none() },
+              : { _tag: "Failed", error: params.errorText, errorDocument: Option.none() }),
             "bidi:network.fetchError"
           )
         }
@@ -377,8 +377,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           endNavigation(state, navigation, { _tag: "Superseded", by: by.id }, "bidi:network.fetchError")
         }
       } else if (
-        navigation.interrupted === undefined &&
-        (navigation.commandFailed || navigation.navigable.navigationCommands.has(navigation.id))
+        navigation.interrupted === undefined && navigation.navigable.navigationCommands.has(navigation.id)
       ) {
         // Firefox hasn't finished a navigation whose command is unanswered: its error page is still to commit, and
         // a navigation sent now would race it. The navigation ends at that commit, `navigationFailed`, or the

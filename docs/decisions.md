@@ -738,12 +738,7 @@ correlation is released on completion or interruption, and all correlation state
 The one retained completed failure is not a live reservation and is cleared when its document arrives or a normal
 commit supersedes it after outstanding correlation finishes. No public operation or policy is added.
 
-BiDi wire navigation identities do not alone prove logical supersession, nor does a command's error prove that
-its navigation failed. Firefox can send a command's document request before starting its navigation, labeled with
-another navigation in flight that isn't going there, and then fail the command. The command keeps that request and
-stays open: its navigation takes the request as it starts, or ends superseded if the request is aborted or the other
-navigation wins, or failed with the request's own error, or with the command's error once the page shows that nothing
-replaced the other. Failing it at the error reply was rejected, since Firefox then loads the page. Firefox can restart a navigation under
+BiDi wire navigation identities do not alone prove logical supersession. Firefox can restart a navigation under
 another identity that sends no document request of its own and commits the first identity's response, as after a
 delayed load of the current document or over an interrupted load. A later start for the same destination, while one
 navigation is active with its document request, not aborted, and no competing reservation, is that navigation
@@ -768,6 +763,14 @@ document request with the other's identity, so a request for the other's destina
 Rejected: treating every new wire identity as
 supersession, matching destinations alone, requiring one trigger of the restart (a delayed load) as evidence for it,
 and using response status, retries or longer deadlines to hide the error.
+
+Nor does a navigation command's error prove that its navigation failed. Firefox can send the command's document
+request before starting its navigation, labeled with another navigation in flight that isn't going there, and then
+fail the command. The command keeps that request and stays open: its navigation takes the request as it starts, or
+ends superseded if the request is aborted or the other navigation wins, or failed with the request's own error, or
+with the command's error once the page shows that nothing replaced the other. It ends at its request's failure without
+waiting for an error page, since Firefox may send none. Failing it at the error reply was rejected, since Firefox then
+loads the page.
 
 A failed BiDi navigation with its `navigate` or `reload` command unanswered ends when Firefox has finished it, not
 at its document request's `network.fetchError`: at its error page's commit under its own identity, at

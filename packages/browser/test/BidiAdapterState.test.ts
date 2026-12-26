@@ -7458,7 +7458,10 @@ describe("BidiAdapter state", () => {
         error: "NS_ERROR_CONNECTION_REFUSED",
         errorDocument: Option.none()
       }])
-      assert.deepStrictEqual(page.document!.createdBy, { _tag: "ErrorPage", navigation: reserved })
+      assert.deepInclude(
+        t.facts.filter((fact) => fact._tag === "DocumentCommitted").find((fact) => fact.document === page.document!.id),
+        { createdBy: { _tag: "ErrorPage", navigation: reserved } }
+      )
       assert.deepStrictEqual(t.outcomes(first), [{ _tag: "Superseded", by: reserved }])
     }))
 
@@ -7505,7 +7508,7 @@ describe("BidiAdapter state", () => {
       assert.strictEqual(t.page.heldCommands.size, 0)
     }))
 
-  for (const status of [204, 205]) {
+  for (const status of [204, 205] as const) {
     it.effect(`ends an overtaken goto answered ${status} before its start as no content`, () =>
       Effect.gen(function*() {
         const t = yield* openGoto()

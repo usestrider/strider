@@ -300,8 +300,6 @@ export interface HeldCommand {
 }
 
 export interface NavigationEntry extends Kit.NavigationNode {
-  /** Its command failed before it started: Firefox runs it with no command, to its error page if it fails. */
-  commandFailed?: boolean | undefined
   /** Start timestamps for the wire identities currently correlated with this logical navigation. */
   readonly starts: Map<string, number>
   readonly bidi: string
