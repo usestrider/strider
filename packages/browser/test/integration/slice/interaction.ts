@@ -3669,6 +3669,15 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             "NotVisible",
             "recovery"
           ],
+          [
+            "text",
+            "hidden",
+            "this.style.visibility='hidden'",
+            "this.style.visibility='visible'",
+            "visible",
+            "NotVisible",
+            "override"
+          ],
           ["text", "inert", "this.inert=true", "this.inert=false", "notInert", "Inert", "override"],
           ["date", "inert", "this.inert=true", "this.inert=false", "notInert", "Inert", "blocked"],
           ["date", "inert", "this.inert=true", "this.inert=false", "notInert", "Inert", "recovery"],
