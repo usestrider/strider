@@ -55,6 +55,9 @@ export const stock: LaunchProfile = new LaunchProfile({
  *   public host fails there when Chromium loads Strider's hidden page for it over HTTPS. If the HTTPS attempt fails,
  *   Chromium can fall back to HTTP, and it succeeds; with `HttpsFirstBalancedMode` on, Chromium can block the page
  *   instead, and it fails.
+ * - Chromium turns off `EventTimingIgnorePresentationTimeFromUnexpectedFrameSource`. With it on, Chromium 155 to 160
+ *   can crash a page's renderer after an input event, along with every page that shares it, such as a popup and its
+ *   opener. Chrome for Testing turns it on. `stock` leaves it as the build has it.
  * - Firefox skips recording the values it uses to decide which experiments and rollouts apply. The profile leaves
  *   Firefox's enrollment settings alone.
  * - Firefox's new-tab preloading is off, preventing hidden new-tab browsers from being loaded and announced as pages.
