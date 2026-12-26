@@ -16,6 +16,10 @@
  * stops waiting with the target still open. A target that has ended already, as everything has once the connection
  * is lost, is never waited for.
  *
+ * A creation the operation stopped waiting for, interrupted or past its deadline, is cleaned up apart: it is closed
+ * once the browser has made it (`boundedAdapter.ts`). The scope that would have owned what it makes waits for that as
+ * it closes, by the same rules as for a release, so the connection doesn't end with the close unsent.
+ *
  * A scope releases its pages and removes its contexts one after another, so a browser that answers nothing would cost
  * each its whole budget. Once one stops with its target still open for want of an answer, its budget out or its
  * command without a reply, the scope's later ones start and hand their waits on, to a finalizer the scope got before
@@ -76,6 +80,11 @@ export interface Ownership {
    * and Q135). With `by`, only while `by` still owns it: a page transferred is its new owner's to release.
    */
   readonly release: (page: Model.PageEntry, by?: Scope.Scope) => Effect.Effect<void>
+  /**
+   * Has `scope` wait, as it closes, for the cleanup of a creation of a `what` that would have been its own, under the
+   * default budget from then. `cleanup` says whether the browser left it unanswered.
+   */
+  readonly abandoned: (scope: Scope.Scope, cleanup: Fiber.Fiber<boolean>, what: string) => Effect.Effect<void>
   /**
    * A scope for the finalizers of a context `scope` creates. `acquired` adds the finalizer that closes it, with
    * `scope`'s exit, in `scope`'s place for the context: to run in the same uninterruptible step as the context's
@@ -233,6 +242,31 @@ const awaitEnd = Effect.fnUntraced(function*(
   return unanswered(exit)
 })
 
+/**
+ * Waits for the cleanup of an abandoned creation of a `what` under the default budget from now, warning halfway through
+ * and on giving up. True when the browser left it unanswered: the budget ran out, or the cleanup says so.
+ */
+const awaitCleanup = Effect.fnUntraced(function*(cleanup: Fiber.Fiber<boolean>, what: string) {
+  const budget = yield* Operation.budget
+  const half = Duration.divideUnsafe(budget.budget, 2)
+  const done = Fiber.join(cleanup)
+  const first = yield* done.pipe(BrowserClock.until(yield* BrowserClock.after(Duration.toMillis(half))))
+  if (Option.isSome(first)) return first.value
+  yield* Effect.logWarning(
+    `A ${what} no longer waited for is still being cleaned up after ${Duration.format(half)}; its scope waits up to ${
+      Duration.format(budget.budget)
+    } for it`
+  )
+  const second = yield* done.pipe(BrowserClock.until(budget.at))
+  if (Option.isSome(second)) return second.value
+  yield* Effect.logWarning(
+    `A ${what} no longer waited for wasn't cleaned up within ${
+      Duration.format(budget.budget)
+    }; its scope stopped waiting`
+  )
+  return true
+})
+
 export const make = Effect.fnUntraced(function*() {
   const modelScope = yield* Effect.scope
   const skipped = new WeakMap<Model.ContextEntry, Set<Model.PageEntry>>()
@@ -317,6 +351,29 @@ export const make = Effect.fnUntraced(function*() {
         (adapter) => Effect.forkIn(adapter.closePage(page, options), modelScope)
       ),
     closesIn: (scope) => Effect.asVoid(sharedIn(scope)),
+    abandoned: Effect.fnUntraced(function*(scope: Scope.Scope, cleanup: Fiber.Fiber<boolean>, what: string) {
+      // Before this one's, so the wait for those handed on runs after it
+      const shared = yield* sharedIn(scope)
+      // A scope of this wait's own, so that it leaves `scope` once there is nothing to wait for
+      const waiting = yield* Scope.fork(scope)
+      yield* Scope.addFinalizer(
+        waiting,
+        Effect.suspend(() => {
+          if (cleanup.pollUnsafe() !== undefined) return Effect.void
+          return Effect.flatMap(Effect.context<never>(), (context) => {
+            const wait = awaitCleanup(cleanup, what).pipe(Effect.provideContext(context))
+            if (shared.gaveUp && !shared.waiting) return Effect.sync(() => void shared.handedOn.push(wait))
+            return Effect.map(wait, (unheard) => {
+              if (unheard) shared.gaveUp = true
+            })
+          })
+        }).pipe(Operation.detached)
+      )
+      yield* Fiber.await(cleanup).pipe(
+        Effect.andThen(Scope.close(waiting, Exit.void)),
+        Effect.forkIn(modelScope)
+      )
+    }),
     holdContext: Effect.fnUntraced(function*(scope: Scope.Scope) {
       // Before anything of the context's, so the wait for those handed on runs after it
       const shared = yield* sharedIn(scope)

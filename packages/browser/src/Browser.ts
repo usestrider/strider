@@ -159,6 +159,11 @@ export interface Browser {
   /**
    * Creates a context you own, removed when the scope closes.
    *
+   * **Details**
+   *
+   * Interrupting it while the browser is still making the context ends it at once. A context the browser goes on to
+   * make is removed once it exists, and the scope waits for that as it closes.
+   *
    * **Example** (Two pages sharing one context's storage)
    *
    * ```ts import.meta.vitest

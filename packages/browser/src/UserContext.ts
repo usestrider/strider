@@ -251,6 +251,11 @@ export interface UserContext extends ObservedUserContext {
   /**
    * Opens a page in this context. It is closed, with the popups it opened, when the scope closes.
    *
+   * **Details**
+   *
+   * Interrupting it while the browser is still making the page ends it at once. A page the browser goes on to make
+   * is closed once it exists, as one is that arrives after the deadline, and the scope waits for that as it closes.
+   *
    * **Example** (A second page in the same session)
    *
    * ```ts import.meta.vitest
