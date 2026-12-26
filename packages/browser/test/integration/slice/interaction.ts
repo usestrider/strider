@@ -1277,10 +1277,10 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         }), timeout)
 
       for (
-        const [state, action] of [["covered", "click"], ["visibility", "fill"], ["disabled", "click"], [
+        const [state, action] of [["covered", "click"], ["visibility", "click"], ["disabled", "click"], [
           "readonly",
           "fill"
-        ], ["inert", "fill"]] as const
+        ], ["inert", "click"]] as const
       ) {
         it.effect(`blocks transparent ${state} controls for ${action}`, () =>
           Effect.gen(function*() {
@@ -7989,8 +7989,8 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
       // directions too; the other kinds sample the same targeting branch with check.
       // Wrapping missing/plain also exercise native label.control: a dangling or empty for attribute overrides a
       // nested checkbox, unlike an ordinary wrapping label with no for attribute.
-      // `button` samples tag interactivity; `a` samples attribute-based interactivity, and `inert-link` its inert
-      // counterpart. Slot and DOM/composed-boundary rules have their own cases below.
+      // `button` samples tag interactivity, and `video` interactivity an attribute alone gives, which no ARIA role
+      // shares; `inert-link` is a link without one. Slot and DOM/composed-boundary rules have their own cases below.
       for (const association of ["explicit", "wrapping"] as const) {
         for (
           const kind of [
@@ -8005,7 +8005,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             "plain",
             "text",
             "button",
-            "a",
+            "video",
             "role",
             "editable",
             "editable-false",
@@ -8022,8 +8022,8 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                 Effect.gen(function*() {
                   const ordinary = kind === "ordinary" || kind === "prevented" || kind === "inert-link"
                   const own = kind === "own" || kind === "own-ancestor" || kind === "native"
-                  const attrs = kind === "a" ?
-                    "href=\"#away\"" :
+                  const attrs = kind === "video" ?
+                    "controls" :
                     kind === "editable" ?
                     "contenteditable=\"true\"" :
                     kind === "role"
@@ -8031,7 +8031,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                     : kind === "editable-false" ?
                     "contenteditable=\"false\""
                     : ""
-                  const tag = kind === "button" || kind === "a" ? kind : "span"
+                  const tag = kind === "button" || kind === "video" ? kind : "span"
                   const targetTag = kind === "inert-link"
                     ? "a"
                     : tag
