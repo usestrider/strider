@@ -585,4 +585,45 @@ describe("A creation whose caller is interrupted", () => {
         assert.isDefined(finished, `the scope waits beyond ${closes / 1000} seconds on the browser clock`)
       }))
   }
+
+  for (
+    const { closes, context: contextBudget, page: pageBudget, waits } of [
+      { page: "10 seconds", context: "30 seconds", waits: 0, closes: 10_000 },
+      { page: "60 seconds", context: "10 seconds", waits: 50_000, closes: 60_000 }
+    ] as const
+  ) {
+    it.effect(`waits for a page of a ${pageBudget} budget beside a context of ${contextBudget}`, () =>
+      Effect.gen(function*() {
+        const gates = yield* makeGates
+        const services = yield* Layer.build(held(gates))
+        const scope = yield* Scope.make()
+        yield* Deferred.succeed(gates.context, undefined)
+        yield* Effect.gen(function*() {
+          const context = yield* defaultContext
+          const fiber = yield* context.newPage.pipe(
+            Deadline.withDefaultBudget(pageBudget),
+            Scope.provide(scope),
+            Effect.forkScoped
+          )
+          yield* Deferred.await(gates.asked)
+          yield* Fiber.interrupt(fiber)
+          yield* TestClock.adjust(waits)
+          // Made after the abandoned page, so its removal is the first of the scope's releases
+          const browser = yield* Browser.Browser
+          yield* browser.newContext().pipe(Deadline.withDefaultBudget(contextBudget), Scope.provide(scope))
+        }).pipe(Effect.provideContext(services))
+        const closing = yield* Scope.close(scope, Exit.void).pipe(Effect.forkScoped)
+        yield* settle
+        yield* TestClock.adjust(closes - 1)
+        yield* settle
+        const early = closing.pollUnsafe()
+        yield* TestClock.adjust(1)
+        yield* settle
+        const finished = closing.pollUnsafe()
+        yield* Deferred.succeed(gates.page, undefined)
+        yield* Fiber.join(closing)
+        assert.isUndefined(early, "the scope stopped waiting too early")
+        assert.isDefined(finished, `the scope waits beyond ${closes / 1000} seconds`)
+      }))
+  }
 })
