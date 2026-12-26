@@ -145,7 +145,8 @@ const targetCreated = (state: State, page: PageEntry, params: Target.TargetCreat
     page,
     provisional: info.isProvisional === true,
     mainFrameId: undefined,
-    intercepts: [],
+    intercepts: new Map(),
+    interceptionEnabled: false,
     lastConsole: undefined,
     ended: false,
     discoveryGeneration: 0
@@ -410,14 +411,13 @@ export const snapshot = Effect.fnUntraced(function*(
   const scope = yield* Effect.scope
   const start = <M extends string, P, A>(command: Protocol.Command<M, P, A>) => target.session.start(command, scope)
   const declarationReplies: Array<Effect.Effect<Option.Option<Protocol.ProtocolError>>> = []
-  const stage: Stage = Effect.fnUntraced(function*(write, applied) {
+  const stage: Stage = Effect.fnUntraced(function*(write) {
     const replies: Array<Effect.Effect<unknown, Protocol.ProtocolError>> = []
     yield* write(Effect.fnUntraced(function*(command) {
       replies.push(yield* start(command))
     }))
     declarationReplies.push(
       Effect.all(replies, { concurrency: "unbounded", discard: true }).pipe(
-        Effect.tap(() => Effect.sync(() => applied?.())),
         Effect.flip,
         Effect.option
       )

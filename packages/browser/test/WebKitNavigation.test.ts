@@ -1178,7 +1178,7 @@ describe("WebKit provisional target load transfer", () => {
         page,
         provisional: false,
         mainFrameId: undefined,
-        intercepts: [],
+        intercepts: new Map(),
         lastConsole: undefined,
         ended: false
       } as unknown as State.TargetEntry
@@ -1188,7 +1188,7 @@ describe("WebKit provisional target load transfer", () => {
         page,
         provisional: true,
         mainFrameId: undefined,
-        intercepts: [],
+        intercepts: new Map(),
         lastConsole: undefined,
         ended: false
       } as unknown as State.TargetEntry
@@ -1337,7 +1337,7 @@ describe("WebKit provisional target load transfer", () => {
         page,
         provisional: false,
         mainFrameId: State.frameKey({ session: oldSession } as State.TargetEntry, "0.1"),
-        intercepts: [],
+        intercepts: new Map(),
         lastConsole: undefined,
         ended: false
       } as unknown as State.TargetEntry
@@ -1347,7 +1347,7 @@ describe("WebKit provisional target load transfer", () => {
         page,
         provisional: true,
         mainFrameId: State.frameKey({ session: newSession } as State.TargetEntry, "0.1"),
-        intercepts: [],
+        intercepts: new Map(),
         lastConsole: undefined,
         ended: false
       } as unknown as State.TargetEntry

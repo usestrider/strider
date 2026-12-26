@@ -4,6 +4,7 @@ import * as Effect from "effect/Effect"
 import type * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as Option from "effect/Option"
+import * as Scope from "effect/Scope"
 import * as Semaphore from "effect/Semaphore"
 import * as Stream from "effect/Stream"
 import * as SubscriptionRef from "effect/SubscriptionRef"
@@ -45,6 +46,7 @@ const fixture = Effect.fnUntraced(function*(
   const process = { automation: { send } } as unknown as WebKitAutomation.Process
   const state = {
     ids,
+    cleanupScope: Effect.runSync(Scope.make()),
     registry,
     contexts: new Map([[context.id, context]]),
     pages: new Map([[first.id, first], [second.id, second]]),
@@ -72,7 +74,7 @@ const popupFixture = Effect.fnUntraced(function*(
   const target = {
     page: popup,
     ended: false,
-    intercepts: [],
+    intercepts: new Map(),
     session: {
       key: "popup",
       send: () => Effect.succeed({ result: { value: 1 } }),

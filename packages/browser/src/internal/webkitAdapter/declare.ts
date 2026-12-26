@@ -4,7 +4,10 @@
  * refused as it's declared, never ignored.
  */
 import * as Effect from "effect/Effect"
+import * as Exit from "effect/Exit"
+import * as Fiber from "effect/Fiber"
 import * as Option from "effect/Option"
+import * as Scope from "effect/Scope"
 import * as Semaphore from "effect/Semaphore"
 import * as SubscriptionRef from "effect/SubscriptionRef"
 import * as Protocol from "../../protocol/Protocol.ts"
@@ -13,9 +16,11 @@ import * as Network from "../../webkit-stock-protocol/Network.ts"
 import * as Page from "../../webkit-stock-protocol/Page.ts"
 import type * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
+import * as DeclarationCleanup from "../declarationCleanup.ts"
 import * as Declarations from "../declarations.ts"
 import * as Engine from "../engine.ts"
 import { refuseWebKitMedia, webKitPreferences } from "../mediaEmulation.ts"
+import * as Operation from "../operation.ts"
 import * as WebKitAutomation from "../webkitAutomation.ts"
 import {
   activateWindow,
@@ -81,14 +86,26 @@ type Sender = <M extends string, P>(
   command: Protocol.Command<M, P, void>
 ) => Effect.Effect<void, Protocol.ProtocolError>
 
-/** Writes a group during setup and runs its completion once all its replies succeed. */
+/**
+ * Writes a group of commands and awaits their replies, during setup later, with the rest of the target's snapshot.
+ * Its sender returns once a command is written. A reply that is an error fails the group.
+ */
 export type Stage = (
-  write: (send: Sender) => Effect.Effect<void, Protocol.ProtocolError | Adapter.AdapterError>,
-  applied?: () => void
+  write: (send: Sender) => Effect.Effect<void, Protocol.ProtocolError | Adapter.AdapterError>
 ) => Effect.Effect<void, Protocol.ProtocolError | Adapter.AdapterError>
 
-const sendImmediately = (target: TargetEntry): Stage => (write, applied) =>
-  write(Protocol.on(target.session)).pipe(Effect.tap(() => Effect.sync(() => applied?.())))
+const sendImmediately = (target: TargetEntry): Stage => (write) =>
+  Effect.scoped(Effect.gen(function*() {
+    const scope = yield* Effect.scope
+    const replies: Array<Effect.Effect<unknown, Protocol.ProtocolError>> = []
+    yield* write((command) =>
+      Effect.map(target.session.start(command, scope), (reply) => {
+        replies.push(reply)
+      })
+    )
+    const exits = yield* Effect.forEach(replies, Effect.exit, { concurrency: "unbounded" })
+    yield* Exit.asVoidAll(exits)
+  }))
 
 const applyTargetOverride = (
   target: TargetEntry,
@@ -151,42 +168,73 @@ const writeBootstrap = Effect.fnUntraced(function*(state: State, target: TargetE
   return yield* Page.setBootstrapScript(source === "" ? {} : { source }).pipe(on)
 })
 
+// One reconciliation at a time per target reads the registry and what the target has been sent, and writes the
+// difference. The permit covers the writes alone, so nothing waits on it for a page to answer
 const applyIntercepts = Effect.fnUntraced(function*(
   state: State,
   target: TargetEntry,
   stage: Stage = sendImmediately(target)
 ) {
+  const reconcile = (write: (send: Sender) => Effect.Effect<void, Protocol.ProtocolError>) =>
+    stage((send) =>
+      (target.interceptLock ??= Semaphore.makeUnsafe(1)).withPermits(1)(
+        // A command is recorded as it's written, with nothing between the two
+        Effect.uninterruptible(write(send))
+      )
+    )
+  const removal = {}
+  yield* reconcile((send) => writeIntercepts(state, target, send, removal))
+  // Disabling makes WebKit continue the requests it has paused and forget them, so it's decided once the removals are
+  // answered, when every request paused before them has been counted. Only the last to remove a pattern decides: the
+  // others' replies say nothing of its removal
+  if (target.lastRemoval !== removal) return
+  yield* reconcile((send) => disableUnused(state, target, send, removal))
+})
+
+const wantedIntercepts = (state: State, target: TargetEntry) => {
   const intercepts = state.registry.intercepts(placement(target.page))
-  const wanted = [
-    ...intercepts.request.map((glob) => ({ url: Declarations.globSource(glob), stage: "request" as const })),
-    ...intercepts.response.map((glob) => ({ url: Declarations.globSource(glob), stage: "response" as const }))
-  ]
-  const key = (entry: { readonly url: string; readonly stage: string }) => `${entry.stage} ${entry.url}`
-  const current = new Set(target.intercepts.map(key))
-  const next = new Set(wanted.map(key))
-  if (current.size === next.size && [...next].every((entry) => current.has(entry))) return
-  const write = Effect.fnUntraced(function*(on: Sender) {
-    for (const entry of target.intercepts) {
-      if (!next.has(key(entry))) {
-        yield* Network.removeInterception({ url: entry.url, stage: entry.stage, isRegex: true }).pipe(on)
-      }
-    }
-    if (wanted.length > 0 && target.intercepts.length === 0) {
-      yield* Network.setInterceptionEnabled({ enabled: true }).pipe(on)
-    }
-    for (const entry of wanted) {
-      if (!current.has(key(entry))) {
-        yield* Network.addInterception({ url: entry.url, stage: entry.stage, isRegex: true }).pipe(on)
-      }
-    }
-    // Never disabled while a request is paused: its decision would have nowhere to go
-    if (wanted.length === 0 && (state.pausedRequests.get(target) ?? 0) === 0) {
-      yield* Network.setInterceptionEnabled({ enabled: false }).pipe(on)
-    }
-  })
-  yield* stage(write, () => {
-    target.intercepts = wanted
-  })
+  return new Map(
+    [
+      ...intercepts.request.map((glob) => ({ url: Declarations.globSource(glob), stage: "request" as const })),
+      ...intercepts.response.map((glob) => ({ url: Declarations.globSource(glob), stage: "response" as const }))
+    ].map((entry) => [`${entry.stage} ${entry.url}`, entry])
+  )
+}
+
+const writeIntercepts = Effect.fnUntraced(function*(
+  state: State,
+  target: TargetEntry,
+  send: Sender,
+  removal: object
+) {
+  const wanted = wantedIntercepts(state, target)
+  const sent = target.intercepts
+  if (sent.size === wanted.size && [...wanted.keys()].every((each) => sent.has(each))) return
+  for (const [each, entry] of sent) {
+    if (wanted.has(each)) continue
+    yield* send(Network.removeInterception({ url: entry.url, stage: entry.stage, isRegex: true }))
+    sent.delete(each)
+    target.lastRemoval = removal
+  }
+  if (wanted.size > 0 && !target.interceptionEnabled) {
+    yield* send(Network.setInterceptionEnabled({ enabled: true }))
+    target.interceptionEnabled = true
+  }
+  for (const [each, entry] of wanted) {
+    if (sent.has(each)) continue
+    yield* send(Network.addInterception({ url: entry.url, stage: entry.stage, isRegex: true }))
+    sent.set(each, entry)
+  }
+})
+
+/** Stops a target intercepting, if it has no pattern left, none is wanted, and no request is paused. */
+const disableUnused = Effect.fnUntraced(function*(state: State, target: TargetEntry, send: Sender, removal: object) {
+  if (
+    target.lastRemoval !== removal || !target.interceptionEnabled || target.intercepts.size > 0 ||
+    wantedIntercepts(state, target).size > 0 || (state.pausedRequests.get(target) ?? 0) > 0
+  ) return
+  yield* send(Network.setInterceptionEnabled({ enabled: false }))
+  target.interceptionEnabled = false
 })
 
 export const configureTarget = Effect.fnUntraced(function*(
@@ -317,6 +365,49 @@ const writing =
       })
     )
 
+/**
+ * Whether a dialog is open that may hold the page's replies: on the page, or on another page of its context that may
+ * share its web process, as a popup shares its opener's. Stock WebKit names no page's opener, but two pages Strider
+ * opened itself don't share one. A page of another context never does, since each context is a process of its own.
+ */
+const dialogHolds = (state: State, page: PageEntry) =>
+  [...state.obligations.values()].some((each) =>
+    each._tag === "Prompt" && each.page.context === page.context &&
+    (each.page === page || each.page.openedByStrider !== true || page.openedByStrider !== true)
+  )
+
+/**
+ * Sends a release's commands for a page and waits for their replies. On a page that is closing, only until a dialog
+ * is open that may hold them: the page answers nothing while it is, and its close comes after the releases. The
+ * commands run on in the connection's scope.
+ */
+const releaseOn = <E extends Protocol.ProtocolError | Adapter.AdapterError>(
+  state: State,
+  page: PageEntry,
+  release: Effect.Effect<void, E>
+): Effect.Effect<void, E> =>
+  Effect.suspend(() => {
+    if (state.pageClosing?.(page.id) !== true || state.cleanupScope.state._tag === "Closed") return release
+    // Once no one waits for it, the release reports its own failure
+    let abandoned = false
+    const running = release.pipe(
+      Effect.tapError((error) =>
+        abandoned && !Viewport.isGone(error) ? Effect.logWarning(releaseFailed, error) : Effect.void
+      )
+    )
+    return Effect.flatMap(Effect.forkIn(running, state.cleanupScope), (fiber) =>
+      Effect.raceFirst(
+        Fiber.join(fiber),
+        state.buffer.waitFor(() => dialogHolds(state, page) || undefined).pipe(
+          Effect.map(() => {
+            abandoned = true
+          })
+        )
+      ))
+  })
+
+const releaseFailed = "A stock WebKit declaration release failed"
+
 const applyDeclaration = (
   state: State,
   declaration: Adapter.Declaration,
@@ -337,11 +428,13 @@ const applyDeclaration = (
     ) =>
       Effect.forEach(
         pagesInScope(state, scope),
-        (page) =>
-          Effect.forEach(targetsOf(page), (target) => written(page, write(target), target), {
+        (page) => {
+          const writes = Effect.forEach(targetsOf(page), (target) => written(page, write(target), target), {
             concurrency: "unbounded",
             discard: true
-          }),
+          })
+          return restoring ? releaseOn(state, page, writes) : writes
+        },
         { concurrency: "unbounded", discard: true }
       )
     const apply = (): Effect.Effect<void, Protocol.ProtocolError | Adapter.AdapterError> => {
@@ -359,7 +452,7 @@ const applyDeclaration = (
                 { discard: true }
               )
             return restoring ?
-              applying.pipe(
+              releaseOn(state, page, applying).pipe(
                 Effect.catch((error) => page.ended || Viewport.isGone(error) ? Effect.void : Effect.fail(error))
               ) :
               applying
@@ -369,11 +462,17 @@ const applyDeclaration = (
           return targets((target) => applyBootstrap(state, target))
         case "Intercept":
           return targets((target) => applyIntercepts(state, target))
-        // Documents loaded before their page's script was set queue nothing until it's run in them
+        // Documents loaded before their page's script was set queue nothing until it's run in them. Released, there's
+        // nothing to run: a chooser is reported only while the registry holds a request for it, and a page with a
+        // dialog open would hold the release
         case "FileChooser":
-          return Effect.forEach(pagesInScope(state, scope), (page) => written(page, FileChooser.install(state, page)), {
-            discard: true
-          })
+          return restoring
+            ? Effect.void
+            : Effect.forEach(
+              pagesInScope(state, scope),
+              (page) => written(page, FileChooser.install(state, page)),
+              { discard: true }
+            )
         // Refused as they're declared: stock WebKit reports no download, and pauses no challenge
         case "Downloads":
         case "Challenges":
@@ -465,10 +564,17 @@ export const declare = Effect.fnUntraced(
             : applyDeclaration(state, declaration, scope, true)
         })
         const viewport = declaration._tag === "Override" && declaration.override._tag === "Viewport"
-        yield* Effect.addFinalizer(() =>
+        // The release runs apart from the declaring operation, whose command deadline has passed by the time a scope
+        // held longer than it closes. It's owned by the connection, so the operation closing the scope waits for it only
+        // within its own deadline; a viewport's has a budget of its own
+        yield* Scope.addFinalizer(
+          yield* Effect.scope,
           viewport
             ? Viewport.reportCleanup(Viewport.cleanup(remove), "WebKit viewport release could not confirm restoration")
-            : remove.pipe(Effect.ignore)
+            : DeclarationCleanup.owned(
+              Viewport.reportCleanup(Operation.detached(remove), releaseFailed),
+              state.cleanupScope
+            )
         )
         yield* applyDeclaration(state, declaration, scope).pipe(
           restore,

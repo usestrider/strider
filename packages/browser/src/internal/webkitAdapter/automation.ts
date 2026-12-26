@@ -707,6 +707,7 @@ export const createPageLaunched = Effect.fnUntraced(function*(state: State, id: 
     )
     if (Option.isSome(found)) {
       const page = yield* livePageOf(state, found.value)
+      page.openedByStrider = true
       // Paired by another search, its setup may still be running; a refusal of its focus is read once that ends
       yield* beforeDeadline("WebKit page setup", pairedSetup(page).pipe(Effect.andThen(initialized(page))))
       if (page.viewportFailure !== undefined) return yield* Effect.fail(page.viewportFailure)
