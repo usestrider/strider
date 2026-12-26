@@ -666,7 +666,7 @@ export const closeFailedPage = Effect.fnUntraced(function*(
 })
 
 /**
- * `wait`, one of a creation's for its window or page, ended when the creation is abandoned
+ * `wait`, all a creation does with its window once it has one, ended when the creation is abandoned
  * (`ProtocolClient.CreationAbandoned`), so that the creation's cleanup, which follows, closes its window then: a
  * setup that fails leaves its page unfinished, and a window may not have been announced yet.
  */
@@ -701,10 +701,10 @@ const newPageLaunched = Effect.fnUntraced(function*(state: State, id: UserContex
     )
   return yield* Effect.gen(function*() {
     // Its first document is still loading, and a navigation sent before it ends is lost (QUIRKS.md, Q211)
-    yield* untilAbandoned(automationOf(
+    yield* automationOf(
       process,
       Automation.waitForNavigationToComplete({ browsingContextHandle: handle, pageLoadStrategy: "Normal" })
-    ))
+    )
     // A page the browser reports in this context, unpaired or paired to our handle by another creation's search
     const candidate = () => {
       for (const page of state.pages.values()) {
@@ -725,7 +725,7 @@ const newPageLaunched = Effect.fnUntraced(function*(state: State, id: UserContex
           continue
         }
         // A page closed while waited on, as by its own creation giving up on it, is passed over
-        yield* untilAbandoned(Deferred.await(page.ready)).pipe(
+        yield* Deferred.await(page.ready).pipe(
           Effect.catch((error) =>
             page.ended ?
               Effect.sync(() => {
@@ -741,18 +741,17 @@ const newPageLaunched = Effect.fnUntraced(function*(state: State, id: UserContex
       }
       // The inspector announces popups too, so which pages are left says nothing of whether this window is one
       if (passed !== undefined) {
-        const { contexts } = yield* untilAbandoned(automationOf(process, Automation.getBrowsingContexts()))
+        const { contexts } = yield* automationOf(process, Automation.getBrowsingContexts())
         if (!contexts.some((listed) => listed.handle === handle)) return yield* Effect.fail(passed)
       }
       return Option.none<L1Target.NavigableId>()
     })
     // The page arrives as the inspector's event, which wakes the wait; its pairing is then looked for until found.
-    // Each wait ends with the creation, but not a pairing under way
     const search = Effect.gen(function*() {
-      yield* untilAbandoned(state.buffer.waitFor(candidate))
+      yield* state.buffer.waitFor(candidate)
       let found = yield* round
       for (let attempt = 0; attempt < pairingAttempts && Option.isNone(found); attempt++) {
-        yield* untilAbandoned(Effect.sleep(pairingInterval))
+        yield* Effect.sleep(pairingInterval)
         found = yield* round
       }
       return found
@@ -761,9 +760,7 @@ const newPageLaunched = Effect.fnUntraced(function*(state: State, id: UserContex
     if (Option.isSome(found)) {
       const page = yield* livePageOf(state, found.value)
       // Paired by another search, its setup may still be running; a refusal of its focus is read once that ends
-      yield* untilAbandoned(
-        beforeDeadline("WebKit page setup", pairedSetup(page).pipe(Effect.andThen(initialized(page))))
-      )
+      yield* beforeDeadline("WebKit page setup", pairedSetup(page).pipe(Effect.andThen(initialized(page))))
       if (page.viewportFailure !== undefined) return yield* Effect.fail(page.viewportFailure)
       const viewport = state.registry.overrides(placement(page)).get("Viewport")
       if (viewport?._tag === "Viewport") yield* Viewport.confirm(process, handle, viewport)
@@ -773,20 +770,23 @@ const newPageLaunched = Effect.fnUntraced(function*(state: State, id: UserContex
       return found.value
     }
     return yield* Effect.fail(Kit.gone({ _tag: "Browser" }, new L1Target.Vanished({})))
-  }).pipe(Effect.onError(() =>
-    Viewport.cleanup(closeFailedPage(state, context, process, handle, before)).pipe(
-      Effect.flatMap((confirmed) =>
-        confirmed ? Effect.void : Effect.die(
-          new Error("WebKit failed-page cleanup cannot confirm removal: unpaired popup identity is ambiguous")
-        )
-      ),
-      Effect.catch((error) =>
-        Viewport.isGone(error) ? Effect.void : Effect.die(
-          new Error("WebKit failed-page cleanup did not confirm removal", { cause: error })
+  }).pipe(
+    untilAbandoned,
+    Effect.onError(() =>
+      Viewport.cleanup(closeFailedPage(state, context, process, handle, before)).pipe(
+        Effect.flatMap((confirmed) =>
+          confirmed ? Effect.void : Effect.die(
+            new Error("WebKit failed-page cleanup cannot confirm removal: unpaired popup identity is ambiguous")
+          )
+        ),
+        Effect.catch((error) =>
+          Viewport.isGone(error) ? Effect.void : Effect.die(
+            new Error("WebKit failed-page cleanup did not confirm removal", { cause: error })
+          )
         )
       )
     )
-  ))
+  )
 })
 
 const isTargetGone = (error: Adapter.AdapterError): boolean =>
