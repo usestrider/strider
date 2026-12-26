@@ -170,6 +170,13 @@ export const sharedContextChecks = (name: string, backend: Layer.Layer<Browser.B
           named: [/a cookie left for /]
         },
         "localStorage and IndexedDB": { leave: [leaveStorage], named: storage },
+        "localStorage behind the sessionStorage getter": {
+          leave: [() => {
+            localStorage.setItem("left", "1")
+            Object.defineProperty(window, "localStorage", Object.getOwnPropertyDescriptor(window, "sessionStorage")!)
+          }],
+          named: [/1 localStorage item\(s\) on /]
+        },
         "storage behind a replaced localStorage and indexedDB": {
           leave: [leaveStorage, () => {
             Object.defineProperty(window, "localStorage", { configurable: true, value: { length: 0 } })
