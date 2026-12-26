@@ -5975,6 +5975,43 @@ describe("Chromium video writer lifetime", () => {
       })
     ).pipe(onTestClock))
 
+  it.effect("keeps the connection error when a frame arrives during the closing screenshot", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const h = yield* sentHeaders().pipe(Effect.provideService(VideoWriter.VideoWriter, {
+          write: (frames, target) => Stream.runDrain(frames).pipe(Effect.as(target.path))
+        }))
+        yield* h.connection.declare({ _tag: "UserContext", context: h.connection.defaultContext }, {
+          _tag: "Downloads",
+          behavior: { _tag: "Allow", directory: "/tmp" }
+        })
+        const page = yield* h.page.control
+        const scope = yield* Scope.make()
+        const video = yield* page.capability(Capability.Video, { size: { width: 800, height: 600 } }).pipe(
+          Scope.provide(scope)
+        )
+        yield* drain
+        const closing = yield* Effect.forkScoped(Scope.close(scope, Exit.void))
+        yield* drain
+        yield* Queue.take(h.captures)
+        yield* frame(h, 71)
+        yield* drain
+        assert.deepStrictEqual(
+          h.commands.filter((c) => c.method === "Page.screencastFrameAck").map((c) => c.params?.sessionId),
+          [71]
+        )
+        yield* h.browser.lose("video transport lost")
+        yield* drain
+        yield* Fiber.join(closing)
+        const outcome = yield* Effect.exit(video.file)
+        assert.isTrue(Exit.isFailure(outcome), "a lost connection must fail the recording even with a frame in hand")
+        const error = yield* Effect.flip(outcome)
+        assert(Capability.isCapabilityError(error))
+        assert.strictEqual(error.reason._tag, "BackendFailure")
+        assert.match(error.message, /video transport lost/)
+      })
+    ).pipe(onTestClock))
+
   it.effect("keeps the empty-recording error when the page closes during its first still", () =>
     withProtocolScheduler((drain) =>
       Effect.gen(function*() {
