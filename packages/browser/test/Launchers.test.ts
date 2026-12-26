@@ -5648,6 +5648,33 @@ describe("Firefox startup cache", () => {
           assert.deepStrictEqual(firefox.state.found[1], [])
         }))
 
+      it.effect("preserves a caller's directory at a set's name even when it contains no cache files", () =>
+        Effect.gen(function*() {
+          const firefox = yield* startupCacheFirefox
+          yield* firefox.launch()
+          const set = yield* firefox.onlySet("one")
+          yield* firefox.fs.remove(set, { recursive: true })
+          yield* firefox.fs.makeDirectory(set)
+          const notes = `${set}/notes.txt`
+          yield* firefox.fs.writeFileString(notes, "caller notes")
+          yield* firefox.launch()
+          assert.isTrue(yield* firefox.fs.exists(notes))
+          assert.strictEqual(yield* firefox.fs.readFileString(notes), "caller notes")
+        }))
+
+      it.effect("keeps a caller's file beside the cache files when Firefox rejects the build", () =>
+        Effect.gen(function*() {
+          const firefox = yield* startupCacheFirefox
+          yield* firefox.launch()
+          const set = yield* firefox.onlySet("one")
+          const backup = `${set}/compatibility.ini.backup`
+          yield* firefox.fs.copyFile(`${set}/compatibility.ini`, backup)
+          firefox.state.build = "two"
+          yield* firefox.launch()
+          assert.isTrue(yield* firefox.fs.exists(backup))
+          assert.strictEqual(yield* firefox.fs.readFileString(backup), "one")
+        }))
+
       it.effect("warns when a regular file occupies the set's name and prevents saving", () =>
         Effect.gen(function*() {
           const firefox = yield* startupCacheFirefox
