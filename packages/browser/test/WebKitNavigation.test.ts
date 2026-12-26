@@ -400,6 +400,7 @@ describe("WebKit worker sessions after document replacement", () => {
 
 describe("WebKit provisional target load transfer", () => {
   const makeCoopFixture = Effect.fnUntraced(function*(options?: {
+    readonly firstTree?: Deferred.Deferred<Effect.Effect<void>>
     readonly holdTreeFor?: ReadonlySet<string>
     readonly bodies?: Readonly<Record<string, string>>
   }) {
@@ -441,6 +442,13 @@ describe("WebKit provisional target load transfer", () => {
             mimeType: "text/html"
           }
           : { id: "0.1", loaderId: "0.2", url: "", securityOrigin: "", mimeType: "text/html" }
+        if (targetId === "t1" && options?.firstTree !== undefined) {
+          return Deferred.succeed(
+            options.firstTree,
+            reply({ id: sent.id, result: { frameTree: { frame, resources: [] } } })
+          )
+            .pipe(Effect.asVoid)
+        }
         const held = targetId === undefined ? undefined : heldTrees.get(targetId)
         if (held !== undefined) {
           return Effect.forkScoped(
@@ -508,7 +516,7 @@ describe("WebKit provisional target load transfer", () => {
       method: "Target.targetCreated",
       params: { targetInfo: { targetId: "t1", type: "page" } }
     })
-    const ready = yield* until("PageReady")
+    const page = yield* until(options?.firstTree === undefined ? "PageReady" : "PageAdded")
     yield* drain
     seen.length = 0
 
@@ -642,7 +650,7 @@ describe("WebKit provisional target load transfer", () => {
     return {
       adapter,
       browser,
-      pageId: ready.page,
+      pageId: page.page,
       seen,
       until,
       drain,
@@ -660,6 +668,25 @@ describe("WebKit provisional target load transfer", () => {
       frameNavigated
     }
   })
+
+  for (const timing of ["before the tree reply", "with the tree reply"]) {
+    it.effect(`readies an attached page that swaps processes ${timing}`, () =>
+      Effect.gen(function*() {
+        const firstTree = yield* Deferred.make<Effect.Effect<void>>()
+        const f = yield* makeCoopFixture({ firstTree })
+        const reply = yield* Deferred.await(firstTree)
+        yield* f.createProvisional("t2")
+        // In one read, the tree reply waits for the preceding event while the swap queues the old target's end.
+        yield* f.frameNavigated("t1", "0.1", "http://localhost/start")
+        if (timing === "with the tree reply") yield* reply
+        yield* f.commitProvisional("t1", "t2")
+        yield* f.frameNavigated("t2", "0.3", "http://localhost/coop")
+        yield* f.destroyTarget("t1")
+        yield* f.drain
+        assert.isTrue(f.seen.some((fact) => fact._tag === "DocumentCommitted" && fact.url === "http://localhost/coop"))
+        assert.deepStrictEqual(f.seen.filter((fact) => fact._tag === "PageReady").map((fact) => fact.page), [f.pageId])
+      }))
+  }
 
   it.effect("transfers a direct COOP document load to the provisional target and reads its body there", () =>
     Effect.gen(function*() {
