@@ -5517,64 +5517,77 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     alignment === "start" ? min - from : alignment === "end" ? max - to : (min + max) / 2 - (from + to) / 2
 
   /**
+   * A scroller's scrollport as drawn, measured from what `read` sees move: each axis it can scroll is scrolled a step,
+   * and how far the reading moved gives that axis in viewport pixels, whatever rotates, skews, scales or mirrors the
+   * scroller. `local` solves a viewport point's place from the scrollport's centre, in the scrollport's own
+   * coordinates. With one axis to scroll, the other is taken as perpendicular. The scroller is left where the steps
+   * took it. `null` when neither offset moves.
+   */
+  const scrollportOf = (scroller: Element, read: () => readonly [number, number] | null) => {
+    const scrolled = (horizontal: boolean) => horizontal ? dom.scrollLeft(scroller) : dom.scrollTop(scroller)
+    // The viewport pixels the content moves per pixel of its own coordinates along one axis, measured by a step
+    const axis = (horizontal: boolean): readonly [number, number] | null => {
+      const range = horizontal
+        ? dom.scrollWidth(scroller) - dom.clientWidth(scroller)
+        : dom.scrollHeight(scroller) - dom.clientHeight(scroller)
+      if (range < 1) return null
+      const step = Math.min(100, range)
+      const probe = (delta: number): readonly [number, number] | null => {
+        const at = scrolled(horizontal)
+        const before = read()
+        if (before === null) return null
+        dom.scrollBy(scroller, horizontal ? { left: delta, behavior: "instant" } : { top: delta, behavior: "instant" })
+        const moved = scrolled(horizontal) - at
+        const after = read()
+        if (Math.abs(moved) < 0.5 || after === null) return null
+        // Scrolling moves the content back along its axis
+        return [(before[0] - after[0]) / moved, (before[1] - after[1]) / moved]
+      }
+      return probe(step) ?? probe(-step)
+    }
+    const x = axis(true), y = axis(false)
+    if (x === null && y === null) return null
+    const width = dom.clientWidth(scroller), height = dom.clientHeight(scroller)
+    // An affine transform keeps the box's centre at its bounding rect's; the scrollport's is off it by the borders
+    // and scrollbars
+    const box = dom.getBoundingClientRect(scroller)
+    const outerWidth = isHTMLElement(scroller) ? dom.offsetWidth(scroller) : width
+    const outerHeight = isHTMLElement(scroller) ? dom.offsetHeight(scroller) : height
+    const dx = dom.clientLeft(scroller) + width / 2 - outerWidth / 2
+    const dy = dom.clientTop(scroller) + height / 2 - outerHeight / 2
+    const centre = [
+      box.left + box.width / 2 + (x?.[0] ?? 0) * dx + (y?.[0] ?? 0) * dy,
+      box.top + box.height / 2 + (x?.[1] ?? 0) * dx + (y?.[1] ?? 0) * dy
+    ] as const
+    const determinant = x !== null && y !== null ? x[0] * y[1] - x[1] * y[0] : 0
+    const local = (px: number, py: number): readonly [number, number] => {
+      const vx = px - centre[0], vy = py - centre[1]
+      if (x !== null && y !== null && Math.abs(determinant) > 1e-9) {
+        return [(vx * y[1] - vy * y[0]) / determinant, (x[0] * vy - x[1] * vx) / determinant]
+      }
+      const along = (v: readonly [number, number]) => (vx * v[0] + vy * v[1]) / (v[0] * v[0] + v[1] * v[1])
+      return [x === null ? 0 : along(x), y === null ? 0 : along(y)]
+    }
+    return { x: x !== null, y: y !== null, width, height, local }
+  }
+
+  /**
    * Scrolls text into view: each scrolling ancestor, innermost first, then the window. A transform can rotate, skew,
-   * scale or mirror how an ancestor's content moves, so each ancestor is scrolled a step on each axis it can scroll,
-   * and how far the text moved gives the ancestor's axes in viewport pixels; the text's place in its scrollport, and
-   * the scroll that aligns it, are solved from them. With one axis to scroll, the other is taken as perpendicular.
+   * scale or mirror how an ancestor's content moves, so the text's place in each scrollport, and the scroll that
+   * aligns it, are solved from the ancestor's axes, measured by how far the text moves.
    */
   const scrollTextIntoView = (element: Element, text: Text, block: Alignment, inline: Alignment): void => {
     const bounds = () => union(textRects(text))
+    const corner = (): readonly [number, number] | null => {
+      const rect = bounds()
+      return rect === null ? null : [rect.left, rect.top]
+    }
     const viewport = dom.scrollingElement(document)
     for (let ancestor = flatParent(element); ancestor !== null; ancestor = flatParent(ancestor)) {
       if (ancestor === viewport || !scrolls(ancestor)) continue
-      const scrolled = (horizontal: boolean) => horizontal ? dom.scrollLeft(ancestor) : dom.scrollTop(ancestor)
-      // The viewport pixels the content moves per pixel of its own coordinates along one axis, measured by a step
-      const axis = (horizontal: boolean): readonly [number, number] | null => {
-        const range = horizontal
-          ? dom.scrollWidth(ancestor) - dom.clientWidth(ancestor)
-          : dom.scrollHeight(ancestor) - dom.clientHeight(ancestor)
-        if (range < 1) return null
-        const step = Math.min(100, range)
-        const probe = (delta: number): readonly [number, number] | null => {
-          const at = scrolled(horizontal)
-          const before = bounds()
-          if (before === null) return null
-          dom.scrollBy(
-            ancestor,
-            horizontal ? { left: delta, behavior: "instant" } : { top: delta, behavior: "instant" }
-          )
-          const moved = scrolled(horizontal) - at
-          const after = bounds()
-          if (Math.abs(moved) < 0.5 || after === null) return null
-          // Scrolling moves the content back along its axis
-          return [(before.left - after.left) / moved, (before.top - after.top) / moved]
-        }
-        return probe(step) ?? probe(-step)
-      }
-      const x = axis(true), y = axis(false)
-      if (x === null && y === null) continue
-      const width = dom.clientWidth(ancestor), height = dom.clientHeight(ancestor)
-      // An affine transform keeps the box's centre at its bounding rect's; the scrollport's is off it by the borders
-      // and scrollbars
-      const box = dom.getBoundingClientRect(ancestor)
-      const outerWidth = isHTMLElement(ancestor) ? dom.offsetWidth(ancestor) : width
-      const outerHeight = isHTMLElement(ancestor) ? dom.offsetHeight(ancestor) : height
-      const dx = dom.clientLeft(ancestor) + width / 2 - outerWidth / 2
-      const dy = dom.clientTop(ancestor) + height / 2 - outerHeight / 2
-      const centre = [
-        box.left + box.width / 2 + (x?.[0] ?? 0) * dx + (y?.[0] ?? 0) * dy,
-        box.top + box.height / 2 + (x?.[1] ?? 0) * dx + (y?.[1] ?? 0) * dy
-      ] as const
-      const determinant = x !== null && y !== null ? x[0] * y[1] - x[1] * y[0] : 0
-      // A viewport point's place in the scrollport's own coordinates, from its centre
-      const local = (px: number, py: number): readonly [number, number] => {
-        const vx = px - centre[0], vy = py - centre[1]
-        if (x !== null && y !== null && Math.abs(determinant) > 1e-9) {
-          return [(vx * y[1] - vy * y[0]) / determinant, (x[0] * vy - x[1] * vx) / determinant]
-        }
-        const along = (v: readonly [number, number]) => (vx * v[0] + vy * v[1]) / (v[0] * v[0] + v[1] * v[1])
-        return [x === null ? 0 : along(x), y === null ? 0 : along(y)]
-      }
+      const scrollport = scrollportOf(ancestor, corner)
+      if (scrollport === null) continue
+      const { height, local, width, x, y } = scrollport
       const corners = textRects(text).flatMap((rect) => [
         local(rect.left, rect.top),
         local(rect.right, rect.top),
@@ -5583,8 +5596,8 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       ])
       if (corners.length === 0) return
       const xs = corners.map(([cx]) => cx), ys = corners.map(([, cy]) => cy)
-      const left = x === null ? 0 : alignBy(Math.min(...xs), Math.max(...xs), -width / 2, width / 2, inline)
-      const top = y === null ? 0 : alignBy(Math.min(...ys), Math.max(...ys), -height / 2, height / 2, block)
+      const left = x ? alignBy(Math.min(...xs), Math.max(...xs), -width / 2, width / 2, inline) : 0
+      const top = y ? alignBy(Math.min(...ys), Math.max(...ys), -height / 2, height / 2, block) : 0
       if (left !== 0 || top !== 0) dom.scrollBy(ancestor, { left, top, behavior: "instant" })
     }
     const rect = bounds()
@@ -5771,7 +5784,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   /**
    * Scrolls an explicit position's point into view: in each ancestor whose overflow lets it scroll, innermost first, then
    * in the viewport. Aligning the element can't reach a point far inside an element larger than the scrollport.
-   * Which ancestors scroll the point, which way, and by how much, is measured on each axis, not read from their
+   * Which ancestors scroll the point, which way, and by how much, is measured, on each axis first, not read from their
    * styles: an ancestor counts only when its scroll offset moves the point, and the move gives its scale, negative in
    * a mirrored scroller. An ancestor that can't bring the point closer is put back. The point is placed in the part of
    * each scroller the viewport and the parent frames leave in view, or in all of it when none is, decided on each
@@ -5792,7 +5805,11 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
    * the whole offsets between the last two are bisected for one that puts it inside, up to the last one before a
    * fractional end: about log₂ of the scroll range in scrolls. A scroller's landing is kept when it puts the point
    * inside the interval and moved it, which a landing that brings the point into the interval from outside it does
-   * however little it moved, or nearer it by at least a hundredth of a pixel, and put back otherwise. Answers whether a scroller brought the point closer.
+   * however little it moved, or nearer it by at least a hundredth of a pixel, and put back otherwise.
+   * Where an offset's scroll also moved the point along the other page axis, as in a turned or skewed scroller or one
+   * inside such a box, or an offset could not move in one, the page axes aren't independent: the scroller's own axes
+   * are then measured in viewport pixels and both offsets solved together in the scrollport's coordinates, keeping
+   * the result by the same rule. Answers whether a scroller brought the point closer.
    */
   const scrollToPoint = (
     element: Element,
@@ -5838,9 +5855,17 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     // Moves the point into a scroller's interval along one axis, with the scale first estimated from its box. An axis
     // that is mirrored draws the scroller's borders and scrollbar on its other side, so it has an interval of its own;
     // the viewport, which no transform mirrors, has none.
-    const shift = (scroller: Element, axis: "x" | "y", scale: number, upright: Interval, mirrored: Interval | null) => {
+    const shift = (
+      scroller: Element,
+      axis: "x" | "y",
+      scale: number,
+      upright: Interval,
+      mirrored: Interval | null
+    ): "across" | "stuck" | undefined => {
       const read = () => positionPoint(element, position)[axis]
-      const before = read()
+      const other = axis === "x" ? "y" : "x"
+      const origin = positionPoint(element, position)
+      const before = origin[axis]
       const scrollOffset = () => axis === "x" ? dom.scrollLeft(scroller) : dom.scrollTop(scroller)
       const scrollBy = (by: number) =>
         dom.scrollBy(scroller, { left: axis === "x" ? by : 0, top: axis === "y" ? by : 0, behavior: "instant" })
@@ -5872,7 +5897,11 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       if (mirrored !== null && atEnd && scrollOffset() === start) scrollBy(-estimate / scale)
       const by = scrollOffset() - start
       let interval = intervalOf(before - read(), by)
-      const moved = before - read()
+      const landing = positionPoint(element, position)
+      const moved = before - landing[axis]
+      // What the scroll did besides move the point along its axis: moved it along the other, as a turned or skewed
+      // scroller does, or nothing, where the offset could not move
+      const effect = by === 0 ? "stuck" : Math.abs(origin[other] - landing[other]) >= 0.5 ? "across" : undefined
       // Less than a hundredth of a pixel is the rounding of a transform, not a move
       if (by !== 0 && Math.abs(moved) >= 0.01) {
         // The measured scale and direction correct what the estimate left
@@ -5958,6 +5987,58 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         : Math.abs(before - after) >= 0.01 && gap(after, interval) <= gap(before, interval) - 0.01
       if (kept) scrolled = true
       else scrollTo(start)
+      return effect
+    }
+    // Whether a transform on an element or around it turns or skews what it draws
+    const turned = (from: Element): boolean => {
+      for (let node: Element | null = from; node !== null; node = flatParent(node)) {
+        const { rotate, transform } = getComputedStyle(node)
+        if (rotate !== "none") return true
+        if (transform === "none") continue
+        const values = transform.slice(transform.indexOf("(") + 1, -1).split(",").map(Number)
+        if (values[1] !== 0 || values[transform.startsWith("matrix3d") ? 4 : 2] !== 0) return true
+      }
+      return false
+    }
+    // Solves both offsets of a turned or skewed scroller together, in its scrollport's own coordinates, where each
+    // offset moves the point along one axis alone
+    const solve = (scroller: Element) => {
+      const read = (): readonly [number, number] => {
+        const point = positionPoint(element, position)
+        return [point.x, point.y]
+      }
+      const left = dom.scrollLeft(scroller), top = dom.scrollTop(scroller)
+      const restore = () => dom.scrollTo(scroller, { left, top, behavior: "instant" })
+      const before = read()
+      const scrollport = scrollportOf(scroller, read)
+      if (scrollport === null) return
+      const { height, local, width } = scrollport
+      // How far a place is outside the scrollport along one axis, 0 inside it; its high edge is outside it
+      const outside = (at: number, size: number) =>
+        at < -size / 2 ? -size / 2 - at : at >= size / 2 ? at - size / 2 + 0.01 : 0
+      const gap = ([x, y]: readonly [number, number]) => outside(x, width) + outside(y, height)
+      const was = local(...before)
+      if (alignment === undefined && gap(was) === 0) return restore()
+      // A pixel inside an edge: a turned scroller can draw either edge on the side whose edge is outside it
+      const goal = (at: number, size: number) =>
+        alignment === "start"
+          ? 1 - size / 2
+          : alignment === "end"
+          ? size / 2 - 1
+          : alignment === "center" || outside(at, size) > 0
+          ? 0
+          : at
+      const probed = local(...read())
+      dom.scrollBy(scroller, {
+        left: probed[0] - goal(was[0], width),
+        top: probed[1] - goal(was[1], height),
+        behavior: "instant"
+      })
+      const now = local(...read())
+      // Kept by the rule a single axis's landing is
+      const moved = Math.abs(was[0] - now[0]) >= 0.01 || Math.abs(was[1] - now[1]) >= 0.01
+      if (gap(now) === 0 ? moved || gap(was) > 0 : moved && gap(now) <= gap(was) - 0.01) scrolled = true
+      else restore()
     }
     const viewport = dom.scrollingElement(document)
     // The root's overflow goes to the viewport, so it never scrolls itself. A body whose overflow went there too is
@@ -5988,8 +6069,9 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       const startY = dom.clientTop(ancestor) * scaleY
       const sizeX = dom.clientWidth(ancestor) * scaleX
       const sizeY = dom.clientHeight(ancestor) * scaleY
+      let effectX: ReturnType<typeof shift>, effectY: ReturnType<typeof shift>
       if (scrollsX) {
-        shift(
+        effectX = shift(
           ancestor,
           "x",
           scaleX,
@@ -5998,7 +6080,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         )
       }
       if (scrollsY) {
-        shift(
+        effectY = shift(
           ancestor,
           "y",
           scaleY,
@@ -6006,6 +6088,9 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
           shown(rect.bottom - startY - sizeY, sizeY, down)
         )
       }
+      // An offset that could not move in a turned scroller may be one it doesn't need, with the other never tried
+      const stuck = effectX === "stuck" || effectY === "stuck"
+      if (effectX === "across" || effectY === "across" || (stuck && turned(ancestor))) solve(ancestor)
     }
     if (viewport !== null) {
       shift(viewport, "x", 1, across, null)

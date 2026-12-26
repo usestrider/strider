@@ -2087,6 +2087,39 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
       )
 
       it.effect(
+        "scrolls an explicit position inside a quarter-turned scrollport with one axis to scroll",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            // Only the box's own horizontal offset can move, which moves the point down the page. The point starts
+            // outside the box along that page axis only, so the offset that looks like it should move it can't.
+            const { url } = yield* fixture(() =>
+              `<!doctype html><style>body{margin:0}</style><div style="position:absolute;left:200px;top:200px;width:200px;height:200px;overflow:auto;transform:rotate(90deg)"><button id="go" style="display:block;width:6000px;height:100px;border:0;padding:0">Go</button></div><output id="out"></output>${recordsClick}`
+            )
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.locator("#go").click({ position: { x: 50, y: 1900 } }).pipe(Deadline.within("1 second"))
+            assert.strictEqual(JSON.parse(yield* page.locator("#out").readText).target, "go")
+          })),
+        timeout
+      )
+
+      it.effect(
+        "aligns a covered explicit position inside a quarter-turned scrollport",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            // The overlay covers the lower half of the box, the point's place when it is at the centre or at the end.
+            const { url } = yield* fixture(() =>
+              `<!doctype html><style>body{margin:0}</style><div style="position:absolute;left:200px;top:200px;width:200px;height:200px;overflow:auto;transform:rotate(90deg)"><button id="go" style="display:block;width:6000px;height:6000px;border:0;padding:0">Go</button></div><div style="position:absolute;left:200px;top:300px;width:200px;height:100px;background:red"></div><output id="out"></output>${recordsClick}`
+            )
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.locator("#go").click({ position: { x: 4090, y: 1900 } }).pipe(Deadline.within("1 second"))
+            assert.strictEqual(JSON.parse(yield* page.locator("#out").readText).target, "go")
+          })),
+        timeout
+      )
+
+      it.effect(
         "leaves a scroller at its end there when the page brings an explicit position into view",
         () =>
           Effect.scoped(Effect.gen(function*() {
