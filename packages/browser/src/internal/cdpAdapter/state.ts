@@ -31,6 +31,7 @@ import type * as ProtocolClient from "../protocolClient.ts"
 import type * as Sizes from "../requestSizes.ts"
 import type * as Timing from "../requestTiming.ts"
 import * as Retired from "../retired.ts"
+import * as SetupWait from "../setupWait.ts"
 import * as WorldNames from "../worldNames.ts"
 
 // ── Entries ───────────────────────────────────────────────────────────────────────────────────────────────
@@ -1216,6 +1217,8 @@ export interface State extends Kit.Ending {
   autoAttachReplied: number | undefined
   /** The service and shared workers attached at connect, whose first syncs the connect waits for. */
   readonly connectWorkers: Array<ProtocolClient.Session>
+  /** Who waits for new pages, which their setup waits for. */
+  readonly setupWait: SetupWait.SetupWait
   /** Whether a launch gave the whole browser a proxy, which a context created without one must not take. */
   launchProxy: boolean
   /**
@@ -1317,6 +1320,7 @@ export const make = (options: {
     attachedAtConnect: true,
     autoAttachReplied: undefined,
     connectWorkers: [],
+    setupWait: SetupWait.make(),
     launchProxy: false,
     popupWindowFrame: undefined
   }

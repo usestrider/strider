@@ -310,7 +310,7 @@ clock for a real browser, even under `TestClock`, and Effect's clock for `Browse
 **An operation's deadline bounds every command it sends.** A launch's connection to its browser, made before there
 is an adapter to call, gives the commands it sends itself the launch's deadline (`Launch.byCommandDeadline`); once
 one is unanswered by then, no other is sent and the launch fails with its `Timeout`, even where that command is
-optional. Setting up a tab isn't one of them, and attaching runs in no operation and keeps
+optional. Setting up a tab or a worker isn't one of them (below), and attaching runs in no operation and keeps
 `Protocol.CommandTimeout`. From then on L1 calls the adapter through one wrapper
 (`src/internal/boundedAdapter.ts`): inside an operation, each call ends at the operation's deadline with its
 `Timeout`, and each command waits for its reply until that instant rather than for `Protocol.CommandTimeout`. Each
@@ -332,6 +332,17 @@ reply even then is kept as unconfirmed and sent again by the next write, on CDP 
   marking a read as sent, which would tell the caller something may have changed when nothing did. For the script
   write: forgetting an identifier before its removal is sent, which loses track of a script the browser never
   removed, and ignoring every "not found", which would hide a record that went wrong some other way.
+
+The commands that set up a new page or worker are sent by the connection, since a browser announces a page before it
+answers the command that asked for it. Each waits at least until whoever waits for the page stops, and never less than
+`Protocol.CommandTimeout` (`src/internal/setupWait.ts`): the latest deadline of the `newPage` calls in flight in its
+context, or the launch's for a page or worker the launched browser already had. The wait runs a second past that
+deadline, so the operation ends with its own `Timeout` rather than with the page's end. A tab left unfinished is closed
+at `newPage`'s deadline on Chromium and stock WebKit, and on Firefox once its setup gives up. A popup, which no
+operation asked for, waits for `CommandTimeout` alone: its events are held in memory while its setup runs, so something
+has to end it. But a page the browser doesn't identify as a popup may wait as long as a `newPage` in flight in its
+context, as any new page on stock WebKit may. Rejected: giving setup the operation's deadline in place of
+`CommandTimeout`, which would give a first tab less time after a short launch than it has otherwise.
 
 **Late resources are released.** When a caller stops waiting for a resource-producing protocol command, the
 library uses the protocol client's default late handler to release any resource the reply returns. BiDi script

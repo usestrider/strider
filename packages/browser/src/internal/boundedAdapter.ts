@@ -21,7 +21,8 @@
  * action does from what it observed, keeps that hint where it has none of its own.
  *
  * Outside an operation, as in the model's own fibers and finalizers, a call is the adapter's, under
- * `CommandTimeout`.
+ * `CommandTimeout`. The setup of a new page or worker is such work, but waits for its replies at least until the
+ * `newPage` or launch waiting for it stops (`setupWait.ts`).
  *
  * A launch's handshake comes before there is an adapter to wrap; `Launch.byCommandDeadline` gives its commands the
  * launch's deadline.

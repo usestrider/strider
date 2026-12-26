@@ -30,6 +30,7 @@ import * as Declarations from "../declarations.ts"
 import type * as ProtocolClient from "../protocolClient.ts"
 import type * as RequestSizes from "../requestSizes.ts"
 import * as Retired from "../retired.ts"
+import * as SetupWait from "../setupWait.ts"
 import * as WorldNames from "../worldNames.ts"
 import * as Carry from "./carry.ts"
 import type * as Input from "./input.ts"
@@ -638,6 +639,8 @@ export interface State extends Kit.Ending {
   >
   /** Contexts reported now existed before the connection: they are adopted. */
   adopting: boolean
+  /** Who waits for new pages, which their setup waits for. */
+  readonly setupWait: SetupWait.SetupWait
   /** Firefox's privileged channel, found at connect when the launch named `allowSystemAccess`. */
   systemAccess: SystemAccess.Status
   /** Firefox's privileged channel for canceling downloads, checked apart from the scripts switch's. */
@@ -745,6 +748,7 @@ export const make = (options: {
     preloads: [],
     unconfirmedPreloads: [],
     adopting: true,
+    setupWait: SetupWait.make(),
     systemAccess: SystemAccess.notAllowed,
     downloadAccess: SystemAccess.notAllowed,
     cache: { bypass: false, pages: new Map(), reloads: new Map(), ended: 0, restored: 0, lock: Semaphore.makeUnsafe(1) }

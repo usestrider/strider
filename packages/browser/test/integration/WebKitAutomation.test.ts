@@ -322,6 +322,15 @@ describe("WebKit's Automation protocol, over stock WebKitGTK's inspector socket"
           })
           assert.strictEqual(WebKitWire.errors.length, cases.length + 1, "every row is checked here")
           const { contexts } = yield* Automation.getBrowsingContexts().pipe(automation)
+          // A closed window is listed no more, which `newPage` reads as its own window's end
+          const windows = Effect.map(
+            Automation.getBrowsingContexts().pipe(automation),
+            (listed) => listed.contexts.map((each) => each.handle)
+          )
+          const opened = yield* Automation.createBrowsingContext({}).pipe(automation)
+          assert.include(yield* windows, opened.handle)
+          yield* Automation.closeBrowsingContext({ handle: opened.handle }).pipe(automation)
+          assert.notInclude(yield* windows, opened.handle)
           const noDialog = yield* Effect.flip(
             Automation.acceptCurrentJavaScriptDialog({ browsingContextHandle: contexts[0]!.handle }).pipe(automation)
           )

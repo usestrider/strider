@@ -29,10 +29,11 @@ import * as Worker from "../../webkit-stock-protocol/Worker.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Engine from "../engine.ts"
 import type * as ProtocolClient from "../protocolClient.ts"
+import * as SetupWait from "../setupWait.ts"
 import * as Urls from "../urls.ts"
 import * as Envelope from "../webkitEnvelope.ts"
 import * as WebKitWire from "../webkitWire.ts"
-import { focusEmulated, pageHandleOf, viewportEmulated } from "./automation.ts"
+import { focusEmulated, pageHandleOf, startSetup, viewportEmulated } from "./automation.ts"
 import { mainRealmOf } from "./console.ts"
 import { configureTarget, type Stage } from "./declare.ts"
 import { cancelFrameDiscovery, flushFrameDiscovery } from "./frameDiscovery.ts"
@@ -78,8 +79,11 @@ const pageProxyCreated = (state: State, params: Envelope.PageProxyCreatedParams)
   const launchedCreated = state.automation !== undefined && !state.attachedAtConnect && pending > 0
   const launchedPopup = state.automation !== undefined && !state.attachedAtConnect && pending === 0
   if (launchedCreated) state.creating.set(params.browserContextId, pending - 1)
+  // The counts above don't say which page is which, so any page announced during a `newPage` may be the one it asked for
+  const setupUntil = state.attachedAtConnect ? state.setupWait.atLaunch() : state.setupWait.asked(context.id)
   const page: PageEntry = {
     event: undefined as unknown as Event,
+    setupUntil,
     id,
     pageProxyId: params.pageProxyId,
     session,
@@ -126,7 +130,7 @@ const pageProxyCreated = (state: State, params: Envelope.PageProxyCreatedParams)
   })
   // The proxy has no snapshot. Fold its events in order as they arrive so initial target setup can start
   // while the pause request for future targets is still pending.
-  state.control.sync(session, pageProxyGate(page), () => true)
+  state.control.sync(session, SetupWait.syncUntil(setupUntil)(pageProxyGate(page)), () => true)
 }
 
 const targetCreated = (state: State, page: PageEntry, params: Target.TargetCreatedParams) => {
@@ -156,7 +160,9 @@ const targetCreated = (state: State, page: PageEntry, params: Target.TargetCreat
   const first = page.target === undefined && page.provisional === undefined
   if (target.provisional) page.provisional = target
   else page.target = target
-  state.control.sync(session, gate(state, target, first, info.isPaused === true))
+  // A target that arrives once the page is ready is a later navigation's, which no `newPage` or launch waits for
+  const setupUntil = Deferred.isDoneUnsafe(page.ready) ? Option.none() : page.setupUntil ?? Option.none()
+  state.control.sync(session, SetupWait.syncUntil(setupUntil)(gate(state, target, first, info.isPaused === true)))
 }
 
 /**
@@ -490,7 +496,9 @@ export const snapshot = Effect.fnUntraced(function*(
           state.buffer.emit({ _tag: "PageReady", page: page.id })
           Deferred.doneUnsafe(page.ready, Effect.void)
           if (pairing) {
-            state.buffer.start(
+            startSetup(
+              state,
+              page,
               pageHandleOf(state, page).pipe(
                 Effect.onExit((exit) =>
                   Effect.sync(() =>
