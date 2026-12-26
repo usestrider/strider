@@ -634,6 +634,11 @@ export const stalledNavigation = <E>(name: string, backend: Layer.Layer<Browser.
               channel.port2.postMessage(0)
             })
             yield* served.requested("/looping")
+            const failure = yield* page.mouse.click({ x: 1, y: 2 }, { modifiers: [] }).pipe(
+              Deadline.within("1 second"),
+              Effect.flip
+            )
+            assert.isTrue(Deadline.isTimeout(failure))
             const { elapsed, exit } = yield* timed(Scope.close(closing, Exit.void))
             yield* Effect.logInfo(`closed a looping page in ${elapsed} ms`)
             assert(Exit.isSuccess(exit), `close: ${String(exit)} after ${elapsed} ms`)
