@@ -31,6 +31,7 @@ import {
   type DisplacedRealm,
   type DocumentEntry,
   type EmittedLogEntry,
+  type HeldCommand,
   type NavigableEntry,
   type NavigationEntry,
   type RealmEntry,
@@ -332,7 +333,81 @@ export const endNavigation = (
     ended && interrupted?.interrupted?.by === navigation &&
     !(outcome._tag === "Superseded" && outcome.by === interrupted.id)
   ) endNavigation(state, interrupted, { _tag: "Superseded", by: navigation.id }, evidence)
+  if (ended && !navigation.sameDocument) concludeHeld(state, navigation, outcome, evidence)
   if (ended) reclaimPendingSandboxes(state, navigation.navigable)
+}
+
+/** What a navigation's end means for the commands' navigations still waiting to start (`HeldCommand`). */
+const concludeHeld = (
+  state: State,
+  navigation: NavigationEntry,
+  outcome: Adapter.NavigationOutcome,
+  evidence: string
+) => {
+  // A superseded one leaves the navigation that replaced it to decide
+  if (outcome._tag === "Superseded") return
+  const nothingReplaced = outcome._tag === "Failed" && navigation.interrupted !== undefined &&
+    navigation.interrupted.by === undefined
+  for (const held of navigation.navigable.heldCommands.values()) {
+    if (!nothingReplaced) held.winner = navigation.id
+    if (held.error === undefined) continue
+    endHeld(
+      state,
+      navigation.navigable,
+      held,
+      nothingReplaced
+        ? { _tag: "Failed", error: held.error, errorDocument: Option.none() }
+        : { _tag: "Superseded", by: navigation.id },
+      evidence
+    )
+  }
+}
+
+/**
+ * The navigation ahead of a held one, which supersedes it: one that has committed or ended for a cause of its own,
+ * else the newest in flight. An interrupted one may yet fail with nothing started, so it isn't ahead.
+ */
+export const aheadOf = (navigable: NavigableEntry, held: HeldCommand): PageNavigation.Id | undefined =>
+  held.winner ??
+    [...navigable.navigations.values()].findLast((entry) =>
+      !entry.ended && !entry.sameDocument && entry.interrupted === undefined
+    )?.id
+
+/** A held navigation whose request a 204 or 205 ended: it had no content, however Firefox ended the request. */
+export const heldNoContent = (held: HeldCommand): Adapter.NavigationOutcome | undefined =>
+  (held.status === 204 || held.status === 205) && (held.dropped !== undefined || held.fetchFailed !== undefined)
+    ? { _tag: "NoContent", status: held.status, response: Option.some(held.request.hop) }
+    : undefined
+
+/** Ends a command's navigation that Firefox never started, reporting it started and ended. */
+export const endHeld = (
+  state: State,
+  navigable: NavigableEntry,
+  held: HeldCommand,
+  outcome: Adapter.NavigationOutcome,
+  evidence: string
+) => {
+  const { expected } = held
+  if (!navigable.heldCommands.delete(expected.id)) return
+  let waiting = Kit.unexpect(navigable.expected, expected.id)
+  for (const [bidi, bound] of navigable.commandNavigations) {
+    if (bound.id === expected.id) waiting = navigable.commandNavigations.delete(bidi)
+  }
+  if (!waiting) return
+  state.buffer.emit({
+    _tag: "NavigationStarted",
+    navigation: expected.id,
+    navigable: navigable.id,
+    url: Urls.reported(expected.url),
+    initiatedAs: expected.initiatedAs,
+    sameDocument: false
+  })
+  state.buffer.emit({ _tag: "NavigationEnded", navigation: expected.id, outcome, evidence })
+  if (outcome._tag === "Failed") navigable.failedNavigation = expected
+  releaseCacheHold(state, navigable, (hold) => hold.navigation === expected.id)
+  // No content leaves the page's document in place
+  if (outcome._tag === "NoContent") regainWindow(state, navigable)
+  reclaimPendingSandboxes(state, navigable)
 }
 
 /**
@@ -376,6 +451,7 @@ export const removeNavigable = (
       if (state.navigations.get(bidi) === navigation) state.navigations.delete(bidi)
     }
     navigable.navigations.clear()
+    navigable.heldCommands.clear()
     state.navigables.delete(navigable.bidi)
     state.navigablesById.delete(navigable.id)
     state.mouseCapture.delete(navigable.id)
@@ -771,6 +847,18 @@ export const startNavigation = (
     status: undefined,
     ended: false
   }
+  // It takes the document request Firefox sent before starting it, under another navigation's identity
+  const held = expected === null || expected === undefined ? undefined : navigable.heldCommands.get(expected.id)
+  if (held !== undefined) {
+    navigable.heldCommands.delete(held.expected.id)
+    held.request.navigation = navigation
+    navigation.documentHop = held.request.hop
+    for (const destination of held.urls) navigation.destinations.add(destination)
+    navigation.status = held.status
+    navigation.fetchFailed = held.fetchFailed
+    navigation.documentDropped = held.dropped
+    navigation.commandError = held.error
+  }
   // An unannounced terminal event can be older than a navigation already in flight,
   // even when its command reply supplied an identity. Only a start supersedes that navigation.
   if (!sameDocument && taken !== null) {
@@ -786,7 +874,7 @@ export const startNavigation = (
         // Firefox may still restart an interrupted one whose document request it sent, unless a command replaced it
         if (
           held.by === undefined && (expected === null || expected === undefined) &&
-          pending.documentHop !== undefined && !pending.documentAborted
+          pending.documentHop !== undefined && pending.documentDropped === undefined
         ) {
           held.by = navigation
           continue
@@ -800,6 +888,11 @@ export const startNavigation = (
       )
     }
   }
+  if (held !== undefined) {
+    // The two overlapped, though the other may have ended: Firefox can label its requests as this one's too
+    navigation.overlaps = held.from
+    held.from.overlaps = navigation
+  }
   if (!sameDocument) navigable.crossDocumentStarts++
   navigable.navigations.set(bidi, navigation)
   state.navigations.set(bidi, navigation)
@@ -811,6 +904,9 @@ export const startNavigation = (
     initiatedAs,
     sameDocument
   })
+  // Its request answered and ended before it started, it ends as one already started would have
+  const noContent = held === undefined ? undefined : heldNoContent(held)
+  if (noContent !== undefined) endNavigation(state, navigation, noContent, "bidi:network.fetchError")
   return navigation
 }
 
@@ -876,6 +972,7 @@ export const addNavigable = (state: State, info: {
     failedNavigation: undefined,
     past: new Map(),
     navigations: new Map(),
+    heldCommands: new Map(),
     earlyDocumentRequests: new Map(),
     crossDocumentStarts: 0,
     removed: false

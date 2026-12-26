@@ -146,6 +146,8 @@ export interface NavigableEntry extends Kit.NavigableNode<NavigableEntry> {
     | (Kit.Expected & { readonly bidi?: string | undefined; readonly aliases?: ReadonlySet<string> | undefined })
     | undefined
   readonly navigations: Map<string, NavigationEntry>
+  /** The commands waiting to start whose document request Firefox sent under another navigation's identity. */
+  readonly heldCommands: Map<PageNavigation.Id, HeldCommand>
   /**
    * Document requests that arrived under a wire identity before that identity's `navigationStarted`, by identity,
    * with the URLs of their hops: the navigation it starts takes them as its own.
@@ -282,6 +284,42 @@ export interface RealmEntry extends Kit.RealmNode {
   delivered: boolean
 }
 
+/**
+ * A navigate or reload command's navigation that Firefox hasn't started, though it sent its document request, under
+ * the identity of another navigation in flight. It keeps the request, which the navigation takes as it starts.
+ */
+export interface HeldCommand {
+  readonly expected: Kit.Expected
+  /** The navigation whose identity the request carried. */
+  readonly from: NavigationEntry
+  readonly request: RequestEntry
+  /** The URLs of the request's hops, normalized. */
+  readonly urls: Set<string>
+  status?: number | undefined
+  /** The request's own failure, which the navigation ends with. */
+  fetchFailed?: string | undefined
+  /** The request's error when Firefox dropped it, and the navigation with it. */
+  dropped?: string | undefined
+  /** The error the command failed with, once it has: the navigation is then open until it is seen which page wins. */
+  error?: string | undefined
+  /** A navigation that committed, or ended for a cause of its own, while this one waited. */
+  winner?: PageNavigation.Id | undefined
+}
+
+/** The held command whose document request this is, while its navigation hasn't started. */
+export const heldBy = (request: RequestEntry): HeldCommand | undefined => {
+  for (const held of request.navigable?.heldCommands.values() ?? []) {
+    if (held.request === request) return held
+  }
+  return undefined
+}
+
+/**
+ * The navigation a request belongs to: the one that took it, or the command's that holds it until it starts.
+ */
+export const navigationOfRequest = (request: RequestEntry): PageNavigation.Id | undefined =>
+  request.navigation?.id ?? heldBy(request)?.expected.id
+
 export interface NavigationEntry extends Kit.NavigationNode {
   /** Start timestamps for the wire identities currently correlated with this logical navigation. */
   readonly starts: Map<string, number>
@@ -301,19 +339,23 @@ export interface NavigationEntry extends Kit.NavigationNode {
    * reply, whichever comes first.
    */
   fetchFailed?: string | undefined
-  /** Its document request was aborted. */
-  documentAborted?: boolean | undefined
+  /** Its document request's error when Firefox dropped it: it then ends once its command has failed (`settleDropped`). */
+  documentDropped?: string | undefined
+  /** The error its navigate or reload command failed with. */
+  commandError?: string | undefined
   /** It ended as a download, with no content, or in the same document, which leaves the page's document in place. */
   keptDocument?: boolean | undefined
   /** Its identity committed the error page of an earlier navigation, whose document it is. */
   committedOthersErrorPage?: boolean | undefined
   /**
-   * Firefox failed it without a cause, as it does just before naming the navigation that interrupted it, so it
-   * stays open: until the page answers with none started, or, once one has (`by`), until it is seen which of the
+   * Firefox failed it without a cause, as it does just before naming the navigation that interrupted it, or dropped
+   * its document request, so it stays open: until the page answers with none started, or, once one has (`by`), until it is seen which of the
    * two goes on.
    */
   interrupted?: {
     by: NavigationEntry | undefined
+    /** What it fails with if nothing replaces it, when a dropped request or its command gave an error. */
+    error?: string | undefined
     /** `by` restarted, so this one goes when that one ends. */
     lost?: boolean | undefined
   } | undefined
