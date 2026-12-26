@@ -239,14 +239,15 @@ export interface FoldControl {
   /**
    * Syncs a session. `sync` runs in a fiber of its own while the session's events are held; once it succeeds,
    * its snapshot is applied in the worker and the held events after it are folded. A sync that fails ends the
-   * session with `modelUnavailable`. A session that ends during its sync keeps its end until the sync is done, and
-   * its held events are folded first: on the snapshot, or on their own if the sync fails, unless folding them loses
-   * integrity again, when the rest are dropped. A resync isn't started once the end is received, though a first sync
-   * is. Overlapping syncs apply their snapshots as they complete, each with every held event after it folded on
-   * top. Any `after` effect on `Synced` runs in a fiber of its own once the session's pending syncs and resyncs
-   * settle and it is unheld, unless the session ended. `live` selects events the
-   * snapshot does not represent, whose decisions must be folded while syncing so the browser can produce the
-   * snapshot. They are never replayed.
+   * session with `modelUnavailable`. A session that ends during a sync has its fiber interrupted, without waiting
+   * for it: the held events are folded on their own, then the end, and nothing the sync still returns is applied. A
+   * sync that fails first ends the session itself, and with no other sync pending its held events are dropped.
+   * So what a sync must do however it goes belongs in a finalizer (`Effect.ensuring`), or in `Fold.ended`. A
+   * resync isn't started once the end is received, though a first sync is. Overlapping syncs apply their snapshots
+   * as they complete, each with every held event after it folded on top. Any `after` effect on `Synced` runs in a
+   * fiber of its own once the session's pending syncs and resyncs settle and it is unheld, unless the session
+   * ended. `live` selects events the snapshot does not represent, whose decisions must be folded while syncing so
+   * the browser can produce the snapshot. They are never replayed.
    */
   readonly sync: (
     session: Session,
@@ -262,10 +263,10 @@ export interface FoldControl {
   /**
    * The session attached under a key, as the fold knows it: the last one attached by the message the worker is
    * handling or one before it, found until the fold has heard of its end. While an event folds, that message is the
-   * event, whether it folds at once, live during a sync, or held and replayed after the sync succeeds or fails; while
-   * a snapshot is applied, it is the snapshot's `through`. So the fold finds a session when it folds the session's
-   * attach even if its end was already received, and the session that attach announced even if a later one has
-   * reused its key.
+   * event, whether it folds at once, live during a sync, or held and replayed after the sync succeeds or an end
+   * interrupts it; while a snapshot is applied, it is the snapshot's `through`. So the fold finds a session when it
+   * folds the session's attach even if its end was already received, and the session that attach announced even if
+   * a later one has reused its key.
    */
   readonly session: (key: Protocol.SessionKey) => Session | undefined
   /** The session attached under a key, as the reader knows it: not found once its end is received. */
@@ -314,8 +315,10 @@ export interface Fold {
   /**
    * The session ended, after every event received before the end was folded and published, except those dropped
    * when its model became unavailable and couldn't be synced again before the end. `received` is the receive
-   * sequence of the message that ended it, which can be earlier than events already folded on other sessions: an
-   * end waits for its session's syncs and its children's ends, and a child ended with its parent has the parent's.
+   * sequence of the message that ended it; a child ended with its parent has the parent's, and is told of first.
+   * A child whose attach is still among its parent's held events is told of in its place among them, and no later
+   * than its parent's end. It can be told of without the attach having folded, when a newer snapshot, a failed
+   * sync or an interrupted replay skips it.
    */
   readonly ended: (session: Session, reason: Protocol.SessionEnded, received: number) => Effect.Effect<void>
 }

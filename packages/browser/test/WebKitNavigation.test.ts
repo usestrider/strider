@@ -338,15 +338,15 @@ describe("WebKit worker sessions after document replacement", () => {
   })
 
   // Captured from WebKitGTK 2.54.1: the old document's worker ends, and the new document commits, while the worker's
-  // gate still waits on `Worker.initialized`, which then fails. The worker's session end waits for its gate, so only
-  // the commit can end the worker in time for a `goto` that returns on it
+  // gate still waits on `Worker.initialized`, which then fails. The worker must be gone by the time a `goto` that
+  // returns on the commit does
   it.effect("ends a worker whose gate is pending no later than the commit that replaces its document", () =>
     Effect.gen(function*() {
       const { browser, frame, fromTarget, initializing, seen, until, workerCreated } = yield* pendingWorkerSetup()
       yield* workerCreated("old")
       const old = yield* until("RealmAdded")
       const gate = yield* Queue.take(initializing)
-      // Held until the gate is done, and dropped with the worker
+      // Held while the gate is pending, and folded when the worker's end interrupts it
       yield* fromTarget({
         method: "Worker.dispatchMessageFromWorker",
         params: {
@@ -367,7 +367,7 @@ describe("WebKit worker sessions after document replacement", () => {
         `before the commit: ${seen.map((fact) => fact._tag).join(", ")}`
       )
 
-      // The gate fails, and the session's end that waited for it finds no worker: the connection carries on
+      // The interrupted gate's command fails later, and the connection carries on
       yield* fromTarget({ id: gate, error: { code: -32000, message: "Missing worker for given workerId" } })
       yield* browser.delivered
       yield* workerCreated("new")
@@ -378,7 +378,7 @@ describe("WebKit worker sessions after document replacement", () => {
       assert.notStrictEqual(current.realm, old.realm)
       assert.deepStrictEqual(
         seen.map((fact) => fact._tag).filter((tag) => tag === "RealmRemoved" || tag === "ConsoleMessage"),
-        ["RealmRemoved"]
+        ["ConsoleMessage", "RealmRemoved"]
       )
     }))
 
@@ -400,6 +400,9 @@ describe("WebKit worker sessions after document replacement", () => {
 
 describe("WebKit provisional target load transfer", () => {
   const makeCoopFixture = Effect.fnUntraced(function*(options?: {
+    readonly rejectTreeFor?: string
+    readonly firstProvisional?: boolean
+    readonly firstTree?: Deferred.Deferred<Effect.Effect<void>>
     readonly holdTreeFor?: ReadonlySet<string>
     readonly bodies?: Readonly<Record<string, string>>
   }) {
@@ -441,13 +444,24 @@ describe("WebKit provisional target load transfer", () => {
             mimeType: "text/html"
           }
           : { id: "0.1", loaderId: "0.2", url: "", securityOrigin: "", mimeType: "text/html" }
+        if (targetId === "t1" && options?.firstTree !== undefined) {
+          return Deferred.succeed(
+            options.firstTree,
+            reply({ id: sent.id, result: { frameTree: { frame, resources: [] } } })
+          )
+            .pipe(Effect.asVoid)
+        }
         const held = targetId === undefined ? undefined : heldTrees.get(targetId)
         if (held !== undefined) {
           return Effect.forkScoped(
             Effect.gen(function*() {
               yield* Deferred.succeed(treeStarted.get(targetId!)!, undefined)
               yield* Deferred.await(held)
-              yield* reply({ id: sent.id, result: { frameTree: { frame, resources: [] } } })
+              if (options?.rejectTreeFor === targetId) {
+                yield* reply({ id: sent.id, error: { code: -32000, message: "Internal error" } })
+              } else {
+                yield* reply({ id: sent.id, result: { frameTree: { frame, resources: [] } } })
+              }
             })
           ).pipe(Effect.asVoid)
         }
@@ -506,9 +520,10 @@ describe("WebKit provisional target load transfer", () => {
     yield* browser.receive({
       pageProxyId: "5",
       method: "Target.targetCreated",
-      params: { targetInfo: { targetId: "t1", type: "page" } }
+      params: { targetInfo: { targetId: "t1", type: "page", isProvisional: options?.firstProvisional } }
     })
-    const ready = yield* until("PageReady")
+    const held = options?.firstTree !== undefined || options?.holdTreeFor?.has("t1") === true
+    const page = yield* until(held ? "PageAdded" : "PageReady")
     yield* drain
     seen.length = 0
 
@@ -642,7 +657,7 @@ describe("WebKit provisional target load transfer", () => {
     return {
       adapter,
       browser,
-      pageId: ready.page,
+      pageId: page.page,
       seen,
       until,
       drain,
@@ -660,6 +675,96 @@ describe("WebKit provisional target load transfer", () => {
       frameNavigated
     }
   })
+
+  for (const timing of ["before the tree reply", "with the tree reply"]) {
+    it.effect(`readies an attached page that swaps processes ${timing}`, () =>
+      Effect.gen(function*() {
+        const firstTree = yield* Deferred.make<Effect.Effect<void>>()
+        const f = yield* makeCoopFixture({ firstTree })
+        const reply = yield* Deferred.await(firstTree)
+        yield* f.createProvisional("t2")
+        // In one read, the tree reply waits for the preceding event while the swap queues the old target's end.
+        yield* f.frameNavigated("t1", "0.1", "http://localhost/start")
+        if (timing === "with the tree reply") yield* reply
+        yield* f.commitProvisional("t1", "t2")
+        yield* f.frameNavigated("t2", "0.3", "http://localhost/coop")
+        yield* f.destroyTarget("t1")
+        yield* f.drain
+        assert.isTrue(f.seen.some((fact) => fact._tag === "DocumentCommitted" && fact.url === "http://localhost/coop"))
+        assert.deepStrictEqual(f.seen.filter((fact) => fact._tag === "PageReady").map((fact) => fact.page), [f.pageId])
+      }))
+  }
+
+  it.effect("readies an attached page whose replacement target's snapshot applies only after the swap", () =>
+    Effect.gen(function*() {
+      const firstTree = yield* Deferred.make<Effect.Effect<void>>()
+      const f = yield* makeCoopFixture({ firstTree, holdTreeFor: new Set(["t2"]) })
+      yield* Deferred.await(firstTree).pipe(Effect.asVoid)
+      yield* f.createProvisional("t2", false)
+      yield* Deferred.await(f.treeStarted.get("t2")!)
+      yield* f.commitProvisional("t1", "t2")
+      yield* f.destroyTarget("t1")
+      yield* f.drain
+      const ready = () => f.seen.filter((fact) => fact._tag === "PageReady").map((fact) => fact.page)
+      assert.deepStrictEqual(ready(), [])
+      yield* Deferred.succeed(f.heldTrees.get("t2")!, undefined)
+      yield* f.until("PageReady")
+      assert.deepStrictEqual(ready(), [f.pageId])
+    }))
+
+  it.effect("fails a waiting navigation when the committed replacement cannot read its resource tree", () =>
+    Effect.gen(function*() {
+      const firstTree = yield* Deferred.make<Effect.Effect<void>>()
+      const f = yield* makeCoopFixture({ firstTree, holdTreeFor: new Set(["t2"]), rejectTreeFor: "t2" })
+      yield* Deferred.await(firstTree).pipe(Effect.asVoid)
+      const navigation = yield* f.adapter.navigate(f.pageId, "http://localhost/next", {
+        referrer: Option.none(),
+        referrerPolicy: Option.none()
+      }).pipe(Effect.forkChild)
+      // An already running replacement can commit while its resource tree is still outstanding.
+      yield* f.browser.receive({
+        pageProxyId: "5",
+        method: "Target.targetCreated",
+        params: { targetInfo: { targetId: "t2", type: "page", isProvisional: true } }
+      })
+      yield* Deferred.await(f.treeStarted.get("t2")!)
+      yield* f.commitProvisional("t1", "t2")
+      yield* f.destroyTarget("t1")
+      yield* f.drain
+      assert.isUndefined(navigation.pollUnsafe())
+      yield* Deferred.succeed(f.heldTrees.get("t2")!, undefined)
+      yield* f.drain
+      assert.strictEqual(navigation.pollUnsafe()?._tag, "Failure")
+    }))
+
+  for (const firstProvisional of [false, true]) {
+    const reported = firstProvisional ? " reported provisional" : ""
+    it.effect(`fails an attached page whose first target${reported} cannot read its resource tree`, () =>
+      Effect.gen(function*() {
+        const f = yield* makeCoopFixture({ firstProvisional, holdTreeFor: new Set(["t1"]), rejectTreeFor: "t1" })
+        yield* Deferred.await(f.treeStarted.get("t1")!)
+        yield* Deferred.succeed(f.heldTrees.get("t1")!, undefined)
+        const failed = yield* f.until("PageInitializationFailed")
+        assert.strictEqual(failed.page, f.pageId)
+        assert.isFalse(f.seen.some((fact) => fact._tag === "PageReady"))
+      }))
+  }
+
+  it.effect("does not ready an attached page from a superseded first provisional target", () =>
+    Effect.gen(function*() {
+      const firstTree = yield* Deferred.make<Effect.Effect<void>>()
+      const f = yield* makeCoopFixture({ firstTree, firstProvisional: true })
+      const reply = yield* Deferred.await(firstTree)
+      yield* f.createProvisional("t2")
+      yield* reply
+      yield* f.drain
+      const ready = () => f.seen.filter((fact) => fact._tag === "PageReady").map((fact) => fact.page)
+      assert.deepStrictEqual(ready(), [])
+      yield* f.destroyTarget("t1")
+      yield* f.commitProvisional("before-attach", "t2")
+      yield* f.drain
+      assert.deepStrictEqual(ready(), [f.pageId])
+    }))
 
   it.effect("transfers a direct COOP document load to the provisional target and reads its body there", () =>
     Effect.gen(function*() {

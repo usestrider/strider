@@ -67,9 +67,10 @@ export const endNavigation = (
 /**
  * Ends a page's dedicated workers, with those they started, as its main document is replaced. WebKit can omit
  * `Worker.workerTerminated` then, and doesn't say which frame started a worker, so all of them end with the main
- * document. The wire ends their sessions at the same commit (`webkitWire.ts`), but a session's end waits for the
- * worker's gate, which can outlast the commit, so the model doesn't wait for it: once a worker is dropped from
- * `state.workers`, its session's end, and the events held for its gate, find no worker and do nothing.
+ * document. The wire ends the committing target's workers before it queues the commit (`webkitWire.ts`), so their
+ * ends normally fold first, and this finds none of them. It covers a commit that folds ahead of an end, as one a
+ * snapshot's resource tree shows before the ends held behind it: once a worker is dropped from `state.workers`, its
+ * session's end, and the events held for its gate, find no worker and do nothing.
  */
 const endWorkers = (state: State, page: PageEntry, reason: L1Target.CloseReason) => {
   for (const [session, worker] of Array.from(state.workers)) {

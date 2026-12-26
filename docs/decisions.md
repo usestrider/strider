@@ -3416,3 +3416,12 @@ Playwright does: the caller chose to look inside that iframe. The exception is a
 exposes nothing on any browser, though stock WebKit, and Firefox cross-site, lay its document out as if it were shown.
 Rejected: following the iframe's `aria-hidden`, `inert`, or `visibility`, which would break roles moved from
 Playwright and answer a click in a `visibility: hidden` iframe with "nothing matched" rather than "not visible".
+
+## A session's end folds where it was received
+
+A session that ends while Strider is still setting it up has the setup interrupted, and its held events and end are
+folded at once, in the order received across the connection. Waiting for the setup let a parent's later events fold
+first, so the model showed an ended worker alive, and a frame could keep a document it had left. What is given up is
+a snapshot whose replies arrived just before the end. Rejected: holding the parent's later events until the child's
+setup is done, since a command on the parent would then return before the events sent ahead of its reply had folded,
+and a setup waiting on something the parent reports would hang.

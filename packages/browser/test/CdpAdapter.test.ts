@@ -121,6 +121,98 @@ describe("CDP page resynchronization", () => {
     ))
 })
 
+describe("CDP iframe session ending during its sync", () => {
+  for (const answered of [false, true]) {
+    const when = answered ? " whose replies arrive with its detach" : " whose replies never come"
+    it.effect(`keeps the document the parent committed after the end of an iframe session${when}`, () =>
+      withProtocolScheduler((drain) =>
+        Effect.gen(function*() {
+          const browser = yield* makeBrowser
+          const facts: Array<Adapter.Fact> = []
+          const frame = (id: string, loaderId: string, url: string, parentId?: string) => ({
+            id,
+            ...(parentId === undefined ? {} : { parentId }),
+            loaderId,
+            url,
+            securityOrigin: new URL(url).origin,
+            mimeType: "text/html"
+          })
+          const pending: Array<{ readonly id: number; readonly sessionId?: string | undefined }> = []
+          yield* Effect.gen(function*() {
+            while (true) {
+              const command = yield* browser.next
+              // The iframe's sync is still pending when its session ends
+              if (command.sessionId === "S2") {
+                pending.push(command)
+                continue
+              }
+              const result = command.method === "Browser.getVersion"
+                ? {
+                  protocolVersion: "1.3",
+                  product: "Chrome/155.0.8059.79",
+                  revision: "test",
+                  userAgent: "HeadlessChrome",
+                  jsVersion: "test"
+                }
+                : command.method === "Target.getBrowserContexts"
+                ? { browserContextIds: [] }
+                : command.method === "Page.getFrameTree"
+                ? { frameTree: { frame: frame("T1", "page", "http://127.0.0.1/") } }
+                : {}
+              yield* browser.receive({ id: command.id, sessionId: command.sessionId, result })
+            }
+          }).pipe(Effect.forkScoped)
+          yield* CdpAdapter.connect(browser.transport, {
+            ownership: "attached",
+            sink: (fact) => Effect.sync(() => void facts.push(fact))
+          })
+          const attach = (sessionId: string, targetInfo: object, parent?: string) =>
+            browser.receive({
+              method: "Target.attachedToTarget",
+              ...(parent === undefined ? {} : { sessionId: parent }),
+              params: { sessionId, targetInfo: { title: "", attached: true, ...targetInfo }, waitingForDebugger: false }
+            })
+          yield* attach("S1", { targetId: "T1", type: "page", url: "http://127.0.0.1/" })
+          yield* drain
+          // An out-of-process iframe already running, as one found when attaching to a browser
+          yield* attach(
+            "S2",
+            { targetId: "F1", type: "iframe", url: "http://localhost/cross", parentFrameId: "T1" },
+            "S1"
+          )
+          yield* drain
+          // The order recorded on Chromium 155: the iframe's commit, its detach, then the parent's commit for the frame
+          yield* browser.receive({
+            sessionId: "S2",
+            method: "Page.frameNavigated",
+            params: { frame: frame("F1", "cross", "http://localhost/cross2", "T1"), type: "Navigation" }
+          })
+          // In one read, the replies are still unhandled when the parent's events are queued
+          if (answered) {
+            for (const command of pending.splice(0)) {
+              yield* browser.receive({ id: command.id, sessionId: command.sessionId, result: {} })
+            }
+          }
+          yield* browser.receive({
+            sessionId: "S1",
+            method: "Target.detachedFromTarget",
+            params: { sessionId: "S2", targetId: "F1" }
+          })
+          yield* browser.receive({
+            sessionId: "S1",
+            method: "Page.frameNavigated",
+            params: { frame: frame("F1", "back", "http://127.0.0.1/back", "T1"), type: "Navigation" }
+          })
+          yield* drain
+          const urls = facts.flatMap((fact) =>
+            fact._tag === "DocumentCommitted" && /cross|back/.test(fact.url) ? [fact.url] : []
+          )
+          assert.deepStrictEqual(urls.slice(-2), ["http://localhost/cross2", "http://127.0.0.1/back"])
+        }).pipe(Effect.scoped)
+      ))
+  }
+})
+
 describe("CDP undecided pause recovery", () => {
   it.effect("publishes the worker route after integrity loss without another browser event", () =>
     withProtocolScheduler((drain) =>
