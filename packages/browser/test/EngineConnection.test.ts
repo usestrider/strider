@@ -327,6 +327,33 @@ describe("Raw engine connection fixture", () => {
         })))
     }
 
+    it.effect("rejects a cookie left by a conformance case that closed its shared page", () =>
+      Effect.scoped(Effect.gen(function*() {
+        const source = backend()
+        const fixture = yield* Fixture.make(source)
+        yield* fixture.prepare
+        const exit = yield* Effect.scoped(Effect.gen(function*() {
+          const world = yield* fixture.conformance
+          const opened = yield* world.newPage(false)
+          yield* world.adapter.setCookies(opened.context, [{
+            name: "left",
+            value: Redacted.make("1"),
+            domain: "example.com",
+            path: "/",
+            expires: Option.none(),
+            httpOnly: false,
+            secure: false,
+            sameSite: Option.none(),
+            partitionKey: Option.none(),
+            priority: Option.none()
+          }])
+          yield* world.adapter.closePage(opened.page, { runBeforeUnload: false })
+        })).pipe(Effect.exit)
+        assert.isTrue(Exit.isFailure(exit))
+        assert.include(String(Exit.isFailure(exit) ? exit.cause : ""), "a cookie left for example.com")
+        assert.strictEqual(source.disposals(), 1)
+      })))
+
     it.effect("closes what a conformance case opened, and keeps the connection for the next", () =>
       Effect.scoped(Effect.gen(function*() {
         const source = backend()
