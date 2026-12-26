@@ -75,7 +75,8 @@ export type LaunchError = Browser.BrowserError
 
 /**
  * A backend's `connect`. Only a launched browser's connection runs under its operation's deadline
- * (`byCommandDeadline`), so only it can time out.
+ * (`byCommandDeadline`), so only it can time out. The setup of the pages and workers the browser already has waits
+ * for `Protocol.CommandTimeout`, or until that deadline if it is later (`setupWait.ts`).
  */
 export interface Connect<Options> {
   (transport: Transport.Transport, options: Options & { readonly ownership: "attached" }): Effect.Effect<

@@ -178,9 +178,13 @@ export const connect = Effect.fnUntraced(
       Protocol.on(root),
       Effect.catch((error) => Launch.handshakeFailed(error))
     )
-    yield* (options.ownership === "launched" ? Launch.byCommandDeadline(enabling) : enabling)
+    const connecting = options.ownership === "launched"
+      ? Launch.byCommandDeadline(state.setupWait.connecting.pipe(Effect.andThen(enabling)))
+      : enabling
+    yield* connecting
     yield* root.drainObserved
     state.attachedAtConnect = false
+    state.setupWait.connected()
     connected = true
 
     const attached = {

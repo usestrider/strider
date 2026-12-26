@@ -45,10 +45,12 @@
  */
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
+import * as Option from "effect/Option"
 import * as BrowsingContext from "../../bidi-protocol/BrowsingContext.ts"
 import * as Script from "../../bidi-protocol/Script.ts"
 import type * as Adapter from "../adapter.ts"
 import * as Declarations from "../declarations.ts"
+import * as SetupWait from "../setupWait.ts"
 import { type NavigableEntry, placement, type State } from "./state.ts"
 import * as Windows from "./windows.ts"
 
@@ -618,6 +620,8 @@ const snapshot = (state: State, preloads: Preloads, context: string, held: Held)
   const done = Deferred.makeUnsafe<void>()
   held.adopted = done
   const session = state.root()
+  // A held context may be the page a `newPage` waits for, or one the launched browser had
+  const until = Option.orElse(state.setupWait.atLaunch(), () => state.setupWait.asked())
   state.buffer.later(
     Effect.gen(function*() {
       const tree = yield* session.sendSequenced(
@@ -791,6 +795,7 @@ const snapshot = (state: State, preloads: Preloads, context: string, held: Held)
           held.events = []
         })
       ),
+      SetupWait.waitingUntil(until),
       Effect.ensuring(Effect.sync(() => {
         if (held.adopted === done) held.adopted = undefined
         Deferred.doneUnsafe(done, Effect.void)

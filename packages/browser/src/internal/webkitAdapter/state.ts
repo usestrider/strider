@@ -33,6 +33,7 @@ import type * as ProtocolClient from "../protocolClient.ts"
 import type * as RequestSizes from "../requestSizes.ts"
 import type * as RequestTiming from "../requestTiming.ts"
 import * as Retired from "../retired.ts"
+import * as SetupWait from "../setupWait.ts"
 import type * as WebKitAutomation from "../webkitAutomation.ts"
 import * as WebKitWire from "../webkitWire.ts"
 
@@ -81,6 +82,11 @@ export interface PageEntry {
    * failure of it kept in `focusFailure`; operations on the page wait for it. The page's ending settles it too.
    */
   initialization?: Deferred.Deferred<void> | undefined
+  /**
+   * Until when its setup waits for replies, as `SetupWait` says: what makes the page ready, then the pairing and the
+   * setup that follows it. A target that arrives once the page is ready waits `Protocol.CommandTimeout` alone.
+   */
+  readonly setupUntil?: SetupWait.Until | undefined
   /**
    * Done once the setup that follows the page's pairing with its Automation handle (its declared viewport and
    * focus, and a watch for its dialogs) has run, failing with the page's end where it was cut short. Unset until
@@ -463,6 +469,8 @@ export interface State extends Kit.Ending {
   readonly automation: WebKitAutomation.Group | undefined
   /** Launched stock WebKit's pages being made, by context, so the page announced next in it is the one made. */
   readonly creating: Map<string, number>
+  /** Who waits for new pages, which their setup waits for. */
+  readonly setupWait: SetupWait.SetupWait
   /** Each page's Automation handle, once confirmed by a window mark, and the handles already paired. */
   readonly pageHandles: Map<PageEntry, Automation.BrowsingContextHandle>
   readonly pairedHandles: Set<string>
@@ -557,6 +565,7 @@ export const make = (options: {
     attachedAtConnect: true,
     automation: options.automation,
     creating: new Map(),
+    setupWait: SetupWait.make(),
     pageHandles: new Map(),
     pairedHandles: new Set(),
     pairing: options.pairing,

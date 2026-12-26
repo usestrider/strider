@@ -467,6 +467,7 @@ export const connect = Effect.fnUntraced(
       // The launch's proxy is the browser's, whose challenges the default context's pages answer
       defaultEntry.proxy = options.proxy
       state.launchProxy = options.proxy !== undefined
+      if (options.ownership === "launched") yield* state.setupWait.connecting
       state.contexts.set(state.defaultContext, defaultEntry)
       if (defaultEntry.browserContextId !== undefined) {
         state.contextsByCdp.set(defaultEntry.browserContextId, defaultEntry)
@@ -521,6 +522,7 @@ export const connect = Effect.fnUntraced(
         concurrency: "unbounded",
         discard: true
       })
+      state.setupWait.connected()
       return { info, version }
     })
     const connecting = options.launched === undefined

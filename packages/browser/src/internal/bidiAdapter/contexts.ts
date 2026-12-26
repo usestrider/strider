@@ -562,7 +562,9 @@ const openBlank = (state: State, page: BrowsingContext.BrowsingContext, restore:
     )
   })
 
-export const createPage = Effect.fnUntraced(function*(state: State, id: UserContext.Id) {
+export const createPage = (state: State, id: UserContext.Id) => state.setupWait.creating(id)(newPage(state, id))
+
+const newPage = Effect.fnUntraced(function*(state: State, id: UserContext.Id) {
   const context = yield* contextOf(state, id)
   // A window of its own, as Chromium's pages are (QUIRKS.md, Q70): a tab behind another renders about once a
   // second, too seldom to act on, and a window keeps rendering whichever page came last (Q71). An idle window,
