@@ -131,6 +131,8 @@ const makeHarness = Effect.fnUntraced(function*(options: {
   readonly popupFirst?: boolean | undefined
   /** Use a real protocol session for the requested window's focus command. */
   readonly focus?: Protocol.ProtocolSession | undefined
+  /** No window shows the page's mark, so the requested page stays unpaired. */
+  readonly unmarked?: boolean | undefined
   /** Automation returns a handle while the inspector has yet to report the page. */
   readonly holdProxy?: boolean | undefined
   /** An Automation method never answered, with `newPage`'s deadline 20 s. */
@@ -314,7 +316,7 @@ const makeHarness = Effect.fnUntraced(function*(options: {
           : command.method === "Automation.getBrowsingContexts"
           ? Effect.sync(() => ({ contexts: listed ? [{ handle: "h1" }] : [] }))
           : command.method === "Automation.evaluateJavaScriptFunction"
-          ? Effect.succeed({ result: "true" })
+          ? Effect.succeed({ result: options.unmarked ? "false" : "true" })
           : Effect.succeed({})
     }
   }
@@ -437,6 +439,16 @@ describe("A new stock WebKit page's setup", () => {
       const exit = yield* Deferred.await(h.created)
       assert(Exit.isSuccess(exit), String(Option.getOrUndefined(Exit.findErrorOption(exit))))
     }).pipe(Effect.scoped), 25_000)
+
+  it.live("fails as soon as the requested window is gone while its page is not yet paired", () =>
+    Effect.gen(function*() {
+      const h = yield* makeHarness({ launched: true, unmarked: true, deadline: "20 seconds" })
+      yield* h.browser.receive({ method: "Envelope.pageProxyDestroyed", params: { pageProxyId: "5" } })
+      const exit = yield* Deferred.await(h.created).pipe(BrowserClock.timeoutOn(BrowserClock.live, 1000))
+      assert(Option.isSome(exit), "newPage was still waiting 1 s after its window was gone")
+      const error = Exit.findErrorOption(exit.value)
+      assert(Option.isSome(error) && !Deadline.isTimeout(error.value), "newPage didn't fail for the gone window")
+    }).pipe(Effect.scoped))
 
   it.live("waits for slow focus setup of the requested window announced after a popup", () =>
     Effect.gen(function*() {
