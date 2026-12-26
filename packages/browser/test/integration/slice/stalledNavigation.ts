@@ -151,6 +151,36 @@ export const stalledNavigation = <E>(name: string, backend: Layer.Layer<Browser.
   describe(`${name} stalled navigation`, () => {
     layer(backend, { excludeTestServices: true, timeout })((it) => {
       it.effect(
+        "restores a page's viewport before the next finalizer while a separate page shows a dialog",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            if (!(yield* supports("emulation.viewport"))) return
+            const served = yield* stallingServer
+            const context = yield* Browser.newContext()
+            const closing = yield* Scope.fork(yield* Effect.scope)
+            const page = yield* context.newPage.pipe(Scope.provide(closing))
+            const other = yield* context.newPage
+            yield* page.goto(served.fixture("<p>first</p>"), { waitUntil: "load" })
+            yield* other.goto(served.fixture("<p>other</p>"), { waitUntil: "load" })
+            const width = page.evaluateInMainWorld(() => innerWidth)
+            const original = yield* width
+            const observed = yield* Deferred.make<number>()
+            yield* Scope.addFinalizer(closing, Deferred.complete(observed, width.pipe(Effect.orDie)))
+            yield* page.emulate({ viewport: { width: 512, height: 420 } }).pipe(Scope.provide(closing))
+            assert.strictEqual(yield* width, 512)
+            const asked = yield* Deferred.make<void>()
+            yield* Dialog.handle(other, () => Deferred.succeed(asked, undefined).pipe(Effect.andThen(Effect.never)))
+            yield* other.evaluateInMainWorld(() => {
+              setTimeout(() => alert("hi"), 0)
+            })
+            yield* Deferred.await(asked)
+            yield* Scope.close(closing, Exit.void)
+            assert.strictEqual(yield* Deferred.await(observed), original)
+          })),
+        timeout
+      )
+
+      it.effect(
         "returns when a canceled beforeinput writes the text and navigates to a server that never answers",
         (context) =>
           Effect.scoped(Effect.gen(function*() {
