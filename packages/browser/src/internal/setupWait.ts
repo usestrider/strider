@@ -11,7 +11,7 @@
  *   held in memory while its setup runs, so something has to end that.
  *
  * A page not known to be a popup may wait as long as a `newPage` in flight, as one opened with `noopener`, which may
- * name no opener, does.
+ * name no opener, does, and as any new page on stock WebKit, which names none, does.
  */
 import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"

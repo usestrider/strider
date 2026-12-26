@@ -283,7 +283,7 @@ const rollback = (state: State, id: UserContext.Id) =>
     state.buffer.start(state.buffer.run(() => state.buffer.emit({ _tag: "UserContextReleased", context: id })))
   }))
 
-/** Removes a page whose post-ready delivery wait failed, was interrupted, or was abandoned. */
+/** Removes a page whose creation's wait, for its setup or its delivery, failed, was interrupted, or was abandoned. */
 const rollbackPage = (state: State, id: L1Target.NavigableId) =>
   Operation.detached(Effect.gen(function*() {
     const at = yield* BrowserClock.after(rollbackMillis)

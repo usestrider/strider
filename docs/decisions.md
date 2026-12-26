@@ -334,13 +334,14 @@ reply even then is kept as unconfirmed and sent again by the next write, on CDP 
   removed, and ignoring every "not found", which would hide a record that went wrong some other way.
 
 The commands that set up a new page or worker are sent by the connection, since a browser announces a page before it
-answers the command that asked for it. Each waits for `Protocol.CommandTimeout`, or until whoever waits for the page
-stops if that is later (`src/internal/setupWait.ts`): the latest deadline of the `newPage` calls in flight in its
+answers the command that asked for it. Each waits at least until whoever waits for the page stops, and never less than
+`Protocol.CommandTimeout` (`src/internal/setupWait.ts`): the latest deadline of the `newPage` calls in flight in its
 context, or the launch's for a page or worker the launched browser already had. The wait runs a second past that
 deadline, so the operation ends with its own `Timeout` rather than with the page's end. A tab left unfinished is closed
 at `newPage`'s deadline on Chromium and stock WebKit, and on Firefox once its setup gives up. A popup, which no
 operation asked for, waits for `CommandTimeout` alone: its events are held in memory while its setup runs, so something
-has to end it. Rejected: giving setup the operation's deadline in place of `CommandTimeout`, which would give a first
+has to end it. But a page the browser doesn't identify as a popup may wait as long as a `newPage` in flight in its
+context, as any new page on stock WebKit may. Rejected: giving setup the operation's deadline in place of `CommandTimeout`, which would give a first
 tab less time after a short launch than it has otherwise.
 
 **Late resources are released.** When a caller stops waiting for a resource-producing protocol command, the
