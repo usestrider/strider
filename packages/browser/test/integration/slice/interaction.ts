@@ -3607,7 +3607,8 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             const moved = yield* state
             yield* page.keyboard.press("v", shortcut)
             const pasted = yield* state
-            // Control+z undoes nothing on stock WebKit, so it isn't checked there
+            // WebKitGTK's own key bindings have no undo, which it leaves to the application around it, so Control+z
+            // undoes nothing there, as when a person presses it
             const undone = name === "WebKit"
               ? {}
               : yield* page.keyboard.press("z", shortcut).pipe(

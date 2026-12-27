@@ -1226,6 +1226,8 @@ export interface State extends Kit.Ending {
    * headed or its platform is unmeasured.
    */
   popupWindowFrame: number | undefined
+  /** Whether the browser runs on macOS, by its own user agent, so its editing shortcuts need their commands. */
+  macOS: boolean
 }
 
 /** A connection's empty state, with the release that retiring a request needs (`responses.ts`). */
@@ -1322,7 +1324,8 @@ export const make = (options: {
     connectWorkers: [],
     setupWait: SetupWait.make(),
     launchProxy: false,
-    popupWindowFrame: undefined
+    popupWindowFrame: undefined,
+    macOS: false
   }
   return state
 }

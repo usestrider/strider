@@ -450,6 +450,8 @@ export const connect = Effect.fnUntraced(
         Effect.catch(failConnect)
       )
       state.popupWindowFrame = Declare.popupWindowFrameFor(version.userAgent)
+      // The browser's own system, which an attached one may not share with this process
+      state.macOS = version.userAgent.includes("Macintosh")
       const info = new Browser.Info({
         product: version.product,
         version: version.product.split("/")[1] ?? version.product,
