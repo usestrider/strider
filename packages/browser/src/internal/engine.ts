@@ -3122,12 +3122,38 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     return list === null ? [] : nodesOf(list)
   }
 
+  // The predefined counter styles, by what Chromium's word breaking reads their counters as ending in: a
+  // letter, or a mark, symbol, ideograph, kana, or syllable that ends a word. The others end in a digit.
+  const LETTER_COUNTER_STYLES: ReadonlySet<string> = new Set(
+    ("armenian upper-armenian lower-armenian georgian hebrew lower-roman upper-roman lower-alpha lower-latin " +
+      "upper-alpha upper-latin lower-greek hangul-consonant ethiopic-halehame ethiopic-halehame-am " +
+      "ethiopic-halehame-ti-er ethiopic-halehame-ti-et").split(" ")
+  )
+  const BREAKING_COUNTER_STYLES: ReadonlySet<string> = new Set(
+    ("disc circle square disclosure-open disclosure-closed hiragana hiragana-iroha katakana katakana-iroha " +
+      "hangul korean-hangul-formal korean-hanja-informal korean-hanja-formal japanese-informal japanese-formal " +
+      "simp-chinese-informal simp-chinese-formal trad-chinese-informal trad-chinese-formal cjk-ideographic " +
+      "cjk-decimal cjk-earthly-branch cjk-heavenly-stem ethiopic-numeric").split(" ")
+  )
+
+  /**
+   * A character that a word continues from, or doesn't, as it would from the counter a `counter()` or
+   * `counters()` renders, which its style decides without its value; `""` for the style `none`.
+   */
+  const counterEnd = (style: string): string => {
+    const name = style.toLowerCase()
+    if (name === "none") return ""
+    if (BREAKING_COUNTER_STYLES.has(name)) return "\ufffc"
+    return LETTER_COUNTER_STYLES.has(name) ? "a" : "0"
+  }
+
   /**
    * The text a computed CSS `content` value gives: its alternative text after `/` when there is one, otherwise its
    * strings and `attr()` values joined. Anything else, such as `url()` or `counter()`, gives `undefined`, and so
    * does any value on the element itself without alternative text. `part` asks for one part instead: the
-   * alternative text alone, `undefined` without one, or the visible content before the `/`, where a value
-   * that isn't a string, such as an image, reads as an object replacement character (U+FFFC).
+   * alternative text alone, `undefined` without one, or the visible content before the `/`. There, a `counter()`
+   * or `counters()` reads as `counterEnd` of its style, `no-open-quote` and `no-close-quote` as nothing, and any
+   * other value that isn't a string, such as an image, as an object replacement character (U+FFFC).
    */
   const parseCssContent = (
     element: Element,
@@ -3135,6 +3161,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     pseudo: boolean,
     part?: "alternative" | "visible"
   ): string | undefined => {
+    // The value of an `other` token is what the visible content reads it as
     type Token = { readonly kind: "string" | "attr" | "slash" | "other"; readonly value: string }
     const tokens: Array<Token> = []
     // Skips a quoted string from its opening quote, returning its value and the index after it.
@@ -3179,17 +3206,35 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
           continue
         }
         // Another value, such as url(…) or counter(…): up to the next space or slash outside parentheses
+        const start = i
+        // Where its arguments start: after the opening parenthesis and each comma outside a string
+        const args: Array<number> = []
         let depth = 0
         while (i < value.length && (depth > 0 || !/[\s/]/.test(value[i]!))) {
+          // An escaped character, as in a counter's name, delimits nothing
+          if (value[i] === "\\") {
+            i += 2
+            continue
+          }
           if (value[i] === "\"" || value[i] === "'") {
             i = string(i)[1]
             continue
           }
-          if (value[i] === "(") depth++
-          else if (value[i] === ")") depth--
+          if (value[i] === "(") {
+            if (depth++ === 0) args.push(i + 1)
+          } else if (value[i] === ")") depth--
+          else if (value[i] === "," && depth === 1) args.push(i + 1)
           i++
         }
-        tokens.push({ kind: "other", value: "" })
+        const other = value.slice(start, i)
+        const counter = /^(counters?)\(/i.exec(other)
+        let read = /^no-(open|close)-quote$/i.test(other) ? "" : "\ufffc"
+        if (counter !== null) {
+          // The style follows the counter's name, and for `counters()` the separator; left out, it is decimal
+          const from = args[counter[1]!.length === "counter".length ? 1 : 2]
+          read = counterEnd(from === undefined ? "decimal" : value.slice(from, i - 1).trim())
+        }
+        tokens.push({ kind: "other", value: read })
       }
     }
     const slash = tokens.findIndex((token) => token.kind === "slash")
@@ -3199,7 +3244,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     for (const token of parts) {
       if (token.kind === "string") out += token.value
       else if (token.kind === "attr") out += dom.getAttribute(element, token.value) ?? ""
-      else if (part === "visible" && token.kind === "other") out += "\ufffc"
+      else if (part === "visible" && token.kind === "other") out += token.value
       else return undefined
     }
     return out
@@ -3452,8 +3497,9 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   const readThrough = (kind: BoxKind): boolean => kind === "inline" || kind === "contents" || kind === "outOfFlow"
 
   /**
-   * The visible string a pseudo-element generates, before any alternative text, or `""` when it generates none. An
-   * image or another value that isn't a string reads as an object replacement character, as an `<img>` reads.
+   * The visible string a pseudo-element generates, before any alternative text, or `""` when it generates none. A
+   * counter reads as a character that stands for how its style ends, and an image or another value that isn't a
+   * string as an object replacement character, as an `<img>` reads (`parseCssContent`).
    */
   const generatedString = (
     element: Element,
