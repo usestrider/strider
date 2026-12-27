@@ -5339,13 +5339,13 @@ i::before {
             const name = (node: Engine.SnapNode) =>
               node.name._tag === "None" ? "" : node.name.value
             assert.deepStrictEqual(options.map(name), ["Sale", "Discount", "Sale"])
-            const children = options.map((node) =>
-              node.children.map(name).join(" ")
+            // Firefox draws a label as the option's `::before`, so an author's takes its place
+            assert.deepStrictEqual(
+              options.map((node) =>
+                node.children.map(name)
+              ),
+              [[backend.name.startsWith("Firefox") ? "Extra" : "Extra Sale"], ["Sale"], ["Sale", "Info"]]
             )
-            assert.include(children[0]!, "Extra")
-            assert.include(children[1]!, "Sale")
-            assert.include(children[2]!, "Info")
-            assert.notInclude(children.join(" "), "foo")
           }), timeout)
 
         it.effect("an option is named by its label attribute or its text as written, not by what it renders", () =>
@@ -5370,6 +5370,8 @@ i::before {
 <option data-t class="b">hELLO</option>
 <option data-t class="b" title="hint"></option>
 <option data-t title="hint" data-s="<img alt=photo>"></option>
+<option data-t data-s="<img alt=photo>"></option>
+<option data-t title="hint">   </option>
 <option data-t label="lAb"></option>
 <option data-t data-s="aB<span aria-hidden=true>cD</span>e"></option>
 <option data-t data-s="aB<span style='display:none'>cD</span>e"></option>
@@ -5381,6 +5383,8 @@ i::before {
 <select size="2"><option id="upper" class="u">hELLO</option><option id="labelled" label="lAb">hELLO</option></select>
 <button data-t aria-labelledby="upper"></button>
 <button data-t aria-labelledby="labelled"></button>
+<select size="2"><option id="imaged" data-s="<img alt=photo>"></option></select>
+<button data-t aria-labelledby="imaged"></button>
 <select size="2" id="chosen"><option class="u" selected>hELLO</option></select>
 <select size="2" id="spaced"><option selected> a&nbsp;&nbsp;b </option></select>
 <button data-t aria-labelledby="chosen"></button>
@@ -5407,6 +5411,8 @@ for (const option of document.querySelectorAll("[data-s]")) {
               "hELLO",
               "hint",
               "hint",
+              "",
+              "hint",
               "lAb",
               "aBcDe",
               "aBcDe",
@@ -5416,6 +5422,7 @@ for (const option of document.querySelectorAll("[data-s]")) {
               "lAb",
               "hELLO",
               "lAb",
+              "",
               "hELLO",
               "a  b",
               "HELLO"
