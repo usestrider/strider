@@ -12398,7 +12398,31 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         timeout
       )
 
-      // Stock WebKit's pages in one context share the wheel total, but each page can send input independently.
+      it.effect(
+        "releases a page's held button at that page's pointer after another page moves",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<script>window.events = [];addEventListener('mouseup', event => ` +
+              `events.push('mouseup ' + event.clientX + ',' + event.clientY))</script>`
+            )
+            const first = yield* newPage
+            yield* first.goto(url, { waitUntil: "load" })
+            const second = yield* newPage
+            yield* second.goto(url, { waitUntil: "load" })
+            yield* first.mouse.move({ x: 100, y: 100 })
+            yield* Effect.scoped(Effect.gen(function*() {
+              yield* first.mouse.hold("left")
+              yield* second.mouse.move({ x: 300, y: 250 })
+            }))
+            yield* Effect.scoped(second.mouse.hold("left"))
+            assert.deepStrictEqual(yield* inputEvents(first), ["mouseup 100,100"])
+            assert.deepStrictEqual(yield* inputEvents(second), ["mouseup 300,250"])
+          })),
+        timeout
+      )
+
+      // Stock WebKit's pages in one context are one browser process's, but each page's wheel is its own.
       if (name === "WebKit") {
         it.effect(
           "keeps another page's wheel distances when a concurrent wheel is refused outside the viewport",
