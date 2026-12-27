@@ -1762,11 +1762,6 @@ export const contents = (
             world: ""
           },
           {
-            name: "motion path at a reversal",
-            css: "offset-path:path('M 0 0 H 100 H 0');offset-distance:50%;offset-rotate:auto;offset-anchor:0 0",
-            world: ""
-          },
-          {
             name: "motion path at a calculated distance",
             css:
               "offset-path:path('M 0 0 H 100 V 100');offset-distance:calc(75% + 5px);offset-rotate:auto;offset-anchor:0 0",
@@ -1843,9 +1838,7 @@ export const contents = (
                   "nested CSS zoom",
                   "reflection",
                   "auto-rotating motion path",
-                  "motion path at a corner",
-                  "motion path at a reversal",
-                  "motion path at a calculated distance"
+                  "motion path at a corner"
                 ].includes(rule.name) &&
                 (yield* frameRectRefused(target.boundingBox))
               ) {

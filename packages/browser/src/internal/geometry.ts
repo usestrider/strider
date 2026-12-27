@@ -296,7 +296,7 @@ export const dom = function(
     finish({
       ...data,
       hint:
-        "This browser cannot compose a frame rect through perspective, preserved 3D depth, or a motion path that turns the frame; native frame point conversion is unavailable"
+        "This browser cannot compose a frame rect through perspective, preserved 3D depth, or a motion path whose turn it can't read: an automatic angle on a shape other than `path()`, at a corner, or at a distance that isn't a length, a percentage, or `calc()` of one of each; native frame point conversion is unavailable"
     })
   const near = (n: number) => Math.abs(n) < 1e-9
   // The linear part, mapping (x, y) to (a x + c y, b x + d y)
@@ -338,12 +338,30 @@ export const dom = function(
         const path = document.createElementNS("http://www.w3.org/2000/svg", "path")
         path.setAttribute("d", d)
         const length = path.getTotalLength()
-        const along = number(s.offsetDistance) * (s.offsetDistance.endsWith("%") ? length / 100 : 1)
-        const at = /z\s*$/i.test(d) ? ((along % length) + length) % length : Math.min(Math.max(along, 0), length)
-        const from = path.getPointAtLength(Math.max(at - .01, 0))
-        const to = path.getPointAtLength(Math.min(at + .01, length))
-        angle += Math.atan2(to.y - from.y, to.x - from.x) * 180 / Math.PI +
-          (s.offsetRotate.includes("reverse") ? 180 : 0)
+        // The distance's computed value: a length, a percentage of the path's, or `calc()` of one of each
+        const distance = /^(?:calc\()?(-?[\d.e+-]+)(px|%)(?: ([+-]) (-?[\d.e+-]+)(px|%)\))?$/.exec(s.offsetDistance)
+        if (distance === null || distance[2] === distance[5]) return refused()
+        const measured = (value: string, unit: string) => Number(value) * (unit === "%" ? length / 100 : 1)
+        const along = measured(distance[1]!, distance[2]!) + (distance[3] === undefined
+          ? 0
+          : measured(distance[4]!, distance[5]!) * (distance[3] === "-" ? -1 : 1))
+        const closed = /z\s*$/i.test(d)
+        const wrap = (l: number) => ((l % length) + length) % length
+        const clamp = (l: number) => Math.min(Math.max(l, 0), length)
+        const at = closed ? wrap(along) : clamp(along)
+        const point = (l: number) => path.getPointAtLength(closed ? wrap(l) : clamp(l))
+        // The path's direction on each side of the distance, none past an open path's end
+        const [before, after] = ([[at - .01, at], [at, at + .01]] as const).map(([start, end]) => {
+          const from = point(start)
+          const to = point(end)
+          const x = to.x - from.x, y = to.y - from.y
+          return x === 0 && y === 0 ? undefined : Math.atan2(y, x) * 180 / Math.PI
+        })
+        // A curve turns far less than a degree over so short a length, so sides that differ by more meet at a corner,
+        // where the path has no direction
+        const turn = before === undefined || after === undefined ? 0 : ((after - before + 540) % 360) - 180
+        if (Math.abs(turn) > 1) return refused()
+        angle += (before ?? after ?? 0) + turn / 2 + (s.offsetRotate.includes("reverse") ? 180 : 0)
       }
       own.rotateSelf(angle)
     }
