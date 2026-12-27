@@ -1187,7 +1187,9 @@ export const dispatchInput = Effect.fnUntraced(
               // Chromium places a key on the keypad by `isKeypad`, and reads `location` only for the left and right
               ...(keyLocation(event.code) === 3 ? { isKeypad: true } : { location: keyLocation(event.code) }),
               ...(text === undefined ? {} : { text: Redacted.make(text), unmodifiedText: Redacted.make(text) }),
-              ...(code === undefined ? {} : { windowsVirtualKeyCode: code, nativeVirtualKeyCode: code })
+              // No `nativeVirtualKeyCode`: without it, Chromium keeps the key in the page. With it, a key may run the
+              // browser's shortcuts, such as `Control+T`, and on macOS an unhandled `Delete` can open `chrome://help`.
+              ...(code === undefined ? {} : { windowsVirtualKeyCode: code })
             }),
             page.target.session,
             last
