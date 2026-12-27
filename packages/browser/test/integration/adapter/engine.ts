@@ -4133,12 +4133,13 @@ export const engine = (backend: Backend) =>
               ["button", null, []],
               ["button", "Before Inline After", []],
               ["button", "Before Contents After", []],
-              ["combobox", null, [["option", null, []]]]
+              // An option's name is its text whatever renders, as Chromium names it
+              ["combobox", null, [["option", "Option", []]]]
             ]
             assert.deepStrictEqual(
               { namedOption, hiddenOption, hiddenButton, snapshots },
               {
-                namedOption: 0,
+                namedOption: 1,
                 hiddenOption: 1,
                 hiddenButton: 1,
                 snapshots: [children, [["Inferred", null, []], ...children]]

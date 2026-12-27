@@ -3081,6 +3081,15 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     return out
   }
 
+  /**
+   * A native option's label, as Chromium names it: its `label` attribute unless that's empty, else its text as
+   * written, without its CSS, images or the names of the elements in it.
+   */
+  const optionLabel = (option: Element): string => {
+    const label = dom.getAttribute(option, "label") ?? ""
+    return label !== "" ? label : flatString(textOfNode(option))
+  }
+
   /** What an embedded control contributes to another element's name (accname 2E). */
   const embeddedValue = (element: Element, role: string | null, context: NameContext): string => {
     if (isHTML(element, "input") && element.type === "password") return ""
@@ -3094,10 +3103,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         // A native select gives its chosen options' labels, or its first option's: its own, not a name of theirs
         let chosen = elementsOf(dom.selectedOptions(element))
         if (chosen.length === 0) chosen = elementsOf(dom.options(element)).slice(0, 1)
-        return chosen.map((option) => {
-          const label = dom.getAttribute(option, "label") ?? ""
-          return label !== "" ? label : textOf(option)
-        }).join(" ")
+        return chosen.map(optionLabel).join(" ")
       }
       const listbox = role === "combobox"
         ? ownedDescendants(element).find((each) => roleOf(each) === "listbox")
@@ -4306,7 +4312,8 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   /**
    * The host language's name from a source other than `label` elements, as Chromium computes it: the text of the
    * first one that gives it, else `null`, which leaves the computation to go on to content and the title. A
-   * button-like or image input's value attribute ends it there when it isn't empty, even when it's only whitespace.
+   * button-like or image input's value attribute, and an option's label attribute, ends it there when it isn't
+   * empty, even when it's only whitespace.
    */
   const nativeName = (element: Element, context: NameContext): string | null => {
     const given = (text: string): string | null => text.trim() === "" ? null : text
@@ -4330,6 +4337,16 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       const alt = dom.getAttribute(element, "alt") ?? ""
       if (alt.trim() !== "" && inField(element)) context.contribution.fieldContent = true
       return given(alt)
+    }
+    if (isHTML(element, "option")) {
+      const name = optionLabel(element)
+      if (name === "") return null
+      if (name.trim() !== "" && inField(element)) context.contribution.fieldContent = true
+      // Its text is still its content to a snapshot, which says so of a field's
+      if (provenance && context.embedded === "self" && !dom.getAttribute(element, "label")) {
+        namesFromContent.add(element)
+      }
+      return name
     }
     const first = (selector: string) => elementsOf(dom.children(element)).find((child) => dom.matches(child, selector))
     if (isHTML(element, "fieldset")) {
@@ -9230,11 +9247,16 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       }
     // Only a role that takes a level has one, so an h2 with role="tab" has none
     const level_ = role._tag === "Aria" && LEVEL_ROLES.has(role.role) ? levelOf(element) : 0
-    let children = frame ? [] : childrenWithin(element, level, walk)
-    // Text that only repeats the node's name isn't a node of its own. A name from content spaces its parts
-    // differently from text, so white space doesn't count between those two.
+    // An option with a label shows that in place of its content
+    const relabelled = isHTML(element, "option") && !!dom.getAttribute(element, "label")
+    let children = frame || relabelled ? [] : childrenWithin(element, level, walk)
+    // Text that only repeats the node's name isn't a node of its own. A name from content, or from an option's
+    // text, spaces its parts differently from text, so white space doesn't count between those two.
     const unspaced = (text: string): string => text.replace(/\s+/g, "")
-    const compared = nameSources.get(element) === "content" ? unspaced : (text: string): string => text
+    const source = nameSources.get(element)
+    const compared = source === "content" || (source === "native" && isHTML(element, "option"))
+      ? unspaced
+      : (text: string): string => text
     if (
       name._tag !== "None" && children.length === 1 && children[0]!.role._tag === "Aria" &&
       children[0]!.role.role === "text" && children[0]!.name._tag !== "None" &&
