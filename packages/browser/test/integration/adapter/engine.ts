@@ -5412,6 +5412,7 @@ for (const option of document.querySelectorAll("[data-s]")) {
 <option style="text-transform:uppercase">hELLO</option>
 <option label="lAb">tXt</option>
 <option data-s="aB<br>cD"></option>
+<option contenteditable="true">eDited</option>
 </select>
 <script>
 for (const option of document.querySelectorAll("[data-s]")) {
@@ -5432,9 +5433,11 @@ for (const option of document.querySelectorAll("[data-s]")) {
             assert.deepStrictEqual(
               answer.root.children[0]!.children.map((node) => [node.name, node.children]),
               [
-                [{ _tag: "Accessible", value: "hELLO", from: "text", fieldContent: true }, []],
+                [{ _tag: "Accessible", value: "hELLO", fieldContent: true }, []],
                 [{ _tag: "Accessible", value: "lAb", fieldContent: true }, []],
-                [{ _tag: "Accessible", value: "aBcD", from: "text", fieldContent: true }, []]
+                [{ _tag: "Accessible", value: "aBcD", fieldContent: true }, []],
+                // Only an editable node says its name is its text
+                [{ _tag: "Accessible", value: "eDited", from: "text", fieldContent: true }, []]
               ]
             )
           }), timeout)
