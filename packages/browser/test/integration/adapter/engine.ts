@@ -5332,7 +5332,10 @@ i::before {
 <option label="Sale" aria-label="Discount">foo</option>
 <option label="Sale" aria-owns="info">foo</option>
 </select><span id="info" role="note" aria-label="Info">Info</span>
-<div role="listbox"><option label="Sale" aria-label="Discount">foo</option></div>
+<div role="listbox">
+<option label="Sale" aria-label="Discount">foo</option>
+<option label="AB 12">AB12</option>
+</div>
 <select multiple><optgroup label="Group"><option label="Sale" aria-label="Discount">foo</option></optgroup></select>`
             )
             const snapshot = yield* send({ op: "snapshot", steps: null, interactivity: false, depth: null })
@@ -5351,6 +5354,10 @@ i::before {
             // Outside a select, stock WebKit displays the option's child text.
             const standalone = snapshot.root.children[1]!.children[0]!
             assert.deepStrictEqual(standalone.children.map(name), [backend.name.startsWith("WebKit") ? "foo" : "Sale"])
+            // A label attribute and visible text can differ only in where the spaces go.
+            const code = snapshot.root.children[1]!.children[1]!
+            assert.strictEqual(name(code), "AB 12")
+            assert.deepStrictEqual(code.children.map(name), backend.name.startsWith("WebKit") ? ["AB12"] : [])
             // An option in an option group is inside the select, which shows its label everywhere
             // Firefox also lists the group's label, which it draws as text
             const grouped = snapshot.root.children[2]!.children[0]!.children.find((node) =>
