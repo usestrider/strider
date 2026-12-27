@@ -1838,7 +1838,7 @@ export const contents = (
                   "nested CSS zoom",
                   "reflection",
                   "auto-rotating motion path",
-                  "motion path at a corner"
+                  "motion path at a calculated distance"
                 ].includes(rule.name) &&
                 (yield* frameRectRefused(target.boundingBox))
               ) {
