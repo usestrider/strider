@@ -4524,7 +4524,8 @@ export function engine(
     }
     // 2B: aria-labelledby, not followed twice
     if (!context.labelledBy) {
-      const parts = referencedElements(element, "aria-labelledby").map((target) =>
+      const targets = referencedElements(element, "aria-labelledby")
+      const parts = targets.map((target) =>
         nameOfElement(target, {
           ...context,
           labelledBy: true,
@@ -4534,7 +4535,8 @@ export function engine(
         })
       )
       const joined = parts.join(" ")
-      if (joined.trim() !== "") {
+      // A non-breaking space that is an option group's name is a name, so nothing else is taken in its place
+      if (joined.trim() !== "" || (targets.some((target) => isHTML(target, "optgroup")) && !blankGroupLabel(joined))) {
         nameSource(context, element, "label")
         return joined
       }
@@ -4659,15 +4661,18 @@ export function engine(
     return name.trim() === "" ? null : name
   }
 
+  /** A native option or option group is named as any other element whatever its role, as Chromium names it. */
+  const namedWhateverRole = (element: Element): boolean => isHTML(element, "option") || isHTML(element, "optgroup")
+
+  /** Whether an option group's label or legend says nothing: a non-breaking space is text, as Chromium reads it. */
+  const blankGroupLabel = (text: string): boolean => /^[^\S\u00a0]*$/.test(text)
+
   /**
    * The host language's name from a source other than `label` elements, as Chromium computes it: the text of the
    * first one that gives it, else `null`, which leaves the computation to go on to content and the title. A
    * button-like or image input's value attribute, and an option's label attribute, ends it there when it isn't
    * empty, even when it's only whitespace.
    */
-  /** A native option or option group is named as any other element whatever its role, as Chromium names it. */
-  const namedWhateverRole = (element: Element): boolean => isHTML(element, "option") || isHTML(element, "optgroup")
-
   const nativeName = (element: Element, context: NameContext): string | null => {
     const given = (text: string): string | null => text.trim() === "" ? null : text
     const image = isHTML(element, "input") && element.type === "image"
@@ -4705,16 +4710,18 @@ export function engine(
     }
     const first = (selector: string) => elementsOf(dom.children(element)).find((child) => dom.matches(child, selector))
     if (isHTML(element, "optgroup")) {
-      const label = flatString(dom.getAttribute(element, "label") ?? "")
-      if (label !== "") {
+      // Returned as written: the whole name is flattened at the end, which keeps the non-breaking spaces inside it
+      const label = dom.getAttribute(element, "label") ?? ""
+      if (!blankGroupLabel(label)) {
         if (inField(element)) context.contribution.fieldContent = true
         return label
       }
       // Without a label, Chromium takes the text of a `legend` child, as written
       const legend = first("legend")
       if (legend === undefined) return null
-      const name = given(flatString(textOfNode(legend)))
-      if (name !== null && textContainsField(legend)) context.contribution.fieldContent = true
+      const name = textOfNode(legend)
+      if (blankGroupLabel(name)) return null
+      if (textContainsField(legend)) context.contribution.fieldContent = true
       return name
     }
     if (isHTML(element, "fieldset")) {
@@ -9357,14 +9364,20 @@ export function engine(
       contents(node, shown)
       reader.text?.(separator, node)
     }
-    const contents = (parent: Node, shown = true): void => {
+    // `named` says the parent's `label` attribute names its node, so the label isn't text within it
+    const contents = (parent: Node, shown = true, named = false): void => {
       if (!(isElement(parent))) {
         for (const child of renderedChildNodes(parent)) visit(child, shown)
         return
       }
       if (!skipsContent(parent)) {
         if (shown) {
-          reader.text?.(cssContent(parent, "::before") ?? "", parent)
+          const before = cssContent(parent, "::before") ?? ""
+          // Firefox draws an option group's label as its `::before`, after a zero-width space. An author's own says
+          // something else.
+          const drawnLabel = named && optionLabelIsBefore &&
+            flatString(before) === flatString(dom.getAttribute(parent, "label") ?? "")
+          reader.text?.(drawnLabel ? "" : before, parent)
           reader.text?.(generatedObjectChildren(parent), parent)
         }
         // A native option with a label shows that in place of its child nodes, and an option group shows its label
@@ -9374,7 +9387,11 @@ export function engine(
         const label = (option || isHTML(parent, "optgroup")) && (!webkit || selectOf(parent) !== null)
           ? dom.getAttribute(parent, "label") ?? ""
           : ""
-        if (label !== "" && shown && !optionLabelIsBefore) {
+        // An option group's label isn't listed where it names the group's node, or where Chromium doesn't draw it:
+        // beside a `legend` child
+        const unlisted = !option && (named ||
+          (!webkit && elementsOf(dom.children(parent)).some((child) => isHTML(child, "legend"))))
+        if (label !== "" && shown && !optionLabelIsBefore && !unlisted) {
           reader.text?.(option ? label : ` ${label} `, parent)
         }
         if (label === "" || !option) { for (const child of renderedChildNodes(parent)) visit(child, shown) }
@@ -9434,7 +9451,7 @@ export function engine(
   }
 
   /** The nodes under `parent`: text runs merged, elements without a role giving theirs to the parent. */
-  const childrenOf = (parent: Node, level: number, walk: Walk): Array<SnapNode> => {
+  const childrenOf = (parent: Node, level: number, walk: Walk, named = false): Array<SnapNode> => {
     const out: Array<SnapNode> = []
     let pending = ""
     const flush = () => {
@@ -9460,7 +9477,7 @@ export function engine(
         return true
       },
       owns: (owner) => walk.owns.get(owner) ?? []
-    }).contents(parent)
+    }).contents(parent, true, named)
     flush()
     return out
   }
@@ -9572,9 +9589,9 @@ export function engine(
    * The nodes under a node at `level`. At the depth limit they are dropped, unless they are a single text run, which
    * reads as the node's own text; past it they aren't walked.
    */
-  const childrenWithin = (parent: Node, level: number, walk: Walk): Array<SnapNode> => {
+  const childrenWithin = (parent: Node, level: number, walk: Walk, named = false): Array<SnapNode> => {
     if (walk.boxless || (walk.depth !== null && level > walk.depth)) return []
-    const children = childrenOf(parent, level + 1, walk)
+    const children = childrenOf(parent, level + 1, walk, named)
     if (walk.depth === null || level < walk.depth) return children
     return children.length === 1 && children[0]!.role._tag === "Aria" && children[0]!.role.role === "text"
       ? children
@@ -9630,24 +9647,23 @@ export function engine(
       }
     // Only a role that takes a level has one, so an h2 with role="tab" has none
     const level_ = role._tag === "Aria" && LEVEL_ROLES.has(role.role) ? levelOf(element) : 0
-    let children = frame ? [] : childrenWithin(element, level, walk)
+    const source = nameSources.get(element)
+    const labelNamed = source === "native" && isHTML(element, "optgroup") &&
+      !blankGroupLabel(dom.getAttribute(element, "label") ?? "")
+    let children = frame ? [] : childrenWithin(element, level, walk, labelNamed)
     // Text that only repeats the node's name isn't a node of its own. A name from content, or from an option's
     // text, spaces its parts differently from text, so white space doesn't count between those two. A `label`
     // attribute is taken as written, so its white space does.
     const unspaced = (text: string): string => text.replace(/\s+/g, "")
-    const source = nameSources.get(element)
     const compared =
       source === "content" || (source === "native" && isHTML(element, "option") && !dom.getAttribute(element, "label"))
         ? unspaced
         : (text: string): string => text
-    const repeatsName = (child: SnapNode | undefined): boolean =>
-      name._tag !== "None" && child?.role._tag === "Aria" && child.role.role === "text" && child.name._tag !== "None" &&
-      compared(child.name.value) === compared(collapse(name.value))
-    // An option group's label comes before its options, so it's dropped from among them
-    const labelNamed = source === "native" && isHTML(element, "optgroup") &&
-      flatString(dom.getAttribute(element, "label") ?? "") !== ""
-    if (labelNamed && repeatsName(children[0])) children = children.slice(1)
-    else if (children.length === 1 && repeatsName(children[0])) children = []
+    if (
+      name._tag !== "None" && children.length === 1 && children[0]!.role._tag === "Aria" &&
+      children[0]!.role.role === "text" && children[0]!.name._tag !== "None" &&
+      compared(children[0]!.name.value) === compared(collapse(name.value))
+    ) children = []
     return {
       ref: refFor(element),
       role,

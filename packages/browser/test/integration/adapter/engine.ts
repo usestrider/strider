@@ -5643,6 +5643,7 @@ for (const option of document.querySelectorAll("[data-s]")) {
 <optgroup data-t role="treeitem" label="gRp"><option>o</option></optgroup>
 </select>
 <span id="ref">rEf</span>
+<span id="end">rEf</span>
 <select size="2">
 <optgroup data-t class="u" data-legend="lEg"><option>o</option></optgroup>
 <optgroup data-t data-legend="lEg" data-class="n"><option>o</option></optgroup>
@@ -5684,8 +5685,8 @@ for (const option of document.querySelectorAll("[data-s]")) {
 <optgroup data-t label="&nbsp;" data-legend="lEg"><option>o</option></optgroup>
 </select>
 <button data-t aria-labelledby="ref indented"></button>
-<button data-t aria-labelledby="ref trailing ref"></button>
-<button data-t aria-labelledby="ref hollow ref"></button>
+<button data-t aria-labelledby="ref trailing end"></button>
+<button data-t aria-labelledby="ref hollow end"></button>
 <button data-t id="holds">x</button>
 <script>
 // Built here, since a parser may drop these elements
@@ -5812,8 +5813,8 @@ legend("edited", "aB <span contenteditable>secret</span>")
             assert.deepStrictEqual(select!.children.map(outline), [
               ["group", "Fruit", [option("Apple")]],
               ["group", "Vegetables", [text("Veg"), option("Leek")]],
-              // Firefox draws a label as the group's `::before`, so an author's takes its place
-              ["group", "Pre", [text(backend.name.startsWith("Firefox") ? "Extra" : "Extra Pre"), option("Pea")]],
+              // The label names the group, so only the author's `::before` is its text
+              ["group", "Pre", [text("Extra"), option("Pea")]],
               text("Flat"),
               option("Nut")
             ])
