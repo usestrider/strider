@@ -119,7 +119,8 @@ const source = (kind: "Mouse" | "Keyboard" | "Wheel") =>
 /**
  * Input as Automation simulates it: each event a step of the input sources' states, trusted. A session's wheel
  * scrolls by the difference between its states, which outlive a sequence: each process's wheel state so far
- * (QUIRKS.md, Q223).
+ * (QUIRKS.md, Q223). A refused step isn't kept, so where it's known which events ran, the wheels after them are
+ * taken back out of that total.
  */
 export const dispatchInputLaunched = Effect.fnUntraced(
   function*(state: State, id: L1Target.NavigableId, events: ReadonlyArray<Adapter.InputEvent>) {
@@ -243,6 +244,12 @@ export const dispatchInputLaunched = Effect.fnUntraced(
         }),
         Effect.ensuring(Effect.sync(() => {
           for (const event of events.slice(0, ran)) countModifier(held, event)
+          // Subtracted, as the process's other pages add to the same total
+          for (const event of events.slice(ran)) {
+            if (event._tag !== "Wheel") continue
+            wheel.width -= Math.round(event.deltaX)
+            wheel.height -= Math.round(event.deltaY)
+          }
         })),
         // The sequence names only the page's window, so a window Automation no longer has is the page gone, as when
         // a press whose handler closes the page leaves its release. The page's own end may not have been seen yet
