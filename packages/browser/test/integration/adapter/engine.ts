@@ -5617,6 +5617,7 @@ cart.querySelector("x-badge").attachShadow({ mode: "open" }).innerHTML = '<butto
 #counters::after { content: counters(n, ", ", hiragana) }
 #escaped-counter::before { content: counter(n\\,m, hiragana) }
 #quote::after { content: "x" no-open-quote }
+#escaped-alt::after { content: counter(n\\"m) / "item" }
 #none::after { content: "x"; content: "x" counter(n, none) }
 </style>
 <button data-t class="c">one<span style="display:contents"><span style="display:block">two</span></span>three</button>
@@ -5644,6 +5645,7 @@ cart.querySelector("x-badge").attachShadow({ mode: "open" }).innerHTML = '<butto
 <button data-t class="c" style="counter-reset:n\\,m 2" aria-labelledby="after-escaped"><span id="escaped-counter"></span><span id="after-escaped">three</span></button>
 <button data-t class="c" style="counter-reset:n 2" aria-labelledby="after-quote"><span id="quote"></span><span id="after-quote">three</span></button>
 <button data-t class="c" style="counter-reset:n 2" aria-labelledby="after-none"><span id="none"></span><span id="after-none">three</span></button>
+<button data-t id="escaped-alt"></button>
 <button data-t class="c" aria-labelledby="end">one<span id="image"></span><span id="end">three</span></button>
 <button data-t><span id="host"></span></button>
 <script>
@@ -5678,6 +5680,7 @@ document.getElementById("host").attachShadow({ mode: "open" }).innerHTML =
               "Three",
               "three",
               "three",
+              "item",
               "Three",
               "ABC",
               "İ"
