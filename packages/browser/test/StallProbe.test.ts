@@ -11,7 +11,7 @@ import { pingId, selectProcesses, settings, shorten, watch } from "./integration
 import type { Capture } from "./integration/stallProbe.ts"
 
 // Exercise the command output limits before the probe picks the processes to sample.
-const host = vi.hoisted(() => ({ ps: "" }))
+const host = vi.hoisted(() => ({ ps: "", hung: false }))
 vi.mock("node:child_process", async (original) => ({
   ...await original<typeof ChildProcess>(),
   execFile: (
@@ -20,6 +20,7 @@ vi.mock("node:child_process", async (original) => ({
     _options: unknown,
     done: (error: Error | null, stdout: string, stderr: string) => void
   ) => {
+    if (host.hung && file === "/usr/bin/sudo") return { unref() {} }
     const error = file === "/usr/bin/sudo" ? new Error("sudo: a password is required") : null
     queueMicrotask(() => done(error, file === "/bin/ps" ? host.ps : "", ""))
     return {}
@@ -29,6 +30,7 @@ vi.mock("node:child_process", async (original) => ({
 const saved = { ...settings }
 const directories: Array<string> = []
 afterEach(() => {
+  host.hung = false
   vi.useRealTimers()
   Object.assign(settings, { ...saved, run: saved.run, onCapture: saved.onCapture })
   for (const directory of directories.splice(0)) fs.rmSync(directory, { recursive: true, force: true })
@@ -110,6 +112,25 @@ describe("stall probe", () => {
     assert.isFalse(capture.spindump.ok)
     assert.isDefined(capture.artifact, capture.artifactError)
     assert.deepStrictEqual(capture.samples.map(({ pid }) => pid), [100, 104, 101, 103, 105])
+  })
+
+  it("delivers the shell child’s capture within its observation window when spindump hangs", async () => {
+    const { captures, watched } = fake()
+    settings.run = undefined
+    settings.thresholdMs = 500
+    settings.pingMs = 500
+    host.hung = true
+    host.ps = table
+    watched.sent(command(1, "Browser.getVersion"))
+    watched.received(reply(1))
+    watched.sent(command(2, "Target.createTarget"))
+    await pass(20_000)
+    // adapter/StallProbe.test.ts observes this child for 20 s, including both 500 ms thresholds.
+    const atCutoff = captures.length
+    await pass(3_100)
+    assert.lengthOf(captures, 1)
+    assert.isFalse(captures[0]!.spindump.ok)
+    assert.strictEqual(atCutoff, 1)
   })
 
   it("keeps the main thread's stack and the framework's image line of a long report", () => {
