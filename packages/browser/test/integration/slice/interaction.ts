@@ -1884,6 +1884,31 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         timeout
       )
 
+      it.effect("drags from a frame to a point outside its viewport", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* newPage
+          const child = fixtureUrl(
+            origin,
+            `<button id="handle">Drag</button><script>
+              handle.onpointerdown = () => parent.document.querySelector("output").textContent = "down"
+              onpointerup = () => parent.document.querySelector("output").textContent += " up"
+            </script>`
+          )
+          yield* page.goto(
+            fixtureUrl(
+              origin,
+              `<!doctype html>${framed(child, "")}
+              <button id="end" style="position:absolute;left:400px;top:350px">End</button>
+              <output></output><script>onpointerup = () => document.querySelector("output").textContent += " up"</script>`
+            ),
+            { waitUntil: "load" }
+          )
+          const frame = page.frame(page.locator("iframe"))
+          yield* frame.locator("#handle").dragTo(page.locator("#end")).pipe(Deadline.within("3 seconds"))
+          assert.strictEqual(yield* page.locator("output").readText, "down up")
+        })), timeout)
+
       it.effect("refuses input by coordinates into a frame it can't map", () =>
         Effect.scoped(Effect.gen(function*() {
           // Every backend with native point conversion maps the frame
