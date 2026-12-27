@@ -5332,7 +5332,8 @@ i::before {
 <option label="Sale" aria-label="Discount">foo</option>
 <option label="Sale" aria-owns="info">foo</option>
 </select><span id="info" role="note" aria-label="Info">Info</span>
-<div role="listbox"><option label="Sale" aria-label="Discount">foo</option></div>`
+<div role="listbox"><option label="Sale" aria-label="Discount">foo</option></div>
+<select multiple><optgroup label="Group"><option label="Sale" aria-label="Discount">foo</option></optgroup></select>`
             )
             const snapshot = yield* send({ op: "snapshot", steps: null, interactivity: false, depth: null })
             assert(snapshot._tag === "Snapshot")
@@ -5350,6 +5351,12 @@ i::before {
             // Outside a select, stock WebKit displays the option's child text.
             const standalone = snapshot.root.children[1]!.children[0]!
             assert.deepStrictEqual(standalone.children.map(name), [backend.name.startsWith("WebKit") ? "foo" : "Sale"])
+            // An option in an option group is inside the select, which shows its label everywhere
+            // Firefox also lists the group's label, which it draws as text
+            const grouped = snapshot.root.children[2]!.children[0]!.children.find((node) =>
+              node.role.role === "option"
+            )!
+            assert.deepStrictEqual(grouped.children.map(name), ["Sale"])
           }), timeout)
 
         it.effect("an option is named by its label attribute or its text as written, not by what it renders", () =>
@@ -5376,6 +5383,8 @@ i::before {
 <option data-t title="hint" data-s="<img alt=photo>"></option>
 <option data-t data-s="<img alt=photo>"></option>
 <option data-t title="hint">   </option>
+<option data-t role="presentation" label="lAb">hELLO</option>
+<option data-t role="none" title="tIt"></option>
 <option data-t label="lAb"></option>
 <option data-t data-s="aB<span aria-hidden=true>cD</span>e"></option>
 <option data-t data-s="aB<span style='display:none'>cD</span>e"></option>
@@ -5419,6 +5428,8 @@ for (const option of document.querySelectorAll("[data-s]")) {
               "hint",
               "",
               "hint",
+              "lAb",
+              "tIt",
               "lAb",
               "aBcDe",
               "aBcDe",
