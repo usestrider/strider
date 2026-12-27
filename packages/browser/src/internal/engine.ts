@@ -990,10 +990,6 @@ export const Response = Schema.Union([
     covered: Schema.NullOr(NotReady),
     /** This document's scroll offset. */
     scroll: Point,
-    /**
-     * `true` when a drawn transform or motion path on the iframe or an ancestor moves it from where layout put it.
-     */
-    shifted: Schema.optionalKey(Schema.Boolean),
     /** Given an identity, whether the iframe found has it: the same iframe, holding the same frame. */
     held: Schema.optionalKey(Schema.Boolean),
     /** How the iframe shows the document it holds, in this document alone. */
@@ -10172,7 +10168,6 @@ export function engine(
     }
     const plane = request.plane
     const answer = {
-      ...(shiftedByCss(iframe) ? { shifted: true } : {}),
       scrolled,
       scroll: { x: scrollX, y: scrollY },
       shown: ownShown,
@@ -10236,35 +10231,6 @@ export function engine(
       ) return false
     }
     return true
-  }
-
-  // How a computed transform that moves nothing reads. Compared as text, so a page that replaces `DOMMatrixReadOnly`
-  // changes nothing where the engine shares its world
-  const IDENTITY_TRANSFORMS: ReadonlySet<string> = new Set([
-    "matrix(1, 0, 0, 1, 0, 0)",
-    "matrix3d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1)"
-  ])
-
-  /**
-   * Whether a transform or a motion path that is drawn, on the iframe or a flat-tree ancestor, moves it from where
-   * layout put it. A translation of zero moves nothing.
-   */
-  const shiftedByCss = (iframe: Element): boolean => {
-    for (let element: Element | null = iframe; element !== null; element = flatParent(element)) {
-      const style = getComputedStyle(element)
-      // No transform is drawn on an element without a box, or on an inline one; the iframe is replaced
-      if (
-        style.display === "contents" ||
-        (style.display === "inline" && element !== iframe && isHTMLElement(element))
-      ) continue
-      if (
-        (style.transform !== "none" && !IDENTITY_TRANSFORMS.has(style.transform)) ||
-        (style.translate !== "none" && style.translate.split(" ").some((length) => parseFloat(length) !== 0)) ||
-        (style.rotate !== "none" && style.rotate !== "0deg") || (style.scale !== "none" && style.scale !== "1") ||
-        (style.offsetPath !== undefined && style.offsetPath !== "none")
-      ) return true
-    }
-    return false
   }
 
   /** Whether the iframe's rect is still the one the plane's border box has: an iframe that moved since isn't on it. */

@@ -3098,7 +3098,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
     return Effect.gen(function*() {
       let at = { ...point }
       // The map from each frame's viewport to its parent's, by hop
-      const planes: Array<{ readonly matrix: Matrix.Matrix; readonly shifted: boolean }> = []
+      const planes: Array<Matrix.Matrix> = []
       // Why the hop that missed, or is inert, isn't ready, and the outermost reason an iframe is inert. One that turned
       // inert since the round answers as inert, not as covered, and a document inside an inert iframe is hit by
       // nothing, so from there on the iframes further out are asked only whether they are the same and inert
@@ -3155,14 +3155,13 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           continue
         }
         at = Matrix.project(matrix, at)
-        planes[index] = { matrix, shifted: frame.shifted === true }
+        planes[index] = matrix
       }
       if (missed !== undefined) return { _tag: "NotReady", reason: inert ?? missed } as const
       const path: Array<Adapter.InputFrame["path"][number]> = []
       for (const [index, hop] of routed.hops.entries()) {
         const outer = path.at(-1)?.matrix ?? Matrix.translation(0, 0)
-        const { matrix, shifted } = planes[index]!
-        path.push({ frame: hop.frame, matrix: Matrix.compose(outer, matrix), ...(shifted ? { shifted } : {}) })
+        path.push({ frame: hop.frame, matrix: Matrix.compose(outer, planes[index]!) })
       }
       return { _tag: "Point", point: at, path } as const
     })

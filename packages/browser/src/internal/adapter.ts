@@ -909,8 +909,6 @@ export interface InputFrame {
   readonly path: ReadonlyArray<{
     readonly frame: Target.NavigableId
     readonly matrix: Matrix.Matrix
-    /** Whether a transform or a motion path moves the frame's iframe from where layout put it. */
-    readonly shifted?: boolean | undefined
   }>
 }
 
