@@ -5788,7 +5788,12 @@ legend("edited", "aB <span contenteditable>secret</span>")
             ])
             assert.deepStrictEqual(
               select!.children.slice(0, 3).map((node) => node.name),
-              ["Fruit", "Vegetables", "Pre"].map((value) => ({ _tag: "Accessible", value, fieldContent: true }))
+              [
+                { _tag: "Accessible", value: "Fruit", fieldContent: true },
+                // An `aria-label` is the author's, not the field's
+                { _tag: "Accessible", value: "Vegetables" },
+                { _tag: "Accessible", value: "Pre", fieldContent: true }
+              ]
             )
             assert.deepStrictEqual(outside!.children.map((node) => node.name), [
               { _tag: "Accessible", value: "Alone" },

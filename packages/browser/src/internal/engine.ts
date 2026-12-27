@@ -4557,8 +4557,7 @@ export function engine(
       return label
     }
     // 2D: the host language's label, `label` elements first
-    // A native option is named as any other whatever its role, as Chromium names it
-    const presentational = !isHTML(element, "option") && (role === "none" || role === "presentation")
+    const presentational = !namedWhateverRole(element) && (role === "none" || role === "presentation")
     const labelled = presentational ? null : labelElementsName(element, context)
     if (labelled !== null) {
       nameSource(context, element, "native")
@@ -4603,7 +4602,7 @@ export function engine(
         return content
       }
     }
-    // 2I: the tooltip, except on a presentational element other than a native option, then an image input's default, then a placeholder
+    // 2I: the tooltip, except on a presentational element other than a native option or option group, then an image input's default, then a placeholder
     const title = presentational ? "" : dom.getAttribute(element, "title") ?? ""
     if (title.trim() !== "") {
       nameSource(context, element, "title")
@@ -4666,6 +4665,9 @@ export function engine(
    * button-like or image input's value attribute, and an option's label attribute, ends it there when it isn't
    * empty, even when it's only whitespace.
    */
+  /** A native option or option group is named as any other element whatever its role, as Chromium names it. */
+  const namedWhateverRole = (element: Element): boolean => isHTML(element, "option") || isHTML(element, "optgroup")
+
   const nativeName = (element: Element, context: NameContext): string | null => {
     const given = (text: string): string | null => text.trim() === "" ? null : text
     const image = isHTML(element, "input") && element.type === "image"
@@ -4702,6 +4704,19 @@ export function engine(
       return name
     }
     const first = (selector: string) => elementsOf(dom.children(element)).find((child) => dom.matches(child, selector))
+    if (isHTML(element, "optgroup")) {
+      const label = flatString(dom.getAttribute(element, "label") ?? "")
+      if (label !== "") {
+        if (inField(element)) context.contribution.fieldContent = true
+        return label
+      }
+      // Without a label, Chromium takes the text of a `legend` child, as written
+      const legend = first("legend")
+      if (legend === undefined) return null
+      const name = given(flatString(textOfNode(legend)))
+      if (name !== null && textContainsField(legend)) context.contribution.fieldContent = true
+      return name
+    }
     if (isHTML(element, "fieldset")) {
       const legend = first("legend")
       return legend === undefined ? null : given(nameOfElement(legend, reference(context, legend)))
@@ -4744,8 +4759,8 @@ export function engine(
    */
   const prohibitsName = (element: Element, role: string | null): boolean =>
     role !== null && NAME_PROHIBITED.has(role) && (role !== "generic" || explicitRole(element) === "generic") &&
-    // A presentational native option keeps its name, as Chromium has it
-    !(isHTML(element, "option") && presentational(role))
+    // A presentational native option or option group keeps its name, as Chromium has it
+    !(namedWhateverRole(element) && presentational(role))
 
   /** An element's accessible name, as a flat string. With `includeHidden`, hidden descendants count too. */
   const accessibleName = (element: Element, includeHidden: boolean): string => {
@@ -9352,14 +9367,17 @@ export function engine(
           reader.text?.(cssContent(parent, "::before") ?? "", parent)
           reader.text?.(generatedObjectChildren(parent), parent)
         }
-        // A native option with a label shows that in place of its child nodes, in stock WebKit only inside a
-        // `select`. Where the browser draws the label as the option's own `::before`, it has been read, or an
-        // author's `::before` shows instead of it.
-        const label = isHTML(parent, "option") && (!webkit || selectOf(parent) !== null)
+        // A native option with a label shows that in place of its child nodes, and an option group shows its label
+        // before them, in stock WebKit only inside a `select`. Where the browser draws the label as the element's
+        // own `::before`, it has been read, or an author's `::before` shows instead of it.
+        const option = isHTML(parent, "option")
+        const label = (option || isHTML(parent, "optgroup")) && (!webkit || selectOf(parent) !== null)
           ? dom.getAttribute(parent, "label") ?? ""
           : ""
-        if (label === "") { for (const child of renderedChildNodes(parent)) visit(child, shown) }
-        else if (shown && !optionLabelIsBefore) reader.text?.(label, parent)
+        if (label !== "" && shown && !optionLabelIsBefore) {
+          reader.text?.(option ? label : ` ${label} `, parent)
+        }
+        if (label === "" || !option) { for (const child of renderedChildNodes(parent)) visit(child, shown) }
         if (shown) reader.text?.(cssContent(parent, "::after") ?? "", parent)
       }
       // Owned elements follow the parent's contents and are judged where they render.
@@ -9622,11 +9640,14 @@ export function engine(
       source === "content" || (source === "native" && isHTML(element, "option") && !dom.getAttribute(element, "label"))
         ? unspaced
         : (text: string): string => text
-    if (
-      name._tag !== "None" && children.length === 1 && children[0]!.role._tag === "Aria" &&
-      children[0]!.role.role === "text" && children[0]!.name._tag !== "None" &&
-      compared(children[0]!.name.value) === compared(collapse(name.value))
-    ) children = []
+    const repeatsName = (child: SnapNode | undefined): boolean =>
+      name._tag !== "None" && child?.role._tag === "Aria" && child.role.role === "text" && child.name._tag !== "None" &&
+      compared(child.name.value) === compared(collapse(name.value))
+    // An option group's label comes before its options, so it's dropped from among them
+    const labelNamed = source === "native" && isHTML(element, "optgroup") &&
+      flatString(dom.getAttribute(element, "label") ?? "") !== ""
+    if (labelNamed && repeatsName(children[0])) children = children.slice(1)
+    else if (children.length === 1 && repeatsName(children[0])) children = []
     return {
       ref: refFor(element),
       role,
