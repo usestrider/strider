@@ -212,7 +212,7 @@ describe("stall probe", () => {
       settings.thresholdMs = 50
       await import(${JSON.stringify(processes)})
       const child = spawn("/bin/sh", [
-        "-c", "head -c 18 <&3 >/dev/null; exec 3<&-; printf '%s\\\\000' '{\\\"id\\\":1}' >&4; sleep 1",
+        "-c", "head -c 18 <&3 >/dev/null; exec 3<&-; printf '%s\\\\000' '{\\"id\\":1}' >&4; sleep 1",
         "sh", "--remote-debugging-pipe"
       ], { stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"] })
       // Keep the local writer open to reproduce the window before Node notices the peer has closed.
