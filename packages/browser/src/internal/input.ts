@@ -106,7 +106,7 @@ export const owedEvents = (state: State, owed: ReadonlyArray<Owed>): Array<Adapt
   return owed.map((each) => {
     if (each._tag === "Mouse") {
       held.delete(each.button)
-      return mouse("up", each, each.button, each.clickCount, modifiers(at()), buttons(at()))
+      return { ...mouse("up", each, each.button, each.clickCount, modifiers(at()), buttons(at())), inPlace: true }
     }
     const definition: Keys.Definition = { key: each.key, code: each.code, text: undefined }
     if (each.type === "down") {
@@ -264,6 +264,16 @@ export const acknowledged = (events: ReadonlyArray<Adapter.InputEvent>): void =>
 /** Whether the browser accepted every event in `events` before any later failure. */
 export const isAcknowledged = (events: ReadonlyArray<Adapter.InputEvent>): boolean => acknowledgedEvents.has(events)
 
+const eventsRun = new WeakMap<ReadonlyArray<Adapter.InputEvent>, number>()
+
+/**
+ * Records that the browser refused `events` at the event at `index`, and ran only the ones before it: what a later
+ * event presses never went down, so it is owed no release.
+ */
+export const stoppedAt = (events: ReadonlyArray<Adapter.InputEvent>, index: number): void => {
+  eventsRun.set(events, index)
+}
+
 /**
  * An adapter that owes the release of what a gesture's events pressed, because the dispatch failed or was cut short,
  * says so with the events array it was given, until it knows the outcome. Until `settled`, the release is
@@ -330,6 +340,11 @@ export const uncertain = (state: State, description: string, events: ReadonlyArr
   }
   if (acknowledgedEvents.has(events)) {
     recordAcknowledged(state, description, events)
+    return
+  }
+  const run = eventsRun.get(events)
+  if (run !== undefined) {
+    recordAcknowledged(state, description, events.slice(0, run))
     return
   }
   recordUnsettled(state, description, events, handover)
@@ -687,7 +702,7 @@ const mouse = (
   clickCount: number,
   flags: Adapter.Modifiers,
   held: number
-): Adapter.InputEvent => ({
+): Extract<Adapter.InputEvent, { readonly _tag: "Mouse" }> => ({
   _tag: "Mouse",
   type,
   x: point.x,
@@ -784,7 +799,10 @@ export const buttonDown = (state: State, button: Mouse.Button): Adapter.InputEve
 export const buttonUp = (state: State, button: Mouse.Button): Adapter.InputEvent => {
   const rest = new Set(state.buttons)
   rest.delete(button)
-  return mouse("up", state.position, button, 1, modifiers(state), buttons({ ...state, buttons: rest }))
+  return {
+    ...mouse("up", state.position, button, 1, modifiers(state), buttons({ ...state, buttons: rest })),
+    inPlace: true
+  }
 }
 
 /** A wheel at the pointer. */

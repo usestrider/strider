@@ -492,8 +492,8 @@ export interface State extends Kit.Ending {
   /** Each page's window as it was before its first resize, to restore when the viewport is released. */
   readonly naturalViewports: WeakMap<PageEntry, { readonly width: number; readonly height: number }>
   readonly naturalWindows: WeakMap<PageEntry, { readonly width: number; readonly height: number }>
-  /** Each process's wheel state so far: a session's wheel scrolls by the difference (QUIRKS.md, Q223). */
-  readonly wheelStates: Map<string, { width: number; height: number }>
+  /** Each page's wheel total so far: its wheel source scrolls by the difference (QUIRKS.md, Q223). */
+  readonly wheelStates: WeakMap<PageEntry, { width: number; height: number }>
   /** Each frame's Automation handle, once found. */
   readonly frameHandles: WeakMap<FrameEntry, Automation.FrameHandle>
   /** The connection's scope, where each launched process's file choosers are watched; set as it connects. */
@@ -577,7 +577,7 @@ export const make = (options: {
     chrome: new Map(),
     naturalViewports: new WeakMap(),
     naturalWindows: new WeakMap(),
-    wheelStates: new Map(),
+    wheelStates: new WeakMap(),
     frameHandles: new WeakMap(),
     scope: undefined
   }

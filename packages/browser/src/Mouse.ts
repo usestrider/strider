@@ -230,6 +230,9 @@ export interface Mouse {
    * On Firefox, while a button pressed in a cross-site frame is held, a move outside that frame isn't sent: the
    * frame sees no moves there, and the release is sent at the pointer's last point inside the frame.
    *
+   * On stock WebKit, a button held while the viewport shrinks far enough past the pointer can't be released where
+   * it is: the release is sent at the nearest point inside the viewport, so the page's `mouseup` arrives there.
+   *
    * On macOS Chromium, wait at least 150 ms after pressing on selected text before the first held move to drag it.
    *
    * **Example** (Drawing a line on a canvas)
