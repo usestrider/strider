@@ -2,6 +2,24 @@
 
 Before 1.0, each minor release may change behavior. Code that must be edited is listed only under Breaking API changes.
 
+## 0.3.0
+
+### Breaking API changes
+
+- **Requires Effect `~4.2.1`** (#833, #835): moves the `effect` peer dependency to `~4.2.1`, accepting only the Effect minor Strider is tested on.
+
+### Added
+
+- **`VitestBrowser.TraceOptions` accepts `includeScriptBodies`** (#645): passed through to `Trace.record`. Failure traces omit page-loaded script bodies by default; pass `includeScriptBodies: true` to keep them.
+
+### Fixed
+
+- **`VitestBrowser` loads `@usestrider/browser/Trace` on demand** (#837): the package root and `VitestBrowser` no longer import Browser's experimental `Trace` module at run time or in declarations, and `TraceOptions` spells out `screenshots` and `screencast` directly. Failure tracing runs only on `@usestrider/browser` versions with the same major and minor as the version the adapter was built with (and not lower); otherwise, or if `Trace` fails to load, it logs one `VitestBrowser: failure tracing is unavailable` warning per test file (or worker with `isolate: false`) and runs tests untraced.
+
+### Patch Changes
+
+- Uses `@usestrider/browser` 0.20.0.
+
 ## 0.2.14
 
 ### Patch Changes

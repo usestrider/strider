@@ -2,6 +2,20 @@
 
 Before 1.0, each minor release may change behavior. Code that must be edited is listed only under Breaking API changes.
 
+## 0.4.0
+
+### Breaking API changes
+
+- **Requires Effect `~4.2.1`** (#833, #835): upgrades `effect` and `@effect/platform-node` to `~4.2.1`, matching the Effect minor Strider is tested on.
+
+### Behavior changes
+
+- **Chromium's default launch profiles no longer enable `CDPScreenshotNewSurface`** (#748): `LaunchProfile.automation` and `LaunchProfile.concurrent` use Chromium's default screenshot path to avoid upstream Chromium bug 590196353 (empty captures before the compositor frame sink is ready). Pass `--browser-arg=--enable-features=CDPScreenshotNewSurface` to opt back in; `LaunchProfile.stock` and attached browsers are unchanged.
+
+### Patch Changes
+
+- Uses `@usestrider/browser` 0.20.0.
+
 ## 0.3.12
 
 ### Patch Changes
