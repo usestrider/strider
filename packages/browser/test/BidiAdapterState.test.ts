@@ -16931,7 +16931,8 @@ describe("a route's answer to a request Firefox no longer holds", () => {
    */
   const blocked = Effect.fnUntraced(function*(
     { decision, phase }: typeof answers[number],
-    failures: Readonly<Record<string, () => Protocol.ProtocolError>>
+    failures: Readonly<Record<string, () => Protocol.ProtocolError>>,
+    bodySize = 0
   ) {
     const logged: Array<string> = []
     const logger = Logger.make((entry) => void logged.push(String(entry.message)))
@@ -16956,7 +16957,7 @@ describe("a route's answer to a request Firefox no longer holds", () => {
       navigation: null,
       redirectCount: 0,
       timestamp: 1,
-      request: { request: "request", url, method: "GET", headers: [], destination: "image", bodySize: 0 }
+      request: { request: "request", url, method: "GET", headers: [], destination: "image", bodySize }
     }
     const response = (status: number) => ({
       url,
@@ -17082,6 +17083,51 @@ describe("a route's answer to a request Firefox no longer holds", () => {
         const ended = request.facts.filter((fact) => fact._tag === "ObligationEnded")
         assert.deepStrictEqual(ended.map((fact) => fact.reason), [accepted ? "resolved" : "targetGone"])
       }).pipe(Effect.scoped))
+  }
+
+  for (const bodySize of [0, 3]) {
+    for (const when of ["before the answer", "while it's accepted", "while it's refused", "in the reply"] as const) {
+      const body = bodySize === 0 ? "no body" : "its body once to each collector"
+      it.effect(`gives up ${body} when the request's failure comes ${when}`, () =>
+        Effect.gen(function*() {
+          const reply = yield* Deferred.make<object, Protocol.ProtocolError>()
+          const written = yield* Deferred.make<void>()
+          const request = yield* blocked(
+            answers[1]!,
+            when === "in the reply" ? { "network.provideResponse": refusal("no such request") } : {},
+            bodySize
+          )
+          for (const collector of ["A", "B"]) {
+            request.state.requestCollectors.set(collector as never, {
+              collector: collector as never,
+              scope: { _tag: "Browser" }
+            } as never)
+          }
+          if (when.startsWith("while")) {
+            const send = request.state.send
+            Object.assign(request.state, {
+              send: (command: Protocol.Command<string, unknown, unknown>) =>
+                command.method === "network.provideResponse"
+                  ? Deferred.succeed(written, undefined).pipe(Effect.andThen(Deferred.await(reply)))
+                  : send(command)
+            })
+            const answering = yield* Effect.forkChild(request.answer)
+            yield* Deferred.await(written)
+            yield* request.fail
+            yield* when === "while it's accepted"
+              ? Deferred.succeed(reply, {})
+              : Deferred.fail(reply, refusal("unknown error")())
+            yield* Fiber.join(answering)
+          } else {
+            if (when === "before the answer") yield* request.fail
+            yield* request.answer
+          }
+          yield* request.state.buffer.flush
+          yield* Effect.yieldNow
+          const given = request.commands().filter((method) => method === "network.disownData")
+          assert.strictEqual(given.length, bodySize === 0 ? 0 : 2)
+        }).pipe(Effect.scoped))
+    }
   }
 
   it.effect("logs another refusal of a request still held once, then continues it", () =>
