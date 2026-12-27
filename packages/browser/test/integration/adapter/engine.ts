@@ -5322,6 +5322,154 @@ i::before {
             ])
           }), timeout)
 
+        it.effect("a name from content reads a block's first letter in its ::first-letter text-transform", () =>
+          Effect.gen(function*() {
+            const { adapter, send } = yield* open(
+              backend,
+              `<style>
+.f { text-transform: lowercase }
+.f::first-letter, .g::first-letter { text-transform: uppercase }
+.cn { text-transform: capitalize }
+.plain::first-letter, .cn::first-letter { text-transform: none }
+.word::before { content: "aBC " }
+.quote::before { content: "“" }
+.empty::before { content: "" }
+.bare::before { display: contents; content: "" }
+.floated::before { float: left }
+.spoken::before { content: "aBC" / "xYZ" }
+.space::before { content: "\\a0" }
+.flex::after { display: flex; content: "hELLO" }
+.cell::before { display: table-cell; content: "hELLO" }
+.block::before, .tail::after { display: block; content: "hELLO" }
+</style>
+<button data-t><div class="f">hELLO</div></button>
+<button data-t class="f">hELLO</button>
+<button data-t class="f">"hELLO"</button>
+<button data-t class="f">-hELLO</button>
+<button data-t class="f">" hELLO</button>
+<button data-t class="f"><b> </b><!--x--><b>hELLO</b> wORLD</button>
+<button data-t class="f"><p>hELLO</p><p>wORLD</p></button>
+<button data-t><div class="f"><p class="plain">hELLO</p></div></button>
+<button data-t class="f"><b style="float:left">aBC</b>hELLO</button>
+<button data-t class="f"><b style="position:absolute">aBC</b>hELLO</button>
+<button data-t class="f"><span style="display:inline-block">hELLO</span> wORLD</button>
+<button data-t class="f"><br>hELLO</button>
+<button data-t class="f"><wbr>hELLO</button>
+<button data-t class="f"><div></div>hELLO</button>
+<button data-t class="f"><b aria-hidden="true">aBC</b>hELLO</button>
+<button data-t class="f" style="display:flex">hELLO</button>
+<button data-t><span class="f">hELLO</span></button>
+<button data-t class="f word">hELLO</button>
+<button data-t class="f quote">hELLO</button>
+<button data-t class="f empty">hELLO</button>
+<button data-t class="f spoken">hELLO</button>
+<button data-t class="cn">hello world</button>
+<button data-t class="cn">l'eau</button>
+<button data-t class="g">ßa</button>
+<button data-t class="g">e\u0301e</button>
+<button data-t class="g">𐐨𐐨</button>
+<button data-t class="g"><b lang="tr">iı</b></button>
+<div hidden><div class="f" id="unrendered">hELLO</div></div><button data-t aria-labelledby="unrendered"></button>
+<div style="visibility:hidden"><div class="f" id="invisible">hELLO</div></div><button data-t aria-labelledby="invisible"></button>
+<div class="f"><h1 data-t>hELLO</h1></div>
+<div class="f">x<h1 data-t>hELLO</h1></div>
+<h2 data-t class="f" style="white-space:pre">\n\nhELLO</h2>
+<h2 data-t class="f" style="white-space:pre-line"> \n hELLO</h2>
+<h2 data-t class="f"><b>&nbsp;</b>hELLO</h2>
+<h2 data-t class="f space">hELLO</h2>
+<h2 data-t class="f">\u202fhELLO</h2>
+<h2 data-t class="f">\ufeffhELLO</h2>
+<h2 data-t class="f flex"></h2>
+<h2 data-t class="f cell"></h2>
+<h2 data-t class="f"><span class="block"></span></h2>
+<h2 data-t class="f"><span aria-hidden="true"></span><span style="display:block">hELLO</span></h2>
+<h2 data-t class="f tail"><span aria-hidden="true"></span></h2>
+<h2 data-t class="f empty"><div>hELLO</div></h2>
+<h2 data-t class="f"><b style="float:left"></b><div>hELLO</div></h2>
+<h2 data-t class="f">x<div><div>hELLO</div></div></h2>
+<div class="f"><button data-t style="display:block">hELLO</button></div>
+<ul><li class="f">x<ul><li class="f">aa</li><li class="f"><a href="#x" data-t>hELLO</a></li></ul></li></ul>
+<div class="f"><span style="display:inline-block">News</span><h2 data-t>hELLO</h2></div>
+<div class="f"><span style="display:inline-block">News</span><h2 data-t class="f">hELLO</h2></div>
+<div class="f">x<section><b style="float:left">aa</b><h2 data-t class="f">hELLO</h2></section></div>
+<div class="f bare"><h2 data-t>hELLO</h2></div>
+<div class="f bare floated"><h2 data-t>hELLO</h2></div>
+<button data-t class="f" style="display:ruby">hELLO</button>
+<button data-t class="f" style="display:inline list-item">hELLO</button>
+<button data-t class="f" style="display:table">hELLO</button>
+<button data-t class="f" style="display:inline"><div>hELLO</div></button>
+<h2 data-t class="f"><ruby>hELLO</ruby></h2>
+<h2 data-t class="f"><ruby><rb>hELLO</rb></ruby></h2>
+<button data-t class="f">x</button>
+<button data-t class="f"><b>h</b>ELLO</button>`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), [
+              "Hello",
+              "Hello",
+              "\"Hello\"",
+              "-hello",
+              "\" hello",
+              "Hello world",
+              "Hello world",
+              "hello",
+              "abc Hello",
+              "abc Hello",
+              "hello world",
+              "hello",
+              "hello",
+              "hello",
+              "hello",
+              "hello",
+              "hello",
+              "Abc hello",
+              "“hello",
+              "Hello",
+              "xYZ hello",
+              "hello World",
+              "l'Eau",
+              "SSa",
+              "E\u0301e",
+              "𐐀𐐨",
+              "İı",
+              "hELLO",
+              "Hello",
+              "Hello",
+              "hello",
+              "hello",
+              "hello",
+              "Hello",
+              "Hello",
+              "hello",
+              "hello",
+              "hello",
+              "hello",
+              "hello",
+              "hello",
+              "hello",
+              "hello",
+              "Hello",
+              "X hello",
+              "hELLO",
+              "Hello",
+              "hello",
+              "Hello",
+              "Hello",
+              "hello",
+              // Firefox computes `block` for a floated `display: contents` pseudo-element
+              adapter.info.protocol === "bidi" ? "Hello" : "hello",
+              // WebKit computes `inline-block` for these two buttons, and draws their first letter
+              adapter.info.protocol === "webkit" ? "Hello" : "hello",
+              adapter.info.protocol === "webkit" ? "Hello" : "hello",
+              "Hello",
+              "Hello",
+              "Hello",
+              "Hello",
+              // Chromium leaves a first letter that is all of its text node out of these two
+              "X",
+              "Hello"
+            ])
+          }), timeout)
+
         it.effect("snapshots keep visible text and owned nodes when an option has a label", () =>
           Effect.gen(function*() {
             const { send } = yield* open(

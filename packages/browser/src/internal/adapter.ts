@@ -929,6 +929,11 @@ export type InputEvent =
      * keeps the page's input state, and adapters keep none of their own.
      */
     readonly buttons: number
+    /**
+     * A release that leaves the pointer where the browser has it, as the release of a held button does: `x` and `y`
+     * say where L1 takes it to be, for a backend that has to name a point.
+     */
+    readonly inPlace?: true
   }
   | {
     readonly _tag: "Wheel"

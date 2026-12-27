@@ -3,6 +3,7 @@
  * points, and finds an iframe's frame, or an element, by what both its session and the inspector can read of it.
  */
 import * as Effect from "effect/Effect"
+import * as Exit from "effect/Exit"
 import * as Option from "effect/Option"
 import * as Protocol from "../../protocol/Protocol.ts"
 import * as L1Target from "../../Target.ts"
@@ -10,6 +11,7 @@ import * as Automation from "../../webkit-automation-protocol/Automation.ts"
 import * as Runtime from "../../webkit-stock-protocol/Runtime.ts"
 import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
+import * as Gestures from "../input.ts"
 import * as Keys from "../keys.ts"
 import type * as WebKitAutomation from "../webkitAutomation.ts"
 import { automationOf, pageHandleOf, processOfContext, resultOf, settleDialog } from "./automation.ts"
@@ -92,6 +94,12 @@ const modifierCodes = new Set(sides.flatMap(([, left, right]) => [left, right]))
  * of each code are still down, so a keyup of a key held twice, or pressed while held, keeps its side.
  */
 const modifiersHeld = new WeakMap<object, Map<string, number>>()
+const countModifier = (held: Map<string, number>, event: Adapter.InputEvent): void => {
+  if (event._tag !== "Key" || !modifierCodes.has(event.code)) return
+  const count = (held.get(event.code) ?? 0) + (event.type === "down" ? 1 : -1)
+  if (count > 0) held.set(event.code, count)
+  else held.delete(event.code)
+}
 const capitalized = (button: string) => (button.charAt(0).toUpperCase() + button.slice(1)) as Automation.MouseButton
 const heldButton = (buttons: number): Automation.MouseButton | undefined =>
   buttons & 1
@@ -106,12 +114,17 @@ const heldButton = (buttons: number): Automation.MouseButton | undefined =>
     ? "Forward"
     : undefined
 // Only sources WebKitGTK builds: touch isn't, and a touch source asserts (QUIRKS.md, Q214)
-const source = (kind: "Mouse" | "Keyboard" | "Wheel") =>
-  ({ sourceId: kind.toLowerCase(), sourceType: kind }) as unknown as Automation.InputSource
+const source = (sourceType: "Mouse" | "Keyboard" | "Wheel", sourceId: string) =>
+  ({ sourceId, sourceType }) as unknown as Automation.InputSource
 /**
- * Input as Automation simulates it: each event a step of the input sources' states, trusted. A session's wheel
- * scrolls by the difference between its states, which outlive a sequence: each process's wheel state so far
- * (QUIRKS.md, Q223).
+ * Input as Automation simulates it: each event a step of the input sources' states, trusted. Automation keeps a
+ * source's state, its pointer's position, buttons and wheel total, by the source's id, across sequences and for the
+ * whole browser process, so each page has a mouse and a wheel of its own. A wheel scrolls by the difference between
+ * its states: each page's total so far (QUIRKS.md, Q223). A refused step isn't kept, so where it's known which events
+ * ran, the wheels after them are taken back out of that total.
+ *
+ * The keyboard is one for all pages: Automation also keeps the pressed modifiers for the whole session, so with a
+ * keyboard per page, one page's held Shift would reach another page's click.
  */
 export const dispatchInputLaunched = Effect.fnUntraced(
   function*(state: State, id: L1Target.NavigableId, events: ReadonlyArray<Adapter.InputEvent>) {
@@ -144,24 +157,105 @@ export const dispatchInputLaunched = Effect.fnUntraced(
       }
     }
     const handle = yield* pageHandleOf(state, page).pipe(Effect.mapError(Adapter.unsent))
-    let down = modifiersHeld.get(page)
-    if (down === undefined) modifiersHeld.set(page, down = new Map())
+    let held = modifiersHeld.get(page)
+    if (held === undefined) modifiersHeld.set(page, held = new Map())
+    // The counts as each step is built; the page's own take only the events that ran
+    const down = new Map(held)
+    // How many events ran: all of them, unless it's known which one Automation stopped at
+    let ran = events.length
     const process = yield* processOfContext(state, page.context).pipe(Effect.mapError(Adapter.unsent))
-    let wheel = state.wheelStates.get(process.key)
-    if (wheel === undefined) state.wheelStates.set(process.key, wheel = { width: 0, height: 0 })
+    let wheel = state.wheelStates.get(page)
+    if (wheel === undefined) state.wheelStates.set(page, wheel = { width: 0, height: 0 })
+    const mouseId = `mouse ${page.id}`
+    const wheelId = `wheel ${page.id}`
     // The events as one sequence: a sequence's end forgets a click, so a second click in another is never a
     // double click (QUIRKS.md, Q223)
     let steps: Array<ReadonlyArray<Record<string, unknown>>> = []
+    const perform = (sent: ReadonlyArray<ReadonlyArray<Record<string, unknown>>>) =>
+      Automation.performInteractionSequence({
+        handle,
+        inputSources: [source("Keyboard", "keyboard"), source("Mouse", mouseId), source("Wheel", wheelId)],
+        steps: sent.map((states) => ({ states: states as unknown as Array<Automation.InputSourceState> }))
+      }).pipe(Protocol.on(process.automation))
+    const outOfBounds = (error: Protocol.ProtocolError) =>
+      error.reason._tag === "Rejected" && error.reason.description.includes("TargetOutOfBounds")
+    // Automation refuses a mouse or wheel step outside the window, a release included, where it stops. A release
+    // left in place is refused when the viewport has shrunk past the pointer: it is sent once more, at the nearest
+    // point of the viewport, since there is no other way to release the button. A dialog is waited out first, as
+    // the viewport can't be read under one. The page answers for its viewport's size, so anything but two positive
+    // numbers leaves the refusal standing, and the release owed
+    const releaseInside = Effect.fnUntraced(
+      function*(sent: ReadonlyArray<ReadonlyArray<Record<string, unknown>>>, refused: Protocol.ProtocolError) {
+        const first = events.findIndex((event) => event._tag === "Mouse" && event.inPlace)
+        ran = first
+        yield* settleDialog(state, page, handle, process)
+        const { result } = yield* Automation.evaluateJavaScriptFunction({
+          browsingContextHandle: handle,
+          // Less the scrollbars, where a release wouldn't reach the page's content
+          function: "function() { return [visualViewport.width, visualViewport.height] }",
+          arguments: []
+        }).pipe(Protocol.on(process.automation))
+        const size = resultOf(result)
+        if (Option.isNone(size) || !Array.isArray(size.value)) return yield* Effect.fail(refused)
+        const [width, height] = size.value as ReadonlyArray<unknown>
+        if (typeof width !== "number" || typeof height !== "number" || !(width > 0 && height > 0)) {
+          return yield* Effect.fail(refused)
+        }
+        const within = (value: number, size: number) => Math.max(0, Math.min(value, Math.floor(size) - 1))
+        const releases = new Map(
+          events.flatMap((event, index) => event._tag === "Mouse" && event.inPlace ? [[index, event] as const] : [])
+        )
+        const moved = sent.map((states, index) => {
+          const event = releases.get(index)
+          if (event === undefined) return states
+          const location = { x: within(event.x, width), y: within(event.y, height) }
+          return states.map((each) => each.sourceId === mouseId ? { ...each, location } : each)
+        })
+        ran = events.length
+        return yield* perform(moved).pipe(Effect.tapError((error) =>
+          Effect.sync(() => {
+            if (outOfBounds(error)) ran = first
+          })
+        ))
+      }
+    )
+    // Says which event the browser refused, so the ones after it aren't taken to have run. The window's size is
+    // what Automation checks a step's point against; where it can't be read, every event may have run
+    const reportStop = Automation.getBrowsingContext({ handle }).pipe(
+      Protocol.on(process.automation),
+      Effect.map(({ context }) => {
+        const { height, width } = context.windowSize
+        const index = events.findIndex((event) =>
+          (event._tag === "Mouse" && !event.inPlace || event._tag === "Wheel") &&
+          (Math.trunc(event.x) < 0 || Math.trunc(event.y) < 0 ||
+            Math.trunc(event.x) > width || Math.trunc(event.y) > height)
+        )
+        if (index < 0) return
+        ran = index
+        Gestures.stoppedAt(events, index)
+      }),
+      Effect.ignore
+    )
     const flush = Effect.suspend(() => {
       if (steps.length === 0) return Effect.void
       const sent = steps
       steps = []
-      return Automation.performInteractionSequence({
-        handle,
-        inputSources: (["Keyboard", "Mouse", "Wheel"] as const).map(source),
-        steps: sent.map((states) => ({ states: states as unknown as Array<Automation.InputSourceState> }))
-      }).pipe(
-        Protocol.on(process.automation),
+      return perform(sent).pipe(
+        Effect.catch((error) => {
+          if (!outOfBounds(error)) return Effect.fail(error)
+          // Each step is one event's, in order
+          return events.some((event) => event._tag === "Mouse" && event.inPlace)
+            ? releaseInside(sent, error)
+            : reportStop.pipe(Effect.andThen(Effect.fail(error)))
+        }),
+        Effect.ensuring(Effect.sync(() => {
+          for (const event of events.slice(0, ran)) countModifier(held, event)
+          for (const event of events.slice(ran)) {
+            if (event._tag !== "Wheel") continue
+            wheel.width -= Math.round(event.deltaX)
+            wheel.height -= Math.round(event.deltaY)
+          }
+        })),
         // The sequence names only the page's window, so a window Automation no longer has is the page gone, as when
         // a press whose handler closes the page leaves its release. The page's own end may not have been seen yet
         Effect.mapError((error) =>
@@ -172,7 +266,15 @@ export const dispatchInputLaunched = Effect.fnUntraced(
             )
             : Kit.protocolError(error)
         ),
-        Effect.andThen(settleDialog(state, page, handle, process))
+        // Every event was accepted, so a wait that fails or is interrupted from here owes none of them again
+        Effect.andThen(
+          settleDialog(state, page, handle, process).pipe(
+            Effect.mapError(Kit.protocolError),
+            Effect.onExit((exit) =>
+              Exit.isFailure(exit) ? Effect.sync(() => Gestures.acknowledged(events)) : Effect.void
+            )
+          )
+        )
       )
     })
     for (const event of events) {
@@ -183,9 +285,10 @@ export const dispatchInputLaunched = Effect.fnUntraced(
           steps.push([
             { sourceId: "keyboard", pressedVirtualKeys: heldKeys(event.modifiers, down) },
             {
-              sourceId: "mouse",
+              sourceId: mouseId,
               origin: "Viewport",
-              location: { x: event.x, y: event.y },
+              // With no location, Automation releases where the pointer is
+              ...(event.inPlace ? {} : { location: { x: event.x, y: event.y } }),
               mouseInteraction: event.type === "move" ? "Move" : event.type === "down" ? "Down" : "Up",
               ...(button === undefined ? {} : { pressedButton: button })
             }
@@ -198,7 +301,7 @@ export const dispatchInputLaunched = Effect.fnUntraced(
           steps.push([
             { sourceId: "keyboard", pressedVirtualKeys: heldKeys(event.modifiers, down) },
             {
-              sourceId: "wheel",
+              sourceId: wheelId,
               origin: "Viewport",
               location: { x: event.x, y: event.y },
               delta: { width: wheel.width, height: wheel.height }
@@ -208,15 +311,11 @@ export const dispatchInputLaunched = Effect.fnUntraced(
         case "Key": {
           const named = virtualCodes[event.code] ?? virtualKeys[event.key]
           const pressed = event.type === "down"
-          if (modifierCodes.has(event.code)) {
-            const count = (down.get(event.code) ?? 0) + (pressed ? 1 : -1)
-            if (count > 0) down.set(event.code, count)
-            else down.delete(event.code)
-          }
-          const held = heldKeys(event.modifiers, down)
+          countModifier(down, event)
+          const keys = heldKeys(event.modifiers, down)
           steps.push([{
             sourceId: "keyboard",
-            pressedVirtualKeys: pressed && named !== undefined && !held.includes(named) ? [...held, named] : held,
+            pressedVirtualKeys: pressed && named !== undefined && !keys.includes(named) ? [...keys, named] : keys,
             ...(pressed && named === undefined ? { pressedCharKey: event.key } : {})
           }])
           break

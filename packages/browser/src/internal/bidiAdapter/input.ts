@@ -487,6 +487,11 @@ export const dispatchInput = Effect.fnUntraced(
     // own point, outermost first, which moves its hover onto the frame's element. The page's own context is never
     // left. The contexts above a frame its caller names come from the frame's path, as those above a frame the hit
     // test found come from the test.
+    // The context the pointer was last sent to, while it is live; the one the input names otherwise
+    const pointerContext = (): NavigableEntry => {
+      const last = state.pointerIn.get(navigable.page.id)
+      return last === undefined || last.removed || state.navigablesById.get(last.id) !== last ? named.navigable : last
+    }
     const crossFrames = Effect.fnUntraced(function*(x: number, y: number) {
       const last = state.pointerIn.get(navigable.page.id)
       state.pointerIn.set(navigable.page.id, sent.navigable)
@@ -515,6 +520,16 @@ export const dispatchInput = Effect.fnUntraced(
     for (const event of events) {
       switch (event._tag) {
         case "Mouse": {
+          const button = buttons[event.button] ?? 0
+          // A release in place goes, with no move, to the context that has the pointer. Firefox checks only a move
+          // against the viewport, so it takes this wherever the pointer is. It ignores the release of a button that
+          // isn't down, so a refused gesture needs no account of where it stopped
+          if (event.inPlace) {
+            const to = captured(state, state.mouseCapture, navigable.page.id)?.navigable ?? pointerContext()
+            if (event.buttons === 0) state.mouseCapture.delete(navigable.page.id)
+            pointer("strider-mouse", to).push({ type: "pointerUp", button })
+            break
+          }
           sent = yield* aim(event.x, event.y, state.mouseCapture)
           if (frameless) {
             if (event.buttons === 0) state.mouseCapture.delete(navigable.page.id)
@@ -522,7 +537,6 @@ export const dispatchInput = Effect.fnUntraced(
           }
           yield* crossFrames(event.x, event.y)
           const actions = pointer("strider-mouse")
-          const button = buttons[event.button] ?? 0
           if (inside(event.x, event.y)) actions.push({ type: "pointerMove", ...Matrix.local(sent, event.x, event.y) })
           if (event.type !== "move") actions.push({ type: event.type === "down" ? "pointerDown" : "pointerUp", button })
           break

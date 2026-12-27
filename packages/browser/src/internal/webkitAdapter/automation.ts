@@ -399,7 +399,9 @@ export const reportDialog = Effect.fnUntraced(function*(
 
 /**
  * Input that opens a dialog returns once the dialog is decided, as on every backend; Automation's returns as it
- * opens, so the adapter looks for one before the input returns (QUIRKS.md, Q224).
+ * opens, so the adapter looks for one before the input returns (QUIRKS.md, Q224). The wait for the decision ends as a
+ * command's wait for its reply does, at the operation's deadline if there is one, and otherwise, as for a held input's
+ * release, after `Protocol.CommandTimeout`: it then fails as a command left unanswered.
  */
 export const settleDialog = Effect.fnUntraced(function*(
   state: State,
@@ -414,8 +416,21 @@ export const settleDialog = Effect.fnUntraced(function*(
   )
   if (!showing) return
   if (page.dialog === undefined) yield* reportDialog(state, page, handle, process)
+  const deadline = yield* ProtocolClient.CommandDeadline
+  const millis = Option.isSome(deadline)
+    ? yield* BrowserClock.left(deadline.value)
+    : Duration.toMillis(yield* Protocol.CommandTimeout)
   // The dialog's end reaches the model as a fact, which wakes the wait
-  yield* state.buffer.waitFor(() => page.dialog === undefined || page.ended ? true : undefined)
+  const decided = yield* state.buffer.waitFor(() => page.dialog === undefined || page.ended ? true : undefined).pipe(
+    BrowserClock.timeoutOption(millis)
+  )
+  if (Option.isNone(decided)) {
+    return yield* Effect.fail(
+      new Protocol.ProtocolError({
+        reason: new Protocol.NoReply({ method: "WebKit dialog decision", timeout: Duration.millis(millis) })
+      })
+    )
+  }
 })
 
 // Stock WebKit's Automation reports a dialog only when asked, and not its kind (QUIRKS.md, Q206)
