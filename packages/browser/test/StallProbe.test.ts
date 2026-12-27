@@ -1,5 +1,5 @@
 /** The macOS stall probe's parts that need no macOS: when it pings and captures, what it samples, and shortening. */
-import { spawn } from "node:child_process"
+import { spawn, spawnSync } from "node:child_process"
 import { once } from "node:events"
 import * as fs from "node:fs"
 import * as os from "node:os"
@@ -131,5 +131,27 @@ describe("stall probe", () => {
     assert.lengthOf(pings, 0)
     assert.lengthOf(captures, 0)
     cat.kill("SIGKILL")
+  })
+
+  it("pings on time in a process with nothing else to wake it", async () => {
+    const module = new URL("./integration/stallProbe.ts", import.meta.url).href
+    // The only other timer is far off, as in a test waiting on a stopped browser.
+    const script = `
+      const { settings, watch } = await import(${JSON.stringify(module)})
+      settings.thresholdMs = 100
+      const start = performance.now()
+      const idle = setTimeout(() => process.exit(1), 5000)
+      const watched = watch({ pid: 1, exitCode: null, signalCode: null }, [], () => {}, () => {
+        process.stdout.write(String(Math.round(performance.now() - start)))
+        clearTimeout(idle)
+        return false
+      })
+      watched.sent()
+      watched.received()
+      watched.sent()
+    `
+    const run = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8" })
+    assert.strictEqual(run.status, 0, run.stderr)
+    assert.isBelow(Number(run.stdout), 2_000)
   })
 })
