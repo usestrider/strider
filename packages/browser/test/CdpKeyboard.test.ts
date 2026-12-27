@@ -34,8 +34,11 @@ const stroke = (
   autoRepeat: false
 })
 
-/** Sends `events` to a page of a browser with this user agent, and returns each key event's parameters. */
-const keyEventsSent = (userAgent: string, events: ReadonlyArray<Adapter.InputEvent>) =>
+/**
+ * Sends `events` to a page of a browser with this user agent, and returns each key event's parameters. A key event
+ * of type `closesOn` gets no reply: the page closes instead, as one a handler closes does.
+ */
+const keyEventsSent = (userAgent: string, events: ReadonlyArray<Adapter.InputEvent>, closesOn?: string) =>
   withProtocolScheduler((drain) =>
     Effect.gen(function*() {
       const browser = yield* makeBrowser
@@ -45,6 +48,13 @@ const keyEventsSent = (userAgent: string, events: ReadonlyArray<Adapter.InputEve
         while (true) {
           const command = yield* browser.next
           sent.push(command)
+          if (closesOn !== undefined && command.params?.type === closesOn) {
+            yield* browser.receive({
+              method: "Target.detachedFromTarget",
+              params: { sessionId: "S1", targetId: "T1" }
+            })
+            continue
+          }
           const result = command.method === "Browser.getVersion"
             ? {
               protocolVersion: "1.3",
@@ -205,6 +215,12 @@ describe("access keys", () => {
         "rawKeyDown",
         "char"
       ])
+    }))
+
+  it.effect("completes a key down whose access key closes the page", () =>
+    Effect.gen(function*() {
+      const sent = yield* keyEventsSent(linux, [stroke("down", x, ["Alt"])], "char")
+      assert.deepStrictEqual(sent.map((params) => params.type), ["rawKeyDown", "char"])
     }))
 
   it.effect("keeps a macOS editing command on the key down", () =>

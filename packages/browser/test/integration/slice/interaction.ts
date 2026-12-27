@@ -3583,46 +3583,52 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           assert.strictEqual((yield* browser.pages).length, before)
         })), timeout)
 
-      it.effect("a key pressed with the access key modifiers activates the element", () =>
-        Effect.scoped(Effect.gen(function*() {
-          const { url } = yield* fixture(() =>
-            `<input id="text" value="one two"><button accesskey="b" onclick="log('click')">Go</button><p id="out"></p><script>const log=(entry)=>out.textContent+=entry+";";for(const type of ["keydown","keypress"])addEventListener(type,(e)=>{if(e.code==="KeyB"||e.code==="KeyY")log(type+" "+e.code)})</script>`
-          )
-          const page = yield* newPage
-          yield* page.goto(url, { waitUntil: "load" })
-          const field = page.locator("#text")
-          const out = page.locator("#out")
-          // Each browser's own chord for a page's access keys, which macOS changes for Chromium and Firefox
-          const mac = process.platform === "darwin"
-          const modifiers = name === "WebKit"
-            ? ["Alt" as const]
-            : mac
-            ? ["Control" as const, "Alt" as const]
-            : name === "Firefox"
-            ? ["Alt" as const, "Shift" as const]
-            : ["Alt" as const]
-          yield* field.focus()
-          yield* page.evaluateInMainWorld(() => (document.getElementById("text") as HTMLInputElement).select())
-          yield* page.keyboard.press("ArrowRight")
-          yield* page.keyboard.press("b", { modifiers })
-          const logged = yield* out.readText
-          if (name !== "Chromium") {
-            // WebKit clicks before the page's `keydown`, and the others after it
-            assert.deepStrictEqual(logged.split(";").filter(Boolean).sort(), ["click", "keydown KeyB"])
-            return
-          }
-          assert.strictEqual(logged, "keydown KeyB;click;")
-          // On macOS, Control+Option+B also moves the caret a word back, as it does for a person
-          assert.strictEqual(
-            yield* page.evaluateInMainWorld(() => (document.getElementById("text") as HTMLInputElement).selectionStart),
-            mac ? 4 : 7
-          )
-          // No element has this letter, and the key still types nothing
-          yield* field.focus()
-          yield* page.keyboard.press("y", { modifiers })
-          assert.strictEqual(yield* out.readText, "keydown KeyB;click;keydown KeyY;")
-          assert.strictEqual(yield* field.readValue, "one two")
-        })), timeout)
+      it.effect(
+        "a key pressed with the access key modifiers activates the element",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<input id="text" value="one two"><button accesskey="b" onclick="log('click')">Go</button><p id="out"></p><script>const log=(entry)=>out.textContent+=entry+";";for(const type of ["keydown","keypress"])addEventListener(type,(e)=>{if(e.code==="KeyB"||e.code==="KeyY")log(type+" "+e.code)})</script>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            const field = page.locator("#text")
+            const out = page.locator("#out")
+            // Each browser's own chord for a page's access keys, which macOS changes for Chromium and Firefox
+            const mac = process.platform === "darwin"
+            const modifiers = name === "WebKit"
+              ? ["Alt" as const]
+              : mac
+              ? ["Control" as const, "Alt" as const]
+              : name === "Firefox"
+              ? ["Alt" as const, "Shift" as const]
+              : ["Alt" as const]
+            yield* field.focus()
+            yield* page.evaluateInMainWorld(() => (document.getElementById("text") as HTMLInputElement).select())
+            yield* page.keyboard.press("ArrowRight")
+            yield* page.keyboard.press("b", { modifiers })
+            const logged = yield* out.readText
+            if (name !== "Chromium") {
+              // WebKit clicks before the page's `keydown`, and the others after it
+              assert.deepStrictEqual(logged.split(";").filter(Boolean).sort(), ["click", "keydown KeyB"])
+              return
+            }
+            assert.strictEqual(logged, "keydown KeyB;click;")
+            // On macOS, Control+Option+B also moves the caret a word back, as it does for a person
+            assert.strictEqual(
+              yield* page.evaluateInMainWorld(() =>
+                (document.getElementById("text") as HTMLInputElement).selectionStart
+              ),
+              mac ? 4 : 7
+            )
+            // No element has this letter, and the key still types nothing
+            yield* field.focus()
+            yield* page.keyboard.press("y", { modifiers })
+            assert.strictEqual(yield* out.readText, "keydown KeyB;click;keydown KeyY;")
+            assert.strictEqual(yield* field.readValue, "one two")
+          })),
+        timeout
+      )
 
       it.effect(
         "the platform's editing shortcuts select, copy, paste, and undo",
