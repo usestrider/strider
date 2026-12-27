@@ -52,7 +52,7 @@ const reply = (id: number) => `${JSON.stringify({ id, result: {} })}\0`
 const event = `${JSON.stringify({ method: "Page.lifecycleEvent", params: {} })}\0`
 
 /** A watched pipe whose commands are stubbed: `ps` lists the table above and every other command says it ran. */
-const probe = (thresholdMs = 10_000, pingMs = 5_000) => {
+const probe = (thresholdMs = 10_000, pingMs = 5_000, written?: (failed: (error: Error) => void) => void) => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "strider-stall-probe-"))
   directories.push(directory)
   const captures: Array<Capture> = []
@@ -75,8 +75,9 @@ const probe = (thresholdMs = 10_000, pingMs = 5_000) => {
     { pid: 100, exitCode: null, signalCode: null },
     [],
     (kind, payload) => traced.push([kind, payload]),
-    (message) => {
+    (message, failed) => {
       pings.push(message)
+      written?.(failed)
       return true
     }
   )
@@ -222,6 +223,29 @@ describe("stall probe", () => {
     await pass(5_000)
     assert.lengthOf(pings, 1)
     assert.lengthOf(captures, 0)
+  })
+
+  it("records a ping the pipe refuses, and captures nothing", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setImmediate", "performance"] })
+    const { captures, traced, watched } = probe(10_000, 5_000, (failed) => failed(new Error("write EPIPE")))
+    watched.sent(command(1, "Browser.getVersion"))
+    watched.received(reply(1))
+    watched.sent(command(2, "Runtime.evaluate"))
+    await pass(60_000)
+    assert.include(String(traced.find(([kind]) => kind === "stall-probe-ping-error")?.[1]), "EPIPE")
+    assert.lengthOf(captures, 0)
+  })
+
+  it("delivers a capture to the callback set when it started", async () => {
+    const { captures, watched } = fake()
+    watched.sent(command(1, "Browser.getVersion"))
+    vi.advanceTimersByTime(10_000)
+    vi.advanceTimersToNextTimer()
+    const later: Array<Capture> = []
+    settings.onCapture = (capture) => later.push(capture)
+    await pass(100)
+    assert.lengthOf(captures, 1)
+    assert.lengthOf(later, 0)
   })
 
   it("captures a pipe that never replies without pinging it", async () => {
