@@ -12376,6 +12376,29 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
       }
 
       it.effect(
+        "scrolls by the next wheel alone after one refused outside the viewport",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<p id="wheeled"></p><script>window.events = [];addEventListener('wheel', event => {` +
+              `events.push('wheel ' + event.deltaY); wheeled.textContent = events.join() })</script>`
+            )
+            const page = yield* newPage
+            yield* page.emulate({ viewport: { width: 700, height: 700 } })
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.mouse.move({ x: 600, y: 600 })
+            yield* page.emulate({ viewport: { width: 500, height: 500 } })
+            yield* outsideViewport(page, page.mouse.wheel({ x: 0, y: 300 }))
+            yield* page.mouse.move({ x: 100, y: 100 })
+            yield* page.mouse.wheel({ x: 0, y: 100 })
+            // A wheel event may reach the page after its input returns
+            yield* page.locator("#wheeled").pipe(Expect.toHaveText(/^wheel/))
+            assert.deepStrictEqual(yield* inputEvents(page), ["wheel 100"])
+          })),
+        timeout
+      )
+
+      it.effect(
         "clicks after a hold refused because the viewport shrank past the pointer, outside the viewport",
         () =>
           Effect.scoped(Effect.gen(function*() {
