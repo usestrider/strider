@@ -5531,12 +5531,18 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
 
   /**
    * The 2D part of what an element's `rotate`, `scale` and `transform` do to what it draws: nothing with
-   * `display: contents`, which has no box to transform, though a browser can still report one.
+   * `display: contents`, which has no box to transform, or on a plain inline box, which CSS doesn't transform, though
+   * a browser can still report one for either. A plain inline box is an HTML element with `display: inline` and no
+   * client size: Firefox also reports `inline` for a button and for SVG elements, whose transforms are drawn.
    */
   const linearOf = (element: Element): Linear => {
     const { display, rotate, scale, transform } = getComputedStyle(element)
     let map: Linear = [1, 0, 0, 1]
     if (display === "contents") return map
+    if (
+      display === "inline" && isHTMLElement(element) && dom.clientWidth(element) === 0 &&
+      dom.clientHeight(element) === 0
+    ) return map
     if (transform !== "none") {
       const values = transform.slice(transform.indexOf("(") + 1, -1).split(",").map(Number)
       const second = transform.startsWith("matrix3d") ? 4 : 2
@@ -5561,7 +5567,10 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
    * The viewport pixels per pixel along the axis of a scroller that can't be measured, from the transforms on it and
    * around it, scaled to match the measured one. Where they don't agree with the measurement, as under a 3D
    * transform, or the two axes don't give the scroller's drawn bounding rect from its `width` and `height`, as where
-   * a computed transform isn't drawn, it is taken a quarter turn from the measured axis.
+   * a computed transform isn't drawn, it is taken a quarter turn from the measured axis. An error in the axis
+   * misplaces content along the direction the scroller scrolls, so the rect may be off by no more than a share of its
+   * drawn length that way: a share of each side of the rect would let a long, low box be wrong by more than its
+   * height.
    */
   const otherAxis = (
     scroller: Element,
@@ -5582,8 +5591,9 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       const axis = [other[0]! * scale, other[1]! * scale] as const
       const [across, down] = horizontal ? [measured, axis] : [axis, measured]
       // An affine transform draws the box's bounding rect this wide and high
+      const tolerance = Math.hypot(...measured) * Math.max(1, 0.02 * (horizontal ? width : height))
       const fits = (drawn: number, i: 0 | 1) =>
-        Math.abs(Math.abs(across[i]) * width + Math.abs(down[i]) * height - drawn) <= Math.max(1, 0.02 * drawn)
+        Math.abs(Math.abs(across[i]) * width + Math.abs(down[i]) * height - drawn) <= tolerance
       if (fits(rect.width, 0) && fits(rect.height, 1)) return axis
     }
     return horizontal ? [-measured[1], measured[0]] : [measured[1], -measured[0]]
@@ -5665,7 +5675,8 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   /**
    * Scrolls text into view: each scrolling ancestor, innermost first, then the window. A transform can rotate, skew,
    * scale or mirror how an ancestor's content moves, so the text's place in each scrollport, and the scroll that
-   * aligns it, are solved from the ancestor's axes, measured by how far the text moves.
+   * aligns it, are solved from the ancestor's axes, measured by how far the text moves where the ancestor scrolls that
+   * way, and inferred from the transforms where it doesn't.
    */
   const scrollTextIntoView = (element: Element, text: Text, block: Alignment, inline: Alignment): void => {
     const bounds = () => union(textRects(text))
