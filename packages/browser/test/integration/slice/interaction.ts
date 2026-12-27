@@ -1673,7 +1673,13 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
       it.effect("clicks in a frame translated inside a closed shadow root", () =>
         Effect.scoped(Effect.gen(function*() {
           const { origin } = yield* site
-          const child = fixtureUrl((yield* site).origin, offCentre(40, 230))
+          // The frame counts its clicks, since what the first one wrote would answer for the second
+          const child = fixtureUrl(
+            (yield* site).origin,
+            `${
+              offCentre(40, 230)
+            }<script>let n=0;addEventListener("click",()=>document.body.dataset.clicks=++n)</script>`
+          )
           const page = yield* newPage
           // The iframe is in the light DOM. Only the ancestor moving its slot is inside the closed root.
           yield* page.goto(
@@ -1688,12 +1694,9 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           assert.strictEqual(yield* frame.locator("#go").count, 1)
           yield* frame.locator("#go").click().pipe(Deadline.within("3 seconds"))
           yield* assertCentred(frame)
-          // What the first click wrote would answer for the second
-          yield* frame.locator("#out").evaluate((out) => {
-            out.textContent = ""
-          })
           yield* page.mouse.click({ x: 40 + 18 + 60 + 240, y: 40 + 18 + 20 + 45 })
           yield* assertCentred(frame)
+          assert.deepStrictEqual(yield* frame.locator("body").readAttribute("data-clicks"), Option.some("2"))
         })), timeout)
 
       for (
