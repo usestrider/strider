@@ -115,6 +115,9 @@ const framelessContext = Effect.fnUntraced(function*(state: State, page: Navigab
     if (child === undefined || child.page !== page || numbers.length !== 4 || numbers.some(Number.isNaN)) break
     let matrix = Matrix.translation(numbers[0]!, numbers[1]!)
     if (moved?.type !== "boolean" || !moved.value) {
+      // A frame of the context's origin that holds none of another is reached from the context, as Firefox places the
+      // point, so no plane is needed
+      if (originOf(child) === originOf(sent.navigable) && !crossesOrigin(child)) break
       const document = sent.navigable.document
       if (document === undefined || element?.type !== "node" || element.sharedId === undefined) break
       const plane = yield* Geometry.read(state, { document: document.id, binding: element.sharedId }, "frame").pipe(

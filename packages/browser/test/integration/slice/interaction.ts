@@ -1814,6 +1814,31 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         timeout
       )
 
+      it.effect("refuses input by coordinates into a frame it can't map", () =>
+        Effect.scoped(Effect.gen(function*() {
+          // Every backend with native point conversion maps the frame
+          if (yield* fullySupports("boundingBox.frameTransforms")) return
+          const { origin, crossSite } = yield* site
+          const page = yield* newPage
+          yield* page.goto(
+            fixtureUrl(
+              origin,
+              `<!doctype html><style>body{margin:0}</style><div style="perspective:400px">${
+                framed(fixtureUrl(crossSite, offCentre(90)), "transform:rotateY(35deg)")
+              }</div>`
+            ),
+            { waitUntil: "load" }
+          )
+          const frame = page.frame(page.locator("iframe"))
+          assert.strictEqual(yield* frame.locator("#go").count, 1)
+          const error = yield* page.mouse.click({ x: 190, y: 140 }).pipe(Effect.flip)
+          assert.deepInclude((error as { readonly reason: unknown }).reason, {
+            _tag: "Unsupported",
+            capability: "boundingBox.frameTransforms"
+          })
+          assert.strictEqual(yield* frame.locator("#out").readText, "")
+        })), timeout)
+
       it.effect("captures an element in a scaled frame", () =>
         Effect.scoped(Effect.gen(function*() {
           const { origin } = yield* site
