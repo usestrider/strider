@@ -5743,9 +5743,10 @@ document.querySelector("#holds").append(held, "y")
               "hELLO",
               "hELLO",
               "lEg",
-              // Chromium takes the non-breaking space as the label. Only the ends of the final name are trimmed.
+              // A non-breaking space is the group's label, so its title doesn't name it. A reference that gives only that
+              // is blank, as any is, and inside a longer name it's kept.
               "",
-              "",
+              "Other",
               "rEf   gRp",
               // A non-breaking space is text, in a label or a legend
               "",

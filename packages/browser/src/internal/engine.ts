@@ -4524,8 +4524,7 @@ export function engine(
     }
     // 2B: aria-labelledby, not followed twice
     if (!context.labelledBy) {
-      const targets = referencedElements(element, "aria-labelledby")
-      const parts = targets.map((target) =>
+      const parts = referencedElements(element, "aria-labelledby").map((target) =>
         nameOfElement(target, {
           ...context,
           labelledBy: true,
@@ -4535,8 +4534,7 @@ export function engine(
         })
       )
       const joined = parts.join(" ")
-      // A non-breaking space that is an option group's name is a name, so nothing else is taken in its place
-      if (joined.trim() !== "" || (targets.some((target) => isHTML(target, "optgroup")) && !blankGroupLabel(joined))) {
+      if (joined.trim() !== "") {
         nameSource(context, element, "label")
         return joined
       }
