@@ -3583,6 +3583,48 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           assert.strictEqual((yield* browser.pages).length, before)
         })), timeout)
 
+      it.effect(
+        "the platform's editing shortcuts select, copy, paste, and undo",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() => `<input id="text">`)
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            const input = page.locator("#text")
+            yield* input.fill("abc")
+            yield* input.focus()
+            const shortcut = { modifiers: [process.platform === "darwin" ? "Meta" as const : "Control" as const] }
+            const state = page.evaluateInMainWorld(() => {
+              const field = document.getElementById("text") as HTMLInputElement
+              return [field.value, field.selectionStart, field.selectionEnd]
+            })
+            // Every step is taken before any is checked, so a failure shows what each one did
+            yield* page.keyboard.press("a", shortcut)
+            const selected = yield* state
+            yield* page.keyboard.press("c", shortcut)
+            const copied = yield* state
+            yield* page.keyboard.press("ArrowRight")
+            const moved = yield* state
+            yield* page.keyboard.press("v", shortcut)
+            const pasted = yield* state
+            // Control+z undoes nothing on stock WebKit, so it isn't checked there
+            const undone = name === "WebKit"
+              ? {}
+              : yield* page.keyboard.press("z", shortcut).pipe(
+                Effect.andThen(input.readValue),
+                Effect.map((value) => ({ undone: value }))
+              )
+            assert.deepStrictEqual({ selected, copied, moved, pasted, ...undone }, {
+              selected: ["abc", 0, 3],
+              copied: ["abc", 0, 3],
+              moved: ["abc", 3, 3],
+              pasted: ["abcabc", 6, 6],
+              ...(name === "WebKit" ? {} : { undone: "abc" })
+            })
+          })),
+        timeout
+      )
+
       it.effect("taps a target whose touchstart removes its iframe", () =>
         Effect.scoped(Effect.gen(function*() {
           if (!(yield* supports("input.touch"))) return
