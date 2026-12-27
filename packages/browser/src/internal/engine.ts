@@ -3932,16 +3932,33 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     return true
   }
 
+  /** Whether a block around has a `::first-letter` of this `text-transform`, other than that block's own. */
+  const outerFirstLetterHas = (block: Element, transform: string): boolean => {
+    for (let box = flatParent(block); box !== null; box = flatParent(box)) {
+      const style = getComputedStyle(box)
+      if (style.display === "contents") continue
+      const meets = elementFirstLetterBox(box, style.display)
+      if (meets === "inline") continue
+      if (meets === "apart") return false
+      const outer = getComputedStyle(box, "::first-letter").textTransform
+      if (outer === transform && outer !== style.textTransform) return true
+      if (meets === "own") return false
+    }
+    return false
+  }
+
   /**
    * Whether the `::first-letter` WebKit computes for a block can be an outer block's. WebKit gives a block with no
    * such rule the one of a block around it wherever the block comes first in its parent, without asking whether
-   * that parent comes first in turn, and computed style doesn't say whose it is. It can't be an outer one's after
-   * text or an in-flow block among the block's siblings. Otherwise it can when a block around has a `::first-letter`
-   * with the same `text-transform`, other than that block's own. This misses a block with its own rule of the same
+   * that parent comes first in turn, and computed style doesn't say whose it is. It can be an outer one's when a
+   * block around has a `::first-letter` with the same `text-transform`, other than that block's own, unless text or
+   * an in-flow block comes before the block among its siblings. This misses a block with its own rule of the same
    * transform as an outer one, with nothing before it to tell them apart, whose letter is then read only if the
    * outer one reaches it.
    */
   const canBeOuterFirstLetter = (block: Element, transform: string): boolean => {
+    // Asked first: the walk over the siblings grows with their number, and each block of a row would make it
+    if (!outerFirstLetterHas(block, transform)) return false
     for (let sibling = previousFlatSibling(block); sibling !== null; sibling = previousFlatSibling(sibling)) {
       if (isText(sibling)) {
         if (!blank(dom.nodeValue(sibling) ?? "")) return false
@@ -3954,17 +3971,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         ) return false
       }
     }
-    for (let box = flatParent(block); box !== null; box = flatParent(box)) {
-      const style = getComputedStyle(box)
-      if (style.display === "contents") continue
-      const meets = elementFirstLetterBox(box, style.display)
-      if (meets === "inline") continue
-      if (meets === "apart") return false
-      const outer = getComputedStyle(box, "::first-letter").textTransform
-      if (outer === transform && outer !== style.textTransform) return true
-      if (meets === "own") return false
-    }
-    return false
+    return true
   }
 
   /**
