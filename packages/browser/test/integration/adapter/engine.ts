@@ -5416,6 +5416,7 @@ for (const option of document.querySelectorAll("[data-s]")) {
 <option data-s="aB<br>cD"></option>
 <option contenteditable="true">eDited</option>
 </select>
+<div><option data-s="aB <span contenteditable>secret</span>"></option></div>
 <script>
 for (const option of document.querySelectorAll("[data-s]")) {
   const parsed = document.createElement("div")
@@ -5442,6 +5443,12 @@ for (const option of document.querySelectorAll("[data-s]")) {
                 [{ _tag: "Accessible", value: "eDited", from: "text", fieldContent: true }, []]
               ]
             )
+            // Outside a select, the option is no field, but the editor inside it is
+            assert.deepStrictEqual(answer.root.children[1]!.name, {
+              _tag: "Accessible",
+              value: "aB secret",
+              fieldContent: true
+            })
           }), timeout)
 
         it.effect("what renders nothing separates nothing in a name, and a rendered wbr does", () =>
