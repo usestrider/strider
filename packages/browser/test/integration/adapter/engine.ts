@@ -5305,7 +5305,14 @@ i::before {
 <h1 data-t><a href=x>one<br></a><a href=x>two</a></h1>
 <h1 data-t>one<strong><br>two</strong></h1>
 <h1 data-t>one<em>x<br></em>two</h1>
-<h1 data-t><strong>one<br style="display:contents"></strong>two</h1>`
+<h1 data-t><strong>one<br style="display:contents"></strong>two</h1>
+<h1 data-t>one<br inert>three</h1>
+<h1 data-t>one<br role=none>three</h1>
+<h1 data-t>one<wbr aria-hidden=TRUE>three</h1>
+<h1 data-t>one<span aria-hidden=true><span style="display:block">x</span></span>three</h1>
+<h1 data-t>one<i style="display:inline-block" id=icon></i>three</h1>
+<h1 data-t>one<i style="display:inline-block" role=presentation></i>three</h1>
+<h1 data-t>one<span style="display:inline-block"><svg aria-hidden=true><path d="M0 0h5v5z"/></svg></span>three</h1>`
             )
             assert.deepStrictEqual(namesOf(yield* send(marked)), [
               "onetwo",
@@ -5331,7 +5338,14 @@ i::before {
               "one two",
               "one two",
               "onex two",
-              "onetwo"
+              "onetwo",
+              "onethree",
+              "onethree",
+              "onethree",
+              "one three",
+              "one three",
+              "onethree",
+              "onethree"
             ])
           }), timeout)
 
@@ -5369,7 +5383,10 @@ i::before {
 <h1 data-t>one<output>x</output>two</h1>
 <h1 data-t aria-owns=o1>one</h1><span id=o1>two</span>
 <div role=button data-t aria-owns="o2 o3">one</div><span id=o2>two</span><span id=o3>three</span>
-<div><span role=button data-t aria-owns=o4>one</span><span id=o4>two</span></div>`
+<div><span role=button data-t aria-owns=o4>one</span><span id=o4>two</span></div>
+<h1 data-t>one<img role=presentation src="data:,">three</h1>
+<h1 data-t>one<img inert src="data:,">three</h1>
+<h1 data-t>one<svg role="presentation" width=10 height=10><path d="M0 0h5v5z"/></svg>three</h1>`
             )
             assert.deepStrictEqual(namesOf(yield* send(marked)), [
               "one two three",
@@ -5399,7 +5416,10 @@ i::before {
               "one two",
               "one two",
               "one twothree",
-              "onetwo"
+              "onetwo",
+              "onethree",
+              "onethree",
+              "onethree"
             ])
           }), timeout)
 
@@ -5438,7 +5458,8 @@ i::before {
 <h1 data-t>zero<strong><div>one</div>two</strong>three</h1>
 <h1 data-t>zero<b><div>one</div>two</b>three</h1>
 <h1 data-t>zero<b id=y>one<div aria-hidden=true>x</div>two</b>three</h1>
-<h1 data-t>Cart<a href=x>x<i style="display:inline-block">3</i></a>items</h1>`
+<h1 data-t>Cart<a href=x>x<i style="display:inline-block">3</i></a>items</h1>
+<h1 data-t>one<span role=presentation tabindex=0><img src="data:," alt=two></span>three</h1>`
               )
               assert.deepStrictEqual(namesOf(yield* send(marked)), [
                 "zerohel twothree",
@@ -5460,7 +5481,8 @@ i::before {
                 "zeroone two three",
                 "zero one twothree",
                 "zeroone two three",
-                "Cartx 3items"
+                "Cartx 3items",
+                "onetwothree"
               ])
             }),
           timeout
