@@ -1756,6 +1756,11 @@ export const contents = (
             world: ""
           },
           {
+            name: "auto-rotating circle motion path",
+            css: "offset-path:circle(50px at 50px 50px);offset-distance:25%;offset-rotate:auto;offset-anchor:0 0",
+            world: ""
+          },
+          {
             name: "3D and perspective",
             css: "transform:rotateY(35deg) rotateX(20deg) translateZ(25px)",
             world: "perspective:600px;perspective-origin:0 0"
