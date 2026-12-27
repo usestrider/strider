@@ -2426,6 +2426,34 @@ export const declarations = (
           }), timeout)
       }
 
+      it.effect("decides nothing by default when a page aborts fetches as they start under a route", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* SharedContext.newPage
+          yield* page.goto(`${origin}/hello`)
+          yield* page.route(`${origin}/dropped*`, () =>
+            Route.fulfill(HttpServerResponse.text("dropped")))
+          yield* page.route(`${origin}/after`, () =>
+            Route.fulfill(HttpServerResponse.text("after")))
+          yield* page.evaluateInMainWorld(() => {
+            for (let i = 0; i < 20; i++) {
+              const controller = new AbortController()
+              void fetch(`/dropped?${i}`, { signal: controller.signal }).catch(() => {})
+              controller.abort()
+            }
+          })
+          // A later request's answer comes after the replies to the answers sent before it
+          assert.strictEqual(
+            yield* page.evaluateInMainWorld(() =>
+              fetch("/after").then((r) =>
+                r.text()
+              )
+            ),
+            "after"
+          )
+          assert.deepStrictEqual((yield* AutoResolution.history(page)).entries, [])
+        }), timeout)
+
       it.effect("reports only the original response when a response header change is refused", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
