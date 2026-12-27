@@ -3441,7 +3441,8 @@ bindings and Chrome's Edit menu held with `Meta`, `Control`, or `Alt` that Chrom
 browser's user agent says whether it runs on macOS, so an attached browser is covered, though one launched with a
 `--user-agent` naming another system is not. A chord is matched by the character typed, so `Meta+a` selects all on
 any Latin layout, rather than by the key's place, which on a French layout is `q`'s. `Home`, `End`, `PageUp`, and
-`PageDown` with no such modifier stay as Chromium has them: a Mac keyboard's `Home` scrolls and leaves the caret,
-where Strider moves it to the start of the line as on other systems, so a script behaves the same on both. Rejected:
-matching by place, as Playwright does; and sending commands on every system, where Chromium's table already has its
-shortcuts.
+`PageDown` with no such modifier stay as Chromium has them. A Mac keyboard's `Home` and `End` scroll and leave the
+caret, where Strider moves it along the line as on other systems, so a script that uses them behaves the same on
+both. `PageUp` and `PageDown` don't: on macOS they scroll and leave the caret, as on a Mac keyboard, and elsewhere
+they move it. Rejected: matching by place, as Playwright does; and sending commands on every system, where Chromium's
+table already has its shortcuts.

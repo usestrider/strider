@@ -201,8 +201,9 @@ export interface HeldKey {
  *
  * Editing shortcuts are those of the browser's system, so on macOS `Meta+a` selects all, and `Control+a` moves the
  * caret to the start of the paragraph. On Chromium there, a shortcut held with `Meta`, `Control`, or `Alt` edits as
- * on a Mac keyboard, matched by the character, on any layout. `Home`, `End`, `PageUp`, and `PageDown` alone do what
- * they do on other systems. Copying in a headed browser writes to the machine's clipboard.
+ * on a Mac keyboard, matched by the character, on any layout. Also there, `Home` and `End` alone move the caret along
+ * the line, as on other systems, and `PageUp` and `PageDown` alone scroll and leave the caret, as on a Mac. Copying
+ * in a headed browser writes to the machine's clipboard.
  *
  * @stability unstable
  * @category models
