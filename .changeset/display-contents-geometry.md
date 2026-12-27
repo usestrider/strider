@@ -14,6 +14,7 @@ ancestors, the overflow clip is approximate when that element is rotated or skew
 probes the centre of each line's remaining part after that element's native intersection and overflow clip, so
 `pointer-events: none` on that element hides the text, and where the browser's observer doesn't clip a target by its own
 `clip-path` (Firefox and WebKit) or a non-rectangular clip leaves that part's centre inside or outside the shape, that
-remaining part counts as wholly shown or wholly hidden; text in a skewed container
-that scrolls on one axis only may not be scrolled into reach. An explicit `position` is measured from the top left of
+remaining part counts as wholly shown or wholly hidden; text in a container that
+scrolls on one axis only and is both skewed and turned in 3D under perspective, or, on WebKit, skewed by an SVG
+`transform` attribute, may not be scrolled into reach. An explicit `position` is measured from the top left of
 those bounds. Screenshot `mask` boxes cover the same bounds.
