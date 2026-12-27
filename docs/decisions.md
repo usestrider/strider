@@ -2594,7 +2594,8 @@ On Chromium, pointer input (mouse, wheel and touch) whose points all land in fra
 
 A `data:`, `blob:`, or `about:` URL is no network request: on every backend, Strider reports no request, response, or
 route pause for one, and a navigation to one commits with no response. Each adapter drops such a request where it
-receives it, and continues any pause for it. The navigation docs already promised no response for these, Playwright's
+receives it. Chromium's and stock WebKit's continue a pause for one; Firefox's sends nothing, since Firefox announces a
+`data:` load as blocked and never holds it. The navigation docs already promised no response for these, Playwright's
 `goto` and `reload` resolve to `null` for them, and the browsers disagree: Chromium and stock WebKit report `data:` and
 `blob:` as requests, Firefox reports `data:` but not `blob:`, and stock WebKit reports `about:srcdoc` and `about:blank`
 error-page loads through `Network.requestWillBeSent`. Reporting each browser's own events was rejected: the same page
