@@ -2456,7 +2456,9 @@ export const declarations = (
             "after"
           )
           // Chromium can cancel the fetches before it pauses them.
-          if (name === "Firefox") assert.isAtLeast(hits, 2)
+          if (name === "Firefox") {
+            assert.isAtLeast(hits, 2)
+          }
           assert.deepStrictEqual((yield* AutoResolution.history(page)).entries, [])
         }), timeout)
 

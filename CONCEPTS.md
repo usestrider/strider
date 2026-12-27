@@ -492,7 +492,7 @@ contexts must not be enabled by a host until expiry cleanup is available.
   - **Fallback.** Failure, interruption, scope exit, returning without a decision, or the deadline applies the phase-specific fallback, but only while the obligation is still pending. A route is the exception: one whose handler is interrupted by its own scope closing passes the token on, as `Fallthrough` does, so the routes below still decide; and removing a route stops it taking new tokens without interrupting the one it holds.
   - **Delivery.** A selected decision is delivered by a resolver independent of the handler fiber.
   - **No contradictions.** A timeout or disconnect after sending records `unknown` and never sends a contradictory fallback.
-  - **A request can end while paused.** The answer's reply says whether the browser still held it: a reply that nothing is held ends the obligation, which then gets no fallback and reports no automatic decision. A failure event alone doesn't prove that, since a browser can report a `keepalive` request failed and still hold it, so the answer is sent. Firefox's failure event does end the pause.
+  - **A request can end while paused.** The answer's reply says whether the browser still held it: a reply that nothing is held ends the obligation, which then gets no fallback, and a handler's decision refused this way reports no automatic decision. A handler that fell through or failed still gets the default, reported as one. A request's failure event ends no `request` or `response` pause: a browser can report a `keepalive` request failed and still hold it, and a running handler can still read the paused request. Only Chromium's `auth` pauses end on it.
 
 ## 6. Network
 

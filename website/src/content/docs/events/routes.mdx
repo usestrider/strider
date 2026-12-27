@@ -101,8 +101,9 @@ const asTestAccount = Effect.fn("asTestAccount")(function*(page: Page.Page) {
   as an [`AutoResolution`](/docs/events/events#event-modules) event, and its failure is logged, except a handler's
   own interruption. A handler interrupted because its route's scope closed falls through to the routes below
   instead, with nothing logged.
-- A request the browser no longer holds when a decision arrives, as when the page aborts it, has nothing left to
-  decide: the decision is dropped, with nothing logged and no `AutoResolution`.
+- A request the browser no longer holds when a route's decision arrives, as when the page aborts it, has nothing left
+  to decide: the decision is dropped, with nothing logged and no `AutoResolution` for it. A request no route decided,
+  as when every handler falls through, still gets the default, reported as one.
 
 Warnings use the [diagnostics preset](/docs/errors#secrets-and-urls) from the route's registration. If pending
 `fallthroughWith` changes can't be applied, the warning uses the preset of the last route to update those changes.

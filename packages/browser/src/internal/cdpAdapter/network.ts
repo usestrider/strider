@@ -285,10 +285,12 @@ const endAuthObligations = (
       obligation.networkId !== networkId ||
       !holders.has(obligation.target)
     ) continue
-    Kit.failPause(obligation, evidence, (evidence) => {
-      state.obligations.delete(id)
-      state.buffer.emit({ _tag: "ObligationEnded", obligation: id, reason: "targetGone", evidence })
-    })
+    if (obligation.resolving === true) {
+      obligation.endedEvidence ??= evidence
+      continue
+    }
+    state.obligations.delete(id)
+    state.buffer.emit({ _tag: "ObligationEnded", obligation: id, reason: "targetGone", evidence })
   }
 }
 

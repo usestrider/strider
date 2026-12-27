@@ -309,10 +309,10 @@ export const resolve = Effect.fnUntraced(function*(
         }
       })()
       yield* Kit.answerPause(
-        obligation,
+        id,
         send,
-        (evidence) => state.buffer.run(() => endPause(state, obligation, evidence)),
-        notHeld
+        notHeld,
+        (evidence) => state.buffer.run(() => endPause(state, obligation, evidence))
       )
       if (decision._tag === "Continue" && obligation.phase === "request") {
         // What WebKit accepted, kept only once it has: a refused continue leaves nothing to report

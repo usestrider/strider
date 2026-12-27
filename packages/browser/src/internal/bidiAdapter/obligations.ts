@@ -659,18 +659,6 @@ const endPause = (state: State, id: Adapter.ObligationId, evidence: string) => {
   }
 }
 
-/** Ends the pauses of a request that failed. One with an answer in flight is left to the answer's reply. */
-export const failPauses = (state: State, request: Network.Request) => {
-  const entry = state.requests.get(request)
-  for (const [id, obligation] of state.obligations) {
-    if (obligation._tag !== "PausedRequest" || obligation.request !== request) continue
-    Kit.failPause(obligation, "bidi:network.fetchError", (evidence) => {
-      releaseBody(state, request, entry, entry?.heldBody)
-      endPause(state, id, evidence)
-    })
-  }
-}
-
 /** Firefox's reply to an answer for an id it holds no request under. */
 const notHeld = (error: Protocol.ProtocolError) =>
   error.reason._tag === "Rejected" && error.reason.code === "no such request"
@@ -693,16 +681,11 @@ export const resolve = Effect.fnUntraced(function*(state: State, id: Adapter.Obl
       if (obligation.phase === "auth" && !credentials) yield* state.buffer.run(() => settleChallenge(state, entry))
       // Read before the answer: the request sent again can arrive before the answer's reply
       const held = entry?.heldBody
-      yield* Kit.answerPause(
-        obligation,
-        decide(state, obligation, decision),
-        (evidence) =>
-          state.buffer.run(() => {
-            releaseBody(state, obligation.request, entry, held)
-            endPause(state, id, evidence)
-          }),
-        notHeld
-      )
+      yield* Kit.answerPause(id, decide(state, obligation, decision), notHeld, (evidence) =>
+        state.buffer.run(() => {
+          releaseBody(state, obligation.request, entry, held)
+          endPause(state, id, evidence)
+        }))
       state.obligations.delete(id)
       releaseBody(state, obligation.request, entry, held)
       yield* state.buffer.run(() =>

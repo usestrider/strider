@@ -1073,16 +1073,27 @@ export const resolve = Effect.fnUntraced(
     const on = Protocol.on(obligation.target.session)
     switch (obligation._tag) {
       case "PausedRequest": {
+        obligation.resolving = true
+        const end = (evidence: string) =>
+          state.buffer.run(() => {
+            if (state.obligations.delete(id)) {
+              state.buffer.emit({ _tag: "ObligationEnded", obligation: id, reason: "targetGone", evidence })
+            }
+          })
+        // After the failure of a challenge's request, any refusal means the challenge ended
         yield* Kit.answerPause(
-          obligation,
+          id,
           decide(state, obligation, decision),
-          (evidence) =>
-            state.buffer.run(() => {
-              if (state.obligations.delete(id)) {
-                state.buffer.emit({ _tag: "ObligationEnded", obligation: id, reason: "targetGone", evidence })
-              }
-            }),
-          notHeld
+          (error) => obligation.endedEvidence ?? notHeld(error),
+          end
+        ).pipe(
+          Effect.onExit((exit) => {
+            if (Exit.isSuccess(exit)) return Effect.void
+            // An interrupted answer has no reply to say so
+            if (obligation.endedEvidence !== undefined) return end(obligation.endedEvidence)
+            obligation.resolving = false
+            return Effect.void
+          })
         )
         if (decision._tag === "Fail" && obligation.networkId !== undefined) {
           dropPendingEntry(state, requestKey(obligation.target, obligation.networkId), obligation.attribution)

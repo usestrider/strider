@@ -17038,18 +17038,31 @@ describe("a route's answer to a request Firefox no longer holds", () => {
     }
   })
 
-  for (const held of answers) {
-    it.effect(`sends and logs nothing for ${held.method} once the request's failure has arrived`, () =>
-      Effect.gen(function*() {
-        const request = yield* blocked(held, { [held.method]: refusal("no such request") })
-        yield* request.fail
-        yield* request.answer
-        assert.deepStrictEqual(request.commands(), [])
-        assert.deepStrictEqual(request.logged, [])
-        assert.strictEqual(request.state.obligations.size, 0)
-        assert.isTrue(request.facts.some((fact) => fact._tag === "ObligationEnded"))
-      }).pipe(Effect.scoped))
+  /** Holds `method`'s reply back, so the failure can arrive while it's in flight. */
+  const holdReply = Effect.fnUntraced(function*(state: State.State, method: string) {
+    const written = yield* Deferred.make<void>()
+    const reply = yield* Deferred.make<object, Protocol.ProtocolError>()
+    const sends: Array<string> = []
+    const send = state.send
+    Object.assign(state, {
+      send: (command: Protocol.Command<string, unknown, unknown>) =>
+        command.method === method
+          ? Effect.sync(() => void sends.push(command.method)).pipe(
+            Effect.andThen(Deferred.succeed(written, undefined)),
+            Effect.andThen(Deferred.await(reply))
+          )
+          : send(command)
+    })
+    return { written, reply, sends }
+  })
 
+  const replies = [
+    { name: "accepted", code: undefined },
+    { name: "refused \"no such request\"", code: "no such request" },
+    { name: "refused otherwise", code: "unknown error" }
+  ] as const
+
+  for (const held of answers) {
     it.effect(`takes ${held.method}'s "no such request" as the pause having ended`, () =>
       Effect.gen(function*() {
         const request = yield* blocked(held, { [held.method]: refusal("no such request") })
@@ -17058,76 +17071,81 @@ describe("a route's answer to a request Firefox no longer holds", () => {
         assert.deepStrictEqual(request.commands(), [held.method])
         assert.strictEqual(request.state.obligations.size, 0)
       }).pipe(Effect.scoped))
-  }
 
-  for (const accepted of [false, true]) {
-    it.effect(`ends the pause once when the failure arrives while an answer is ${accepted ? "accepted" : "refused"}`, () =>
+    it.effect(`sends ${held.method} once after the request's failure, and logs nothing for "no such request"`, () =>
       Effect.gen(function*() {
-        const request = yield* blocked(answers[1]!, {})
-        const written = yield* Deferred.make<void>()
-        const reply = yield* Deferred.make<object, Protocol.ProtocolError>()
-        const send = request.state.send
-        Object.assign(request.state, {
-          send: (command: Protocol.Command<string, unknown, unknown>) =>
-            command.method === "network.provideResponse"
-              ? Deferred.succeed(written, undefined).pipe(Effect.andThen(Deferred.await(reply)))
-              : send(command)
-        })
-        const answering = yield* Effect.forkChild(request.answer)
-        yield* Deferred.await(written)
+        const request = yield* blocked(held, { [held.method]: refusal("no such request") })
         yield* request.fail
-        yield* accepted ? Deferred.succeed(reply, {}) : Deferred.fail(reply, refusal("unknown error")())
-        yield* Fiber.join(answering)
+        assert.strictEqual(request.state.obligations.size, 1)
+        yield* request.answer
         assert.deepStrictEqual(request.logged, [])
-        assert.deepStrictEqual(request.commands(), [])
-        const ended = request.facts.filter((fact) => fact._tag === "ObligationEnded")
-        assert.deepStrictEqual(ended.map((fact) => fact.reason), [accepted ? "resolved" : "targetGone"])
+        assert.deepStrictEqual(request.commands(), [held.method])
+        assert.strictEqual(request.state.obligations.size, 0)
       }).pipe(Effect.scoped))
   }
 
   for (const bodySize of [0, 3]) {
-    for (const when of ["before the answer", "while it's accepted", "while it's refused", "in the reply"] as const) {
-      const body = bodySize === 0 ? "no body" : "its body once to each collector"
-      it.effect(`gives up ${body} when the request's failure comes ${when}`, () =>
-        Effect.gen(function*() {
-          const reply = yield* Deferred.make<object, Protocol.ProtocolError>()
-          const written = yield* Deferred.make<void>()
-          const request = yield* blocked(
-            answers[1]!,
-            when === "in the reply" ? { "network.provideResponse": refusal("no such request") } : {},
-            bodySize
-          )
-          for (const collector of ["A", "B"]) {
-            request.state.requestCollectors.set(collector as never, {
-              collector: collector as never,
-              scope: { _tag: "Browser" }
-            } as never)
-          }
-          if (when.startsWith("while")) {
-            const send = request.state.send
-            Object.assign(request.state, {
-              send: (command: Protocol.Command<string, unknown, unknown>) =>
-                command.method === "network.provideResponse"
-                  ? Deferred.succeed(written, undefined).pipe(Effect.andThen(Deferred.await(reply)))
-                  : send(command)
-            })
+    for (const when of ["before", "during"] as const) {
+      for (const { code, name } of replies) {
+        const body = bodySize === 0 ? "no body" : "its body once to each collector"
+        it.effect(`sends the answer once, ${name}, and gives up ${body}, with the failure ${when} it`, () =>
+          Effect.gen(function*() {
+            const request = yield* blocked(answers[1]!, {}, bodySize)
+            for (const collector of ["A", "B"]) {
+              request.state.requestCollectors.set(collector as never, {
+                collector: collector as never,
+                scope: { _tag: "Browser" }
+              } as never)
+            }
+            const held = yield* holdReply(request.state, "network.provideResponse")
+            if (when === "before") yield* request.fail
             const answering = yield* Effect.forkChild(request.answer)
-            yield* Deferred.await(written)
-            yield* request.fail
-            yield* when === "while it's accepted"
-              ? Deferred.succeed(reply, {})
-              : Deferred.fail(reply, refusal("unknown error")())
+            yield* Deferred.await(held.written)
+            if (when === "during") yield* request.fail
+            yield* code === undefined
+              ? Deferred.succeed(held.reply, {})
+              : Deferred.fail(held.reply, refusal(code)())
             yield* Fiber.join(answering)
-          } else {
-            if (when === "before the answer") yield* request.fail
-            yield* request.answer
-          }
-          yield* request.state.buffer.flush
-          yield* Effect.yieldNow
-          const given = request.commands().filter((method) => method === "network.disownData")
-          assert.strictEqual(given.length, bodySize === 0 ? 0 : 2)
-        }).pipe(Effect.scoped))
+            yield* request.state.buffer.flush
+            yield* Effect.yieldNow
+            assert.deepStrictEqual(held.sends, ["network.provideResponse"])
+            // A refusal that doesn't say the request is gone is logged and continued, whatever failed before it
+            const refused = code === "unknown error"
+            assert.strictEqual(request.logged.length, refused ? 1 : 0)
+            const commands = request.commands()
+            assert.deepStrictEqual(
+              commands.filter((method) => method !== "network.disownData"),
+              refused ? ["network.continueRequest"] : []
+            )
+            assert.strictEqual(
+              commands.filter((method) => method === "network.disownData").length,
+              bodySize === 0 ? 0 : 2
+            )
+            assert.strictEqual(request.state.obligations.size, 0)
+          }).pipe(Effect.scoped))
+      }
     }
+
+    it.effect(`reads the body of a paused request with ${bodySize === 0 ? "none" : "one"} after its failure`, () =>
+      Effect.gen(function*() {
+        const request = yield* blocked(answers[1]!, {}, bodySize)
+        const bytes = { type: "base64", value: "YWJj" }
+        const send = request.state.send
+        Object.assign(request.state, {
+          send: (command: Protocol.Command<string, unknown, unknown>) =>
+            command.method === "network.getData" ? Effect.succeed({ bytes }) : send(command)
+        })
+        yield* request.fail
+        const [id] = [...request.state.obligations.keys()]
+        const read = yield* Obligations.pausedRequestBody(request.state, id!)
+        assert.deepStrictEqual(
+          Option.map(read, (data) => new TextDecoder().decode(data)),
+          bodySize === 0
+            ? Option.none()
+            : Option.some("abc")
+        )
+        yield* request.answer
+      }).pipe(Effect.scoped))
   }
 
   it.effect("logs another refusal of a request still held once, then continues it", () =>
