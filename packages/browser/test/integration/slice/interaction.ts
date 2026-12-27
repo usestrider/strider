@@ -2116,19 +2116,26 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         "scrolls display: contents text past a boxless ancestor whose transform does not apply",
         () =>
           Effect.scoped(Effect.gen(function*() {
-            // The wrapper has no box. Its skew leaves the vertical axis unchanged but would tilt the horizontal
-            // axis, placing the text at the left edge well outside the short scrollport.
+            // Neither a box-less wrapper nor an inline box draws its transform. Each skew here would tilt one of the
+            // scroller's axes, placing the text at the left edge well outside the short scrollport.
             const page = yield* SharedContext.newPage
-            yield* page.setContent(
-              `<!doctype html><style>body{margin:0;overflow:hidden}</style>
-              <div style="display:contents;transform:skewY(45deg)">
-                <div style="width:400px;height:45px;overflow:hidden">
-                  <div style="height:1000px"></div><span id="go" style="display:contents">hi</span><div style="height:1000px"></div>
-                </div>
-              </div><output id="out"></output>${recordsClick}`
-            )
-            yield* page.locator("#go").click().pipe(Deadline.within("1 second"))
-            assert.strictEqual(JSON.parse(yield* page.locator("#out").readText).target, "go")
+            const wrappers = [
+              { tag: "div", style: "display:contents;transform:skewY(45deg)", box: "" },
+              { tag: "span", style: "transform:skewY(45deg)", box: "" },
+              { tag: "div", style: "display:contents;transform:skewX(20deg)", box: "transform:skewY(45deg)" }
+            ]
+            for (const { box, style, tag } of wrappers) {
+              yield* page.setContent(
+                `<!doctype html><style>body{margin:0;overflow:hidden}</style>
+                <${tag} style="${style}">
+                  <div style="position:absolute;left:100px;top:300px;width:400px;height:45px;overflow:hidden;${box}">
+                    <div style="height:1000px"></div><span id="go" style="display:contents">hi</span><div style="height:1000px"></div>
+                  </div>
+                </${tag}><output id="out"></output>${recordsClick}`
+              )
+              yield* page.locator("#go").click().pipe(Deadline.within("1 second"))
+              assert.strictEqual(JSON.parse(yield* page.locator("#out").readText).target, "go", style)
+            }
           })),
         timeout
       )
