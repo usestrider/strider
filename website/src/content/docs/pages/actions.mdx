@@ -555,6 +555,13 @@ at the caret with no key events, as an input method would, where `fill` replaces
 gets a `beforeinput` it can cancel, then `input`. On Firefox, which has no command for it, Strider dispatches that
 `beforeinput` itself, so its `isTrusted` is `false`. On Chromium, an element with an `EditContext` gets
 `textupdate` instead of `beforeinput`.
+
+On Chromium, a key goes to the page only and runs none of the browser's shortcuts: `F5` doesn't reload,
+`Alt+ArrowLeft` doesn't go back, and `Escape` doesn't leave fullscreen. Call
+[`page.reload`](/docs/api/browser/Page#Page.reload) and [`page.back`](/docs/api/browser/Page#Page.back) for the
+first two, and `document.exitFullscreen()` in the page for the last. Firefox and WebKit do leave fullscreen on
+`Escape`.
+
 `page.mouse` acts at coordinates, for canvases and maps. Neither checks anything. Holding a key or button is
 scoped, so a failed step never leaves it held:
 
