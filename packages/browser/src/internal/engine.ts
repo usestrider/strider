@@ -3422,9 +3422,9 @@ export function engine(
   /**
    * The CSS content an element or one of its pseudo-elements contributes to a name or to snapshot text, or
    * `undefined` for none (`parseCssContent`). A pseudo-element with content gives a string, empty where all of it is
-   * a counter or an image. A
-   * `display: none` or `visibility: hidden` pseudo-element contributes nothing, and one
-   * that isn't inline is separated by spaces.
+   * a counter or an image. A `display: none` or `visibility: hidden` pseudo-element contributes nothing, nor does one
+   * of an element with no box, as in a `display: none` subtree, which has none although `getComputedStyle` gives its
+   * `content`. One that isn't inline is separated by spaces.
    */
   const cssContent = (
     element: Element,
@@ -3436,6 +3436,7 @@ export function engine(
     const value = style.content
     if (value === "" || value === "none" || value === "normal") return undefined
     if (style.display === "none" || style.visibility === "hidden") return undefined
+    if (pseudo !== undefined && !laidOut(element)) return undefined
     const content = parseCssContent(element, value, pseudo, undefined, style)
     if (content === undefined || pseudo === undefined) return content
     if (!hidden && object !== undefined && !rendersObjectFallback(object) && !readsObjectPseudo(object, style)) {
