@@ -5397,7 +5397,8 @@ for (const option of document.querySelectorAll("[data-s]")) {
                 expectation: {
                   _tag: "AccessibleDescription",
                   expected: { _tag: "String", value: "tIt", exact: true },
-                  ignoreCase: false
+                  ignoreCase: false,
+                  not: false
                 }
               }),
               { _tag: "Expected", passed: true, observed: "tIt", changed: false }
