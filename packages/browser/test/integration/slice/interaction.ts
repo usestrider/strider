@@ -2113,6 +2113,27 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
       )
 
       it.effect(
+        "scrolls display: contents text past a boxless ancestor whose transform does not apply",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            // The wrapper has no box. Its skew leaves the vertical axis unchanged but would tilt the horizontal
+            // axis, placing the text at the left edge well outside the short scrollport.
+            const page = yield* SharedContext.newPage
+            yield* page.setContent(
+              `<!doctype html><style>body{margin:0;overflow:hidden}</style>
+              <div style="display:contents;transform:skewY(45deg)">
+                <div style="width:400px;height:45px;overflow:hidden">
+                  <div style="height:1000px"></div><span id="go" style="display:contents">hi</span><div style="height:1000px"></div>
+                </div>
+              </div><output id="out"></output>${recordsClick}`
+            )
+            yield* page.locator("#go").click().pipe(Deadline.within("1 second"))
+            assert.strictEqual(JSON.parse(yield* page.locator("#out").readText).target, "go")
+          })),
+        timeout
+      )
+
+      it.effect(
         "scrolls display: contents text into view in a skewed box with one axis to scroll",
         () =>
           Effect.scoped(Effect.gen(function*() {
