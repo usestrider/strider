@@ -27,7 +27,8 @@ const release: ReadonlyArray<Adapter.InputEvent> = [{
   button: "left",
   clickCount: 1,
   modifiers: { alt: false, control: false, meta: false, shift: false },
-  buttons: 0
+  buttons: 0,
+  inPlace: true
 }]
 
 const broken = (): Input.State => {
@@ -230,6 +231,31 @@ describe("uncertain modifier releases", () => {
   })
 })
 
+describe("Input.stoppedAt", () => {
+  const owed = (state: Input.State) =>
+    Option.match(state.broken, {
+      onNone: () => [],
+      onSome: ({ release }) => release.map((each) => `${each._tag} ${each.type}`)
+    })
+
+  it("owes only the release of Shift for a click refused at its move", () => {
+    const state = Input.make()
+    const events = Input.click(state, { x: 3, y: 1500 }, "left", 1, ["Shift"])
+    assert.deepStrictEqual(events.map((event) => event._tag), ["Key", "Mouse", "Mouse", "Mouse", "Key"])
+    Input.stoppedAt(events, 1)
+    Input.uncertain(state, "click", events)
+    assert.deepStrictEqual(owed(state), ["Key up"])
+  })
+
+  it("owes the release of the button for a drag refused at its end", () => {
+    const state = Input.make()
+    const events = Input.drag(state, { x: 3, y: 4 }, { x: 3, y: 1500 }, 1)
+    Input.stoppedAt(events, events.findIndex((event) => event._tag === "Mouse" && event.y === 1500))
+    Input.uncertain(state, "drag", events)
+    assert.deepStrictEqual(owed(state), ["Mouse up"])
+  })
+})
+
 describe("Input handover settlement", () => {
   for (const before of [true, false]) {
     it(`keeps older pending releases when cleanup settles ${before ? "before" : "after"} accounting`, () => {
@@ -323,7 +349,7 @@ it.effect("records unfinished cleanup before waking recovery and reports the res
       assert.strictEqual(sent.length, 1)
       const press = events[1]
       assert(press?._tag === "Mouse")
-      assert.deepStrictEqual(sent[0], { ...press, type: "up", buttons: 0 })
+      assert.deepStrictEqual(sent[0], { ...press, type: "up", buttons: 0, inPlace: true })
       assert.strictEqual(operation.diagnostics().cleanup._tag, "Completed")
       assert.isTrue(Option.isNone(state.broken))
       assert.strictEqual(state.cleanups.length, 0)

@@ -12194,26 +12194,41 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         timeout
       )
 
-      it.effect(
-        "releases a button held while the viewport shrinks past the pointer, outside the viewport",
-        () =>
-          Effect.scoped(Effect.gen(function*() {
-            const { url } = yield* fixture(() => `<button id="go" style="margin:40px">Go</button>${recordsInput}`)
-            const page = yield* newPage
-            yield* page.emulate({ viewport: { width: 700, height: 700 } })
-            yield* page.goto(url, { waitUntil: "load" })
-            yield* page.mouse.move({ x: 600, y: 600 })
-            const held = yield* page.mouse.hold("left")
-            yield* page.emulate({ viewport: { width: 500, height: 500 } })
-            yield* held.release
-            yield* page.locator("#go").click()
-            yield* page.keyboard.press("a")
-            const events = yield* inputEvents(page)
-            assert.strictEqual(events[0]?.split(" ")[0], "mousedown", String(events))
-            assert.deepStrictEqual(events.slice(-4), [...clickEvents, "keydown a"], String(events))
-          })),
-        timeout
-      )
+      // A page that overflows has scrollbars at the edge of its viewport, and the release must still reach the page
+      for (
+        const [when, overflow] of [["", ""], [
+          " of a page that overflows",
+          `<div style="width:2000px;height:2000px"></div>`
+        ]]
+      ) {
+        it.effect(
+          `releases a button held while the viewport shrinks past the pointer, outside the viewport${when}`,
+          () =>
+            Effect.scoped(Effect.gen(function*() {
+              const { url } = yield* fixture(() =>
+                `<button id="go" style="margin:40px">Go</button>${overflow}${recordsInput}`
+              )
+              const page = yield* newPage
+              yield* page.emulate({ viewport: { width: 700, height: 700 } })
+              yield* page.goto(url, { waitUntil: "load" })
+              yield* page.mouse.move({ x: 600, y: 600 })
+              const held = yield* page.mouse.hold("left")
+              yield* page.emulate({ viewport: { width: 500, height: 500 } })
+              yield* held.release
+              const released = yield* inputEvents(page)
+              assert.deepStrictEqual(
+                released.map((event) => event.split(" ")[0]).filter((type) => type !== "click"),
+                ["mousedown", "mouseup"],
+                String(released)
+              )
+              yield* page.locator("#go").click()
+              yield* page.keyboard.press("a")
+              const events = yield* inputEvents(page)
+              assert.deepStrictEqual(events.slice(released.length), [...clickEvents, "keydown a"], String(events))
+            })),
+          timeout
+        )
+      }
 
       it.effect(
         "clicks after a hold refused because the viewport shrank past the pointer, outside the viewport",
@@ -12225,11 +12240,10 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             yield* page.goto(url, { waitUntil: "load" })
             yield* page.mouse.move({ x: 600, y: 600 })
             yield* page.emulate({ viewport: { width: 500, height: 500 } })
-            yield* Effect.scoped(page.mouse.hold("left")).pipe(Effect.exit)
+            yield* outsideViewport(page, Effect.scoped(page.mouse.hold("left")))
             yield* page.locator("#go").click()
             yield* page.keyboard.press("a")
-            const events = yield* inputEvents(page)
-            assert.deepStrictEqual(events.slice(-4), [...clickEvents, "keydown a"], String(events))
+            assert.deepStrictEqual(yield* inputEvents(page), [...clickEvents, "keydown a"])
           })),
         timeout
       )

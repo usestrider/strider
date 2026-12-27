@@ -10,6 +10,7 @@ import * as Automation from "../../webkit-automation-protocol/Automation.ts"
 import * as Runtime from "../../webkit-stock-protocol/Runtime.ts"
 import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
+import * as Gestures from "../input.ts"
 import * as Keys from "../keys.ts"
 import type * as WebKitAutomation from "../webkitAutomation.ts"
 import { automationOf, pageHandleOf, processOfContext, resultOf, settleDialog } from "./automation.ts"
@@ -152,16 +153,67 @@ export const dispatchInputLaunched = Effect.fnUntraced(
     // The events as one sequence: a sequence's end forgets a click, so a second click in another is never a
     // double click (QUIRKS.md, Q223)
     let steps: Array<ReadonlyArray<Record<string, unknown>>> = []
+    const perform = (sent: ReadonlyArray<ReadonlyArray<Record<string, unknown>>>) =>
+      Automation.performInteractionSequence({
+        handle,
+        inputSources: (["Keyboard", "Mouse", "Wheel"] as const).map(source),
+        steps: sent.map((states) => ({ states: states as unknown as Array<Automation.InputSourceState> }))
+      }).pipe(Protocol.on(process.automation))
+    // Automation refuses a mouse or wheel step outside the window, a release included, where it stops. A release
+    // left in place is refused when the viewport has shrunk past the pointer: it is sent once more, at the nearest
+    // point of the viewport, since there is no other way to release the button. A dialog is waited out first, as
+    // the viewport can't be read under one
+    const releaseInside = Effect.fnUntraced(
+      function*(sent: ReadonlyArray<ReadonlyArray<Record<string, unknown>>>) {
+        yield* settleDialog(state, page, handle, process)
+        const { result } = yield* Automation.evaluateJavaScriptFunction({
+          browsingContextHandle: handle,
+          // Less the scrollbars, where a release wouldn't reach the page's content
+          function: "function() { return [visualViewport.width, visualViewport.height] }",
+          arguments: []
+        }).pipe(Protocol.on(process.automation))
+        const [width, height] = Option.getOrThrow(resultOf(result)) as [number, number]
+        const within = (value: number, size: number) => Math.max(0, Math.min(value, Math.floor(size) - 1))
+        const releases = new Map(
+          events.flatMap((event, index) => event._tag === "Mouse" && event.inPlace ? [[index, event] as const] : [])
+        )
+        return yield* perform(sent.map((states, index) => {
+          const event = releases.get(index)
+          if (event === undefined) return states
+          const location = { x: within(event.x, width), y: within(event.y, height) }
+          return states.map((each) => each.sourceId === "mouse" ? { ...each, location } : each)
+        }))
+      }
+    )
+    // Says which event the browser refused, so the ones after it aren't taken to have run. The window's size is
+    // what Automation checks a step's point against; where it can't be read, every event may have run
+    const reportStop = Automation.getBrowsingContext({ handle }).pipe(
+      Protocol.on(process.automation),
+      Effect.map(({ context }) => {
+        const { height, width } = context.windowSize
+        const index = events.findIndex((event) =>
+          (event._tag === "Mouse" && !event.inPlace || event._tag === "Wheel") &&
+          (Math.trunc(event.x) < 0 || Math.trunc(event.y) < 0 ||
+            Math.trunc(event.x) > width || Math.trunc(event.y) > height)
+        )
+        if (index >= 0) Gestures.stoppedAt(events, index)
+      }),
+      Effect.ignore
+    )
     const flush = Effect.suspend(() => {
       if (steps.length === 0) return Effect.void
       const sent = steps
       steps = []
-      return Automation.performInteractionSequence({
-        handle,
-        inputSources: (["Keyboard", "Mouse", "Wheel"] as const).map(source),
-        steps: sent.map((states) => ({ states: states as unknown as Array<Automation.InputSourceState> }))
-      }).pipe(
-        Protocol.on(process.automation),
+      return perform(sent).pipe(
+        Effect.catch((error) => {
+          if (error.reason._tag !== "Rejected" || !error.reason.description.includes("TargetOutOfBounds")) {
+            return Effect.fail(error)
+          }
+          // Each step is one event's, in order
+          return events.some((event) => event._tag === "Mouse" && event.inPlace)
+            ? releaseInside(sent)
+            : reportStop.pipe(Effect.andThen(Effect.fail(error)))
+        }),
         // The sequence names only the page's window, so a window Automation no longer has is the page gone, as when
         // a press whose handler closes the page leaves its release. The page's own end may not have been seen yet
         Effect.mapError((error) =>
@@ -185,7 +237,8 @@ export const dispatchInputLaunched = Effect.fnUntraced(
             {
               sourceId: "mouse",
               origin: "Viewport",
-              location: { x: event.x, y: event.y },
+              // With no location, Automation releases where the pointer is
+              ...(event.inPlace ? {} : { location: { x: event.x, y: event.y } }),
               mouseInteraction: event.type === "move" ? "Move" : event.type === "down" ? "Down" : "Up",
               ...(button === undefined ? {} : { pressedButton: button })
             }
