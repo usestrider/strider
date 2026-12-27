@@ -363,17 +363,20 @@ const chooseCity = Effect.fn("chooseCity")(function*(page: Page.Page) {
 ## Keys
 
 Keys use UI Events names, as in `event.key`: `"Enter"`, `"Tab"`, `"ArrowDown"`, `"a"`. Modifiers are an option;
-there's no `"Control+A"`:
+there's no `"Control+A"`. Editing shortcuts are those of the system the browser runs on, held with `Meta` on macOS
+and `Control` elsewhere, and copying in a headed browser writes to the machine's clipboard:
 
 ```ts
 import { Page } from "@usestrider/browser"
 import { Effect } from "effect"
 
-const copyAll = Effect.fn("copyAll")(function*(page: Page.Page) {
-  const editor = page.getByRole("textbox", { name: "Notes" })
-  yield* editor.press("a", { modifiers: ["Control"] })
-  yield* editor.press("c", { modifiers: ["Control"] })
-})
+const copyAll = Effect.fn("copyAll")(
+  function*(page: Page.Page, shortcut: "Meta" | "Control") {
+    const editor = page.getByRole("textbox", { name: "Notes" })
+    yield* editor.press("a", { modifiers: [shortcut] })
+    yield* editor.press("c", { modifiers: [shortcut] })
+  }
+)
 ```
 
 A key's `code`, as in `event.code`, names its place on the keyboard instead: `"ControlRight"`, `"Numpad1"`,

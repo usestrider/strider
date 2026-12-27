@@ -3432,3 +3432,16 @@ unhandled `Delete` or `Escape` could open `chrome://help`. The price is that `F5
 lock no longer drive the browser; `page.reload`, `page.back`, `document.exitFullscreen()`, and
 `document.exitPointerLock()` do. Playwright sends no native code either. Rejected: leaving it out on macOS alone, which keeps the shortcuts on other platforms; and sending the correct
 Mac key code, which still carries no characters for a key without text, so it could still match a menu item.
+
+## An editing shortcut on macOS is sent with its command
+
+Chromium on macOS leaves shortcuts such as `Meta+a` to the system, which names an editing command for a person's key
+press. A sent key skips the system, so Strider sends that command with it, for the chords of macOS's standard key
+bindings and Chrome's Edit menu held with `Meta`, `Control`, or `Alt` that Chromium's own table lacks there. The
+browser's user agent says whether it runs on macOS, so an attached browser is covered, though one launched with a
+`--user-agent` naming another system is not. A chord is matched by the character typed, so `Meta+a` selects all on
+any Latin layout, rather than by the key's place, which on a French layout is `q`'s. `Home`, `End`, `PageUp`, and
+`PageDown` with no such modifier stay as Chromium has them: a Mac keyboard's `Home` scrolls and leaves the caret,
+where Strider moves it to the start of the line as on other systems, so a script behaves the same on both. Rejected:
+matching by place, as Playwright does; and sending commands on every system, where Chromium's table already has its
+shortcuts.

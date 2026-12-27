@@ -199,6 +199,11 @@ export interface HeldKey {
  * and `page.back`, and `document.exitFullscreen()` or `document.exitPointerLock()` in the page. Firefox and WebKit do
  * leave fullscreen on `Escape`.
  *
+ * Editing shortcuts are those of the browser's system, so on macOS `Meta+a` selects all, and `Control+a` moves the
+ * caret to the start of the paragraph. On Chromium there, a shortcut held with `Meta`, `Control`, or `Alt` edits as
+ * on a Mac keyboard, matched by the character, on any layout. `Home`, `End`, `PageUp`, and `PageDown` alone do what
+ * they do on other systems. Copying in a headed browser writes to the machine's clipboard.
+ *
  * @stability unstable
  * @category models
  * @since 0.1.0
