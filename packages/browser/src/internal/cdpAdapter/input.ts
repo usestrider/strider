@@ -19,6 +19,7 @@ import * as Gestures from "../input.ts"
 import * as Operation from "../operation.ts"
 import * as ProtocolClient from "../protocolClient.ts"
 import * as Evaluation from "./evaluation.ts"
+import { macEditingCommand } from "./macEditingCommands.ts"
 import { heldButton, keyCode, keyLocation, modifierBits } from "./mapping.ts"
 import * as Responses from "./responses.ts"
 import {
@@ -1177,6 +1178,10 @@ export const dispatchInput = Effect.fnUntraced(
           if (event.key === "Escape" && event.type === "up" && state.escapeCanceled.delete(page.id)) break
           const text = Option.getOrUndefined(event.text)
           const code = keyCode(event.key, event.code)
+          // A key that inserts text takes its own command, if it has one, from Chromium
+          const command = state.macOS && event.type === "down" && text === undefined
+            ? macEditingCommand(event.key, event.modifiers)
+            : undefined
           yield* write(
             Input.dispatchKeyEvent({
               type: event.type === "up" ? "keyUp" : text === undefined ? "rawKeyDown" : "keyDown",
@@ -1189,7 +1194,8 @@ export const dispatchInput = Effect.fnUntraced(
               ...(text === undefined ? {} : { text: Redacted.make(text), unmodifiedText: Redacted.make(text) }),
               // No `nativeVirtualKeyCode`: without it, Chromium keeps the key in the page. With it, a key may run the
               // browser's shortcuts, such as `Control+T`, and on macOS an unhandled `Delete` can open `chrome://help`.
-              ...(code === undefined ? {} : { windowsVirtualKeyCode: code })
+              ...(code === undefined ? {} : { windowsVirtualKeyCode: code }),
+              ...(command === undefined ? {} : { commands: [command] })
             }),
             page.target.session,
             last
