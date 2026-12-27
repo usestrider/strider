@@ -266,7 +266,9 @@ const dropProxyAuth = (target: TargetEntry, request: RequestEntry | undefined, r
 
 /**
  * Ends open auth obligations for a request that has failed or finished, or preserves the terminal evidence on an
- * in-flight resolving obligation so it ends if its answer fails or is interrupted.
+ * in-flight resolving obligation so it ends if its answer fails or is interrupted. A pause at the request or response
+ * phase stays: Chromium reports a `keepalive` request failed as its frame goes while still holding it, so only the
+ * answer's reply says whether it's held.
  */
 const endAuthObligations = (
   state: State,

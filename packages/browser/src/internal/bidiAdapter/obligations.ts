@@ -637,6 +637,34 @@ const giveUpBody = (state: State, request: Network.Request, entry: RequestEntry 
   }
 }
 
+/**
+ * Gives up the body a pause held, where there was one: `held` is what was read as its answer was sent, so a body the
+ * request sent again after credentials has since brought stays.
+ */
+const releaseBody = (
+  state: State,
+  request: Network.Request,
+  entry: RequestEntry | undefined,
+  held: Network.RequestData | undefined
+) => {
+  // A request without an entry may hold a body
+  if (entry === undefined || held !== undefined) giveUpBody(state, request, entry)
+  if (entry !== undefined && entry.heldBody === held) entry.heldBody = undefined
+}
+
+/** Takes a pause whose request Firefox holds no longer out of the obligations. */
+const endPause = (state: State, id: Adapter.ObligationId, evidence: string) => {
+  if (state.obligations.delete(id)) {
+    state.buffer.emit({ _tag: "ObligationEnded", obligation: id, reason: "targetGone", evidence })
+  }
+}
+
+/** Firefox's reply to an answer for an id it holds no request under. */
+const notHeld = (error: Protocol.ProtocolError) =>
+  error.reason._tag === "Rejected" && error.reason.code === "no such request"
+    ? "bidi:network:no such request"
+    : undefined
+
 export const resolve = Effect.fnUntraced(function*(state: State, id: Adapter.ObligationId, decision: Adapter.Decision) {
   const obligation = yield* obligationOf(state, id)
   switch (obligation._tag) {
@@ -653,11 +681,13 @@ export const resolve = Effect.fnUntraced(function*(state: State, id: Adapter.Obl
       if (obligation.phase === "auth" && !credentials) yield* state.buffer.run(() => settleChallenge(state, entry))
       // Read before the answer: the request sent again can arrive before the answer's reply
       const held = entry?.heldBody
-      yield* Kit.protocol(decide(state, obligation, decision))
+      yield* Kit.answerPause(id, decide(state, obligation, decision), notHeld, (evidence) =>
+        state.buffer.run(() => {
+          releaseBody(state, obligation.request, entry, held)
+          endPause(state, id, evidence)
+        }))
       state.obligations.delete(id)
-      // A request without an entry may hold a body
-      if (entry === undefined || held !== undefined) giveUpBody(state, obligation.request, entry)
-      if (entry !== undefined && entry.heldBody === held) entry.heldBody = undefined
+      releaseBody(state, obligation.request, entry, held)
       yield* state.buffer.run(() =>
         state.buffer.emit({ _tag: "ObligationEnded", obligation: id, reason: "resolved", evidence: "bidi:network" })
       )

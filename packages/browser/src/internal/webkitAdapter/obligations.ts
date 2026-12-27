@@ -18,7 +18,16 @@ import * as Urls from "../urls.ts"
 import { automationOf, knownPageHandleOf, processOfContext } from "./automation.ts"
 import { isConnectedLaunched, setInputFilesLaunched } from "./input.ts"
 import { bodyOf, requestInitiator, servedBy } from "./network.ts"
-import { type Event, type PageEntry, type RequestEntry, requestKey, type State, type TargetEntry } from "./state.ts"
+import {
+  endPause,
+  type Event,
+  type PageEntry,
+  type RequestEntry,
+  requestKey,
+  type State,
+  takePause,
+  type TargetEntry
+} from "./state.ts"
 
 // ── Paused requests ───────────────────────────────────────────────────────────────────────────────────────
 
@@ -204,6 +213,17 @@ export const register = (handlers: Kit.Handlers<Event>) =>
 const obligationOf = (state: State, id: Adapter.ObligationId) =>
   Kit.lookup(state.ids, state.obligations, id, () => Kit.ended({ _tag: "Obligation", id }))
 
+/**
+ * WebKit's replies to an answer for a request it holds no longer. Its failure event doesn't say so: it accepts a
+ * continue, and an answer at the response phase, after reporting the request failed.
+ */
+const notHeld = (error: Protocol.ProtocolError) =>
+  error.reason._tag === "Rejected" &&
+    /^(Unable to (fulfill|abort) request, it has already been processed|Missing pending intercept request for given requestId)$/
+      .test(error.reason.description ?? "")
+    ? "webkit:Network:not held"
+    : undefined
+
 export const resolve = Effect.fnUntraced(function*(
   state: State,
   id: Adapter.ObligationId,
@@ -288,15 +308,19 @@ export const resolve = Effect.fnUntraced(function*(
             )
         }
       })()
-      yield* Kit.protocol(send)
+      yield* Kit.answerPause(
+        id,
+        send,
+        notHeld,
+        (evidence) => state.buffer.run(() => endPause(state, obligation, evidence))
+      )
       if (decision._tag === "Continue" && obligation.phase === "request") {
         // What WebKit accepted, kept only once it has: a refused continue leaves nothing to report
         const headers = Option.getOrUndefined(decision.overrides)?.headers
         const entry = state.requests.get(requestKey(obligation.target.session, obligation.requestId))
         if (entry !== undefined && headers !== undefined) entry.routedHeaders = headers as Network.Headers
       }
-      state.pausedRequests.set(obligation.target, Math.max(0, (state.pausedRequests.get(obligation.target) ?? 1) - 1))
-      state.obligations.delete(id)
+      takePause(state, obligation)
       yield* state.buffer.run(() =>
         state.buffer.emit({ _tag: "ObligationEnded", obligation: id, reason: "resolved", evidence: "webkit:Network" })
       )
