@@ -5321,6 +5321,124 @@ i::before {
             ])
           }), timeout)
 
+        it.effect("an option is named by its label attribute or its text as written, not by what it renders", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<style>
+.u { text-transform: uppercase }
+.b::before { content: "xYz " }
+</style>
+<select size="2">
+<option data-t style="text-transform:lowercase">hELLO</option>
+<option data-t style="text-transform:capitalize">hello world</option>
+</select>
+<select size="2" class="u"><option data-t>hELLO</option></select>
+<select size="2">
+<option data-t class="u" role="menuitem">hELLO</option>
+<option data-t class="u" label="lAb">hELLO</option>
+<option data-t class="u" label="">hELLO</option>
+<option data-t id="blank" label="  " title="tIt">hELLO</option>
+<option data-t title="tIt"></option>
+<option data-t class="b">hELLO</option>
+<option data-t label="lAb"></option>
+<option data-t data-s="aB<span aria-hidden=true>cD</span>e"></option>
+<option data-t data-s="aB<span style='display:none'>cD</span>e"></option>
+<option data-t data-s="aB<img alt=iMg>c"></option>
+<option data-t data-s="aB<div>cD</div>e"></option>
+<option data-t data-s="aB <span aria-label=lAb>cD</span>"></option>
+</select>
+<select><option data-t class="u" label="lAb">hELLO</option></select>
+<select size="2"><option id="upper" class="u">hELLO</option><option id="labelled" label="lAb">hELLO</option></select>
+<button data-t aria-labelledby="upper"></button>
+<button data-t aria-labelledby="labelled"></button>
+<select size="2" id="chosen"><option class="u" selected>hELLO</option></select>
+<select size="2" id="spaced"><option selected> a&nbsp;&nbsp;b </option></select>
+<button data-t aria-labelledby="chosen"></button>
+<button data-t aria-labelledby="spaced"></button>
+<div role="listbox"><div data-t role="option" class="u">hELLO</div></div>
+<script>
+// Built here, since a parser may drop the elements written inside an option
+for (const option of document.querySelectorAll("[data-s]")) {
+  const parsed = document.createElement("div")
+  parsed.innerHTML = option.dataset.s
+  option.replaceChildren(...parsed.childNodes)
+}
+</script>`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), [
+              "hELLO",
+              "hello world",
+              "hELLO",
+              "hELLO",
+              "lAb",
+              "hELLO",
+              "",
+              "tIt",
+              "hELLO",
+              "lAb",
+              "aBcDe",
+              "aBcDe",
+              "aBc",
+              "aBcDe",
+              "aB cD",
+              "lAb",
+              "hELLO",
+              "lAb",
+              "hELLO",
+              "a  b",
+              "HELLO"
+            ])
+            assert.deepStrictEqual(
+              yield* send({
+                op: "expect",
+                steps: [{ _tag: "Css", selector: "#blank" }],
+                cap: 0,
+                expectation: {
+                  _tag: "AccessibleDescription",
+                  expected: { _tag: "String", value: "tIt", exact: true },
+                  ignoreCase: false
+                }
+              }),
+              { _tag: "Expected", passed: true, observed: "tIt", changed: false }
+            )
+          }), timeout)
+
+        it.effect("a snapshot repeats no option's text, and marks a field's option names", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<select multiple aria-label="Choices">
+<option style="text-transform:uppercase">hELLO</option>
+<option label="lAb">tXt</option>
+<option data-s="aB<br>cD"></option>
+</select>
+<script>
+for (const option of document.querySelectorAll("[data-s]")) {
+  const parsed = document.createElement("div")
+  parsed.innerHTML = option.dataset.s
+  option.replaceChildren(...parsed.childNodes)
+}
+</script>`
+            )
+            const answer = yield* send({
+              op: "snapshot",
+              steps: null,
+              interactivity: true,
+              depth: null,
+              provenance: true
+            })
+            assert(answer._tag === "Snapshot", JSON.stringify(answer))
+            assert.deepStrictEqual(
+              answer.root.children[0]!.children.map((node) => [node.name, node.children]),
+              [
+                [{ _tag: "Accessible", value: "hELLO", from: "text", fieldContent: true }, []],
+                [{ _tag: "Accessible", value: "lAb", fieldContent: true }, []],
+                [{ _tag: "Accessible", value: "aBcD", from: "text", fieldContent: true }, []]
+              ]
+            )
+          }), timeout)
+
         it.effect("what renders nothing separates nothing in a name, and a rendered wbr does", () =>
           Effect.gen(function*() {
             const { send } = yield* open(
