@@ -1756,6 +1756,23 @@ export const contents = (
             world: ""
           },
           {
+            name: "motion path at a corner",
+            css:
+              "offset-path:path('M 0 0 H 100 V 100');offset-distance:50%;offset-rotate:auto -45deg;offset-anchor:0 0",
+            world: ""
+          },
+          {
+            name: "motion path at a reversal",
+            css: "offset-path:path('M 0 0 H 100 H 0');offset-distance:50%;offset-rotate:auto;offset-anchor:0 0",
+            world: ""
+          },
+          {
+            name: "motion path at a calculated distance",
+            css:
+              "offset-path:path('M 0 0 H 100 V 100');offset-distance:calc(75% + 5px);offset-rotate:auto;offset-anchor:0 0",
+            world: ""
+          },
+          {
             name: "auto-rotating circle motion path",
             css: "offset-path:circle(50px at 50px 50px);offset-distance:25%;offset-rotate:auto;offset-anchor:0 0",
             world: ""
@@ -1825,7 +1842,10 @@ export const contents = (
                   "rotation and skew",
                   "nested CSS zoom",
                   "reflection",
-                  "auto-rotating motion path"
+                  "auto-rotating motion path",
+                  "motion path at a corner",
+                  "motion path at a reversal",
+                  "motion path at a calculated distance"
                 ].includes(rule.name) &&
                 (yield* frameRectRefused(target.boundingBox))
               ) {
@@ -3340,9 +3360,7 @@ register(function (self, n) {
                     (window as { flag?: boolean }).flag = true, 300)
                   return false
                 })
-                : page.evaluateInMainWorld(() =>
-                  (window as { flag?: boolean }).flag === true
-                )
+                : page.evaluateInMainWorld(() => (window as { flag?: boolean }).flag === true)
             )
             yield* Expect.that(flag, Condition.make("set", (set: boolean) => set)).pipe(
               Expect.withChecks(Expect.Checks.animationFrame(page)),
@@ -3415,7 +3433,8 @@ register(function (self, n) {
             // The watches it armed can't be released behind the dialog, and the expectation doesn't wait for them
             yield* Expect.that(
               ready,
-              Condition.make("ready", (value: boolean) => value)
+              Condition.make("ready", (value: boolean) =>
+                value)
             ).pipe(
               Expect.withChecks(Expect.Checks.mutation(page)),
               Deadline.within("1 second"),

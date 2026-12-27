@@ -1670,6 +1670,36 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         assert.closeTo(seen.y, 0, 2, text)
       })
 
+      for (const input of ["locator", "mouse"]) {
+        it.effect(
+          `clicks by ${input} in a frame translated inside a closed shadow root`,
+          () =>
+            Effect.scoped(Effect.gen(function*() {
+              const { origin } = yield* site
+              const child = fixtureUrl((yield* site).origin, offCentre(40, 230))
+              const page = yield* newPage
+              // The iframe is in the light DOM. Only the ancestor moving its slot is inside the closed root.
+              yield* page.goto(
+                fixtureUrl(
+                  origin,
+                  `<!doctype html><body style="margin:0"><div id="widget">${framed(child, "")}</div>
+                <script>widget.attachShadow({mode:"closed"}).innerHTML='<div style="translate:60px 20px"><slot></slot></div>'</script>`
+                ),
+                { waitUntil: "load" }
+              )
+              const frame = page.frame(page.locator("iframe"))
+              assert.strictEqual(yield* frame.locator("#go").count, 1)
+              if (input === "locator") {
+                yield* frame.locator("#go").click().pipe(Deadline.within("3 seconds"))
+              } else {
+                yield* page.mouse.click({ x: 40 + 18 + 60 + 240, y: 40 + 18 + 20 + 45 })
+              }
+              yield* assertCentred(frame)
+            })),
+          timeout
+        )
+      }
+
       for (
         const { css, left, plane, title, top, where, world } of [
           {
