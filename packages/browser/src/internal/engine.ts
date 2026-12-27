@@ -3876,12 +3876,95 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       generatedPassesFirstLetter(node, "::after")
   }
 
-  /** Whether everything before a node among its parent's children passes the first letter on to it. */
-  const firstAmongSiblings = (node: Node): boolean => {
+  /**
+   * Whether a pseudo-element makes no box in the flow: it has no content, is floated or positioned, or is
+   * `display: contents` with only white space that `white-space` collapses.
+   */
+  const generatedMakesNoBox = (element: Element, pseudo: "::before" | "::after"): boolean => {
+    const style = getComputedStyle(element, pseudo)
+    const kind = generatedKind(style)
+    if (kind === "none" || kind === "outOfFlow" || kind === "float") return true
+    if (style.display !== "contents") return false
+    const text = parseCssContent(element, style.content, true, "literal") ?? ""
+    return blank(text) && (text === "" || !preservesNewlines(style))
+  }
+
+  /**
+   * Whether a node makes no box in the flow. An in-flow block after a box that does isn't on the first line of the
+   * block around them, however little that box renders.
+   */
+  const makesNoBox = (node: Node): boolean => {
+    let none = madeNoBox.get(node)
+    if (none === undefined) madeNoBox.set(node, none = looksForNoBox(node))
+    return none
+  }
+
+  /** Each `makesNoBox`, kept as `passedFirstLetter` is. */
+  const madeNoBox = new Map<Node, boolean>()
+  const looksForNoBox = (node: Node): boolean => {
+    if (isText(node)) {
+      const text = dom.nodeValue(node) ?? ""
+      if (!blank(text)) return false
+      const parent = text === "" ? null : nodeParent(node)
+      return parent === null || !preservesNewlines(getComputedStyle(parent))
+    }
+    if (!(isElement(node)) || SKIPPED.has(dom.localName(node))) return true
+    const style = getComputedStyle(node)
+    if (style.display === "none") return true
+    if (style.display !== "contents") {
+      return style.position === "absolute" || style.position === "fixed" ||
+        (style.cssFloat !== "none" && style.cssFloat !== "")
+    }
+    return generatedMakesNoBox(node, "::before") && renderedChildNodes(node).every(makesNoBox) &&
+      generatedMakesNoBox(node, "::after")
+  }
+
+  /**
+   * Whether everything before a node among its parent's children passes the first letter on to it. Before text and
+   * inline boxes, which share a line with an empty inline box, that is `passesFirstLetter`; before an in-flow
+   * `block`, it is `makesNoBox`.
+   */
+  const firstAmongSiblings = (node: Node, block: boolean): boolean => {
+    const passes = block ? makesNoBox : passesFirstLetter
     for (let sibling = previousFlatSibling(node); sibling !== null; sibling = previousFlatSibling(sibling)) {
-      if (!passesFirstLetter(sibling)) return false
+      if (!passes(sibling)) return false
     }
     return true
+  }
+
+  /**
+   * Whether the `::first-letter` WebKit computes for a block can be an outer block's. WebKit gives a block with no
+   * such rule the one of a block around it wherever the block comes first in its parent, without asking whether
+   * that parent comes first in turn, and computed style doesn't say whose it is. It can't be an outer one's after
+   * text or an in-flow block among the block's siblings. Otherwise it can when a block around has a `::first-letter`
+   * with the same `text-transform`, other than that block's own. This misses a block with its own rule of the same
+   * transform as an outer one, with nothing before it to tell them apart, whose letter is then read only if the
+   * outer one reaches it.
+   */
+  const canBeOuterFirstLetter = (block: Element, transform: string): boolean => {
+    for (let sibling = previousFlatSibling(block); sibling !== null; sibling = previousFlatSibling(sibling)) {
+      if (isText(sibling)) {
+        if (!blank(dom.nodeValue(sibling) ?? "")) return false
+      } else if (isElement(sibling)) {
+        const style = getComputedStyle(sibling)
+        if (
+          style.position !== "absolute" && style.position !== "fixed" &&
+          (style.cssFloat === "none" || style.cssFloat === "") &&
+          elementFirstLetterBox(sibling, style.display) === "block"
+        ) return false
+      }
+    }
+    for (let box = flatParent(block); box !== null; box = flatParent(box)) {
+      const style = getComputedStyle(box)
+      if (style.display === "contents") continue
+      const meets = elementFirstLetterBox(box, style.display)
+      if (meets === "inline") continue
+      if (meets === "apart") return false
+      const outer = getComputedStyle(box, "::first-letter").textTransform
+      if (outer === transform && outer !== style.textTransform) return true
+      if (meets === "own") return false
+    }
+    return false
   }
 
   /**
@@ -3899,6 +3982,8 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     let element: Element
     // Whether the walk has yet to read the `::before` of the element it is at
     let before = true
+    // Whether the box the walk climbs from is an in-flow block, which only boxless content may come before
+    let block = false
     if (isElement(node)) {
       element = node
       const generated = getComputedStyle(element, pseudo)
@@ -3907,18 +3992,19 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       const box = firstLetterBox(generated.display)
       if (box !== "inline" && box !== "block") return undefined
       if (startsNoLine(element, box)) return undefined
+      block = box === "block"
       if (pseudo === "::after") {
-        if (!renderedChildNodes(element).every(passesFirstLetter)) return undefined
+        if (!renderedChildNodes(element).every(block ? makesNoBox : passesFirstLetter)) return undefined
       } else before = false
     } else {
       const parent = nodeParent(node)
-      if (parent === null || !firstAmongSiblings(node)) return undefined
+      if (parent === null || !firstAmongSiblings(node, false)) return undefined
       element = parent
     }
     // The style of the element a text node is in, when the caller has it
     let held = isElement(node) ? undefined : known
     for (;;) {
-      if (before && !generatedPassesFirstLetter(element, "::before")) return undefined
+      if (before && !(block ? generatedMakesNoBox : generatedPassesFirstLetter)(element, "::before")) return undefined
       before = true
       const style = held ?? getComputedStyle(element)
       held = undefined
@@ -3931,16 +4017,20 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         if (meets === "apart") return undefined
         if (meets !== "inline") {
           const letter = getComputedStyle(element, "::first-letter")
-          if (letter.textTransform !== style.textTransform) return letter
+          if (
+            letter.textTransform !== style.textTransform &&
+            !(webkit && canBeOuterFirstLetter(element, letter.textTransform))
+          ) return letter
         }
         if (
           meets === "own" || style.position === "absolute" || style.position === "fixed" ||
           (style.cssFloat !== "none" && style.cssFloat !== "")
         ) return undefined
         if (startsNoLine(flatParent(element), meets)) return undefined
+        block = meets === "block"
       }
       const parent = nodeParent(element)
-      if (parent === null || !firstAmongSiblings(element)) return undefined
+      if (parent === null || !firstAmongSiblings(element, block)) return undefined
       element = parent
     }
   }
@@ -9111,6 +9201,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     documentLang = undefined
     firstLetters.clear()
     passedFirstLetter.clear()
+    madeNoBox.clear()
     fieldKinds.clear()
     fieldAncestry.clear()
     fieldText.clear()
