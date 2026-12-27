@@ -5322,6 +5322,32 @@ i::before {
             ])
           }), timeout)
 
+        it.effect("snapshots keep visible text and owned nodes when an option has a label", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<style>.pre::before { content: "Extra " }</style>
+<select multiple>
+<option class="pre" label="Sale">foo</option>
+<option label="Sale" aria-label="Discount">foo</option>
+<option label="Sale" aria-owns="info">foo</option>
+</select><span id="info" role="note" aria-label="Info">Info</span>`
+            )
+            const snapshot = yield* send({ op: "snapshot", steps: null, interactivity: false, depth: null })
+            assert(snapshot._tag === "Snapshot")
+            const options = snapshot.root.children[0]!.children
+            const name = (node: Engine.SnapNode) =>
+              node.name._tag === "None" ? "" : node.name.value
+            assert.deepStrictEqual(options.map(name), ["Sale", "Discount", "Sale"])
+            const children = options.map((node) =>
+              node.children.map(name).join(" ")
+            )
+            assert.include(children[0]!, "Extra")
+            assert.include(children[1]!, "Sale")
+            assert.include(children[2]!, "Info")
+            assert.notInclude(children.join(" "), "foo")
+          }), timeout)
+
         it.effect("an option is named by its label attribute or its text as written, not by what it renders", () =>
           Effect.gen(function*() {
             const { send } = yield* open(
@@ -5342,6 +5368,8 @@ i::before {
 <option data-t id="blank" label="  " title="tIt">hELLO</option>
 <option data-t title="tIt"></option>
 <option data-t class="b">hELLO</option>
+<option data-t class="b" title="hint"></option>
+<option data-t title="hint" data-s="<img alt=photo>"></option>
 <option data-t label="lAb"></option>
 <option data-t data-s="aB<span aria-hidden=true>cD</span>e"></option>
 <option data-t data-s="aB<span style='display:none'>cD</span>e"></option>
@@ -5377,6 +5405,8 @@ for (const option of document.querySelectorAll("[data-s]")) {
               "",
               "tIt",
               "hELLO",
+              "hint",
+              "hint",
               "lAb",
               "aBcDe",
               "aBcDe",
