@@ -2660,6 +2660,16 @@ the hint, which matches no browser. Rejected: the HTML-AAM draft as written, whi
 such as a table's summary and an image input's value; and Playwright's `roleUtils`, which reads no label on a submit,
 reset, or button input and names one with a blank value `Submit` or `Reset`.
 
+## Generated text counts beside what doesn't
+
+A `::before` or `::after` that holds a string or a quote mark beside a counter or an image keeps the string and the
+mark, in names and in snapshot text, as Chromium's accessibility tree does; the counter's own text and the image add
+nothing. Quote marks follow the computed `quotes` and, under `auto`, the language. Rejected: Playwright's reading,
+which drops the whole pseudo-element and so loses text the page shows; resolving counters' values, which Chromium
+itself leaves out of names; and counting quote depth over the whole document, which would read two styles of every
+element on the page for one mark. Depth is counted from the element's ancestors, so it is Chromium's wherever quotes
+are balanced.
+
 ## A role that prohibits a name gives none
 
 An element whose role prohibits a name, such as `paragraph`, `code`, or an explicit `generic`, has none, focusable or

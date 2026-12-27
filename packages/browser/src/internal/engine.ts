@@ -3160,52 +3160,179 @@ export function engine(
   }
 
   /**
+   * The marks `quotes: auto` gives by language, as Chromium takes them from CLDR, each with the tags that have them:
+   * the outer pair's opening mark, the inner pair, then the outer pair's closing mark. Other languages have
+   * `DEFAULT_QUOTES`.
+   */
+  const LANGUAGE_QUOTES: ReadonlyArray<readonly [marks: string, tags: string]> = [
+    ["«‹›»", "am az-cyrl fa fr-ch"],
+    ["”’‘“", "ar ur"],
+    ["„„““", "bg lt"],
+    ["«“”»", "ca el es-us it pt-pt"],
+    ["„‚‘“", "bs-cyrl cs de et hr sk sl"],
+    ["”’’”", "fi he sv"],
+    ["««»»", "fr"],
+    ["„»«”", "hu"],
+    ["「『』」", "ja zh-hant"],
+    ["«‘’»", "nb nn no"],
+    ["‘‘’’", "nl"],
+    ["„««”", "pl ro"],
+    ["«„“»", "ru uk"],
+    ["„’’”", "sr"],
+    ["«”“»", "fr-ca"]
+  ]
+  const DEFAULT_QUOTES = "“‘’”"
+
+  /** The opening and closing marks of each level a computed `quotes` value gives in a language. */
+  const quotePairs = (quotes: string, language: () => string): ReadonlyArray<readonly [string, string]> => {
+    if (quotes === "none") return []
+    // A list of the author's own: its strings in pairs
+    const own: Array<string> = []
+    for (let i = 0; i < quotes.length;) {
+      if (quotes[i] === "\"" || quotes[i] === "'") {
+        const [mark, next] = cssString(quotes, i)
+        own.push(mark)
+        i = next
+      } else i++
+    }
+    if (own.length > 0) {
+      const pairs: Array<readonly [string, string]> = []
+      for (let i = 0; i + 1 < own.length; i += 2) pairs.push([own[i]!, own[i + 1]!])
+      return pairs
+    }
+    // A tag matches with any case and `_` for `-`, then with subtags dropped from its end
+    let tag = language().toLowerCase().replaceAll("_", "-")
+    let marks: string | undefined
+    while (marks === undefined && tag !== "") {
+      marks = LANGUAGE_QUOTES.find(([, tags]) => tags.split(" ").includes(tag))?.[0]
+      tag = tag.slice(0, Math.max(tag.lastIndexOf("-"), 0))
+    }
+    const [open, innerOpen, innerClose, close] = [...marks ?? DEFAULT_QUOTES] as [string, string, string, string]
+    return [[open, close], [innerOpen, innerClose]]
+  }
+
+  /**
+   * The depth of quotes after one `open-quote`, `close-quote`, `no-open-quote`, or `no-close-quote` keyword, which
+   * never goes below zero.
+   */
+  const quoteDepthAfter = (depth: number, keyword: string): number =>
+    keyword.endsWith("open-quote") ? depth + 1 : Math.max(depth - 1, 0)
+
+  /** Each element's depth of quotes after its `::before`, kept until the tree caches clear. */
+  const quoteDepths = new Map<Element, number>()
+
+  /**
+   * The depth of quotes after a pseudo-element's content, from the depth before it. The content's strings and
+   * alternative text hold no quote keyword.
+   */
+  const depthAfterPseudo = (element: Element, pseudo: "::before" | "::after", depth: number): number => {
+    const style = getComputedStyle(element, pseudo)
+    if (style.display === "none" || !style.content.includes("-quote")) return depth
+    const visible = style.content.replace(/"(?:\\[\s\S]|[^"\\])*"/g, "").split("/")[0]!
+    for (const keyword of visible.match(/(?<![-\w\\(])(?:no-)?(?:open|close)-quote(?![-\w\\)])/gi) ?? []) {
+      depth = quoteDepthAfter(depth, keyword.toLowerCase())
+    }
+    return depth
+  }
+
+  /**
+   * The depth of quotes among an element's children, counted from the `::before` of each of its flat-tree ancestors
+   * and its own: what comes before them in the document is taken to close what it opens.
+   */
+  const quoteDepthInside = (element: Element): number => {
+    let depth = quoteDepths.get(element)
+    if (depth === undefined) {
+      const parent = flatParent(element)
+      depth = depthAfterPseudo(element, "::before", parent === null ? 0 : quoteDepthInside(parent))
+      quoteDepths.set(element, depth)
+    }
+    return depth
+  }
+
+  /**
+   * Reads each quote keyword of one `content` value, in order, as the mark it renders: none where the element isn't
+   * rendered. A `q` element takes its marks in its parent's language, and any other in its own.
+   */
+  const quoteReader = (
+    element: Element,
+    pseudo: "::before" | "::after" | undefined,
+    style: CSSStyleDeclaration | undefined
+  ): (keyword: string) => string => {
+    let read: ((keyword: string) => string) | undefined
+    return (keyword) => {
+      if (read === undefined) {
+        if (!laidOut(element)) read = () => ""
+        else {
+          const parent = flatParent(element)
+          const speaker = isHTML(element, "q") && parent !== null ? parent : element
+          const pairs = quotePairs((style ?? getComputedStyle(element, pseudo)).quotes, () => languageOf(speaker))
+          let depth = pseudo === "::before"
+            ? (parent === null ? 0 : quoteDepthInside(parent))
+            : quoteDepthInside(element)
+          read = (next) => {
+            const before = depth
+            depth = quoteDepthAfter(depth, next)
+            if (next === "open-quote") return pairs[Math.min(before, pairs.length - 1)]?.[0] ?? ""
+            if (next === "close-quote" && before > 0) return pairs[Math.min(before, pairs.length) - 1]?.[1] ?? ""
+            return ""
+          }
+        }
+      }
+      return read(keyword)
+    }
+  }
+
+  /** Reads a quoted CSS string from its opening quote, returning its value and the index after it. */
+  const cssString = (value: string, from: number): [string, number] => {
+    const quote = value[from]
+    let out = ""
+    let i = from + 1
+    while (i < value.length && value[i] !== quote) {
+      if (value[i] === "\\") {
+        const hex = /^[0-9a-fA-F]{1,6}[ \t\n]?/.exec(value.slice(i + 1))
+        if (hex !== null) {
+          out += String.fromCodePoint(Number.parseInt(hex[0].trim(), 16))
+          i += 1 + hex[0].length
+        } else {
+          out += value[i + 1] ?? ""
+          i += 2
+        }
+        continue
+      }
+      out += value[i]
+      i++
+    }
+    return [out, i + 1]
+  }
+
+  /**
    * The text a computed CSS `content` value gives: its alternative text after `/` when there is one, otherwise its
-   * strings and `attr()` values joined. Anything else, such as `url()` or `counter()`, gives `undefined`, and so
-   * does any value on the element itself without alternative text. `part` asks for one part instead: the
-   * alternative text alone, `undefined` without one, or the visible content before the `/`. There, a `counter()`
-   * or `counters()` reads as `counterEnd` of its style, `no-open-quote` and `no-close-quote` as nothing, and any
-   * other value that isn't a string, such as an image, as an object replacement character (U+FFFC). `literal` is the
-   * visible content with each counter left out.
+   * strings, `attr()` values, and quote marks joined. Anything else, such as `url()` or `counter()`, adds nothing,
+   * as in Chromium's accessibility tree, though an image between two of them leaves a space. A value on the element
+   * itself without alternative text gives `undefined`. `part` asks for one part instead: the alternative text alone,
+   * `undefined` without one, or the visible content before the `/`. There, a `counter()` or `counters()` reads as
+   * `counterEnd` of its style, and any other value that isn't a string or a quote, such as an image, as an object
+   * replacement character (U+FFFC). The visible content leaves out `close-quote`'s mark, which the walk that
+   * `capitalize` reads back through doesn't see. `literal` is the visible content with each counter left out. `style`
+   * is the computed style of the element or pseudo-element, when the caller has it.
    */
   const parseCssContent = (
     element: Element,
     value: string,
-    pseudo: boolean,
-    part?: "alternative" | "visible" | "literal"
+    pseudo: "::before" | "::after" | undefined,
+    part?: "alternative" | "visible" | "literal",
+    style?: CSSStyleDeclaration
   ): string | undefined => {
-    // The value of an `other` token is what the visible content reads it as
-    type Token = { readonly kind: "string" | "attr" | "slash" | "other"; readonly value: string }
+    // The value of an `other` token is what the visible content reads it as, and of a `quote` token its keyword
+    type Token = { readonly kind: "string" | "attr" | "slash" | "quote" | "counter" | "other"; readonly value: string }
     const tokens: Array<Token> = []
-    // Skips a quoted string from its opening quote, returning its value and the index after it.
-    const string = (from: number): [string, number] => {
-      const quote = value[from]
-      let out = ""
-      let i = from + 1
-      while (i < value.length && value[i] !== quote) {
-        if (value[i] === "\\") {
-          const hex = /^[0-9a-fA-F]{1,6}[ \t\n]?/.exec(value.slice(i + 1))
-          if (hex !== null) {
-            out += String.fromCodePoint(Number.parseInt(hex[0].trim(), 16))
-            i += 1 + hex[0].length
-          } else {
-            out += value[i + 1] ?? ""
-            i += 2
-          }
-          continue
-        }
-        out += value[i]
-        i++
-      }
-      return [out, i + 1]
-    }
     let i = 0
     while (i < value.length) {
       const c = value[i]!
       if (/\s/.test(c)) {
         i++
       } else if (c === "\"" || c === "'") {
-        const [text, next] = string(i)
+        const [text, next] = cssString(value, i)
         tokens.push({ kind: "string", value: text })
         i = next
       } else if (c === "/") {
@@ -3230,7 +3357,7 @@ export function engine(
             continue
           }
           if (value[i] === "\"" || value[i] === "'") {
-            i = string(i)[1]
+            i = cssString(value, i)[1]
             continue
           }
           if (value[i] === "(") {
@@ -3240,27 +3367,44 @@ export function engine(
           i++
         }
         const other = value.slice(start, i)
+        if (/^(no-)?(open|close)-quote$/i.test(other)) {
+          tokens.push({ kind: "quote", value: other.toLowerCase() })
+          continue
+        }
         const counter = /^(counters?)\(/i.exec(other)
-        let read = /^no-(open|close)-quote$/i.test(other) ? "" : "\ufffc"
+        let read = "\ufffc"
         if (counter !== null && part === "literal") read = ""
         else if (counter !== null) {
           // The style follows the counter's name, and for `counters()` the separator; left out, it is decimal
           const from = args[counter[1]!.length === "counter".length ? 1 : 2]
           read = counterEnd(from === undefined ? "decimal" : value.slice(from, i - 1).trim())
         }
-        tokens.push({ kind: "other", value: read })
+        tokens.push({ kind: counter === null ? "other" : "counter", value: read })
       }
     }
     const slash = tokens.findIndex((token) => token.kind === "slash")
-    if (slash === -1 && (part === "alternative" || (part === undefined && !pseudo))) return undefined
+    if (slash === -1 && (part === "alternative" || (part === undefined && pseudo === undefined))) return undefined
     const visible = part === "visible" || part === "literal"
     const parts = slash === -1 ? tokens : visible ? tokens.slice(0, slash) : tokens.slice(slash + 1)
+    const mark = quoteReader(element, pseudo, style)
     let out = ""
+    // Chromium puts a space where an image comes between two pieces of text, which a counter after the image undoes
+    let gap = false
     for (const token of parts) {
-      if (token.kind === "string") out += token.value
-      else if (token.kind === "attr") out += dom.getAttribute(element, token.value) ?? ""
-      else if (visible && token.kind === "other") out += token.value
-      else return undefined
+      if (token.kind === "counter" || token.kind === "other") {
+        if (visible) out += token.value
+        else gap = token.kind === "other" && out !== ""
+        continue
+      }
+      const text = token.kind === "string"
+        ? token.value
+        : token.kind === "attr"
+        ? dom.getAttribute(element, token.value) ?? ""
+        : mark(token.value)
+      // Chromium capitalizes a word after `close-quote` as though the mark weren't there yet
+      if (part === "visible" && token.value === "close-quote" && token.kind === "quote") continue
+      out += gap ? ` ${text}` : text
+      gap = false
     }
     return out
   }
@@ -3275,9 +3419,11 @@ export function engine(
     !style.perspectiveOrigin.includes("%") && !style.transformOrigin.includes("%")
 
   /**
-   * The CSS content an element or one of its pseudo-elements contributes to a name, or `undefined` for none. A
-   * `display: none` or `visibility: hidden` pseudo-element contributes nothing, and one that isn't inline is
-   * separated by spaces.
+   * The CSS content an element or one of its pseudo-elements contributes to a name or to snapshot text, or
+   * `undefined` for none (`parseCssContent`). A pseudo-element with content gives a string, empty where all of it is
+   * a counter or an image. A
+   * `display: none` or `visibility: hidden` pseudo-element contributes nothing, and one
+   * that isn't inline is separated by spaces.
    */
   const cssContent = (
     element: Element,
@@ -3289,7 +3435,7 @@ export function engine(
     const value = style.content
     if (value === "" || value === "none" || value === "normal") return undefined
     if (style.display === "none" || style.visibility === "hidden") return undefined
-    const content = parseCssContent(element, value, pseudo !== undefined)
+    const content = parseCssContent(element, value, pseudo, undefined, style)
     if (content === undefined || pseudo === undefined) return content
     if (!hidden && object !== undefined && !rendersObjectFallback(object) && !readsObjectPseudo(object, style)) {
       return undefined
@@ -3514,7 +3660,7 @@ export function engine(
   /**
    * The visible string a pseudo-element generates, before any alternative text, or `""` when it generates none. A
    * counter reads as a character that stands for how its style ends, and an image or another value that isn't a
-   * string as an object replacement character, as an `<img>` reads (`parseCssContent`).
+   * string or a quote as an object replacement character, as an `<img>` reads (`parseCssContent`).
    */
   const generatedString = (
     element: Element,
@@ -3523,7 +3669,7 @@ export function engine(
   ): string => {
     const value = style.content
     if (value === "" || value === "none" || value === "normal" || style.display === "none") return ""
-    return parseCssContent(element, value, true, "visible") ?? ""
+    return parseCssContent(element, value, pseudo, "visible", style) ?? ""
   }
 
   /**
@@ -3850,7 +3996,7 @@ export function engine(
     const kind = generatedKind(style)
     if (kind === "none" || kind === "outOfFlow" || kind === "float") return true
     if (firstLetterBox(style.display) !== "inline") return false
-    return onlySpaces(parseCssContent(element, style.content, true, "literal") ?? "", () => style)
+    return onlySpaces(parseCssContent(element, style.content, pseudo, "literal", style) ?? "", () => style)
   }
 
   /**
@@ -4152,7 +4298,7 @@ export function engine(
     if (content === undefined) return content
     // An empty inline-block pseudo-element is no box to set apart in a name
     if (content === separated("") && style.display.startsWith("inline-")) return ""
-    if (parseCssContent(element, style.content, pseudo !== undefined, "alternative") !== undefined) {
+    if (parseCssContent(element, style.content, pseudo, "alternative", style) !== undefined) {
       // A pseudo-element's alternative text is set apart, as a name an attribute gives is
       return pseudo === undefined ? content : separated(content)
     }
@@ -4248,7 +4394,9 @@ export function engine(
     if (own !== undefined) {
       // Content on the element itself replaces its children.
       content += own
-      if (parseCssContent(element, (style ?? getComputedStyle(element)).content, false, "alternative") !== undefined) {
+      if (
+        parseCssContent(element, (style ?? getComputedStyle(element)).content, undefined, "alternative") !== undefined
+      ) {
         child.contribution.altNamed = element
       }
     } else {
@@ -9232,6 +9380,7 @@ export function engine(
     namesFromFields.clear()
     provenance = false
     documentLang = undefined
+    quoteDepths.clear()
     firstLetters.clear()
     passedFirstLetter.clear()
     madeNoBox.clear()

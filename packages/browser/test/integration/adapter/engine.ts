@@ -5035,6 +5035,7 @@ i::before {
 #image-spaced::after { content: "a " url(data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7) " b" }
 #counter-between::after { content: "a" counter(n) "b" }
 #marks::after { content: open-quote "word" close-quote }
+#image-counter::after { content: "a" url(data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7) counter(n) "b" }
 #own-lang::before { content: open-quote }
 #own-lang::after { content: close-quote }
 #stray::before { content: close-quote }
@@ -5056,6 +5057,7 @@ i::before {
 <button data-t style="counter-reset:n 2;text-transform:capitalize"><span id="image-spaced"></span><span>three</span></button>
 <button data-t style="counter-reset:n 2;text-transform:capitalize"><span id="counter-between"></span><span>three</span></button>
 <button data-t style="counter-reset:n 2;text-transform:capitalize"><span id="marks"></span><span>three</span></button>
+<button data-t style="counter-reset:n 2;text-transform:capitalize"><span id="image-counter"></span><span>three</span></button>
 <button data-t>say <q>hi</q></button>
 <button data-t>say <q>hi <q>yo</q></q></button>
 <button data-t>say <q lang="fr">hi <q>yo</q></q></button>
@@ -5086,6 +5088,7 @@ i::before {
               "A Bthree",
               "Abthree",
               "“Word”three",
+              "Abthree",
               "say “hi”",
               "say “hi ‘yo’”",
               "say “hi «yo»”",
@@ -5096,8 +5099,9 @@ i::before {
               "say hi",
               "three",
               "one two",
-              // Chromium puts the counter's value in alternative text: "step 2 three"
-              "step three",
+              // Chromium puts the counter's value in alternative text, "step 2 three"; Firefox and WebKit take no
+              // counter there, which leaves the declaration out
+              backend.name.startsWith("Chromium") ? "step three" : "three",
               "Say “Hi”",
               "say 「hi 『yo』」"
             ])
