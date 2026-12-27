@@ -3423,3 +3423,12 @@ first, so the model showed an ended worker alive, and a frame could keep a docum
 a snapshot whose replies arrived just before the end. Rejected: holding the parent's later events until the child's
 setup is done, since a command on the parent would then return before the events sent ahead of its reply had folded,
 and a setup waiting on something the parent reports would hang.
+
+## A key sent to a Chromium page stays in the page
+
+Strider sends Chromium a key's Windows key code and no native one, so the browser runs none of its own shortcuts on a
+key meant for the page. With the native code, `Control+T` opened a tab the page never heard of, and on macOS an
+unhandled `Delete` or `Escape` could open `chrome://help`. The price is that `F5` and `Escape` in fullscreen or pointer
+lock no longer drive the browser; `page.reload`, `page.back`, `document.exitFullscreen()`, and
+`document.exitPointerLock()` do. Playwright sends no native code either. Rejected: leaving it out on macOS alone, which keeps the shortcuts on other platforms; and sending the correct
+Mac key code, which still carries no characters for a key without text, so it could still match a menu item.
