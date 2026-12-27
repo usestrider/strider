@@ -5036,8 +5036,8 @@ i::before {
 <button data-t id="block">label</button>`
             )
             assert.deepStrictEqual(namesOf(yield* send(marked)), [
-              "altlabel",
-              "altlabel",
+              "alt label",
+              "alt label",
               "prelabel",
               "alt",
               "label",
@@ -5318,6 +5318,282 @@ i::before {
               "hi lo",
               "İ",
               "İSTANBUL"
+            ])
+          }), timeout)
+
+        it.effect("what renders nothing separates nothing in a name, and a rendered wbr does", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<h1 data-t>one<span style="display:none"> </span>two</h1>
+<h1 data-t>one<div hidden>x</div>two</h1>
+<h1 data-t>one<br style="display:none">two</h1>
+<h1 data-t>one<br aria-hidden=true>two</h1>
+<h1 data-t>one<br style="visibility:hidden">two</h1>
+<h1 data-t>one<span style="display:inline-block" aria-hidden=true>x</span>two</h1>
+<h1 data-t>one<span style="float:left;visibility:hidden">x</span>two</h1>
+<h1 data-t>one<span style="position:absolute" aria-hidden=true>x</span>two</h1>
+<h1 data-t>one<span style="display:inline-block"></span>two</h1>
+<h1 data-t>one<span style="display:inline-block"> <!--c--><b hidden>x</b></span>two</h1>
+<h1 data-t>one<div aria-hidden=true>x</div>two</h1>
+<h1 data-t>one<div></div>two</h1>
+<h1 data-t>one<span style="position:absolute"></span>two</h1>
+<h1 data-t>one<span style="float:left"></span>two</h1>
+<h1 data-t>one<wbr>two</h1>
+<h1 data-t>one<wbr style="display:none">two</h1>
+<h1 data-t>one<wbr style="display:contents">two</h1>
+<h1 data-t>one<wbr style="visibility:hidden">two</h1>
+<h1 data-t>one<wbr aria-hidden=true>two</h1>
+<h1 data-t>one<br>two</h1>
+<h1 data-t><a href=x>one<br></a><a href=x>two</a></h1>
+<h1 data-t>one<strong><br>two</strong></h1>
+<h1 data-t>one<em>x<br></em>two</h1>
+<h1 data-t><strong>one<br style="display:contents"></strong>two</h1>
+<h1 data-t>one<br inert>three</h1>
+<h1 data-t>one<br role=none>three</h1>
+<h1 data-t>one<wbr aria-hidden=TRUE>three</h1>
+<h1 data-t>one<span aria-hidden=true><span style="display:block">x</span></span>three</h1>
+<h1 data-t>one<i style="display:inline-block" id=icon></i>three</h1>
+<h1 data-t>one<i style="display:inline-block" role=presentation></i>three</h1>
+<h1 data-t>one<span style="display:inline-block"><svg aria-hidden=true><path d="M0 0h5v5z"/></svg></span>three</h1>
+<h1 data-t>one<span style="display:inline-block"><b></b></span>two</h1>
+<h1 data-t>one<i style="display:inline-block"><b aria-hidden=true>x</b></i>two</h1>
+<h1 data-t>one<wbr inert>two</h1>
+<h1 data-t>one<wbr role=none>two</h1>
+<h1 data-t>one<svg inert><path d="M0 0h5v5z"/></svg>two</h1>
+<button data-t><span>Cart</span><span style="display:inline-block"><svg aria-hidden=true width=10 height=10><path d="M0 0h5v5z"/></svg></span><span>3</span></button>
+<button data-t>Cart<span style="display:inline-block"><svg aria-hidden=true width=10 height=10><path d="M0 0h5v5z"/></svg></span><span style="display:inline-block"><svg aria-hidden=true width=10 height=10><path d="M0 0h5v5z"/></svg></span>3</button>
+<button data-t><span aria-labelledby=price>$</span>10<span id=price aria-hidden=true style="display:inline-block">USD</span>.00</button>
+<h1 data-t>one<span style="display:inline-block"></span>two<br hidden></h1>
+<h1 data-t>one<span style="display:inline-block" role=none></span>two<b></b></h1>
+<h1 data-t><span class=host data-s="one<slot><!--c--></slot>two"></span></h1>
+<script>
+for (const e of document.querySelectorAll(".host")) e.attachShadow({ mode: "open" }).innerHTML = e.dataset.s
+</script>`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), [
+              "onetwo",
+              "onetwo",
+              "onetwo",
+              "onetwo",
+              "onetwo",
+              "onetwo",
+              "onetwo",
+              "onetwo",
+              "onetwo",
+              "onetwo",
+              "one two",
+              "one two",
+              "one two",
+              "one two",
+              "one two",
+              "onetwo",
+              "onetwo",
+              "onetwo",
+              "onetwo",
+              "one two",
+              "one two",
+              "one two",
+              "onex two",
+              "onetwo",
+              "onethree",
+              "onethree",
+              "onethree",
+              "one three",
+              "one three",
+              "onethree",
+              "onethree",
+              "onetwo",
+              "one two",
+              "one two",
+              "one two",
+              "one two",
+              "Cart 3",
+              "Cart 3",
+              "USD 10.00",
+              "one two",
+              "onetwo",
+              "one two"
+            ])
+          }), timeout)
+
+        it.effect("a name separates a child with no box of its own, one named by an attribute, and a control", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<style>
+#alt { content: url(data:image/gif;base64,R0lGODlhAQABAAD/ACwAAAAAAQABAAACADs=) / "two" }
+</style>
+<h1 data-t>one<span style="display:contents">two</span>three</h1>
+<h1 data-t>one<span style="display:contents"></span>two</h1>
+<h1 data-t>one<img alt="" src="data:,">two</h1>
+<h1 data-t>one<img src="data:,">two</h1>
+<h1 data-t>one<img alt=two src="data:,">three</h1>
+<h1 data-t>one<b aria-label=two>x</b>three</h1>
+<h1 data-t>one<b aria-labelledby=z>x</b>three</h1><i id=z hidden>two</i>
+<h1 data-t>one<svg width=5 height=5><title>two</title></svg>three</h1>
+<h1 data-t>one<span id=alt>q</span>three</h1>
+<h1 data-t>one<span role=button>two</span>three</h1>
+<h1 data-t>one<span role=checkbox>two</span>three</h1>
+<h1 data-t>one<a href=x>two</a>three</h1>
+<h1 data-t>one<span></span>two</h1>
+<h1 data-t>one<em>x </em>two</h1>
+<h1 data-t>one<svg width=5 height=5><path d="M0 0h5v5z"/></svg>two</h1>
+<h1 data-t>one<svg role=img></svg>two</h1>
+<h1 data-t>one<svg width=5 height=5></svg>two</h1>
+<h1 data-t>one<svg aria-hidden=true><path d="M0 0h5v5z"/></svg>two</h1>
+<h1 data-t>one<iframe></iframe>two</h1>
+<h1 data-t>one<canvas>fb</canvas>two</h1>
+<h1 data-t>one<canvas></canvas>two</h1>
+<h1 data-t>one<object></object>two</h1>
+<h1 data-t>one<embed type="text/html">two</h1>
+<h1 data-t>one<embed>two</h1>
+<h1 data-t>one<output>x</output>two</h1>
+<h1 data-t aria-owns=o1>one</h1><span id=o1>two</span>
+<div role=button data-t aria-owns="o2 o3">one</div><span id=o2>two</span><span id=o3>three</span>
+<div><span role=button data-t aria-owns=o4>one</span><span id=o4>two</span></div>
+<h1 data-t>one<img role=presentation src="data:,">three</h1>
+<h1 data-t>one<img inert src="data:,">three</h1>
+<h1 data-t>one<svg role="presentation" width=10 height=10><path d="M0 0h5v5z"/></svg>three</h1>`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), [
+              "one two three",
+              "one two",
+              "onetwo",
+              "one two",
+              "one two three",
+              "one two three",
+              "one two three",
+              "one two three",
+              "one two three",
+              "one two three",
+              "one two three",
+              "onetwothree",
+              "onetwo",
+              "onex two",
+              "one two",
+              "one two",
+              "onetwo",
+              "onetwo",
+              "one two",
+              "one fb two",
+              "onetwo",
+              "one two",
+              "one two",
+              "onetwo",
+              "one two",
+              "one two",
+              "one twothree",
+              "onetwo",
+              "onethree",
+              "onethree",
+              "onethree"
+            ])
+          }), timeout)
+
+        it.effect(
+          "a name's inline element holds the spaces at its ends, and a pseudo-element's box is spaced inside it",
+          () =>
+            Effect.gen(function*() {
+              const { send } = yield* open(
+                backend,
+                `<style>
+.ibb::before { content: "hel"; display: inline-block }
+.fb::before { content: "hel"; float: left }
+.ab::before { content: "hel"; position: absolute }
+.iba::after { content: "hel"; display: inline-block }
+.aa::after { content: "hel"; position: absolute }
+.bb::before { content: "hel"; display: block }
+.ebb::before { content: ""; display: inline-block }
+#alt { content: url(data:image/gif;base64,R0lGODlhAQABAAD/ACwAAAAAAQABAAACADs=) / "two" }
+</style>
+<h1 data-t>zero<span class=ibb>two</span>three</h1>
+<h1 data-t>zero<span class=fb>two</span>three</h1>
+<h1 data-t>zero<span class=ab>two</span>three</h1>
+<h1 data-t>zero<span class=iba>two</span>three</h1>
+<h1 data-t>zero<span class=aa>two</span>three</h1>
+<h1 data-t>zero<span class=bb>two</span>three</h1>
+<h1 data-t>zero<span class=ebb>two</span>three</h1>
+<h1 data-t>one<strong><img alt=two src="data:,"></strong>three</h1>
+<h1 data-t>one<b><img alt=two src="data:,"></b>three</h1>
+<h1 data-t>one<span><img alt=two src="data:,"></span>three</h1>
+<h1 data-t>one<span id=x><img alt=two src="data:,"></span>three</h1>
+<h1 data-t>one<span title=x><img alt=two src="data:,"></span>three</h1>
+<h1 data-t>one<span aria-hidden=false><img alt=two src="data:,"></span>three</h1>
+<h1 data-t>one<span tabindex=0><img alt=two src="data:,"></span>three</h1>
+<h1 data-t>one<span role=none><img alt=two src="data:,"></span>three</h1>
+<h1 data-t>one<a><img alt=two src="data:,"></a>three</h1>
+<h1 data-t>zero<strong><div>one</div>two</strong>three</h1>
+<h1 data-t>zero<b><div>one</div>two</b>three</h1>
+<h1 data-t>zero<b id=y>one<div aria-hidden=true>x</div>two</b>three</h1>
+<h1 data-t>Cart<a href=x>x<i style="display:inline-block">3</i></a>items</h1>
+<h1 data-t>one<span role=presentation tabindex=0><img src="data:," alt=two></span>three</h1>`
+              )
+              assert.deepStrictEqual(namesOf(yield* send(marked)), [
+                "zerohel twothree",
+                "zerohel twothree",
+                "zerohel twothree",
+                "zerotwo helthree",
+                "zerotwo helthree",
+                "zerohel two three",
+                "zerotwothree",
+                "onetwothree",
+                "one two three",
+                "one two three",
+                "onetwothree",
+                "onetwothree",
+                "onetwothree",
+                "onetwothree",
+                "one two three",
+                "one two three",
+                "zeroone two three",
+                "zero one twothree",
+                "zeroone two three",
+                "Cartx 3items",
+                "onetwothree"
+              ])
+            }),
+          timeout
+        )
+
+        it.effect("a name separates a shadow tree's slots that hold something", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<h1 data-t><span class=host data-s="hel<slot></slot> world">lo </span></h1>
+<h1 data-t><span class=host data-s="one<slot></slot>two"></span></h1>
+<h1 data-t><span class=host data-s="one<slot style='display:none'></slot>two">x</span></h1>
+<h1 data-t><span class=host data-s="one<span><slot></slot></span>three">two</span></h1>
+<h1 data-t><span class=host data-s="<b><img alt=two src='data:,'></b>"></span>three</h1>
+<h1 data-t>one<s><img alt=two src="data:,"></s>three</h1>
+<h1 data-t>one<dfn><img alt=two src="data:,"></dfn>three</h1>
+<h1 data-t>one<a name=x><img alt=two src="data:,"></a>three</h1>
+<h1 data-t>one<strong><math><mi>x</mi></math></strong>two</h1>
+<label for=q1>one<b><img alt=two src="data:,"></b>three</label><input data-t id=q1>
+<label for=q2>one<span><img alt=two src="data:,"></span>three</label><input data-t id=q2>
+<h1 data-t><span class=host data-s="Cart<slot></slot>3"><span hidden>New</span></span></h1>
+<x-cart></x-cart>
+<script>
+for (const e of document.querySelectorAll(".host")) e.attachShadow({ mode: "open" }).innerHTML = e.dataset.s
+const cart = document.querySelector("x-cart").attachShadow({ mode: "open" })
+cart.innerHTML = '<x-badge><slot name="icon" slot="icon"></slot></x-badge>'
+cart.querySelector("x-badge").attachShadow({ mode: "open" }).innerHTML = '<button data-t>Cart<slot name="icon"></slot>3</button>'
+</script>`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), [
+              "hel lo world",
+              "onetwo",
+              "onetwo",
+              "onetwothree",
+              "twothree",
+              "onetwothree",
+              "onetwothree",
+              "onetwothree",
+              "onetwo",
+              "onetwothree",
+              "one two three",
+              "Cart 3",
+              "Cart 3"
             ])
           }), timeout)
 
@@ -6058,9 +6334,37 @@ src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">`
               backend,
               `<button data-t aria-owns="owned br tail">One</button><span id="owned" style="display:contents">Two</span><br id="br"><span id="tail">Three</span>`
             )
-            assert.deepStrictEqual(namesOf(yield* send(marked)), ["OneTwo Three"])
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["One Two Three"])
             yield* call(`() => { document.querySelector('#owned').innerHTML = '<div>Two</div>' }`, [])
             assert.deepStrictEqual(namesOf(yield* send(marked)), ["One Two Three"])
+          }), timeout)
+
+        it.effect("snapshot drops text that repeats a name apart from its spaces", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(backend, `<button>one<wbr>two</button>`)
+            const snapshot = yield* send({ op: "snapshot", steps: null, interactivity: false, depth: null })
+            assert(snapshot._tag === "Snapshot")
+            const button = snapshot.root.children[0]!
+            assert(button.name._tag === "Accessible", JSON.stringify(button.name))
+            assert.strictEqual(button.name.value, "one two")
+            assert.deepStrictEqual(button.children, [])
+          }), timeout)
+
+        it.effect("snapshot keeps text that differs in spaces from a name not from content", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(backend, `<button aria-label="Now here">Nowhere</button>`)
+            const snapshot = yield* send({ op: "snapshot", steps: null, interactivity: false, depth: null })
+            assert(snapshot._tag === "Snapshot")
+            const texts = snapshot.root.children[0]!.children.map((child) =>
+              child.name._tag === "None" ? null : child.name.value
+            )
+            assert.deepStrictEqual(texts, ["Nowhere"])
+          }), timeout)
+
+        it.effect("aria-hidden hides in any case", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(backend, `<button aria-hidden=TRUE>Buy</button><button>Buy</button>`)
+            assert.strictEqual(count(yield* send({ op: "count", steps: [role("button", text("Buy"))] })), 1)
           }), timeout)
 
         it.effect("snapshot names show a non-breaking space as a space, and names keep it", () =>
