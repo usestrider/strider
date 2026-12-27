@@ -35,6 +35,9 @@ describe.runIf(process.platform === "darwin")("stall probe", () => {
     for (const artifact of artifacts.splice(0)) rmSync(path.join(settings.directory, artifact), { force: true })
   })
 
+  // Replies to the command `launch` writes.
+  const answerFirst = `printf '{"id":1}\\000' >&4`
+
   // `; :` keeps the shell from exec'ing its last command, so the child has a descendant to find.
   const launch = (script: string) => {
     const profile = mkdtempSync(path.join(tmpdir(), "strider-stall-probe-"))
@@ -129,8 +132,7 @@ describe.runIf(process.platform === "darwin")("stall probe", () => {
 
   it("records nothing for a child that answers", { timeout: 10_000 }, async () => {
     const { first, captures } = observe(4 * thresholdMs)
-    // Copies one byte of the command back, as a reply's first byte.
-    launch("head -c 1 <&3 >&4; sleep 60; :")
+    launch(`${answerFirst}; sleep 60; :`)
     assert.isUndefined(await first)
     assert.lengthOf(captures, 0)
   })
@@ -141,7 +143,7 @@ describe.runIf(process.platform === "darwin")("stall probe", () => {
 
   it("captures once a child that answers its first command and then nothing", { timeout: 30_000 }, async () => {
     const { captures, first } = observe(20_000)
-    const child = launch("head -c 1 <&3 >&4; sleep 60; :")
+    const child = launch(`${answerFirst}; sleep 60; :`)
     await replyTo(child)
     command(child, 2, "Target.createTarget")
     const capture = await first
@@ -157,7 +159,7 @@ describe.runIf(process.platform === "darwin")("stall probe", () => {
     const { captures, first } = observe(5 * thresholdMs)
     // Answers each `Browser.getVersion` and nothing else.
     const child = launch(
-      `perl -e '$/ = "\\0"; open(I, "<&=3"); open(O, ">&=4"); select O; $| = 1; while (<I>) { print "{}\\0" if /getVersion/ }'; :`
+      `perl -e '$/ = "\\0"; open(I, "<&=3"); open(O, ">&=4"); select O; $| = 1; while (<I>) { print "{\\"id\\":$1}\\0" if /"id":(\\d+),"method":"Browser.getVersion"/ }'; :`
     )
     await replyTo(child)
     const pinged = replyTo(child)

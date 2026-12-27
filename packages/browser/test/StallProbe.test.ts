@@ -5,13 +5,14 @@ import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
 import { setTimeout as sleep } from "node:timers/promises"
-import { afterEach, assert, describe, it } from "vitest"
+import { afterEach, assert, describe, it, vi } from "vitest"
 import { pingId, selectProcesses, settings, shorten, watch } from "./integration/stallProbe.ts"
 import type { Capture } from "./integration/stallProbe.ts"
 
 const saved = { ...settings }
 const directories: Array<string> = []
 afterEach(() => {
+  vi.useRealTimers()
   Object.assign(settings, { ...saved, run: saved.run, onCapture: saved.onCapture })
   for (const directory of directories.splice(0)) fs.rmSync(directory, { recursive: true, force: true })
 })
@@ -27,16 +28,21 @@ const table = [
   "  200     1   200 S    00:19 0:00 1 - unrelated"
 ].join("\n")
 
+const command = (id: number, method: string) => `${JSON.stringify({ id, method })}\0`
+const reply = (id: number) => `${JSON.stringify({ id, result: {} })}\0`
+const event = `${JSON.stringify({ method: "Page.lifecycleEvent", params: {} })}\0`
+
 /** A watched pipe whose commands are stubbed: `ps` lists the table above and every other command says it ran. */
-const probe = () => {
+const probe = (thresholdMs = 10_000, pingMs = 5_000) => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "strider-stall-probe-"))
   directories.push(directory)
   const captures: Array<Capture> = []
   const pings: Array<string> = []
+  const traced: Array<readonly [string, unknown]> = []
   Object.assign(settings, {
     directory,
-    thresholdMs: 100,
-    pingMs: 100,
+    thresholdMs,
+    pingMs,
     crashDatabase: undefined,
     run: async (command: string, args: ReadonlyArray<string>) => ({
       command: [command, ...args].join(" "),
@@ -46,12 +52,24 @@ const probe = () => {
     }),
     onCapture: (capture: Capture) => captures.push(capture)
   })
-  const watched = watch({ pid: 100, exitCode: null, signalCode: null }, [], () => {}, (message) => {
-    pings.push(message)
-    return true
-  })
-  return { watched, captures, pings }
+  const watched = watch(
+    { pid: 100, exitCode: null, signalCode: null },
+    [],
+    (kind, payload) => traced.push([kind, payload]),
+    (message) => {
+      pings.push(message)
+      return true
+    }
+  )
+  return { watched, captures, pings, traced }
 }
+
+/** The probe on fake timers, with its default thresholds. */
+const fake = () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setImmediate", "performance"] })
+  return probe()
+}
+const pass = (milliseconds: number) => vi.advanceTimersByTimeAsync(milliseconds)
 
 describe("stall probe", () => {
   it("samples the live descendants, the GPU process first, and lists the exited apart", () => {
@@ -79,48 +97,98 @@ describe("stall probe", () => {
     assert.strictEqual(shorten("short", 1000), "short")
   })
 
-  it("captures once a pipe that answered and then doesn't answer the probe either", async () => {
-    const { captures, pings, watched } = probe()
-    watched.sent()
-    watched.received()
-    watched.sent()
-    await sleep(400)
-    watched.sent()
-    await sleep(300)
+  it("pings for commands left waiting by a silent pipe, with no further send, and captures once", async () => {
+    const { captures, pings, traced, watched } = fake()
+    watched.sent(command(1, "Browser.getVersion"))
+    watched.received(reply(1))
+    watched.sent(command(2, "Target.createTarget"))
+    watched.sent(command(3, "Page.enable") + command(4, "Runtime.enable"))
+    await pass(1_000)
+    watched.received(reply(2))
+    await pass(9_900)
+    assert.lengthOf(pings, 0)
+    await pass(200)
     assert.lengthOf(pings, 1)
     assert.deepStrictEqual(JSON.parse(pings[0]!.slice(0, -1)), { id: pingId, method: "Browser.getVersion" })
     assert.isTrue(pings[0]!.endsWith("\0"))
+    const ping = traced.find(([kind]) => kind === "stall-probe-ping")?.[1] as {
+      waiting: Array<{ id: number; method: string }>
+    }
+    assert.deepStrictEqual(ping.waiting.map(({ id, method }) => [id, method]), [[3, "Page.enable"], [
+      4,
+      "Runtime.enable"
+    ]])
+    await pass(60_000)
+    watched.sent(command(5, "Browser.getVersion"))
+    await pass(60_000)
+    assert.lengthOf(pings, 1)
     assert.lengthOf(captures, 1)
     assert.strictEqual(captures[0]!.reason, "stopped-answering")
-    assert.isAtLeast(captures[0]!.silentMs, 200)
+    assert.isAtLeast(captures[0]!.silentMs, 15_000)
     assert.deepStrictEqual(captures[0]!.samples.map((sample) => sample.pid), [100, 104, 101, 103, 105])
   })
 
-  it("only pings a pipe that answers the probe", async () => {
-    const { captures, pings, watched } = probe()
-    watched.sent()
-    watched.received()
-    watched.sent()
-    await sleep(150)
+  it("counts from the command when the pipe was already silent", async () => {
+    const { pings, watched } = fake()
+    watched.sent(command(1, "Browser.getVersion"))
+    watched.received(reply(1))
+    await pass(60_000)
+    watched.sent(command(2, "Target.createTarget"))
+    await pass(9_900)
+    assert.lengthOf(pings, 0)
+    await pass(200)
     assert.lengthOf(pings, 1)
-    watched.received()
-    await sleep(300)
+  })
+
+  it("costs a call that never returns one ping, on a page that keeps sending events", async () => {
+    const { captures, pings, watched } = fake()
+    watched.sent(command(1, "Browser.getVersion"))
+    watched.received(reply(1))
+    watched.sent(command(2, "Runtime.evaluate"))
+    await pass(10_100)
+    assert.lengthOf(pings, 1)
+    watched.received(reply(pingId))
+    for (let second = 0; second < 60; second += 1) {
+      await pass(second < 30 ? 1_000 : 30_000)
+      watched.received(event)
+    }
+    await pass(60_000)
     assert.lengthOf(pings, 1)
     assert.lengthOf(captures, 0)
   })
 
+  it("doesn't capture a pipe that sends an event while the ping waits", async () => {
+    const { captures, pings, watched } = fake()
+    watched.sent(command(1, "Browser.getVersion"))
+    watched.received(reply(1))
+    watched.sent(command(2, "Runtime.evaluate"))
+    await pass(10_100)
+    watched.received(event)
+    await pass(5_000)
+    assert.lengthOf(pings, 1)
+    assert.lengthOf(captures, 0)
+  })
+
+  it("captures a pipe that never replies without pinging it", async () => {
+    const { captures, pings, watched } = fake()
+    watched.sent(command(1, "Browser.getVersion"))
+    await pass(10_100)
+    assert.lengthOf(pings, 0)
+    assert.strictEqual(captures[0]?.reason, "no-first-reply")
+  })
+
   it("lets a blocked process read a waiting reply before it pings", async () => {
-    const { captures, pings, watched } = probe()
+    const { captures, pings, watched } = probe(100, 100)
     const cat = spawn("cat", [], { stdio: ["pipe", "pipe", "inherit"] })
-    cat.stdout.on("data", () => watched.received())
+    cat.stdout.on("data", (data: Buffer) => watched.received(data))
     await once(cat, "spawn")
-    watched.sent()
-    watched.received()
-    watched.sent()
+    watched.sent(command(1, "Browser.getVersion"))
+    watched.received(reply(1))
+    watched.sent(command(2, "Runtime.evaluate"))
     // Blocking in an I/O callback, after which the loop runs due timers before it reads again.
     await new Promise<void>((resolve) =>
       fs.stat(".", () => {
-        cat.stdin.write("reply")
+        cat.stdin.write(reply(2))
         // `cat` answers while the loop is blocked.
         const until = performance.now() + 400
         while (performance.now() < until) { /* block */ }
@@ -146,12 +214,41 @@ describe("stall probe", () => {
         clearTimeout(idle)
         return false
       })
-      watched.sent()
-      watched.received()
-      watched.sent()
+      watched.sent('{"id":1}\\0')
+      watched.received('{"id":1}\\0')
+      watched.sent('{"id":2}\\0')
     `
     const run = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8" })
     assert.strictEqual(run.status, 0, run.stderr)
     assert.isBelow(Number(run.stdout), 2_000)
+  })
+})
+
+describe("failureTraceRunner passing retention for the stall probe", () => {
+  it("keeps the ping of a passing case, with the command that was waiting", { timeout: 30_000 }, () => {
+    const failures = fs.mkdtempSync(path.join(os.tmpdir(), "strider-stall-probe-"))
+    directories.push(failures)
+    const run = spawnSync("pnpm", [
+      "exec",
+      "vitest",
+      "--run",
+      "--config",
+      "packages/browser/test/fixtures/failureTrace/vitest.config.ts",
+      "stallProbe.fixture"
+    ], {
+      cwd: new URL("../../../", import.meta.url),
+      encoding: "utf8",
+      env: { ...process.env, STRIDER_INTEGRATION_FAILURES: failures, STRIDER_TRACE_RETAIN_PASSES: "1" }
+    })
+    assert.strictEqual(run.status, 0, run.stdout + run.stderr)
+    const text = fs.readdirSync(failures)
+      .map((name) => fs.readFileSync(path.join(failures, name), "utf8"))
+      .join("")
+    assert.notInclude(text, "RAW_TRAFFIC_DROPPED")
+    const ping = text.trimEnd().split("\n").map((line) => JSON.parse(line)).find((entry) =>
+      entry.kind === "stall-probe-ping"
+    )
+    assert.isDefined(ping)
+    assert.include(ping.payload, "Runtime.evaluate")
   })
 })
