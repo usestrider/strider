@@ -2790,10 +2790,10 @@ export const insertedLineBreak = (
  * `Symbol.for("@usestrider/browser/strayPointerGuard")` as `{ scopes: Map<string, { active, maxDisarmed }> }`,
  * keyed by per-connection/per-page `scope` with a monotonic sequence watermark `maxDisarmed` (O(1) memory per scope,
  * zero eviction) so any out-of-order or delayed `arm(scope, seq)` with `seq <= maxDisarmed` is a no-op and never
- * leaks listeners. Only trusted gesture-start events (`pointerdown`, `mousedown`, `touchstart`) trigger `blocked`,
- * so a cross-frame `dragTo` drop (`pointerup`/`mouseup` in the destination document) is not blocked; once blocked,
- * that event and every remaining guarded event are stopped. As a `witness` it stops nothing, and only notes such an
- * event.
+ * leaks listeners. A gesture starts with its `pointerdown`, so only a trusted one triggers `blocked`: what follows
+ * in another document, as a cross-frame `dragTo` drop's `pointerup` and `mouseup`, or the `mousedown` or
+ * `touchstart` of a press that began elsewhere, is not blocked. Once blocked, that event and every remaining guarded
+ * event are stopped. As a `witness` it stops nothing, and only notes such a `pointerdown`.
  */
 export const strayPointerGuardArm = `function(scope, seq, witness) {
   if (typeof scope !== "string" || typeof seq !== "number" || !Number.isFinite(seq)) return;
@@ -2826,7 +2826,6 @@ export const strayPointerGuardArm = `function(scope, seq, witness) {
     "touchstart",
     "touchend"
   ];
-  const STARTS = new Set(["pointerdown", "mousedown", "touchstart"]);
   const safe = (text) => String(text).replace(/[\\u0000-\\u001f\\u007f\\s]+/g, "").slice(0, 64);
   // An element is told by its node type, read through the kept Node's getter, not with instanceof, which an element
   // adopted from another window's document would fail
@@ -2880,11 +2879,11 @@ export const strayPointerGuardArm = `function(scope, seq, witness) {
     if (!event.isTrusted) return;
     // A witness, in a document the gesture is meant for, only notes that a press landed
     if (witness === true) {
-      if (STARTS.has(event.type)) entry.landed = true;
+      if (event.type === "pointerdown") entry.landed = true;
       return;
     }
     if (entry.blocked === null) {
-      if (!STARTS.has(event.type)) return;
+      if (event.type !== "pointerdown") return;
       const target = typeof event.composedPath === "function" ? event.composedPath()[0] : event.target;
       entry.blocked = describe(target);
     }

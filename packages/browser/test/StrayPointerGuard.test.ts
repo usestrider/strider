@@ -1094,10 +1094,13 @@ describe("multi-document pointer guard", () => {
     assert.deepStrictEqual(dispatch("pointerup", true, btn), { prevented: false, stopped: false })
     assert.deepStrictEqual(dispatch("mouseup", true, btn), { prevented: false, stopped: false })
     assert.deepStrictEqual(dispatch("pointerdown", false, btn), { prevented: false, stopped: false })
+    // Nor is what follows a press that started in another document
+    assert.deepStrictEqual(dispatch("mousedown", true, btn), { prevented: false, stopped: false })
+    assert.deepStrictEqual(dispatch("touchstart", true, btn), { prevented: false, stopped: false })
     assert.isNull(disarm(scopeA, 83))
     assert.strictEqual(countListeners(), 0)
 
-    // 5. Trusted gesture-start (pointerdown) triggers blocked with safe description and stops rest of gesture.
+    // 5. A trusted gesture start (pointerdown) triggers blocked with safe description and stops rest of gesture.
     arm(scopeA, 84)
     assert.deepStrictEqual(dispatch("pointerdown", true, btn), { prevented: true, stopped: true })
     assert.deepStrictEqual(dispatch("mousedown", true, btn), { prevented: true, stopped: true })
@@ -1108,7 +1111,7 @@ describe("multi-document pointer guard", () => {
 
     // 6. Non-Element target falls back to "another document".
     arm(scopeA, 85)
-    assert.deepStrictEqual(dispatch("touchstart", true, {}), { prevented: true, stopped: true })
+    assert.deepStrictEqual(dispatch("pointerdown", true, {}), { prevented: true, stopped: true })
     assert.strictEqual(disarm(scopeA, 85), "another document")
     assert.strictEqual(countListeners(), 0)
 
