@@ -3790,6 +3790,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       case "inline":
       case "contents":
       case "ruby":
+      case "ruby-base":
       case "inline list-item":
         return "inline"
       case "block":
@@ -3915,18 +3916,26 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     }
   }
 
-  /** Each text node's `firstLetterStyle`, kept until the tree caches clear: many names can read the same text. */
-  const textFirstLetters = new Map<Node, CSSStyleDeclaration | undefined>()
-  const textFirstLetterStyle = (node: Text, parentStyle?: CSSStyleDeclaration): CSSStyleDeclaration | undefined => {
-    if (textFirstLetters.has(node)) return textFirstLetters.get(node)
-    const letter = firstLetterStyle(node, undefined, parentStyle)
-    textFirstLetters.set(node, letter)
+  /**
+   * Each `firstLetterStyle`, of a text node or of an element's `::before` or `::after`, kept until the tree caches
+   * clear: many names can read the same text.
+   */
+  const firstLetters = new Map<Node, Map<string | undefined, CSSStyleDeclaration | undefined>>()
+  const cachedFirstLetterStyle = (
+    node: Node,
+    pseudo?: "::before" | "::after",
+    parentStyle?: CSSStyleDeclaration
+  ): CSSStyleDeclaration | undefined => {
+    let found = firstLetters.get(node)
+    if (found === undefined) firstLetters.set(node, found = new Map())
+    else if (found.has(pseudo)) return found.get(pseudo)
+    const letter = firstLetterStyle(node, pseudo, parentStyle)
+    found.set(pseudo, letter)
     return letter
   }
 
   /** The letters a `::first-letter` styles: any punctuation before and after the first character other than space. */
-  const LEADING_PUNCTUATION = /^[\p{Ps}\p{Pe}\p{Pi}\p{Pf}\p{Po}]*/u
-  const TRAILING_PUNCTUATION = /^[\p{Ps}\p{Pe}\p{Pi}\p{Pf}\p{Po}]*/u
+  const PUNCTUATION = /^[\p{Ps}\p{Pe}\p{Pi}\p{Pf}\p{Po}]*/u
 
   /** The grapheme segmenter a first letter is found with, made on its first use. */
   let graphemeSegmenter: Intl.Segmenter | undefined
@@ -3937,12 +3946,12 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
    */
   const firstLetterLength = (text: string): number => {
     const spaces = firstLetterSpaces(text).length
-    const start = spaces + LEADING_PUNCTUATION.exec(text.slice(spaces))![0].length
+    const start = spaces + PUNCTUATION.exec(text.slice(spaces))![0].length
     const rest = text.slice(start)
     if (rest === "" || firstLetterSpaces(rest) !== "") return 0
     graphemeSegmenter ??= new Intl.Segmenter()
     const letter = graphemeSegmenter.segment(rest)[Symbol.iterator]().next().value!.segment
-    return start + letter.length + TRAILING_PUNCTUATION.exec(rest.slice(letter.length))![0].length
+    return start + letter.length + PUNCTUATION.exec(rest.slice(letter.length))![0].length
   }
 
   /**
@@ -3989,7 +3998,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       parent,
       style ?? getComputedStyle(parent),
       () => characterBefore(node),
-      () => textFirstLetterStyle(node, style)
+      () => cachedFirstLetterStyle(node, undefined, style)
     )
   }
 
@@ -4019,7 +4028,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       pseudo === "::before"
         ? (readThrough(boxKind(element, getComputedStyle(element))) ? characterBefore(element) : " ")
         : (pseudo === "::after" ? lastRenderedIn(element, false) : startOfContent(element)) ?? characterBefore(element)
-    return transformed(content, element, style, before, () => firstLetterStyle(element, pseudo))
+    return transformed(content, element, style, before, () => cachedFirstLetterStyle(element, pseudo))
   }
 
   /**
@@ -9071,7 +9080,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     namesFromFields.clear()
     provenance = false
     documentLang = undefined
-    textFirstLetters.clear()
+    firstLetters.clear()
     fieldKinds.clear()
     fieldAncestry.clear()
     fieldText.clear()
