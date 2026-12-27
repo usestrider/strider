@@ -484,7 +484,9 @@ describe("cooperative runtime", () => {
                 const isInner = document === outerDoc
                 const response: Engine.Response = {
                   _tag: "Frame",
-                  origin: isInner ? innerOrigin : outerOrigin,
+                  matrix: isInner
+                    ? [1, 0, innerOrigin.x, 0, 1, innerOrigin.y, 0, 0, 1]
+                    : [1, 0, outerOrigin.x, 0, 1, outerOrigin.y, 0, 0, 1],
                   viewport: isInner ? innerViewport : outerViewport,
                   scrolled: false,
                   covered: null,
@@ -1622,7 +1624,7 @@ describe("cooperative runtime", () => {
               if (parsed.op === "frame") {
                 const response: Engine.Response = {
                   _tag: "Frame",
-                  origin: { x: 0, y: 0 },
+                  matrix: [1, 0, 0, 0, 1, 0, 0, 0, 1],
                   viewport: { left: 0, top: 0, right: 200, bottom: 200 },
                   scrolled: false,
                   covered: null,

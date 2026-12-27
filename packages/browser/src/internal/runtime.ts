@@ -41,6 +41,7 @@ import type * as Adapter from "./adapter.ts"
 import * as BrowserClock from "./browserClock.ts"
 import type * as Clock from "./clock.ts"
 import * as Engine from "./engine.ts"
+import * as Geometry from "./geometry.ts"
 import type * as Model from "./model.ts"
 import * as Navigated from "./navigated.ts"
 import * as Operation from "./operation.ts"
@@ -1365,6 +1366,91 @@ export interface Answer {
   readonly routed: Routed
 }
 
+type PlaneRead =
+  | { readonly _tag: "Plane"; readonly document: Target.DocumentId; readonly data: Geometry.Data }
+  | { readonly _tag: "Unsupported"; readonly why: string }
+  | { readonly _tag: "Gone" }
+
+/** The browser's plane of a hop's iframe; `undefined` when the steps find no iframe now. */
+const readPlane = Effect.fnUntraced(
+  function*(runtime: Runtime, routed: Routed, index: number, id: Diagnostics.OperationId) {
+    const hop = routed.hops[index]
+    if (hop === undefined) return undefined
+    const found = yield* Effect.acquireRelease(
+      elementIn(runtime, hop.document, hop.steps, { scroll: false }, id, routed.hops.slice(0, index)),
+      (element) =>
+        Option.isSome(element) && element.value._tag === "Found"
+          ? Operation.detached(runtime.model.adapter.releaseNodes([element.value.node]))
+          : Effect.void
+    )
+    if (Option.isNone(found) || found.value._tag !== "Found") return undefined
+    return yield* runtime.model.adapter.geometry(found.value.node, "frame").pipe(
+      Effect.map(({ data, document }): PlaneRead => ({ _tag: "Plane", document, data })),
+      Effect.catch((error): Effect.Effect<PlaneRead, SendFailure> => {
+        if (!Deadline.isTimeout(error) && error.reason._tag === "Unsupported") {
+          return Effect.succeed({ _tag: "Unsupported", why: error.reason.hint })
+        }
+        if (!Deadline.isTimeout(error) && error.reason._tag === "Gone") return Effect.succeed({ _tag: "Gone" })
+        return Effect.fail(fromAdapter(error, id, runtime.backend))
+      })
+    )
+  },
+  Effect.scoped
+)
+
+/**
+ * Where an iframe on the way to a frame is, as `send` asks the document that holds it. An iframe that isn't simply
+ * translated answers no `matrix`: its plane is then read from the browser, and the document asked again with it.
+ * Where the backend can't map through the iframe, `unmappable` says why.
+ */
+export const readFrame = Effect.fnUntraced(function*<E, R>(
+  runtime: Runtime,
+  routed: Routed,
+  index: number,
+  request: Extract<Engine.Request, { op: "frame" }>,
+  id: Diagnostics.OperationId,
+  send: (request: Extract<Engine.Request, { op: "frame" }>) => Effect.Effect<Option.Option<Engine.Response>, E, R>
+) {
+  const first = yield* send(request)
+  const plain = { response: first, unmappable: undefined }
+  if (
+    Option.isNone(first) || first.value._tag !== "Frame" || first.value.matrix !== null || first.value.held !== true
+  ) return plain
+  const read = yield* readPlane(runtime, routed, index, id)
+  if (read === undefined) return plain
+  if (read._tag === "Gone") return { response: Option.none<Engine.Response>(), unmappable: undefined }
+  if (read._tag === "Unsupported") {
+    return {
+      response: first,
+      unmappable: { _tag: "UnmappableFrame" as const, backend: runtime.backend, why: read.why }
+    }
+  }
+  let { matrix } = read.data
+  // A browser may answer the plane in the coordinates of a document further out, the root of the renderer that
+  // holds the iframe: the parent iframe's plane, in the same coordinates, is then taken out of it
+  if (matrix !== null && read.document !== routed.hops[index]!.document) {
+    const outer = yield* readPlane(runtime, routed, index - 1, id)
+    if (
+      outer === undefined || outer._tag !== "Plane" || outer.data.matrix === null || outer.document !== read.document
+    ) return plain
+    matrix = Geometry.compose(Geometry.invert(outer.data.matrix), matrix)
+  }
+  const { contentX, contentY, height, quads, width } = read.data
+  if (matrix === null || quads.length === 0) return plain
+  const second = yield* send({ ...request, plane: { matrix, width, height, contentX, contentY } })
+  // The first answer may have scrolled the iframe into view, which the round goes again for
+  return {
+    response: Option.map(
+      second,
+      (response) =>
+        response._tag === "Frame" && first.value._tag === "Frame" && first.value.scrolled
+          ? { ...response, scrolled: true }
+          : response
+    ),
+    unmappable: undefined
+  }
+}, Effect.scoped)
+
 const prepareRound = Effect.fnUntraced(function*(
   runtime: Runtime,
   page: Model.PageEntry,
@@ -1376,6 +1462,8 @@ const prepareRound = Effect.fnUntraced(function*(
   const routed = route.routed
   let clip: Engine.Clip | undefined
   let frameOrigin: { readonly x: number; readonly y: number } | undefined
+  // A frame that is scaled or turned has no pixel grid in common with the page
+  let translated = true
   if (
     route._tag === "Entered" && request.op === "act" &&
     ((request.action._tag === "Point" && (request.action.position === null || request.checks.inViewport)) ||
@@ -1396,10 +1484,10 @@ const prepareRound = Effect.fnUntraced(function*(
       let hopGone: ReportedGone | undefined
       const answer = yield* Effect.raceFirst(
         Effect.map(
-          sendToDocument(
+          readFrame(
             runtime,
-            page,
-            hop.document,
+            routed,
+            index,
             {
               op: "frame",
               steps: hop.steps,
@@ -1413,10 +1501,10 @@ const prepareRound = Effect.fnUntraced(function*(
               ...shownAt(routed.hops, index)
             },
             id,
-            true,
-            (gone) => hopGone = gone
+            (frameRequest) =>
+              sendToDocument(runtime, page, hop.document, frameRequest, id, true, (gone) => hopGone = gone)
           ),
-          (value) => ({ _tag: "Answer" as const, value, gone: hopGone })
+          ({ response, unmappable }) => ({ _tag: "Answer" as const, value: response, unmappable, gone: hopGone })
         ),
         Effect.as(navigationPending(page, targetFrame), { _tag: "Navigating" as const })
       )
@@ -1449,25 +1537,27 @@ const prepareRound = Effect.fnUntraced(function*(
       // Steps that find another iframe than the route's would read another frame's geometry: route again
       if (answer.value.value.held !== true) return new Again()
       if (unavailable(answer.value.value.shown) || answer.value.value.inert !== undefined) return new Again()
-      if (answer.value.value.scrolled) {
+      const { matrix, scrolled } = answer.value.value
+      if (scrolled || matrix === null) {
+        // Without a plane, the iframe moved while it was read, or can't be mapped yet
+        const reason = scrolled
+          ? { _tag: "OutsideViewport" as const }
+          : answer.unmappable ?? { _tag: "NotStable" as const }
         return {
           _tag: "Answer",
           answer: {
             routed,
-            response: {
-              _tag: "NotReady" as const,
-              reason: { _tag: "OutsideViewport" as const },
-              history: [{ _tag: "OutsideViewport" as const }],
-              scrolled: true,
-              checked: true
-            }
+            response: { _tag: "NotReady" as const, reason, history: [reason], scrolled, checked: true }
           }
         } as const
       }
       clip = answer.value.value.viewport
-      frameOrigin = frameOrigin === undefined
-        ? answer.value.value.origin
-        : { x: frameOrigin.x + answer.value.value.origin.x, y: frameOrigin.y + answer.value.value.origin.y }
+      translated &&= Geometry.isTranslation(matrix)
+      frameOrigin = !translated
+        ? undefined
+        : frameOrigin === undefined
+        ? { x: matrix[2], y: matrix[5] }
+        : { x: frameOrigin.x + matrix[2], y: frameOrigin.y + matrix[5] }
     }
   }
   return { _tag: "Prepared", clip, frameOrigin } as const

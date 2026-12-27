@@ -31,6 +31,7 @@ import * as Stream from "effect/Stream"
 import * as SubscriptionRef from "effect/SubscriptionRef"
 import { beforeEach } from "vitest"
 import type * as Adapter from "../../../src/internal/adapter.ts"
+import * as Geometry from "../../../src/internal/geometry.ts"
 import type * as PageNavigation from "../../../src/PageNavigation.ts"
 import * as Target from "../../../src/Target.ts"
 import type * as UserContext from "../../../src/UserContext.ts"
@@ -1125,13 +1126,14 @@ export const conformance = (backend: Backend) =>
             // Input aimed inside a cross-site frame reaches it, on every backend
             const none = { alt: false, control: false, meta: false, shift: false }
             const origin = { x: 100 + 5 + 3, y: 50 + 5 + 3 }
+            const matrix = Geometry.translation(origin.x, origin.y)
             const x = origin.x + 40
             const y = origin.y + 25
             yield* world.adapter.dispatchInput(page, [
               { _tag: "Mouse", type: "move", x, y, button: "none", clickCount: 0, modifiers: none, buttons: 0 },
               { _tag: "Mouse", type: "down", x, y, button: "left", clickCount: 1, modifiers: none, buttons: 1 },
               { _tag: "Mouse", type: "up", x, y, button: "left", clickCount: 1, modifiers: none, buttons: 0 }
-            ], { frame: added.frame, origin, path: [{ frame: added.frame, origin }] })
+            ], { frame: added.frame, matrix, path: [{ frame: added.frame, matrix }] })
             const clicked = Effect.flatMap(
               world.adapter.evaluate(realm, {
                 functionDeclaration: "() => window.got.includes('clicked')",
@@ -1277,7 +1279,8 @@ export const conformance = (backend: Backend) =>
               }) as const
             const into = (frame: Target.NavigableId, left: number) => {
               const origin = { x: left, y: 0 }
-              return { frame, origin, path: [{ frame, origin }] }
+              const matrix = Geometry.translation(origin.x, origin.y)
+              return { frame, matrix, path: [{ frame, matrix }] }
             }
             const state = Effect.gen(function*() {
               return {
@@ -1409,8 +1412,11 @@ export const conformance = (backend: Backend) =>
             const nestedOrigin = { x: 150, y: 0 }
             const nested = {
               frame: c,
-              origin: nestedOrigin,
-              path: [{ frame: a, origin: { x: 100, y: 0 } }, { frame: c, origin: nestedOrigin }]
+              matrix: Geometry.translation(nestedOrigin.x, nestedOrigin.y),
+              path: [
+                { frame: a, matrix: Geometry.translation(100, 0) },
+                { frame: c, matrix: Geometry.translation(nestedOrigin.x, nestedOrigin.y) }
+              ]
             }
             for (const named of [true, false]) {
               const how = named ? "naming its frame" : "naming no frame"
@@ -1526,13 +1532,14 @@ export const conformance = (backend: Backend) =>
             assert(loaded._tag === "Value" && json(loaded.value) === true)
             const none = { alt: false, control: false, meta: false, shift: false }
             const origin = { x: 100 + 5 + 3, y: 50 + 5 + 3 }
+            const matrix = Geometry.translation(origin.x, origin.y)
             const x = origin.x + 40
             const y = origin.y + 25
             yield* world.adapter.dispatchInput(page, [
               { _tag: "Mouse", type: "move", x, y, button: "none", clickCount: 0, modifiers: none, buttons: 0 },
               { _tag: "Mouse", type: "down", x, y, button: "left", clickCount: 1, modifiers: none, buttons: 1 },
               { _tag: "Mouse", type: "up", x, y, button: "left", clickCount: 1, modifiers: none, buttons: 0 }
-            ], { frame: added.frame, origin, path: [{ frame: added.frame, origin }] })
+            ], { frame: added.frame, matrix, path: [{ frame: added.frame, matrix }] })
             const clicked = Effect.flatMap(
               world.adapter.evaluate(realm, {
                 functionDeclaration: "() => window.got.includes('clicked')",
@@ -1832,13 +1839,14 @@ export const conformance = (backend: Backend) =>
               assert(loaded._tag === "Value" && json(loaded.value) === true)
               const none = { alt: false, control: false, meta: false, shift: false }
               const origin = { x: 100, y: 50 }
+              const matrix = Geometry.translation(origin.x, origin.y)
               const x = origin.x + 40
               const y = origin.y + 25
               yield* world.adapter.dispatchInput(page, [
                 { _tag: "Mouse", type: "move", x, y, button: "none", clickCount: 0, modifiers: none, buttons: 0 },
                 { _tag: "Mouse", type: "down", x, y, button: "left", clickCount: 1, modifiers: none, buttons: 1 },
                 { _tag: "Mouse", type: "up", x, y, button: "left", clickCount: 1, modifiers: none, buttons: 0 }
-              ], { frame: added.frame, origin, path: [{ frame: added.frame, origin }] })
+              ], { frame: added.frame, matrix, path: [{ frame: added.frame, matrix }] })
               const clicked = Effect.flatMap(
                 world.adapter.evaluate(realm, {
                   functionDeclaration: "() => window.got.includes('clicked')",

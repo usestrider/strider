@@ -15,6 +15,7 @@ import * as Protocol from "../../protocol/Protocol.ts"
 import type * as L1Target from "../../Target.ts"
 import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
+import * as Geometry from "../geometry.ts"
 import * as Gestures from "../input.ts"
 import * as Operation from "../operation.ts"
 import * as ProtocolClient from "../protocolClient.ts"
@@ -95,12 +96,11 @@ const decodeVerdict = (payload: string): { readonly token: string; readonly bloc
 
 const mouseCommand = (
   event: Extract<Adapter.InputEvent, { _tag: "Mouse" }>,
-  origin: { readonly x: number; readonly y: number }
+  sent: PointerTarget
 ) =>
   Input.dispatchMouseEvent({
     type: event.type === "move" ? "mouseMoved" : event.type === "down" ? "mousePressed" : "mouseReleased",
-    x: event.x - origin.x,
-    y: event.y - origin.y,
+    ...Geometry.local(sent, event.x, event.y),
     // Chromium starts an HTML drag only when the move names the button held.
     button: event.type === "move" ? heldButton(event.buttons) : event.button,
     buttons: event.buttons,
@@ -121,14 +121,13 @@ const dragEvents = Effect.fnUntraced(function*(
   page: PageEntry,
   drag: DragEntry,
   event: Extract<Adapter.InputEvent, { _tag: "Mouse" }>,
-  sent: { readonly target: TargetEntry; readonly x: number; readonly y: number }
+  sent: PointerTarget
 ) {
   const dragEvent = (type: "dragEnter" | "dragOver" | "drop") =>
     Kit.protocol(
       Input.dispatchDragEvent({
         type,
-        x: event.x - sent.x,
-        y: event.y - sent.y,
+        ...Geometry.local(sent, event.x, event.y),
         data: drag.data,
         modifiers: modifierBits(event.modifiers)
       }).pipe(Protocol.on(sent.target.session))
@@ -137,7 +136,7 @@ const dragEvents = Effect.fnUntraced(function*(
     state.drags.delete(page.id)
     if (event.buttons === 0) releasePress(state, page)
   }
-  drag.at = { target: sent.target, x: event.x - sent.x, y: event.y - sent.y }
+  drag.at = { target: sent.target, ...Geometry.local(sent, event.x, event.y) }
   if (!drag.entered) {
     drag.entered = true
     yield* dragEvent("dragEnter")
@@ -323,10 +322,11 @@ const watchPressedShadowRoots = Effect.fnUntraced(function*(
     const scroll: unknown = scrollResult.value
     if (!Array.isArray(scroll) || typeof scroll[0] !== "number" || typeof scroll[1] !== "number") return undefined
     const [scrollX, scrollY] = scroll as [number, number]
+    const at = Geometry.local(captured, press.x, press.y)
     const hit = yield* Kit.protocol(
       DOM.getNodeForLocation({
-        x: Math.floor(press.x - captured.x + scrollX),
-        y: Math.floor(press.y - captured.y + scrollY),
+        x: Math.floor(at.x + scrollX),
+        y: Math.floor(at.y + scrollY),
         includeUserAgentShadowDOM: false,
         ignorePointerEventsNone: false
       }).pipe(Protocol.on(captured.target.session))
@@ -489,8 +489,11 @@ const pointerSession = Effect.fnUntraced(function*(
   if (owner === page.target || lands.some((each) => each.owner !== owner)) return onPage
   let root = lands[0]!
   while (root.parent !== undefined && root.parent.owner === owner) root = root.parent
-  const origin = frame.path.find((each) => each.frame === root.id)?.origin
-  return origin === undefined ? onPage : { target: owner, x: origin.x, y: origin.y }
+  const matrix = frame.path.find((each) => each.frame === root.id)?.matrix
+  if (matrix === undefined) return onPage
+  return Geometry.isTranslation(matrix)
+    ? { target: owner, x: matrix[2], y: matrix[5] }
+    : { target: owner, x: 0, y: 0, into: Geometry.invert(matrix) }
 })
 
 /** Where pointer input that names no frame goes, and the out-of-process frame whose element its point hit, if any. */
@@ -907,8 +910,7 @@ export const dispatchInput = Effect.fnUntraced(
             state.drags.delete(page.id)
             yield* Input.dispatchDragEvent({
               type: "dragCancel",
-              x: event.x - sent.x,
-              y: event.y - sent.y,
+              ...Geometry.local(sent, event.x, event.y),
               data: announced.data
             }).pipe(
               on,
@@ -1140,8 +1142,7 @@ export const dispatchInput = Effect.fnUntraced(
           yield* write(
             [Input.dispatchMouseEvent({
               type: "mouseWheel",
-              x: event.x - sent.x,
-              y: event.y - sent.y,
+              ...Geometry.local(sent, event.x, event.y),
               deltaX: event.deltaX,
               deltaY: event.deltaY,
               modifiers: modifierBits(event.modifiers)
@@ -1245,7 +1246,7 @@ export const dispatchInput = Effect.fnUntraced(
                 : event.type === "end"
                 ? "touchEnd"
                 : "touchCancel",
-              touchPoints: event.points.map((point) => ({ x: point.x - sent.x, y: point.y - sent.y, id: point.id })),
+              touchPoints: event.points.map((point) => ({ ...Geometry.local(sent, point.x, point.y), id: point.id })),
               modifiers: modifierBits(event.modifiers)
             })],
             sent.target.session,

@@ -1718,7 +1718,7 @@ export const contents = (
           }
         }), timeout)
 
-      it.effect("maps or refuses browser rects through a rotated closed-slot frame", () =>
+      it.effect("maps browser rects through a rotated closed-slot frame", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
           const page = yield* SharedContext.newPage
@@ -1738,9 +1738,6 @@ export const contents = (
               `<div style="position:absolute;left:100px;top:100px;transform:rotate(90deg);transform-origin:0 0"><slot></slot></div>`
           })
           const target = page.frame(page.locator("#frame")).locator("#target")
-          if (yield* frameRectRefused(target.boundingBox)) {
-            return
-          }
           const box = Option.getOrThrow(yield* target.boundingBox)
           for (const [key, expected] of Object.entries({ x: 40, y: 110, width: 40, height: 30 })) {
             assert.closeTo(box[key as keyof typeof box], expected, .05, key)
@@ -1818,7 +1815,7 @@ export const contents = (
                 assert.closeTo(direct[key], expected[key], .05, `direct ${rule.name} ${key}, scrolled=${scrolled}`)
               }
               if (
-                !["scaling", "nested CSS zoom"].includes(rule.name) &&
+                !["scaling", "rotation and skew", "nested CSS zoom", "reflection"].includes(rule.name) &&
                 (yield* frameRectRefused(target.boundingBox))
               ) {
                 continue
@@ -1860,9 +1857,6 @@ export const contents = (
           )
           const outer = page.frame(page.locator("#outer"))
           const target = outer.frame(outer.locator("#inner")).locator("#target")
-          if (yield* frameRectRefused(target.boundingBox)) {
-            return
-          }
           // Replace the reference element by its child-document rect before the frame transforms.
           const childRect = yield* page.evaluateInMainWorld((css) => {
             const el = document.createElement("div")
@@ -1910,14 +1904,11 @@ export const contents = (
             { waitUntil: "load" }
           )
           const target = page.frame(page.locator("#frame")).locator("#target")
-          if (yield* frameRectRefused(target.boundingBox)) {
-            return
-          }
           const expected = yield* page.evaluateInMainWorld(() => {
             const r = document.querySelector("#expected")!.getBoundingClientRect()
             return { x: r.x, y: r.y, width: r.width, height: r.height }
           })
-          const box = Option.getOrThrow(yield* page.frame(page.locator("#frame")).locator("#target").boundingBox)
+          const box = Option.getOrThrow(yield* target.boundingBox)
           for (const key of ["x", "y", "width", "height"] as const) {
             assert.closeTo(box[key], expected[key], .05, key)
           }
@@ -1942,9 +1933,6 @@ export const contents = (
             { waitUntil: "load" }
           )
           const target = page.frame(page.locator("#frame")).locator("#target")
-          if (yield* frameRectRefused(target.boundingBox)) {
-            return
-          }
           const childRect = yield* page.evaluateInMainWorld((url: string) => {
             // A same-document SVG copy supplies the browser's own rect, before frame composition.
             const container = document.createElement("div")
@@ -1966,7 +1954,7 @@ export const contents = (
             const r = document.querySelector("#expected")!.getBoundingClientRect()
             return { x: r.x, y: r.y, width: r.width, height: r.height }
           })
-          const box = Option.getOrThrow(yield* page.frame(page.locator("#frame")).locator("#target").boundingBox)
+          const box = Option.getOrThrow(yield* target.boundingBox)
           for (const key of ["x", "y", "width", "height"] as const) {
             assert.closeTo(box[key], expected[key], .05, key)
           }

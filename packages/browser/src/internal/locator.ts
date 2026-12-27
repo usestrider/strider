@@ -179,6 +179,8 @@ export const explain = (reason: Engine.NotReady, frames: number, emulatesFocus: 
       return `The select has no option with that ${reason.option}`
     case "DisabledOption":
       return `The select's option with that ${reason.option}, or its optgroup, is disabled`
+    case "UnmappableFrame":
+      return `${reason.backend} can't map a point through a frame on the way to the element: ${reason.why}`
     case "PreparingFocus":
       return `Focus was being moved from ${reason.from} before filling the target`
   }
@@ -3094,8 +3096,8 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
     const targetFrame = routed.hops.at(-1)?.frame ?? page.id
     return Effect.gen(function*() {
       let at = { ...point }
-      // Each iframe's origin in its parent's viewport, by hop
-      const origins: Array<{ readonly x: number; readonly y: number }> = []
+      // The map from each frame's viewport to its parent's, by hop
+      const planes: Array<Geometry.Matrix> = []
       // Why the hop that missed, or is inert, isn't ready, and the outermost reason an iframe is inert. One that turned
       // inert since the round answers as inert, not as covered, and a document inside an inert iframe is hit by
       // nothing, so from there on the iframes further out are asked only whether they are the same and inert
@@ -3107,47 +3109,62 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         }
         const answer = yield* Effect.raceFirst(
           Effect.map(
-            Runtime.sendToDocument(runtime, page, hop.document, {
-              op: "frame",
-              steps: hop.steps,
-              scroll: missed === undefined && checks.inViewport,
-              visible: checks.visible,
-              cap: Runtime.roundCap((yield* Operation.record).left()),
-              point: missed === undefined && checks.receivesPointer ? at : null,
-              identity: hop.identity,
-              ...(checks.notInert ? { inert: true } : {}),
-              ...Runtime.shownAt(routed.hops, index)
-            }, id),
+            Runtime.readFrame(
+              runtime,
+              routed,
+              index,
+              {
+                op: "frame",
+                steps: hop.steps,
+                scroll: missed === undefined && checks.inViewport,
+                visible: checks.visible,
+                cap: Runtime.roundCap((yield* Operation.record).left()),
+                point: missed === undefined && checks.receivesPointer ? at : null,
+                identity: hop.identity,
+                ...(checks.notInert ? { inert: true } : {}),
+                ...Runtime.shownAt(routed.hops, index)
+              },
+              id,
+              (request) => Runtime.sendToDocument(runtime, page, hop.document, request, id)
+            ),
             (value) => ({ _tag: "Answer" as const, value })
           ),
           Effect.as(Runtime.navigationPending(page, targetFrame), { _tag: "Navigating" as const })
         )
         if (answer._tag === "Navigating") return { _tag: "Navigating", frame: targetFrame } as const
         // The geometry is the hop's iframe's only while the steps find the iframe that holds its frame
-        if (Option.isNone(answer.value) || answer.value.value._tag !== "Frame" || answer.value.value.held !== true) {
+        const { response, unmappable } = answer.value
+        if (Option.isNone(response) || response.value._tag !== "Frame" || response.value.held !== true) {
           return { _tag: "NotReady", reason: { _tag: "NoMatch" } } as const
         }
-        const frame = answer.value.value
+        const frame = response.value
         inert = frame.inert ?? inert
         if (missed !== undefined) continue
         if (frame.shown === "boxless" || (checks.visible && frame.shown === "hidden")) {
           return { _tag: "NotReady", reason: { _tag: "NotVisible" } } as const
         }
         // The iframe moved into view: the point inside it is right, but the next round reads it again
-        const reason = frame.inert ?? (frame.scrolled ? { _tag: "OutsideViewport" } as const : frame.covered)
-        if (reason !== null) {
+        // An iframe that moved while its plane was read is read again, and so is one that can't be mapped yet
+        const reason = frame.inert ??
+          (frame.scrolled
+            ? { _tag: "OutsideViewport" } as const
+            : frame.matrix === null
+            ? unmappable ?? { _tag: "NotStable" } as const
+            : frame.covered)
+        if (reason !== null || frame.matrix === null) {
+          if (reason === null) continue
           if (!checks.notInert) return { _tag: "NotReady", reason } as const
           missed = reason
           continue
         }
-        at = { x: at.x + frame.origin.x, y: at.y + frame.origin.y }
-        origins[index] = frame.origin
+        at = Geometry.project(frame.matrix, at)
+        planes[index] = frame.matrix
       }
       if (missed !== undefined) return { _tag: "NotReady", reason: inert ?? missed } as const
       const path: Array<Adapter.InputFrame["path"][number]> = []
       for (const [index, hop] of routed.hops.entries()) {
-        const outer = path.at(-1)?.origin ?? { x: 0, y: 0 }
-        path.push({ frame: hop.frame, origin: { x: outer.x + origins[index]!.x, y: outer.y + origins[index]!.y } })
+        const outer = path.at(-1)?.matrix ?? Geometry.translation(0, 0)
+        path.push({ frame: hop.frame, matrix: Geometry.compose(outer, planes[index]!) })
       }
       return { _tag: "Point", point: at, path } as const
     })
@@ -3568,7 +3585,11 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                   events,
                   frame === undefined
                     ? undefined
-                    : { frame: frame.frame, origin: ready.path.at(-1)?.origin ?? { x: 0, y: 0 }, path: ready.path },
+                    : {
+                      frame: frame.frame,
+                      matrix: ready.path.at(-1)?.matrix ?? Geometry.translation(0, 0),
+                      path: ready.path
+                    },
                   pointer ? frames : undefined
                 ).pipe(
                   Effect.tapError((error) =>

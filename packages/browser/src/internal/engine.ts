@@ -176,7 +176,9 @@ export const NotReady = Schema.Union([
   /** A chosen option, or its optgroup, is disabled. */
   Schema.TaggedStruct("DisabledOption", { option: Schema.String }),
   /** A different text control held focus before preparing the target for insertion. */
-  Schema.TaggedStruct("PreparingFocus", { from: Schema.String })
+  Schema.TaggedStruct("PreparingFocus", { from: Schema.String }),
+  /** The backend can't map a point through an iframe on the way to the target, for the reason `why` gives. */
+  Schema.TaggedStruct("UnmappableFrame", { backend: Schema.String, why: Schema.String })
 ])
 export type NotReady = typeof NotReady.Type
 
@@ -641,6 +643,11 @@ export type Request =
     readonly visible?: boolean
     readonly clip?: Clip
     readonly point: { readonly x: number; readonly y: number } | null
+    /**
+     * The iframe's plane, read from the browser, for one that isn't simply translated: the map from its frame's
+     * viewport to this document's, with the iframe's border box and content box origin.
+     */
+    readonly plane?: FramePlane | undefined
     /** The identity the iframe's lookup answered: the answer says whether the iframe found has it still. */
     readonly identity?: string
     /** Answer why this document makes the iframe inert, if it does; an inert one isn't scrolled or hit-tested. */
@@ -758,6 +765,15 @@ export const Candidate = Schema.Struct({ description: Schema.String, visible: Sc
 export type Candidate = typeof Candidate.Type
 
 const Point = Schema.Struct({ x: Schema.Number, y: Schema.Number })
+
+/** An iframe's plane, as the browser's geometry reads it. */
+export interface FramePlane {
+  readonly matrix: readonly [number, number, number, number, number, number, number, number, number]
+  readonly width: number
+  readonly height: number
+  readonly contentX: number
+  readonly contentY: number
+}
 
 /**
  * What the engine answers, decoded from the JSON it returns: where the engine shares the page's world, as on stock
@@ -943,8 +959,22 @@ export const Response = Schema.Union([
     roles: Schema.Array(Schema.Struct({ role: Schema.NullOr(Schema.String), name: Schema.String }))
   }),
   Schema.TaggedStruct("Frame", {
-    /** The iframe's content box, in this document's viewport. */
-    origin: Point,
+    /**
+     * The map from the frame's viewport to this document's, row by row. `null` when the iframe isn't simply
+     * translated and no `plane` was given, or the iframe isn't where the plane given says: nothing else but
+     * `scrolled`, `shown`, `inert`, and `held` is answered then.
+     */
+    matrix: Schema.NullOr(Schema.Tuple([
+      Schema.Number,
+      Schema.Number,
+      Schema.Number,
+      Schema.Number,
+      Schema.Number,
+      Schema.Number,
+      Schema.Number,
+      Schema.Number,
+      Schema.Number
+    ])),
     /** Visible content bounds, in the child viewport’s coordinates. */
     viewport: Clip,
     /** Whether it was scrolled into view. */
@@ -9787,15 +9817,35 @@ export function engine(
       x: rect.left + parseFloat(style.borderLeftWidth) + parseFloat(style.paddingLeft),
       y: rect.top + parseFloat(style.borderTopWidth) + parseFloat(style.paddingTop)
     }
+    const plane = request.plane
+    const answer = {
+      scrolled,
+      scroll: { x: scrollX, y: scrollY },
+      shown: ownShown,
+      ...(inertness === null ? {} : { inert: inertness }),
+      ...(request.identity === undefined ? {} : { held: frameIdentity(iframe) === request.identity })
+    }
+    if (plane === undefined ? !translatedOnly(iframe, rect) : !onPlane(plane, rect)) {
+      return {
+        _tag: "Frame",
+        matrix: null,
+        viewport: { left: 0, top: 0, right: 0, bottom: 0 },
+        covered: null,
+        ...answer
+      }
+    }
+    const matrix = plane?.matrix ?? [1, 0, origin.x, 0, 1, origin.y, 0, 0, 1] as const
     let covered: NotReady | null = null
     if (request.point !== null && inertness === null && canUseGeometry()) {
-      const point = { x: origin.x + request.point.x, y: origin.y + request.point.y }
+      const point = plane === undefined
+        ? { x: origin.x + request.point.x, y: origin.y + request.point.y }
+        : mapped(plane.matrix, request.point.x, request.point.y)
       const hit = hitTarget(point.x, point.y)
       // `scroll` is the inViewport check
       if (hit !== iframe) covered = missedAt(iframe, hit, point, request.clip, request.scroll)
     }
     const bounds = viewportBounds(request.clip)
-    const viewport = {
+    const viewport = plane !== undefined ? visibleOnPlane(plane, style, bounds) : {
       left: Math.max(bounds.left, origin.x) - origin.x,
       top: Math.max(bounds.top, origin.y) - origin.y,
       right: Math.min(bounds.right, rect.right - parseFloat(style.borderRightWidth) - parseFloat(style.paddingRight)) -
@@ -9804,16 +9854,99 @@ export function engine(
         Math.min(bounds.bottom, rect.bottom - parseFloat(style.borderBottomWidth) - parseFloat(style.paddingBottom)) -
         origin.y
     }
+    return { _tag: "Frame", matrix, viewport, covered, ...answer }
+  }
+
+  const mapped = (m: FramePlane["matrix"], x: number, y: number): { x: number; y: number } => {
+    const w = m[6] * x + m[7] * y + m[8]
+    return { x: (m[0] * x + m[1] * y + m[2]) / w, y: (m[3] * x + m[4] * y + m[5]) / w }
+  }
+
+  /**
+   * Whether nothing in the flat tree scales, turns, or zooms the iframe, so its content box's origin alone places its
+   * frame. A closed shadow root's slot can't be walked into, so the rect's size is compared with the layout's too.
+   */
+  const translatedOnly = (iframe: Element, rect: DOMRect): boolean => {
+    const box = iframe as HTMLElement & { currentCSSZoom?: number }
+    if (Math.abs(rect.width - box.offsetWidth) > 1 || Math.abs(rect.height - box.offsetHeight) > 1) return false
+    if (box.currentCSSZoom !== undefined && box.currentCSSZoom !== 1) return false
+    for (let element: Element | null = iframe; element !== null; element = flatParent(element)) {
+      const style = getComputedStyle(element)
+      if (
+        (style.transform !== "none" && !style.transform.startsWith("matrix(1, 0, 0, 1, ")) ||
+        style.rotate !== "none" || style.scale !== "none" || style.translate.split(" ").length > 2 ||
+        (style.offsetPath !== undefined && style.offsetPath !== "none") ||
+        (box.currentCSSZoom === undefined && style.zoom !== undefined && style.zoom !== "1")
+      ) return false
+    }
+    return true
+  }
+
+  /** Whether the iframe's rect is still the one the plane's border box has: an iframe that moved since isn't on it. */
+  const onPlane = (plane: FramePlane, rect: DOMRect): boolean => {
+    const { contentX, contentY, height, matrix, width } = plane
+    const corners = [[0, 0], [width, 0], [width, height], [0, height]].map(([x, y]) =>
+      mapped(matrix, x! - contentX, y! - contentY)
+    )
+    const xs = corners.map((corner) => corner.x)
+    const ys = corners.map((corner) => corner.y)
+    return [
+      Math.min(...xs) - rect.left,
+      Math.min(...ys) - rect.top,
+      Math.max(...xs) - rect.right,
+      Math.max(...ys) - rect.bottom
+    ].every((off) => Math.abs(off) < 1)
+  }
+
+  /**
+   * The box, in the frame's viewport, of the part of its content box inside `bounds`: the content box's quad in this
+   * document is cut to `bounds` edge by edge, and what is left is mapped back.
+   */
+  const visibleOnPlane = (plane: FramePlane, style: CSSStyleDeclaration, bounds: Clip): Clip => {
+    const { contentX, contentY, height, matrix, width } = plane
+    const across = width - contentX - parseFloat(style.borderRightWidth) - parseFloat(style.paddingRight)
+    const down = height - contentY - parseFloat(style.borderBottomWidth) - parseFloat(style.paddingBottom)
+    let part = [[0, 0], [across, 0], [across, down], [0, down]].map(([x, y]) => mapped(matrix, x!, y!))
+    const edges: Array<readonly ["x" | "y", number, 1 | -1]> = [
+      ["x", bounds.left, 1],
+      ["x", bounds.right, -1],
+      ["y", bounds.top, 1],
+      ["y", bounds.bottom, -1]
+    ]
+    for (const [axis, at, side] of edges) {
+      part = part.flatMap((point, index) => {
+        const next = part[(index + 1) % part.length]!
+        const inside = (point[axis] - at) * side >= 0
+        const crosses = inside !== (next[axis] - at) * side >= 0
+        const t = crosses ? (at - point[axis]) / (next[axis] - point[axis]) : 0
+        return [
+          ...(inside ? [point] : []),
+          ...(crosses ? [{ x: point.x + t * (next.x - point.x), y: point.y + t * (next.y - point.y) }] : [])
+        ]
+      })
+    }
+    if (part.length === 0) return { left: 0, top: 0, right: 0, bottom: 0 }
+    // The adjugate maps back: a projective map is the same at any scale
+    const [a, b, c, d, e, f, g, h, i] = matrix
+    const back = [
+      e * i - f * h,
+      c * h - b * i,
+      b * f - c * e,
+      f * g - d * i,
+      a * i - c * g,
+      c * d - a * f,
+      d * h - e * g,
+      b * g - a * h,
+      a * e - b * d
+    ] as const
+    const local = part.map((point) => mapped(back, point.x, point.y))
+    const xs = local.map((point) => point.x)
+    const ys = local.map((point) => point.y)
     return {
-      _tag: "Frame",
-      origin,
-      viewport,
-      scrolled,
-      covered,
-      scroll: { x: scrollX, y: scrollY },
-      shown: ownShown,
-      ...(inertness === null ? {} : { inert: inertness }),
-      ...(request.identity === undefined ? {} : { held: frameIdentity(iframe) === request.identity })
+      left: Math.max(0, Math.min(...xs)),
+      top: Math.max(0, Math.min(...ys)),
+      right: Math.min(across, Math.max(...xs)),
+      bottom: Math.min(down, Math.max(...ys))
     }
   }
 

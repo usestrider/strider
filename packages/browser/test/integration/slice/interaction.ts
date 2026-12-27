@@ -1671,29 +1671,53 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
       })
 
       for (
-        const { crossSite, css, left, title, top, world } of [
-          { title: "a scaled frame, scrolling inside it", css: "transform:scale(.5)", crossSite: false, top: 500 },
+        const { css, left, plane, title, top, where, world } of [
+          {
+            title: "a scaled frame, scrolling inside it",
+            css: "transform:scale(.5)",
+            where: "sameOrigin" as const,
+            top: 500
+          },
           {
             title: "a translated, scaled, and 3D-rotated cross-site frame",
             css: "transform:translate(100px,100px) scale(1.2) rotate3d(1,1,1,25deg)",
-            crossSite: true,
+            where: "crossSite" as const,
             top: 3,
             left: 275
           },
-          { title: "a zoomed frame", css: "zoom:1.5", crossSite: false, top: 90 },
+          { title: "a zoomed frame", css: "zoom:1.5", where: "sameOrigin" as const, top: 90 },
+          // Firefox puts a site in one process, whatever the origin
+          {
+            title: "a turned frame of the same site and another origin",
+            css: "transform:scale(.8) rotate(20deg)",
+            where: "sameSite" as const,
+            top: 90
+          },
+          {
+            title: "a flat turned frame under its parent's perspective",
+            css: "transform:rotate(15deg)",
+            world: "perspective:400px",
+            where: "sameOrigin" as const,
+            top: 90
+          },
           {
             title: "a frame turned in its parent's perspective",
             css: "transform:rotateY(35deg)",
             world: "perspective:400px",
-            crossSite: false,
-            top: 90
+            where: "sameOrigin" as const,
+            top: 90,
+            plane: "3D" as const
           }
         ]
       ) {
         it.effect(`clicks an element in ${title}`, () =>
           Effect.scoped(Effect.gen(function*() {
             const served = yield* site
-            const child = fixtureUrl(crossSite ? served.crossSite : served.origin, offCentre(top, left))
+            const other = where === "sameSite" ? (yield* site).origin : undefined
+            const child = fixtureUrl(
+              where === "crossSite" ? served.crossSite : other ?? served.origin,
+              offCentre(top, left)
+            )
             const page = yield* newPage
             yield* page.goto(
               fixtureUrl(
@@ -1703,6 +1727,12 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               { waitUntil: "load" }
             )
             const frame = page.frame(page.locator("iframe"))
+            // A backend without native point conversion can't map a point through a plane turned out of the page's
+            if (plane === "3D" && !(yield* fullySupports("boundingBox.frameTransforms"))) {
+              const error = yield* frame.locator("#go").click().pipe(Deadline.within("1 second"), Effect.flip)
+              assert.include(error.message, "can't map a point through a frame")
+              return
+            }
             yield* frame.locator("#go").click().pipe(Deadline.within("3 seconds"))
             yield* assertCentred(frame)
           })), timeout)

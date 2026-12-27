@@ -899,15 +899,13 @@ export interface Modifiers {
 }
 
 /**
- * The frame input is aimed into, with its viewport's origin and that of each frame it is inside, outermost first and
- * itself last, in the page's coordinates.
+ * The frame input is aimed into, with the map from its viewport to the page's coordinates and that of each frame it is
+ * inside, outermost first and itself last. An untransformed frame's map is a translation.
  */
 export interface InputFrame {
   readonly frame: Target.NavigableId
-  readonly origin: { readonly x: number; readonly y: number }
-  readonly path: ReadonlyArray<
-    { readonly frame: Target.NavigableId; readonly origin: { readonly x: number; readonly y: number } }
-  >
+  readonly matrix: Geometry.Matrix
+  readonly path: ReadonlyArray<{ readonly frame: Target.NavigableId; readonly matrix: Geometry.Matrix }>
 }
 
 /** One primitive input event, in CSS pixels relative to the page's viewport. */

@@ -16,6 +16,7 @@ import type * as Target from "../Target.ts"
 import type * as Adapter from "./adapter.ts"
 import * as BrowserClock from "./browserClock.ts"
 import type * as Engine from "./engine.ts"
+import * as Geometry from "./geometry.ts"
 import * as LocatorImpl from "./locator.ts"
 import type * as Model from "./model.ts"
 import * as Operation from "./operation.ts"
@@ -204,8 +205,13 @@ const elementBox = (
       }
       const { answer, rect } = measured
       const targetFrame = answer.routed.hops.at(-1)?.frame ?? page.id
-      let x = rect.x
-      let y = rect.y
+      let corners = [
+        { x: rect.x, y: rect.y },
+        { x: rect.x + rect.width, y: rect.y },
+        { x: rect.x + rect.width, y: rect.y + rect.height },
+        { x: rect.x, y: rect.y + rect.height }
+      ]
+      let unmappable: Engine.NotReady | undefined
       let scroll = measured.scroll
       let navigating = false
       for (const [index, hop] of [...answer.routed.hops.entries()].reverse()) {
@@ -215,13 +221,22 @@ const elementBox = (
         }
         const frame = yield* Effect.raceFirst(
           Effect.map(
-            Runtime.sendToDocument(runtime, page, hop.document, {
-              op: "frame",
-              steps: hop.steps,
-              scroll: false,
-              point: null,
-              ...Runtime.shownAt(answer.routed.hops, index)
-            }, id),
+            Runtime.readFrame(
+              runtime,
+              answer.routed,
+              index,
+              {
+                op: "frame",
+                steps: hop.steps,
+                scroll: false,
+                point: null,
+                identity: hop.identity,
+                ...Runtime.shownAt(answer.routed.hops, index)
+              },
+              id,
+              (request) =>
+                Runtime.sendToDocument(runtime, page, hop.document, request, id)
+            ),
             (value) => ({ _tag: "Answer" as const, value })
           ),
           Effect.as(Runtime.navigationPending(page, targetFrame), { _tag: "Navigating" as const })
@@ -230,18 +245,43 @@ const elementBox = (
           navigating = true
           break
         }
-        if (Option.isNone(frame.value) || frame.value.value._tag !== "Frame") {
+        const { response } = frame.value
+        if (Option.isNone(response) || response.value._tag !== "Frame") {
           return Option.none()
         }
-        x += frame.value.value.origin.x
-        y += frame.value.value.origin.y
-        scroll = frame.value.value.scroll
+        const matrix = response.value.matrix
+        if (matrix === null) {
+          unmappable = frame.value.unmappable ?? { _tag: "NotStable" }
+          break
+        }
+        corners = corners.map((corner) =>
+          Geometry.project(matrix, corner)
+        )
+        scroll = response.value.scroll
       }
       if (navigating) {
         yield* Runtime.awaitNavigations(page, targetFrame, id, at)
         continue
       }
-      return Option.some({ x: x + scroll.x, y: y + scroll.y, width: rect.width, height: rect.height })
+      if (unmappable !== undefined) {
+        // A capture that waits for its element waits for the frame too; one with its checks off says why it can't
+        if (checks === undefined) {
+          const why = LocatorImpl.explain(unmappable, 0, false)
+          return invalid(operation, id, "area", "an element in a frame the browser can map", () => why)
+        }
+        record.observe(unmappable)
+        continue
+      }
+      const xs = corners.map((corner) => corner.x)
+      const ys = corners.map((corner) => corner.y)
+      const left = Math.min(...xs)
+      const top = Math.min(...ys)
+      return Option.some({
+        x: left + scroll.x,
+        y: top + scroll.y,
+        width: Math.max(...xs) - left,
+        height: Math.max(...ys) - top
+      })
     }
   })
 
