@@ -30,7 +30,7 @@ STRIDER_INTEGRATION_JOB=firefox pnpm test:integration:macos --no-file-parallelis
 - `firefox` runs the files whose names start with `Firefox`.
 - `chromium` runs every other file: those whose names start with `Chromium`, and the two that name no browser.
   `slice/AttachedUploads.slice.test.ts` attaches to Chromium, and `adapter/StallProbe.test.ts` tests the probe that
-  watches Chromium's launches, on shell children, with no browser.
+  watches Chromium's launches, on shell children and one Chromium.
 
 So every file runs in exactly one job, and a new one whose name starts with neither browser's runs in Chromium's:
 `packages/browser/test/MacosIntegrationJobs.test.ts` checks both. Each job installs both browsers.
@@ -162,10 +162,22 @@ keeps its result and the
 explicit verification status. No extra crash, browser retry, polling or delay is introduced.
 
 A stall probe (`test/integration/stallProbe.ts`) watches every child launched with `--remote-debugging-pipe`
-while `STRIDER_MACOS_CRASH_DATABASE` is set. If 10 s after its first pipe write nothing has arrived on its fd 4 and
-it is still running, it captures once, in parallel and without blocking the launch: the `ps` rows of the browser and
-its descendants (pid, ppid, pgid, state, elapsed and CPU time, RSS, wait channel, command); `sample <pid> 2` of the
-browser and of up to six descendants; `lsof` of fds 0–4; a two-level listing of its `--user-data-dir` (at most 256
+while `STRIDER_MACOS_CRASH_DATABASE` is set. It captures a child, once, that stops answering:
+
+- **No first reply:** 10 s after its first command nothing has arrived on its fd 4.
+- **Stopped answering:** after a reply, a command is still unanswered and nothing has arrived for 10 s, counted from
+  the last byte or, if later, the oldest waiting command. The probe then writes one `Browser.getVersion` of its own
+  (id 2^28), which the browser process answers itself. A byte within 5 s means no stack capture, though the ping stays
+  in the trace. Any byte puts the capture off, but only the ping's own reply makes the probe forget the commands then
+  waiting, so a call into a page that never returns costs one ping. A ping that can't be written, to a browser that
+  closed its pipe, is a `stall-probe-ping-error` event and ends the watch.
+
+Before pinging or capturing it lets pending reads run, so a blocked test process isn't taken for a stopped browser.
+The capture runs in parallel and blocks no call. It records why it was taken and how long the pipe had been silent; the
+`ps` rows of the browser and its descendants (pid, ppid, pgid, state, elapsed and CPU time, RSS, wait channel,
+command); `sample <pid> 2` of the browser and of each live descendant, the GPU process first (up to 32; exited ones are
+listed apart); `sudo -n spindump` of the browser and `sudo -n sample` of WindowServer, for what the browser's main
+thread waits on in another process; `lsof` of fds 0–4; a two-level listing of its `--user-data-dir` (at most 256
 entries, with sizes and mtimes); `uptime` and `vm_stat`; and the `ps` rows (pid, ppid, pgid, state, elapsed time,
 command) of every Chrome for Testing process, helper and `chrome_crashpad_handler`, whatever its parent, since crash
 handlers are reparented to launchd and are no browser's descendants. Every launched Chromium records upload consent
@@ -173,14 +185,20 @@ in the shared crash database's `settings.dat` under a blocking exclusive `flock`
 and answers nothing while another process holds it, so the probe also records `lsof -nP <database>/settings.dat`.
 The file is open only around its lock and is close-on-exec, so that lists the lock's holder and its waiters. For each
 of them but the browser, up to four, it records its `ps` row (pid, ppid, pgid, state, elapsed and CPU time, command)
-and `sample <pid> 2`. Each command has its own timeout (5–15 s) and keeps its
-result, ok or failed, independently; each keeps at most 128 KiB of output. The first received byte or the exit disarms
-it, so healthy launches record nothing. The capture is written to `.data/macos-crash-reports/stall-probe-<node
-pid>-<browser pid>.json`, at most 1 MiB each (samples shortened evenly beyond that) and at most eight files per run,
-and as a `stall-probe` event on the process's connection in the failure trace, with each sample's first 4 KiB. The
-probe's own commands are not traced as processes. `adapter/StallProbe.test.ts` shows it on a shell child that never
-answers, with the threshold lowered, and names a `python3` child holding an exclusive `flock` on a `settings.dat` in a
-crash database the test creates.
+and `sample <pid> 2`.
+
+Each command has its own timeout (5–15 s; `spindump` and the WindowServer sample 10 s each) and keeps its result, ok or
+failed, independently. Each keeps at most 128 KiB of output: a longer stack report keeps its head, which holds the main
+thread's stack, and the line of `Google Chrome for Testing Framework` among its binary images, whose load address names
+that build's unsymbolized frames. The capture is written to `.data/macos-crash-reports/stall-probe-<node pid>-<browser
+pid>.json`, at most 1 MiB each (stack reports shortened the same way beyond that) and at most eight files per run, and
+as a `stall-probe` event on the process's connection in the failure trace, with each report shortened to 4 KiB; its
+`Browser.getVersion` is a `stall-probe-ping` event there, with up to eight of the waiting commands. With
+`STRIDER_TRACE_RETAIN_PASSES=1`, passing cases keep the `stall-probe*` events. The probe's own commands are not traced
+as processes. `adapter/StallProbe.test.ts` shows it, with the thresholds lowered, on shell children and on a Chromium
+stopped with `SIGSTOP`, and names a `python3` child holding an exclusive `flock` on a `settings.dat` in a crash
+database the test creates. `test/StallProbe.test.ts` tests when it pings and captures, which processes it samples and
+how it shortens a report, on any platform.
 
 A page-call probe (`test/integration/pageCallProbe.ts`) snapshots the runner while `STRIDER_MACOS_CRASH_DATABASE`
 is set: `ps -axo pid,ppid,stat,%cpu,time,rss,etime,wchan,command` of every process and `uptime`, each with its own

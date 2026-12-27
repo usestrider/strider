@@ -53,8 +53,22 @@ if (!prototype[patched]) {
       }
     } else trace("stderr-unavailable", "Process stdio configuration provides no readable stderr pipe")
     // Playwright's integration baselines use the same Chromium pipe, outside Strider's transports.
+    const pipe = this.stdio?.[3] as Writable | null | undefined
+    // The probe's own command goes to the pipe's write as it was, so it doesn't count as a send.
+    const unobserved = pipe?.write
     const stall = stallProbe.enabled && options.args?.includes("--remote-debugging-pipe")
-      ? watchStall(this, options.args, trace)
+      ? watchStall(this, options.args, trace, (message, failed) => {
+        if (pipe?.writable !== true) return false
+        // The peer may have closed already. Unheard, the write's error would end the test process; once it succeeds,
+        // the listener goes, so a later error meets only the transport's own.
+        const heard = () => {}
+        pipe.on("error", heard)
+        Reflect.apply(unobserved!, pipe, [message, (error?: Error | null) => {
+          if (error) failed(error)
+          else pipe.removeListener("error", heard)
+        }])
+        return true
+      })
       : undefined
     if (options.args?.includes("--remote-debugging-pipe")) {
       const input = this.stdio[3] as Writable | null
@@ -64,8 +78,10 @@ if (!prototype[patched]) {
         const write = input.write
         input.write = function(this: Writable, ...args: Parameters<typeof write>) {
           const chunk = args[0]
-          if (typeof chunk === "string" || chunk instanceof Uint8Array) observe(chunk)
-          stall?.sent()
+          if (typeof chunk === "string" || chunk instanceof Uint8Array) {
+            observe(chunk)
+            stall?.sent(chunk)
+          }
           return write.apply(this, args)
         } as typeof write
       }
@@ -74,8 +90,10 @@ if (!prototype[patched]) {
         const emit = output.emit
         output.emit = function(event: string, ...values: Array<unknown>) {
           const chunk = values[0]
-          if (event === "data" && (typeof chunk === "string" || chunk instanceof Uint8Array)) observe(chunk)
-          if (event === "data") stall?.received()
+          if (event === "data" && (typeof chunk === "string" || chunk instanceof Uint8Array)) {
+            observe(chunk)
+            stall?.received(chunk)
+          }
           return emit.call(this, event, ...values)
         }
       }
