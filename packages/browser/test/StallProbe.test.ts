@@ -61,7 +61,8 @@ describe("stall probe", () => {
   })
 
   it("keeps the main thread's stack and the framework's image line of a long report", () => {
-    const framework = "  0x1 - 0x2 +Google Chrome for Testing Framework (1) <ABC> /a/Google Chrome for Testing Framework"
+    const framework =
+      "  0x1 - 0x2 +Google Chrome for Testing Framework (1) <ABC> /a/Google Chrome for Testing Framework"
     const report = [
       "Call graph:",
       "    1 Thread_1 DispatchQueue_1: com.apple.main-thread",

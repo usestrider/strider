@@ -59,7 +59,7 @@ if (!prototype[patched]) {
     const stall = stallProbe.enabled && options.args?.includes("--remote-debugging-pipe")
       ? watchStall(this, options.args, trace, (message) => {
         if (pipe?.writable !== true) return false
-        unobserved!.call(pipe, message)
+        Reflect.apply(unobserved!, pipe, [message])
         return true
       })
       : undefined

@@ -460,8 +460,7 @@ export const watch = (
     pinged = true
     after(settings.pingMs, () => unlessRead(() => take("stopped-answering", lastByte)))
   }
-  const check = () =>
-    unlessRead(() => replied ? ping() : take("no-first-reply", unanswered!))
+  const check = () => unlessRead(() => replied ? ping() : take("no-first-reply", unanswered!))
   return {
     sent: () => {
       if (done || pinged) return
