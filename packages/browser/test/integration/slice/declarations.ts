@@ -2431,8 +2431,12 @@ export const declarations = (
           const { origin } = yield* site
           const page = yield* SharedContext.newPage
           yield* page.goto(`${origin}/hello`)
-          yield* page.route(`${origin}/dropped*`, () =>
-            Route.fulfill(HttpServerResponse.text("dropped")))
+          let hits = 0
+          yield* page.route(`${origin}/dropped*`, ({ requestBody }) => {
+            const answer = Route.fulfill(HttpServerResponse.text("dropped"))
+            // A handler can ask for the body after the browser has already reported the failure.
+            return hits++ % 2 === 0 ? Effect.andThen(requestBody, answer) : answer
+          })
           yield* page.route(`${origin}/after`, () =>
             Route.fulfill(HttpServerResponse.text("after")))
           yield* page.evaluateInMainWorld(() => {
@@ -2451,6 +2455,8 @@ export const declarations = (
             ),
             "after"
           )
+          // Chromium can cancel the fetches before it pauses them.
+          if (name === "Firefox") assert.isAtLeast(hits, 2)
           assert.deepStrictEqual((yield* AutoResolution.history(page)).entries, [])
         }), timeout)
 
