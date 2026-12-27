@@ -291,6 +291,12 @@ frame's to its right edge as it leaves, so every document it crosses, frames nes
 [`page.mouse`](/docs/pages/actions#the-keyboard-and-the-mouse) move outside the frame isn't sent, and the release is sent at the
 pointer's last point inside it.
 
+**A frame turned in 3D may be out of reach.** Firefox gives Strider no way to map a point into a frame that
+perspective or preserved 3D depth takes out of its plane, or that a motion path turns. An action on an element in one
+times out, saying so, [`page.mouse`](/docs/pages/actions#the-keyboard-and-the-mouse) input into one and
+[`boundingBox`](/docs/pages/locators#reading-a-position) fail with `Unsupported`. A frame that is scaled, rotated,
+skewed, or zoomed in the page's plane works.
+
 **A consumed user gesture isn't granted again on the next evaluation.** On Firefox, once the page uses up a user
 gesture, as by opening a file picker or a popup, the next evaluation with
 [`Page.withUserGesture`](/docs/api/browser/Page#withUserGesture) gets no gesture unless an evaluation without a

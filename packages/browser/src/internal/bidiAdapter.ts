@@ -109,7 +109,7 @@ export const capabilities = (
         "requires a freshly launched browser; one credential pair per proxy endpoint for the connection lifetime"
       ]),
       entry("boundingBox.frameTransforms", "partial", [
-        "Frame rect composition requires positive axis-aligned scaling or translation; rotation, skew, reflection, 3D, perspective, and frame motion paths are Unsupported"
+        "A frame that perspective or preserved 3D depth takes out of its plane, or that a motion path turns, is Unsupported, for its boxes and for input into it"
       ]),
       entry("isolatedWorlds", "supported"),
       entry("pauseOnStart.frames", "supported", [

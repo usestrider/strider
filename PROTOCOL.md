@@ -385,12 +385,14 @@ rect into the top-level viewport. CDP native frame box-model points can already 
 transforms; an out-of-process session has its own root viewport. The adapter restores root CSS units using
 the child/root device-pixel-ratio ratio. Stock WebKit converts renderer-local frame points to document
 coordinates, normalizing CSS zoom, device-pixel-snapped borders, and scroll, and validating against native bounds.
-Only the remaining frame boundaries are mapped. BiDi uses frame rect scale/origin for positive axis-aligned
-scaling and translation. Flat-tree ancestor inspection, including native serialization of closed roots, rejects
-ambiguous orientation: rotation, skew, reflection, 3D, perspective, and frame motion paths are typed Unsupported
-on stock Firefox. It does not solve layout positions, recover hidden corners, or reproduce CSS grouping rules.
+Only the remaining frame boundaries are mapped. BiDi composes the 2D linear part of each flat-tree ancestor's
+transforms and zoom, with closed roots serialized natively, and takes the translation from the bounding rect, checking
+the composed size against it. Perspective or preserved 3D depth that takes a frame out of its plane, and motion paths
+that turn it, are typed Unsupported on stock Firefox. It does not solve layout positions, recover hidden corners, or
+reproduce CSS grouping rules.
 Top-level target rects retain the browser's own camera clipping and motion-path behavior. No preferences are
-changed or required. Geometry scripts run only for this read, outside the ordinary query engine.
+changed or required. Geometry scripts run only for this read and where input or a capture passes through a frame that
+isn't only moved, outside the ordinary query engine.
 
 Adapter responsibilities:
 

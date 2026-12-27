@@ -5312,7 +5312,12 @@ describe("CDP crash session cleanup", () => {
                 }
                 if (command.method === "DOM.getBoxModel") {
                   return Effect.succeed({
-                    model: { content: [100, 100, 200, 100, 200, 200, 100, 200] }
+                    model: {
+                      content: [100, 100, 200, 100, 200, 200, 100, 200],
+                      border: [100, 100, 200, 100, 200, 200, 100, 200],
+                      width: 100,
+                      height: 100
+                    }
                   })
                 }
                 if (command.params.type !== undefined) {

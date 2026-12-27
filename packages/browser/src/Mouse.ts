@@ -6,7 +6,9 @@
  *
  * Input goes to the element under its point, in the page or in a frame, a cross-site frame included, even one that
  * has just loaded and not drawn yet. While a button is held, mouse input goes to the frame that got the press, so a
- * release outside it still reaches it, until that frame goes away; the wheel goes by its point.
+ * release outside it still reaches it, until that frame goes away; the wheel goes by its point. A frame may be
+ * scaled, turned, or zoomed. Firefox can't map a point into a frame that perspective, preserved 3D depth, or a turning
+ * motion path takes out of its plane: the input fails with `Unsupported`, and nothing is sent.
  *
  * @stability unstable
  * @since 0.1.0
