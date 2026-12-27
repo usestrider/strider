@@ -3518,17 +3518,19 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   /**
    * How a walk back through rendered text treats a pseudo-element's box, by its own computed style, as `BoxKind`
    * treats an element's: `none` when it generates no box (no `content`, or `display: none`), `outOfFlow` when
-   * absolutely or fixed positioned, `float` when floated, `inline` for an inline box (or `display: contents`),
-   * `inlineLevel` for another inline-level box, such as an `inline-block`, and `block` for a block-level one. The
-   * host's name plays no part, so a button's `::before` is not a replaced element.
+   * absolutely or fixed positioned, `float` when floated, `inline` for an inline box (or `display: contents`,
+   * which makes no box for `position` or `float` to apply to), `inlineLevel` for another inline-level box, such as
+   * an `inline-block`, and `block` for a block-level one. The host's name plays no part, so a button's `::before`
+   * is not a replaced element.
    */
   type GeneratedKind = "none" | "outOfFlow" | "float" | "inline" | "inlineLevel" | "block"
   const generatedKind = (style: CSSStyleDeclaration): GeneratedKind => {
     const display = style.display
     if (style.content === "none" || style.content === "normal" || display === "none") return "none"
+    if (display === "contents") return "inline"
     if (style.position === "absolute" || style.position === "fixed") return "outOfFlow"
     if (style.cssFloat !== "none" && style.cssFloat !== "") return "float"
-    if (display === "inline" || display === "contents") return "inline"
+    if (display === "inline") return "inline"
     return display.startsWith("inline") || display.startsWith("ruby") ? "inlineLevel" : "block"
   }
 
