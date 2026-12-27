@@ -2131,6 +2131,31 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
       )
 
       it.effect(
+        "scrolls an explicit position between snap points in a quarter-turned scroller",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            // Both offsets snap every 500 px, and only (4000, 4500) shows the point. Which of them a relative scroll
+            // snaps to depends on the way it travels.
+            const offsets = Array.from({ length: 12 }, (_, index) => index * 500)
+            const marks = offsets.flatMap((top) =>
+              offsets.map((left) =>
+                `<i style="position:absolute;top:${top}px;left:${left}px;width:1px;height:1px;scroll-snap-align:start"></i>`
+              )
+            ).join("")
+            const page = yield* SharedContext.newPage
+            yield* page.setContent(
+              `<!doctype html><style>body{margin:0;overflow:hidden}</style>
+              <div style="position:absolute;left:200px;top:200px;width:200px;height:200px;overflow:auto;transform:rotate(90deg);scroll-snap-type:both mandatory">
+                <button id="go" style="display:block;width:6000px;height:6000px;border:0;padding:0">Go</button>${marks}
+              </div><output id="out"></output>${recordsClick}`
+            )
+            yield* page.locator("#go").click({ position: { x: 1480, y: 4080 } }).pipe(Deadline.within("1 second"))
+            assert.strictEqual(JSON.parse(yield* page.locator("#out").readText).target, "go")
+          })),
+        timeout
+      )
+
+      it.effect(
         "scrolls an explicit position out from under the border of a quarter-turned scrollport",
         () =>
           Effect.scoped(Effect.gen(function*() {
