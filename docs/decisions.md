@@ -2177,7 +2177,7 @@ A snapshot's `depth` counts text runs as nodes, but a node at the last level kee
 
 ## A snapshot node keeps a name its content repeats
 
-A snapshot node keeps its accessible name even when its content repeats it: a heading that holds only a link shows the name on both. Only a sole text child equal to the name is dropped. So the accessible name read in a snapshot is the one `getByRole` and `Expect.toMatchAria` match, and can be copied into either. Playwright's default `ariaSnapshot` keeps these names too. Rejected: leaving out a name that the printed descendants repeat, as Playwright's AI mode does, which saves a few repeated words but shows a named heading or link as if it had no name.
+A snapshot node keeps its accessible name even when its content repeats it: a heading that holds only a link shows the name on both. Only a sole text child equal to the name is dropped, white space aside where the name comes from content, which spaces its parts differently from text. So the accessible name read in a snapshot is the one `getByRole` and `Expect.toMatchAria` match, and can be copied into either. Playwright's default `ariaSnapshot` keeps these names too. Rejected: leaving out a name that the printed descendants repeat, as Playwright's AI mode does, which saves a few repeated words but shows a named heading or link as if it had no name.
 
 ## A snapshot never waits
 

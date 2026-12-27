@@ -5312,7 +5312,12 @@ i::before {
 <h1 data-t>one<span aria-hidden=true><span style="display:block">x</span></span>three</h1>
 <h1 data-t>one<i style="display:inline-block" id=icon></i>three</h1>
 <h1 data-t>one<i style="display:inline-block" role=presentation></i>three</h1>
-<h1 data-t>one<span style="display:inline-block"><svg aria-hidden=true><path d="M0 0h5v5z"/></svg></span>three</h1>`
+<h1 data-t>one<span style="display:inline-block"><svg aria-hidden=true><path d="M0 0h5v5z"/></svg></span>three</h1>
+<h1 data-t>one<span style="display:inline-block"><b></b></span>two</h1>
+<h1 data-t>one<i style="display:inline-block"><b aria-hidden=true>x</b></i>two</h1>
+<h1 data-t>one<wbr inert>two</h1>
+<h1 data-t>one<wbr role=none>two</h1>
+<h1 data-t>one<svg inert><path d="M0 0h5v5z"/></svg>two</h1>`
             )
             assert.deepStrictEqual(namesOf(yield* send(marked)), [
               "onetwo",
@@ -5345,7 +5350,12 @@ i::before {
               "one three",
               "one three",
               "onethree",
-              "onethree"
+              "onethree",
+              "onetwo",
+              "one two",
+              "one two",
+              "one two",
+              "one two"
             ])
           }), timeout)
 
@@ -6273,6 +6283,23 @@ src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">`
             assert(button.name._tag === "Accessible", JSON.stringify(button.name))
             assert.strictEqual(button.name.value, "one two")
             assert.deepStrictEqual(button.children, [])
+          }), timeout)
+
+        it.effect("snapshot keeps text that differs in spaces from a name not from content", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(backend, `<button aria-label="Now here">Nowhere</button>`)
+            const snapshot = yield* send({ op: "snapshot", steps: null, interactivity: false, depth: null })
+            assert(snapshot._tag === "Snapshot")
+            const texts = snapshot.root.children[0]!.children.map((child) =>
+              child.name._tag === "None" ? null : child.name.value
+            )
+            assert.deepStrictEqual(texts, ["Nowhere"])
+          }), timeout)
+
+        it.effect("aria-hidden hides in any case", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(backend, `<button aria-hidden=TRUE>Buy</button><button>Buy</button>`)
+            assert.strictEqual(count(yield* send({ op: "count", steps: [role("button", text("Buy"))] })), 1)
           }), timeout)
 
         it.effect("snapshot names show a non-breaking space as a space, and names keep it", () =>
