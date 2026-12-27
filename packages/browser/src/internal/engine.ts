@@ -4341,11 +4341,13 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     if (isHTML(element, "option")) {
       const name = optionLabel(element)
       if (name === "") return null
-      if (name.trim() !== "" && inField(element)) context.contribution.fieldContent = true
-      // Its text is still its content to a snapshot, which says so of a field's
-      if (provenance && context.embedded === "self" && !dom.getAttribute(element, "label")) {
-        namesFromContent.add(element)
+      const byText = !dom.getAttribute(element, "label")
+      // Its text can hold a field's, as an editor inside it does, even where the option is in none
+      if (name.trim() !== "" && (byText ? textContainsField(element) : inField(element))) {
+        context.contribution.fieldContent = true
       }
+      // Its text is still its content to a snapshot, which says so of a field's
+      if (provenance && context.embedded === "self" && byText) namesFromContent.add(element)
       return name
     }
     const first = (selector: string) => elementsOf(dom.children(element)).find((child) => dom.matches(child, selector))
