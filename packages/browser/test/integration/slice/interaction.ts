@@ -12398,6 +12398,39 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         timeout
       )
 
+      // Stock WebKit's pages in one context share the wheel total, but each page can send input independently.
+      if (name === "WebKit") {
+        it.effect(
+          "keeps another page's wheel distances when a concurrent wheel is refused outside the viewport",
+          () =>
+            Effect.scoped(Effect.gen(function*() {
+              const { url } = yield* fixture(() =>
+                `<p id="wheeled"></p><script>window.events = [];addEventListener('wheel', event => {` +
+                `events.push('wheel ' + event.deltaY); wheeled.textContent = events.join() })</script>`
+              )
+              const first = yield* newPage
+              yield* first.emulate({ viewport: { width: 700, height: 700 } })
+              yield* first.goto(url, { waitUntil: "load" })
+              yield* first.mouse.move({ x: 600, y: 600 })
+              yield* first.emulate({ viewport: { width: 500, height: 500 } })
+              const second = yield* newPage
+              yield* second.goto(url, { waitUntil: "load" })
+              yield* second.mouse.move({ x: 100, y: 100 })
+              const [refused] = yield* Effect.all([
+                first.mouse.wheel({ x: 0, y: 300 }).pipe(Effect.flip),
+                second.mouse.wheel({ x: 0, y: 100 })
+              ], { concurrency: 2 })
+              assert.include(refused.message, "TargetOutOfBounds")
+              const wheeled = second.locator("#wheeled")
+              yield* wheeled.pipe(Expect.toHaveText(/^wheel/))
+              yield* second.mouse.wheel({ x: 0, y: 50 })
+              yield* wheeled.pipe(Expect.toHaveText(/,/))
+              assert.deepStrictEqual(yield* inputEvents(second), ["wheel 100", "wheel 50"])
+            })),
+          timeout
+        )
+      }
+
       it.effect(
         "clicks after a hold refused because the viewport shrank past the pointer, outside the viewport",
         () =>
