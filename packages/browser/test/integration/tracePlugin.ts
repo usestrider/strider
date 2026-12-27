@@ -153,8 +153,8 @@ export const instrument = (source: string, id: string) => {
       1
     )
     replace(
-      "export const install = `function(webkit, renderedTableBox) {",
-      `export const install = \`function(webkit, renderedTableBox) { const __start = ${pageClock};`,
+      "export const install = `function(webkit, renderedTableBox, optionLabelIsBefore) {",
+      `export const install = \`function(webkit, renderedTableBox, optionLabelIsBefore) { const __start = ${pageClock};`,
       1
     )
     replace(

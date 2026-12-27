@@ -1115,7 +1115,12 @@ export const keepWindow = (early: boolean): string =>
 type RenderedTableBox = "table-cell" | "table-caption" | null
 
 /** The engine. Self-contained: its source is evaluated in the page, with `renderText`'s. */
-export function engine(render: (root: SnapNode) => string, webkit: boolean, renderedTableBox: RenderedTableBox) {
+export function engine(
+  render: (root: SnapNode) => string,
+  webkit: boolean,
+  renderedTableBox: RenderedTableBox,
+  optionLabelIsBefore: boolean
+) {
   // Constructors
   // Each one the engine calls with `new`, taken once as the engine loads and shadowing the global of its name, so a
   // page that deletes or replaces one afterward changes nothing here. Where the engine shares the page's world, the
@@ -4233,7 +4238,9 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     const captioned = context.embedded !== "reference" && element !== nameRoot && isHTML(element, "table") &&
       role !== "none" &&
       role !== "presentation" && elementsOf(dom.children(element)).some((child) => dom.localName(child) === "caption")
-    const fromContent = !captioned && (context.embedded === "reference" || context.embedded === "native" ||
+    // A native option is never named by what it renders
+    const fromContent = !captioned && !isHTML(element, "option") && (context.embedded === "reference" ||
+      context.embedded === "native" ||
       (role !== null && NAME_FROM_CONTENT.has(role)) ||
       // A summary without a role is named by its content too, before its title, as Chromium names it
       (role === null && dom.localName(element) === "summary") ||
@@ -8996,7 +9003,11 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
           reader.text?.(cssContent(parent, "::before") ?? "", parent)
           reader.text?.(generatedObjectChildren(parent), parent)
         }
-        for (const child of renderedChildNodes(parent)) visit(child, shown)
+        // A native option with a label shows that in place of its child nodes. Where the browser draws the label as
+        // the option's own `::before`, it has been read, or an author's `::before` shows instead of it.
+        const label = isHTML(parent, "option") ? dom.getAttribute(parent, "label") ?? "" : ""
+        if (label === "") { for (const child of renderedChildNodes(parent)) visit(child, shown) }
+        else if (shown && !optionLabelIsBefore) reader.text?.(label, parent)
         if (shown) reader.text?.(cssContent(parent, "::after") ?? "", parent)
       }
       // Owned elements follow the parent's contents and are judged where they render.
@@ -9249,9 +9260,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       }
     // Only a role that takes a level has one, so an h2 with role="tab" has none
     const level_ = role._tag === "Aria" && LEVEL_ROLES.has(role.role) ? levelOf(element) : 0
-    // An option with a label shows that in place of its content
-    const relabelled = isHTML(element, "option") && !!dom.getAttribute(element, "label")
-    let children = frame || relabelled ? [] : childrenWithin(element, level, walk)
+    let children = frame ? [] : childrenWithin(element, level, walk)
     // Text that only repeats the node's name isn't a node of its own. A name from content, or from an option's
     // text, spaces its parts differently from text, so white space doesn't count between those two.
     const unspaced = (text: string): string => text.replace(/\s+/g, "")
@@ -10248,22 +10257,28 @@ export const installArguments = (info: Browser.Info): ReadonlyArray<Adapter.Loca
     : webkit || product === "firefox"
     ? "table-cell"
     : null
+  // Firefox draws an option's label as the option's `::before`
+  const optionLabelIsBefore = !webkit && product === "firefox"
   return [
     { _tag: "Value", value: { type: "boolean", value: webkit } },
     {
       _tag: "Value",
       value: renderedTableBox === null ? { type: "null" } : { type: "string", value: renderedTableBox }
-    }
+    },
+    { _tag: "Value", value: { type: "boolean", value: optionLabelIsBefore } }
   ]
 }
 
-/** Installs the engine once. Its declaration takes the stock WebKit flag and the table box that renders its contents. */
-export const install = `function(webkit, renderedTableBox) {
+/**
+ * Installs the engine once. Its declaration takes the stock WebKit flag, the table box that renders its contents, and
+ * whether an option's label is its `::before`.
+ */
+export const install = `function(webkit, renderedTableBox, optionLabelIsBefore) {
   const key = Symbol.for(${JSON.stringify(installKey)});
   if (globalThis[key] === undefined) {
     Object.defineProperty(globalThis, key, { value: (${compact(engine.toString())})(${
   compact(renderText.toString())
-}, webkit, renderedTableBox), enumerable: false });
+}, webkit, renderedTableBox, optionLabelIsBefore), enumerable: false });
   }
   return "installed";
 }`
