@@ -485,10 +485,11 @@ unrelated contexts.
 
 **A frame's place is a map, not a point.** Input, captures, and the visible part of a frame go through the frame's
 plane, read with the same geometry as a bounding box, so a click lands in a scaled, turned, or zoomed frame. A frame
-that is only moved costs no geometry read. Firefox takes a point sent to a frame's context as if no frame of the
-same site above it were transformed, or moved by a CSS transform or motion path, since a site shares a process whatever the origin: input then goes to the
-outermost frame of that process, at the point mapped into it. Rejected: summing each frame's content-box origin,
-which aims a transformed frame's input elsewhere.
+that is only moved costs no geometry read. Firefox takes a point sent to a frame's context as if CSS had moved no
+frame between it and the outermost frame of its site, since a site shares a process whatever the origin, so pointer
+input goes to that outermost frame, at the point mapped into it. Rejected: summing each frame's content-box origin,
+which aims a transformed frame's input elsewhere; and sending to the frame's own context where nothing moved it, which
+needs CSS movement to be detected, and a closed shadow root hides that.
 
 **Stability measures from the current rectangle across the requested rendering updates.** The first rectangle is
 sampled immediately; the following samples still require native rendering. Checks run again after acquiring the

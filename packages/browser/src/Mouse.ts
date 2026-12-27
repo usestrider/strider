@@ -7,9 +7,10 @@
  * Input goes to the element under its point, in the page or in a frame, a cross-site frame included, even one that
  * has just loaded and not drawn yet. While a button is held, mouse input goes to the frame that got the press, so a
  * release outside it still reaches it, until that frame goes away; the wheel goes by its point. A frame may be
- * scaled, turned, or zoomed. Firefox can't map a point into a frame that perspective, preserved 3D depth, or a motion path
- * with an automatic angle over a shape other than `path()` takes out of its plane: input into a cross-site one, or into a cross-site frame inside one,
- * fails with `Unsupported`, and nothing is sent.
+ * scaled, turned, or zoomed. Firefox can't map a point into a frame that perspective or preserved 3D depth takes out of
+ * its plane, or one on a motion path whose automatic angle it can't read: over a shape other than `path()`, at a corner
+ * of a path, or at a distance other than a length, a percentage, or `calc()` of one of each. Input into such a
+ * cross-site frame, or into a cross-site frame inside one, fails with `Unsupported`, and nothing is sent.
  *
  * @stability unstable
  * @since 0.1.0
