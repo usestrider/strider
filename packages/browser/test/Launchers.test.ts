@@ -307,7 +307,8 @@ const assertUnanswered = (exit: Exit.Exit<unknown, unknown>, method: string) => 
 /**
  * A browser that answers each command with `results`' entry for its method, `{}` otherwise, after `delay`
  * milliseconds, and never answers `unanswered`. `delays` overrides `delay` by method, and `events` are what the
- * browser reports when it receives a method, before its reply; `report` reports one at any time.
+ * browser reports when it receives a method on the connection itself, not on a session, before its reply; `report`
+ * reports one at any time.
  */
 const scriptedBrowser = Effect.fnUntraced(function*(options: {
   readonly frame?: ((id: number, result: unknown) => unknown) | undefined
@@ -324,7 +325,8 @@ const scriptedBrowser = Effect.fnUntraced(function*(options: {
     send: (text) => {
       const { id, method, sessionId } = JSON.parse(text) as { id: number; method: string; sessionId?: string }
       sent.push(method)
-      for (const event of options.events?.[method] ?? []) Queue.offerUnsafe(replies, JSON.stringify(event))
+      const events = sessionId === undefined ? options.events?.[method] ?? [] : []
+      for (const event of events) Queue.offerUnsafe(replies, JSON.stringify(event))
       if (method === options.unanswered) return Effect.void
       const result = options.results[method] ?? {}
       const reply = JSON.stringify(options.frame === undefined ? { id, sessionId, result } : options.frame(id, result))
