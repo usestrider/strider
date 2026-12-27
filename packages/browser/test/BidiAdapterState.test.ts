@@ -50,6 +50,7 @@ import * as BidiWire from "../src/internal/bidiWire.ts"
 import * as BoundedAdapter from "../src/internal/boundedAdapter.ts"
 import * as BrowserClock from "../src/internal/browserClock.ts"
 import * as Fold from "../src/internal/fold.ts"
+import * as L1Obligations from "../src/internal/obligations.ts"
 import * as Operation from "../src/internal/operation.ts"
 import * as ProtocolClient from "../src/internal/protocolClient.ts"
 import * as WorldNames from "../src/internal/worldNames.ts"
@@ -16892,3 +16893,179 @@ it.live("waits for a new tab's scripts switch past the command timeout, until ne
     )
     assert(Exit.isSuccess(exit), inspect(exit, { depth: 8 }))
   }).pipe(Protocol.withCommandTimeout("20 millis"), Effect.scoped))
+
+describe("a route's answer to a request Firefox no longer holds", () => {
+  const refusal = (code: string) => () =>
+    new Protocol.ProtocolError({
+      reason: new Protocol.Rejected({
+        method: "network",
+        reason: "Unrecognized",
+        code,
+        description: "Blocked request with id request not found"
+      })
+    })
+
+  const answers: ReadonlyArray<{
+    readonly method: string
+    readonly phase: "request" | "response" | "auth"
+    readonly decision: Adapter.Decision
+  }> = [
+    { method: "network.continueRequest", phase: "request", decision: { _tag: "Continue", overrides: Option.none() } },
+    {
+      method: "network.provideResponse",
+      phase: "request",
+      decision: { _tag: "Fulfill", status: 200, statusText: "OK", headers: {}, body: new Uint8Array() }
+    },
+    { method: "network.failRequest", phase: "request", decision: { _tag: "Fail", error: "failed" } },
+    {
+      method: "network.continueResponse",
+      phase: "response",
+      decision: { _tag: "ContinueResponse", status: Option.none(), headers: Option.none() }
+    },
+    { method: "network.continueWithAuth", phase: "auth", decision: { _tag: "CancelAuth" } }
+  ]
+
+  /**
+   * A request Firefox reports as blocked at a phase, decided by L1 with one route, which answers once `answer` is
+   * completed. `decided` completes once L1 is done with the request.
+   */
+  const blocked = Effect.fnUntraced(function*(
+    { decision, phase }: typeof answers[number],
+    failures: Readonly<Record<string, () => Protocol.ProtocolError>>
+  ) {
+    const logged: Array<string> = []
+    const logger = Logger.make((entry) => void logged.push(String(entry.message)))
+    const world = yield* withPage({}, failures)
+    const { facts, sent, state } = world
+    state.intercepts.set(state.ids.registration(), {
+      registration: state.ids.registration(),
+      bidi: "I" as never,
+      scope: { _tag: "Browser" },
+      globs: [],
+      phases: [phase]
+    })
+    const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+    const event = (method: string, params: object) =>
+      Effect.suspend(() => {
+        handlers.apply(method, params, { state })
+        return state.buffer.flush
+      })
+    const url = "https://example.test/image.png"
+    const hop = {
+      context: "C1",
+      navigation: null,
+      redirectCount: 0,
+      timestamp: 1,
+      request: { request: "request", url, method: "GET", headers: [], destination: "image", bodySize: 0 }
+    }
+    const response = (status: number) => ({
+      url,
+      protocol: "http/1.1",
+      status,
+      statusText: "",
+      fromCache: false,
+      headers: status === 401
+        ? [{ name: "www-authenticate", value: { type: "string", value: "Basic realm=\"r\"" } }]
+        : [],
+      bytesReceived: 0,
+      headersSize: 0,
+      bodySize: 0,
+      content: { size: 0 }
+    })
+    const blocking = { isBlocked: true, intercepts: ["I"] }
+    if (phase === "request") yield* event("network.beforeRequestSent", { ...hop, ...blocking })
+    else {
+      yield* event("network.beforeRequestSent", { ...hop, isBlocked: false })
+      yield* phase === "response"
+        ? event("network.responseStarted", { ...hop, ...blocking, response: response(200) })
+        : event("network.authRequired", { ...hop, ...blocking, response: response(401) })
+    }
+    const opened = facts.find((fact) => fact._tag === "ObligationOpened")
+    assert(opened?._tag === "ObligationOpened" && opened.subject._tag === "PausedRequest")
+
+    const asked = yield* Deferred.make<void>()
+    const answer = yield* Deferred.make<void>()
+    const decided = yield* Deferred.make<void>()
+    const queue = yield* Queue.unbounded<L1Obligations.Obligation>()
+    const fold = {
+      obligations: queue,
+      requestDecided: () => Deferred.doneUnsafe(decided, Effect.void),
+      routeAsked: () => {},
+      pauseDecided: () => {},
+      fulfilled: () => {},
+      continued: () => Effect.void,
+      autoResolved: () => Effect.void
+    } as unknown as Fold.Fold
+    const connected = yield* Deferred.make<Adapter.AdapterConnection>()
+    yield* Deferred.succeed(
+      connected,
+      {
+        resolve: (id: Adapter.ObligationId, made: Adapter.Decision) => Obligations.resolve(state, id, made),
+        continueKeepsCookie: true
+      } as unknown as Adapter.AdapterConnection
+    )
+    yield* L1Obligations.run({ fold, connected }).pipe(
+      Effect.provideService(Logger.CurrentLoggers, new Set([logger])),
+      Effect.forkScoped
+    )
+    yield* Queue.offer(queue, {
+      _tag: "PausedRequest",
+      obligation: opened.obligation,
+      paused: { phase, request: opened.subject.request } as never,
+      owner: {} as never,
+      routes: [{
+        phase,
+        preset: "local",
+        pattern: "**" as never,
+        matches: () => true,
+        ask: () =>
+          Deferred.succeed(asked, undefined).pipe(
+            Effect.andThen(Deferred.await(answer)),
+            Effect.as({ _tag: "Decided" as const, decision })
+          )
+      }]
+    })
+    yield* Deferred.await(asked)
+    const fail = event("network.fetchError", { ...hop, isBlocked: false, errorText: "NS_BINDING_ABORTED" })
+    return {
+      state,
+      facts,
+      logged,
+      fail,
+      answer: Deferred.succeed(answer, undefined).pipe(Effect.andThen(Deferred.await(decided))),
+      commands: () => sent.filter((method) => method.startsWith("network."))
+    }
+  })
+
+  for (const held of answers) {
+    it.effect(`sends and logs nothing for ${held.method} once the request's failure has arrived`, () =>
+      Effect.gen(function*() {
+        const request = yield* blocked(held, { [held.method]: refusal("no such request") })
+        yield* request.fail
+        yield* request.answer
+        assert.deepStrictEqual(request.commands(), [])
+        assert.deepStrictEqual(request.logged, [])
+        assert.strictEqual(request.state.obligations.size, 0)
+        assert.isTrue(request.facts.some((fact) => fact._tag === "ObligationEnded"))
+      }).pipe(Effect.scoped))
+
+    it.effect(`takes ${held.method}'s "no such request" as the pause having ended`, () =>
+      Effect.gen(function*() {
+        const request = yield* blocked(held, { [held.method]: refusal("no such request") })
+        yield* request.answer
+        assert.deepStrictEqual(request.logged, [])
+        assert.deepStrictEqual(request.commands(), [held.method])
+        assert.strictEqual(request.state.obligations.size, 0)
+      }).pipe(Effect.scoped))
+  }
+
+  it.effect("logs another refusal of a request still held once, then continues it", () =>
+    Effect.gen(function*() {
+      const request = yield* blocked(answers[1]!, { "network.provideResponse": refusal("unknown error") })
+      yield* request.answer
+      assert.strictEqual(request.logged.length, 1)
+      assert.include(request.logged[0], "couldn't be applied, so it continues")
+      assert.deepStrictEqual(request.commands(), ["network.provideResponse", "network.continueRequest"])
+      assert.strictEqual(request.state.obligations.size, 0)
+    }).pipe(Effect.scoped))
+})
