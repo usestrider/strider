@@ -5323,7 +5323,7 @@ i::before {
 
         it.effect("a name from content reads a block's first letter in its ::first-letter text-transform", () =>
           Effect.gen(function*() {
-            const { send } = yield* open(
+            const { adapter, send } = yield* open(
               backend,
               `<style>
 .f { text-transform: lowercase }
@@ -5381,6 +5381,8 @@ i::before {
 <h2 data-t class="f"><span class="block"></span></h2>
 <button data-t class="f" style="display:ruby">hELLO</button>
 <button data-t class="f" style="display:inline list-item">hELLO</button>
+<button data-t class="f" style="display:table">hELLO</button>
+<button data-t class="f" style="display:inline"><div>hELLO</div></button>
 <h2 data-t class="f"><ruby>hELLO</ruby></h2>
 <h2 data-t class="f"><ruby><rb>hELLO</rb></ruby></h2>
 <button data-t class="f">x</button>
@@ -5427,8 +5429,11 @@ i::before {
               "hello",
               "hello",
               "hello",
-              "hello",
-              "hello",
+              // WebKit computes `inline-block` for these two buttons, and draws their first letter
+              adapter.info.protocol === "webkit" ? "Hello" : "hello",
+              adapter.info.protocol === "webkit" ? "Hello" : "hello",
+              "Hello",
+              "Hello",
               "Hello",
               "Hello",
               // Chromium leaves a first letter that is all of its text node out of these two
