@@ -5386,6 +5386,8 @@ i::before {
 <h2 data-t class="f">x<div><div>hELLO</div></div></h2>
 <div class="f"><button data-t style="display:block">hELLO</button></div>
 <ul><li class="f">x<ul><li class="f">aa</li><li class="f"><a href="#x" data-t>hELLO</a></li></ul></li></ul>
+<div class="f"><span style="display:inline-block">News</span><h2 data-t>hELLO</h2></div>
+<div class="f"><span style="display:inline-block">News</span><h2 data-t class="f">hELLO</h2></div>
 <button data-t class="f" style="display:ruby">hELLO</button>
 <button data-t class="f" style="display:inline list-item">hELLO</button>
 <button data-t class="f" style="display:table">hELLO</button>
@@ -5442,6 +5444,8 @@ i::before {
               "Hello",
               "X hello",
               "hELLO",
+              "Hello",
+              "hello",
               "Hello",
               // WebKit computes `inline-block` for these two buttons, and draws their first letter
               adapter.info.protocol === "webkit" ? "Hello" : "hello",
