@@ -114,13 +114,17 @@ const heldButton = (buttons: number): Automation.MouseButton | undefined =>
     ? "Forward"
     : undefined
 // Only sources WebKitGTK builds: touch isn't, and a touch source asserts (QUIRKS.md, Q214)
-const source = (kind: "Mouse" | "Keyboard" | "Wheel") =>
-  ({ sourceId: kind.toLowerCase(), sourceType: kind }) as unknown as Automation.InputSource
+const source = (sourceType: "Mouse" | "Keyboard" | "Wheel", sourceId: string) =>
+  ({ sourceId, sourceType }) as unknown as Automation.InputSource
 /**
- * Input as Automation simulates it: each event a step of the input sources' states, trusted. A session's wheel
- * scrolls by the difference between its states, which outlive a sequence: each process's wheel state so far
- * (QUIRKS.md, Q223). A refused step isn't kept, so where it's known which events ran, the wheels after them are
- * taken back out of that total.
+ * Input as Automation simulates it: each event a step of the input sources' states, trusted. Automation keeps a
+ * source's state, its pointer's position, buttons and wheel total, by the source's id, across sequences and for the
+ * whole browser process, so each page has a mouse and a wheel of its own. A wheel scrolls by the difference between
+ * its states: each page's total so far (QUIRKS.md, Q223). A refused step isn't kept, so where it's known which events
+ * ran, the wheels after them are taken back out of that total.
+ *
+ * The keyboard is one for all pages: Automation also keeps the pressed modifiers for the whole session, so with a
+ * keyboard per page, one page's held Shift would reach another page's click.
  */
 export const dispatchInputLaunched = Effect.fnUntraced(
   function*(state: State, id: L1Target.NavigableId, events: ReadonlyArray<Adapter.InputEvent>) {
@@ -160,15 +164,17 @@ export const dispatchInputLaunched = Effect.fnUntraced(
     // How many events ran: all of them, unless it's known which one Automation stopped at
     let ran = events.length
     const process = yield* processOfContext(state, page.context).pipe(Effect.mapError(Adapter.unsent))
-    let wheel = state.wheelStates.get(process.key)
-    if (wheel === undefined) state.wheelStates.set(process.key, wheel = { width: 0, height: 0 })
+    let wheel = state.wheelStates.get(page)
+    if (wheel === undefined) state.wheelStates.set(page, wheel = { width: 0, height: 0 })
+    const mouseId = `mouse ${page.id}`
+    const wheelId = `wheel ${page.id}`
     // The events as one sequence: a sequence's end forgets a click, so a second click in another is never a
     // double click (QUIRKS.md, Q223)
     let steps: Array<ReadonlyArray<Record<string, unknown>>> = []
     const perform = (sent: ReadonlyArray<ReadonlyArray<Record<string, unknown>>>) =>
       Automation.performInteractionSequence({
         handle,
-        inputSources: (["Keyboard", "Mouse", "Wheel"] as const).map(source),
+        inputSources: [source("Keyboard", "keyboard"), source("Mouse", mouseId), source("Wheel", wheelId)],
         steps: sent.map((states) => ({ states: states as unknown as Array<Automation.InputSourceState> }))
       }).pipe(Protocol.on(process.automation))
     const outOfBounds = (error: Protocol.ProtocolError) =>
@@ -203,7 +209,7 @@ export const dispatchInputLaunched = Effect.fnUntraced(
           const event = releases.get(index)
           if (event === undefined) return states
           const location = { x: within(event.x, width), y: within(event.y, height) }
-          return states.map((each) => each.sourceId === "mouse" ? { ...each, location } : each)
+          return states.map((each) => each.sourceId === mouseId ? { ...each, location } : each)
         })
         ran = events.length
         return yield* perform(moved).pipe(Effect.tapError((error) =>
@@ -244,7 +250,6 @@ export const dispatchInputLaunched = Effect.fnUntraced(
         }),
         Effect.ensuring(Effect.sync(() => {
           for (const event of events.slice(0, ran)) countModifier(held, event)
-          // Subtracted, as the process's other pages add to the same total
           for (const event of events.slice(ran)) {
             if (event._tag !== "Wheel") continue
             wheel.width -= Math.round(event.deltaX)
@@ -280,7 +285,7 @@ export const dispatchInputLaunched = Effect.fnUntraced(
           steps.push([
             { sourceId: "keyboard", pressedVirtualKeys: heldKeys(event.modifiers, down) },
             {
-              sourceId: "mouse",
+              sourceId: mouseId,
               origin: "Viewport",
               // With no location, Automation releases where the pointer is
               ...(event.inPlace ? {} : { location: { x: event.x, y: event.y } }),
@@ -296,7 +301,7 @@ export const dispatchInputLaunched = Effect.fnUntraced(
           steps.push([
             { sourceId: "keyboard", pressedVirtualKeys: heldKeys(event.modifiers, down) },
             {
-              sourceId: "wheel",
+              sourceId: wheelId,
               origin: "Viewport",
               location: { x: event.x, y: event.y },
               delta: { width: wheel.width, height: wheel.height }
