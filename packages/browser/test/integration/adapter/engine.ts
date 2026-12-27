@@ -5337,6 +5337,7 @@ i::before {
 .space::before { content: "\\a0" }
 .flex::after { display: flex; content: "hELLO" }
 .cell::before { display: table-cell; content: "hELLO" }
+.block::before { display: block; content: "hELLO" }
 </style>
 <button data-t><div class="f">hELLO</div></button>
 <button data-t class="f">hELLO</button>
@@ -5377,6 +5378,9 @@ i::before {
 <h2 data-t class="f">\ufeffhELLO</h2>
 <h2 data-t class="f flex"></h2>
 <h2 data-t class="f cell"></h2>
+<h2 data-t class="f"><span class="block"></span></h2>
+<button data-t class="f" style="display:ruby">hELLO</button>
+<button data-t class="f" style="display:inline list-item">hELLO</button>
 <h2 data-t class="f"><ruby>hELLO</ruby></h2>
 <h2 data-t class="f"><ruby><rb>hELLO</rb></ruby></h2>
 <button data-t class="f">x</button>
@@ -5418,6 +5422,9 @@ i::before {
               "hello",
               "Hello",
               "Hello",
+              "hello",
+              "hello",
+              "hello",
               "hello",
               "hello",
               "hello",
