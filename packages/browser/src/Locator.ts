@@ -1267,8 +1267,9 @@ export interface ReadonlyLocator
  *
  * **Gotchas**
  *
- * Text directly in a `display: contents` element may not be scrolled into reach inside a container that is skewed
- * and scrolls on one axis only, so an action on such an element can wait until its deadline.
+ * Text directly in a `display: contents` element may not be scrolled into reach inside a container that scrolls on
+ * one axis only and is both skewed and turned in 3D under perspective, or, on WebKit, skewed by an SVG `transform`
+ * attribute, so an action on such an element can wait until its deadline.
  *
  * On Chromium, pointer input into a cross-site frame goes to that frame without the browser hit-testing the pages
  * around it, so `receivesPointer` is what stops it at an element of a parent page drawn over the frame. With
@@ -2119,8 +2120,9 @@ export interface Locator extends ReadonlyLocator {
    *
    * **Gotchas**
    *
-   * Text directly in a `display: contents` element may not be scrolled into reach inside a container that is skewed
-   * and scrolls on one axis only.
+   * Text directly in a `display: contents` element may not be scrolled into reach inside a container that scrolls on
+   * one axis only and is both skewed and turned in 3D under perspective, or, on WebKit, skewed by an SVG `transform`
+   * attribute.
    *
    * **Example** (Scrolling to the footer)
    *

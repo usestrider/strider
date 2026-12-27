@@ -5560,10 +5560,14 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     b * g + d * h
   ]
 
-  /** The 2D part of what an element's `rotate`, `scale` and `transform` do to what it draws. */
+  /**
+   * The 2D part of what an element's `rotate`, `scale` and `transform` do to what it draws: nothing with
+   * `display: contents`, which has no box to transform, though a browser can still report one.
+   */
   const linearOf = (element: Element): Linear => {
-    const { rotate, scale, transform } = getComputedStyle(element)
+    const { display, rotate, scale, transform } = getComputedStyle(element)
     let map: Linear = [1, 0, 0, 1]
+    if (display === "contents") return map
     if (transform !== "none") {
       const values = transform.slice(transform.indexOf("(") + 1, -1).split(",").map(Number)
       const second = transform.startsWith("matrix3d") ? 4 : 2
@@ -5587,12 +5591,16 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   /**
    * The viewport pixels per pixel along the axis of a scroller that can't be measured, from the transforms on it and
    * around it, scaled to match the measured one. Where they don't agree with the measurement, as under a 3D
-   * transform, it is taken a quarter turn from the measured axis.
+   * transform, or the two axes don't give the scroller's drawn bounding rect from its `width` and `height`, as where
+   * a computed transform isn't drawn, it is taken a quarter turn from the measured axis.
    */
   const otherAxis = (
     scroller: Element,
     measured: readonly [number, number],
-    horizontal: boolean
+    horizontal: boolean,
+    rect: DOMRect,
+    width: number,
+    height: number
   ): readonly [number, number] => {
     let map: Linear = [1, 0, 0, 1]
     for (let node: Element | null = scroller; node !== null; node = flatParent(node)) {
@@ -5602,7 +5610,12 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     const [same, other] = horizontal ? [x!, y!] : [y!, x!]
     const scale = Math.hypot(...measured) / Math.hypot(same[0]!, same[1]!)
     if (Math.hypot(same[0]! * scale - measured[0], same[1]! * scale - measured[1]) < 0.02 * Math.hypot(...measured)) {
-      return [other[0]! * scale, other[1]! * scale]
+      const axis = [other[0]! * scale, other[1]! * scale] as const
+      const [across, down] = horizontal ? [measured, axis] : [axis, measured]
+      // An affine transform draws the box's bounding rect this wide and high
+      const fits = (drawn: number, i: 0 | 1) =>
+        Math.abs(Math.abs(across[i]) * width + Math.abs(down[i]) * height - drawn) <= Math.max(1, 0.02 * drawn)
+      if (fits(rect.width, 0) && fits(rect.height, 1)) return axis
     }
     return horizontal ? [-measured[1], measured[0]] : [measured[1], -measured[0]]
   }
@@ -5650,14 +5663,14 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     }
     const x = known?.x ?? axis(true), y = known?.y ?? axis(false)
     if (x === null && y === null) return null
-    const across = x ?? otherAxis(scroller, y!, false)
-    const down = y ?? otherAxis(scroller, x!, true)
     const width = dom.clientWidth(scroller), height = dom.clientHeight(scroller)
     // An affine transform keeps the box's centre at its bounding rect's; the scrollport's is off it by the borders
     // and scrollbars
     const box = dom.getBoundingClientRect(scroller)
     const outerWidth = isHTMLElement(scroller) ? dom.offsetWidth(scroller) : width
     const outerHeight = isHTMLElement(scroller) ? dom.offsetHeight(scroller) : height
+    const across = x ?? otherAxis(scroller, y!, false, box, outerWidth, outerHeight)
+    const down = y ?? otherAxis(scroller, x!, true, box, outerWidth, outerHeight)
     const dx = dom.clientLeft(scroller) + width / 2 - outerWidth / 2
     const dy = dom.clientTop(scroller) + height / 2 - outerHeight / 2
     const centre = [
