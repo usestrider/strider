@@ -103,13 +103,15 @@
  * before writing, at most 8 files). `scripts/integration-macos.md` states its bounds.
  *
  * In hosted macOS jobs, `stallProbe.ts` adds a `stall-probe` entry to a `--remote-debugging-pipe` child's process
- * connection when its first pipe write has had no byte back for 10 s while it runs: its process tree, `sample` of
- * it and up to six descendants (first 4 KiB each here; up to 128 KiB in its file under `.data/macos-crash-reports/`),
- * `lsof` of fds 0-4, a bounded two-level profile listing, `uptime` and `vm_stat`, the `ps` rows of every Chrome for
- * Testing process and `chrome_crashpad_handler` whatever its parent, and `lsof` of the crash database's `settings.dat`,
- * whose exclusive lock a launch waits for, with the `ps` row and `sample` of up to four processes besides the browser
- * holding or waiting for it. It captures once per launch,
- * never blocks the launch, and records nothing for one that answers; `scripts/integration-macos.md` states its bounds.
+ * connection when the child stops answering: its first pipe write has had no byte back for 10 s, or, after a reply, a
+ * later write hasn't and the probe's own `Browser.getVersion` (a `stall-probe-ping` entry) has had none for 5 s more.
+ * The entry holds why it was taken, the process tree, `sample` of the browser and each live descendant, `spindump` of
+ * the browser and `sample` of WindowServer (each report shortened to 4 KiB here; up to 128 KiB in its file under
+ * `.data/macos-crash-reports/`), `lsof` of fds 0-4, a bounded two-level profile listing, `uptime` and `vm_stat`, the
+ * `ps` rows of every Chrome for Testing process and `chrome_crashpad_handler` whatever its parent, and `lsof` of the
+ * crash database's `settings.dat`, whose exclusive lock a launch waits for, with the `ps` row and `sample` of up to
+ * four processes besides the browser holding or waiting for it. It captures once per browser, blocks no call, and
+ * records nothing for one that keeps answering; `scripts/integration-macos.md` states its bounds.
  *
  * On Linux, `groupProbe.ts` adds `group-left` to a child's process connection when the process group it leads, as a
  * browser the launcher spawns detached does, still has members 1 s after it exited: each member's pid, ppid, state,

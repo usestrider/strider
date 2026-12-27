@@ -53,8 +53,15 @@ if (!prototype[patched]) {
       }
     } else trace("stderr-unavailable", "Process stdio configuration provides no readable stderr pipe")
     // Playwright's integration baselines use the same Chromium pipe, outside Strider's transports.
+    const pipe = this.stdio?.[3] as Writable | null | undefined
+    // The probe's own command goes to the pipe's write as it was, so it doesn't count as a send.
+    const unobserved = pipe?.write
     const stall = stallProbe.enabled && options.args?.includes("--remote-debugging-pipe")
-      ? watchStall(this, options.args, trace)
+      ? watchStall(this, options.args, trace, (message) => {
+        if (pipe?.writable !== true) return false
+        unobserved!.call(pipe, message)
+        return true
+      })
       : undefined
     if (options.args?.includes("--remote-debugging-pipe")) {
       const input = this.stdio[3] as Writable | null
