@@ -4993,8 +4993,8 @@ i::before {
 <button data-t id="block">label</button>`
             )
             assert.deepStrictEqual(namesOf(yield* send(marked)), [
-              "altlabel",
-              "altlabel",
+              "alt label",
+              "alt label",
               "prelabel",
               "alt",
               "label",
@@ -6189,9 +6189,20 @@ src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">`
               backend,
               `<button data-t aria-owns="owned br tail">One</button><span id="owned" style="display:contents">Two</span><br id="br"><span id="tail">Three</span>`
             )
-            assert.deepStrictEqual(namesOf(yield* send(marked)), ["OneTwo Three"])
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["One Two Three"])
             yield* call(`() => { document.querySelector('#owned').innerHTML = '<div>Two</div>' }`, [])
             assert.deepStrictEqual(namesOf(yield* send(marked)), ["One Two Three"])
+          }), timeout)
+
+        it.effect("snapshot drops text that repeats a name apart from its spaces", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(backend, `<button>one<wbr>two</button>`)
+            const snapshot = yield* send({ op: "snapshot", steps: null, interactivity: false, depth: null })
+            assert(snapshot._tag === "Snapshot")
+            const button = snapshot.root.children[0]!
+            assert(button.name._tag === "Accessible", JSON.stringify(button.name))
+            assert.strictEqual(button.name.value, "one two")
+            assert.deepStrictEqual(button.children, [])
           }), timeout)
 
         it.effect("snapshot names show a non-breaking space as a space, and names keep it", () =>

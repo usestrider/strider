@@ -2003,6 +2003,68 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     return display === "contents" || (display === "inline" && dom.localName(node) !== "br")
   }
 
+  /**
+   * A space a name adds between two boxes, apart from the white space the page wrote, so an element can drop the
+   * ones at its own ends. It's a vertical tab: white space to `trim` and to `flatString`, which turn it into a
+   * space, but not to HTML.
+   */
+  const SEPARATOR = "\v"
+  const separated = (text: string): string => `${SEPARATOR}${text}${SEPARATOR}`
+
+  /** Whether a box of this `display` takes its own line, as a block does, and a float or an absolute box too. */
+  const blockLevel = (display: string): boolean =>
+    display !== "none" && display !== "contents" && display !== "ruby" && display !== "ruby-text" &&
+    !display.startsWith("inline")
+
+  /** Inline roles whose names are set apart from the text around them. */
+  const CONTROL_ROLES: ReadonlySet<string> = new Set([
+    "button",
+    "checkbox",
+    "combobox",
+    "listbox",
+    "menuitem",
+    "menuitemcheckbox",
+    "menuitemradio",
+    "radio",
+    "searchbox",
+    "slider",
+    "spinbutton",
+    "switch",
+    "tab",
+    "textbox"
+  ])
+
+  /** Elements whose role alone keeps the spaces inside them from reaching outside, as Chromium keeps them. */
+  const HOLDING_ELEMENTS: ReadonlySet<string> = new Set([
+    "abbr",
+    "code",
+    "del",
+    "em",
+    "ins",
+    "label",
+    "mark",
+    "strong",
+    "sub",
+    "sup",
+    "time"
+  ])
+
+  /**
+   * Whether an inline element's own ends stop the spaces inside it: one with a role, an id, a title, a language, ARIA
+   * attributes,
+   * focus, or a place in the flat tree other than in the DOM.
+   */
+  const holdsItsEnds = (element: Element): boolean => {
+    const explicit = explicitRole(element)
+    if (explicit !== null) return explicit !== "none" && explicit !== "presentation"
+    const name = dom.localName(element)
+    return HOLDING_ELEMENTS.has(name) || (name === "a" && dom.hasAttribute(element, "href")) ||
+      ["id", "title", "lang"].some((attribute) => (dom.getAttribute(element, attribute) ?? "") !== "") ||
+      dom.hasAttribute(element, "tabindex") ||
+      dom.getAttributeNames(element).some((attribute) => attribute.startsWith("aria-")) ||
+      nodeParent(element) !== dom.parentNode(element)
+  }
+
   const flatChildElements = (element: Element): Array<Element> => {
     const out: Array<Element> = []
     for (const child of flatChildNodes(element)) {
@@ -2958,7 +3020,16 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     /** The element the innermost reference or label traversal started from, or `null` outside one. */
     readonly referent: Element | null
     readonly includeHidden: boolean
-    readonly contribution: { fieldContent: boolean }
+    /**
+     * What a traversal reports back: whether a field's text is in the name, the last element named by its content,
+     * the last named by its CSS content's alternative text, and whether a block box was inside.
+     */
+    readonly contribution: {
+      fieldContent: boolean
+      contentNamed: Node | null
+      altNamed: Node | null
+      block: boolean
+    }
   }
 
   /** What separates the ids of an ID reference list: ASCII whitespace, so a non-breaking space can be part of an id. */
@@ -3165,7 +3236,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     if (!hidden && object !== undefined && !rendersObjectFallback(object) && !readsObjectPseudo(object, style)) {
       return undefined
     }
-    return style.display === "inline" || style.display === "" ? content : ` ${content} `
+    return style.display === "inline" || style.display === "" ? content : separated(content)
   }
 
   /** The parent of a node in the flat tree: an assigned node's slot, a shadow root's host, else its parent element. */
@@ -3681,7 +3752,12 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   ): string | undefined => {
     const content = cssContent(element, pseudo, hidden, object, style)
     if (content === undefined) return content
-    if (parseCssContent(element, style.content, pseudo !== undefined, "alternative") !== undefined) return content
+    // An empty inline-block pseudo-element is no box to set apart in a name
+    if (content === separated("") && style.display.startsWith("inline-")) return ""
+    if (parseCssContent(element, style.content, pseudo !== undefined, "alternative") !== undefined) {
+      // A pseudo-element's alternative text is set apart, as a name an attribute gives is
+      return pseudo === undefined ? content : separated(content)
+    }
     // Before `::before` is the element's own box; before its own content, its `::before`; before `::after`, its
     // children too
     const before = (): string =>
@@ -3762,11 +3838,17 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     const hidden = child.includeHidden || child.hiddenReference
     const style = hidden ? undefined : getComputedStyle(element)
     const renders = hidden || !skipsContent(element, style)
-    let content = renders ? cssContentOfName(element, "::before", hidden) ?? "" : ""
+    const outerBlock = child.contribution.block
+    child.contribution.block = false
+    const before = renders ? cssContentOfName(element, "::before", hidden) : undefined
+    let content = before ?? ""
     const own = renders ? cssContentOfName(element, undefined, false, undefined, style) : undefined
     if (own !== undefined) {
       // Content on the element itself replaces its children.
       content += own
+      if (parseCssContent(element, (style ?? getComputedStyle(element)).content, false, "alternative") !== undefined) {
+        child.contribution.altNamed = element
+      }
     } else {
       if (renders) {
         if (!hidden) content += generatedObjectChildren(element, true)
@@ -3774,16 +3856,81 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
           if (isElement(node) && SKIPPED.has(dom.localName(node))) continue
           // A slot's fallback content can be a nested slot's, whose text renders in that slot's style
           const name = nameOfNode(node, child, nodeParent(node) === element ? style : undefined)
-          content += runsInline(node) ? name : ` ${name} `
+          content += isElement(node) ? childName(node, name, child) : name
         }
       }
       // Elements it owns through aria-owns follow its children
       for (const target of referencedElements(element, "aria-owns")) {
-        const name = nameOfElement(target, child)
-        content += runsInline(target) ? name : ` ${name} `
+        content += childName(target, nameOfElement(target, child), child)
       }
     }
-    return content + (renders ? cssContentOfName(element, "::after", hidden) ?? "" : "")
+    const after = renders ? cssContentOfName(element, "::after", hidden) : undefined
+    content += after ?? ""
+    const blockInside = child.contribution.block
+    // A block is seen past inline elements only: a block or an inline-block is set apart for itself
+    const seenThrough = style === undefined || style.display === "inline" || style.display === "contents"
+    child.contribution.block = outerBlock || (seenThrough && blockInside)
+    // An inline element Chromium keeps in its tree stops the spaces at its ends, but a block inside it still sets it
+    // apart from what follows
+    if (
+      style?.display !== "inline" ||
+      !(before !== undefined || after !== undefined || holdsItsEnds(element))
+    ) return content
+    const held = content.replace(/^\v+|\v+$/g, "")
+    const block = blockInside || (before?.startsWith(SEPARATOR) === true && blockBox(element, "::before")) ||
+      (after?.startsWith(SEPARATOR) === true && blockBox(element, "::after"))
+    if (block) child.contribution.block = true
+    return block ? held + SEPARATOR : held
+  }
+
+  /** Whether an element or pseudo-element is a block in the flow, not a float or an absolute box. */
+  const blockBox = (element: Element, pseudo?: "::before" | "::after"): boolean => {
+    const style = getComputedStyle(element, pseudo)
+    return blockLevel(style.display) && style.float === "none" && style.position !== "absolute" &&
+      style.position !== "fixed"
+  }
+
+  /**
+   * A child element's name as its parent's content takes it, with the spaces its box gives it, as Chromium gives
+   * them: none for what renders nothing, and one around a block, an inline-block, an element with no box, a control,
+   * or one named by something other than its content. Where hidden content counts, nothing has a box to go by, and
+   * only an element that isn't inline is set apart.
+   */
+  const childName = (element: Element, name: string, context: NameContext): string => {
+    const tag = dom.localName(element)
+    if (context.includeHidden || context.hiddenReference) {
+      return runsInline(element) && tag !== "wbr" ? name : separated(name)
+    }
+    const style = getComputedStyle(element)
+    const display = style.display
+    if (display === "none") return ""
+    const hidden = style.visibility !== "visible" || dom.getAttribute(element, "aria-hidden") === "true"
+    const blank = name.trim() === ""
+    if (tag === "br" || tag === "wbr") return hidden || (tag === "wbr" && display === "contents") ? "" : separated("")
+    // An empty slot has no place in Chromium's tree
+    if (display === "contents") return (blank && hidden) || (name === "" && tag === "slot") ? "" : separated(name)
+    const outOfFlow = style.float !== "none" || style.position === "absolute" || style.position === "fixed"
+    if (blockLevel(display) && !outOfFlow) {
+      context.contribution.block = true
+      return separated(name)
+    }
+    if (blank && hidden) return ""
+    if (blockLevel(display)) return separated(name)
+    if (tag === "img") return blank && dom.getAttribute(element, "alt") === "" ? name : separated(name)
+    const role = roleOf(element)
+    if (display.startsWith("inline-")) {
+      // An inline-block with nothing in it isn't in Chromium's tree, unless a role or a pseudo-element keeps it
+      const empty = blank && (role === null || (role === "generic" && explicitRole(element) === null)) &&
+        flatChildNodes(element).every((node) =>
+          isElement(node)
+            ? getComputedStyle(node).display === "none"
+            : !isText(node) || !/[^\t\n\f\r ]/.test(dom.nodeValue(node) ?? "")
+        ) && cssContent(element, "::before") === undefined &&
+        cssContent(element, "::after") === undefined
+      return empty ? "" : separated(name)
+    }
+    const attributeNamed = !blank && context.contribution.contentNamed !== element
+    return attributeNamed || (role !== null && CONTROL_ROLES.has(role)) ? separated(name) : name
   }
 
   /**
@@ -3901,6 +4048,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       if (whole ? content.trim() !== "" : content !== "") {
         if (provenance && context.embedded === "self") namesFromContent.add(element)
         nameSource(context, element, "content")
+        if (context.contribution.altNamed !== element) context.contribution.contentNamed = element
         if (inField(element) && content.trim() !== "") context.contribution.fieldContent = true
         return content
       }
@@ -4039,7 +4187,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     const cache = includeHidden ? hiddenNameCache : nameCache
     const cached = cache.get(element)
     if (cached !== undefined) return cached
-    const contribution = { fieldContent: false }
+    const contribution = { fieldContent: false, contentNamed: null, altNamed: null, block: false }
     const role = roleOf(element)
     const outer = nameRoot
     nameRoot = element
@@ -4076,7 +4224,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     embedded: "reference",
     referent: target,
     includeHidden,
-    contribution: { fieldContent: false }
+    contribution: { fieldContent: false, contentNamed: null, altNamed: null, block: false }
   })
 
   /**
@@ -8587,11 +8735,13 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     // Only a role that takes a level has one, so an h2 with role="tab" has none
     const level_ = role._tag === "Aria" && LEVEL_ROLES.has(role.role) ? levelOf(element) : 0
     let children = frame ? [] : childrenWithin(element, level, walk)
-    // Text that only repeats the node's name isn't a node of its own
+    // Text that only repeats the node's name isn't a node of its own. A name spaces its parts differently from text,
+    // so white space doesn't count.
+    const unspaced = (text: string): string => text.replace(/\s+/g, "")
     if (
       name._tag !== "None" && children.length === 1 && children[0]!.role._tag === "Aria" &&
       children[0]!.role.role === "text" && children[0]!.name._tag !== "None" &&
-      children[0]!.name.value === collapse(name.value)
+      unspaced(children[0]!.name.value) === unspaced(name.value)
     ) children = []
     return {
       ref: refFor(element),
