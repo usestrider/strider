@@ -2113,51 +2113,41 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
       )
 
       it.effect(
-        "scrolls display: contents text in a wide rotated box under an inline wrapper with a small skew",
-        () =>
-          Effect.scoped(Effect.gen(function*() {
-            // The inline wrapper draws no skew. At 45 degrees its computed skew changes both bounding dimensions
-            // by less than 2%, yet shifts the inferred position of the text by more than the scrollport's height.
-            const page = yield* SharedContext.newPage
-            yield* page.setContent(
-              `<!doctype html><style>body{margin:0;overflow:hidden}</style>
-              <div style="transform:rotate(45deg);transform-origin:100px 300px">
-                <span style="transform:skewY(1deg)">
-                  <div style="position:absolute;left:100px;top:300px;width:3200px;height:24px;overflow:hidden">
-                    <div style="height:1000px"></div><span id="go" style="display:contents">hi</span><div style="height:1000px"></div>
-                  </div>
-                </span>
-              </div><output id="out"></output>${recordsClick}`
-            )
-            yield* page.locator("#go").click().pipe(Deadline.within("1 second"))
-            assert.strictEqual(JSON.parse(yield* page.locator("#out").readText).target, "go")
-          })),
-        timeout
-      )
-
-      it.effect(
         "scrolls display: contents text past a boxless ancestor whose transform does not apply",
         () =>
           Effect.scoped(Effect.gen(function*() {
-            // Neither a box-less wrapper nor an inline box draws its transform. Each skew here would tilt one of the
-            // scroller's axes, placing the text at the left edge well outside the short scrollport.
+            // Neither a box-less wrapper nor an inline box draws its transform, though a browser reports it, a ruby's
+            // included. A skew taken from one would tilt an axis of the scroller, placing the text at the left edge
+            // well outside the short scrollport. In a wide box turned by 45 degrees, even a small skew does.
             const page = yield* SharedContext.newPage
+            const short = { turn: "", width: 400, height: 45, box: "" }
+            const long = {
+              turn: "transform:rotate(45deg);transform-origin:100px 300px",
+              width: 3200,
+              height: 24,
+              box: ""
+            }
             const wrappers = [
-              { tag: "div", style: "display:contents;transform:skewY(45deg)", box: "" },
-              { tag: "span", style: "transform:skewY(45deg)", box: "" },
-              { tag: "div", style: "display:contents;transform:skewX(20deg)", box: "transform:skewY(45deg)" }
+              { ...short, tag: "div", style: "display:contents;transform:skewY(45deg)" },
+              { ...short, tag: "span", style: "transform:skewY(45deg)" },
+              { ...short, tag: "div", style: "display:contents;transform:skewX(20deg)", box: "transform:skewY(45deg)" },
+              { ...short, tag: "span", style: "transform:skewX(20deg)", box: "transform:skewY(45deg)" },
+              { ...long, tag: "span", style: "transform:skewY(1deg)" },
+              { ...long, tag: "ruby", style: "transform:skewY(1deg)" }
             ]
-            for (const { box, style, tag } of wrappers) {
+            for (const { box, height, style, tag, turn, width } of wrappers) {
               yield* page.setContent(
                 `<!doctype html><style>body{margin:0;overflow:hidden}</style>
-                <${tag} style="${style}">
-                  <div style="position:absolute;left:100px;top:300px;width:400px;height:45px;overflow:hidden;${box}">
-                    <div style="height:1000px"></div><span id="go" style="display:contents">hi</span><div style="height:1000px"></div>
-                  </div>
-                </${tag}><output id="out"></output>${recordsClick}`
+                <div style="${turn}">
+                  <${tag} style="${style}">
+                    <div style="position:absolute;left:100px;top:300px;width:${width}px;height:${height}px;overflow:hidden;${box}">
+                      <div style="height:1000px"></div><span id="go" style="display:contents">hi</span><div style="height:1000px"></div>
+                    </div>
+                  </${tag}>
+                </div><output id="out"></output>${recordsClick}`
               )
               yield* page.locator("#go").click().pipe(Deadline.within("1 second"))
-              assert.strictEqual(JSON.parse(yield* page.locator("#out").readText).target, "go", style)
+              assert.strictEqual(JSON.parse(yield* page.locator("#out").readText).target, "go", `${tag} ${style}`)
             }
           })),
         timeout
