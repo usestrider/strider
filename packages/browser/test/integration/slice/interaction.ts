@@ -1670,35 +1670,31 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         assert.closeTo(seen.y, 0, 2, text)
       })
 
-      for (const input of ["locator", "mouse"]) {
-        it.effect(
-          `clicks by ${input} in a frame translated inside a closed shadow root`,
-          () =>
-            Effect.scoped(Effect.gen(function*() {
-              const { origin } = yield* site
-              const child = fixtureUrl((yield* site).origin, offCentre(40, 230))
-              const page = yield* newPage
-              // The iframe is in the light DOM. Only the ancestor moving its slot is inside the closed root.
-              yield* page.goto(
-                fixtureUrl(
-                  origin,
-                  `<!doctype html><body style="margin:0"><div id="widget">${framed(child, "")}</div>
+      it.effect("clicks in a frame translated inside a closed shadow root", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const { origin } = yield* site
+          const child = fixtureUrl((yield* site).origin, offCentre(40, 230))
+          const page = yield* newPage
+          // The iframe is in the light DOM. Only the ancestor moving its slot is inside the closed root.
+          yield* page.goto(
+            fixtureUrl(
+              origin,
+              `<!doctype html><body style="margin:0"><div id="widget">${framed(child, "")}</div>
                 <script>widget.attachShadow({mode:"closed"}).innerHTML='<div style="translate:60px 20px"><slot></slot></div>'</script>`
-                ),
-                { waitUntil: "load" }
-              )
-              const frame = page.frame(page.locator("iframe"))
-              assert.strictEqual(yield* frame.locator("#go").count, 1)
-              if (input === "locator") {
-                yield* frame.locator("#go").click().pipe(Deadline.within("3 seconds"))
-              } else {
-                yield* page.mouse.click({ x: 40 + 18 + 60 + 240, y: 40 + 18 + 20 + 45 })
-              }
-              yield* assertCentred(frame)
-            })),
-          timeout
-        )
-      }
+            ),
+            { waitUntil: "load" }
+          )
+          const frame = page.frame(page.locator("iframe"))
+          assert.strictEqual(yield* frame.locator("#go").count, 1)
+          yield* frame.locator("#go").click().pipe(Deadline.within("3 seconds"))
+          yield* assertCentred(frame)
+          // What the first click wrote would answer for the second
+          yield* frame.locator("#out").evaluate((out) => {
+            out.textContent = ""
+          })
+          yield* page.mouse.click({ x: 40 + 18 + 60 + 240, y: 40 + 18 + 20 + 45 })
+          yield* assertCentred(frame)
+        })), timeout)
 
       for (
         const { css, left, plane, title, top, where, world } of [
@@ -1907,6 +1903,31 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           })),
         timeout
       )
+
+      it.effect("drags from a frame to a point outside its viewport", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* newPage
+          const child = fixtureUrl(
+            origin,
+            `<button id="handle">Drag</button><script>
+              handle.onpointerdown = () => parent.document.querySelector("output").textContent = "down"
+              onpointerup = () => parent.document.querySelector("output").textContent += " up"
+            </script>`
+          )
+          yield* page.goto(
+            fixtureUrl(
+              origin,
+              `<!doctype html>${framed(child, "")}
+              <button id="end" style="position:absolute;left:400px;top:350px">End</button>
+              <output></output><script>onpointerup = () => document.querySelector("output").textContent += " up"</script>`
+            ),
+            { waitUntil: "load" }
+          )
+          const frame = page.frame(page.locator("iframe"))
+          yield* frame.locator("#handle").dragTo(page.locator("#end")).pipe(Deadline.within("3 seconds"))
+          assert.strictEqual(yield* page.locator("output").readText, "down up")
+        })), timeout)
 
       it.effect("refuses input by coordinates into a frame it can't map", () =>
         Effect.scoped(Effect.gen(function*() {
