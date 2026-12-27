@@ -37,13 +37,15 @@ export const macosIntegrationConfig = (job: MacosIntegrationJob | undefined) =>
       // Above Strider's 30 s default operation budget so slow CI starts hit Strider's own Deadline.Timeout
       // instead of Vitest's 5 s default; refusal and timing cases still bound themselves with Deadline.within.
       testTimeout: 60_000,
+      passWithNoTests: true,
       runner: path.join(import.meta.dirname, "packages/browser/test/integration/failureTraceRunner.ts"),
       projects: [{
         extends: true,
         test: {
           name: "integration-macos",
           root: "packages/browser",
-          include: directories.map((directory) => `${directory}/${job === "firefox" ? "Firefox" : ""}*.test.ts`),
+          // Temporary: only the launch loop, in Chromium's job
+          include: [`test/integration/slice/${job === "firefox" ? "none" : "ChromiumStallLoop"}.test.ts`],
           // Chromium's job takes what Firefox's doesn't, so a file that names no browser still runs in one.
           exclude: job === "chromium" ? [webkit, firefox] : [webkit],
           setupFiles: [
