@@ -3808,6 +3808,29 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     }
   }
 
+  /**
+   * How a `::first-letter` meets an element of a `display`. A button's own applies whatever its box, and no outer
+   * block's reaches in, short of a flex, grid, `ruby`, `inline list-item`, or `-webkit-` box, which has neither.
+   */
+  const elementFirstLetterBox = (element: Element, display: string): ReturnType<typeof firstLetterBox> =>
+    dom.localName(element) !== "button"
+      ? firstLetterBox(display)
+      : /flex|grid|ruby|inline list-item|-webkit-/.test(display)
+      ? "apart"
+      : "own"
+
+  /**
+   * Whether a box that a first letter meets as `meets`, in the box of `parent`, starts no line of the block around
+   * it: a flex or grid item, or a block inside an inline.
+   */
+  const startsNoLine = (parent: Element | null, meets: ReturnType<typeof firstLetterBox>): boolean => {
+    let box = parent
+    while (box !== null && getComputedStyle(box).display === "contents") box = flatParent(box)
+    if (box === null) return true
+    const outer = getComputedStyle(box).display
+    return /flex|grid/.test(outer) || (meets === "block" && elementFirstLetterBox(box, outer) === "inline")
+  }
+
   /** Whether a pseudo-element renders nothing that takes a block's first letter, which a counter doesn't. */
   const generatedPassesFirstLetter = (element: Element, pseudo: "::before" | "::after"): boolean => {
     const style = getComputedStyle(element, pseudo)
@@ -3823,6 +3846,17 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
    * passed over, while other text, hidden or not, and every other box take the letter or leave the block without one.
    */
   const passesFirstLetter = (node: Node): boolean => {
+    let passes = passedFirstLetter.get(node)
+    if (passes === undefined) passedFirstLetter.set(node, passes = looksPastForFirstLetter(node))
+    return passes
+  }
+
+  /**
+   * Each `passesFirstLetter`, kept until the tree caches clear: every later name in a block walks what comes before
+   * it.
+   */
+  const passedFirstLetter = new Map<Node, boolean>()
+  const looksPastForFirstLetter = (node: Node): boolean => {
     if (isText(node)) {
       return onlySpaces(dom.nodeValue(node) ?? "", () => {
         const parent = nodeParent(node)
@@ -3872,6 +3906,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       if (kind === "none" || kind === "outOfFlow" || kind === "float") return undefined
       const box = firstLetterBox(generated.display)
       if (box !== "inline" && box !== "block") return undefined
+      if (startsNoLine(element, box)) return undefined
       if (pseudo === "::after") {
         if (!renderedChildNodes(element).every(passesFirstLetter)) return undefined
       } else before = false
@@ -3892,23 +3927,17 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         const name = dom.localName(element)
         // A button is the only box of those that are never read through whose text is its own to style
         if (isSVGElement(element) || (INLINE_REPLACED.has(name) && name !== "button")) return undefined
-        // A button's own applies whatever its box, short of a flex or grid one, and nothing outer reaches into it
-        const meets = firstLetterBox(display)
+        const meets = elementFirstLetterBox(element, display)
         if (meets === "apart") return undefined
-        if (meets !== "inline" || name === "button") {
+        if (meets !== "inline") {
           const letter = getComputedStyle(element, "::first-letter")
           if (letter.textTransform !== style.textTransform) return letter
         }
         if (
-          name === "button" || meets === "own" || style.position === "absolute" || style.position === "fixed" ||
+          meets === "own" || style.position === "absolute" || style.position === "fixed" ||
           (style.cssFloat !== "none" && style.cssFloat !== "")
         ) return undefined
-        let box = flatParent(element)
-        while (box !== null && getComputedStyle(box).display === "contents") box = flatParent(box)
-        if (box === null) return undefined
-        const outer = getComputedStyle(box).display
-        // A flex or grid item, or a block inside an inline, starts no line of the block around it
-        if (/flex|grid/.test(outer) || (meets === "block" && firstLetterBox(outer) === "inline")) return undefined
+        if (startsNoLine(flatParent(element), meets)) return undefined
       }
       const parent = nodeParent(element)
       if (parent === null || !firstAmongSiblings(element)) return undefined
@@ -9081,6 +9110,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     provenance = false
     documentLang = undefined
     firstLetters.clear()
+    passedFirstLetter.clear()
     fieldKinds.clear()
     fieldAncestry.clear()
     fieldText.clear()
