@@ -21391,39 +21391,38 @@ describe("a paused request Chromium reports failed", () => {
       })
     })
 
-  it.effect("sends nothing for a failure that arrives before the answer", () =>
-    Effect.gen(function*() {
-      const request = yield* paused(Effect.succeed({}))
-      yield* request.fail
-      const error = yield* Effect.flip(request.resolve)
-      assert.deepStrictEqual(error, Kit.ended({ _tag: "Obligation", id: request.obligation.id }))
-      assert.notInclude(request.calls, "Fetch.failRequest")
-      assert.deepStrictEqual(request.ended(), ["targetGone"])
-    }).pipe(Effect.scoped))
+  const replies = [
+    { name: "accepted", reply: Effect.succeed({}), exit: "resolved" },
+    { name: "refused as not held", reply: Effect.fail(refusal("Invalid InterceptionId.")), exit: "gone" },
+    { name: "refused otherwise", reply: Effect.fail(refusal("Another refusal")), exit: "held" }
+  ] as const
 
-  for (const accepted of [false, true]) {
-    it.effect(`ends the pause once when the failure arrives while an answer is ${accepted ? "accepted" : "refused"}`, () =>
-      Effect.gen(function*() {
-        const reply = yield* Deferred.make<object, Protocol.ProtocolError>()
-        const request = yield* paused(Deferred.await(reply))
-        const answering = yield* Effect.forkChild(Effect.exit(request.resolve))
-        yield* Deferred.await(request.written)
-        yield* request.fail
-        yield* accepted ? Deferred.succeed(reply, {}) : Deferred.fail(reply, refusal("Another refusal"))
-        const exit = yield* Fiber.join(answering)
-        assert.deepStrictEqual(
-          exit,
-          accepted ? Exit.succeed(undefined) : Exit.fail(Kit.ended({ _tag: "Obligation", id: request.obligation.id }))
-        )
-        assert.deepStrictEqual(request.ended(), [accepted ? "resolved" : "targetGone"])
-      }).pipe(Effect.scoped))
+  for (const { exit: expected, name, reply } of replies) {
+    for (const when of ["before", "during"] as const) {
+      // Chromium holds a `keepalive` request it has reported failed, so the answer's reply decides
+      it.effect(`sends the answer once, ${name}, when the failure arrives ${when} it`, () =>
+        Effect.gen(function*() {
+          const gate = yield* Deferred.make<void>()
+          const request = yield* paused(Deferred.await(gate).pipe(Effect.andThen(reply)))
+          if (when === "before") yield* request.fail
+          const answering = yield* Effect.forkChild(Effect.exit(request.resolve))
+          yield* Deferred.await(request.written)
+          if (when === "during") yield* request.fail
+          yield* Deferred.succeed(gate, undefined)
+          const exit = yield* Fiber.join(answering)
+          assert.deepStrictEqual(request.calls.filter((method) => method === "Fetch.failRequest").length, 1)
+          if (expected === "resolved") {
+            assert.deepStrictEqual(exit, Exit.succeed(undefined))
+            assert.deepStrictEqual(request.ended(), ["resolved"])
+          } else if (expected === "gone") {
+            assert.deepStrictEqual(exit, Exit.fail(Kit.ended({ _tag: "Obligation", id: request.obligation.id })))
+            assert.deepStrictEqual(request.ended(), ["targetGone"])
+          } else {
+            assert.deepStrictEqual(exit, Exit.fail(Kit.protocolError(refusal("Another refusal"))))
+            assert.deepStrictEqual(request.ended(), [])
+            assert.isTrue(request.state.obligations.has(request.obligation.id))
+          }
+        }).pipe(Effect.scoped))
+    }
   }
-
-  it.effect("takes Invalid InterceptionId as the pause having ended", () =>
-    Effect.gen(function*() {
-      const request = yield* paused(Effect.fail(refusal("Invalid InterceptionId.")))
-      const error = yield* Effect.flip(request.resolve)
-      assert.deepStrictEqual(error, Kit.ended({ _tag: "Obligation", id: request.obligation.id }))
-      assert.deepStrictEqual(request.ended(), ["targetGone"])
-    }).pipe(Effect.scoped))
 })
