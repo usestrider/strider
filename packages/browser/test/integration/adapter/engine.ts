@@ -5320,7 +5320,13 @@ i::before {
 <h1 data-t>one<svg inert><path d="M0 0h5v5z"/></svg>two</h1>
 <button data-t><span>Cart</span><span style="display:inline-block"><svg aria-hidden=true width=10 height=10><path d="M0 0h5v5z"/></svg></span><span>3</span></button>
 <button data-t>Cart<span style="display:inline-block"><svg aria-hidden=true width=10 height=10><path d="M0 0h5v5z"/></svg></span><span style="display:inline-block"><svg aria-hidden=true width=10 height=10><path d="M0 0h5v5z"/></svg></span>3</button>
-<button data-t><span aria-labelledby=price>$</span>10<span id=price aria-hidden=true style="display:inline-block">USD</span>.00</button>`
+<button data-t><span aria-labelledby=price>$</span>10<span id=price aria-hidden=true style="display:inline-block">USD</span>.00</button>
+<h1 data-t>one<span style="display:inline-block"></span>two<br hidden></h1>
+<h1 data-t>one<span style="display:inline-block" role=none></span>two<b></b></h1>
+<h1 data-t><span class=host data-s="one<slot><!--c--></slot>two"></span></h1>
+<script>
+for (const e of document.querySelectorAll(".host")) e.attachShadow({ mode: "open" }).innerHTML = e.dataset.s
+</script>`
             )
             assert.deepStrictEqual(namesOf(yield* send(marked)), [
               "onetwo",
@@ -5361,7 +5367,10 @@ i::before {
               "one two",
               "Cart 3",
               "Cart 3",
-              "USD 10.00"
+              "USD 10.00",
+              "one two",
+              "onetwo",
+              "one two"
             ])
           }), timeout)
 

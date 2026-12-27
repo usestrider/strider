@@ -3933,6 +3933,15 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       parent !== dom.parentNode(element)
   }
 
+  /**
+   * Whether Chromium keeps an atomic inline for its DOM parent having other element children, of any kind, hidden
+   * ones included. A presentational element, an `svg`, a `canvas`, and an embedded object aren't kept for it.
+   */
+  const keptForSiblings = (element: Element): boolean =>
+    !isSVGElement(element) && !["canvas", "embed", "object"].includes(dom.localName(element)) &&
+    !presentational(roleOf(element)) &&
+    (dom.previousElementSibling(element) !== null || dom.nextElementSibling(element) !== null)
+
   /** Whether an inline element's descendants include a block in the flow, outside any `svg`. */
   const wrapsBlock = (element: Element): boolean =>
     flatChildNodes(element).some((node) => {
@@ -4030,8 +4039,11 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     }
     // `inert` and a presentation role leave a `<wbr>` in Chromium's tree
     if (tag === "wbr") return hidden || display === "contents" ? "" : separated("")
-    // An empty slot has no place in Chromium's tree
-    if (display === "contents") return (blank && hidden) || (name === "" && tag === "slot") ? "" : separated(name)
+    // A slot with neither assigned nodes nor fallback content has no place in Chromium's tree
+    if (display === "contents") {
+      const empty = tag === "slot" && flatChildNodes(element).length === 0 && childNodesOf(element).length === 0
+      return (blank && hidden) || empty ? "" : separated(name)
+    }
     const outOfFlow = style.float !== "none" || style.position === "absolute" || style.position === "fixed"
     if (blockLevel(display) && !outOfFlow) {
       context.contribution.block = true
@@ -4050,8 +4062,11 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     context.contribution.inTree = !dropped
     if (tag === "img" || hasOwnBox(element)) return presentational(roleOf(element)) ? name : separated(name)
     if (display.startsWith("inline-")) {
-      // An inline-block with nothing in it isn't in Chromium's tree, unless it's kept for what it is
-      if (blank && context.contribution.bare === element && !keptInTree(element)) {
+      // An inline-block with nothing in it isn't in Chromium's tree, unless it's kept for what it is, or for having
+      // element siblings
+      if (
+        blank && context.contribution.bare === element && !keptInTree(element) && !keptForSiblings(element)
+      ) {
         context.contribution.inTree = false
         return ""
       }
@@ -4087,13 +4102,14 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   }
 
   const nameOfElementValue = (element: Element, context: NameContext): string => {
-    if (context.visited.has(element)) return ""
-    // 2A: hidden, unless asked for or in a traversal from a hidden reference
+    // 2A: hidden, unless asked for or in a traversal from a hidden reference. Ahead of the visited check, so a
+    // second visit still reports the element as unseen
     if (!context.includeHidden && !context.hiddenReference && hiddenFromAccessibility(element)) {
       context.visited.add(element)
       context.contribution.unseen = element
       return ""
     }
+    if (context.visited.has(element)) return ""
     // An editor inside another element's name, reached as a descendant or through a reference, gives the text it
     // renders, as Chromium gives it: ahead of its own aria-labelledby, aria-label and any range value, whatever its
     // role, and without the names of its children or its hidden descendants, unless it isn't rendered itself, when
