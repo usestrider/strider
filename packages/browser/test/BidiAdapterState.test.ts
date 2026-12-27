@@ -11876,35 +11876,41 @@ describe("BiDi blocked local URLs", () => {
       bytesReceived: 0
     }
   })
-  const continues = Effect.fnUntraced(function*(event: string, params: ReturnType<typeof blocked>) {
+  const continues = Effect.fnUntraced(function*(params: ReturnType<typeof blocked>, ...events: Array<string>) {
     const { state, page, sent } = yield* withPage({
       "network.continueRequest": {},
       "network.continueResponse": {}
     })
     page.document!.url = "http://site.test/"
-    Network.register(Kit.handlers<State.Event>()).apply(event, params, { state })
-    // The fold's flush can run before the next event arrives, so nothing later in it can take the command back
-    yield* state.buffer.flush
-    yield* Effect.yieldNow
+    const handlers = Network.register(Kit.handlers<State.Event>())
+    for (const event of events) {
+      handlers.apply(event, params, { state })
+      // The fold's flush can run before the next event arrives, so nothing later in it can take the command back
+      yield* state.buffer.flush
+      yield* Effect.yieldNow
+    }
     return sent.filter((method) => method.startsWith("network.continue"))
   })
 
   it.effect("sends no continueRequest for a data: request", () =>
     Effect.gen(function*() {
       const params = blocked("local", "data:image/png;base64,AAAA", "image")
-      assert.deepStrictEqual(yield* continues("network.beforeRequestSent", params), [])
+      assert.deepStrictEqual(yield* continues(params, "network.beforeRequestSent"), [])
     }))
 
   it.effect("sends no continueResponse for a data: response", () =>
     Effect.gen(function*() {
       const params = blocked("local", "data:image/png;base64,AAAA", "image")
-      assert.deepStrictEqual(yield* continues("network.responseStarted", params), [])
+      assert.deepStrictEqual(yield* continues(params, "network.responseStarted"), [])
     }))
 
-  it.effect("continues a blocked HTTP site icon", () =>
+  it.effect("continues a blocked HTTP site icon at both phases", () =>
     Effect.gen(function*() {
       const params = blocked("icon", "http://site.test/favicon.ico", "image")
-      assert.deepStrictEqual(yield* continues("network.beforeRequestSent", params), ["network.continueRequest"])
+      assert.deepStrictEqual(yield* continues(params, "network.beforeRequestSent", "network.responseStarted"), [
+        "network.continueRequest",
+        "network.continueResponse"
+      ])
     }))
 })
 
