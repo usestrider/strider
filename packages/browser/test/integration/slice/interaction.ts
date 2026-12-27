@@ -1814,6 +1814,28 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         timeout
       )
 
+      it.effect("clicks by coordinates into a perspective-turned frame on another port", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const { origin } = yield* site
+          const other = (yield* site).origin
+          assert.notStrictEqual(new URL(other).port, new URL(origin).port)
+          const page = yield* newPage
+          yield* page.goto(
+            fixtureUrl(
+              origin,
+              `<!doctype html><style>body{margin:0}</style><div style="perspective:400px">${
+                framed(fixtureUrl(other, offCentre(95, 140)), "transform:rotateY(35deg)")
+              }</div>`
+            ),
+            { waitUntil: "load" }
+          )
+          const frame = page.frame(page.locator("iframe"))
+          assert.strictEqual(yield* frame.locator("#go").count, 1)
+          // Rotation about the frame's centre leaves the button's centre at the same page point.
+          yield* page.mouse.click({ x: 40 + 18 + 150, y: 40 + 18 + 100 })
+          yield* assertCentred(frame)
+        })), timeout)
+
       it.effect("refuses input by coordinates into a frame it can't map", () =>
         Effect.scoped(Effect.gen(function*() {
           // Every backend with native point conversion maps the frame
