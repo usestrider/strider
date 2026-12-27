@@ -5674,6 +5674,9 @@ for (const option of document.querySelectorAll("[data-s]")) {
 <button data-t aria-labelledby="blank"></button>
 <button data-t aria-labelledby="bare"></button>
 <button data-t aria-labelledby="legend"></button>
+<select multiple><optgroup id="space" data-t label="&nbsp;" title="Spacer"><option>Apple</option></optgroup></select>
+<button data-t aria-labelledby="space">Other</button>
+<button data-t aria-labelledby="ref space plain"></button>
 <button data-t id="holds">x</button>
 <script>
 // Built here, since a parser may drop these elements
@@ -5730,6 +5733,10 @@ document.querySelector("#holds").append(held, "y")
               "hELLO",
               "hELLO",
               "lEg",
+              // Chromium takes the non-breaking space as the label. Only the ends of the final name are trimmed.
+              "",
+              "",
+              "rEf   gRp",
               // A group inside another element's content
               "x gRp y"
             ])
@@ -5739,7 +5746,7 @@ document.querySelector("#holds").append(held, "y")
           Effect.gen(function*() {
             const { send } = yield* open(
               backend,
-              `<style>.pre::before { content: "Extra " }</style>
+              `<style>.pre::before { content: "Extra " } #custom::before { content: none }</style>
 <select multiple aria-label="Food">
 <optgroup label="Fruit"><option>Apple</option></optgroup>
 <optgroup label="Veg" aria-label="Vegetables"><option>Leek</option></optgroup>
@@ -5751,13 +5758,17 @@ document.querySelector("#holds").append(held, "y")
 <optgroup id="legend"></optgroup>
 <optgroup id="edited"></optgroup>
 </div>
+<select multiple><optgroup id="custom" label="Fruit"><option>Apple</option></optgroup></select>
+<div><optgroup id="free" label="Fruit"><option>Apple</option></optgroup></div>
 <script>
 // Built here, since a parser may drop a legend
 const legend = (id, html) => {
   const element = document.createElement("legend")
   element.innerHTML = html
-  document.getElementById(id).append(element)
+  document.getElementById(id).prepend(element)
 }
+legend("custom", "Fruit")
+legend("free", "Fruit")
 legend("legend", "lEg")
 legend("edited", "aB <span contenteditable>secret</span>")
 </script>`
@@ -5777,7 +5788,7 @@ legend("edited", "aB <span contenteditable>secret</span>")
             ]
             const option = (name: string) => ["option", name, []]
             const text = (name: string) => ["text", name, []]
-            const [select, outside] = snapshot.root.children
+            const [select, outside, custom, free] = snapshot.root.children
             assert.deepStrictEqual(select!.children.map(outline), [
               ["group", "Fruit", [option("Apple")]],
               ["group", "Vegetables", [text("Veg"), option("Leek")]],
@@ -5807,6 +5818,14 @@ legend("edited", "aB <span contenteditable>secret</span>")
                 { _tag: "Accessible", value: "aB secret", fieldContent: true }
               ]
             )
+            // When the browser draws no label, the first text is the legend, even if the two agree.
+            const withLegend = (drawsLabel: boolean) => [
+              "group",
+              "Fruit",
+              [text(drawsLabel ? "Fruit Fruit" : "Fruit"), option("Apple")]
+            ]
+            assert.deepStrictEqual(custom!.children.map(outline), [withLegend(!backend.name.startsWith("Firefox"))])
+            assert.deepStrictEqual(outline(free!), withLegend(!backend.name.startsWith("WebKit")))
           }), timeout)
 
         it.effect("a snapshot repeats no option's text, and marks a field's option names", () =>
