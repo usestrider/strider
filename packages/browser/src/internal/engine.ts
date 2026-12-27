@@ -4041,7 +4041,8 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     if (tag === "wbr") return hidden || display === "contents" ? "" : separated("")
     // A slot with neither assigned nodes nor fallback content has no place in Chromium's tree
     if (display === "contents") {
-      const empty = tag === "slot" && flatChildNodes(element).length === 0 && childNodesOf(element).length === 0
+      const empty = isHTML(element, "slot") && element.assignedNodes().length === 0 &&
+        childNodesOf(element).length === 0
       return (blank && hidden) || empty ? "" : separated(name)
     }
     const outOfFlow = style.float !== "none" || style.position === "absolute" || style.position === "fixed"
