@@ -6185,15 +6185,20 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         ? [furthest(1, -1), furthest(0, -1)]
         : [middle]
       const left = dom.scrollLeft(scroller), top = dom.scrollTop(scroller)
-      // Scrolling moves the content back along its axes
-      const scrollBy = ([x, y]: Point, [toX, toY]: Point) =>
-        dom.scrollBy(scroller, { left: x - toX, top: y - toY, behavior: "instant" })
+      // Scrolling moves the content back along its axes. The offsets are set, not moved by a distance: where the
+      // scroller snaps, a relative scroll picks the snap point by the way it travels, and can stop one area from it
+      const scrollTowards = ([x, y]: Point, [toX, toY]: Point) =>
+        dom.scrollTo(scroller, {
+          left: dom.scrollLeft(scroller) + x - toX,
+          top: dom.scrollTop(scroller) + y - toY,
+          behavior: "instant"
+        })
       for (const goal of goals) {
         const target = local(...snap(goal))
-        scrollBy(local(...read()), target)
+        scrollTowards(local(...read()), target)
         // Whole scroll offsets and coarse positions can leave a pixel or more, corrected once
         const landed = local(...read())
-        if (Math.abs(landed[0] - target[0]) >= 1 || Math.abs(landed[1] - target[1]) >= 1) scrollBy(landed, target)
+        if (Math.abs(landed[0] - target[0]) >= 1 || Math.abs(landed[1] - target[1]) >= 1) scrollTowards(landed, target)
         if (alignment !== undefined && reached()) {
           scrolled = true
           return
