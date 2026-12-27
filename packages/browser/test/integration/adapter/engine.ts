@@ -5687,6 +5687,10 @@ for (const option of document.querySelectorAll("[data-s]")) {
 <button data-t aria-labelledby="ref indented"></button>
 <button data-t aria-labelledby="ref trailing end"></button>
 <button data-t aria-labelledby="ref hollow end"></button>
+<select multiple>
+<optgroup data-t id="icon" data-legend="&#10;  <img alt=Fruit>&#10;" title="Produce"><option>Apple</option></optgroup>
+</select>
+<button data-t aria-labelledby="ref icon end"></button>
 <button data-t id="holds">x</button>
 <script>
 // Built here, since a parser may drop these elements
@@ -5753,6 +5757,9 @@ document.querySelector("#holds").append(held, "y")
               "rEf \u00a0\u00a0Sub",
               "rEf Sub\u00a0 rEf",
               "rEf \u00a0 rEf",
+              // A legend with whitespace around an image supplies text before the finished name is flattened
+              "",
+              "rEf rEf",
               // A group inside another element's content
               "x gRp y"
             ])
