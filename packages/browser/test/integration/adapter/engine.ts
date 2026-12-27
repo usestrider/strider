@@ -5041,6 +5041,9 @@ i::before {
 #stray::before { content: close-quote }
 #block-counter::after { content: counter(n); display: block }
 #alt-counter::before { content: "x" / "step " counter(n) " " }
+.boxless-counter::before { content: counter(n) ". " }
+.boxless-string::before { content: "pre " }
+.boxless-alt::before { content: "x" / "alt " }
 </style>
 <button data-t id="alt">label</button>
 <button data-t id="image">label</button>
@@ -5070,7 +5073,11 @@ i::before {
 <button data-t>one<span id="block-counter"></span>two</button>
 <button data-t style="counter-reset:n 2"><span id="alt-counter"></span>three</button>
 <button data-t style="text-transform:capitalize">say <q>hi</q></button>
-<button data-t lang="JA-jp">say <q>hi <q>yo</q></q></button>`
+<button data-t lang="JA-jp">say <q>hi <q>yo</q></q></button>
+<button data-t aria-labelledby="boxless-counter"></button><span id="boxless-counter" class="boxless-counter" hidden>three</span>
+<button data-t aria-labelledby="boxless-string"></button><span id="boxless-string" class="boxless-string" hidden>three</span>
+<button data-t aria-labelledby="boxless-alt"></button><span id="boxless-alt" class="boxless-alt" hidden>three</span>
+<button data-t aria-labelledby="boxless-child"></button><span id="boxless-child" hidden>x <b class="boxless-string">three</b></span>`
             )
             assert.deepStrictEqual(namesOf(yield* send(marked)), [
               "alt label",
@@ -5103,7 +5110,11 @@ i::before {
               // counter there, which leaves the declaration out
               backend.name.startsWith("Chromium") ? "step three" : "three",
               "Say “Hi”",
-              "say 「hi 『yo』」"
+              "say 「hi 『yo』」",
+              "three",
+              "three",
+              "three",
+              "x three"
             ])
           }), timeout)
 
