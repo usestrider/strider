@@ -5334,6 +5334,8 @@ i::before {
 .quote::before { content: "“" }
 .empty::before { content: "" }
 .bare::before { display: contents; content: "" }
+.floated::before { float: left }
+.positioned::before { position: absolute }
 .spoken::before { content: "aBC" / "xYZ" }
 .space::before { content: "\\a0" }
 .flex::after { display: flex; content: "hELLO" }
@@ -5391,6 +5393,8 @@ i::before {
 <div class="f"><span style="display:inline-block">News</span><h2 data-t class="f">hELLO</h2></div>
 <div class="f">x<section><b style="float:left">aa</b><h2 data-t class="f">hELLO</h2></section></div>
 <div class="f bare"><h2 data-t>hELLO</h2></div>
+<div class="f bare floated"><h2 data-t>hELLO</h2></div>
+<div class="f bare positioned"><h2 data-t>hELLO</h2></div>
 <button data-t class="f" style="display:ruby">hELLO</button>
 <button data-t class="f" style="display:inline list-item">hELLO</button>
 <button data-t class="f" style="display:table">hELLO</button>
@@ -5451,6 +5455,8 @@ i::before {
               "hello",
               "Hello",
               "Hello",
+              "hello",
+              "hello",
               "hello",
               // WebKit computes `inline-block` for these two buttons, and draws their first letter
               adapter.info.protocol === "webkit" ? "Hello" : "hello",
