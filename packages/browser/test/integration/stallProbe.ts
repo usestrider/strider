@@ -432,12 +432,13 @@ export const watch = (
   }
   const running = () => child.pid !== undefined && child.exitCode === null && child.signalCode === null
   // A blocked test process runs its timers before it reads what waits in the pipe, so let it read first.
+  // The immediate stays ref'd: an unref'd one waits in the poll for something else to wake the loop.
   const unlessRead = (then: () => void) => {
     const since = unanswered
     setImmediate(() => {
       // A byte read meanwhile cleared or moved `unanswered`.
       if (!done && since !== undefined && unanswered === since && running()) then()
-    }).unref()
+    })
   }
   const take = (reason: Capture["reason"], since: number) => {
     disarm()
