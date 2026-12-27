@@ -647,7 +647,7 @@ describe("cooperative runtime", () => {
                 if (losesBoxInPreparation) hopShown = "boxless"
                 const response = {
                   _tag: "Frame",
-                  origin,
+                  matrix: [1, 0, origin.x, 0, 1, origin.y, 0, 0, 1],
                   viewport,
                   scrolled: false,
                   covered: null,
@@ -873,7 +873,7 @@ describe("cooperative runtime", () => {
                 frameRequests.push(parsed)
                 const response = {
                   _tag: "Frame",
-                  origin,
+                  matrix: [1, 0, origin.x, 0, 1, origin.y, 0, 0, 1],
                   viewport,
                   scrolled: false,
                   covered: null,

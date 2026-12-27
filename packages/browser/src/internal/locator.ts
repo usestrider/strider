@@ -58,10 +58,11 @@ import * as FileInputImpl from "./fileInput.ts"
 import * as Filters from "./filters.ts"
 import * as FrameImpl from "./frame.ts"
 import * as FunctionSource from "./functionSource.ts"
-import * as Geometry from "./geometry.ts"
+import type * as Geometry from "./geometry.ts"
 import * as Input from "./input.ts"
 import * as Keys from "./keys.ts"
 import type { Locate, Owner } from "./locatorOwner.ts"
+import * as Matrix from "./matrix.ts"
 import type * as Model from "./model.ts"
 import * as Operation from "./operation.ts"
 import * as Recorders from "./recorders.ts"
@@ -584,7 +585,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
               )
             )
           }
-          points = points.map((point) => Geometry.project(geometry.data.matrix!, point))
+          points = points.map((point) => Matrix.project(geometry.data.matrix!, point))
           space = geometry.document
         }
       }
@@ -3097,7 +3098,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
     return Effect.gen(function*() {
       let at = { ...point }
       // The map from each frame's viewport to its parent's, by hop
-      const planes: Array<Geometry.Matrix> = []
+      const planes: Array<Matrix.Matrix> = []
       // Why the hop that missed, or is inert, isn't ready, and the outermost reason an iframe is inert. One that turned
       // inert since the round answers as inert, not as covered, and a document inside an inert iframe is hit by
       // nothing, so from there on the iframes further out are asked only whether they are the same and inert
@@ -3157,14 +3158,14 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           missed = reason
           continue
         }
-        at = Geometry.project(frame.matrix, at)
+        at = Matrix.project(frame.matrix, at)
         planes[index] = frame.matrix
       }
       if (missed !== undefined) return { _tag: "NotReady", reason: inert ?? missed } as const
       const path: Array<Adapter.InputFrame["path"][number]> = []
       for (const [index, hop] of routed.hops.entries()) {
-        const outer = path.at(-1)?.matrix ?? Geometry.translation(0, 0)
-        path.push({ frame: hop.frame, matrix: Geometry.compose(outer, planes[index]!) })
+        const outer = path.at(-1)?.matrix ?? Matrix.translation(0, 0)
+        path.push({ frame: hop.frame, matrix: Matrix.compose(outer, planes[index]!) })
       }
       return { _tag: "Point", point: at, path } as const
     })
@@ -3587,7 +3588,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                     ? undefined
                     : {
                       frame: frame.frame,
-                      matrix: ready.path.at(-1)?.matrix ?? Geometry.translation(0, 0),
+                      matrix: ready.path.at(-1)?.matrix ?? Matrix.translation(0, 0),
                       path: ready.path
                     },
                   pointer ? frames : undefined

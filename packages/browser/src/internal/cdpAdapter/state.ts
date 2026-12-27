@@ -26,7 +26,7 @@ import type * as UserContext from "../../UserContext.ts"
 import type * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Declarations from "../declarations.ts"
-import type * as Geometry from "../geometry.ts"
+import type * as Matrix from "../matrix.ts"
 import * as Groups from "../objectGroups.ts"
 import type * as ProtocolClient from "../protocolClient.ts"
 import type * as Sizes from "../requestSizes.ts"
@@ -296,7 +296,7 @@ export interface PointerTarget {
   readonly x: number
   readonly y: number
   /** For a frame that isn't simply translated, the map from the page's coordinates to the session's. */
-  readonly into?: Geometry.Matrix | undefined
+  readonly into?: Matrix.Matrix | undefined
 }
 
 /**

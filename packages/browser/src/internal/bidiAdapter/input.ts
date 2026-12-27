@@ -13,8 +13,8 @@ import * as L1Target from "../../Target.ts"
 import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import { isPublicSuffix } from "../cookiePublicSuffix.ts"
-import * as Geometry from "../geometry.ts"
 import * as Keys from "../keys.ts"
+import * as Matrix from "../matrix.ts"
 import * as Operation from "../operation.ts"
 import * as WorldNames from "../worldNames.ts"
 import { buttons, keyValue } from "./mapping.ts"
@@ -37,7 +37,7 @@ export interface PointerTarget {
   readonly width: number
   readonly height: number
   /** For a frame that isn't simply translated, the map from the page's coordinates to the context's. */
-  readonly into?: Geometry.Matrix | undefined
+  readonly into?: Matrix.Matrix | undefined
   /** The context whose frame element the point was found in, for input that names no frame. */
   readonly above?: PointerTarget | undefined
 }
@@ -191,14 +191,14 @@ const namedTarget = (
   frame: Adapter.InputFrame | undefined
 ): PointerTarget => {
   const onPage: PointerTarget = { navigable: page, x: 0, y: 0, width: Infinity, height: Infinity }
-  const at = (navigable: NavigableEntry, matrix: Geometry.Matrix): PointerTarget =>
-    Geometry.isTranslation(matrix)
+  const at = (navigable: NavigableEntry, matrix: Matrix.Matrix): PointerTarget =>
+    Matrix.isTranslation(matrix)
       ? { ...onPage, navigable, x: matrix[2], y: matrix[5] }
-      : { ...onPage, navigable, into: Geometry.invert(matrix) }
+      : { ...onPage, navigable, into: Matrix.invert(matrix) }
   const target = frame === undefined ? undefined : state.navigablesById.get(frame.frame)
   if (frame === undefined || target === undefined) return onPage
   let root = onPage
-  let outer = Geometry.translation(0, 0)
+  let outer = Matrix.translation(0, 0)
   let translated = true
   for (const step of frame.path) {
     const navigable = state.navigablesById.get(step.frame)
@@ -206,7 +206,7 @@ const namedTarget = (
       root = at(navigable, step.matrix)
       translated = true
     } else {
-      translated &&= Geometry.isTranslation(Geometry.compose(Geometry.invert(outer), step.matrix))
+      translated &&= Matrix.isTranslation(Matrix.compose(Matrix.invert(outer), step.matrix))
     }
     outer = step.matrix
   }
@@ -367,7 +367,7 @@ export const dispatchInput = Effect.fnUntraced(
     // moved outside it stays at its last point in the frame, and its release is sent there, so the frame that got
     // the press gets the release
     const inside = (x: number, y: number) => {
-      const at = Geometry.local(sent, x, y)
+      const at = Matrix.local(sent, x, y)
       return at.x >= 0 && at.y >= 0 && at.x < sent.width && at.y < sent.height
     }
     // Consecutive events of one kind to one context go in one source of actions, in order
@@ -419,7 +419,7 @@ export const dispatchInput = Effect.fnUntraced(
           navigable: each,
           x: matrix[2],
           y: matrix[5],
-          ...(Geometry.isTranslation(matrix) ? {} : { into: Geometry.invert(matrix) }),
+          ...(Matrix.isTranslation(matrix) ? {} : { into: Matrix.invert(matrix) }),
           width: Infinity,
           height: Infinity,
           above: at
@@ -452,7 +452,7 @@ export const dispatchInput = Effect.fnUntraced(
         if (ownOrigin(at.navigable)) entered.push(at.above)
       }
       for (const above of entered.reverse()) {
-        pointer("strider-mouse", above.navigable).push({ type: "pointerMove", ...Geometry.local(above, x, y) })
+        pointer("strider-mouse", above.navigable).push({ type: "pointerMove", ...Matrix.local(above, x, y) })
       }
     })
     for (const event of events) {
@@ -466,14 +466,14 @@ export const dispatchInput = Effect.fnUntraced(
           yield* crossFrames(event.x, event.y)
           const actions = pointer("strider-mouse")
           const button = buttons[event.button] ?? 0
-          if (inside(event.x, event.y)) actions.push({ type: "pointerMove", ...Geometry.local(sent, event.x, event.y) })
+          if (inside(event.x, event.y)) actions.push({ type: "pointerMove", ...Matrix.local(sent, event.x, event.y) })
           if (event.type !== "move") actions.push({ type: event.type === "down" ? "pointerDown" : "pointerUp", button })
           break
         }
         case "Wheel":
           // A wheel goes to what is under its point, a button held or not
           sent = yield* aim(event.x, event.y)
-          const at = Geometry.local(sent, event.x, event.y)
+          const at = Matrix.local(sent, event.x, event.y)
           wheel().push({
             type: "scroll",
             x: Math.round(at.x),
@@ -506,7 +506,7 @@ export const dispatchInput = Effect.fnUntraced(
           const actions = pointer("strider-touch")
           for (const point of event.points) {
             if ((event.type === "move" || event.type === "start") && inside(point.x, point.y)) {
-              actions.push({ type: "pointerMove", ...Geometry.local(sent, point.x, point.y) })
+              actions.push({ type: "pointerMove", ...Matrix.local(sent, point.x, point.y) })
             }
             if (event.type === "start") actions.push({ type: "pointerDown", button: 0 })
             if (event.type === "end" || event.type === "cancel") actions.push({ type: "pointerUp", button: 0 })

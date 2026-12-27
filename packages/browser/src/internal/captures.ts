@@ -16,8 +16,8 @@ import type * as Target from "../Target.ts"
 import type * as Adapter from "./adapter.ts"
 import * as BrowserClock from "./browserClock.ts"
 import type * as Engine from "./engine.ts"
-import * as Geometry from "./geometry.ts"
 import * as LocatorImpl from "./locator.ts"
+import * as Matrix from "./matrix.ts"
 import type * as Model from "./model.ts"
 import * as Operation from "./operation.ts"
 import * as Redaction from "./redaction.ts"
@@ -255,7 +255,7 @@ const elementBox = (
           break
         }
         corners = corners.map((corner) =>
-          Geometry.project(matrix, corner)
+          Matrix.project(matrix, corner)
         )
         scroll = response.value.scroll
       }

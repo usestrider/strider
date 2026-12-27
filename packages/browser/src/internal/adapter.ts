@@ -46,6 +46,7 @@ import type * as WebAuthn from "../WebAuthn.ts"
 import type * as WebSocketRoute from "../WebSocketRoute.ts"
 import * as BrowserClock from "./browserClock.ts"
 import type * as Geometry from "./geometry.ts"
+import type * as Matrix from "./matrix.ts"
 
 // ── Ids ───────────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -904,8 +905,8 @@ export interface Modifiers {
  */
 export interface InputFrame {
   readonly frame: Target.NavigableId
-  readonly matrix: Geometry.Matrix
-  readonly path: ReadonlyArray<{ readonly frame: Target.NavigableId; readonly matrix: Geometry.Matrix }>
+  readonly matrix: Matrix.Matrix
+  readonly path: ReadonlyArray<{ readonly frame: Target.NavigableId; readonly matrix: Matrix.Matrix }>
 }
 
 /** One primitive input event, in CSS pixels relative to the page's viewport. */

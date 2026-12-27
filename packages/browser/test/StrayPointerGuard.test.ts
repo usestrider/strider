@@ -126,7 +126,7 @@ const makeHarness = Effect.fnUntraced(function*(options: {
                       scrolled: false,
                       covered: null,
                       scroll: { x: 0, y: 0 },
-                      origin: { x: 0, y: 0 },
+                      matrix: [1, 0, 0, 0, 1, 0, 0, 0, 1],
                       viewport: { left: 0, top: 0, right: 100, bottom: 100 }
                     })
                   }

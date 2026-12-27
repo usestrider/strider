@@ -41,7 +41,8 @@ import type * as Adapter from "./adapter.ts"
 import * as BrowserClock from "./browserClock.ts"
 import type * as Clock from "./clock.ts"
 import * as Engine from "./engine.ts"
-import * as Geometry from "./geometry.ts"
+import type * as Geometry from "./geometry.ts"
+import * as Matrix from "./matrix.ts"
 import type * as Model from "./model.ts"
 import * as Navigated from "./navigated.ts"
 import * as Operation from "./operation.ts"
@@ -1433,7 +1434,7 @@ export const readFrame = Effect.fnUntraced(function*<E, R>(
     if (
       outer === undefined || outer._tag !== "Plane" || outer.data.matrix === null || outer.document !== read.document
     ) return plain
-    matrix = Geometry.compose(Geometry.invert(outer.data.matrix), matrix)
+    matrix = Matrix.compose(Matrix.invert(outer.data.matrix), matrix)
   }
   const { contentX, contentY, height, quads, width } = read.data
   if (matrix === null || quads.length === 0) return plain
@@ -1552,7 +1553,7 @@ const prepareRound = Effect.fnUntraced(function*(
         } as const
       }
       clip = answer.value.value.viewport
-      translated &&= Geometry.isTranslation(matrix)
+      translated &&= Matrix.isTranslation(matrix)
       frameOrigin = !translated
         ? undefined
         : frameOrigin === undefined
