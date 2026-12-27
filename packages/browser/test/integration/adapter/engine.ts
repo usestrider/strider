@@ -5301,7 +5301,11 @@ i::before {
 <h1 data-t>one<wbr style="display:contents">two</h1>
 <h1 data-t>one<wbr style="visibility:hidden">two</h1>
 <h1 data-t>one<wbr aria-hidden=true>two</h1>
-<h1 data-t>one<br>two</h1>`
+<h1 data-t>one<br>two</h1>
+<h1 data-t><a href=x>one<br></a><a href=x>two</a></h1>
+<h1 data-t>one<strong><br>two</strong></h1>
+<h1 data-t>one<em>x<br></em>two</h1>
+<h1 data-t><strong>one<br style="display:contents"></strong>two</h1>`
             )
             assert.deepStrictEqual(namesOf(yield* send(marked)), [
               "onetwo",
@@ -5323,7 +5327,11 @@ i::before {
               "onetwo",
               "onetwo",
               "onetwo",
-              "one two"
+              "one two",
+              "one two",
+              "one two",
+              "onex two",
+              "onetwo"
             ])
           }), timeout)
 
@@ -5347,7 +5355,21 @@ i::before {
 <h1 data-t>one<span role=checkbox>two</span>three</h1>
 <h1 data-t>one<a href=x>two</a>three</h1>
 <h1 data-t>one<span></span>two</h1>
-<h1 data-t>one<em>x </em>two</h1>`
+<h1 data-t>one<em>x </em>two</h1>
+<h1 data-t>one<svg width=5 height=5><path d="M0 0h5v5z"/></svg>two</h1>
+<h1 data-t>one<svg role=img></svg>two</h1>
+<h1 data-t>one<svg width=5 height=5></svg>two</h1>
+<h1 data-t>one<svg aria-hidden=true><path d="M0 0h5v5z"/></svg>two</h1>
+<h1 data-t>one<iframe></iframe>two</h1>
+<h1 data-t>one<canvas>fb</canvas>two</h1>
+<h1 data-t>one<canvas></canvas>two</h1>
+<h1 data-t>one<object></object>two</h1>
+<h1 data-t>one<embed type="text/html">two</h1>
+<h1 data-t>one<embed>two</h1>
+<h1 data-t>one<output>x</output>two</h1>
+<h1 data-t aria-owns=o1>one</h1><span id=o1>two</span>
+<div role=button data-t aria-owns="o2 o3">one</div><span id=o2>two</span><span id=o3>three</span>
+<div><span role=button data-t aria-owns=o4>one</span><span id=o4>two</span></div>`
             )
             assert.deepStrictEqual(namesOf(yield* send(marked)), [
               "one two three",
@@ -5363,7 +5385,21 @@ i::before {
               "one two three",
               "onetwothree",
               "onetwo",
-              "onex two"
+              "onex two",
+              "one two",
+              "one two",
+              "onetwo",
+              "onetwo",
+              "one two",
+              "one fb two",
+              "onetwo",
+              "one two",
+              "one two",
+              "onetwo",
+              "one two",
+              "one two",
+              "one twothree",
+              "onetwo"
             ])
           }), timeout)
 
@@ -5439,6 +5475,12 @@ i::before {
 <h1 data-t><span class=host data-s="one<slot style='display:none'></slot>two">x</span></h1>
 <h1 data-t><span class=host data-s="one<span><slot></slot></span>three">two</span></h1>
 <h1 data-t><span class=host data-s="<b><img alt=two src='data:,'></b>"></span>three</h1>
+<h1 data-t>one<s><img alt=two src="data:,"></s>three</h1>
+<h1 data-t>one<dfn><img alt=two src="data:,"></dfn>three</h1>
+<h1 data-t>one<a name=x><img alt=two src="data:,"></a>three</h1>
+<h1 data-t>one<strong><math><mi>x</mi></math></strong>two</h1>
+<label for=q1>one<b><img alt=two src="data:,"></b>three</label><input data-t id=q1>
+<label for=q2>one<span><img alt=two src="data:,"></span>three</label><input data-t id=q2>
 <script>
 for (const e of document.querySelectorAll(".host")) e.attachShadow({ mode: "open" }).innerHTML = e.dataset.s
 </script>`
@@ -5448,7 +5490,13 @@ for (const e of document.querySelectorAll(".host")) e.attachShadow({ mode: "open
               "onetwo",
               "onetwo",
               "onetwothree",
-              "twothree"
+              "twothree",
+              "onetwothree",
+              "onetwothree",
+              "onetwothree",
+              "onetwo",
+              "onetwothree",
+              "one two three"
             ])
           }), timeout)
 
