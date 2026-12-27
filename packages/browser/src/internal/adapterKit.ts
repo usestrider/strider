@@ -198,6 +198,24 @@ export const closeBrowser = (
 /** A protocol failure as an adapter error (`Adapter.protocolError`). */
 export const protocolError = Adapter.protocolError
 
+/**
+ * Sends an answer to a paused request. The reply says whether the browser still held the request: a refusal that
+ * `notHeld` reads as holding nothing under its id ends the pause through `end`, and fails as `Gone`. Any other
+ * refusal leaves the request held.
+ */
+export const answerPause = <A, R>(
+  id: Adapter.ObligationId,
+  answer: Effect.Effect<A, Protocol.ProtocolError, R>,
+  notHeld: (error: Protocol.ProtocolError) => string | undefined,
+  end: (evidence: string) => Effect.Effect<void>
+): Effect.Effect<A, Adapter.AdapterError, R> =>
+  Effect.catch(answer, (error) => {
+    const evidence = notHeld(error)
+    return evidence === undefined
+      ? Effect.fail(protocolError(error))
+      : Effect.andThen(end(evidence), Effect.fail(ended({ _tag: "Obligation", id })))
+  })
+
 /** An effect's protocol failures as adapter errors. */
 export const protocol = <A, R>(
   effect: Effect.Effect<A, Protocol.ProtocolError, R>

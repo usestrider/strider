@@ -1060,6 +1060,13 @@ const decide = (
   }
 }
 
+/** Chromium's reply to an answer for an id it holds no request under. */
+const notHeld = (error: Protocol.ProtocolError) =>
+  error.reason._tag === "Rejected" && error.reason.code === -32602 &&
+    error.reason.description === "Invalid InterceptionId."
+    ? "cdp:Fetch:Invalid InterceptionId"
+    : undefined
+
 export const resolve = Effect.fnUntraced(
   function*(state: State, id: Adapter.ObligationId, decision: Adapter.Decision) {
     const obligation = yield* obligationOf(state, id)
@@ -1067,17 +1074,23 @@ export const resolve = Effect.fnUntraced(
     switch (obligation._tag) {
       case "PausedRequest": {
         obligation.resolving = true
-        yield* Kit.protocol(decide(state, obligation, decision)).pipe(
-          Effect.onExit((exit) => {
-            if (Exit.isSuccess(exit) || state.obligations.get(id) !== obligation) return Effect.void
-            if (obligation.endedEvidence !== undefined) {
-              const evidence = obligation.endedEvidence
-              return state.buffer.run(() => {
-                if (state.obligations.delete(id)) {
-                  state.buffer.emit({ _tag: "ObligationEnded", obligation: id, reason: "targetGone", evidence })
-                }
-              })
+        const end = (evidence: string) =>
+          state.buffer.run(() => {
+            if (state.obligations.delete(id)) {
+              state.buffer.emit({ _tag: "ObligationEnded", obligation: id, reason: "targetGone", evidence })
             }
+          })
+        // After the failure of a challenge's request, any refusal means the challenge ended
+        yield* Kit.answerPause(
+          id,
+          decide(state, obligation, decision),
+          (error) => obligation.endedEvidence ?? notHeld(error),
+          end
+        ).pipe(
+          Effect.onExit((exit) => {
+            if (Exit.isSuccess(exit)) return Effect.void
+            // An interrupted answer has no reply to say so
+            if (obligation.endedEvidence !== undefined) return end(obligation.endedEvidence)
             obligation.resolving = false
             return Effect.void
           })

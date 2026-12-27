@@ -21332,3 +21332,97 @@ describe("CDP declarations on a page or context that has gone", () => {
       }).pipe(Effect.scoped))
   }
 })
+
+describe("a paused request Chromium reports failed", () => {
+  const paused = Effect.fnUntraced(function*(reply: Effect.Effect<object, Protocol.ProtocolError>) {
+    const written = yield* Deferred.make<void>()
+    const calls: Array<string> = []
+    const { state, page, target, facts } = yield* withPage({
+      ...session,
+      send: (command: Protocol.Command<string, unknown, unknown>) =>
+        Effect.suspend(() => {
+          calls.push(command.method)
+          return command.method === "Fetch.failRequest"
+            ? Deferred.succeed(written, undefined).pipe(Effect.andThen(reply))
+            : Effect.succeed({})
+        })
+    } as ProtocolClient.Session)
+    Object.assign(target, { page })
+    const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+    const event = { state, target, received: 0 }
+    const url = `${origin}/image.png`
+    yield* Declare.declare(state, { _tag: "Page", page: page.id }, {
+      _tag: "Intercept",
+      patterns: [url],
+      phases: ["request"]
+    })
+    calls.length = 0
+    handlers.apply("Network.requestWillBeSent", sent(url), event)
+    handlers.apply("Fetch.requestPaused", {
+      requestId: "F1",
+      networkId: "R1",
+      frameId: "T1",
+      resourceType: "Fetch",
+      request: sent(url).request
+    }, event)
+    const obligation = [...state.obligations.values()][0]!
+    const fail = Effect.suspend(() => {
+      handlers.apply("Network.loadingFailed", {
+        requestId: "R1",
+        timestamp: 1,
+        type: "Fetch",
+        errorText: "net::ERR_ABORTED",
+        canceled: true
+      }, event)
+      return state.buffer.flush
+    })
+    const resolve = Obligations.resolve(state, obligation.id, { _tag: "Fail", error: "failed" })
+    const ended = () => facts.flatMap((fact) => fact._tag === "ObligationEnded" ? [fact.reason] : [])
+    return { state, obligation, written, calls, fail, resolve, ended }
+  })
+
+  const refusal = (description: string) =>
+    new Protocol.ProtocolError({
+      reason: new Protocol.Rejected({
+        method: "Fetch.failRequest",
+        reason: "InvalidArgument",
+        code: -32602,
+        description
+      })
+    })
+
+  const replies = [
+    { name: "accepted", reply: Effect.succeed({}), exit: "resolved" },
+    { name: "refused as not held", reply: Effect.fail(refusal("Invalid InterceptionId.")), exit: "gone" },
+    { name: "refused otherwise", reply: Effect.fail(refusal("Another refusal")), exit: "held" }
+  ] as const
+
+  for (const { exit: expected, name, reply } of replies) {
+    for (const when of ["before", "during"] as const) {
+      // Chromium holds a `keepalive` request it has reported failed, so the answer's reply decides
+      it.effect(`sends the answer once, ${name}, when the failure arrives ${when} it`, () =>
+        Effect.gen(function*() {
+          const gate = yield* Deferred.make<void>()
+          const request = yield* paused(Deferred.await(gate).pipe(Effect.andThen(reply)))
+          if (when === "before") yield* request.fail
+          const answering = yield* Effect.forkChild(Effect.exit(request.resolve))
+          yield* Deferred.await(request.written)
+          if (when === "during") yield* request.fail
+          yield* Deferred.succeed(gate, undefined)
+          const exit = yield* Fiber.join(answering)
+          assert.deepStrictEqual(request.calls.filter((method) => method === "Fetch.failRequest").length, 1)
+          if (expected === "resolved") {
+            assert.deepStrictEqual(exit, Exit.succeed(undefined))
+            assert.deepStrictEqual(request.ended(), ["resolved"])
+          } else if (expected === "gone") {
+            assert.deepStrictEqual(exit, Exit.fail(Kit.ended({ _tag: "Obligation", id: request.obligation.id })))
+            assert.deepStrictEqual(request.ended(), ["targetGone"])
+          } else {
+            assert.deepStrictEqual(exit, Exit.fail(Kit.protocolError(refusal("Another refusal"))))
+            assert.deepStrictEqual(request.ended(), [])
+            assert.isTrue(request.state.obligations.has(request.obligation.id))
+          }
+        }).pipe(Effect.scoped))
+    }
+  }
+})

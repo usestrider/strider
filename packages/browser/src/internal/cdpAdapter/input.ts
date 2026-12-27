@@ -712,6 +712,10 @@ const waitInputDelivered = (state: State, method: string, events: ReadonlyArray<
     Effect.onExit((exit) => Exit.isFailure(exit) ? Effect.sync(() => Gestures.acknowledged(events)) : Effect.void)
   )
 
+/** Whether a key is a character held with the modifiers Chromium's access keys take, with or without Shift. */
+const isAccessKey = (state: State, { key, modifiers }: Extract<Adapter.InputEvent, { readonly _tag: "Key" }>) =>
+  [...key].length === 1 && modifiers.alt && modifiers.control === state.macOS && !modifiers.meta
+
 /**
  * Input in the page's coordinates goes on the page's session; pages with child frames keep sequential
  * acknowledgments. Pointer input aimed into frames of one out-of-process session goes on that session, in its own
@@ -766,12 +770,12 @@ export const dispatchInput = Effect.fnUntraced(
     let lastWritten = false
     let terminal = false
     const write = <M extends string, P>(
-      command: Protocol.Command<M, P, void>,
+      commands: readonly [Protocol.Command<M, P, void>, ...ReadonlyArray<Protocol.Command<M, P, void>>],
       session: ProtocolClient.Session,
       last: boolean
     ) =>
       last
-        ? session.sendOrdered([command], () => {
+        ? session.sendOrdered(commands, () => {
           lastWritten = true
         }).pipe(
           Effect.catchIf(
@@ -783,7 +787,9 @@ export const dispatchInput = Effect.fnUntraced(
           ),
           protocol(session)
         )
-        : protocol(session)(Protocol.on(command, session))
+        : protocol(session)(
+          commands.length === 1 ? Protocol.on(commands[0], session) : session.sendOrdered(commands)
+        )
     const on = <M extends string, P, A>(command: Protocol.Command<M, P, A>) => Protocol.on(command, sent.target.session)
     const onPageSession = Protocol.on(page.target.session)
     const click = Gestures.singleClick(events)
@@ -947,7 +953,7 @@ export const dispatchInput = Effect.fnUntraced(
             if (event.type === "up" && event.buttons === 0) releasePress(state, page)
             const to = event.type === "down" ? sent : captured
             yield* leaveSessions(state, page, to.target, modifierBits(event.modifiers))
-            yield* write(mouseCommand(event, to), to.target.session, last)
+            yield* write([mouseCommand(event, to)], to.target.session, last)
             break
           }
           // Chromium announces the drag a held move starts after the move's reply, in no fixed order with it, but
@@ -1132,14 +1138,14 @@ export const dispatchInput = Effect.fnUntraced(
           // A wheel goes to what is under its point, a button held or not
           if (frameless) sent = yield* aim(event.x, event.y)
           yield* write(
-            Input.dispatchMouseEvent({
+            [Input.dispatchMouseEvent({
               type: "mouseWheel",
               x: event.x - sent.x,
               y: event.y - sent.y,
               deltaX: event.deltaX,
               deltaY: event.deltaY,
               modifiers: modifierBits(event.modifiers)
-            }),
+            })],
             sent.target.session,
             last
           )
@@ -1182,28 +1188,45 @@ export const dispatchInput = Effect.fnUntraced(
           const command = state.macOS && event.type === "down" && text === undefined
             ? macEditingCommand(event.key, event.modifiers)
             : undefined
+          const keyEvent = Input.dispatchKeyEvent({
+            type: event.type === "up" ? "keyUp" : text === undefined ? "rawKeyDown" : "keyDown",
+            key: event.key,
+            code: event.code,
+            modifiers: modifierBits(event.modifiers),
+            autoRepeat: event.autoRepeat,
+            // Chromium places a key on the keypad by `isKeypad`, and reads `location` only for the left and right
+            ...(keyLocation(event.code) === 3 ? { isKeypad: true } : { location: keyLocation(event.code) }),
+            ...(text === undefined ? {} : { text: Redacted.make(text), unmodifiedText: Redacted.make(text) }),
+            // No `nativeVirtualKeyCode`: without it, Chromium keeps the key in the page. With it, a key may run the
+            // browser's shortcuts, such as `Control+T`, and on macOS an unhandled `Delete` can open `chrome://help`.
+            ...(code === undefined ? {} : { windowsVirtualKeyCode: code }),
+            ...(command === undefined ? {} : { commands: [command] })
+          })
+          // Chromium matches an element's `accesskey` on the `char` a person's key press sends after its key down.
+          // `isSystemKey` keeps it from typing or firing `keypress` where no element matches. Written with the key
+          // down, so nothing comes between them
+          const accessKey = event.type === "down" && text === undefined && isAccessKey(state, event)
           yield* write(
-            Input.dispatchKeyEvent({
-              type: event.type === "up" ? "keyUp" : text === undefined ? "rawKeyDown" : "keyDown",
-              key: event.key,
-              code: event.code,
-              modifiers: modifierBits(event.modifiers),
-              autoRepeat: event.autoRepeat,
-              // Chromium places a key on the keypad by `isKeypad`, and reads `location` only for the left and right
-              ...(keyLocation(event.code) === 3 ? { isKeypad: true } : { location: keyLocation(event.code) }),
-              ...(text === undefined ? {} : { text: Redacted.make(text), unmodifiedText: Redacted.make(text) }),
-              // No `nativeVirtualKeyCode`: without it, Chromium keeps the key in the page. With it, a key may run the
-              // browser's shortcuts, such as `Control+T`, and on macOS an unhandled `Delete` can open `chrome://help`.
-              ...(code === undefined ? {} : { windowsVirtualKeyCode: code }),
-              ...(command === undefined ? {} : { commands: [command] })
-            }),
+            accessKey
+              ? [
+                keyEvent,
+                Input.dispatchKeyEvent({
+                  type: "char",
+                  modifiers: modifierBits(event.modifiers),
+                  autoRepeat: event.autoRepeat,
+                  text: Redacted.make(event.key),
+                  unmodifiedText: Redacted.make(event.key),
+                  isSystemKey: true
+                })
+              ]
+              : [keyEvent],
             page.target.session,
             last
           )
           break
         }
         case "InsertText":
-          yield* write(Input.insertText({ text: Redacted.make(event.text) }), page.target.session, last)
+          yield* write([Input.insertText({ text: Redacted.make(event.text) })], page.target.session, last)
           break
         case "Touch":
           if (frameless) {
@@ -1214,7 +1237,7 @@ export const dispatchInput = Effect.fnUntraced(
             else state.touchCapture.set(page.id, sent)
           }
           yield* write(
-            Input.dispatchTouchEvent({
+            [Input.dispatchTouchEvent({
               type: event.type === "start"
                 ? "touchStart"
                 : event.type === "move"
@@ -1224,7 +1247,7 @@ export const dispatchInput = Effect.fnUntraced(
                 : "touchCancel",
               touchPoints: event.points.map((point) => ({ x: point.x - sent.x, y: point.y - sent.y, id: point.id })),
               modifiers: modifierBits(event.modifiers)
-            }),
+            })],
             sent.target.session,
             last
           )

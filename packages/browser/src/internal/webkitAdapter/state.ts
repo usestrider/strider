@@ -644,6 +644,30 @@ export const anchorGroup = (key: string): string => (JSON.parse(key) as [string,
 /** Where a page sits, for the declarations registry. */
 export const placement = (page: PageEntry): Declarations.Placement => ({ page: page.id, context: page.context.id })
 
+/**
+ * Takes a pause WebKit answered or forgot out of the obligations, and out of its target's count, which keeps
+ * interception enabled. False where it was out already.
+ */
+export const takePause = (
+  state: State,
+  obligation: Extract<ObligationEntry, { readonly _tag: "PausedRequest" }>
+): boolean => {
+  if (!state.obligations.delete(obligation.id)) return false
+  state.pausedRequests.set(obligation.target, Math.max(0, (state.pausedRequests.get(obligation.target) ?? 1) - 1))
+  return true
+}
+
+/** Ends a pause whose request WebKit holds no longer. */
+export const endPause = (
+  state: State,
+  obligation: Extract<ObligationEntry, { readonly _tag: "PausedRequest" }>,
+  evidence: string
+): void => {
+  if (takePause(state, obligation)) {
+    state.buffer.emit({ _tag: "ObligationEnded", obligation: obligation.id, reason: "targetGone", evidence })
+  }
+}
+
 // ── Lookups: an id this connection minted that ended is Gone, any other Foreign ───────────────────────────
 
 const pageGone = (state: State, id: L1Target.NavigableId) =>
