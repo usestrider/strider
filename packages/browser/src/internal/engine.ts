@@ -46,7 +46,8 @@
  *   The document's `head` isn't searched.
  * - **`getByRole`** takes the first role token the engine knows from `role`, or else the implicit role under
  *   HTML-AAM, and computes the accessible name under accname 1.2, reading text from content in its CSS
- *   `text-transform`, as Chromium does, where text matchers and snapshots read it as written.
+ *   `text-transform`, and a block's first letter in its `::first-letter`'s, as Chromium does, where text matchers and
+ *   snapshots read it as written.
  * - **Actions** take an initial stability sample immediately, then check at each animation frame until the
  *   checks pass or the round's cap runs out. The checks (CONCEPTS.md §8) are visible, enabled, notInert,
  *   inViewport (scrolling into view once), stable across `frames` rendering updates, and receivesPointer at
@@ -3153,13 +3154,14 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
    * does any value on the element itself without alternative text. `part` asks for one part instead: the
    * alternative text alone, `undefined` without one, or the visible content before the `/`. There, a `counter()`
    * or `counters()` reads as `counterEnd` of its style, `no-open-quote` and `no-close-quote` as nothing, and any
-   * other value that isn't a string, such as an image, as an object replacement character (U+FFFC).
+   * other value that isn't a string, such as an image, as an object replacement character (U+FFFC). `literal` is the
+   * visible content with each counter left out.
    */
   const parseCssContent = (
     element: Element,
     value: string,
     pseudo: boolean,
-    part?: "alternative" | "visible"
+    part?: "alternative" | "visible" | "literal"
   ): string | undefined => {
     // The value of an `other` token is what the visible content reads it as
     type Token = { readonly kind: "string" | "attr" | "slash" | "other"; readonly value: string }
@@ -3229,7 +3231,8 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         const other = value.slice(start, i)
         const counter = /^(counters?)\(/i.exec(other)
         let read = /^no-(open|close)-quote$/i.test(other) ? "" : "\ufffc"
-        if (counter !== null) {
+        if (counter !== null && part === "literal") read = ""
+        else if (counter !== null) {
           // The style follows the counter's name, and for `counters()` the separator; left out, it is decimal
           const from = args[counter[1]!.length === "counter".length ? 1 : 2]
           read = counterEnd(from === undefined ? "decimal" : value.slice(from, i - 1).trim())
@@ -3239,12 +3242,13 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     }
     const slash = tokens.findIndex((token) => token.kind === "slash")
     if (slash === -1 && (part === "alternative" || (part === undefined && !pseudo))) return undefined
-    const parts = slash === -1 ? tokens : part === "visible" ? tokens.slice(0, slash) : tokens.slice(slash + 1)
+    const visible = part === "visible" || part === "literal"
+    const parts = slash === -1 ? tokens : visible ? tokens.slice(0, slash) : tokens.slice(slash + 1)
     let out = ""
     for (const token of parts) {
       if (token.kind === "string") out += token.value
       else if (token.kind === "attr") out += dom.getAttribute(element, token.value) ?? ""
-      else if (part === "visible" && token.kind === "other") out += token.value
+      else if (visible && token.kind === "other") out += token.value
       else return undefined
     }
     return out
@@ -3757,18 +3761,166 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     }
   }
 
+  /** Whether an element's `white-space` keeps the newlines in its text, each of which ends a line. */
+  const preservesNewlines = (style: CSSStyleDeclaration): boolean => /pre|preserve|break-spaces/.test(style.whiteSpace)
+
+  /** Whether a pseudo-element renders nothing that takes a block's first letter, which a counter doesn't. */
+  const generatedPassesFirstLetter = (element: Element, pseudo: "::before" | "::after"): boolean => {
+    const style = getComputedStyle(element, pseudo)
+    const kind = generatedKind(style)
+    if (kind === "none" || kind === "outOfFlow" || kind === "float") return true
+    if (kind !== "inline") return false
+    const text = parseCssContent(element, style.content, true, "literal") ?? ""
+    return blank(text) && !(text.includes("\n") && preservesNewlines(style))
+  }
+
+  /**
+   * Whether a node renders nothing that takes a block's first letter from what follows it, as Chromium looks for that
+   * letter: collapsible white space, floats, positioned boxes, and inline boxes that hold no more than these are
+   * passed over, while other text, hidden or not, and every other box take the letter or leave the block without one.
+   */
+  const passesFirstLetter = (node: Node): boolean => {
+    if (isText(node)) {
+      const value = dom.nodeValue(node) ?? ""
+      if (!blank(value)) return false
+      const parent = nodeParent(node)
+      return parent === null || !value.includes("\n") || !preservesNewlines(getComputedStyle(parent))
+    }
+    if (!(isElement(node)) || SKIPPED.has(dom.localName(node))) return true
+    const style = getComputedStyle(node)
+    if (style.display === "none") return true
+    if (style.display !== "contents") {
+      if (style.position === "absolute" || style.position === "fixed") return true
+      if (style.cssFloat !== "none" && style.cssFloat !== "") return true
+      if (boxKind(node, style) !== "inline" || dom.localName(node) === "wbr") return false
+    }
+    return generatedPassesFirstLetter(node, "::before") && renderedChildNodes(node).every(passesFirstLetter) &&
+      generatedPassesFirstLetter(node, "::after")
+  }
+
+  /** Whether everything before a node among its parent's children passes the first letter on to it. */
+  const firstAmongSiblings = (node: Node): boolean => {
+    for (let sibling = previousFlatSibling(node); sibling !== null; sibling = previousFlatSibling(sibling)) {
+      if (!passesFirstLetter(sibling)) return false
+    }
+    return true
+  }
+
+  /**
+   * The `::first-letter` style that the first letter of a text node, or of an element's `::before`, `::after`, or own
+   * CSS content, renders in: that of the innermost block container it is first in whose `::first-letter` has a
+   * `text-transform` other than the block's own, or `undefined` for none. Computed style can't tell a block with no
+   * `::first-letter` rule from one whose rule leaves `text-transform` as the block's, so an inner block that styles
+   * only, say, its first letter's color doesn't stop an outer block's transform, where it does in Chromium.
+   */
+  const firstLetterStyle = (
+    node: Node,
+    pseudo?: "::before" | "::after",
+    known?: CSSStyleDeclaration
+  ): CSSStyleDeclaration | undefined => {
+    let element: Element
+    // Whether the walk has yet to read the `::before` of the element it is at
+    let before = true
+    if (isElement(node)) {
+      element = node
+      if (pseudo !== undefined) {
+        const kind = generatedKind(getComputedStyle(element, pseudo))
+        if (kind !== "inline" && kind !== "block") return undefined
+      }
+      if (pseudo === "::after") {
+        if (!renderedChildNodes(element).every(passesFirstLetter)) return undefined
+      } else before = false
+    } else {
+      const parent = nodeParent(node)
+      if (parent === null || !firstAmongSiblings(node)) return undefined
+      element = parent
+    }
+    // The style of the element a text node is in, when the caller has it
+    let held = isElement(node) ? undefined : known
+    for (;;) {
+      if (before && !generatedPassesFirstLetter(element, "::before")) return undefined
+      before = true
+      const style = held ?? getComputedStyle(element)
+      held = undefined
+      const display = style.display
+      if (display !== "contents") {
+        const name = dom.localName(element)
+        // A button is the only box of those that are never read through whose text is its own to style
+        if (isSVGElement(element) || (INLINE_REPLACED.has(name) && name !== "button")) return undefined
+        if (
+          /^(block|inline-block|flow-root|table-cell|table-caption)$|list-item/.test(display) ||
+          (name === "button" && display === "inline")
+        ) {
+          const letter = getComputedStyle(element, "::first-letter")
+          if (letter.textTransform !== style.textTransform) return letter
+        } else if (display !== "inline") return undefined
+        // Nothing outside these reaches in with its `::first-letter`
+        if (
+          name === "button" || (display !== "inline" && display.startsWith("inline")) || display === "table-cell" ||
+          display === "table-caption" || style.position === "absolute" || style.position === "fixed" ||
+          (style.cssFloat !== "none" && style.cssFloat !== "")
+        ) return undefined
+        let box = flatParent(element)
+        while (box !== null && getComputedStyle(box).display === "contents") box = flatParent(box)
+        if (box === null) return undefined
+        const outer = getComputedStyle(box).display
+        // A flex or grid item, or a block inside an inline, starts no line of the block around it
+        if (/flex|grid/.test(outer) || (display !== "inline" && outer === "inline")) return undefined
+      }
+      const parent = nodeParent(element)
+      if (parent === null || !firstAmongSiblings(element)) return undefined
+      element = parent
+    }
+  }
+
+  /** The letters a `::first-letter` styles: any punctuation before and after the first character other than space. */
+  const LEADING_PUNCTUATION = /^\s*[\p{Ps}\p{Pe}\p{Pi}\p{Pf}\p{Po}]*/u
+  const TRAILING_PUNCTUATION = /^[\p{Ps}\p{Pe}\p{Pi}\p{Pf}\p{Po}]*/u
+
+  /** The grapheme segmenter a first letter is found with, made on its first use. */
+  let graphemeSegmenter: Intl.Segmenter | undefined
+
+  /**
+   * How many code units at the start of a text a `::first-letter` styles: leading white space, punctuation, one
+   * character, and the punctuation after it, or none when no character follows the space and punctuation.
+   */
+  const firstLetterLength = (text: string): number => {
+    const start = LEADING_PUNCTUATION.exec(text)![0].length
+    const rest = text.slice(start)
+    if (rest === "" || /^\s/.test(rest)) return 0
+    graphemeSegmenter ??= new Intl.Segmenter()
+    const letter = graphemeSegmenter.segment(rest)[Symbol.iterator]().next().value!.segment
+    return start + letter.length + TRAILING_PUNCTUATION.exec(rest.slice(letter.length))![0].length
+  }
+
   /**
    * Rendered text as a name from content reads it: in its computed `text-transform`, `uppercase`, `lowercase` or
    * `capitalize`, read from `style`, the style of `element`, the element or pseudo-element it renders in, with
-   * `before` giving the code unit rendered before it, for `capitalize`. Only text with a layout box is transformed:
-   * text that isn't rendered, as in a `display: none` subtree, is read as written.
+   * `before` giving the code unit rendered before it, for `capitalize`. Its first letter is read in the style
+   * `firstLetter` gives, if any. Only text with a layout box is transformed: text that isn't rendered, as in a
+   * `display: none` subtree, is read as written.
    */
-  const transformed = (text: string, element: Element, style: CSSStyleDeclaration, before: () => string): string => {
+  const transformed = (
+    text: string,
+    element: Element,
+    style: CSSStyleDeclaration,
+    before: () => string,
+    firstLetter: () => CSSStyleDeclaration | undefined
+  ): string => {
     if (text === "") return text
     const transform = caseTransform(style)
-    if (transform === undefined || !laidOut(element)) return text
-    if (transform === "capitalize") return capitalize(text, before())
-    return changeCase(text, transform === "uppercase", languageOf(element))
+    const length = firstLetterLength(text)
+    const letter = length === 0 ? undefined : firstLetter()
+    if ((transform === undefined && letter === undefined) || !laidOut(element)) return text
+    const cased = (part: string, as: ReturnType<typeof caseTransform>, previous: () => string): string => {
+      if (part === "" || as === undefined) return part
+      if (as === "capitalize") return capitalize(part, previous())
+      return changeCase(part, as === "uppercase", languageOf(element))
+    }
+    if (letter === undefined) return cased(text, transform, before)
+    // The rest is a run of its own, which continues the word the first letter starts
+    const head = text.slice(0, length)
+    return cased(head, caseTransform(letter), before) + cased(text.slice(length), transform, () => head[length - 1]!)
   }
 
   /**
@@ -3779,7 +3931,13 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     const value = dom.nodeValue(node) ?? ""
     const parent = nodeParent(node)
     if (parent === null || value === "") return value
-    return transformed(value, parent, style ?? getComputedStyle(parent), () => characterBefore(node))
+    return transformed(
+      value,
+      parent,
+      style ?? getComputedStyle(parent),
+      () => characterBefore(node),
+      () => firstLetterStyle(node, undefined, style)
+    )
   }
 
   /**
@@ -3808,7 +3966,10 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       pseudo === "::before"
         ? (readThrough(boxKind(element, getComputedStyle(element))) ? characterBefore(element) : " ")
         : (pseudo === "::after" ? lastRenderedIn(element, false) : startOfContent(element)) ?? characterBefore(element)
-    return transformed(content, element, style, before)
+    // A counter comes before any first letter, which the strings after it would hold
+    const firstLetter = (): CSSStyleDeclaration | undefined =>
+      /^counters?\(/i.test(style.content) ? undefined : firstLetterStyle(element, pseudo)
+    return transformed(content, element, style, before, firstLetter)
   }
 
   /**
