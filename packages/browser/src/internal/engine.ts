@@ -9876,7 +9876,9 @@ export function engine(
    */
   const translatedOnly = (iframe: Element, rect: DOMRect): boolean => {
     const box = iframe as HTMLElement & { currentCSSZoom?: number }
-    if (Math.abs(rect.width - box.offsetWidth) > 1 || Math.abs(rect.height - box.offsetHeight) > 1) return false
+    if (
+      Math.abs(rect.width - dom.offsetWidth(box)) > 1 || Math.abs(rect.height - dom.offsetHeight(box)) > 1
+    ) return false
     if (box.currentCSSZoom !== undefined && box.currentCSSZoom !== 1) return false
     for (let element: Element | null = iframe; element !== null; element = flatParent(element)) {
       const style = getComputedStyle(element)
@@ -9890,6 +9892,13 @@ export function engine(
     return true
   }
 
+  // How a computed transform that moves nothing reads. Compared as text, so a page that replaces `DOMMatrixReadOnly`
+  // changes nothing where the engine shares its world
+  const IDENTITY_TRANSFORMS: ReadonlySet<string> = new Set([
+    "matrix(1, 0, 0, 1, 0, 0)",
+    "matrix3d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1)"
+  ])
+
   /**
    * Whether a transform or a motion path that is drawn, on the iframe or a flat-tree ancestor, moves it from where
    * layout put it. A translation of zero moves nothing.
@@ -9900,10 +9909,10 @@ export function engine(
       // No transform is drawn on an element without a box, or on an inline one; the iframe is replaced
       if (
         style.display === "contents" ||
-        (style.display === "inline" && element !== iframe && element instanceof HTMLElement)
+        (style.display === "inline" && element !== iframe && isHTMLElement(element))
       ) continue
       if (
-        (style.transform !== "none" && !new DOMMatrixReadOnly(style.transform).isIdentity) ||
+        (style.transform !== "none" && !IDENTITY_TRANSFORMS.has(style.transform)) ||
         (style.translate !== "none" && style.translate.split(" ").some((length) => parseFloat(length) !== 0)) ||
         (style.rotate !== "none" && style.rotate !== "0deg") || (style.scale !== "none" && style.scale !== "1") ||
         (style.offsetPath !== undefined && style.offsetPath !== "none")
