@@ -475,8 +475,8 @@ Bounding-box reads use the browser's axis-aligned rect in top-level viewport CSS
 frames, rather than reconstructing layout or original corners. Native frame conversion is used where
 reliable. Stock Firefox has none, so it composes the 2D linear part of the transforms and zoom on a frame and its
 ancestors and takes the translation from the browser's own bounding rect. It refuses, with a descriptive typed
-Unsupported, only what that can't give: perspective or preserved 3D depth that takes the frame out of its plane, a
-motion path that turns it, and a composed size that the rect doesn't have. This isn't a layout solver: it reads each
+Unsupported, only what that can't give: perspective or preserved 3D depth that takes the frame out of its plane, a motion
+path with an automatic angle over a shape other than `path()`, and a composed size that the rect doesn't have. This isn't a layout solver: it reads each
 element's computed transforms, never positions or sizes it would have to lay out, and checks the result against
 the rect. Target camera clipping and motion paths retain the browser rect. Stock defaults remain unchanged, without
 a launch-profile prerequisite. Rejected: refusing every turned frame, layout solvers, handwritten CSS grouping and
@@ -486,7 +486,7 @@ unrelated contexts.
 **A frame's place is a map, not a point.** Input, captures, and the visible part of a frame go through the frame's
 plane, read with the same geometry as a bounding box, so a click lands in a scaled, turned, or zoomed frame. A frame
 that is only moved costs no geometry read. Firefox takes a point sent to a frame's context as if no frame of the
-same site above it were transformed, since a site shares a process whatever the origin: input then goes to the
+same site above it were transformed, or moved by a CSS transform or motion path, since a site shares a process whatever the origin: input then goes to the
 outermost frame of that process, at the point mapped into it. Rejected: summing each frame's content-box origin,
 which aims a transformed frame's input elsewhere.
 

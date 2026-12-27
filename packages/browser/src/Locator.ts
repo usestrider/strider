@@ -895,7 +895,8 @@ export interface ReadonlyLocator
    * motion paths, and camera clipping follow `getBoundingClientRect`, rather than an original-corner hull.
    * Missing and multiple matches fail with `NoMatch` and `StrictViolation`. Chromium and WebKit use native
    * frame point conversion. Firefox composes the 2D transforms and CSS zoom on a frame and its ancestors;
-   * perspective or preserved 3D depth that takes a frame out of its plane, and motion paths that turn it, fail with
+   * perspective or preserved 3D depth that takes a frame out of its plane, and motion paths with an automatic angle over a shape
+   * other than `path()`, fail with
    * descriptive typed `Unsupported`. Browser defaults stay unchanged; no launch profile or preference is required.
    *
    * **Example** (Reading an element's position)

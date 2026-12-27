@@ -233,11 +233,11 @@ const releaseObject = (state: State, target: TargetEntry, objectId: Runtime.Remo
 
 /**
  * Watches a document for the trusted `dragstart` a held move fires, and its source, the event's first target before
- * an open shadow tree retargets it. `window` alone sees only the host of a closed shadow tree, so `watch(node, pressId)`
- * also attaches the same capture listeners to every closed `ShadowRoot` enclosing the press point (behind any capture
- * listener the page added there first) and a bubble-phase `dragstart` listener on each watched host (`r.host`, behind
- * any pre-existing listener on the host). That host bubble listener sets `w.bubbled` only when `w.source` is still
- * `e.currentTarget`, confirming the host before any `document`/ancestor bubble listener — or the host's own
+ * an open shadow tree retargets it. `window` alone sees only the host of a closed shadow tree, so `watch(node,
+ * pressId)` also attaches the same capture listeners to every closed `ShadowRoot` enclosing the press point (behind any
+ * capture listener the page added there first) and a bubble-phase `dragstart` listener on each watched host (`r.host`,
+ * behind any pre-existing listener on the host). That host bubble listener sets `w.bubbled` only when `w.source` is
+ * still `e.currentTarget`, confirming the host before any `document`/ancestor bubble listener — or the host's own
  * `stopPropagation()` — can stop propagation, while staying `false` if capture on the host or a pre-existing capture
  * listener on the closed root stops `dragstart` before reaching the host's bubble listener, or if a pre-existing
  * listener on the host calls `stopImmediatePropagation()`. On a new document generation (such as `document.open()`),
@@ -471,13 +471,14 @@ const dragStarted = Effect.fnUntraced(function*(
 })
 
 /**
- * The session pointer input aimed into a frame goes on, and the origin of that session's viewport in the page's.
- * Chromium picks the target of input sent on the page's session from hit-test data that includes an out-of-process
- * frame only once the frame has been drawn; until then, input aimed into it reaches the parent's iframe element.
- * Input sent on the out-of-process frame's own session is hit-tested from that frame, and goes to it while the data
- * doesn't include it yet. So input whose points all land in frames of one out-of-process session goes on that
- * session, in the coordinates of its outermost frame; any other goes on the page's. Nothing hit-tests the parent
- * documents for the frame's own session: the caller checks that the element receives the pointer there first.
+ * The session pointer input aimed into a frame goes on, and the origin of that session's viewport in the page's, or,
+ * for a frame that isn't only moved, the map into it. Chromium picks the target of input sent on the page's session
+ * from hit-test data that includes an out-of-process frame only once the frame has been drawn; until then, input aimed
+ * into it reaches the parent's iframe element. Input sent on the out-of-process frame's own session is hit-tested from
+ * that frame, and goes to it while the data doesn't include it yet. So input whose points all land in frames of one
+ * out-of-process session goes on that session, in the coordinates of its outermost frame; any other goes on the page's.
+ * Nothing hit-tests the parent documents for the frame's own session: the caller checks that the element receives the
+ * pointer there first.
  */
 const pointerSession = Effect.fnUntraced(function*(
   page: PageEntry,
@@ -512,7 +513,8 @@ interface Aimed extends PointerTarget {
  * element of a frame another session owns (`DOM.describeNode`), input goes on that session, from the element's
  * content box (`DOM.getBoxModel`). A session that owns no out-of-process frame of the page is read no further, so a
  * page without one costs no call, a point outside its out-of-process frames one call in an operation, and a point
- * inside three more for each level, and the plane's where the frame is scaled, turned, or zoomed. A point that hits nothing ends the search where it is.
+ * inside three more for each level, and the plane's where the frame is scaled, turned, or zoomed. A point that hits
+ * nothing ends the search where it is.
  */
 const framelessSession = Effect.fnUntraced(function*(state: State, page: PageEntry, x: number, y: number) {
   let sent: Aimed = { target: page.target, x: 0, y: 0 }

@@ -122,8 +122,8 @@ interface ErrorMatcher {
   site, so this looks further than it needs to for one of the same site and another origin): it reads that context's frame boxes once in an operation, in a sandbox, sends a point outside them on the
   context, and hit-tests a point inside one with one `script.callFunction` a level, through open shadow roots, sending
   to the frame's context. Firefox divides this by site, so a frame's plane is read only where the frame, or one it
-  holds, is cross-site, and input into a same-site frame below a transformed one goes to its process's outermost
-  context; BiDi refuses a point outside that context's viewport, so a move outside the frame while a
+  holds, is cross-site, and input into a same-site frame below one that is transformed, or moved by a transform or motion path, goes to its
+  process's outermost context; BiDi refuses a point outside that context's viewport, so a move outside the frame while a
   button is held there is left out, and the release is sent at the pointer's last point in the frame. Neither
   browser tells a document the pointer crossed into another process's: Chromium hands `Input.dispatchMouseEvent` to
   the widget under its point, around the input router that sends a real pointer's leave, and Firefox delivers a move
@@ -390,7 +390,7 @@ coordinates, normalizing CSS zoom, device-pixel-snapped borders, and scroll, and
 Only the remaining frame boundaries are mapped. BiDi composes the 2D linear part of each flat-tree ancestor's
 transforms and zoom, with closed roots serialized natively, and takes the translation from the bounding rect, checking
 the composed size against it. Perspective or preserved 3D depth that takes a frame out of its plane, and motion paths
-that turn it, are typed Unsupported on stock Firefox. It does not solve layout positions, recover hidden corners, or
+with an automatic angle over a shape other than `path()`, are typed Unsupported on stock Firefox. It does not solve layout positions, recover hidden corners, or
 reproduce CSS grouping rules.
 Top-level target rects retain the browser's own camera clipping and motion-path behavior. No preferences are
 changed or required. Geometry scripts run only for this read and where input or a capture passes through a frame that

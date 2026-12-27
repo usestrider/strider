@@ -1,7 +1,7 @@
 /**
  * Captures: a page's options mapped onto the contract's. A screenshot's area is the
  * viewport, the full page, a clip in the document's CSS pixels, or an element's box, which the engine measures in
- * its frame and each iframe's origin carries into the page's document. A PDF's paper and margins are inches.
+ * its frame and each iframe's place carries into the page's document. A PDF's paper and margins are inches.
  * What a backend can't do fails with `Unsupported`, from the adapter.
  */
 import * as Effect from "effect/Effect"
@@ -74,10 +74,11 @@ export const captureChecks = (checks: Page.ScreenshotChecks | undefined): Engine
 }
 
 /**
- * An element's box in the page's document, in CSS pixels: its box in its frame's viewport, each iframe's origin
- * added, and the page's scroll offset. With checks, the engine checks the element at each animation frame until
+ * An element's box in the page's document, in CSS pixels: its box in its frame's viewport, mapped through each
+ * iframe's place, and the page's scroll offset. The box of a turned one is the upright box that holds it. With checks, the engine checks the element at each animation frame until
  * they pass, within the capture's deadline, and the box is the one the passing check read; nothing is scrolled.
- * Without, the box is read once, now.
+ * Without, the element is measured once, now; an iframe that moves while its place is read is read again, and one
+ * the backend can't map fails the capture.
  */
 const elementBox = (
   runtime: Runtime.Runtime,
