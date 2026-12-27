@@ -5317,7 +5317,10 @@ i::before {
 <h1 data-t>one<i style="display:inline-block"><b aria-hidden=true>x</b></i>two</h1>
 <h1 data-t>one<wbr inert>two</h1>
 <h1 data-t>one<wbr role=none>two</h1>
-<h1 data-t>one<svg inert><path d="M0 0h5v5z"/></svg>two</h1>`
+<h1 data-t>one<svg inert><path d="M0 0h5v5z"/></svg>two</h1>
+<button data-t><span>Cart</span><span style="display:inline-block"><svg aria-hidden=true width=10 height=10><path d="M0 0h5v5z"/></svg></span><span>3</span></button>
+<button data-t>Cart<span style="display:inline-block"><svg aria-hidden=true width=10 height=10><path d="M0 0h5v5z"/></svg></span><span style="display:inline-block"><svg aria-hidden=true width=10 height=10><path d="M0 0h5v5z"/></svg></span>3</button>
+<button data-t><span aria-labelledby=price>$</span>10<span id=price aria-hidden=true style="display:inline-block">USD</span>.00</button>`
             )
             assert.deepStrictEqual(namesOf(yield* send(marked)), [
               "onetwo",
@@ -5355,7 +5358,10 @@ i::before {
               "one two",
               "one two",
               "one two",
-              "one two"
+              "one two",
+              "Cart 3",
+              "Cart 3",
+              "USD 10.00"
             ])
           }), timeout)
 
@@ -5513,6 +5519,7 @@ i::before {
 <h1 data-t>one<strong><math><mi>x</mi></math></strong>two</h1>
 <label for=q1>one<b><img alt=two src="data:,"></b>three</label><input data-t id=q1>
 <label for=q2>one<span><img alt=two src="data:,"></span>three</label><input data-t id=q2>
+<h1 data-t><span class=host data-s="Cart<slot></slot>3"><span hidden>New</span></span></h1>
 <script>
 for (const e of document.querySelectorAll(".host")) e.attachShadow({ mode: "open" }).innerHTML = e.dataset.s
 </script>`
@@ -5528,7 +5535,8 @@ for (const e of document.querySelectorAll(".host")) e.attachShadow({ mode: "open
               "onetwothree",
               "onetwo",
               "onetwothree",
-              "one two three"
+              "one two three",
+              "Cart 3"
             ])
           }), timeout)
 
