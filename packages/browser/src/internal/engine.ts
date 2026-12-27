@@ -3877,16 +3877,13 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   }
 
   /**
-   * Whether a pseudo-element makes no box in the flow: it has no content, is floated or positioned, or is
-   * `display: contents` with only white space that `white-space` collapses.
+   * Whether a pseudo-element makes no box in the flow: it has no content, or is floated or positioned. A
+   * `display: contents` one with any content, `""` included, counts as a box, as Chromium counts it.
    */
   const generatedMakesNoBox = (element: Element, pseudo: "::before" | "::after"): boolean => {
     const style = getComputedStyle(element, pseudo)
     const kind = generatedKind(style)
-    if (kind === "none" || kind === "outOfFlow" || kind === "float") return true
-    if (style.display !== "contents") return false
-    const text = parseCssContent(element, style.content, true, "literal") ?? ""
-    return blank(text) && (text === "" || !preservesNewlines(style))
+    return kind === "none" || kind === "outOfFlow" || kind === "float"
   }
 
   /**
@@ -3951,10 +3948,11 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
    * Whether the `::first-letter` WebKit computes for a block can be an outer block's. WebKit gives a block with no
    * such rule the one of a block around it wherever the block comes first in its parent, without asking whether
    * that parent comes first in turn, and computed style doesn't say whose it is. It can be an outer one's when a
-   * block around has a `::first-letter` with the same `text-transform`, other than that block's own, unless text or
-   * an in-flow block comes before the block among its siblings. This misses a block with its own rule of the same
-   * transform as an outer one, with nothing before it to tell them apart, whose letter is then read only if the
-   * outer one reaches it.
+   * block around has a `::first-letter` with the same `text-transform`, other than that block's own. WebKit stops
+   * giving a block the outer one where text comes before it among its siblings, or an element whose computed
+   * `display` can have a first letter, floated and positioned ones included. This misses a block with its own rule
+   * of the same transform as an outer one, with no such sibling to tell them apart, whose letter is then read only
+   * if the outer one reaches it.
    */
   const canBeOuterFirstLetter = (block: Element, transform: string): boolean => {
     // Asked first: the walk over the siblings grows with their number, and each block of a row would make it
@@ -3963,12 +3961,9 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       if (isText(sibling)) {
         if (!blank(dom.nodeValue(sibling) ?? "")) return false
       } else if (isElement(sibling)) {
-        const style = getComputedStyle(sibling)
-        if (
-          style.position !== "absolute" && style.position !== "fixed" &&
-          (style.cssFloat === "none" || style.cssFloat === "") &&
-          elementFirstLetterBox(sibling, style.display) === "block"
-        ) return false
+        // The computed `display`, for a button too
+        const display = getComputedStyle(sibling).display
+        if (/^(block|list-item|flow-root|inline-block|table-cell|table-caption)$/.test(display)) return false
       }
     }
     return true
