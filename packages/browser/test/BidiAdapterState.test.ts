@@ -17059,6 +17059,31 @@ describe("a route's answer to a request Firefox no longer holds", () => {
       }).pipe(Effect.scoped))
   }
 
+  for (const accepted of [false, true]) {
+    it.effect(`ends the pause once when the failure arrives while an answer is ${accepted ? "accepted" : "refused"}`, () =>
+      Effect.gen(function*() {
+        const request = yield* blocked(answers[1]!, {})
+        const written = yield* Deferred.make<void>()
+        const reply = yield* Deferred.make<object, Protocol.ProtocolError>()
+        const send = request.state.send
+        Object.assign(request.state, {
+          send: (command: Protocol.Command<string, unknown, unknown>) =>
+            command.method === "network.provideResponse"
+              ? Deferred.succeed(written, undefined).pipe(Effect.andThen(Deferred.await(reply)))
+              : send(command)
+        })
+        const answering = yield* Effect.forkChild(request.answer)
+        yield* Deferred.await(written)
+        yield* request.fail
+        yield* accepted ? Deferred.succeed(reply, {}) : Deferred.fail(reply, refusal("unknown error")())
+        yield* Fiber.join(answering)
+        assert.deepStrictEqual(request.logged, [])
+        assert.deepStrictEqual(request.commands(), [])
+        const ended = request.facts.filter((fact) => fact._tag === "ObligationEnded")
+        assert.deepStrictEqual(ended.map((fact) => fact.reason), [accepted ? "resolved" : "targetGone"])
+      }).pipe(Effect.scoped))
+  }
+
   it.effect("logs another refusal of a request still held once, then continues it", () =>
     Effect.gen(function*() {
       const request = yield* blocked(answers[1]!, { "network.provideResponse": refusal("unknown error") })

@@ -21332,3 +21332,93 @@ describe("CDP declarations on a page or context that has gone", () => {
       }).pipe(Effect.scoped))
   }
 })
+
+describe("a paused request Chromium reports failed", () => {
+  const paused = Effect.fnUntraced(function*(reply: Effect.Effect<object, Protocol.ProtocolError>) {
+    const written = yield* Deferred.make<void>()
+    const calls: Array<string> = []
+    const { state, page, target, facts } = yield* withPage({
+      ...session,
+      send: (command: Protocol.Command<string, unknown, unknown>) =>
+        Effect.suspend(() => {
+          calls.push(command.method)
+          return command.method === "Fetch.failRequest"
+            ? Deferred.succeed(written, undefined).pipe(Effect.andThen(reply))
+            : Effect.succeed({})
+        })
+    } as ProtocolClient.Session)
+    Object.assign(target, { page })
+    const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+    const event = { state, target, received: 0 }
+    const url = `${origin}/image.png`
+    handlers.apply("Network.requestWillBeSent", sent(url), event)
+    handlers.apply("Fetch.requestPaused", {
+      requestId: "F1",
+      networkId: "R1",
+      frameId: "T1",
+      resourceType: "Fetch",
+      request: sent(url).request
+    }, event)
+    const obligation = [...state.obligations.values()][0]!
+    const fail = Effect.suspend(() => {
+      handlers.apply("Network.loadingFailed", {
+        requestId: "R1",
+        timestamp: 1,
+        type: "Fetch",
+        errorText: "net::ERR_ABORTED",
+        canceled: true
+      }, event)
+      return state.buffer.flush
+    })
+    const resolve = Obligations.resolve(state, obligation.id, { _tag: "Fail", error: "failed" })
+    const ended = () =>
+      facts.flatMap((fact) => fact._tag === "ObligationEnded" ? [fact.reason] : [])
+    return { state, obligation, written, calls, fail, resolve, ended }
+  })
+
+  const refusal = (description: string) =>
+    new Protocol.ProtocolError({
+      reason: new Protocol.Rejected({
+        method: "Fetch.failRequest",
+        reason: "InvalidArgument",
+        code: -32602,
+        description
+      })
+    })
+
+  it.effect("sends nothing for a failure that arrives before the answer", () =>
+    Effect.gen(function*() {
+      const request = yield* paused(Effect.succeed({}))
+      yield* request.fail
+      const error = yield* Effect.flip(request.resolve)
+      assert.deepStrictEqual(error, Kit.ended({ _tag: "Obligation", id: request.obligation.id }))
+      assert.notInclude(request.calls, "Fetch.failRequest")
+      assert.deepStrictEqual(request.ended(), ["targetGone"])
+    }).pipe(Effect.scoped))
+
+  for (const accepted of [false, true]) {
+    it.effect(`ends the pause once when the failure arrives while an answer is ${accepted ? "accepted" : "refused"}`, () =>
+      Effect.gen(function*() {
+        const reply = yield* Deferred.make<object, Protocol.ProtocolError>()
+        const request = yield* paused(Deferred.await(reply))
+        const answering = yield* Effect.forkChild(Effect.exit(request.resolve))
+        yield* Deferred.await(request.written)
+        yield* request.fail
+        yield* accepted ? Deferred.succeed(reply, {}) : Deferred.fail(reply, refusal("Another refusal"))
+        const exit = yield* Fiber.join(answering)
+        assert.deepStrictEqual(
+          exit,
+          accepted ? Exit.void : Exit.fail(Kit.ended({ _tag: "Obligation", id: request.obligation.id }))
+        )
+        assert.deepStrictEqual(request.ended(), [accepted ? "resolved" : "targetGone"])
+      }).pipe(Effect.scoped))
+  }
+
+  it.effect("takes Invalid InterceptionId as the pause having ended", () =>
+    Effect.gen(function*() {
+      const request = yield* paused(Effect.fail(refusal("Invalid InterceptionId.")))
+      const error = yield* Effect.flip(request.resolve)
+      assert.deepStrictEqual(error, Kit.ended({ _tag: "Obligation", id: request.obligation.id }))
+      assert.deepStrictEqual(request.ended(), ["targetGone"])
+    }).pipe(Effect.scoped))
+})

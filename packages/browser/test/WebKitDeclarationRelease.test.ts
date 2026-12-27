@@ -22,6 +22,8 @@ import * as Ownership from "../src/internal/ownership.ts"
 import * as ProtocolClient from "../src/internal/protocolClient.ts"
 import * as Readable from "../src/internal/readable.ts"
 import * as Declare from "../src/internal/webkitAdapter/declare.ts"
+import * as Network from "../src/internal/webkitAdapter/network.ts"
+import * as Obligations from "../src/internal/webkitAdapter/obligations.ts"
 import type * as State from "../src/internal/webkitAdapter/state.ts"
 import type * as MonotonicInstant from "../src/MonotonicInstant.ts"
 import * as Protocol from "../src/protocol/Protocol.ts"
@@ -563,5 +565,103 @@ describe("WebKit declaration releases", () => {
         )
         assert.strictEqual(logged.length, ended ? 0 : 1)
       }))
+  }
+})
+
+describe("a paused request WebKit reports failed", () => {
+  const paused = Effect.fnUntraced(function*(reply: Effect.Effect<object, Protocol.ProtocolError>) {
+    const written = yield* Deferred.make<void>()
+    const webkit = inspector()
+    const world = make((method) => webkit.send(method))
+    const facts: Array<Adapter.Fact> = []
+    Object.assign(world.state, {
+      cleanupScope: yield* Effect.scope,
+      requests: new Map(),
+      buffer: {
+        waitFor,
+        emit: (fact: Adapter.Fact) => void facts.push(fact),
+        run: (step: () => void) => Effect.sync(step)
+      }
+    })
+    const target = [...world.state.pages.values()][0]!.target!
+    const session = target.session
+    Object.assign(session, {
+      send: (command: Protocol.Command<string, unknown, unknown>) =>
+        command.method === "Network.interceptRequestWithError"
+          ? Effect.sync(() => void world.sent.push(command.method)).pipe(
+            Effect.andThen(Deferred.succeed(written, undefined)),
+            Effect.andThen(reply)
+          )
+          : Effect.suspend(() => {
+            world.sent.push(command.method)
+            return webkit.send(command.method, command.params)
+          })
+    })
+    const scope = yield* Scope.make()
+    yield* Declare.declare(world.state, world.scope, route).pipe(Scope.provide(scope))
+    const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+    const event = { state: world.state, session, target, received: 0 }
+    handlers.apply("Network.requestIntercepted", {
+      requestId: "R1",
+      request: { url: "https://example.test/a", method: "GET", headers: {} }
+    }, event)
+    const [obligation] = [...world.state.obligations.values()]
+    const fail = Effect.sync(() =>
+      handlers.apply("Network.loadingFailed", {
+        requestId: "R1",
+        timestamp: 1,
+        errorText: "cancelled",
+        canceled: true
+      }, event)
+    )
+    const resolve = Obligations.resolve(world.state, obligation!.id, { _tag: "Fail", error: "failed" })
+    const ended = () => facts.flatMap((fact) => fact._tag === "ObligationEnded" ? [fact.reason] : [])
+    return {
+      id: obligation!.id,
+      written,
+      fail,
+      resolve,
+      ended,
+      sent: world.sent,
+      disabled: webkit.disabled,
+      remove: Scope.close(scope, Exit.void)
+    }
+  })
+
+  it.effect("sends nothing for a failure that arrives before the answer, and disables interception after", () =>
+    Effect.gen(function*() {
+      const request = yield* paused(Effect.succeed({}))
+      yield* request.fail
+      const error = yield* Effect.flip(request.resolve)
+      assert.deepStrictEqual(error, Kit.ended({ _tag: "Obligation", id: request.id }))
+      assert.notInclude(request.sent, "Network.interceptRequestWithError")
+      assert.deepStrictEqual(request.ended(), ["targetGone"])
+      yield* request.remove
+      assert.strictEqual(request.disabled.times, 1)
+    }).pipe(Effect.scoped))
+
+  for (const accepted of [false, true]) {
+    it.effect(`ends the pause once when the failure arrives while an answer is ${accepted ? "accepted" : "refused"}`, () =>
+      Effect.gen(function*() {
+        const reply = yield* Deferred.make<object, Protocol.ProtocolError>()
+        const request = yield* paused(Deferred.await(reply))
+        const answering = yield* Effect.forkChild(Effect.exit(request.resolve))
+        yield* Deferred.await(request.written)
+        yield* request.fail
+        yield* accepted
+          ? Deferred.succeed(reply, {})
+          : Deferred.fail(
+            reply,
+            new Protocol.ProtocolError({ reason: new Protocol.Unsupported({ method: "Network.refused" }) })
+          )
+        const exit = yield* Fiber.join(answering)
+        assert.deepStrictEqual(
+          exit,
+          accepted ? Exit.void : Exit.fail(Kit.ended({ _tag: "Obligation", id: request.id }))
+        )
+        assert.deepStrictEqual(request.ended(), [accepted ? "resolved" : "targetGone"])
+        yield* request.remove
+        assert.strictEqual(request.disabled.times, 1)
+      }).pipe(Effect.scoped))
   }
 })
