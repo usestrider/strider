@@ -5787,7 +5787,9 @@ legend("edited", "aB <span contenteditable>secret</span>")
               option("Nut")
             ])
             assert.deepStrictEqual(
-              select!.children.slice(0, 3).map((node) => node.name),
+              select!.children.slice(0, 3).map((node) =>
+                node.name
+              ),
               [
                 { _tag: "Accessible", value: "Fruit", fieldContent: true },
                 // An `aria-label` is the author's, not the field's
@@ -5795,11 +5797,16 @@ legend("edited", "aB <span contenteditable>secret</span>")
                 { _tag: "Accessible", value: "Pre", fieldContent: true }
               ]
             )
-            assert.deepStrictEqual(outside!.children.map((node) => node.name), [
-              { _tag: "Accessible", value: "Alone" },
-              { _tag: "Accessible", value: "lEg" },
-              { _tag: "Accessible", value: "aB secret", fieldContent: true }
-            ])
+            assert.deepStrictEqual(
+              outside!.children.map((node) =>
+                node.name
+              ),
+              [
+                { _tag: "Accessible", value: "Alone" },
+                { _tag: "Accessible", value: "lEg" },
+                { _tag: "Accessible", value: "aB secret", fieldContent: true }
+              ]
+            )
           }), timeout)
 
         it.effect("a snapshot repeats no option's text, and marks a field's option names", () =>
