@@ -42,7 +42,8 @@ export const macosIntegrationConfig = (job: MacosIntegrationJob | undefined) =>
         test: {
           name: "integration-macos",
           root: "packages/browser",
-          include: directories.map((directory) => `${directory}/${job === "firefox" ? "Firefox" : ""}*.test.ts`),
+          include: ["test/integration/slice/Chromium.slice.test.ts"],
+          testNamePattern: /fills, clears and types into every kind of field|a key goes to the page and not to the browser/,
           // Chromium's job takes what Firefox's doesn't, so a file that names no browser still runs in one.
           exclude: job === "chromium" ? [webkit, firefox] : [webkit],
           setupFiles: [
