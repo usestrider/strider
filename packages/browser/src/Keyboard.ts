@@ -195,8 +195,9 @@ export interface HeldKey {
  * **Gotchas**
  *
  * On Chromium, a key goes to the page only and runs none of the browser's shortcuts: `F5` doesn't reload,
- * `Alt+ArrowLeft` doesn't go back, and `Escape` doesn't leave fullscreen. Use `page.reload` and `page.back`, and
- * `document.exitFullscreen()` in the page. Firefox and WebKit do leave fullscreen on `Escape`.
+ * `Alt+ArrowLeft` doesn't go back, and `Escape` doesn't leave fullscreen or release pointer lock. Use `page.reload`
+ * and `page.back`, and `document.exitFullscreen()` or `document.exitPointerLock()` in the page. Firefox and WebKit do
+ * leave fullscreen on `Escape`.
  *
  * @stability unstable
  * @category models
