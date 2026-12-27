@@ -5691,6 +5691,10 @@ for (const option of document.querySelectorAll("[data-s]")) {
 <optgroup data-t id="icon" data-legend="&#10;  <img alt=Fruit>&#10;" title="Produce"><option>Apple</option></optgroup>
 </select>
 <button data-t aria-labelledby="ref icon end"></button>
+<select multiple>
+<optgroup data-t label="&#x202f;" title="tIt"><option>o</option></optgroup>
+<optgroup data-t label="&#x3000;" title="tIt"><option>o</option></optgroup>
+</select>
 <button data-t id="holds">x</button>
 <script>
 // Built here, since a parser may drop these elements
@@ -5760,6 +5764,10 @@ document.querySelector("#holds").append(held, "y")
               // A legend with whitespace around an image supplies text before the finished name is flattened
               "",
               "rEf rEf",
+              // A narrow non-breaking space is the group's label, trimmed from the finished name, and an ideographic
+              // space isn't one
+              "",
+              "tIt",
               // A group inside another element's content
               "x gRp y"
             ])
