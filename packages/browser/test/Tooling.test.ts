@@ -96,6 +96,17 @@ describe("LaunchProfile", () => {
     assert.notInclude(disables(LaunchProfile.stock), "AvoidCorsURLLoaderRestartOnRedirect")
   })
 
+  it("turns off Chromium's frame source check in event timing only in the automation profiles", () => {
+    const disables = (profile: LaunchProfile.LaunchProfile) =>
+      profile.args.filter((arg) => arg.startsWith("--disable-features=")).flatMap((arg) =>
+        arg.slice("--disable-features=".length).split(",")
+      )
+    const feature = "EventTimingIgnorePresentationTimeFromUnexpectedFrameSource"
+    assert.include(disables(LaunchProfile.automation), feature)
+    assert.include(disables(LaunchProfile.concurrent), feature)
+    assert.notInclude(disables(LaunchProfile.stock), feature)
+  })
+
   it("turns off Chromium's HTTPS upgrade of http: navigations only in the automation profiles", () => {
     const disables = (profile: LaunchProfile.LaunchProfile) =>
       profile.args.filter((arg) => arg.startsWith("--disable-features=")).flatMap((arg) =>

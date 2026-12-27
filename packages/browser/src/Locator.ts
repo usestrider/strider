@@ -2148,8 +2148,9 @@ export interface Locator extends ReadonlyLocator {
    * - A text input, a textarea, or a `contenteditable` element is focused and its contents selected from an
    *   isolated world of Strider's, then the value is inserted as text, as an input method would: with no key
    *   events, a cancelable `beforeinput` and then `input`. An empty value is the exception: the selected contents
-   *   are deleted by pressing Delete, and failures are as `clear` describes. An editor that cancels the
-   *   `beforeinput` and writes the text itself is filled. On Firefox, the `beforeinput` for inserted text, though not
+   *   are deleted by pressing Delete, and failures, as when the page closes, are as `clear` describes. A page that
+   *   cancels the `beforeinput` of inserted text has been given it, whether or not it writes any itself, so the fill
+   *   succeeds, even when the page then closes. On Firefox, the `beforeinput` for inserted text, though not
    *   an empty value's deletion, is dispatched by Strider, untrusted (`isTrusted` is `false`), since Firefox's
    *   editing command fires none; see `Keyboard.insertText`.
    * - An input holds no line break, so `"\n"` leaves it empty. On Chromium the input's `beforeinput` then carries
@@ -2186,13 +2187,6 @@ export interface Locator extends ReadonlyLocator {
    *   first blank document, or one `document.open()` rewrote, as `Page.setContent` does. Where that handler also leaves
    *   the element unable to take text, or moves the focus to something that takes no text, to write the text itself
    *   later, the fill fails.
-   * - On stock WebKit, for a guarded fill (a non-input, non-textarea element in a `designMode` document) in an
-   *   unbootstrapped initial document (such as an initial `window.open()` popup before navigation) that already has
-   *   undo history, if earlier capture listeners hide both `beforeinput` and `input` via a saved or
-   *   non-configurable (or non-function/accessor) `Event.prototype.stopImmediatePropagation` and the page closes
-   *   during the fill, Strider cannot confirm that the browser rather than a canceled handler wrote the text and
-   *   fails the fill with `TargetGone` and the page's close reason rather than misreporting a canceled fill as
-   *   success.
    * - An input whose value isn't typed (`date`, `time`, `color`, `range`, and their kin) has it set from that
    *   world, with `input` then `change` dispatched. Equivalent browser serialization is accepted, such as
    *   lowercase color hex or omitted zero seconds. A malformed value, or a range value changed by clamping

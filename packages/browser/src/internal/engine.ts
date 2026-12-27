@@ -873,8 +873,8 @@ export const Response = Schema.Union([
   /** A `style` adopted, or an `unstyle` removed. */
   Schema.TaggedStruct("Styled", {}),
   /**
-   * An `insert`'s outcome: `declined` when an armed fill guard or the page's cancelled `beforeinput` stopped it,
-   * and otherwise whether the editing command inserted the text.
+   * An `insert`'s outcome: `declined` when an armed fill guard stopped it, and otherwise whether the text reached the
+   * page, which may have canceled its `beforeinput`: `false` when the editing command inserted nothing.
    */
   Schema.TaggedStruct("Inserted", { inserted: Schema.Boolean, declined: Schema.Boolean }),
   Schema.TaggedStruct("Insertion", { nothing: Schema.Boolean }),
@@ -1441,43 +1441,12 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     return undefined
   })()
   const getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor
-  const defineProperty = Object.defineProperty
   const eventDefaultPrevented = keptWindow?.defaultPrevented ??
     getOwnPropertyDescriptor(Event.prototype, "defaultPrevented")?.get
   const defaultPrevented = (event: Event): boolean =>
     eventDefaultPrevented === undefined ? event.defaultPrevented : call(eventDefaultPrevented, event, []) === true
   const eventType = getOwnPropertyDescriptor(Event.prototype, "type")?.get as (() => string) | undefined
   const readEventType = (event: Event): string => eventType === undefined ? event.type : call(eventType, event, [])
-  const withStopImmediateObservation = <A>(
-    onEvent: (event: Event, type: "beforeinput" | "input") => void,
-    run: () => A
-  ): A => {
-    const proto = Event.prototype
-    const descriptor = getOwnPropertyDescriptor(proto, "stopImmediatePropagation")
-    const original = descriptor?.value
-    if (descriptor?.configurable !== true || typeof original !== "function") return run()
-    const wrapped = function stopImmediatePropagation(this: unknown, ...args: Array<unknown>) {
-      try {
-        if (this instanceof Event && this.isTrusted) {
-          const type = readEventType(this)
-          if (type === "beforeinput" || type === "input") onEvent(this, type)
-        }
-      } catch {}
-      return call(original, this, args)
-    }
-    defineProperty(proto, "stopImmediatePropagation", {
-      ...descriptor,
-      value: wrapped
-    })
-    try {
-      return run()
-    } finally {
-      const current = getOwnPropertyDescriptor(proto, "stopImmediatePropagation")
-      if (current?.value === wrapped && current.configurable) {
-        defineProperty(proto, "stopImmediatePropagation", descriptor)
-      }
-    }
-  }
   /** Whether the page has begun to close. A frame removed from its page has no top window, and says nothing of it. */
   const pageClosing = (): boolean => {
     const page = window.top
@@ -6542,7 +6511,6 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     check: () => string | null
     noteBefore: (event: Event) => void
     noteInput: (event: Event) => void
-    canceled: (undoBefore: boolean) => boolean
   } | null = null
   type FillReport = Extract<Response, { _tag: "FillGuard" }>
   let fillWatch: ((report: FillReport) => void) | null = null
@@ -6608,12 +6576,10 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       accepted: false,
       inserting: false,
       taken: false,
-      // Resets per-command event tracking right before an in-page editing command runs
+      // Right before an in-page editing command runs, from when the selection may move inside the target
       begin: () => {
         current.accepted = true
         current.inserting = true
-        beforeInputs.length = 0
-        current.taken = false
       },
       // At an insertion the engine makes itself: an ancestor's focus must still be on the guarded frame, as the
       // trusted events a native insertion sends would show it
@@ -6627,15 +6593,6 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       },
       noteInput: (event: Event) => {
         if (!beforeCanceled()) took(event)
-      },
-      // Whether the editing command's insertion was stopped, once the command has returned
-      canceled: (undoBefore: boolean): boolean => {
-        if (beforeInputs.length > 0) return beforeCanceled()
-        if (current.taken) return false
-        // An earlier listener stopped `beforeinput` before it got here. WebKit's editing command pushes an undo step
-        // iff `beforeinput` was not canceled, regardless of what the text is or what a canceled handler mutated
-        if (!undoBefore) return !dom.queryCommandEnabled(document, "undo")
-        return true
       }
     }
     const blocker = (): string | null => {
@@ -7022,8 +6979,8 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
    * Inserts text where the focus is, with the document's editing command, which sends no key events: the
    * engine's own `execCommand`, taken from `Document.prototype` at install, so a page's replacement isn't called.
    * Where the browser's command dispatches no `beforeinput` (Firefox), `beforeInput` dispatches it first, as the
-   * other browsers do, and a page that cancels it gets nothing inserted. An armed fill guard checks the target here,
-   * before anything is dispatched.
+   * other browsers do, and a page that cancels it gets nothing inserted, though the text reached it. An armed fill
+   * guard checks the target here, before anything is dispatched.
    */
   const insert = (text: string, beforeInput: boolean, fill: boolean): Response => {
     const active = deepActive()
@@ -7048,7 +7005,8 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         cancelable: true,
         composed: true
       })
-      if (!dom.dispatchEvent(active, event)) return { _tag: "Inserted", inserted: false, declined: true }
+      // The page's answer to the text, wherever its handlers then left the focus
+      if (!dom.dispatchEvent(active, event)) return { _tag: "Inserted", inserted: true, declined: false }
       // Its handlers may have moved the focus or the selection
       if (blocked()) return { _tag: "Inserted", inserted: false, declined: true }
     }
@@ -7058,23 +7016,12 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     const seen = fill && target !== null
       ? watchInsertion(target, text, beforeInput ? "dispatched" : "command")
       : undefined
-    const undoBefore = guard !== null && !beforeInput && dom.queryCommandEnabled(document, "undo")
-    const inserted = guard !== null && !beforeInput && keptWindow?.early !== true
-      ? withStopImmediateObservation(
-        (event, type) => {
-          if (type === "beforeinput") guard.noteBefore(event)
-          else guard.noteInput(event)
-        },
-        () => dom.execCommand(document, "insertText", false, text)
-      )
-      : dom.execCommand(document, "insertText", false, text)
+    const inserted = dom.execCommand(document, "insertText", false, text)
     // The command also answers true where the page's `beforeinput` handler left the text nowhere to go
     const nothing = inserted && seen !== undefined && seen.nothing()
     seen?.remove()
-    // WebKit's command dispatches `beforeinput` itself, where the guard or the page may stop the text, and answers true
-    // all the same
-    const stopped = guard !== null &&
-      (guard.blocked !== null || (inserted && !beforeInput && guard.canceled(undoBefore)))
+    // WebKit's command dispatches `beforeinput` itself, where the guard may stop the text, and answers true all the same
+    const stopped = guard !== null && guard.blocked !== null
     return { _tag: "Inserted", inserted: inserted && !stopped && !nothing, declined: stopped }
   }
 
