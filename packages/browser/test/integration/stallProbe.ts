@@ -6,8 +6,9 @@
  * on it, and it signals no process of the browser's.
  *
  * After the first reply, a pipe with a command still unanswered and nothing received for `thresholdMs` gets one
- * `Browser.getVersion` of the probe's own, which the browser process answers itself. A byte within `pingMs` means only
- * something in a page is slow. Silence means the browser is stuck.
+ * `Browser.getVersion` of the probe's own, which the browser process answers itself. A byte within `pingMs` means no
+ * stack capture, though the ping stays in the trace; silence means the browser is stuck. Any byte puts the capture off,
+ * but only the ping's own reply clears the waiting commands.
  */
 import { execFile } from "node:child_process"
 import type { ChildProcess } from "node:child_process"
@@ -132,12 +133,16 @@ export const shorten = (text: string, bytes: number) => {
   return room <= 0 ? head(tail || text, bytes) : head(at < 0 ? text : text.slice(0, at), room) + marker + tail
 }
 
-/** Runs one command to its own timeout; `filter` keeps the lines it accepts, and the first, before the output bound. */
+/**
+ * Runs one command to its own timeout; `filter` keeps the lines it accepts, and the first, before the output is
+ * shortened to `bytes`.
+ */
 const run = (
   command: string,
   args: ReadonlyArray<string>,
   timeout: number,
-  filter?: (line: string) => boolean
+  filter?: (line: string) => boolean,
+  bytes: number = limits.outputBytes
 ) =>
   new Promise<Command>((resolve) => {
     const start = performance.now()
@@ -148,7 +153,7 @@ const run = (
       const out = filter === undefined ? String(stdout) : String(stdout).split("\n")
         .filter((line, index) => index === 0 || filter(line)).join("\n")
       const output = out + String(stderr)
-      const kept = shorten(output, limits.outputBytes)
+      const kept = shorten(output, bytes)
       const truncated = Buffer.byteLength(output) - Buffer.byteLength(kept)
       resolve({
         command: text,
@@ -259,7 +264,8 @@ const openersOf = (listing: string) => [
 
 const crashSettings = async (pid: number, database: string): Promise<CrashSettings> => {
   const file = path.join(database, "settings.dat")
-  const lsof = await command("/usr/sbin/lsof", ["-nP", file], 10_000)
+  // Read whole, so no opener is cut off, and shortened for the capture.
+  const lsof = await command("/usr/sbin/lsof", ["-nP", file], 10_000, undefined, limits.bufferBytes)
   const openers = openersOf(lsof.output)
   const others = openers.filter((opener) => opener !== pid)
   const sampled = others.slice(0, limits.sampledHolders)
@@ -270,7 +276,20 @@ const crashSettings = async (pid: number, database: string): Promise<CrashSettin
     ])
     return { pid: holder, ps, sample }
   }))
-  return { file, lsof, openers, holders, omittedHolders: others.length - sampled.length }
+  return {
+    file,
+    lsof: shortened(limits.outputBytes)(lsof),
+    openers,
+    holders,
+    omittedHolders: others.length - sampled.length
+  }
+}
+
+/** A command's output shortened to `bytes`, saying by how much. */
+const shortened = (bytes: number) => <A extends Command>(report: A): A => {
+  const output = shorten(report.output, bytes)
+  const cut = Buffer.byteLength(report.output) - Buffer.byteLength(output)
+  return cut === 0 ? report : { ...report, output, truncatedBytes: (report.truncatedBytes ?? 0) + cut }
 }
 
 const sample = (pid: number) => command("/usr/bin/sample", [String(pid), "2"], 15_000)
@@ -300,9 +319,16 @@ const capture = async (
   const spindump = command(
     "/usr/bin/sudo",
     ["-n", "/usr/sbin/spindump", String(pid), "2", "100", "-stdout", "-onlyTarget"],
-    20_000
+    10_000
   )
-  const all = await command("/bin/ps", ["-axo", "pid,ppid,pgid,stat,etime,time,rss,wchan,command"], 5_000)
+  // Read whole, so the browser's processes are found wherever they are listed, and shortened for the capture.
+  const all = await command(
+    "/bin/ps",
+    ["-axo", "pid,ppid,pgid,stat,etime,time,rss,wchan,command"],
+    5_000,
+    undefined,
+    limits.bufferBytes
+  )
   const lines = all.output.split("\n")
   const windowServerPid = lines.find((line) => /\/WindowServer(\s|$)/.test(line))?.trim().split(/\s+/)[0]
   const windowServer = windowServerPid === undefined
@@ -313,14 +339,14 @@ const capture = async (
       output: "",
       error: "Not listed by ps"
     })
-    : command("/usr/bin/sudo", ["-n", "/usr/bin/sample", windowServerPid, "2"], 15_000)
+    : command("/usr/bin/sudo", ["-n", "/usr/bin/sample", windowServerPid, "2"], 10_000)
   const { descendants, exited, live } = selectProcesses(all.output, pid)
   const sampled = live.slice(0, limits.sampledDescendants)
   const keep = new Set([pid, ...descendants])
-  const tree: Command = {
+  const tree = shortened(limits.outputBytes)<Command>({
     ...all,
     output: [lines[0], ...lines.slice(1).filter((line) => keep.has(Number(line.trim().split(/\s+/)[0])))].join("\n")
-  }
+  })
   const samples = await Promise.all([
     browserSample.then((result) => ({ ...result, pid })),
     ...sampled.map((child) => sample(child).then((result) => ({ ...result, pid: child })))
@@ -359,12 +385,6 @@ const withSamples = (result: Capture, f: <A extends Command>(sample: A) => A): C
     }
   })
 })
-
-const shortened = (bytes: number) => <A extends Command>(report: A): A => {
-  const output = shorten(report.output, bytes)
-  const cut = Buffer.byteLength(report.output) - Buffer.byteLength(output)
-  return cut === 0 ? report : { ...report, output, truncatedBytes: (report.truncatedBytes ?? 0) + cut }
-}
 
 const save = (result: Capture): Capture => {
   const directory = settings.directory
@@ -428,8 +448,11 @@ export const watch = (
   child: Pick<ChildProcess, "pid" | "exitCode" | "signalCode">,
   args: ReadonlyArray<string>,
   trace: (kind: string, payload: unknown) => void,
-  /** Writes to the pipe without counting as a send; false where the pipe takes no more. */
-  send?: (message: string) => boolean
+  /**
+   * Writes to the pipe without counting as a send, calling `failed` where the write fails; false where the pipe takes
+   * no more.
+   */
+  send?: (message: string, failed: (error: unknown) => void) => boolean
 ) => {
   let done = false
   let lastByte: number | undefined
@@ -478,10 +501,12 @@ export const watch = (
     const pid = child.pid!
     const silentMs = Math.round(performance.now() - since)
     trace("stall-probe-start", { pid, reason, silentMs })
+    // Read now: a capture that ends late belongs to whoever was watching when it started.
+    const { onCapture } = settings
     capture(pid, args, reason, silentMs).then(save).then(
       (result) => {
         trace("stall-probe", summary(result))
-        settings.onCapture?.(result)
+        onCapture?.(result)
       },
       (error) => trace("stall-probe-error", String(error))
     )
@@ -489,7 +514,13 @@ export const watch = (
   const ping = () => {
     if (send === undefined) return
     const message = { id: pingId, method: "Browser.getVersion" }
-    if (!send(`${JSON.stringify(message)}\0`)) return
+    // A browser that closed its pipe is exiting, not stuck.
+    const failed = (error: unknown) => {
+      trace("stall-probe-ping-error", String(error))
+      disarm()
+    }
+    if (!send(`${JSON.stringify(message)}\0`, failed)) return
+    if (done) return
     const now = performance.now()
     trace("stall-probe-ping", {
       ...message,

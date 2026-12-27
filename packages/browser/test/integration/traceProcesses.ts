@@ -57,9 +57,16 @@ if (!prototype[patched]) {
     // The probe's own command goes to the pipe's write as it was, so it doesn't count as a send.
     const unobserved = pipe?.write
     const stall = stallProbe.enabled && options.args?.includes("--remote-debugging-pipe")
-      ? watchStall(this, options.args, trace, (message) => {
+      ? watchStall(this, options.args, trace, (message, failed) => {
         if (pipe?.writable !== true) return false
-        Reflect.apply(unobserved!, pipe, [message])
+        // The peer may have closed already. Unheard, the write's error would end the test process; once it succeeds,
+        // the listener goes, so a later error meets only the transport's own.
+        const heard = () => {}
+        pipe.on("error", heard)
+        Reflect.apply(unobserved!, pipe, [message, (error?: Error | null) => {
+          if (error) failed(error)
+          else pipe.removeListener("error", heard)
+        }])
         return true
       })
       : undefined

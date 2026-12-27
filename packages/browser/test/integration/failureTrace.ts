@@ -105,14 +105,17 @@
  * In hosted macOS jobs, `stallProbe.ts` adds a `stall-probe` entry to a `--remote-debugging-pipe` child's process
  * connection when the child stops answering: its first command has had no byte back for 10 s, or, after a reply, a
  * command is still unanswered, nothing has arrived for 10 s and the probe's own `Browser.getVersion` (a
- * `stall-probe-ping` entry, which lists the waiting commands) has had no byte for 5 s more.
+ * `stall-probe-ping` entry, which lists the waiting commands) has had no byte for 5 s more. A byte within those 5 s
+ * means no stack capture, though the ping's entry stays; any byte puts the capture off, but only the ping's own reply
+ * clears the waiting commands. A ping that can't be written adds `stall-probe-ping-error` and ends the watch.
  * The entry holds why it was taken, the process tree, `sample` of the browser and each live descendant, `spindump` of
  * the browser and `sample` of WindowServer (each report shortened to 4 KiB here; up to 128 KiB in its file under
  * `.data/macos-crash-reports/`), `lsof` of fds 0-4, a bounded two-level profile listing, `uptime` and `vm_stat`, the
  * `ps` rows of every Chrome for Testing process and `chrome_crashpad_handler` whatever its parent, and `lsof` of the
  * crash database's `settings.dat`, whose exclusive lock a launch waits for, with the `ps` row and `sample` of up to
- * four processes besides the browser holding or waiting for it. It captures once per browser, blocks no call, and
- * records nothing for one that keeps answering; `scripts/integration-macos.md` states its bounds.
+ * four processes besides the browser holding or waiting for it. `spindump` and the WindowServer sample have 10 s each.
+ * It captures once per browser, blocks no call, and takes no stacks of one that keeps answering;
+ * `scripts/integration-macos.md` states its bounds.
  *
  * On Linux, `groupProbe.ts` adds `group-left` to a child's process connection when the process group it leads, as a
  * browser the launcher spawns detached does, still has members 1 s after it exited: each member's pid, ppid, state,
