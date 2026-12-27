@@ -3211,6 +3211,11 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         const args: Array<number> = []
         let depth = 0
         while (i < value.length && (depth > 0 || !/[\s/]/.test(value[i]!))) {
+          // An escaped character, as in a counter's name, delimits nothing
+          if (value[i] === "\\") {
+            i += 2
+            continue
+          }
           if (value[i] === "\"" || value[i] === "'") {
             i = string(i)[1]
             continue
