@@ -1115,7 +1115,12 @@ export const keepWindow = (early: boolean): string =>
 type RenderedTableBox = "table-cell" | "table-caption" | null
 
 /** The engine. Self-contained: its source is evaluated in the page, with `renderText`'s. */
-export function engine(render: (root: SnapNode) => string, webkit: boolean, renderedTableBox: RenderedTableBox) {
+export function engine(
+  render: (root: SnapNode) => string,
+  webkit: boolean,
+  renderedTableBox: RenderedTableBox,
+  optionLabelIsBefore: boolean
+) {
   // Constructors
   // Each one the engine calls with `new`, taken once as the engine loads and shadowing the global of its name, so a
   // page that deletes or replaces one afterward changes nothing here. Where the engine shares the page's world, the
@@ -3081,6 +3086,15 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     return out
   }
 
+  /**
+   * A native option's label, as Chromium names it: its `label` attribute unless that's empty, else its text as
+   * written, without its CSS, images or the names of the elements in it.
+   */
+  const optionLabel = (option: Element): string => {
+    const label = dom.getAttribute(option, "label") ?? ""
+    return label !== "" ? label : flatString(textOfNode(option))
+  }
+
   /** What an embedded control contributes to another element's name (accname 2E). */
   const embeddedValue = (element: Element, role: string | null, context: NameContext): string => {
     if (isHTML(element, "input") && element.type === "password") return ""
@@ -3094,10 +3108,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         // A native select gives its chosen options' labels, or its first option's: its own, not a name of theirs
         let chosen = elementsOf(dom.selectedOptions(element))
         if (chosen.length === 0) chosen = elementsOf(dom.options(element)).slice(0, 1)
-        return chosen.map((option) => {
-          const label = dom.getAttribute(option, "label") ?? ""
-          return label !== "" ? label : textOf(option)
-        }).join(" ")
+        return chosen.map(optionLabel).join(" ")
       }
       const listbox = role === "combobox"
         ? ownedDescendants(element).find((each) => roleOf(each) === "listbox")
@@ -4203,7 +4214,8 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       return label
     }
     // 2D: the host language's label, `label` elements first
-    const presentational = role === "none" || role === "presentation"
+    // A native option is named as any other whatever its role, as Chromium names it
+    const presentational = !isHTML(element, "option") && (role === "none" || role === "presentation")
     const labelled = presentational ? null : labelElementsName(element, context)
     if (labelled !== null) {
       nameSource(context, element, "native")
@@ -4227,7 +4239,9 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     const captioned = context.embedded !== "reference" && element !== nameRoot && isHTML(element, "table") &&
       role !== "none" &&
       role !== "presentation" && elementsOf(dom.children(element)).some((child) => dom.localName(child) === "caption")
-    const fromContent = !captioned && (context.embedded === "reference" || context.embedded === "native" ||
+    // A native option is never named by what it renders
+    const fromContent = !captioned && !isHTML(element, "option") && (context.embedded === "reference" ||
+      context.embedded === "native" ||
       (role !== null && NAME_FROM_CONTENT.has(role)) ||
       // A summary without a role is named by its content too, before its title, as Chromium names it
       (role === null && dom.localName(element) === "summary") ||
@@ -4246,8 +4260,8 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         return content
       }
     }
-    // 2I: the tooltip, except on a presentational element, then an image input's default, then a placeholder
-    const title = role === "none" || role === "presentation" ? "" : dom.getAttribute(element, "title") ?? ""
+    // 2I: the tooltip, except on a presentational element other than a native option, then an image input's default, then a placeholder
+    const title = presentational ? "" : dom.getAttribute(element, "title") ?? ""
     if (title.trim() !== "") {
       nameSource(context, element, "title")
       return title
@@ -4306,7 +4320,8 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   /**
    * The host language's name from a source other than `label` elements, as Chromium computes it: the text of the
    * first one that gives it, else `null`, which leaves the computation to go on to content and the title. A
-   * button-like or image input's value attribute ends it there when it isn't empty, even when it's only whitespace.
+   * button-like or image input's value attribute, and an option's label attribute, ends it there when it isn't
+   * empty, even when it's only whitespace.
    */
   const nativeName = (element: Element, context: NameContext): string | null => {
     const given = (text: string): string | null => text.trim() === "" ? null : text
@@ -4330,6 +4345,18 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       const alt = dom.getAttribute(element, "alt") ?? ""
       if (alt.trim() !== "" && inField(element)) context.contribution.fieldContent = true
       return given(alt)
+    }
+    if (isHTML(element, "option")) {
+      const name = optionLabel(element)
+      if (name === "") return null
+      const byText = !dom.getAttribute(element, "label")
+      // Its text can hold a field's, as an editor inside it does, even where the option is in none
+      if (name.trim() !== "" && (byText ? textContainsField(element) : inField(element))) {
+        context.contribution.fieldContent = true
+      }
+      // Its text is still its content to a snapshot, which says so of a field's
+      if (provenance && context.embedded === "self" && byText) namesFromContent.add(element)
+      return name
     }
     const first = (selector: string) => elementsOf(dom.children(element)).find((child) => dom.matches(child, selector))
     if (isHTML(element, "fieldset")) {
@@ -4373,7 +4400,9 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
    * `aria-label`, `aria-labelledby` and `title` the browsers keep.
    */
   const prohibitsName = (element: Element, role: string | null): boolean =>
-    role !== null && NAME_PROHIBITED.has(role) && (role !== "generic" || explicitRole(element) === "generic")
+    role !== null && NAME_PROHIBITED.has(role) && (role !== "generic" || explicitRole(element) === "generic") &&
+    // A presentational native option keeps its name, as Chromium has it
+    !(isHTML(element, "option") && presentational(role))
 
   /** An element's accessible name, as a flat string. With `includeHidden`, hidden descendants count too. */
   const accessibleName = (element: Element, includeHidden: boolean): string => {
@@ -8977,7 +9006,14 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
           reader.text?.(cssContent(parent, "::before") ?? "", parent)
           reader.text?.(generatedObjectChildren(parent), parent)
         }
-        for (const child of renderedChildNodes(parent)) visit(child, shown)
+        // A native option with a label shows that in place of its child nodes, in stock WebKit only inside a
+        // `select`. Where the browser draws the label as the option's own `::before`, it has been read, or an
+        // author's `::before` shows instead of it.
+        const label = isHTML(parent, "option") && (!webkit || selectOf(parent) !== null)
+          ? dom.getAttribute(parent, "label") ?? ""
+          : ""
+        if (label === "") { for (const child of renderedChildNodes(parent)) visit(child, shown) }
+        else if (shown && !optionLabelIsBefore) reader.text?.(label, parent)
         if (shown) reader.text?.(cssContent(parent, "::after") ?? "", parent)
       }
       // Owned elements follow the parent's contents and are judged where they render.
@@ -9231,10 +9267,15 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     // Only a role that takes a level has one, so an h2 with role="tab" has none
     const level_ = role._tag === "Aria" && LEVEL_ROLES.has(role.role) ? levelOf(element) : 0
     let children = frame ? [] : childrenWithin(element, level, walk)
-    // Text that only repeats the node's name isn't a node of its own. A name from content spaces its parts
-    // differently from text, so white space doesn't count between those two.
+    // Text that only repeats the node's name isn't a node of its own. A name from content, or from an option's
+    // text, spaces its parts differently from text, so white space doesn't count between those two. A `label`
+    // attribute is taken as written, so its white space does.
     const unspaced = (text: string): string => text.replace(/\s+/g, "")
-    const compared = nameSources.get(element) === "content" ? unspaced : (text: string): string => text
+    const source = nameSources.get(element)
+    const compared =
+      source === "content" || (source === "native" && isHTML(element, "option") && !dom.getAttribute(element, "label"))
+        ? unspaced
+        : (text: string): string => text
     if (
       name._tag !== "None" && children.length === 1 && children[0]!.role._tag === "Aria" &&
       children[0]!.role.role === "text" && children[0]!.name._tag !== "None" &&
@@ -10224,22 +10265,28 @@ export const installArguments = (info: Browser.Info): ReadonlyArray<Adapter.Loca
     : webkit || product === "firefox"
     ? "table-cell"
     : null
+  // Firefox draws an option's label as the option's `::before`
+  const optionLabelIsBefore = !webkit && product === "firefox"
   return [
     { _tag: "Value", value: { type: "boolean", value: webkit } },
     {
       _tag: "Value",
       value: renderedTableBox === null ? { type: "null" } : { type: "string", value: renderedTableBox }
-    }
+    },
+    { _tag: "Value", value: { type: "boolean", value: optionLabelIsBefore } }
   ]
 }
 
-/** Installs the engine once. Its declaration takes the stock WebKit flag and the table box that renders its contents. */
-export const install = `function(webkit, renderedTableBox) {
+/**
+ * Installs the engine once. Its declaration takes the stock WebKit flag, the table box that renders its contents, and
+ * whether an option's label is its `::before`.
+ */
+export const install = `function(webkit, renderedTableBox, optionLabelIsBefore) {
   const key = Symbol.for(${JSON.stringify(installKey)});
   if (globalThis[key] === undefined) {
     Object.defineProperty(globalThis, key, { value: (${compact(engine.toString())})(${
   compact(renderText.toString())
-}, webkit, renderedTableBox), enumerable: false });
+}, webkit, renderedTableBox, optionLabelIsBefore), enumerable: false });
   }
   return "installed";
 }`
