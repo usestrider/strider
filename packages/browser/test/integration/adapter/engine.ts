@@ -5334,6 +5334,9 @@ i::before {
 .quote::before { content: "“" }
 .empty::before { content: "" }
 .spoken::before { content: "aBC" / "xYZ" }
+.space::before { content: "\\a0" }
+.flex::after { display: flex; content: "hELLO" }
+.cell::before { display: table-cell; content: "hELLO" }
 </style>
 <button data-t><div class="f">hELLO</div></button>
 <button data-t class="f">hELLO</button>
@@ -5368,6 +5371,12 @@ i::before {
 <div class="f">x<h1 data-t>hELLO</h1></div>
 <h2 data-t class="f" style="white-space:pre">\n\nhELLO</h2>
 <h2 data-t class="f" style="white-space:pre-line"> \n hELLO</h2>
+<h2 data-t class="f"><b>&nbsp;</b>hELLO</h2>
+<h2 data-t class="f space">hELLO</h2>
+<h2 data-t class="f">\u202fhELLO</h2>
+<h2 data-t class="f">\ufeffhELLO</h2>
+<h2 data-t class="f flex"></h2>
+<h2 data-t class="f cell"></h2>
 <button data-t class="f">x</button>
 <button data-t class="f"><b>h</b>ELLO</button>`
             )
@@ -5402,6 +5411,12 @@ i::before {
               "hELLO",
               "Hello",
               "Hello",
+              "hello",
+              "hello",
+              "hello",
+              "Hello",
+              "Hello",
+              "hello",
               "hello",
               "hello",
               "hello",
