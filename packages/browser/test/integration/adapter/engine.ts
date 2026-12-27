@@ -5331,7 +5331,8 @@ i::before {
 <option class="pre" label="Sale">foo</option>
 <option label="Sale" aria-label="Discount">foo</option>
 <option label="Sale" aria-owns="info">foo</option>
-</select><span id="info" role="note" aria-label="Info">Info</span>`
+</select><span id="info" role="note" aria-label="Info">Info</span>
+<div role="listbox"><option label="Sale" aria-label="Discount">foo</option></div>`
             )
             const snapshot = yield* send({ op: "snapshot", steps: null, interactivity: false, depth: null })
             assert(snapshot._tag === "Snapshot")
@@ -5346,6 +5347,9 @@ i::before {
               ),
               [[backend.name.startsWith("Firefox") ? "Extra" : "Extra Sale"], ["Sale"], ["Sale", "Info"]]
             )
+            // Outside a select, stock WebKit displays the option's child text.
+            const standalone = snapshot.root.children[1]!.children[0]!
+            assert.deepStrictEqual(standalone.children.map(name), [backend.name.startsWith("WebKit") ? "foo" : "Sale"])
           }), timeout)
 
         it.effect("an option is named by its label attribute or its text as written, not by what it renders", () =>
@@ -5385,6 +5389,8 @@ i::before {
 <button data-t aria-labelledby="labelled"></button>
 <select size="2"><option id="imaged" data-s="<img alt=photo>"></option></select>
 <button data-t aria-labelledby="imaged"></button>
+<select size="2"><option id="prompt" role="presentation" disabled>Choose a size</option><option>Small</option></select>
+<button data-t aria-labelledby="prompt"></button>
 <select size="2" id="chosen"><option class="u" selected>hELLO</option></select>
 <select size="2" id="spaced"><option selected> a&nbsp;&nbsp;b </option></select>
 <button data-t aria-labelledby="chosen"></button>
@@ -5423,6 +5429,7 @@ for (const option of document.querySelectorAll("[data-s]")) {
               "hELLO",
               "lAb",
               "",
+              "Choose a size",
               "hELLO",
               "a  b",
               "HELLO"
