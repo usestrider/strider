@@ -2113,6 +2113,29 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
       )
 
       it.effect(
+        "scrolls display: contents text in a wide rotated box under an inline wrapper with a small skew",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            // The inline wrapper draws no skew. At 45 degrees its computed skew changes both bounding dimensions
+            // by less than 2%, yet shifts the inferred position of the text by more than the scrollport's height.
+            const page = yield* SharedContext.newPage
+            yield* page.setContent(
+              `<!doctype html><style>body{margin:0;overflow:hidden}</style>
+              <div style="transform:rotate(45deg);transform-origin:100px 300px">
+                <span style="transform:skewY(1deg)">
+                  <div style="position:absolute;left:100px;top:300px;width:3200px;height:24px;overflow:hidden">
+                    <div style="height:1000px"></div><span id="go" style="display:contents">hi</span><div style="height:1000px"></div>
+                  </div>
+                </span>
+              </div><output id="out"></output>${recordsClick}`
+            )
+            yield* page.locator("#go").click().pipe(Deadline.within("1 second"))
+            assert.strictEqual(JSON.parse(yield* page.locator("#out").readText).target, "go")
+          })),
+        timeout
+      )
+
+      it.effect(
         "scrolls display: contents text past a boxless ancestor whose transform does not apply",
         () =>
           Effect.scoped(Effect.gen(function*() {
