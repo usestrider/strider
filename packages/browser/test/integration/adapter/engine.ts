@@ -4133,12 +4133,13 @@ export const engine = (backend: Backend) =>
               ["button", null, []],
               ["button", "Before Inline After", []],
               ["button", "Before Contents After", []],
-              ["combobox", null, [["option", null, []]]]
+              // An option's name is its text whatever renders, as Chromium names it
+              ["combobox", null, [["option", "Option", []]]]
             ]
             assert.deepStrictEqual(
               { namedOption, hiddenOption, hiddenButton, snapshots },
               {
-                namedOption: 0,
+                namedOption: 1,
                 hiddenOption: 1,
                 hiddenButton: 1,
                 snapshots: [children, [["Inferred", null, []], ...children]]
@@ -5467,6 +5468,197 @@ i::before {
               "X",
               "Hello"
             ])
+          }), timeout)
+
+        it.effect("snapshots keep visible text and owned nodes when an option has a label", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<style>.pre::before { content: "Extra " }</style>
+<select multiple>
+<option class="pre" label="Sale">foo</option>
+<option label="Sale" aria-label="Discount">foo</option>
+<option label="Sale" aria-owns="info">foo</option>
+</select><span id="info" role="note" aria-label="Info">Info</span>
+<div role="listbox">
+<option label="Sale" aria-label="Discount">foo</option>
+<option label="AB 12">AB12</option>
+</div>
+<select multiple><optgroup label="Group"><option label="Sale" aria-label="Discount">foo</option></optgroup></select>`
+            )
+            const snapshot = yield* send({ op: "snapshot", steps: null, interactivity: false, depth: null })
+            assert(snapshot._tag === "Snapshot")
+            const options = snapshot.root.children[0]!.children
+            const name = (node: Engine.SnapNode) =>
+              node.name._tag === "None" ? "" : node.name.value
+            assert.deepStrictEqual(options.map(name), ["Sale", "Discount", "Sale"])
+            // Firefox draws a label as the option's `::before`, so an author's takes its place
+            assert.deepStrictEqual(
+              options.map((node) =>
+                node.children.map(name)
+              ),
+              [[backend.name.startsWith("Firefox") ? "Extra" : "Extra Sale"], ["Sale"], ["Sale", "Info"]]
+            )
+            // Outside a select, stock WebKit displays the option's child text.
+            const standalone = snapshot.root.children[1]!.children[0]!
+            assert.deepStrictEqual(standalone.children.map(name), [backend.name.startsWith("WebKit") ? "foo" : "Sale"])
+            // A label attribute and visible text can differ only in where the spaces go.
+            const code = snapshot.root.children[1]!.children[1]!
+            assert.strictEqual(name(code), "AB 12")
+            assert.deepStrictEqual(code.children.map(name), backend.name.startsWith("WebKit") ? ["AB12"] : [])
+            // An option in an option group is inside the select, which shows its label everywhere
+            // Firefox also lists the group's label, which it draws as text
+            const grouped = snapshot.root.children[2]!.children[0]!.children.find((node) =>
+              node.role.role === "option"
+            )!
+            assert.deepStrictEqual(grouped.children.map(name), ["Sale"])
+          }), timeout)
+
+        it.effect("an option is named by its label attribute or its text as written, not by what it renders", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<style>
+.u { text-transform: uppercase }
+.b::before { content: "xYz " }
+</style>
+<select size="2">
+<option data-t style="text-transform:lowercase">hELLO</option>
+<option data-t style="text-transform:capitalize">hello world</option>
+</select>
+<select size="2" class="u"><option data-t>hELLO</option></select>
+<select size="2">
+<option data-t class="u" role="menuitem">hELLO</option>
+<option data-t class="u" label="lAb">hELLO</option>
+<option data-t class="u" label="">hELLO</option>
+<option data-t id="blank" label="  " title="tIt">hELLO</option>
+<option data-t title="tIt"></option>
+<option data-t class="b">hELLO</option>
+<option data-t class="b" title="hint"></option>
+<option data-t title="hint" data-s="<img alt=photo>"></option>
+<option data-t data-s="<img alt=photo>"></option>
+<option data-t title="hint">   </option>
+<option data-t role="presentation" label="lAb">hELLO</option>
+<option data-t role="none" title="tIt"></option>
+<option data-t label="lAb"></option>
+<option data-t data-s="aB<span aria-hidden=true>cD</span>e"></option>
+<option data-t data-s="aB<span style='display:none'>cD</span>e"></option>
+<option data-t data-s="aB<img alt=iMg>c"></option>
+<option data-t data-s="aB<div>cD</div>e"></option>
+<option data-t data-s="aB <span aria-label=lAb>cD</span>"></option>
+</select>
+<select><option data-t class="u" label="lAb">hELLO</option></select>
+<select size="2"><option id="upper" class="u">hELLO</option><option id="labelled" label="lAb">hELLO</option></select>
+<button data-t aria-labelledby="upper"></button>
+<button data-t aria-labelledby="labelled"></button>
+<select size="2"><option id="imaged" data-s="<img alt=photo>"></option></select>
+<button data-t aria-labelledby="imaged"></button>
+<select size="2"><option id="prompt" role="presentation" disabled>Choose a size</option><option>Small</option></select>
+<button data-t aria-labelledby="prompt"></button>
+<select size="2" id="chosen"><option class="u" selected>hELLO</option></select>
+<select size="2" id="spaced"><option selected> a&nbsp;&nbsp;b </option></select>
+<button data-t aria-labelledby="chosen"></button>
+<button data-t aria-labelledby="spaced"></button>
+<div role="listbox"><div data-t role="option" class="u">hELLO</div></div>
+<script>
+// Built here, since a parser may drop the elements written inside an option
+for (const option of document.querySelectorAll("[data-s]")) {
+  const parsed = document.createElement("div")
+  parsed.innerHTML = option.dataset.s
+  option.replaceChildren(...parsed.childNodes)
+}
+</script>`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), [
+              "hELLO",
+              "hello world",
+              "hELLO",
+              "hELLO",
+              "lAb",
+              "hELLO",
+              "",
+              "tIt",
+              "hELLO",
+              "hint",
+              "hint",
+              "",
+              "hint",
+              "lAb",
+              "tIt",
+              "lAb",
+              "aBcDe",
+              "aBcDe",
+              "aBc",
+              "aBcDe",
+              "aB cD",
+              "lAb",
+              "hELLO",
+              "lAb",
+              "",
+              "Choose a size",
+              "hELLO",
+              "a  b",
+              "HELLO"
+            ])
+            assert.deepStrictEqual(
+              yield* send({
+                op: "expect",
+                steps: [{ _tag: "Css", selector: "#blank" }],
+                cap: 0,
+                expectation: {
+                  _tag: "AccessibleDescription",
+                  expected: { _tag: "String", value: "tIt", exact: true },
+                  ignoreCase: false,
+                  not: false
+                }
+              }),
+              { _tag: "Expected", passed: true, observed: "tIt", changed: false }
+            )
+          }), timeout)
+
+        it.effect("a snapshot repeats no option's text, and marks a field's option names", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<select multiple aria-label="Choices">
+<option style="text-transform:uppercase">hELLO</option>
+<option label="lAb">tXt</option>
+<option data-s="aB<br>cD"></option>
+<option contenteditable="true">eDited</option>
+</select>
+<div><option data-s="aB <span contenteditable>secret</span>"></option></div>
+<script>
+for (const option of document.querySelectorAll("[data-s]")) {
+  const parsed = document.createElement("div")
+  parsed.innerHTML = option.dataset.s
+  option.replaceChildren(...parsed.childNodes)
+}
+</script>`
+            )
+            const answer = yield* send({
+              op: "snapshot",
+              steps: null,
+              interactivity: true,
+              depth: null,
+              provenance: true
+            })
+            assert(answer._tag === "Snapshot", JSON.stringify(answer))
+            assert.deepStrictEqual(
+              answer.root.children[0]!.children.map((node) => [node.name, node.children]),
+              [
+                [{ _tag: "Accessible", value: "hELLO", fieldContent: true }, []],
+                [{ _tag: "Accessible", value: "lAb", fieldContent: true }, []],
+                [{ _tag: "Accessible", value: "aBcD", fieldContent: true }, []],
+                // Only an editable node says its name is its text
+                [{ _tag: "Accessible", value: "eDited", from: "text", fieldContent: true }, []]
+              ]
+            )
+            // Outside a select, the option is no field, but the editor inside it is
+            assert.deepStrictEqual(answer.root.children[1]!.name, {
+              _tag: "Accessible",
+              value: "aB secret",
+              fieldContent: true
+            })
           }), timeout)
 
         it.effect("what renders nothing separates nothing in a name, and a rendered wbr does", () =>
