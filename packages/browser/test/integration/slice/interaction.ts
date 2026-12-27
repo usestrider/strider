@@ -3334,6 +3334,9 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           assert.strictEqual(yield* page.locator("#out").readText, "Control+t;Delete;Escape;")
           // A tab the browser opens of its own accord, in any context, is listed after the key is answered
           yield* BrowserClock.sleep(1000)
+          // Chromium reuses a help tab that is already open, so the count alone can miss one the keys opened
+          const urls = yield* Effect.forEach(yield* browser.pages, (open) => open.url)
+          assert.deepStrictEqual(urls.map(String).filter((url) => url.startsWith("chrome:")), [])
           assert.strictEqual((yield* browser.pages).length, before)
         })), timeout)
 
