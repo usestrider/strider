@@ -330,8 +330,22 @@ export const dom = function(
       own.scaleSelf(x!, y ?? x!, z ?? 1)
     }
     if (s.offsetPath !== "none" && s.offsetPath !== undefined) {
-      if (/auto|reverse/.test(s.offsetRotate)) return refused()
-      own.rotateSelf(number(s.offsetRotate))
+      let angle = number(s.offsetRotate.replace(/auto|reverse/, ""))
+      if (/auto|reverse/.test(s.offsetRotate)) {
+        // An automatic angle follows the path's tangent, which a detached SVG path of the same data gives
+        const d = /^path\("(.*)"\)$/.exec(s.offsetPath)?.[1]
+        if (d === undefined) return refused()
+        const path = document.createElementNS("http://www.w3.org/2000/svg", "path")
+        path.setAttribute("d", d)
+        const length = path.getTotalLength()
+        const along = number(s.offsetDistance) * (s.offsetDistance.endsWith("%") ? length / 100 : 1)
+        const at = /z\s*$/i.test(d) ? ((along % length) + length) % length : Math.min(Math.max(along, 0), length)
+        const from = path.getPointAtLength(Math.max(at - .01, 0))
+        const to = path.getPointAtLength(Math.min(at + .01, length))
+        angle += Math.atan2(to.y - from.y, to.x - from.x) * 180 / Math.PI +
+          (s.offsetRotate.includes("reverse") ? 180 : 0)
+      }
+      own.rotateSelf(angle)
     }
     if (s.transform !== "none") own.multiplySelf(new DOMMatrixReadOnly(s.transform))
     const deep = !near(own.m13) || !near(own.m23) || !near(own.m43)

@@ -514,7 +514,10 @@ export type Request =
     readonly checks: Checks
     /** Visible bounds inherited from parent frames, in this document’s viewport coordinates. */
     readonly clip?: Clip
-    /** This frame's viewport origin in top-level page viewport coordinates, when inside one or more frames. */
+    /**
+     * This frame's viewport origin in top-level page viewport coordinates, when inside one or more frames that are
+     * all only moved.
+     */
     readonly frameOrigin?: { readonly x: number; readonly y: number }
     /** Milliseconds this round may wait for the checks to pass. */
     readonly cap: number
@@ -629,8 +632,8 @@ export type Request =
   | { readonly op: "title" }
   | { readonly op: "role"; readonly steps: ReadonlyArray<Step> }
   /**
-   * An iframe on the way to a frame's element: its content box's origin in this
-   * document's viewport, after scrolling it into view when asked and it isn't; and, given a point in the
+   * An iframe on the way to a frame's element: the map from its frame's viewport to this
+   * document's, after scrolling it into view when asked and it isn't; and, given a point in the
    * frame's viewport, what the pointer would hit there in this document.
    */
   | {
@@ -986,6 +989,10 @@ export const Response = Schema.Union([
     covered: Schema.NullOr(NotReady),
     /** This document's scroll offset. */
     scroll: Point,
+    /**
+     * `true` when a drawn transform or motion path on the iframe or an ancestor moves it from where layout put it.
+     */
+    shifted: Schema.optionalKey(Schema.Boolean),
     /** Given an identity, whether the iframe found has it: the same iframe, holding the same frame. */
     held: Schema.optionalKey(Schema.Boolean),
     /** How the iframe shows the document it holds, in this document alone. */
@@ -9779,7 +9786,7 @@ export function engine(
       : [one, frameIdentity(one), frameShown(one)]
   }
 
-  /** An iframe's content box origin, scrolled into view when asked, and what the pointer would hit at a point. */
+  /** Where an iframe places its frame, scrolled into view when asked, and what the pointer would hit at a point. */
   const frame = async (request: Extract<Request, { op: "frame" }>): Promise<Response> => {
     // The request's own reading, which the re-resolve after the clipping observation judges by too
     const shown = shownOf(request)
@@ -9819,6 +9826,7 @@ export function engine(
     }
     const plane = request.plane
     const answer = {
+      ...(shiftedByCss(iframe) ? { shifted: true } : {}),
       scrolled,
       scroll: { x: scrollX, y: scrollY },
       shown: ownShown,
@@ -9880,6 +9888,28 @@ export function engine(
       ) return false
     }
     return true
+  }
+
+  /**
+   * Whether a transform or a motion path that is drawn, on the iframe or a flat-tree ancestor, moves it from where
+   * layout put it. A translation of zero moves nothing.
+   */
+  const shiftedByCss = (iframe: Element): boolean => {
+    for (let element: Element | null = iframe; element !== null; element = flatParent(element)) {
+      const style = getComputedStyle(element)
+      // No transform is drawn on an element without a box, or on an inline one; the iframe is replaced
+      if (
+        style.display === "contents" ||
+        (style.display === "inline" && element !== iframe && element instanceof HTMLElement)
+      ) continue
+      if (
+        (style.transform !== "none" && !new DOMMatrixReadOnly(style.transform).isIdentity) ||
+        (style.translate !== "none" && style.translate.split(" ").some((length) => parseFloat(length) !== 0)) ||
+        (style.rotate !== "none" && style.rotate !== "0deg") || (style.scale !== "none" && style.scale !== "1") ||
+        (style.offsetPath !== undefined && style.offsetPath !== "none")
+      ) return true
+    }
+    return false
   }
 
   /** Whether the iframe's rect is still the one the plane's border box has: an iframe that moved since isn't on it. */

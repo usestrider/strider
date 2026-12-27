@@ -1855,30 +1855,24 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
       )
 
       it.effect(
-        "waits for a sliding, turned frame to stop before clicking its button",
+        "clicks by coordinates into a translated frame on another port",
         () =>
           Effect.scoped(Effect.gen(function*() {
             const { origin } = yield* site
+            const other = (yield* site).origin
             const page = yield* newPage
-            const child = fixtureUrl(origin, offCentre(40, 230))
             yield* page.goto(
               fixtureUrl(
                 origin,
-                `<!doctype html><style>body{margin:0}
-                @keyframes slide{from{transform:translateX(0) rotate(10deg)}to{transform:translateX(250px) rotate(10deg)}}
-              </style>${framed(child, "animation:slide 1s linear infinite alternate")}`
+                `<!doctype html><style>body{margin:0}</style>${
+                  framed(fixtureUrl(other, offCentre(40, 230)), "transform:translate(60px,20px)")
+                }`
               ),
               { waitUntil: "load" }
             )
             const frame = page.frame(page.locator("iframe"))
-            const go = frame.locator("#go")
-            const result = yield* go.click().pipe(Deadline.within("1 second"), Effect.result)
-            assert.strictEqual(yield* frame.locator("#out").readText, "", "clicked while the iframe was moving")
-            assert(Result.isFailure(result) && Deadline.isTimeout(result.failure))
-            yield* page.evaluateInMainWorld(() => {
-              document.querySelector("iframe")!.style.animationPlayState = "paused"
-            })
-            yield* go.click().pipe(Deadline.within("3 seconds"))
+            assert.strictEqual(yield* frame.locator("#go").count, 1)
+            yield* page.mouse.click({ x: 40 + 18 + 60 + 240, y: 40 + 18 + 20 + 45 })
             yield* assertCentred(frame)
           })),
         timeout

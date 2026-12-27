@@ -4,8 +4,8 @@
  * `evaluate` and `snapshot`.
  *
  * A frame locator is a boundary in the steps: the runtime resolves each document's part
- * with that document's engine. An action in a frame answers its point in the frame's viewport; the origin of each
- * iframe on the way is added to it, outermost last, and the pointer must reach the iframe at that point in each
+ * with that document's engine. An action in a frame answers its point in the frame's viewport; it is mapped through
+ * the place of each iframe on the way, outermost last, and the pointer must reach the iframe at that point in each
  * parent document as well as the element in its own.
  *
  * An action checks in rounds in the page, at each frame, until its checks pass; then it takes the page's input
@@ -84,8 +84,8 @@ const defaultFrames = 2
 type CheckSet = Omit<Engine.Checks, "stable"> & { readonly stable: boolean }
 
 /**
- * A round that passed: the engine's answer with its point in the page's viewport, where it ran, and the viewport
- * origin of each frame on the way, outermost first.
+ * A round that passed: the engine's answer with its point in the page's viewport, where it ran, and the map to the
+ * page of each frame on the way, outermost first.
  */
 interface Ready {
   readonly response: Extract<Engine.Response, { _tag: "Ready" }>
@@ -3067,10 +3067,10 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
   }
 
   /**
-   * An action point in a frame, in the page's viewport: each iframe's content-box origin
-   * added, innermost first, each iframe scrolled into view in its parent when the checks ask for the viewport, and,
-   * when they ask for the pointer, the iframe hit at the point in its parent; with each frame's viewport origin in the
-   * page's, outermost first. `NotReady` when one isn't.
+   * An action point in a frame, in the page's viewport: mapped through each iframe's
+   * place, innermost first, each iframe scrolled into view in its parent when the checks ask for the viewport, and,
+   * when they ask for the pointer, the iframe hit at the point in its parent; with the map from each frame's viewport to
+   * the page's, outermost first. `NotReady` when one isn't.
    */
   translate(
     routed: Runtime.Routed,
@@ -3098,7 +3098,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
     return Effect.gen(function*() {
       let at = { ...point }
       // The map from each frame's viewport to its parent's, by hop
-      const planes: Array<Matrix.Matrix> = []
+      const planes: Array<{ readonly matrix: Matrix.Matrix; readonly shifted: boolean }> = []
       // Why the hop that missed, or is inert, isn't ready, and the outermost reason an iframe is inert. One that turned
       // inert since the round answers as inert, not as covered, and a document inside an inert iframe is hit by
       // nothing, so from there on the iframes further out are asked only whether they are the same and inert
@@ -3155,13 +3155,14 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           continue
         }
         at = Matrix.project(matrix, at)
-        planes[index] = matrix
+        planes[index] = { matrix, shifted: frame.shifted === true }
       }
       if (missed !== undefined) return { _tag: "NotReady", reason: inert ?? missed } as const
       const path: Array<Adapter.InputFrame["path"][number]> = []
       for (const [index, hop] of routed.hops.entries()) {
         const outer = path.at(-1)?.matrix ?? Matrix.translation(0, 0)
-        path.push({ frame: hop.frame, matrix: Matrix.compose(outer, planes[index]!) })
+        const { matrix, shifted } = planes[index]!
+        path.push({ frame: hop.frame, matrix: Matrix.compose(outer, matrix), ...(shifted ? { shifted } : {}) })
       }
       return { _tag: "Point", point: at, path } as const
     })

@@ -1815,7 +1815,13 @@ export const contents = (
                 assert.closeTo(direct[key], expected[key], .05, `direct ${rule.name} ${key}, scrolled=${scrolled}`)
               }
               if (
-                !["scaling", "rotation and skew", "nested CSS zoom", "reflection"].includes(rule.name) &&
+                ![
+                  "scaling",
+                  "rotation and skew",
+                  "nested CSS zoom",
+                  "reflection",
+                  "auto-rotating motion path"
+                ].includes(rule.name) &&
                 (yield* frameRectRefused(target.boundingBox))
               ) {
                 continue

@@ -906,7 +906,12 @@ export interface Modifiers {
 export interface InputFrame {
   readonly frame: Target.NavigableId
   readonly matrix: Matrix.Matrix
-  readonly path: ReadonlyArray<{ readonly frame: Target.NavigableId; readonly matrix: Matrix.Matrix }>
+  readonly path: ReadonlyArray<{
+    readonly frame: Target.NavigableId
+    readonly matrix: Matrix.Matrix
+    /** Whether a transform or a motion path moves the frame's iframe from where layout put it. */
+    readonly shifted?: boolean | undefined
+  }>
 }
 
 /** One primitive input event, in CSS pixels relative to the page's viewport. */
