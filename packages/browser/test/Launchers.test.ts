@@ -307,7 +307,8 @@ const assertUnanswered = (exit: Exit.Exit<unknown, unknown>, method: string) => 
 /**
  * A browser that answers each command with `results`' entry for its method, `{}` otherwise, after `delay`
  * milliseconds, and never answers `unanswered`. `delays` overrides `delay` by method, and `events` are what the
- * browser reports when it receives a method, before its reply; `report` reports one at any time.
+ * browser reports when it receives a method on the connection itself, not on a session, before its reply; `report`
+ * reports one at any time.
  */
 const scriptedBrowser = Effect.fnUntraced(function*(options: {
   readonly frame?: ((id: number, result: unknown) => unknown) | undefined
@@ -324,7 +325,8 @@ const scriptedBrowser = Effect.fnUntraced(function*(options: {
     send: (text) => {
       const { id, method, sessionId } = JSON.parse(text) as { id: number; method: string; sessionId?: string }
       sent.push(method)
-      for (const event of options.events?.[method] ?? []) Queue.offerUnsafe(replies, JSON.stringify(event))
+      const events = sessionId === undefined ? options.events?.[method] ?? [] : []
+      for (const event of events) Queue.offerUnsafe(replies, JSON.stringify(event))
       if (method === options.unanswered) return Effect.void
       const result = options.results[method] ?? {}
       const reply = JSON.stringify(options.frame === undefined ? { id, sessionId, result } : options.frame(id, result))
@@ -398,22 +400,29 @@ const bidiResults = {
 }
 
 describe("A new tab's setup", () => {
-  /** Connects as a launch would, resolving `outcome` with the first page that's ready or removed. */
+  /**
+   * Connects as a launch would, resolving `outcome` when a page is first ready or removed, with the page facts
+   * reported by then.
+   */
   const launchedWith = Effect.fnUntraced(function*(
     transport: Transport.Transport,
     deadline: "5 seconds" | "300 millis",
     commandTimeout: "5 millis" | "5 seconds" = "5 millis"
   ) {
-    const outcome = yield* Deferred.make<"PageReady" | "NavigableRemoved">()
+    const outcome = yield* Deferred.make<ReadonlyArray<"PageAdded" | "PageReady" | "NavigableRemoved">>()
+    const facts: Array<"PageAdded" | "PageReady" | "NavigableRemoved"> = []
     const connection = yield* Effect.flatMap(Operation.record, (record) =>
       Launch.bound(
         record,
         CdpAdapter.connect(transport, {
           ownership: "launched",
           sink: (fact) =>
-            fact._tag === "PageReady" || fact._tag === "NavigableRemoved"
-              ? Deferred.succeed(outcome, fact._tag).pipe(Effect.asVoid)
-              : Effect.void
+            Effect.suspend(() => {
+              if (fact._tag === "PageAdded") facts.push(fact._tag)
+              if (fact._tag !== "PageReady" && fact._tag !== "NavigableRemoved") return Effect.void
+              facts.push(fact._tag)
+              return Deferred.succeed(outcome, [...facts]).pipe(Effect.asVoid)
+            })
         })
       )).pipe(
         Operation.named("Browser.launch"),
@@ -436,14 +445,14 @@ describe("A new tab's setup", () => {
     Effect.gen(function*() {
       const browser = yield* firstPage({ delay: 80 })
       const { outcome } = yield* launchedWith(browser.transport, "5 seconds")
-      assert.strictEqual(yield* Deferred.await(outcome), "PageReady")
+      assert.deepStrictEqual(yield* Deferred.await(outcome), ["PageAdded", "PageReady"])
     }).pipe(Effect.scoped))
 
   it.live("CDP: a short launch deadline doesn't cut the first page's setup short", () =>
     Effect.gen(function*() {
       const browser = yield* firstPage({ delay: 600 })
       const { outcome } = yield* launchedWith(browser.transport, "300 millis", "5 seconds")
-      assert.strictEqual(yield* Deferred.await(outcome), "PageReady")
+      assert.deepStrictEqual(yield* Deferred.await(outcome), ["PageAdded", "PageReady"])
     }).pipe(Effect.scoped))
 
   const worker = (options: { readonly unanswered?: string | undefined }) =>
@@ -479,7 +488,7 @@ describe("A new tab's setup", () => {
       })
       const { outcome } = yield* launchedWith(browser.transport, "5 seconds")
       yield* browser.report(attachedTarget("P1", "S1", "page", "OPENER"))
-      assert.strictEqual(yield* Deferred.await(outcome), "NavigableRemoved")
+      assert.deepStrictEqual(yield* Deferred.await(outcome), ["PageAdded", "NavigableRemoved"])
     }).pipe(Effect.scoped))
 
   const newPage = Effect.fnUntraced(function*(
