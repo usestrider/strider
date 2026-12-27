@@ -4662,8 +4662,11 @@ export function engine(
   /** A native option or option group is named as any other element whatever its role, as Chromium names it. */
   const namedWhateverRole = (element: Element): boolean => isHTML(element, "option") || isHTML(element, "optgroup")
 
-  /** Whether an option group's label or legend says nothing: a non-breaking space is text, as Chromium reads it. */
-  const blankGroupLabel = (text: string): boolean => /^[^\S\u00a0]*$/.test(text)
+  /**
+   * Whether an option group's `label` attribute says nothing: it holds only white space. Chromium reads a non-breaking
+   * space, a narrow one, a paragraph separator, and a byte order mark as text.
+   */
+  const blankGroupLabel = (label: string): boolean => /^[^\S\u00a0\u2029\u202f\ufeff]*$/.test(label)
 
   /**
    * The host language's name from a source other than `label` elements, as Chromium computes it: the text of the
@@ -4714,11 +4717,11 @@ export function engine(
         if (inField(element)) context.contribution.fieldContent = true
         return label
       }
-      // Without a label, Chromium takes the text of a `legend` child, as written
+      // Without a label, Chromium takes the text of a `legend` child, as written, even when it's only white space
       const legend = first("legend")
       if (legend === undefined) return null
       const name = textOfNode(legend)
-      if (blankGroupLabel(name)) return null
+      if (name === "") return null
       if (textContainsField(legend)) context.contribution.fieldContent = true
       return name
     }
