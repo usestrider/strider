@@ -3807,8 +3807,8 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   }
 
   /**
-   * The `::first-letter` style that the first letter of a text node, or of an element's `::before`, `::after`, or own
-   * CSS content, renders in: that of the innermost block container it is first in whose `::first-letter` has a
+   * The `::first-letter` style that the first letter of a text node, or of an element's `::before` or `::after`,
+   * renders in: that of the innermost block container it is first in whose `::first-letter` has a
    * `text-transform` other than the block's own, or `undefined` for none. Computed style can't tell a block with no
    * `::first-letter` rule from one whose rule leaves `text-transform` as the block's, so an inner block that styles
    * only, say, its first letter's color doesn't stop an outer block's transform, where it does in Chromium.
@@ -3823,10 +3823,8 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     let before = true
     if (isElement(node)) {
       element = node
-      if (pseudo !== undefined) {
-        const kind = generatedKind(getComputedStyle(element, pseudo))
-        if (kind !== "inline" && kind !== "block") return undefined
-      }
+      const kind = generatedKind(getComputedStyle(element, pseudo))
+      if (kind !== "inline" && kind !== "block") return undefined
       if (pseudo === "::after") {
         if (!renderedChildNodes(element).every(passesFirstLetter)) return undefined
       } else before = false
@@ -3909,7 +3907,8 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   ): string => {
     if (text === "") return text
     const transform = caseTransform(style)
-    const length = firstLetterLength(text)
+    // A newline kept ahead of the letter ends the first line, which leaves the block without a first letter
+    const length = preservesNewlines(style) && /^\s*/.exec(text)![0].includes("\n") ? 0 : firstLetterLength(text)
     const letter = length === 0 ? undefined : firstLetter()
     if ((transform === undefined && letter === undefined) || !laidOut(element)) return text
     const cased = (part: string, as: ReturnType<typeof caseTransform>, previous: () => string): string => {
@@ -3966,10 +3965,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       pseudo === "::before"
         ? (readThrough(boxKind(element, getComputedStyle(element))) ? characterBefore(element) : " ")
         : (pseudo === "::after" ? lastRenderedIn(element, false) : startOfContent(element)) ?? characterBefore(element)
-    // A counter comes before any first letter, which the strings after it would hold
-    const firstLetter = (): CSSStyleDeclaration | undefined =>
-      /^counters?\(/i.test(style.content) ? undefined : firstLetterStyle(element, pseudo)
-    return transformed(content, element, style, before, firstLetter)
+    return transformed(content, element, style, before, () => firstLetterStyle(element, pseudo))
   }
 
   /**
