@@ -2454,6 +2454,37 @@ export const declarations = (
           assert.deepStrictEqual((yield* AutoResolution.history(page)).entries, [])
         }), timeout)
 
+      // Stock WebKit accepts the continue and sends nothing: a held request doesn't outlive its frame there
+      if (name !== "WebKit") {
+        it.effect("sends a held keepalive request on once the frame that started it is removed", () =>
+          Effect.gen(function*() {
+            const { origin, requested } = yield* site
+            const page = yield* SharedContext.newPage
+            yield* page.goto(`${origin}/hello`)
+            const held = yield* Deferred.make<void>()
+            const removed = yield* Deferred.make<void>()
+            yield* page.route(`${origin}/json?from=keepalive`, () =>
+              Deferred.succeed(held, undefined).pipe(
+                Effect.andThen(Deferred.await(removed)),
+                Effect.andThen(Route.continue)
+              ))
+            const child = `${origin}/fixture?html=${
+              encodeURIComponent(`<script>fetch("/json?from=keepalive", { keepalive: true })</script>`)
+            }`
+            yield* page.evaluateInMainWorld((src) => {
+              const frame = document.createElement("iframe")
+              frame.src = src
+              document.body.append(frame)
+            }, child)
+            yield* Deferred.await(held)
+            yield* page.evaluateInMainWorld(() =>
+              document.querySelector("iframe")?.remove()
+            )
+            yield* Deferred.succeed(removed, undefined)
+            yield* requested("/json?from=keepalive")
+          }), timeout)
+      }
+
       it.effect("reports only the original response when a response header change is refused", () =>
         Effect.gen(function*() {
           const { origin } = yield* site

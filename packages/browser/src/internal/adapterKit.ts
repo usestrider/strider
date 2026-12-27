@@ -201,9 +201,10 @@ export const closeBrowser = (
 export const protocolError = Adapter.protocolError
 
 /**
- * A paused request's obligation. The browser can report its request failed at any phase, and holds it no longer then:
- * a failure that arrives with no answer in flight ends the obligation at once, so no answer is sent. With one in
- * flight, its reply decides: accepted, the pause was resolved; refused, the obligation had ended.
+ * A paused request's obligation, whose request the browser can stop holding before its answer arrives. The answer's
+ * reply says whether it did. Where a failure event proves it (`failPause`), one that arrives with no answer in flight
+ * ends the obligation at once, so no answer is sent; with one in flight, accepted means the pause was resolved, and
+ * refused that the obligation had ended.
  */
 export interface Pause {
   readonly id: Adapter.ObligationId
@@ -213,14 +214,17 @@ export interface Pause {
   endedEvidence?: string | undefined
 }
 
-/** Ends a pause whose request failed, through `end`, or leaves it to the answer in flight. */
+/**
+ * Ends a pause through `end` on a failure that means the browser holds it no longer, or leaves it to the answer in
+ * flight.
+ */
 export const failPause = (pause: Pause, evidence: string, end: (evidence: string) => void): void => {
   if (pause.resolving === true) pause.endedEvidence ??= evidence
   else end(evidence)
 }
 
 /**
- * Sends an answer to a paused request. One refused or interrupted after the request's failure arrived, or refused
+ * Sends an answer to a paused request. One refused or interrupted after `failPause` left the pause to it, or refused
  * with a reply that `notHeld` reads as the browser holding nothing under the id, ends the pause through `end`, and a
  * refusal then fails as `Gone`. Any other refusal leaves the request held.
  */

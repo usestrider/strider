@@ -378,8 +378,6 @@ export type ObligationEntry =
   | {
     readonly _tag: "PausedRequest"
     readonly id: Adapter.ObligationId
-    resolving?: boolean | undefined
-    endedEvidence?: string | undefined
     readonly target: TargetEntry
     readonly requestId: string
     readonly phase: "request" | "response"

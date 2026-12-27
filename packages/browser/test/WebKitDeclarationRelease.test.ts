@@ -628,40 +628,54 @@ describe("a paused request WebKit reports failed", () => {
     }
   })
 
-  it.effect("sends nothing for a failure that arrives before the answer, and disables interception after", () =>
-    Effect.gen(function*() {
-      const request = yield* paused(Effect.succeed({}))
-      yield* request.fail
-      const error = yield* Effect.flip(request.resolve)
-      assert.deepStrictEqual(error, Kit.ended({ _tag: "Obligation", id: request.id }))
-      assert.notInclude(request.sent, "Network.interceptRequestWithError")
-      assert.deepStrictEqual(request.ended(), ["targetGone"])
-      yield* request.remove
-      assert.strictEqual(request.disabled.times, 1)
-    }).pipe(Effect.scoped))
+  const refusal = (description: string) =>
+    new Protocol.ProtocolError({
+      reason: new Protocol.Rejected({
+        method: "Network.interceptRequestWithError",
+        reason: "Unrecognized",
+        code: -32000,
+        description
+      })
+    })
 
-  for (const accepted of [false, true]) {
-    it.effect(`ends the pause once when the failure arrives while an answer is ${accepted ? "accepted" : "refused"}`, () =>
-      Effect.gen(function*() {
-        const reply = yield* Deferred.make<object, Protocol.ProtocolError>()
-        const request = yield* paused(Deferred.await(reply))
-        const answering = yield* Effect.forkChild(Effect.exit(request.resolve))
-        yield* Deferred.await(request.written)
-        yield* request.fail
-        yield* accepted
-          ? Deferred.succeed(reply, {})
-          : Deferred.fail(
-            reply,
-            new Protocol.ProtocolError({ reason: new Protocol.Unsupported({ method: "Network.refused" }) })
-          )
-        const exit = yield* Fiber.join(answering)
-        assert.deepStrictEqual(
-          exit,
-          accepted ? Exit.succeed(undefined) : Exit.fail(Kit.ended({ _tag: "Obligation", id: request.id }))
-        )
-        assert.deepStrictEqual(request.ended(), [accepted ? "resolved" : "targetGone"])
-        yield* request.remove
-        assert.strictEqual(request.disabled.times, 1)
-      }).pipe(Effect.scoped))
+  const replies = [
+    { name: "accepted", reply: Effect.succeed({}), exit: "resolved" },
+    {
+      name: "refused as not held",
+      reply: Effect.fail(refusal("Unable to abort request, it has already been processed")),
+      exit: "gone"
+    },
+    { name: "refused otherwise", reply: Effect.fail(refusal("Another refusal")), exit: "held" }
+  ] as const
+
+  for (const { exit: expected, name, reply } of replies) {
+    for (const when of ["before", "during"] as const) {
+      // WebKit accepts some answers for a request it has reported failed, so the answer's reply decides
+      it.effect(`sends the answer once, ${name}, when the failure arrives ${when} it`, () =>
+        Effect.gen(function*() {
+          const gate = yield* Deferred.make<void>()
+          const request = yield* paused(Deferred.await(gate).pipe(Effect.andThen(reply)))
+          if (when === "before") yield* request.fail
+          const answering = yield* Effect.forkChild(Effect.exit(request.resolve))
+          yield* Deferred.await(request.written)
+          if (when === "during") yield* request.fail
+          yield* Deferred.succeed(gate, undefined)
+          const exit = yield* Fiber.join(answering)
+          assert.strictEqual(request.sent.filter((method) => method === "Network.interceptRequestWithError").length, 1)
+          if (expected === "resolved") {
+            assert.deepStrictEqual(exit, Exit.succeed(undefined))
+            assert.deepStrictEqual(request.ended(), ["resolved"])
+          } else if (expected === "gone") {
+            assert.deepStrictEqual(exit, Exit.fail(Kit.ended({ _tag: "Obligation", id: request.id })))
+            assert.deepStrictEqual(request.ended(), ["targetGone"])
+          } else {
+            assert.deepStrictEqual(exit, Exit.fail(Kit.protocolError(refusal("Another refusal"))))
+            assert.deepStrictEqual(request.ended(), [])
+          }
+          // Interception goes off once nothing is held
+          yield* request.remove
+          assert.strictEqual(request.disabled.times, expected === "held" ? 0 : 1)
+        }).pipe(Effect.scoped))
+    }
   }
 })

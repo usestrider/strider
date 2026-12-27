@@ -213,6 +213,17 @@ export const register = (handlers: Kit.Handlers<Event>) =>
 const obligationOf = (state: State, id: Adapter.ObligationId) =>
   Kit.lookup(state.ids, state.obligations, id, () => Kit.ended({ _tag: "Obligation", id }))
 
+/**
+ * WebKit's replies to an answer for a request it holds no longer. Its failure event doesn't say so: it accepts a
+ * continue, and an answer at the response phase, after reporting the request failed.
+ */
+const notHeld = (error: Protocol.ProtocolError) =>
+  error.reason._tag === "Rejected" &&
+    /^(Unable to (fulfill|abort) request, it has already been processed|Missing pending intercept request for given requestId)$/
+      .test(error.reason.description ?? "")
+    ? "webkit:Network:not held"
+    : undefined
+
 export const resolve = Effect.fnUntraced(function*(
   state: State,
   id: Adapter.ObligationId,
@@ -300,7 +311,8 @@ export const resolve = Effect.fnUntraced(function*(
       yield* Kit.answerPause(
         obligation,
         send,
-        (evidence) => state.buffer.run(() => endPause(state, obligation, evidence))
+        (evidence) => state.buffer.run(() => endPause(state, obligation, evidence)),
+        notHeld
       )
       if (decision._tag === "Continue" && obligation.phase === "request") {
         // What WebKit accepted, kept only once it has: a refused continue leaves nothing to report
