@@ -164,10 +164,12 @@ explicit verification status. No extra crash, browser retry, polling or delay is
 A stall probe (`test/integration/stallProbe.ts`) watches every child launched with `--remote-debugging-pipe`
 while `STRIDER_MACOS_CRASH_DATABASE` is set. It captures a child, once, that stops answering:
 
-- **No first reply:** 10 s after its first pipe write nothing has arrived on its fd 4.
-- **Stopped answering:** after a reply, something has been written since the last byte arrived, and nothing has arrived
-  for 10 s after the first such write. The probe then writes one `Browser.getVersion` of its own (id 2^28), which the
-  browser process answers itself. A byte within 5 s means only something in a page is slow, and nothing is recorded.
+- **No first reply:** 10 s after its first command nothing has arrived on its fd 4.
+- **Stopped answering:** after a reply, a command is still unanswered and nothing has arrived for 10 s, counted from
+  the last byte or, if later, the oldest waiting command. The probe then writes one `Browser.getVersion` of its own
+  (id 2^28), which the browser process answers itself. A byte within 5 s means only something in a page is slow, and
+  nothing is recorded. Its reply makes the probe forget the commands then waiting, so a call into a page that never
+  returns costs one ping.
 
 Before pinging or capturing it lets pending reads run, so a blocked test process isn't taken for a stopped browser.
 The capture runs in parallel and blocks no call. It records why it was taken and how long the pipe had been silent; the
@@ -184,13 +186,14 @@ The file is open only around its lock and is close-on-exec, so that lists the lo
 of them but the browser, up to four, it records its `ps` row (pid, ppid, pgid, state, elapsed and CPU time, command)
 and `sample <pid> 2`.
 
-Each command has its own timeout (5–60 s) and keeps its result, ok or failed, independently. Each keeps at most 128 KiB
+Each command has its own timeout (5–20 s) and keeps its result, ok or failed, independently. Each keeps at most 128 KiB
 of output: a longer stack report keeps its head, which holds the main thread's stack, and the line of
 `Google Chrome for Testing Framework` among its binary images, whose load address names that build's unsymbolized
 frames. The capture is written to `.data/macos-crash-reports/stall-probe-<node pid>-<browser pid>.json`, at most 1 MiB
 each (stack reports shortened the same way beyond that) and at most eight files per run, and as a `stall-probe` event
 on the process's connection in the failure trace, with each report shortened to 4 KiB; its `Browser.getVersion` is a
-`stall-probe-ping` event there. The probe's own commands are not traced as processes.
+`stall-probe-ping` event there, with up to eight of the waiting commands. With `STRIDER_TRACE_RETAIN_PASSES=1`,
+passing cases keep the `stall-probe*` events. The probe's own commands are not traced as processes.
 `adapter/StallProbe.test.ts` shows it, with the thresholds lowered, on shell children and on a Chromium stopped with
 `SIGSTOP`, and names a `python3` child holding an exclusive `flock` on a `settings.dat` in a crash database the test
 creates. `test/StallProbe.test.ts` tests when it pings and captures, which processes it samples and how it shortens a

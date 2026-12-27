@@ -162,9 +162,10 @@ const save = (
   if (passing && file !== sharedFile) {
     const needed = new Set(
       entries.filter((entry) =>
-        /^(engine-round-|content-window-|page-call-probe|firefox-script-stall|host-|pointer-|viewport-)/.test(
-          entry.kind
-        )
+        /^(engine-round-|content-window-|page-call-probe|firefox-script-stall|stall-probe|host-|pointer-|viewport-)/
+          .test(
+            entry.kind
+          )
       ).flatMap(ownershipKeys)
     )
     const local = new Set(entries.filter((entry) => entry.kind === "connection").map(connectionKey))
@@ -180,7 +181,7 @@ const save = (
   const diagnostics = passing
     ? [
       ...entries.filter((entry) =>
-        /^(engine-round-|content-window-|page-call-probe|firefox-script-stall|host-|pointer-|viewport-|overflow$|attribution$)/
+        /^(engine-round-|content-window-|page-call-probe|firefox-script-stall|stall-probe|host-|pointer-|viewport-|overflow$|attribution$)/
           .test(entry.kind)
       ),
       ...entries.filter((entry) => entry.kind === "firefox-page-create")

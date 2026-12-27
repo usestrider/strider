@@ -103,8 +103,9 @@
  * before writing, at most 8 files). `scripts/integration-macos.md` states its bounds.
  *
  * In hosted macOS jobs, `stallProbe.ts` adds a `stall-probe` entry to a `--remote-debugging-pipe` child's process
- * connection when the child stops answering: its first pipe write has had no byte back for 10 s, or, after a reply, a
- * later write hasn't and the probe's own `Browser.getVersion` (a `stall-probe-ping` entry) has had none for 5 s more.
+ * connection when the child stops answering: its first command has had no byte back for 10 s, or, after a reply, a
+ * command is still unanswered, nothing has arrived for 10 s and the probe's own `Browser.getVersion` (a
+ * `stall-probe-ping` entry, which lists the waiting commands) has had no byte for 5 s more.
  * The entry holds why it was taken, the process tree, `sample` of the browser and each live descendant, `spindump` of
  * the browser and `sample` of WindowServer (each report shortened to 4 KiB here; up to 128 KiB in its file under
  * `.data/macos-crash-reports/`), `lsof` of fds 0-4, a bounded two-level profile listing, `uptime` and `vm_stat`, the
@@ -167,7 +168,7 @@
  * and late cleanup on a pass, independent of the 16 MiB passing quota below; `scripts/integration-macos.md` says when
  * this applies.
  *
- * STRIDER_TRACE_RETAIN_PASSES=1 additionally saves host/engine, `content-window-*`, `page-call-probe*`, and `firefox-script-stall*` diagnostic entries (plus overflow/attribution),
+ * STRIDER_TRACE_RETAIN_PASSES=1 additionally saves host/engine, `content-window-*`, `page-call-probe*`, `firefox-script-stall*`, and `stall-probe*` diagnostic entries (plus overflow/attribution),
  * and one `firefox-page-create` record per `browsingContext.create` (built, reused, or blank; created, failed, or
  * unanswered; its reply time), from passing scopes for an investigation; passing raw protocol traffic is discarded, except for those scopes. Existing per-scope memory,
  * child spool and payload bounds remain in force. Passing artifacts together consume at most 16 MiB UTF-8 per test

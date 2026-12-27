@@ -71,8 +71,10 @@ if (!prototype[patched]) {
         const write = input.write
         input.write = function(this: Writable, ...args: Parameters<typeof write>) {
           const chunk = args[0]
-          if (typeof chunk === "string" || chunk instanceof Uint8Array) observe(chunk)
-          stall?.sent()
+          if (typeof chunk === "string" || chunk instanceof Uint8Array) {
+            observe(chunk)
+            stall?.sent(chunk)
+          }
           return write.apply(this, args)
         } as typeof write
       }
@@ -81,8 +83,10 @@ if (!prototype[patched]) {
         const emit = output.emit
         output.emit = function(event: string, ...values: Array<unknown>) {
           const chunk = values[0]
-          if (event === "data" && (typeof chunk === "string" || chunk instanceof Uint8Array)) observe(chunk)
-          if (event === "data") stall?.received()
+          if (event === "data" && (typeof chunk === "string" || chunk instanceof Uint8Array)) {
+            observe(chunk)
+            stall?.received(chunk)
+          }
           return emit.call(this, event, ...values)
         }
       }

@@ -5,7 +5,7 @@
  * the runner's load, and every process with the crash database's `settings.dat` open. It observes only; nothing waits
  * on it, and it signals no process of the browser's.
  *
- * After the first reply, a pipe with something sent since its last byte and nothing received for `thresholdMs` gets one
+ * After the first reply, a pipe with a command still unanswered and nothing received for `thresholdMs` gets one
  * `Browser.getVersion` of the probe's own, which the browser process answers itself. A byte within `pingMs` means only
  * something in a page is slow. Silence means the browser is stuck.
  */
@@ -15,6 +15,7 @@ import { mkdirSync, readdirSync, writeFileSync } from "node:fs"
 import { lstat, readdir } from "node:fs/promises"
 import * as path from "node:path"
 import { enabled as nativeEnabled } from "./nativeCrash.ts"
+import { pipeObserver } from "./tracePipe.ts"
 
 export interface Command {
   readonly command: string
@@ -299,7 +300,7 @@ const capture = async (
   const spindump = command(
     "/usr/bin/sudo",
     ["-n", "/usr/sbin/spindump", String(pid), "2", "100", "-stdout", "-onlyTarget"],
-    60_000
+    20_000
   )
   const all = await command("/bin/ps", ["-axo", "pid,ppid,pgid,stat,etime,time,rss,wchan,command"], 5_000)
   const lines = all.output.split("\n")
@@ -312,7 +313,7 @@ const capture = async (
       output: "",
       error: "Not listed by ps"
     })
-    : command("/usr/bin/sudo", ["-n", "/usr/bin/sample", windowServerPid, "2"], 30_000)
+    : command("/usr/bin/sudo", ["-n", "/usr/bin/sample", windowServerPid, "2"], 15_000)
   const { descendants, exited, live } = selectProcesses(all.output, pid)
   const sampled = live.slice(0, limits.sampledDescendants)
   const keep = new Set([pid, ...descendants])
@@ -398,10 +399,30 @@ const summary = (result: Capture) =>
 /** The probe's own pipe ids, clear of Strider's and of the other probes'. Strider ignores a reply it can't match. */
 export const pingId = 2 ** 28
 
+/** The waiting commands a ping's trace entry lists, the oldest first. */
+const listedWaiting = 8
+
+/** A message's id and method; of one cut short, what its start says. */
+const messageOf = (text: string) => {
+  try {
+    const { id, method } = JSON.parse(text) as { id?: unknown; method?: unknown }
+    return { id: typeof id === "number" ? id : undefined, method: typeof method === "string" ? method : undefined }
+  } catch {
+    const id = /^\{"id":(\d+)/.exec(text)?.[1]
+    return { id: id === undefined ? undefined : Number(id), method: /"method":"([^"]+)"/.exec(text)?.[1] }
+  }
+}
+
+/** The whole messages of one direction of the pipe. */
+const messages = (each: (message: ReturnType<typeof messageOf>) => void) =>
+  pipeObserver((kind, text) => {
+    if (kind === "message") each(messageOf(text as string))
+  }, "message")
+
 /**
- * Watches one pipe child and captures it once: when its first pipe write has gone unanswered for
- * `settings.thresholdMs`, or when, after a reply, a later write has and `send`'s command then goes unanswered for
- * `settings.pingMs` too. The exit disarms it.
+ * Watches one pipe child and captures it once: when nothing has ever arrived `settings.thresholdMs` after its first
+ * command, or when, after a reply, a command has waited that long with nothing arriving and `send`'s command then goes
+ * unanswered for `settings.pingMs` too. The exit disarms it.
  */
 export const watch = (
   child: Pick<ChildProcess, "pid" | "exitCode" | "signalCode">,
@@ -411,16 +432,12 @@ export const watch = (
   send?: (message: string) => boolean
 ) => {
   let done = false
-  let replied = false
-  let lastByte = 0
-  /** When the first write since the last byte was made. */
-  let unanswered: number | undefined
+  let lastByte: number | undefined
+  let chunks = 0
+  /** The commands sent and not yet answered, in the order sent. */
+  const waiting = new Map<number, { readonly method: string | undefined; readonly at: number }>()
   let pinged = false
   let timer: ReturnType<typeof setTimeout> | undefined
-  const after = (milliseconds: number, then: () => void) => {
-    timer = setTimeout(then, milliseconds)
-    timer.unref()
-  }
   const stop = () => {
     clearTimeout(timer)
     timer = undefined
@@ -433,11 +450,27 @@ export const watch = (
   const running = () => child.pid !== undefined && child.exitCode === null && child.signalCode === null
   // A blocked test process runs its timers before it reads what waits in the pipe, so let it read first.
   // The immediate stays ref'd: an unref'd one waits in the poll for something else to wake the loop.
-  const unlessRead = (then: () => void) => {
-    const since = unanswered
-    setImmediate(() => {
-      // A byte read meanwhile cleared or moved `unanswered`.
-      if (!done && since !== undefined && unanswered === since && running()) then()
+  const after = (milliseconds: number, then: () => void) => {
+    const armed = setTimeout(() =>
+      setImmediate(() => {
+        if (done || timer !== armed || !running()) return
+        timer = undefined
+        then()
+      }), milliseconds)
+    armed.unref()
+    timer = armed
+  }
+  /** Counted from the last byte or, if later, the oldest waiting command. */
+  const left = (oldest: number) => Math.max(lastByte ?? 0, oldest) + settings.thresholdMs - performance.now()
+  const arm = () => {
+    const oldest = waiting.values().next().value
+    if (done || pinged || timer !== undefined || oldest === undefined) return
+    after(Math.max(0, left(oldest.at)), () => {
+      const first = waiting.values().next().value
+      if (first === undefined) return
+      if (left(first.at) > 0) return arm()
+      if (lastByte === undefined) take("no-first-reply", first.at)
+      else ping()
     })
   }
   const take = (reason: Capture["reason"], since: number) => {
@@ -457,23 +490,47 @@ export const watch = (
     if (send === undefined) return
     const message = { id: pingId, method: "Browser.getVersion" }
     if (!send(`${JSON.stringify(message)}\0`)) return
-    trace("stall-probe-ping", message)
+    const now = performance.now()
+    trace("stall-probe-ping", {
+      ...message,
+      silentMs: Math.round(now - lastByte!),
+      waitingCount: waiting.size,
+      waiting: [...waiting].slice(0, listedWaiting).map(([id, { at, method }]) => ({
+        id,
+        method,
+        waitedMs: Math.round(now - at)
+      }))
+    })
     pinged = true
-    after(settings.pingMs, () => unlessRead(() => take("stopped-answering", lastByte)))
+    const before = chunks
+    after(settings.pingMs, () => {
+      if (chunks === before) return take("stopped-answering", lastByte!)
+      // Something arrived, but not yet the reply.
+      pinged = false
+      arm()
+    })
   }
-  const check = () => unlessRead(() => replied ? ping() : take("no-first-reply", unanswered!))
+  const sent = messages(({ id, method }) => {
+    if (id !== undefined) waiting.set(id, { method, at: performance.now() })
+  })
+  const received = messages(({ id }) => {
+    if (id === undefined) return
+    if (id !== pingId) return void waiting.delete(id)
+    // The browser answers, so what still waits is slow in a page: forgotten, so it costs no other ping.
+    waiting.clear()
+  })
   return {
-    sent: () => {
-      if (done || pinged) return
-      // One timer from the first write since the last byte; later writes don't move it.
-      unanswered ??= performance.now()
-      if (timer === undefined) after(settings.thresholdMs, check)
+    sent: (chunk: string | Uint8Array) => {
+      if (done) return
+      sent(chunk)
+      arm()
     },
-    received: () => {
-      replied = true
+    received: (chunk: string | Uint8Array) => {
+      if (done) return
       lastByte = performance.now()
-      unanswered = undefined
-      stop()
+      chunks++
+      received(chunk)
+      if (waiting.size === 0) stop()
     },
     exited: disarm
   }
