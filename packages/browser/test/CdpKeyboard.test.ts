@@ -1,4 +1,8 @@
-/** The editing commands Chromium's adapter sends with a key on macOS, without which a shortcut there edits nothing. */
+/**
+ * What Chromium's adapter adds to a key event: the editing command it sends with a key on macOS, without which a
+ * shortcut there edits nothing, and the `char` event after a key held with the access key modifiers, without which
+ * no element's `accesskey` fires.
+ */
 import { assert, describe, it } from "@effect/vitest"
 import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
@@ -14,7 +18,7 @@ const linux = "Mozilla/5.0 (X11; Linux x86_64) HeadlessChrome/155.0.0.0"
 const stroke = (
   type: "down" | "up",
   { code, key }: Pick<Keys.Definition, "key" | "code">,
-  held: ReadonlyArray<"Control" | "Meta" | "Shift"> = []
+  held: ReadonlyArray<"Alt" | "Control" | "Meta" | "Shift"> = []
 ): Adapter.InputEvent => ({
   _tag: "Key",
   type,
@@ -22,7 +26,7 @@ const stroke = (
   code,
   text: Option.none(),
   modifiers: {
-    alt: false,
+    alt: held.includes("Alt"),
     control: held.includes("Control"),
     meta: held.includes("Meta"),
     shift: held.includes("Shift")
@@ -30,8 +34,8 @@ const stroke = (
   autoRepeat: false
 })
 
-/** Sends `events` to a page of a browser with this user agent, and returns each key event's type and `commands`. */
-const commandsSent = (userAgent: string, events: ReadonlyArray<Adapter.InputEvent>) =>
+/** Sends `events` to a page of a browser with this user agent, and returns each key event's parameters. */
+const keyEventsSent = (userAgent: string, events: ReadonlyArray<Adapter.InputEvent>) =>
   withProtocolScheduler((drain) =>
     Effect.gen(function*() {
       const browser = yield* makeBrowser
@@ -84,12 +88,15 @@ const commandsSent = (userAgent: string, events: ReadonlyArray<Adapter.InputEven
       })
       yield* drain
       yield* adapter.dispatchInput(page!.page, events)
-      return sent.flatMap((command) =>
-        command.method === "Input.dispatchKeyEvent"
-          ? [[command.params?.type, command.params?.key, command.params?.commands]]
-          : []
-      )
+      return sent.flatMap((command) => command.method === "Input.dispatchKeyEvent" ? [command.params ?? {}] : [])
     }).pipe(Effect.scoped)
+  )
+
+/** Each key event's type, key, and `commands`. */
+const commandsSent = (userAgent: string, events: ReadonlyArray<Adapter.InputEvent>) =>
+  Effect.map(
+    keyEventsSent(userAgent, events),
+    (sent) => sent.map((params) => [params.type, params.key, params.commands])
   )
 
 describe("macOS editing commands", () => {
@@ -134,5 +141,78 @@ describe("macOS editing commands", () => {
     Effect.gen(function*() {
       const sent = yield* commandsSent(linux, [stroke("down", a, ["Meta"])])
       assert.deepStrictEqual(sent, [["rawKeyDown", "a", undefined]])
+    }))
+})
+
+describe("access keys", () => {
+  const x = Keys.definition("x")!
+  const types = (userAgent: string, events: ReadonlyArray<Adapter.InputEvent>) =>
+    Effect.map(keyEventsSent(userAgent, events), (sent) => sent.map((params) => params.type))
+
+  it.effect("follows the key down with the character a person's key press sends", () =>
+    Effect.gen(function*() {
+      const sent = yield* keyEventsSent(linux, [stroke("down", x, ["Alt"]), stroke("up", x, ["Alt"])])
+      assert.deepStrictEqual(sent.map((params) => params.type), ["rawKeyDown", "char", "keyUp"])
+      assert.deepStrictEqual(sent[1], {
+        type: "char",
+        modifiers: 1,
+        autoRepeat: false,
+        text: "x",
+        unmodifiedText: "x",
+        isSystemKey: true
+      })
+    }))
+
+  it.effect("sends it with Shift held too, as the character Shift gives", () =>
+    Effect.gen(function*() {
+      const sent = yield* keyEventsSent(linux, [stroke("down", { key: "X", code: "KeyX" }, ["Alt", "Shift"])])
+      assert.deepStrictEqual(sent.map((params) => [params.type, params.text]), [
+        ["rawKeyDown", undefined],
+        ["char", "X"]
+      ])
+    }))
+
+  it.effect("sends none for another chord, a named key, or a key up", () =>
+    Effect.gen(function*() {
+      const sent = yield* types(linux, [
+        stroke("down", x),
+        stroke("down", x, ["Control"]),
+        stroke("down", x, ["Meta"]),
+        stroke("down", x, ["Control", "Alt"]),
+        stroke("down", x, ["Alt", "Meta"]),
+        stroke("down", Keys.definition("ArrowLeft")!, ["Alt"]),
+        stroke("down", Keys.modifier("Alt"), ["Alt"]),
+        stroke("up", x, ["Alt"])
+      ])
+      assert.deepStrictEqual(sent, [...Array.from({ length: 7 }, () => "rawKeyDown"), "keyUp"])
+    }))
+
+  it.effect("takes Control and Alt together on macOS", () =>
+    Effect.gen(function*() {
+      const sent = yield* types(macintosh, [
+        stroke("down", x, ["Alt"]),
+        stroke("down", x, ["Control"]),
+        stroke("down", x, ["Control", "Alt", "Meta"]),
+        stroke("down", x, ["Control", "Alt"]),
+        stroke("down", { key: "X", code: "KeyX" }, ["Shift", "Control", "Alt"])
+      ])
+      assert.deepStrictEqual(sent, [
+        "rawKeyDown",
+        "rawKeyDown",
+        "rawKeyDown",
+        "rawKeyDown",
+        "char",
+        "rawKeyDown",
+        "char"
+      ])
+    }))
+
+  it.effect("keeps a macOS editing command on the key down", () =>
+    Effect.gen(function*() {
+      const sent = yield* commandsSent(macintosh, [stroke("down", Keys.definition("b")!, ["Control", "Alt"])])
+      assert.deepStrictEqual(sent, [
+        ["rawKeyDown", "b", ["moveWordBackward"]],
+        ["char", undefined, undefined]
+      ])
     }))
 })
