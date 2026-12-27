@@ -8,7 +8,7 @@
  * has just loaded and not drawn yet. While a button is held, mouse input goes to the frame that got the press, so a
  * release outside it still reaches it, until that frame goes away; the wheel goes by its point. A frame may be
  * scaled, turned, or zoomed. Firefox can't map a point into a frame that perspective, preserved 3D depth, or a turning
- * motion path takes out of its plane: input into one of another origin, or into a frame of another origin inside one,
+ * motion path takes out of its plane: input into a cross-site one, or into a cross-site frame inside one,
  * fails with `Unsupported`, and nothing is sent.
  *
  * @stability unstable

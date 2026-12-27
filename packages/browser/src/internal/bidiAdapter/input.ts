@@ -82,13 +82,14 @@ const delivered = (target: PointerTarget): PointerTarget => {
 
 /**
  * The context pointer input that names no frame goes on at a point in the page's coordinates, and its origin.
- * Firefox delivers page coordinates into a frame of the page's origin but not into one of another, so in a context
+ * Firefox delivers page coordinates into a frame of the page's site but not into a cross-site one, so in a context
  * holding a frame whose origin isn't its parent's (`crossesOrigin`) the boxes of its frame elements are read
  * (`frameBoxes`), once in an operation, and a point outside all of them stays in that context. A point inside one is
  * hit-tested in a sandbox, through open shadow roots, so an element drawn over the frame keeps the point, and where
  * it lands on a frame's element, the search goes on in that frame's context, from the element's content box, or from
  * its plane (`Geometry.read`) where it isn't only moved. What is found is then reached as a named frame is
- * (`delivered`). A context holding none costs no call, a point outside its frames one call in an operation, and a
+ * (`delivered`). A frame of the context's site that holds no cross-site frame needs neither: the context reaches it as
+ * it is, so the search ends before reading its plane, which Firefox can't read for every frame. A context holding none costs no call, a point outside its frames one call in an operation, and a
  * point inside one more for each level; a point that hits no frame element ends the search where it is.
  */
 const framelessContext = Effect.fnUntraced(function*(state: State, page: NavigableEntry, x: number, y: number) {
@@ -115,9 +116,9 @@ const framelessContext = Effect.fnUntraced(function*(state: State, page: Navigab
     if (child === undefined || child.page !== page || numbers.length !== 4 || numbers.some(Number.isNaN)) break
     let matrix = Matrix.translation(numbers[0]!, numbers[1]!)
     if (moved?.type !== "boolean" || !moved.value) {
-      // A frame of the context's origin that holds none of another is reached from the context, as Firefox places the
+      // A frame of the context's site that holds no cross-site one is reached from the context, as Firefox places the
       // point, so no plane is needed
-      if (originOf(child) === originOf(sent.navigable) && !crossesOrigin(child)) break
+      if (siteOfContext(child) === siteOfContext(sent.navigable) && !crossesSite(child)) break
       const document = sent.navigable.document
       if (document === undefined || element?.type !== "node" || element.sharedId === undefined) break
       const plane = yield* Geometry.read(state, { document: document.id, binding: element.sharedId }, "frame").pipe(
@@ -143,7 +144,7 @@ type Box = readonly [number, number, number, number]
  * context. A context whose boxes couldn't be read holds `undefined`, and its points are hit-tested. The boxes are
  * those of the operation's start: a frame that moves, grows or appears while an operation's events are sent, as
  * one its own input scrolls or a page's handler inserts, is where it was, so a point that has come into the frame
- * since goes to the context above it, which Firefox doesn't deliver into a frame of another origin.
+ * since goes to the context above it, which Firefox doesn't deliver into a cross-site frame.
  */
 const operationBoxes = new WeakMap<
   Operation.Record,
@@ -249,6 +250,10 @@ const namedTarget = (
   return delivered(at.navigable === target ? at : targetAt(target, frame.matrix, onPage))
 }
 
+/** Whether a context holds, at any depth, a frame of another site than its parent's. */
+const crossesSite = (navigable: NavigableEntry): boolean =>
+  [...navigable.children].some((child) => siteOfContext(child) !== siteOfContext(navigable) || crossesSite(child))
+
 /** The origin of a context's document; one at `about:` has its parent's, as `about:blank` and `srcdoc` do. */
 const originOf = (navigable: NavigableEntry): string | undefined => {
   const url = navigable.document?.url
@@ -259,8 +264,11 @@ const originOf = (navigable: NavigableEntry): string | undefined => {
 }
 
 /**
- * Whether a context holds, at any depth, a frame whose origin isn't its parent's. Origin is narrower than site, so
- * this also holds for a frame of the same site and another origin, which costs a call it didn't need.
+ * Whether a context holds, at any depth, a frame whose origin isn't its parent's: where the search for the frame
+ * under a point looks further. Firefox divides input by site (`crossesSite`), and origin is narrower, so this also
+ * holds for a frame of the same site and another origin, which costs a call it didn't need. It is kept so, as are the
+ * pointer's moves between frames (`ownOrigin`), since that is how untransformed frames get their input. Whether a
+ * frame needs its plane read is by site, as a plane that isn't needed may be one that can't be read.
  */
 const crossesOrigin = (navigable: NavigableEntry): boolean =>
   [...navigable.children].some((child) => originOf(child) !== originOf(navigable) || crossesOrigin(child))
@@ -317,7 +325,10 @@ const contextsAbove = (navigable: NavigableEntry): ReadonlyArray<NavigableEntry>
   return chain
 }
 
-/** Whether a frame's document has another origin than its parent's, which Firefox delivers no page coordinates into. */
+/**
+ * Whether a frame's document has another origin than its parent's, which the pointer's moves between frames treat as
+ * a document of its own, though Firefox divides input by site.
+ */
 const ownOrigin = (navigable: NavigableEntry): boolean =>
   navigable.parent !== undefined && originOf(navigable) !== originOf(navigable.parent)
 
@@ -379,8 +390,8 @@ export const dispatchInput = Effect.fnUntraced(
         Kit.unsupported("input.mediaKeys", `WebDriver has no key for ${media.code}`)
       ))
     }
-    // Firefox doesn't deliver page coordinates into a frame of another origin, so input aimed inside a frame goes to
-    // the frame's own context, in its own coordinates
+    // Firefox doesn't deliver page coordinates into a cross-site frame, so input aimed inside a frame goes to the
+    // frame's own context, in its own coordinates, or where Firefox would misplace those, to its process's outermost one
     const named = namedTarget(state, navigable.page, frame)
     // Keys go to the frame itself, whichever context its pointer input goes to
     const focused = (frame === undefined ? undefined : state.navigablesById.get(frame.frame)) ?? navigable.page

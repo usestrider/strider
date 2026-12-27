@@ -119,9 +119,11 @@ interface ErrorMatcher {
   ends, or its renderer crashes; a wheel goes by its
   point. Firefox doesn't deliver page coordinates into a cross-site frame, so the BiDi adapter does the same on a
   context holding a frame of another origin than its parent's (it delivers page coordinates into one of the page's
-  origin): it reads that context's frame boxes once in an operation, in a sandbox, sends a point outside them on the
+  site, so this looks further than it needs to for one of the same site and another origin): it reads that context's frame boxes once in an operation, in a sandbox, sends a point outside them on the
   context, and hit-tests a point inside one with one `script.callFunction` a level, through open shadow roots, sending
-  to the frame's context; BiDi refuses a point outside that context's viewport, so a move outside the frame while a
+  to the frame's context. Firefox divides this by site, so a frame's plane is read only where the frame, or one it
+  holds, is cross-site, and input into a same-site frame below a transformed one goes to its process's outermost
+  context; BiDi refuses a point outside that context's viewport, so a move outside the frame while a
   button is held there is left out, and the release is sent at the pointer's last point in the frame. Neither
   browser tells a document the pointer crossed into another process's: Chromium hands `Input.dispatchMouseEvent` to
   the widget under its point, around the input router that sends a real pointer's leave, and Firefox delivers a move
