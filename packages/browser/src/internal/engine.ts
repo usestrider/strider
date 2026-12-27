@@ -46,7 +46,8 @@
  *   The document's `head` isn't searched.
  * - **`getByRole`** takes the first role token the engine knows from `role`, or else the implicit role under
  *   HTML-AAM, and computes the accessible name under accname 1.2, reading text from content in its CSS
- *   `text-transform`, as Chromium does, where text matchers and snapshots read it as written.
+ *   `text-transform`, and a block's first letter in its `::first-letter`'s, as Chromium does, where text matchers and
+ *   snapshots read it as written.
  * - **Actions** take an initial stability sample immediately, then check at each animation frame until the
  *   checks pass or the round's cap runs out. The checks (CONCEPTS.md §8) are visible, enabled, notInert,
  *   inViewport (scrolling into view once), stable across `frames` rendering updates, and receivesPointer at
@@ -3164,13 +3165,14 @@ export function engine(
    * does any value on the element itself without alternative text. `part` asks for one part instead: the
    * alternative text alone, `undefined` without one, or the visible content before the `/`. There, a `counter()`
    * or `counters()` reads as `counterEnd` of its style, `no-open-quote` and `no-close-quote` as nothing, and any
-   * other value that isn't a string, such as an image, as an object replacement character (U+FFFC).
+   * other value that isn't a string, such as an image, as an object replacement character (U+FFFC). `literal` is the
+   * visible content with each counter left out.
    */
   const parseCssContent = (
     element: Element,
     value: string,
     pseudo: boolean,
-    part?: "alternative" | "visible"
+    part?: "alternative" | "visible" | "literal"
   ): string | undefined => {
     // The value of an `other` token is what the visible content reads it as
     type Token = { readonly kind: "string" | "attr" | "slash" | "other"; readonly value: string }
@@ -3240,7 +3242,8 @@ export function engine(
         const other = value.slice(start, i)
         const counter = /^(counters?)\(/i.exec(other)
         let read = /^no-(open|close)-quote$/i.test(other) ? "" : "\ufffc"
-        if (counter !== null) {
+        if (counter !== null && part === "literal") read = ""
+        else if (counter !== null) {
           // The style follows the counter's name, and for `counters()` the separator; left out, it is decimal
           const from = args[counter[1]!.length === "counter".length ? 1 : 2]
           read = counterEnd(from === undefined ? "decimal" : value.slice(from, i - 1).trim())
@@ -3250,12 +3253,13 @@ export function engine(
     }
     const slash = tokens.findIndex((token) => token.kind === "slash")
     if (slash === -1 && (part === "alternative" || (part === undefined && !pseudo))) return undefined
-    const parts = slash === -1 ? tokens : part === "visible" ? tokens.slice(0, slash) : tokens.slice(slash + 1)
+    const visible = part === "visible" || part === "literal"
+    const parts = slash === -1 ? tokens : visible ? tokens.slice(0, slash) : tokens.slice(slash + 1)
     let out = ""
     for (const token of parts) {
       if (token.kind === "string") out += token.value
       else if (token.kind === "attr") out += dom.getAttribute(element, token.value) ?? ""
-      else if (part === "visible" && token.kind === "other") out += token.value
+      else if (visible && token.kind === "other") out += token.value
       else return undefined
     }
     return out
@@ -3525,17 +3529,19 @@ export function engine(
   /**
    * How a walk back through rendered text treats a pseudo-element's box, by its own computed style, as `BoxKind`
    * treats an element's: `none` when it generates no box (no `content`, or `display: none`), `outOfFlow` when
-   * absolutely or fixed positioned, `float` when floated, `inline` for an inline box (or `display: contents`),
-   * `inlineLevel` for another inline-level box, such as an `inline-block`, and `block` for a block-level one. The
-   * host's name plays no part, so a button's `::before` is not a replaced element.
+   * absolutely or fixed positioned, `float` when floated, `inline` for an inline box (or `display: contents`,
+   * which makes no box for `position` or `float` to apply to), `inlineLevel` for another inline-level box, such as
+   * an `inline-block`, and `block` for a block-level one. The host's name plays no part, so a button's `::before`
+   * is not a replaced element.
    */
   type GeneratedKind = "none" | "outOfFlow" | "float" | "inline" | "inlineLevel" | "block"
   const generatedKind = (style: CSSStyleDeclaration): GeneratedKind => {
     const display = style.display
     if (style.content === "none" || style.content === "normal" || display === "none") return "none"
+    if (display === "contents") return "inline"
     if (style.position === "absolute" || style.position === "fixed") return "outOfFlow"
     if (style.cssFloat !== "none" && style.cssFloat !== "") return "float"
-    if (display === "inline" || display === "contents") return "inline"
+    if (display === "inline") return "inline"
     return display.startsWith("inline") || display.startsWith("ruby") ? "inlineLevel" : "block"
   }
 
@@ -3768,18 +3774,349 @@ export function engine(
     }
   }
 
+  /** Whether an element's `white-space` keeps the newlines in its text, each of which ends a line. */
+  const preservesNewlines = (style: CSSStyleDeclaration): boolean => /pre|preserve|break-spaces/.test(style.whiteSpace)
+
+  /**
+   * The white space a first letter comes after, as Chromium skips it: what `\s` matches, but U+2029, U+202F, and
+   * U+FEFF, each of which is a letter.
+   */
+  const FIRST_LETTER_SPACES = /^(?:(?![\u2029\u202f\ufeff])\s)*/
+  const firstLetterSpaces = (text: string): string => FIRST_LETTER_SPACES.exec(text)![0]
+
+  /** Whether text holds no more than the white space a first letter comes after, and ends no line. */
+  const onlySpaces = (text: string, style: () => CSSStyleDeclaration | undefined): boolean => {
+    if (firstLetterSpaces(text).length !== text.length) return false
+    const held = text.includes("\n") ? style() : undefined
+    return held === undefined || !preservesNewlines(held)
+  }
+
+  /**
+   * How a `::first-letter` meets a box of a `display`:
+   * - `inline`: an outer block's reaches in, and the box has none of its own;
+   * - `block`: an outer block's reaches in, and the box's own applies;
+   * - `own`: the box's own applies, and no outer block's reaches in;
+   * - `apart`: neither.
+   */
+  const firstLetterBox = (display: string): "inline" | "block" | "own" | "apart" => {
+    switch (display) {
+      case "inline":
+      case "contents":
+      case "ruby":
+      case "ruby-base":
+      case "inline list-item":
+        return "inline"
+      case "block":
+      case "list-item":
+      case "flow-root":
+      case "flow-root list-item":
+        return "block"
+      case "inline-block":
+      case "inline flow-root list-item":
+      case "table-cell":
+      case "table-caption":
+        return "own"
+      default:
+        return "apart"
+    }
+  }
+
+  /**
+   * How a `::first-letter` meets an element of a `display`. A button's own applies whatever its box, and no outer
+   * block's reaches in, short of a flex, grid, `ruby`, `inline list-item`, or `-webkit-` box, which has neither.
+   */
+  const elementFirstLetterBox = (element: Element, display: string): ReturnType<typeof firstLetterBox> =>
+    dom.localName(element) !== "button"
+      ? firstLetterBox(display)
+      : /flex|grid|ruby|inline list-item|-webkit-/.test(display)
+      ? "apart"
+      : "own"
+
+  /**
+   * Whether a box that a first letter meets as `meets`, in the box of `parent`, starts no line of the block around
+   * it: a flex or grid item, or a block inside an inline.
+   */
+  const startsNoLine = (parent: Element | null, meets: ReturnType<typeof firstLetterBox>): boolean => {
+    let box = parent
+    while (box !== null && getComputedStyle(box).display === "contents") box = flatParent(box)
+    if (box === null) return true
+    const outer = getComputedStyle(box).display
+    return /flex|grid/.test(outer) || (meets === "block" && elementFirstLetterBox(box, outer) === "inline")
+  }
+
+  /** Whether a pseudo-element renders nothing that takes a block's first letter, which a counter doesn't. */
+  const generatedPassesFirstLetter = (element: Element, pseudo: "::before" | "::after"): boolean => {
+    const style = getComputedStyle(element, pseudo)
+    const kind = generatedKind(style)
+    if (kind === "none" || kind === "outOfFlow" || kind === "float") return true
+    if (firstLetterBox(style.display) !== "inline") return false
+    return onlySpaces(parseCssContent(element, style.content, true, "literal") ?? "", () => style)
+  }
+
+  /**
+   * Whether a node renders nothing that takes a block's first letter from what follows it, as Chromium looks for that
+   * letter: white space, floats, positioned boxes, and inline boxes that hold no more than these are
+   * passed over, while other text, hidden or not, and every other box take the letter or leave the block without one.
+   */
+  const passesFirstLetter = (node: Node): boolean => {
+    let passes = passedFirstLetter.get(node)
+    if (passes === undefined) passedFirstLetter.set(node, passes = looksPastForFirstLetter(node))
+    return passes
+  }
+
+  /**
+   * Each `passesFirstLetter`, kept until the tree caches clear: every later name in a block walks what comes before
+   * it.
+   */
+  const passedFirstLetter = new Map<Node, boolean>()
+  const looksPastForFirstLetter = (node: Node): boolean => {
+    if (isText(node)) {
+      return onlySpaces(dom.nodeValue(node) ?? "", () => {
+        const parent = nodeParent(node)
+        return parent === null ? undefined : getComputedStyle(parent)
+      })
+    }
+    if (!(isElement(node)) || SKIPPED.has(dom.localName(node))) return true
+    const style = getComputedStyle(node)
+    if (style.display === "none") return true
+    if (style.display !== "contents") {
+      if (style.position === "absolute" || style.position === "fixed") return true
+      if (style.cssFloat !== "none" && style.cssFloat !== "") return true
+      const name = dom.localName(node)
+      if (firstLetterBox(style.display) !== "inline" || INLINE_REPLACED.has(name) || name === "wbr") return false
+    }
+    return generatedPassesFirstLetter(node, "::before") && renderedChildNodes(node).every(passesFirstLetter) &&
+      generatedPassesFirstLetter(node, "::after")
+  }
+
+  /**
+   * Whether a pseudo-element makes no box in the flow: it has no content, or is floated or positioned. A
+   * `display: contents` one with any content, `""` included, counts as a box, as Chromium counts it.
+   */
+  const generatedMakesNoBox = (element: Element, pseudo: "::before" | "::after"): boolean => {
+    const style = getComputedStyle(element, pseudo)
+    const kind = generatedKind(style)
+    return kind === "none" || kind === "outOfFlow" || kind === "float"
+  }
+
+  /**
+   * Whether a node makes no box in the flow. An in-flow block after a box that does isn't on the first line of the
+   * block around them, however little that box renders.
+   */
+  const makesNoBox = (node: Node): boolean => {
+    let none = madeNoBox.get(node)
+    if (none === undefined) madeNoBox.set(node, none = looksForNoBox(node))
+    return none
+  }
+
+  /** Each `makesNoBox`, kept as `passedFirstLetter` is. */
+  const madeNoBox = new Map<Node, boolean>()
+  const looksForNoBox = (node: Node): boolean => {
+    if (isText(node)) {
+      const text = dom.nodeValue(node) ?? ""
+      if (!blank(text)) return false
+      const parent = text === "" ? null : nodeParent(node)
+      return parent === null || !preservesNewlines(getComputedStyle(parent))
+    }
+    if (!(isElement(node)) || SKIPPED.has(dom.localName(node))) return true
+    const style = getComputedStyle(node)
+    if (style.display === "none") return true
+    if (style.display !== "contents") {
+      return style.position === "absolute" || style.position === "fixed" ||
+        (style.cssFloat !== "none" && style.cssFloat !== "")
+    }
+    return generatedMakesNoBox(node, "::before") && renderedChildNodes(node).every(makesNoBox) &&
+      generatedMakesNoBox(node, "::after")
+  }
+
+  /**
+   * Whether everything before a node among its parent's children passes the first letter on to it. Before text and
+   * inline boxes, which share a line with an empty inline box, that is `passesFirstLetter`; before an in-flow
+   * `block`, it is `makesNoBox`.
+   */
+  const firstAmongSiblings = (node: Node, block: boolean): boolean => {
+    const passes = block ? makesNoBox : passesFirstLetter
+    for (let sibling = previousFlatSibling(node); sibling !== null; sibling = previousFlatSibling(sibling)) {
+      if (!passes(sibling)) return false
+    }
+    return true
+  }
+
+  /** Whether a block around has a `::first-letter` of this `text-transform`, other than that block's own. */
+  const outerFirstLetterHas = (block: Element, transform: string): boolean => {
+    for (let box = flatParent(block); box !== null; box = flatParent(box)) {
+      const style = getComputedStyle(box)
+      if (style.display === "contents") continue
+      const meets = elementFirstLetterBox(box, style.display)
+      if (meets === "inline") continue
+      if (meets === "apart") return false
+      const outer = getComputedStyle(box, "::first-letter").textTransform
+      if (outer === transform && outer !== style.textTransform) return true
+      if (meets === "own") return false
+    }
+    return false
+  }
+
+  /**
+   * Whether the `::first-letter` WebKit computes for a block can be an outer block's. WebKit gives a block with no
+   * such rule the one of a block around it wherever the block comes first in its parent, without asking whether
+   * that parent comes first in turn, and computed style doesn't say whose it is. It can be an outer one's when a
+   * block around has a `::first-letter` with the same `text-transform`, other than that block's own. WebKit stops
+   * giving a block the outer one where text comes before it among its siblings, or an element whose computed
+   * `display` can have a first letter, floated and positioned ones included. This misses a block with its own rule
+   * of the same transform as an outer one, with no such sibling to tell them apart, whose letter is then read only
+   * if the outer one reaches it.
+   */
+  const canBeOuterFirstLetter = (block: Element, transform: string): boolean => {
+    // Asked first: the walk over the siblings grows with their number, and each block of a row would make it
+    if (!outerFirstLetterHas(block, transform)) return false
+    for (let sibling = previousFlatSibling(block); sibling !== null; sibling = previousFlatSibling(sibling)) {
+      if (isText(sibling)) {
+        if (!blank(dom.nodeValue(sibling) ?? "")) return false
+      } else if (isElement(sibling)) {
+        // The computed `display`, for a button too
+        const display = getComputedStyle(sibling).display
+        if (/^(block|list-item|flow-root|inline-block|table-cell|table-caption)$/.test(display)) return false
+      }
+    }
+    return true
+  }
+
+  /**
+   * The `::first-letter` style that the first letter of a text node, or of an element's `::before` or `::after`,
+   * renders in: that of the innermost block container it is first in whose `::first-letter` has a
+   * `text-transform` other than the block's own, or `undefined` for none. Computed style can't tell a block with no
+   * `::first-letter` rule from one whose rule leaves `text-transform` as the block's, so an inner block that styles
+   * only, say, its first letter's color doesn't stop an outer block's transform, where it does in Chromium.
+   */
+  const firstLetterStyle = (
+    node: Node,
+    pseudo?: "::before" | "::after",
+    known?: CSSStyleDeclaration
+  ): CSSStyleDeclaration | undefined => {
+    let element: Element
+    // Whether the walk has yet to read the `::before` of the element it is at
+    let before = true
+    // Whether the box the walk climbs from is an in-flow block, which only boxless content may come before
+    let block = false
+    if (isElement(node)) {
+      element = node
+      const generated = getComputedStyle(element, pseudo)
+      const kind = generatedKind(generated)
+      if (kind === "none" || kind === "outOfFlow" || kind === "float") return undefined
+      const box = firstLetterBox(generated.display)
+      if (box !== "inline" && box !== "block") return undefined
+      if (startsNoLine(element, box)) return undefined
+      block = box === "block"
+      if (pseudo === "::after") {
+        if (!renderedChildNodes(element).every(block ? makesNoBox : passesFirstLetter)) return undefined
+      } else before = false
+    } else {
+      const parent = nodeParent(node)
+      if (parent === null || !firstAmongSiblings(node, false)) return undefined
+      element = parent
+    }
+    // The style of the element a text node is in, when the caller has it
+    let held = isElement(node) ? undefined : known
+    for (;;) {
+      if (before && !(block ? generatedMakesNoBox : generatedPassesFirstLetter)(element, "::before")) return undefined
+      before = true
+      const style = held ?? getComputedStyle(element)
+      held = undefined
+      const display = style.display
+      if (display !== "contents") {
+        const name = dom.localName(element)
+        // A button is the only box of those that are never read through whose text is its own to style
+        if (isSVGElement(element) || (INLINE_REPLACED.has(name) && name !== "button")) return undefined
+        const meets = elementFirstLetterBox(element, display)
+        if (meets === "apart") return undefined
+        if (meets !== "inline") {
+          const letter = getComputedStyle(element, "::first-letter")
+          if (
+            letter.textTransform !== style.textTransform &&
+            !(webkit && canBeOuterFirstLetter(element, letter.textTransform))
+          ) return letter
+        }
+        if (
+          meets === "own" || style.position === "absolute" || style.position === "fixed" ||
+          (style.cssFloat !== "none" && style.cssFloat !== "")
+        ) return undefined
+        if (startsNoLine(flatParent(element), meets)) return undefined
+        block = meets === "block"
+      }
+      const parent = nodeParent(element)
+      if (parent === null || !firstAmongSiblings(element, block)) return undefined
+      element = parent
+    }
+  }
+
+  /**
+   * Each `firstLetterStyle`, of a text node or of an element's `::before` or `::after`, kept until the tree caches
+   * clear: many names can read the same text.
+   */
+  const firstLetters = new Map<Node, Map<string | undefined, CSSStyleDeclaration | undefined>>()
+  const cachedFirstLetterStyle = (
+    node: Node,
+    pseudo?: "::before" | "::after",
+    parentStyle?: CSSStyleDeclaration
+  ): CSSStyleDeclaration | undefined => {
+    let found = firstLetters.get(node)
+    if (found === undefined) firstLetters.set(node, found = new Map())
+    else if (found.has(pseudo)) return found.get(pseudo)
+    const letter = firstLetterStyle(node, pseudo, parentStyle)
+    found.set(pseudo, letter)
+    return letter
+  }
+
+  /** The letters a `::first-letter` styles: any punctuation before and after the first character other than space. */
+  const PUNCTUATION = /^[\p{Ps}\p{Pe}\p{Pi}\p{Pf}\p{Po}]*/u
+
+  /** The grapheme segmenter a first letter is found with, made on its first use. */
+  let graphemeSegmenter: Intl.Segmenter | undefined
+
+  /**
+   * How many code units at the start of a text a `::first-letter` styles: leading white space, punctuation, one
+   * character, and the punctuation after it, or none when no character follows the space and punctuation.
+   */
+  const firstLetterLength = (text: string): number => {
+    const spaces = firstLetterSpaces(text).length
+    const start = spaces + PUNCTUATION.exec(text.slice(spaces))![0].length
+    const rest = text.slice(start)
+    if (rest === "" || firstLetterSpaces(rest) !== "") return 0
+    graphemeSegmenter ??= new Intl.Segmenter()
+    const letter = graphemeSegmenter.segment(rest)[Symbol.iterator]().next().value!.segment
+    return start + letter.length + PUNCTUATION.exec(rest.slice(letter.length))![0].length
+  }
+
   /**
    * Rendered text as a name from content reads it: in its computed `text-transform`, `uppercase`, `lowercase` or
    * `capitalize`, read from `style`, the style of `element`, the element or pseudo-element it renders in, with
-   * `before` giving the code unit rendered before it, for `capitalize`. Only text with a layout box is transformed:
-   * text that isn't rendered, as in a `display: none` subtree, is read as written.
+   * `before` giving the code unit rendered before it, for `capitalize`. Its first letter is read in the style
+   * `firstLetter` gives, if any. Only text with a layout box is transformed: text that isn't rendered, as in a
+   * `display: none` subtree, is read as written.
    */
-  const transformed = (text: string, element: Element, style: CSSStyleDeclaration, before: () => string): string => {
+  const transformed = (
+    text: string,
+    element: Element,
+    style: CSSStyleDeclaration,
+    before: () => string,
+    firstLetter: () => CSSStyleDeclaration | undefined
+  ): string => {
     if (text === "") return text
     const transform = caseTransform(style)
-    if (transform === undefined || !laidOut(element)) return text
-    if (transform === "capitalize") return capitalize(text, before())
-    return changeCase(text, transform === "uppercase", languageOf(element))
+    // A newline kept ahead of the letter ends the first line, which leaves the block without a first letter
+    const length = preservesNewlines(style) && firstLetterSpaces(text).includes("\n") ? 0 : firstLetterLength(text)
+    const letter = length === 0 ? undefined : firstLetter()
+    if ((transform === undefined && letter === undefined) || !laidOut(element)) return text
+    const cased = (part: string, as: ReturnType<typeof caseTransform>, previous: () => string): string => {
+      if (part === "" || as === undefined) return part
+      if (as === "capitalize") return capitalize(part, previous())
+      return changeCase(part, as === "uppercase", languageOf(element))
+    }
+    if (letter === undefined) return cased(text, transform, before)
+    // The rest is a run of its own, which continues the word the first letter starts
+    const head = text.slice(0, length)
+    return cased(head, caseTransform(letter), before) + cased(text.slice(length), transform, () => head[length - 1]!)
   }
 
   /**
@@ -3790,7 +4127,13 @@ export function engine(
     const value = dom.nodeValue(node) ?? ""
     const parent = nodeParent(node)
     if (parent === null || value === "") return value
-    return transformed(value, parent, style ?? getComputedStyle(parent), () => characterBefore(node))
+    return transformed(
+      value,
+      parent,
+      style ?? getComputedStyle(parent),
+      () => characterBefore(node),
+      () => cachedFirstLetterStyle(node, undefined, style)
+    )
   }
 
   /**
@@ -3819,7 +4162,7 @@ export function engine(
       pseudo === "::before"
         ? (readThrough(boxKind(element, getComputedStyle(element))) ? characterBefore(element) : " ")
         : (pseudo === "::after" ? lastRenderedIn(element, false) : startOfContent(element)) ?? characterBefore(element)
-    return transformed(content, element, style, before)
+    return transformed(content, element, style, before, () => cachedFirstLetterStyle(element, pseudo))
   }
 
   /**
@@ -8889,6 +9232,9 @@ export function engine(
     namesFromFields.clear()
     provenance = false
     documentLang = undefined
+    firstLetters.clear()
+    passedFirstLetter.clear()
+    madeNoBox.clear()
     fieldKinds.clear()
     fieldAncestry.clear()
     fieldText.clear()
