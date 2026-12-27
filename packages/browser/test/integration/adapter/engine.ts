@@ -5321,6 +5321,110 @@ i::before {
             ])
           }), timeout)
 
+        it.effect("a name from content reads a block's first letter in its ::first-letter text-transform", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<style>
+.f { text-transform: lowercase }
+.f::first-letter, .g::first-letter { text-transform: uppercase }
+.cn { text-transform: capitalize }
+.plain::first-letter, .cn::first-letter { text-transform: none }
+.word::before { content: "aBC " }
+.quote::before { content: "“" }
+.empty::before { content: "" }
+.spoken::before { content: "aBC" / "xYZ" }
+</style>
+<button data-t><div class="f">hELLO</div></button>
+<button data-t class="f">hELLO</button>
+<button data-t class="f">"hELLO"</button>
+<button data-t class="f">-hELLO</button>
+<button data-t class="f">" hELLO</button>
+<button data-t class="f"><b> </b><!--x--><b>hELLO</b> wORLD</button>
+<button data-t class="f"><p>hELLO</p><p>wORLD</p></button>
+<button data-t><div class="f"><p class="plain">hELLO</p></div></button>
+<button data-t class="f"><b style="float:left">aBC</b>hELLO</button>
+<button data-t class="f"><b style="position:absolute">aBC</b>hELLO</button>
+<button data-t class="f"><span style="display:inline-block">hELLO</span> wORLD</button>
+<button data-t class="f"><br>hELLO</button>
+<button data-t class="f"><wbr>hELLO</button>
+<button data-t class="f"><div></div>hELLO</button>
+<button data-t class="f"><b aria-hidden="true">aBC</b>hELLO</button>
+<button data-t class="f" style="display:flex">hELLO</button>
+<button data-t><span class="f">hELLO</span></button>
+<button data-t class="f word">hELLO</button>
+<button data-t class="f quote">hELLO</button>
+<button data-t class="f empty">hELLO</button>
+<button data-t class="f spoken">hELLO</button>
+<button data-t class="cn">hello world</button>
+<button data-t class="cn">l'eau</button>
+<button data-t class="g">ßa</button>
+<button data-t class="g">e\u0301e</button>
+<button data-t class="g">𐐨𐐨</button>
+<button data-t class="g"><b lang="tr">iı</b></button>
+<div hidden><div class="f" id="unrendered">hELLO</div></div><button data-t aria-labelledby="unrendered"></button>
+<div style="visibility:hidden"><div class="f" id="invisible">hELLO</div></div><button data-t aria-labelledby="invisible"></button>
+<div class="f"><h1 data-t>hELLO</h1></div>
+<div class="f">x<h1 data-t>hELLO</h1></div>`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), [
+              "Hello",
+              "Hello",
+              "\"Hello\"",
+              "-hello",
+              "\" hello",
+              "Hello world",
+              "Hello world",
+              "hello",
+              "abc Hello",
+              "abc Hello",
+              "hello world",
+              "hello",
+              "hello",
+              "hello",
+              "hello",
+              "hello",
+              "hello",
+              "Abc hello",
+              "“hello",
+              "Hello",
+              "xYZ hello",
+              "hello World",
+              "l'Eau",
+              "SSa",
+              "E\u0301e",
+              "𐐀𐐨",
+              "İı",
+              "hELLO",
+              "Hello",
+              "Hello",
+              "hello"
+            ])
+          }), timeout)
+
+        it.effect("a name from content keeps a first letter that is all of its text node", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<style>
+.f { text-transform: lowercase }
+.f::first-letter, .g::first-letter { text-transform: uppercase }
+.cn { text-transform: capitalize }
+.plain::first-letter, .cn::first-letter { text-transform: none }
+.word::before { content: "aBC " }
+.quote::before { content: "“" }
+.empty::before { content: "" }
+.spoken::before { content: "aBC" / "xYZ" }
+</style>
+<button data-t class="f">x</button>
+<button data-t class="f"><b>h</b>ELLO</button>`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), [
+              "X",
+              "Hello"
+            ])
+          }), timeout)
+
         it.effect("what renders nothing separates nothing in a name, and a rendered wbr does", () =>
           Effect.gen(function*() {
             const { send } = yield* open(
