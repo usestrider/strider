@@ -264,8 +264,9 @@ const elementBox = (
         continue
       }
       if (unmappable !== undefined) {
-        // A capture that waits for its element waits for the frame too; one with its checks off says why it can't
-        if (checks === undefined) {
+        // A frame that moved as it was read is read again, until the deadline. One the browser can't map is waited for
+        // by a capture that waits for its element, and said at once by one with its checks off
+        if (checks === undefined && unmappable._tag === "UnmappableFrame") {
           const why = LocatorImpl.explain(unmappable, 0, false)
           return invalid(operation, id, "area", "an element in a frame the browser can map", () => why)
         }

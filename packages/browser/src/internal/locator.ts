@@ -3144,22 +3144,18 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         if (frame.shown === "boxless" || (checks.visible && frame.shown === "hidden")) {
           return { _tag: "NotReady", reason: { _tag: "NotVisible" } } as const
         }
-        // The iframe moved into view: the point inside it is right, but the next round reads it again
-        // An iframe that moved while its plane was read is read again, and so is one that can't be mapped yet
-        const reason = frame.inert ??
-          (frame.scrolled
-            ? { _tag: "OutsideViewport" } as const
-            : frame.matrix === null
-            ? unmappable ?? { _tag: "NotStable" } as const
-            : frame.covered)
-        if (reason !== null || frame.matrix === null) {
-          if (reason === null) continue
-          if (!checks.notInert) return { _tag: "NotReady", reason } as const
-          missed = reason
+        // An iframe just scrolled into view, moved while its plane was read, or that can't be mapped yet is read again
+        // by the next round
+        const reason = frame.inert ?? (frame.scrolled ? { _tag: "OutsideViewport" } as const : frame.covered)
+        const { matrix } = frame
+        if (reason !== null || matrix === null) {
+          const why = reason ?? unmappable ?? { _tag: "NotStable" } as const
+          if (!checks.notInert) return { _tag: "NotReady", reason: why } as const
+          missed = why
           continue
         }
-        at = Matrix.project(frame.matrix, at)
-        planes[index] = frame.matrix
+        at = Matrix.project(matrix, at)
+        planes[index] = matrix
       }
       if (missed !== undefined) return { _tag: "NotReady", reason: inert ?? missed } as const
       const path: Array<Adapter.InputFrame["path"][number]> = []

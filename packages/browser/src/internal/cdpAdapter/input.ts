@@ -20,6 +20,7 @@ import * as Matrix from "../matrix.ts"
 import * as Operation from "../operation.ts"
 import * as ProtocolClient from "../protocolClient.ts"
 import * as Evaluation from "./evaluation.ts"
+import * as Geometry from "./geometry.ts"
 import { macEditingCommand } from "./macEditingCommands.ts"
 import { heldButton, keyCode, keyLocation, modifierBits } from "./mapping.ts"
 import * as Responses from "./responses.ts"
@@ -502,7 +503,8 @@ interface Aimed extends PointerTarget {
 }
 
 /**
- * The session pointer input that names no frame goes on at a point in the page's coordinates, and its origin. It
+ * The session pointer input that names no frame goes on at a point in the page's coordinates, and its origin or, for
+ * a frame that isn't only moved, the map into its coordinates, from the frame's plane (`Geometry.read`). It
  * follows the rule of `pointerSession`: on a page with an out-of-process frame, each session from the page's down
  * that owns one has its frame elements' boxes read (`frameBoxes`), once in an operation, and a point outside all of
  * them goes on that session. A point inside one is hit-tested there (`DOM.getNodeForLocation`, which descends into
@@ -510,7 +512,7 @@ interface Aimed extends PointerTarget {
  * element of a frame another session owns (`DOM.describeNode`), input goes on that session, from the element's
  * content box (`DOM.getBoxModel`). A session that owns no out-of-process frame of the page is read no further, so a
  * page without one costs no call, a point outside its out-of-process frames one call in an operation, and a point
- * inside three more for each level. A point that hits nothing ends the search where it is.
+ * inside three more for each level, and the plane's where the frame is scaled, turned, or zoomed. A point that hits nothing ends the search where it is.
  */
 const framelessSession = Effect.fnUntraced(function*(state: State, page: PageEntry, x: number, y: number) {
   let sent: Aimed = { target: page.target, x: 0, y: 0 }
@@ -526,17 +528,20 @@ const framelessSession = Effect.fnUntraced(function*(state: State, page: PageEnt
     if (!ownsRemote) return sent
     const boxes = yield* frameBoxes(state, page, target)
     // Boxes are padded by a pixel, as the hit test takes the pixel a point is in
-    const within = (box: Box) =>
-      x - sent.x >= box[0] - 1 && x - sent.x <= box[2] + 1 && y - sent.y >= box[1] - 1 && y - sent.y <= box[3] + 1
+    const within = (box: Box) => {
+      const at = Matrix.local(sent, x, y)
+      return at.x >= box[0] - 1 && at.x <= box[2] + 1 && at.y >= box[1] - 1 && at.y <= box[3] + 1
+    }
     if (boxes !== undefined && !boxes.some(within)) return sent
     const on = Protocol.on(target.session)
     const found = yield* Kit.protocol(
       Effect.gen(function*() {
         // A point the session's document doesn't cover hits no node
         // It takes whole CSS pixels: the pixel the point is in
+        const at = Matrix.local(sent, x, y)
         const hit = yield* DOM.getNodeForLocation({
-          x: Math.floor(x - sent.x),
-          y: Math.floor(y - sent.y),
+          x: Math.floor(at.x),
+          y: Math.floor(at.y),
           includeUserAgentShadowDOM: true,
           ignorePointerEventsNone: false
         }).pipe(on, Effect.catchIf((error) => error.reason._tag === "Rejected", () => Effect.succeed(undefined)))
@@ -545,18 +550,46 @@ const framelessSession = Effect.fnUntraced(function*(state: State, page: PageEnt
         const child = frameOf(state, described.node.frameId)
         if (child === undefined || child.page !== page || child.owner.targetId === target.targetId) return undefined
         const box = yield* DOM.getBoxModel({ backendNodeId: hit.backendNodeId }).pipe(on)
-        return {
-          target: child.owner,
-          x: sent.x + box.model.content[0]!,
-          y: sent.y + box.model.content[1]!,
-          frame: child
-        }
+        return { child, hit, model: box.model }
       })
     )
     if (found === undefined) return sent
-    sent = found
+    const { child, hit, model } = found
+    // The child's content box in this session's viewport, whose first corner places a frame that is only moved
+    const [left, top] = model.content as unknown as [number, number]
+    let matrix: Matrix.Matrix = Matrix.translation(left, top)
+    if (!uprightAtSize(model)) {
+      const parent = frameOf(state, hit.frameId)?.document
+      if (parent === undefined) return sent
+      const plane = yield* Geometry.read(state, { document: parent.id, binding: String(hit.backendNodeId) }, "frame")
+      if (plane.data.matrix === null || plane.data.quads.length === 0) return sent
+      matrix = plane.data.matrix
+    }
+    const outer = sent.into ?? Matrix.translation(-sent.x, -sent.y)
+    sent = sent.into === undefined && Matrix.isTranslation(matrix)
+      ? { target: child.owner, x: sent.x + matrix[2], y: sent.y + matrix[5], frame: child }
+      : { target: child.owner, x: 0, y: 0, into: Matrix.compose(Matrix.invert(matrix), outer), frame: child }
   }
 })
+
+/**
+ * Whether a box is drawn upright at its layout size, so nothing scales, turns, or zooms it and its origin alone places
+ * what it holds.
+ */
+const uprightAtSize = (model: DOM.BoxModel): boolean => {
+  const [x0, y0, x1, y1, x2, y2, x3, y3] = model.border as unknown as [
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+    number
+  ]
+  return Math.abs(y1 - y0) < .01 && Math.abs(x3 - x0) < .01 && Math.abs(x2 - x1) < .01 && Math.abs(y2 - y3) < .01 &&
+    Math.abs(x1 - x0 - model.width) <= 1 && Math.abs(y3 - y0 - model.height) <= 1
+}
 
 /** A frame element's bounds in its document's viewport: left, top, right and bottom. */
 type Box = readonly [number, number, number, number]

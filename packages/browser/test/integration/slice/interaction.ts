@@ -1784,6 +1784,36 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           yield* assertCentred(frame)
         })), timeout)
 
+      it.effect(
+        "clicks by coordinates in and beside a cross-site frame inside a scaled frame",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { origin, crossSite } = yield* site
+            const inner = `<iframe style="position:absolute;left:0;top:0;width:200px;height:120px;border:0" src="${
+              fixtureUrl(crossSite, offCentre(90))
+            }"></iframe>`
+            const middle = fixtureUrl(origin, offCentre(150, 250) + inner)
+            const page = yield* newPage
+            yield* page.goto(
+              fixtureUrl(
+                origin,
+                `<!doctype html><style>body{margin:0}</style>${
+                  framed(middle, "transform:scale(.5);transform-origin:0 0")
+                }`
+              ),
+              { waitUntil: "load" }
+            )
+            const outer = page.frame(page.locator("iframe"))
+            const frame = outer.frame(outer.locator("iframe"))
+            assert.strictEqual(yield* frame.locator("#go").count, 1)
+            yield* page.mouse.click({ x: 40 + (18 + 180) / 2, y: 40 + (18 + 95) / 2 })
+            yield* assertCentred(frame)
+            yield* page.mouse.click({ x: 40 + (18 + 260) / 2, y: 40 + (18 + 155) / 2 })
+            yield* assertCentred(outer)
+          })),
+        timeout
+      )
+
       it.effect("captures an element in a scaled frame", () =>
         Effect.scoped(Effect.gen(function*() {
           const { origin } = yield* site
