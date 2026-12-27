@@ -3317,43 +3317,25 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         timeout
       )
 
+      // On macOS, a native key event the page leaves unhandled can reach a menu item, such as About
       it.effect("a key goes to the page and not to the browser", () =>
         Effect.scoped(Effect.gen(function*() {
           const { url } = yield* fixture(() =>
-            `<p id="out"></p><script>addEventListener("keydown",e=>{if(e.key!=="Control")${
-              say("(e.ctrlKey?'Control+':'')+e.key")
-            }})</script>`
+            `<p id="out"></p><script>addEventListener("keydown",e=>{if(e.key!=="Control")document.getElementById("out").textContent+=(e.ctrlKey?"Control+":"")+e.key+";"})</script>`
           )
           const page = yield* newPage
           yield* page.goto(url, { waitUntil: "load" })
+          yield* page.activate
           const browser = yield* Browser.Browser
           const before = (yield* browser.pages).length
           yield* page.keyboard.press("t", { modifiers: ["Control"] })
-          assert.strictEqual(yield* page.locator("#out").readText, "Control+t")
-          // A tab the browser opens of its own accord is listed after the key is answered
+          yield* page.keyboard.press("Delete")
+          yield* page.keyboard.press("Escape")
+          assert.strictEqual(yield* page.locator("#out").readText, "Control+t;Delete;Escape;")
+          // A tab the browser opens of its own accord, in any context, is listed after the key is answered
           yield* BrowserClock.sleep(1000)
           assert.strictEqual((yield* browser.pages).length, before)
         })), timeout)
-
-      if (name === "Chromium") {
-        // On macOS, a native key event the page leaves unhandled can reach a menu item, such as About
-        it.effect(
-          "unhandled Delete and Escape keys open no page in any context",
-          () =>
-            Effect.scoped(Effect.gen(function*() {
-              const { url } = yield* fixture(() => `<p>plain</p>`)
-              const page = yield* newPage
-              yield* page.goto(url, { waitUntil: "load" })
-              const browser = yield* Browser.Browser
-              const before = (yield* browser.pages).length
-              yield* page.keyboard.press("Delete")
-              yield* page.keyboard.press("Escape")
-              yield* BrowserClock.sleep(1000)
-              assert.strictEqual((yield* browser.pages).length, before)
-            })),
-          timeout
-        )
-      }
 
       it.effect("taps a target whose touchstart removes its iframe", () =>
         Effect.scoped(Effect.gen(function*() {
