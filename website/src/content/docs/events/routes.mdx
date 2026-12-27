@@ -102,8 +102,8 @@ const asTestAccount = Effect.fn("asTestAccount")(function*(page: Page.Page) {
   own interruption. A handler interrupted because its route's scope closed falls through to the routes below
   instead, with nothing logged.
 - A request the browser no longer holds when a route's decision arrives, as when the page aborts it, has nothing left
-  to decide: the decision is dropped, with nothing logged and no `AutoResolution` for it. A request no route decided,
-  as when every handler falls through, still gets the default, reported as one.
+  to decide: the decision is dropped, with nothing logged and no `AutoResolution` for it. If at least one route
+  matches a request but none decides it, Strider still reports the default as an `AutoResolution`.
 
 Warnings use the [diagnostics preset](/docs/errors#secrets-and-urls) from the route's registration. If pending
 `fallthroughWith` changes can't be applied, the warning uses the preset of the last route to update those changes.
