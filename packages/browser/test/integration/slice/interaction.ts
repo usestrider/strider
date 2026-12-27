@@ -1673,6 +1673,20 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
       for (
         const { css, left, plane, title, top, where, world } of [
           {
+            title: "a frame shifted by a CSS translation",
+            css: "transform:translate(60px,20px)",
+            where: "sameOrigin" as const,
+            top: 40,
+            left: 230
+          },
+          {
+            title: "a cross-site frame on a straight horizontal motion path",
+            css: "offset-path:path('M 180 160 H 350');offset-distance:25%",
+            where: "crossSite" as const,
+            top: 40,
+            left: 230
+          },
+          {
             title: "a scaled frame, scrolling inside it",
             css: "transform:scale(.5)",
             where: "sameOrigin" as const,
@@ -1835,6 +1849,36 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             assert.strictEqual(yield* frame.locator("#go").count, 1)
             // Rotation about the frame's centre leaves the button's centre at the same page point.
             yield* page.mouse.click({ x: 40 + 18 + 150, y: 40 + 18 + 100 })
+            yield* assertCentred(frame)
+          })),
+        timeout
+      )
+
+      it.effect(
+        "waits for a sliding, turned frame to stop before clicking its button",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { origin } = yield* site
+            const page = yield* newPage
+            const child = fixtureUrl(origin, offCentre(40, 230))
+            yield* page.goto(
+              fixtureUrl(
+                origin,
+                `<!doctype html><style>body{margin:0}
+                @keyframes slide{from{transform:translateX(0) rotate(10deg)}to{transform:translateX(250px) rotate(10deg)}}
+              </style>${framed(child, "animation:slide 1s linear infinite alternate")}`
+              ),
+              { waitUntil: "load" }
+            )
+            const frame = page.frame(page.locator("iframe"))
+            const go = frame.locator("#go")
+            const result = yield* go.click().pipe(Deadline.within("1 second"), Effect.result)
+            assert.strictEqual(yield* frame.locator("#out").readText, "", "clicked while the iframe was moving")
+            assert(Result.isFailure(result) && Deadline.isTimeout(result.failure))
+            yield* page.evaluateInMainWorld(() => {
+              document.querySelector("iframe")!.style.animationPlayState = "paused"
+            })
+            yield* go.click().pipe(Deadline.within("3 seconds"))
             yield* assertCentred(frame)
           })),
         timeout
