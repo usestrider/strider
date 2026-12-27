@@ -5377,6 +5377,7 @@ i::before {
 <h2 data-t class="f">\ufeffhELLO</h2>
 <h2 data-t class="f flex"></h2>
 <h2 data-t class="f cell"></h2>
+<h2 data-t class="f"><ruby>hELLO</ruby></h2>
 <button data-t class="f">x</button>
 <button data-t class="f"><b>h</b>ELLO</button>`
             )
@@ -5420,6 +5421,7 @@ i::before {
               "hello",
               "hello",
               "hello",
+              "Hello",
               // Chromium leaves a first letter that is all of its text node out of these two
               "X",
               "Hello"

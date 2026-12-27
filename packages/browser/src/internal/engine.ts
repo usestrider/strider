@@ -3764,27 +3764,69 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   /** Whether an element's `white-space` keeps the newlines in its text, each of which ends a line. */
   const preservesNewlines = (style: CSSStyleDeclaration): boolean => /pre|preserve|break-spaces/.test(style.whiteSpace)
 
+  /**
+   * The white space a first letter comes after, as Chromium skips it: what `\s` matches, but U+2029, U+202F, and
+   * U+FEFF, each of which is a letter.
+   */
+  const FIRST_LETTER_SPACES = /^(?:(?![\u2029\u202f\ufeff])\s)*/
+  const firstLetterSpaces = (text: string): string => FIRST_LETTER_SPACES.exec(text)![0]
+
+  /** Whether text holds no more than the white space a first letter comes after, and ends no line. */
+  const onlySpaces = (text: string, style: () => CSSStyleDeclaration | undefined): boolean => {
+    if (firstLetterSpaces(text).length !== text.length) return false
+    const held = text.includes("\n") ? style() : undefined
+    return held === undefined || !preservesNewlines(held)
+  }
+
+  /**
+   * How a `::first-letter` meets a box of a `display`:
+   * - `inline`: an outer block's reaches in, and the box has none of its own;
+   * - `block`: an outer block's reaches in, and the box's own applies;
+   * - `own`: the box's own applies, and no outer block's reaches in;
+   * - `apart`: neither.
+   */
+  const firstLetterBox = (display: string): "inline" | "block" | "own" | "apart" => {
+    switch (display) {
+      case "inline":
+      case "contents":
+      case "ruby":
+      case "inline list-item":
+        return "inline"
+      case "block":
+      case "list-item":
+      case "flow-root":
+      case "flow-root list-item":
+        return "block"
+      case "inline-block":
+      case "inline flow-root list-item":
+      case "table-cell":
+      case "table-caption":
+        return "own"
+      default:
+        return "apart"
+    }
+  }
+
   /** Whether a pseudo-element renders nothing that takes a block's first letter, which a counter doesn't. */
   const generatedPassesFirstLetter = (element: Element, pseudo: "::before" | "::after"): boolean => {
     const style = getComputedStyle(element, pseudo)
     const kind = generatedKind(style)
     if (kind === "none" || kind === "outOfFlow" || kind === "float") return true
-    if (kind !== "inline") return false
-    const text = parseCssContent(element, style.content, true, "literal") ?? ""
-    return blank(text) && !(text.includes("\n") && preservesNewlines(style))
+    if (firstLetterBox(style.display) !== "inline") return false
+    return onlySpaces(parseCssContent(element, style.content, true, "literal") ?? "", () => style)
   }
 
   /**
    * Whether a node renders nothing that takes a block's first letter from what follows it, as Chromium looks for that
-   * letter: collapsible white space, floats, positioned boxes, and inline boxes that hold no more than these are
+   * letter: white space, floats, positioned boxes, and inline boxes that hold no more than these are
    * passed over, while other text, hidden or not, and every other box take the letter or leave the block without one.
    */
   const passesFirstLetter = (node: Node): boolean => {
     if (isText(node)) {
-      const value = dom.nodeValue(node) ?? ""
-      if (!blank(value)) return false
-      const parent = nodeParent(node)
-      return parent === null || !value.includes("\n") || !preservesNewlines(getComputedStyle(parent))
+      return onlySpaces(dom.nodeValue(node) ?? "", () => {
+        const parent = nodeParent(node)
+        return parent === null ? undefined : getComputedStyle(parent)
+      })
     }
     if (!(isElement(node)) || SKIPPED.has(dom.localName(node))) return true
     const style = getComputedStyle(node)
@@ -3792,7 +3834,8 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     if (style.display !== "contents") {
       if (style.position === "absolute" || style.position === "fixed") return true
       if (style.cssFloat !== "none" && style.cssFloat !== "") return true
-      if (boxKind(node, style) !== "inline" || dom.localName(node) === "wbr") return false
+      const name = dom.localName(node)
+      if (firstLetterBox(style.display) !== "inline" || INLINE_REPLACED.has(name) || name === "wbr") return false
     }
     return generatedPassesFirstLetter(node, "::before") && renderedChildNodes(node).every(passesFirstLetter) &&
       generatedPassesFirstLetter(node, "::after")
@@ -3823,8 +3866,11 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     let before = true
     if (isElement(node)) {
       element = node
-      const kind = generatedKind(getComputedStyle(element, pseudo))
-      if (kind !== "inline" && kind !== "block") return undefined
+      const generated = getComputedStyle(element, pseudo)
+      const kind = generatedKind(generated)
+      if (kind === "none" || kind === "outOfFlow" || kind === "float") return undefined
+      const box = firstLetterBox(generated.display)
+      if (box !== "inline" && box !== "block") return undefined
       if (pseudo === "::after") {
         if (!renderedChildNodes(element).every(passesFirstLetter)) return undefined
       } else before = false
@@ -3845,17 +3891,15 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         const name = dom.localName(element)
         // A button is the only box of those that are never read through whose text is its own to style
         if (isSVGElement(element) || (INLINE_REPLACED.has(name) && name !== "button")) return undefined
-        if (
-          /^(block|inline-block|flow-root|table-cell|table-caption)$|list-item/.test(display) ||
-          (name === "button" && display === "inline")
-        ) {
+        // A button's own applies whatever its box, short of a flex or grid one, and nothing outer reaches into it
+        const meets = firstLetterBox(display)
+        if (meets === "apart") return undefined
+        if (meets !== "inline" || name === "button") {
           const letter = getComputedStyle(element, "::first-letter")
           if (letter.textTransform !== style.textTransform) return letter
-        } else if (display !== "inline") return undefined
-        // Nothing outside these reaches in with its `::first-letter`
+        }
         if (
-          name === "button" || (display !== "inline" && display.startsWith("inline")) || display === "table-cell" ||
-          display === "table-caption" || style.position === "absolute" || style.position === "fixed" ||
+          name === "button" || meets === "own" || style.position === "absolute" || style.position === "fixed" ||
           (style.cssFloat !== "none" && style.cssFloat !== "")
         ) return undefined
         let box = flatParent(element)
@@ -3863,7 +3907,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         if (box === null) return undefined
         const outer = getComputedStyle(box).display
         // A flex or grid item, or a block inside an inline, starts no line of the block around it
-        if (/flex|grid/.test(outer) || (display !== "inline" && outer === "inline")) return undefined
+        if (/flex|grid/.test(outer) || (meets === "block" && firstLetterBox(outer) === "inline")) return undefined
       }
       const parent = nodeParent(element)
       if (parent === null || !firstAmongSiblings(element)) return undefined
@@ -3871,8 +3915,17 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     }
   }
 
+  /** Each text node's `firstLetterStyle`, kept until the tree caches clear: many names can read the same text. */
+  const textFirstLetters = new Map<Node, CSSStyleDeclaration | undefined>()
+  const textFirstLetterStyle = (node: Text, parentStyle?: CSSStyleDeclaration): CSSStyleDeclaration | undefined => {
+    if (textFirstLetters.has(node)) return textFirstLetters.get(node)
+    const letter = firstLetterStyle(node, undefined, parentStyle)
+    textFirstLetters.set(node, letter)
+    return letter
+  }
+
   /** The letters a `::first-letter` styles: any punctuation before and after the first character other than space. */
-  const LEADING_PUNCTUATION = /^\s*[\p{Ps}\p{Pe}\p{Pi}\p{Pf}\p{Po}]*/u
+  const LEADING_PUNCTUATION = /^[\p{Ps}\p{Pe}\p{Pi}\p{Pf}\p{Po}]*/u
   const TRAILING_PUNCTUATION = /^[\p{Ps}\p{Pe}\p{Pi}\p{Pf}\p{Po}]*/u
 
   /** The grapheme segmenter a first letter is found with, made on its first use. */
@@ -3883,9 +3936,10 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
    * character, and the punctuation after it, or none when no character follows the space and punctuation.
    */
   const firstLetterLength = (text: string): number => {
-    const start = LEADING_PUNCTUATION.exec(text)![0].length
+    const spaces = firstLetterSpaces(text).length
+    const start = spaces + LEADING_PUNCTUATION.exec(text.slice(spaces))![0].length
     const rest = text.slice(start)
-    if (rest === "" || /^\s/.test(rest)) return 0
+    if (rest === "" || firstLetterSpaces(rest) !== "") return 0
     graphemeSegmenter ??= new Intl.Segmenter()
     const letter = graphemeSegmenter.segment(rest)[Symbol.iterator]().next().value!.segment
     return start + letter.length + TRAILING_PUNCTUATION.exec(rest.slice(letter.length))![0].length
@@ -3908,7 +3962,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     if (text === "") return text
     const transform = caseTransform(style)
     // A newline kept ahead of the letter ends the first line, which leaves the block without a first letter
-    const length = preservesNewlines(style) && /^\s*/.exec(text)![0].includes("\n") ? 0 : firstLetterLength(text)
+    const length = preservesNewlines(style) && firstLetterSpaces(text).includes("\n") ? 0 : firstLetterLength(text)
     const letter = length === 0 ? undefined : firstLetter()
     if ((transform === undefined && letter === undefined) || !laidOut(element)) return text
     const cased = (part: string, as: ReturnType<typeof caseTransform>, previous: () => string): string => {
@@ -3935,7 +3989,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
       parent,
       style ?? getComputedStyle(parent),
       () => characterBefore(node),
-      () => firstLetterStyle(node, undefined, style)
+      () => textFirstLetterStyle(node, style)
     )
   }
 
@@ -9017,6 +9071,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     namesFromFields.clear()
     provenance = false
     documentLang = undefined
+    textFirstLetters.clear()
     fieldKinds.clear()
     fieldAncestry.clear()
     fieldText.clear()
