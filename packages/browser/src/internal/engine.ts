@@ -4260,7 +4260,7 @@ export function engine(
         return content
       }
     }
-    // 2I: the tooltip, except on a presentational element, then an image input's default, then a placeholder
+    // 2I: the tooltip, except on a presentational element other than a native option, then an image input's default, then a placeholder
     const title = presentational ? "" : dom.getAttribute(element, "title") ?? ""
     if (title.trim() !== "") {
       nameSource(context, element, "title")
@@ -9268,12 +9268,14 @@ export function engine(
     const level_ = role._tag === "Aria" && LEVEL_ROLES.has(role.role) ? levelOf(element) : 0
     let children = frame ? [] : childrenWithin(element, level, walk)
     // Text that only repeats the node's name isn't a node of its own. A name from content, or from an option's
-    // text, spaces its parts differently from text, so white space doesn't count between those two.
+    // text, spaces its parts differently from text, so white space doesn't count between those two. A `label`
+    // attribute is taken as written, so its white space does.
     const unspaced = (text: string): string => text.replace(/\s+/g, "")
     const source = nameSources.get(element)
-    const compared = source === "content" || (source === "native" && isHTML(element, "option"))
-      ? unspaced
-      : (text: string): string => text
+    const compared =
+      source === "content" || (source === "native" && isHTML(element, "option") && !dom.getAttribute(element, "label"))
+        ? unspaced
+        : (text: string): string => text
     if (
       name._tag !== "None" && children.length === 1 && children[0]!.role._tag === "Aria" &&
       children[0]!.role.role === "text" && children[0]!.name._tag !== "None" &&
