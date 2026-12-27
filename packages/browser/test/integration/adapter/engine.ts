@@ -5529,8 +5529,12 @@ for (const e of document.querySelectorAll(".host")) e.attachShadow({ mode: "open
 <label for=q1>one<b><img alt=two src="data:,"></b>three</label><input data-t id=q1>
 <label for=q2>one<span><img alt=two src="data:,"></span>three</label><input data-t id=q2>
 <h1 data-t><span class=host data-s="Cart<slot></slot>3"><span hidden>New</span></span></h1>
+<x-cart></x-cart>
 <script>
 for (const e of document.querySelectorAll(".host")) e.attachShadow({ mode: "open" }).innerHTML = e.dataset.s
+const cart = document.querySelector("x-cart").attachShadow({ mode: "open" })
+cart.innerHTML = '<x-badge><slot name="icon" slot="icon"></slot></x-badge>'
+cart.querySelector("x-badge").attachShadow({ mode: "open" }).innerHTML = '<button data-t>Cart<slot name="icon"></slot>3</button>'
 </script>`
             )
             assert.deepStrictEqual(namesOf(yield* send(marked)), [
@@ -5545,6 +5549,7 @@ for (const e of document.querySelectorAll(".host")) e.attachShadow({ mode: "open
               "onetwo",
               "onetwothree",
               "one two three",
+              "Cart 3",
               "Cart 3"
             ])
           }), timeout)
