@@ -2014,6 +2014,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   /** Whether a box of this `display` takes its own line, as a block does, and a float or an absolute box too. */
   const blockLevel = (display: string): boolean =>
     display !== "none" && display !== "contents" && display !== "ruby" && display !== "ruby-text" &&
+    display !== "math" &&
     !display.startsWith("inline")
 
   /** Inline roles whose names are set apart from the text around them. */
@@ -2039,10 +2040,12 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     "abbr",
     "code",
     "del",
+    "dfn",
     "em",
     "ins",
     "label",
     "mark",
+    "s",
     "strong",
     "sub",
     "sup",
@@ -2051,18 +2054,20 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
 
   /**
    * Whether an inline element's own ends stop the spaces inside it: one with a role, an id, a title, a language, ARIA
-   * attributes,
-   * focus, or a place in the flat tree other than in the DOM.
+   * attributes, focus, a place in the flat tree other than in the DOM, or, unless it's a `span`, a `label` parent.
    */
   const holdsItsEnds = (element: Element): boolean => {
     const explicit = explicitRole(element)
     if (explicit !== null) return explicit !== "none" && explicit !== "presentation"
     const name = dom.localName(element)
+    const parent = nodeParent(element)
     return HOLDING_ELEMENTS.has(name) || (name === "a" && dom.hasAttribute(element, "href")) ||
+      (name === "a" && (dom.getAttribute(element, "name") ?? "") !== "") ||
+      (name !== "span" && parent !== null && isHTML(parent, "label")) ||
       ["id", "title", "lang"].some((attribute) => (dom.getAttribute(element, attribute) ?? "") !== "") ||
       dom.hasAttribute(element, "tabindex") ||
       dom.getAttributeNames(element).some((attribute) => attribute.startsWith("aria-")) ||
-      nodeParent(element) !== dom.parentNode(element)
+      parent !== dom.parentNode(element)
   }
 
   const flatChildElements = (element: Element): Array<Element> => {
@@ -3860,9 +3865,21 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
         }
       }
       // Elements it owns through aria-owns follow its children
-      for (const target of referencedElements(element, "aria-owns")) {
-        content += childName(target, nameOfElement(target, child), child)
+      const owned = referencedElements(element, "aria-owns")
+      // An owned element renders elsewhere, so it's spaced from what it follows when another block holds it
+      const ownBlock = !hidden && owned.length > 0 ? blockOf(element) : null
+      let previousBlock = ownBlock
+      for (const target of owned) {
+        const name = nameOfElement(target, child)
+        const part = childName(target, name, child)
+        if (hidden || name.trim() === "") content += part
+        else {
+          const block = blockOf(nodeParent(target))
+          content += block === previousBlock ? part : SEPARATOR + part
+          previousBlock = block
+        }
       }
+      if (previousBlock !== ownBlock) content += SEPARATOR
     }
     const after = renders ? cssContentOfName(element, "::after", hidden) : undefined
     content += after ?? ""
@@ -3891,9 +3908,58 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
   }
 
   /**
+   * Whether an element has a box of its own in a line, whatever its `display`, and a place in Chromium's tree: a
+   * native form control, `math`, or an element whose content is replaced. An `svg` or `canvas` with nothing in it and no
+   * role, an `embed` without a `type`, and an `object` showing its fallback content have none.
+   */
+  const hasOwnBox = (element: Element): boolean => {
+    const tag = dom.localName(element)
+    const role = (): boolean => {
+      const explicit = explicitRole(element)
+      return explicit !== null && explicit !== "none" && explicit !== "presentation"
+    }
+    const filled = (): boolean =>
+      flatChildNodes(element).some((node) =>
+        isElement(node) || (isText(node) && /[^\t\n\f\r ]/.test(dom.nodeValue(node) ?? ""))
+      )
+    if (isSVGElement(element)) return tag === "svg" && (filled() || role())
+    if (!isHTMLElement(element)) return tag === "math"
+    switch (tag) {
+      case "audio":
+      case "button":
+      case "iframe":
+      case "input":
+      case "meter":
+      case "output":
+      case "progress":
+      case "select":
+      case "textarea":
+      case "video":
+        return true
+      case "canvas":
+        return filled() || role()
+      case "embed":
+        return (dom.getAttribute(element, "type") ?? "") !== ""
+      case "object":
+        return !filled() || !rendersObjectFallback(element as HTMLObjectElement)
+      default:
+        return false
+    }
+  }
+
+  /** The nearest element, from this one up, whose box holds lines of its own rather than joining its parent's. */
+  const blockOf = (element: Element | null): Element | null => {
+    let current = element
+    while (current !== null && /^(inline$|contents$|ruby|math$)/.test(getComputedStyle(current).display)) {
+      current = nodeParent(current)
+    }
+    return current
+  }
+
+  /**
    * A child element's name as its parent's content takes it, with the spaces its box gives it, as Chromium gives
-   * them: none for what renders nothing, and one around a block, an inline-block, an element with no box, a control,
-   * or one named by something other than its content. Where hidden content counts, nothing has a box to go by, and
+   * them: none for what renders nothing, a line break for `<br>`, and one around a block, an inline-block, an element
+   * with no box or with one of its own, a control, or one named by something other than its content. Where hidden content counts, nothing has a box to go by, and
    * only an element that isn't inline is set apart.
    */
   const childName = (element: Element, name: string, context: NameContext): string => {
@@ -3906,7 +3972,9 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     if (display === "none") return ""
     const hidden = style.visibility !== "visible" || dom.getAttribute(element, "aria-hidden") === "true"
     const blank = name.trim() === ""
-    if (tag === "br" || tag === "wbr") return hidden || (tag === "wbr" && display === "contents") ? "" : separated("")
+    // A `<br>` is a line break in the text, which stays at an element's ends, unlike the space a box adds
+    if (tag === "br") return hidden ? "" : display === "contents" ? separated("") : "\n"
+    if (tag === "wbr") return hidden || display === "contents" ? "" : separated("")
     // An empty slot has no place in Chromium's tree
     if (display === "contents") return (blank && hidden) || (name === "" && tag === "slot") ? "" : separated(name)
     const outOfFlow = style.float !== "none" || style.position === "absolute" || style.position === "fixed"
@@ -3917,6 +3985,7 @@ export function engine(render: (root: SnapNode) => string, webkit: boolean, rend
     if (blank && hidden) return ""
     if (blockLevel(display)) return separated(name)
     if (tag === "img") return blank && dom.getAttribute(element, "alt") === "" ? name : separated(name)
+    if (hasOwnBox(element)) return separated(name)
     const role = roleOf(element)
     if (display.startsWith("inline-")) {
       // An inline-block with nothing in it isn't in Chromium's tree, unless a role or a pseudo-element keeps it
