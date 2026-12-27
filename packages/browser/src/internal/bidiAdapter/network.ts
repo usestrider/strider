@@ -17,7 +17,7 @@ import * as Urls from "../urls.ts"
 import * as Carry from "./carry.ts"
 import { bytesOf, fieldsOf, headersOf, resourceType } from "./mapping.ts"
 import { dropHeld, settleDropped } from "./navigation.ts"
-import { continued, pause, requestSnapshot, settled } from "./obligations.ts"
+import { continued, failPauses, pause, requestSnapshot, settled } from "./obligations.ts"
 import {
   type Event,
   heldBy,
@@ -334,6 +334,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       state.retire(params.request.request)
     })
     .on(Network.fetchError, (params, { state }) => {
+      failPauses(state, params.request.request)
       Carry.drop(state, params.request.request)
       state.siteIcons.delete(params.request.request)
       ;(state.contextsByBidi.get(params.userContext ?? "") ?? navigableOf(state, params.context)?.context)

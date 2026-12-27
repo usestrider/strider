@@ -21351,6 +21351,12 @@ describe("a paused request Chromium reports failed", () => {
     const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
     const event = { state, target, received: 0 }
     const url = `${origin}/image.png`
+    yield* Declare.declare(state, { _tag: "Page", page: page.id }, {
+      _tag: "Intercept",
+      patterns: [url],
+      phases: ["request"]
+    })
+    calls.length = 0
     handlers.apply("Network.requestWillBeSent", sent(url), event)
     handlers.apply("Fetch.requestPaused", {
       requestId: "F1",
@@ -21371,8 +21377,7 @@ describe("a paused request Chromium reports failed", () => {
       return state.buffer.flush
     })
     const resolve = Obligations.resolve(state, obligation.id, { _tag: "Fail", error: "failed" })
-    const ended = () =>
-      facts.flatMap((fact) => fact._tag === "ObligationEnded" ? [fact.reason] : [])
+    const ended = () => facts.flatMap((fact) => fact._tag === "ObligationEnded" ? [fact.reason] : [])
     return { state, obligation, written, calls, fail, resolve, ended }
   })
 
@@ -21408,7 +21413,7 @@ describe("a paused request Chromium reports failed", () => {
         const exit = yield* Fiber.join(answering)
         assert.deepStrictEqual(
           exit,
-          accepted ? Exit.void : Exit.fail(Kit.ended({ _tag: "Obligation", id: request.obligation.id }))
+          accepted ? Exit.succeed(undefined) : Exit.fail(Kit.ended({ _tag: "Obligation", id: request.obligation.id }))
         )
         assert.deepStrictEqual(request.ended(), [accepted ? "resolved" : "targetGone"])
       }).pipe(Effect.scoped))

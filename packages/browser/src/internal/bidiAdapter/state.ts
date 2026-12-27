@@ -482,6 +482,8 @@ export type ObligationEntry =
   | {
     readonly _tag: "PausedRequest"
     readonly id: Adapter.ObligationId
+    resolving?: boolean | undefined
+    endedEvidence?: string | undefined
     readonly request: Network.Request
     readonly phase: Phase
     /** The headers it was sent with, which a new body's `Content-Length` replaces one of. */

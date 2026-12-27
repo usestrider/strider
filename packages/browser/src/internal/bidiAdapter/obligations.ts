@@ -637,6 +637,33 @@ const giveUpBody = (state: State, request: Network.Request, entry: RequestEntry 
   }
 }
 
+/** Takes a pause whose request Firefox holds no longer out of the obligations. */
+const endPause = (state: State, id: Adapter.ObligationId, evidence: string) => {
+  if (state.obligations.delete(id)) {
+    state.buffer.emit({ _tag: "ObligationEnded", obligation: id, reason: "targetGone", evidence })
+  }
+}
+
+/** Ends the pauses of a request that failed, giving up the body collected for it. */
+export const failPauses = (state: State, request: Network.Request) => {
+  const entry = state.requests.get(request)
+  let paused = false
+  for (const [id, obligation] of state.obligations) {
+    if (obligation._tag !== "PausedRequest" || obligation.request !== request) continue
+    paused = true
+    Kit.failPause(obligation, "bidi:network.fetchError", (evidence) => endPause(state, id, evidence))
+  }
+  if (!paused) return
+  giveUpBody(state, request, entry)
+  if (entry !== undefined) entry.heldBody = undefined
+}
+
+/** Firefox's reply to an answer for an id it holds no request under. */
+const notHeld = (error: Protocol.ProtocolError) =>
+  error.reason._tag === "Rejected" && error.reason.code === "no such request"
+    ? "bidi:network:no such request"
+    : undefined
+
 export const resolve = Effect.fnUntraced(function*(state: State, id: Adapter.ObligationId, decision: Adapter.Decision) {
   const obligation = yield* obligationOf(state, id)
   switch (obligation._tag) {
@@ -653,7 +680,17 @@ export const resolve = Effect.fnUntraced(function*(state: State, id: Adapter.Obl
       if (obligation.phase === "auth" && !credentials) yield* state.buffer.run(() => settleChallenge(state, entry))
       // Read before the answer: the request sent again can arrive before the answer's reply
       const held = entry?.heldBody
-      yield* Kit.protocol(decide(state, obligation, decision))
+      yield* Kit.answerPause(
+        obligation,
+        decide(state, obligation, decision),
+        (evidence) =>
+          state.buffer.run(() => {
+            // The failure's event gave up the body; a reply that says it first leaves that to here
+            if (obligation.endedEvidence === undefined) giveUpBody(state, obligation.request, entry)
+            endPause(state, id, evidence)
+          }),
+        notHeld
+      )
       state.obligations.delete(id)
       // A request without an entry may hold a body
       if (entry === undefined || held !== undefined) giveUpBody(state, obligation.request, entry)

@@ -37,8 +37,10 @@
  *   resolves an evaluation's argument and fails a handle or node it can't resolve as `Gone`, never sending an
  *   empty reference; `realmFailure` gives `Gone` for an evaluation whose realm or session ended.
  */
+import * as Cause from "effect/Cause"
 import * as Effect from "effect/Effect"
 import * as Encoding from "effect/encoding/Base64"
+import * as Exit from "effect/Exit"
 import * as FiberSet from "effect/FiberSet"
 import * as Headers from "effect/http/Headers"
 import * as Option from "effect/Option"
@@ -197,6 +199,58 @@ export const closeBrowser = (
 
 /** A protocol failure as an adapter error (`Adapter.protocolError`). */
 export const protocolError = Adapter.protocolError
+
+/**
+ * A paused request's obligation. The browser can report its request failed at any phase, and holds it no longer then:
+ * a failure that arrives with no answer in flight ends the obligation at once, so no answer is sent. With one in
+ * flight, its reply decides: accepted, the pause was resolved; refused, the obligation had ended.
+ */
+export interface Pause {
+  readonly id: Adapter.ObligationId
+  /** Whether an answer is in flight. */
+  resolving?: boolean | undefined
+  /** The evidence of the failure that arrived while it was. */
+  endedEvidence?: string | undefined
+}
+
+/** Ends a pause whose request failed, through `end`, or leaves it to the answer in flight. */
+export const failPause = (pause: Pause, evidence: string, end: (evidence: string) => void): void => {
+  if (pause.resolving === true) pause.endedEvidence ??= evidence
+  else end(evidence)
+}
+
+/**
+ * Sends an answer to a paused request. One refused or interrupted after the request's failure arrived, or refused
+ * with a reply that `notHeld` reads as the browser holding nothing under the id, ends the pause through `end`, and a
+ * refusal then fails as `Gone`. Any other refusal leaves the request held.
+ */
+export const answerPause = <A, R>(
+  pause: Pause,
+  answer: Effect.Effect<A, Protocol.ProtocolError, R>,
+  end: (evidence: string) => Effect.Effect<void>,
+  notHeld?: (error: Protocol.ProtocolError) => string | undefined
+): Effect.Effect<A, Adapter.AdapterError, R> =>
+  Effect.suspend(() => {
+    pause.resolving = true
+    let over = false
+    const settle = (evidence: string | undefined) =>
+      Effect.suspend(() => {
+        if (evidence === undefined) {
+          pause.resolving = false
+          return Effect.void
+        }
+        over = true
+        return end(evidence)
+      })
+    return answer.pipe(
+      Effect.onExit((exit) => {
+        if (Exit.isSuccess(exit)) return Effect.void
+        const error = Option.getOrUndefined(Cause.findErrorOption(exit.cause))
+        return settle(pause.endedEvidence ?? (error === undefined ? undefined : notHeld?.(error)))
+      }),
+      Effect.mapError((error) => over ? ended({ _tag: "Obligation", id: pause.id }) : protocolError(error))
+    )
+  })
 
 /** An effect's protocol failures as adapter errors. */
 export const protocol = <A, R>(

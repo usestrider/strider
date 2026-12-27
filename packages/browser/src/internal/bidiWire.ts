@@ -20,7 +20,8 @@ export const screenshotSizeRefusal = "exceeds the maximum allowed screenshot"
 
 /**
  * BiDi's error table. The spec names every error code, so rows match the code alone; a code the table doesn't
- * know is `Unrecognized`, as are those no `RejectReason` fits (`no such history entry`, `no such network data`).
+ * know is `Unrecognized`, as are those no `RejectReason` fits (`no such history entry`, `no such network data`,
+ * and `no such request`, which an answer to a paused request reads as the pause having ended).
  * Firefox reports a command it doesn't implement as `unknown command`, and an argument it doesn't implement as
  * `unsupported operation`; both are `Unsupported`. Firefox also answers `unsupported operation` to a navigation to a
  * URL it won't load, such as one with a scheme it has no handler for: that is the URL refused, not a gap in the

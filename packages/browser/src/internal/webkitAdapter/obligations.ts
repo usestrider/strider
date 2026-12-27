@@ -18,7 +18,16 @@ import * as Urls from "../urls.ts"
 import { automationOf, knownPageHandleOf, processOfContext } from "./automation.ts"
 import { isConnectedLaunched, setInputFilesLaunched } from "./input.ts"
 import { bodyOf, requestInitiator, servedBy } from "./network.ts"
-import { type Event, type PageEntry, type RequestEntry, requestKey, type State, type TargetEntry } from "./state.ts"
+import {
+  endPause,
+  type Event,
+  type PageEntry,
+  type RequestEntry,
+  requestKey,
+  type State,
+  takePause,
+  type TargetEntry
+} from "./state.ts"
 
 // ── Paused requests ───────────────────────────────────────────────────────────────────────────────────────
 
@@ -288,15 +297,18 @@ export const resolve = Effect.fnUntraced(function*(
             )
         }
       })()
-      yield* Kit.protocol(send)
+      yield* Kit.answerPause(
+        obligation,
+        send,
+        (evidence) => state.buffer.run(() => endPause(state, obligation, evidence))
+      )
       if (decision._tag === "Continue" && obligation.phase === "request") {
         // What WebKit accepted, kept only once it has: a refused continue leaves nothing to report
         const headers = Option.getOrUndefined(decision.overrides)?.headers
         const entry = state.requests.get(requestKey(obligation.target.session, obligation.requestId))
         if (entry !== undefined && headers !== undefined) entry.routedHeaders = headers as Network.Headers
       }
-      state.pausedRequests.set(obligation.target, Math.max(0, (state.pausedRequests.get(obligation.target) ?? 1) - 1))
-      state.obligations.delete(id)
+      takePause(state, obligation)
       yield* state.buffer.run(() =>
         state.buffer.emit({ _tag: "ObligationEnded", obligation: id, reason: "resolved", evidence: "webkit:Network" })
       )

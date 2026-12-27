@@ -23,6 +23,7 @@ import * as Urls from "../urls.ts"
 import { wireFrames } from "./console.ts"
 import { flushFrameDiscovery } from "./frameDiscovery.ts"
 import {
+  endPause,
   type Event,
   frameKey,
   loaderKey,
@@ -606,6 +607,15 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     })
     .on(Network.loadingFailed, (params, { state, session, target }) => {
       const key = requestKey(session, params.requestId)
+      // WebKit holds a failed request no longer, whether or not there's an entry for it
+      for (const obligation of state.obligations.values()) {
+        if (
+          obligation._tag === "PausedRequest" && obligation.target.session === session &&
+          obligation.requestId === params.requestId
+        ) {
+          Kit.failPause(obligation, "webkit:Network.loadingFailed", (evidence) => endPause(state, obligation, evidence))
+        }
+      }
       const request = state.requests.get(key)
       if (request === undefined) return
       const navigation = request.navigation

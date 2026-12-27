@@ -1060,27 +1060,29 @@ const decide = (
   }
 }
 
+/** Chromium's reply to an answer for an id it holds no request under. */
+const notHeld = (error: Protocol.ProtocolError) =>
+  error.reason._tag === "Rejected" && error.reason.code === -32602 &&
+    error.reason.description === "Invalid InterceptionId."
+    ? "cdp:Fetch:Invalid InterceptionId"
+    : undefined
+
 export const resolve = Effect.fnUntraced(
   function*(state: State, id: Adapter.ObligationId, decision: Adapter.Decision) {
     const obligation = yield* obligationOf(state, id)
     const on = Protocol.on(obligation.target.session)
     switch (obligation._tag) {
       case "PausedRequest": {
-        obligation.resolving = true
-        yield* Kit.protocol(decide(state, obligation, decision)).pipe(
-          Effect.onExit((exit) => {
-            if (Exit.isSuccess(exit) || state.obligations.get(id) !== obligation) return Effect.void
-            if (obligation.endedEvidence !== undefined) {
-              const evidence = obligation.endedEvidence
-              return state.buffer.run(() => {
-                if (state.obligations.delete(id)) {
-                  state.buffer.emit({ _tag: "ObligationEnded", obligation: id, reason: "targetGone", evidence })
-                }
-              })
-            }
-            obligation.resolving = false
-            return Effect.void
-          })
+        yield* Kit.answerPause(
+          obligation,
+          decide(state, obligation, decision),
+          (evidence) =>
+            state.buffer.run(() => {
+              if (state.obligations.delete(id)) {
+                state.buffer.emit({ _tag: "ObligationEnded", obligation: id, reason: "targetGone", evidence })
+              }
+            }),
+          notHeld
         )
         if (decision._tag === "Fail" && obligation.networkId !== undefined) {
           dropPendingEntry(state, requestKey(obligation.target, obligation.networkId), obligation.attribution)

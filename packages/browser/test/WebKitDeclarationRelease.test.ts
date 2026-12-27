@@ -24,7 +24,7 @@ import * as Readable from "../src/internal/readable.ts"
 import * as Declare from "../src/internal/webkitAdapter/declare.ts"
 import * as Network from "../src/internal/webkitAdapter/network.ts"
 import * as Obligations from "../src/internal/webkitAdapter/obligations.ts"
-import type * as State from "../src/internal/webkitAdapter/state.ts"
+import * as State from "../src/internal/webkitAdapter/state.ts"
 import type * as MonotonicInstant from "../src/MonotonicInstant.ts"
 import * as Protocol from "../src/protocol/Protocol.ts"
 
@@ -572,7 +572,7 @@ describe("a paused request WebKit reports failed", () => {
   const paused = Effect.fnUntraced(function*(reply: Effect.Effect<object, Protocol.ProtocolError>) {
     const written = yield* Deferred.make<void>()
     const webkit = inspector()
-    const world = make((method) => webkit.send(method))
+    const world = make((method, params) => webkit.send(method, params))
     const facts: Array<Adapter.Fact> = []
     Object.assign(world.state, {
       cleanupScope: yield* Effect.scope,
@@ -600,7 +600,7 @@ describe("a paused request WebKit reports failed", () => {
     const scope = yield* Scope.make()
     yield* Declare.declare(world.state, world.scope, route).pipe(Scope.provide(scope))
     const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
-    const event = { state: world.state, session, target, received: 0 }
+    const event = State.eventContext(world.state, session, target.page, target, undefined)
     handlers.apply("Network.requestIntercepted", {
       requestId: "R1",
       request: { url: "https://example.test/a", method: "GET", headers: {} }
@@ -657,7 +657,7 @@ describe("a paused request WebKit reports failed", () => {
         const exit = yield* Fiber.join(answering)
         assert.deepStrictEqual(
           exit,
-          accepted ? Exit.void : Exit.fail(Kit.ended({ _tag: "Obligation", id: request.id }))
+          accepted ? Exit.succeed(undefined) : Exit.fail(Kit.ended({ _tag: "Obligation", id: request.id }))
         )
         assert.deepStrictEqual(request.ended(), [accepted ? "resolved" : "targetGone"])
         yield* request.remove
