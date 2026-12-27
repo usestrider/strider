@@ -5616,6 +5616,187 @@ for (const option of document.querySelectorAll("[data-s]")) {
             )
           }), timeout)
 
+        it.effect("an option group is named by its label attribute, or by its legend", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<style>
+.u { text-transform: uppercase }
+.b::before { content: "xYz " }
+.n { display: none }
+</style>
+<select size="2"><optgroup data-t label="gRp"><option>hELLO</option></optgroup></select>
+<select size="2"><optgroup data-t class="u" label="gRp"><option>hELLO</option></optgroup></select>
+<select><optgroup data-t label="gRp"><option>hELLO</option></optgroup></select>
+<div><optgroup data-t label="gRp"><option>hELLO</option></optgroup></div>
+<select size="2"><optgroup data-t label="gRp"></optgroup></select>
+<select size="2">
+<optgroup data-t class="b" label="gRp"><option>o</option></optgroup>
+<optgroup data-t label="  a   b&nbsp;&nbsp;c "><option>o</option></optgroup>
+<optgroup data-t label="gRp" title="tIt"><option>o</option></optgroup>
+<optgroup data-t label="   " title="tIt"><option>o</option></optgroup>
+<optgroup data-t label="" title="tIt"><option>o</option></optgroup>
+<optgroup data-t label="gRp" aria-label="aRia"><option>o</option></optgroup>
+<optgroup data-t id="g" label="gRp" aria-labelledby="g ref"><option>o</option></optgroup>
+<optgroup data-t role="none" label="gRp"><option>o</option></optgroup>
+<optgroup data-t role="none" title="tIt"><option>o</option></optgroup>
+<optgroup data-t role="treeitem" label="gRp"><option>o</option></optgroup>
+</select>
+<span id="ref">rEf</span>
+<select size="2">
+<optgroup data-t class="u" data-legend="lEg"><option>o</option></optgroup>
+<optgroup data-t data-legend="lEg" data-class="n"><option>o</option></optgroup>
+<optgroup data-t data-legend="lEg" data-aria="aRia"><option>o</option></optgroup>
+<optgroup data-t data-legend="lEg" data-last><option>o</option></optgroup>
+<optgroup data-t data-legend="lEg" label=" "><option>o</option></optgroup>
+<optgroup data-t data-legend="a<img alt=iMg>b"><option>o</option></optgroup>
+<optgroup data-t data-legend="" title="tIt"><option>o</option></optgroup>
+<optgroup data-t data-legend="lEg" data-wrapped><option>o</option></optgroup>
+<optgroup data-t data-legend="lEg" label="gRp"><option>o</option></optgroup>
+</select>
+<select size="2">
+<optgroup id="plain" label="gRp"><option>hELLO</option></optgroup>
+<optgroup id="upper" class="u" label="gRp"><option>hELLO</option></optgroup>
+<optgroup id="none" role="none" label="gRp"><option>hELLO</option></optgroup>
+</select>
+<select><optgroup id="closed" label="gRp"><option>hELLO</option></optgroup></select>
+<select hidden><optgroup id="gone" label="gRp"><option>hELLO</option></optgroup></select>
+<select size="2">
+<optgroup id="blank" label="  " title="tIt"><option>hELLO</option></optgroup>
+<optgroup id="bare"><option>hELLO</option></optgroup>
+<optgroup id="legend" class="u" data-legend="lEg"><option>o</option></optgroup>
+</select>
+<button data-t aria-labelledby="plain"></button>
+<button data-t aria-labelledby="upper"></button>
+<button data-t aria-labelledby="none"></button>
+<button data-t aria-labelledby="closed"></button>
+<button data-t aria-labelledby="gone"></button>
+<button data-t aria-labelledby="blank"></button>
+<button data-t aria-labelledby="bare"></button>
+<button data-t aria-labelledby="legend"></button>
+<button data-t id="holds">x</button>
+<script>
+// Built here, since a parser may drop these elements
+for (const group of document.querySelectorAll("[data-legend]")) {
+  const legend = document.createElement("legend")
+  legend.innerHTML = group.dataset.legend
+  if (group.dataset.class) legend.className = group.dataset.class
+  if (group.dataset.aria) legend.setAttribute("aria-label", group.dataset.aria)
+  if (group.hasAttribute("data-wrapped")) {
+    const wrapper = document.createElement("div")
+    wrapper.append(legend)
+    group.prepend(wrapper)
+  } else if (group.hasAttribute("data-last")) group.append(legend)
+  else group.prepend(legend)
+}
+const held = document.createElement("optgroup")
+held.label = "gRp"
+document.querySelector("#holds").append(held, "y")
+</script>`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), [
+              // Plain, uppercase, closed, outside a select, without options, and with a `::before`
+              "gRp",
+              "gRp",
+              "gRp",
+              "gRp",
+              "gRp",
+              "gRp",
+              "a b  c",
+              "gRp",
+              "tIt",
+              "tIt",
+              "aRia",
+              "gRp rEf",
+              "gRp",
+              "tIt",
+              "gRp",
+              // Legends
+              "lEg",
+              "lEg",
+              "lEg",
+              "lEg",
+              "lEg",
+              "ab",
+              "tIt",
+              "",
+              "gRp",
+              // Names taken through `aria-labelledby`
+              "gRp",
+              "gRp",
+              "gRp",
+              "gRp",
+              "gRp",
+              "hELLO",
+              "hELLO",
+              "lEg",
+              // A group inside another element's content
+              "x gRp y"
+            ])
+          }), timeout)
+
+        it.effect("snapshots say an option group's label once, and mark a field's group names", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<style>.pre::before { content: "Extra " }</style>
+<select multiple aria-label="Food">
+<optgroup label="Fruit"><option>Apple</option></optgroup>
+<optgroup label="Veg" aria-label="Vegetables"><option>Leek</option></optgroup>
+<optgroup class="pre" label="Pre"><option>Pea</option></optgroup>
+<optgroup role="none" label="Flat"><option>Nut</option></optgroup>
+</select>
+<div role="region" aria-label="Outside">
+<optgroup label="Alone"></optgroup>
+<optgroup id="legend"></optgroup>
+<optgroup id="edited"></optgroup>
+</div>
+<script>
+// Built here, since a parser may drop a legend
+const legend = (id, html) => {
+  const element = document.createElement("legend")
+  element.innerHTML = html
+  document.getElementById(id).append(element)
+}
+legend("legend", "lEg")
+legend("edited", "aB <span contenteditable>secret</span>")
+</script>`
+            )
+            const snapshot = yield* send({
+              op: "snapshot",
+              steps: null,
+              interactivity: false,
+              depth: null,
+              provenance: true
+            })
+            assert(snapshot._tag === "Snapshot", JSON.stringify(snapshot))
+            const outline = (node: Engine.SnapNode): unknown => [
+              node.role.role,
+              node.name._tag === "None" ? "" : node.name.value,
+              node.children.map(outline)
+            ]
+            const option = (name: string) => ["option", name, []]
+            const text = (name: string) => ["text", name, []]
+            const [select, outside] = snapshot.root.children
+            assert.deepStrictEqual(select!.children.map(outline), [
+              ["group", "Fruit", [option("Apple")]],
+              ["group", "Vegetables", [text("Veg"), option("Leek")]],
+              // Firefox draws a label as the group's `::before`, so an author's takes its place
+              ["group", "Pre", [text(backend.name.startsWith("Firefox") ? "Extra" : "Extra Pre"), option("Pea")]],
+              text("Flat"),
+              option("Nut")
+            ])
+            assert.deepStrictEqual(
+              select!.children.slice(0, 3).map((node) => node.name),
+              ["Fruit", "Vegetables", "Pre"].map((value) => ({ _tag: "Accessible", value, fieldContent: true }))
+            )
+            assert.deepStrictEqual(outside!.children.map((node) => node.name), [
+              { _tag: "Accessible", value: "Alone" },
+              { _tag: "Accessible", value: "lEg" },
+              { _tag: "Accessible", value: "aB secret", fieldContent: true }
+            ])
+          }), timeout)
+
         it.effect("a snapshot repeats no option's text, and marks a field's option names", () =>
           Effect.gen(function*() {
             const { send } = yield* open(
