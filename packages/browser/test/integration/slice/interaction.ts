@@ -46,6 +46,7 @@ import * as Engine from "../../../src/internal/engine.ts"
 import { LocatorImpl } from "../../../src/internal/locator.ts"
 import * as InternalOperation from "../../../src/internal/operation.ts"
 import * as Reason from "../../../src/Reason.ts"
+import { pngRegion } from "../../pngRegion.ts"
 import { site } from "../adapter/harness.ts"
 import { type LinkGeometry, wrappedLinkHtml, wrappedLinks } from "../wrappedLinks.ts"
 import { fullySupports, listboxOptionsVisible, pointerQuantization, supports } from "./capabilities.ts"
@@ -1651,6 +1652,131 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             yield* page.locator("#out").pipe(Expect.toHaveText("go:true"))
           }))
         }), timeout)
+
+      // A frame's own document says where input landed, as the offset from its button's centre in its coordinates
+      const offCentre = (top: number, left = 170) =>
+        `<!doctype html><style>html{scrollbar-width:none}body{margin:0;height:900px}</style><button id="go" aria-label="Go" style="position:absolute;left:${left}px;top:${top}px;width:20px;height:10px;border:0;padding:0;background:#f00"></button><output id="out"></output><script>addEventListener("click",e=>{const r=go.getBoundingClientRect();out.textContent=JSON.stringify({target:e.target.id,x:e.clientX-r.x-r.width/2,y:e.clientY-r.y-r.height/2})})</script>`
+      const framed = (src: string, css: string) =>
+        `<iframe style="position:absolute;left:40px;top:40px;width:300px;height:200px;border:7px solid;padding:11px;${css}" src="${src}"></iframe>`
+      const assertCentred = Effect.fnUntraced(function*(frame: Pick<Page.Page, "locator">) {
+        // Another process's document can take a moment to write what it saw
+        const text = yield* frame.locator("#out").readText.pipe(
+          Effect.repeat({ until: (text) => text !== "", times: 20, schedule: Schedule.spaced("50 millis") })
+        )
+        assert.notStrictEqual(text, "", "the frame saw no click")
+        const seen = JSON.parse(text) as { target: string; x: number; y: number }
+        assert.strictEqual(seen.target, "go", text)
+        assert.closeTo(seen.x, 0, 2, text)
+        assert.closeTo(seen.y, 0, 2, text)
+      })
+
+      for (
+        const { crossSite, css, left, title, top, world } of [
+          { title: "a scaled frame, scrolling inside it", css: "transform:scale(.5)", crossSite: false, top: 500 },
+          {
+            title: "a translated, scaled, and 3D-rotated cross-site frame",
+            css: "transform:translate(100px,100px) scale(1.2) rotate3d(1,1,1,25deg)",
+            crossSite: true,
+            top: 3,
+            left: 275
+          },
+          { title: "a zoomed frame", css: "zoom:1.5", crossSite: false, top: 90 },
+          {
+            title: "a frame turned in its parent's perspective",
+            css: "transform:rotateY(35deg)",
+            world: "perspective:400px",
+            crossSite: false,
+            top: 90
+          }
+        ]
+      ) {
+        it.effect(`clicks an element in ${title}`, () =>
+          Effect.scoped(Effect.gen(function*() {
+            const served = yield* site
+            const child = fixtureUrl(crossSite ? served.crossSite : served.origin, offCentre(top, left))
+            const page = yield* newPage
+            yield* page.goto(
+              fixtureUrl(
+                served.origin,
+                `<!doctype html><style>body{margin:0}</style><div style="${world ?? ""}">${framed(child, css)}</div>`
+              ),
+              { waitUntil: "load" }
+            )
+            const frame = page.frame(page.locator("iframe"))
+            yield* frame.locator("#go").click().pipe(Deadline.within("3 seconds"))
+            yield* assertCentred(frame)
+          })), timeout)
+      }
+
+      it.effect(
+        "clicks an element in a turned cross-site frame nested in a transformed frame",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { origin, crossSite } = yield* site
+            const inner =
+              `<iframe style="position:absolute;left:10px;top:10px;width:240px;height:140px;border:7px solid;padding:11px;transform:rotate(-30deg)" src="${
+                fixtureUrl(crossSite, offCentre(100, 215))
+              }"></iframe>`
+            const middle = fixtureUrl(origin, `<!doctype html><style>body{margin:0}</style>${inner}`)
+            const page = yield* newPage
+            yield* page.goto(
+              fixtureUrl(
+                origin,
+                `<!doctype html><style>body{margin:0}</style>${framed(middle, "transform:scale(.8) rotate(40deg)")}`
+              ),
+              { waitUntil: "load" }
+            )
+            const outer = page.frame(page.locator("iframe"))
+            const frame = outer.frame(outer.locator("iframe"))
+            yield* frame.locator("#go").click().pipe(Deadline.within("3 seconds"))
+            yield* assertCentred(frame)
+          })),
+        timeout
+      )
+
+      it.effect("clicks by coordinates into a scaled cross-site frame", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const { origin, crossSite } = yield* site
+          const page = yield* newPage
+          yield* page.goto(
+            fixtureUrl(
+              origin,
+              `<!doctype html><style>body{margin:0}</style>${
+                framed(fixtureUrl(crossSite, offCentre(90)), "transform:scale(.5);transform-origin:0 0")
+              }`
+            ),
+            { waitUntil: "load" }
+          )
+          const frame = page.frame(page.locator("iframe"))
+          assert.strictEqual(yield* frame.locator("#go").count, 1)
+          // The content box starts 18px inside the frame's border box, and everything from there is at half size
+          yield* page.mouse.click({ x: 40 + (18 + 180) / 2, y: 40 + (18 + 95) / 2 })
+          yield* assertCentred(frame)
+        })), timeout)
+
+      it.effect("captures an element in a scaled frame", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* newPage
+          yield* page.goto(
+            fixtureUrl(
+              origin,
+              `<!doctype html><style>body{margin:0}</style>${
+                framed(fixtureUrl(origin, offCentre(90)), "transform:scale(.5)")
+              }`
+            ),
+            { waitUntil: "load" }
+          )
+          const target = page.frame(page.locator("iframe")).locator("#go")
+          const shot = yield* page.screenshot({ area: { element: target } }).pipe(Deadline.within("3 seconds"))
+          const view = new DataView(shot.buffer, shot.byteOffset, shot.byteLength)
+          const size = { width: view.getUint32(16), height: view.getUint32(20) }
+          assert.closeTo(size.width, 10, 1, JSON.stringify(size))
+          assert.closeTo(size.height, 5, 1, JSON.stringify(size))
+          const red = pngRegion(shot, { x: 0, y: 0, ...size })
+            .filter((pixel) => pixel[0]! > 240 && pixel[1]! < 10 && pixel[2]! < 10)
+          assert.isAtLeast(red.length, 36, "pixels of the red button")
+        })), timeout)
 
       for (const mode of ["visible control", "explicit scroll control", "automatic scroll"] as const) {
         it.effect(`clicks a wholly hidden nested-scroller link: ${mode}`, () =>
