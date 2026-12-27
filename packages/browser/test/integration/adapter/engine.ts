@@ -5677,6 +5677,15 @@ for (const option of document.querySelectorAll("[data-s]")) {
 <select multiple><optgroup id="space" data-t label="&nbsp;" title="Spacer"><option>Apple</option></optgroup></select>
 <button data-t aria-labelledby="space">Other</button>
 <button data-t aria-labelledby="ref space plain"></button>
+<select multiple>
+<optgroup id="indented" label="&nbsp;&nbsp;Sub"><option>o</option></optgroup>
+<optgroup id="trailing" label="Sub&nbsp;"><option>o</option></optgroup>
+<optgroup id="hollow" data-legend="&nbsp;" title="T"><option>o</option></optgroup>
+<optgroup data-t label="&nbsp;" data-legend="lEg"><option>o</option></optgroup>
+</select>
+<button data-t aria-labelledby="ref indented"></button>
+<button data-t aria-labelledby="ref trailing ref"></button>
+<button data-t aria-labelledby="ref hollow ref"></button>
 <button data-t id="holds">x</button>
 <script>
 // Built here, since a parser may drop these elements
@@ -5737,6 +5746,11 @@ document.querySelector("#holds").append(held, "y")
               "",
               "",
               "rEf   gRp",
+              // A non-breaking space is text, in a label or a legend
+              "",
+              "rEf \u00a0\u00a0Sub",
+              "rEf Sub\u00a0 rEf",
+              "rEf \u00a0 rEf",
               // A group inside another element's content
               "x gRp y"
             ])
@@ -5760,6 +5774,10 @@ document.querySelector("#holds").append(held, "y")
 </div>
 <select multiple><optgroup id="custom" label="Fruit"><option>Apple</option></optgroup></select>
 <div><optgroup id="free" label="Fruit"><option>Apple</option></optgroup></div>
+<select multiple>
+<optgroup id="renamed" label="Veg" aria-label="Vegetables"><option>Leek</option></optgroup>
+<optgroup id="untitled"><option>Pea</option></optgroup>
+</select>
 <script>
 // Built here, since a parser may drop a legend
 const legend = (id, html) => {
@@ -5769,6 +5787,8 @@ const legend = (id, html) => {
 }
 legend("custom", "Fruit")
 legend("free", "Fruit")
+legend("renamed", "Leg")
+legend("untitled", "lEg")
 legend("legend", "lEg")
 legend("edited", "aB <span contenteditable>secret</span>")
 </script>`
@@ -5788,7 +5808,7 @@ legend("edited", "aB <span contenteditable>secret</span>")
             ]
             const option = (name: string) => ["option", name, []]
             const text = (name: string) => ["text", name, []]
-            const [select, outside, custom, free] = snapshot.root.children
+            const [select, outside, custom, free, captioned] = snapshot.root.children
             assert.deepStrictEqual(select!.children.map(outline), [
               ["group", "Fruit", [option("Apple")]],
               ["group", "Vegetables", [text("Veg"), option("Leek")]],
@@ -5818,14 +5838,19 @@ legend("edited", "aB <span contenteditable>secret</span>")
                 { _tag: "Accessible", value: "aB secret", fieldContent: true }
               ]
             )
-            // When the browser draws no label, the first text is the legend, even if the two agree.
-            const withLegend = (drawsLabel: boolean) => [
-              "group",
-              "Fruit",
-              [text(drawsLabel ? "Fruit Fruit" : "Fruit"), option("Apple")]
-            ]
-            assert.deepStrictEqual(custom!.children.map(outline), [withLegend(!backend.name.startsWith("Firefox"))])
-            assert.deepStrictEqual(outline(free!), withLegend(!backend.name.startsWith("WebKit")))
+            // A label that names its group isn't listed, so a legend that says the same stays
+            const withLegend = ["group", "Fruit", [text("Fruit"), option("Apple")]]
+            assert.deepStrictEqual(custom!.children.map(outline), [withLegend])
+            assert.deepStrictEqual(outline(free!), withLegend)
+            assert.deepStrictEqual(captioned!.children.map(outline), [
+              // Chromium draws no label beside a legend
+              [
+                "group",
+                "Vegetables",
+                [text(backend.name.startsWith("Chromium") ? "Leg" : "Veg Leg"), option("Leek")]
+              ],
+              ["group", "lEg", [text("lEg"), option("Pea")]]
+            ])
           }), timeout)
 
         it.effect("a snapshot repeats no option's text, and marks a field's option names", () =>
