@@ -12134,6 +12134,110 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
       const inputEvents = (page: Page.Page) =>
         page.evaluateInMainWorld(() => (globalThis as unknown as { events: Array<string> }).events)
       const clickEvents = ["mousedown go", "mouseup go", "click go"]
+
+      it.effect(
+        "preserves modifier sides after a double click outside the viewport lifts a held Shift",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<script>window.events = [];for (const type of ['keydown', 'keyup']) ` +
+              `addEventListener(type, event => events.push(type + ' ' + event.code))</script>`
+            )
+            const page = yield* newPage
+            yield* page.emulate({ viewport: { width: 500, height: 500 } })
+            yield* page.goto(url, { waitUntil: "load" })
+            const left = yield* page.keyboard.hold("ShiftLeft")
+            yield* page.mouse.click({ x: 800, y: 800 }, { clickCount: 2, modifiers: [] }).pipe(Effect.result)
+            yield* left.release
+            yield* Effect.scoped(page.keyboard.hold("ShiftRight"))
+            assert.deepStrictEqual(yield* inputEvents(page), [
+              "keydown ShiftLeft",
+              "keyup ShiftLeft",
+              "keydown ShiftLeft",
+              "keyup ShiftLeft",
+              "keydown ShiftRight",
+              "keyup ShiftRight"
+            ])
+          })),
+        timeout
+      )
+
+      if (name === "WebKit") {
+        it.effect(
+          "closing a hold outside the viewport survives the page serializing arrays as objects",
+          () =>
+            Effect.scoped(Effect.gen(function*() {
+              const { url } = yield* fixture(() =>
+                recordsInput +
+                `<script>addEventListener("serialize", () => { Array.prototype.toJSON = function() { return {...this} } })</script>`
+              )
+              const page = yield* newPage
+              yield* page.emulate({ viewport: { width: 700, height: 700 } })
+              yield* page.goto(url, { waitUntil: "load" })
+              yield* page.mouse.move({ x: 600, y: 600 })
+              // Keep the smaller viewport in force until after the button's scope closes.
+              const outer = yield* Effect.scope
+              yield* Effect.scoped(Effect.gen(function*() {
+                yield* page.mouse.hold("left")
+                yield* page.emulate({ viewport: { width: 500, height: 500 } }).pipe(Scope.provide(outer))
+                yield* page.evaluateInMainWorld(() => {
+                  window.dispatchEvent(new Event("serialize"))
+                })
+              }))
+              yield* page.evaluateInMainWorld(() => {
+                Reflect.deleteProperty(Array.prototype, "toJSON")
+              })
+              yield* page.keyboard.press("a")
+              assert.deepStrictEqual(
+                (yield* inputEvents(page)).map((event) => event.split(" ")[0]).filter((type) => type !== "click"),
+                ["mousedown", "mouseup", "keydown"]
+              )
+            })),
+          timeout
+        )
+
+        it.effect(
+          "bounds a release outside the viewport while a dialog waits for its decision",
+          () =>
+            Effect.scoped(Effect.gen(function*() {
+              const { url } = yield* fixture(() => recordsInput)
+              const page = yield* newPage
+              yield* page.emulate({ viewport: { width: 700, height: 700 } })
+              yield* page.goto(url, { waitUntil: "load" })
+              yield* page.mouse.move({ x: 600, y: 600 })
+              const held = yield* page.mouse.hold("left")
+              yield* page.emulate({ viewport: { width: 500, height: 500 } })
+              const shown = yield* Deferred.make<void>()
+              const decide = yield* Deferred.make<void>()
+              yield* Dialog.handle(page, (dialog) =>
+                Deferred.succeed(shown, undefined).pipe(
+                  Effect.andThen(Deferred.await(decide)),
+                  Effect.andThen(Dialog.dismissAll(dialog))
+                ))
+              const alerting = yield* page.evaluateInMainWorld(() => alert("Wait")).pipe(Effect.forkScoped)
+              yield* Deferred.await(shown)
+              const release = yield* held.release.pipe(
+                Protocol.withCommandTimeout("300 millis"),
+                Deadline.withDefaultBudget("300 millis"),
+                Effect.forkScoped
+              )
+              const completed = yield* Fiber.join(release).pipe(
+                BrowserClock.timeoutOption(1200),
+                Effect.ensuring(Deferred.succeed(decide, undefined))
+              )
+              yield* Fiber.join(alerting)
+              yield* Fiber.join(release)
+              yield* page.keyboard.press("a")
+              assert.deepStrictEqual(
+                (yield* inputEvents(page)).map((event) => event.split(" ")[0]).filter((type) => type !== "click"),
+                ["mousedown", "mouseup", "keydown"]
+              )
+              assert.isTrue(Option.isSome(completed), "the release waited for the dialog handler beyond its budget")
+            })),
+          timeout
+        )
+      }
+
       // Chromium takes the gesture and the page's root receives it, which is forgotten here; a refused one leaves
       // the record as it is, so whatever it or its release sends the page shows up below
       const outsideViewport = <E>(page: Page.Page, gesture: Effect.Effect<void, E>) =>
