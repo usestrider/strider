@@ -4015,12 +4015,20 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         "clicks normally after a click whose mousedown removes its iframe",
         () =>
           Effect.scoped(Effect.gen(function*() {
-            const { url } = yield* fixture(() =>
-              `<iframe srcdoc='<div id="go" style="height:40px">Go</div><script>go.addEventListener("mousedown",()=>frameElement.remove())</script>'></iframe><button id="b" style="display:block;width:100px;height:40px">Next</button><script>window.events=[];for(const type of ["mousedown","mouseup","click"])document.addEventListener(type,e=>events.push(e.type+" "+e.target.id+" "+e.buttons),true)</script>`
+            // Cross-site, so the input goes to the frame's own context. The frame is busy while its parent removes it
+            const { origin, crossSite } = yield* site
+            const child =
+              `<div id="go" style="height:40px">Go</div><script>go.addEventListener("mousedown",()=>{parent.postMessage("remove","*");const end=Date.now()+200;while(Date.now()<end);})</script>`
+            const url = fixtureUrl(
+              origin,
+              `<iframe src="${
+                fixtureUrl(crossSite, child)
+              }"></iframe><button id="b" style="display:block;width:100px;height:40px">Next</button><script>onmessage=()=>document.querySelector("iframe").remove();window.events=[];for(const type of ["mousedown","mouseup","click"])document.addEventListener(type,e=>events.push(e.type+" "+e.target.id+" "+e.buttons),true)</script>`
             )
             const page = yield* newPage
             yield* page.goto(url, { waitUntil: "load" })
             yield* page.frame(page.locator("iframe")).locator("#go").click().pipe(Deadline.within("1 second"))
+            yield* page.locator("iframe").pipe(Expect.toHaveCount(0))
             yield* page.locator("#b").click().pipe(Deadline.within("1 second"))
             const events = yield* page.evaluateInMainWorld(() =>
               (globalThis as unknown as { events: Array<string> }).events
