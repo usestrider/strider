@@ -12197,6 +12197,47 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         )
 
         it.effect(
+          "bounds a held button's release while a dialog waits for its decision",
+          () =>
+            Effect.scoped(Effect.gen(function*() {
+              const { url } = yield* fixture(() => recordsInput)
+              const page = yield* newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              yield* page.mouse.move({ x: 100, y: 100 })
+              const held = yield* page.mouse.hold("left")
+              const shown = yield* Deferred.make<void>()
+              const decide = yield* Deferred.make<void>()
+              yield* Dialog.handle(page, (dialog) =>
+                Deferred.succeed(shown, undefined).pipe(
+                  Effect.andThen(Deferred.await(decide)),
+                  Effect.andThen(Dialog.dismissAll(dialog))
+                ))
+              const alerting = yield* page.evaluateInMainWorld(() => alert("Wait")).pipe(Effect.forkScoped)
+              yield* Deferred.await(shown)
+              const release = yield* held.release.pipe(
+                Protocol.withCommandTimeout("300 millis"),
+                Deadline.withDefaultBudget("300 millis"),
+                Effect.forkScoped
+              )
+              const completed = yield* Fiber.join(release).pipe(
+                BrowserClock.timeoutOption(1200),
+                Effect.ensuring(Deferred.succeed(decide, undefined))
+              )
+              yield* Fiber.join(alerting)
+              yield* Fiber.join(release)
+              yield* page.keyboard.press("a")
+              // The browser drops the mouseup sent under the dialog, and Strider, which it accepted it from, sends no
+              // other
+              assert.deepStrictEqual(
+                (yield* inputEvents(page)).map((event) => event.split(" ")[0]).filter((type) => type !== "click"),
+                ["mousedown", "keydown"]
+              )
+              assert.isTrue(Option.isSome(completed), "the release waited for the dialog handler beyond its budget")
+            })),
+          timeout
+        )
+
+        it.effect(
           "bounds a release outside the viewport while a dialog waits for its decision",
           () =>
             Effect.scoped(Effect.gen(function*() {

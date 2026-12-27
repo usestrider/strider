@@ -3,6 +3,7 @@
  * points, and finds an iframe's frame, or an element, by what both its session and the inspector can read of it.
  */
 import * as Effect from "effect/Effect"
+import * as Exit from "effect/Exit"
 import * as Option from "effect/Option"
 import * as Protocol from "../../protocol/Protocol.ts"
 import * as L1Target from "../../Target.ts"
@@ -93,6 +94,12 @@ const modifierCodes = new Set(sides.flatMap(([, left, right]) => [left, right]))
  * of each code are still down, so a keyup of a key held twice, or pressed while held, keeps its side.
  */
 const modifiersHeld = new WeakMap<object, Map<string, number>>()
+const countModifier = (held: Map<string, number>, event: Adapter.InputEvent): void => {
+  if (event._tag !== "Key" || !modifierCodes.has(event.code)) return
+  const count = (held.get(event.code) ?? 0) + (event.type === "down" ? 1 : -1)
+  if (count > 0) held.set(event.code, count)
+  else held.delete(event.code)
+}
 const capitalized = (button: string) => (button.charAt(0).toUpperCase() + button.slice(1)) as Automation.MouseButton
 const heldButton = (buttons: number): Automation.MouseButton | undefined =>
   buttons & 1
@@ -145,8 +152,12 @@ export const dispatchInputLaunched = Effect.fnUntraced(
       }
     }
     const handle = yield* pageHandleOf(state, page).pipe(Effect.mapError(Adapter.unsent))
-    let down = modifiersHeld.get(page)
-    if (down === undefined) modifiersHeld.set(page, down = new Map())
+    let held = modifiersHeld.get(page)
+    if (held === undefined) modifiersHeld.set(page, held = new Map())
+    // The counts as each step is built; the page's own take only the events that ran
+    const down = new Map(held)
+    // How many events ran: all of them, unless it's known which one Automation stopped at
+    let ran = events.length
     const process = yield* processOfContext(state, page.context).pipe(Effect.mapError(Adapter.unsent))
     let wheel = state.wheelStates.get(process.key)
     if (wheel === undefined) state.wheelStates.set(process.key, wheel = { width: 0, height: 0 })
@@ -159,12 +170,17 @@ export const dispatchInputLaunched = Effect.fnUntraced(
         inputSources: (["Keyboard", "Mouse", "Wheel"] as const).map(source),
         steps: sent.map((states) => ({ states: states as unknown as Array<Automation.InputSourceState> }))
       }).pipe(Protocol.on(process.automation))
+    const outOfBounds = (error: Protocol.ProtocolError) =>
+      error.reason._tag === "Rejected" && error.reason.description.includes("TargetOutOfBounds")
     // Automation refuses a mouse or wheel step outside the window, a release included, where it stops. A release
     // left in place is refused when the viewport has shrunk past the pointer: it is sent once more, at the nearest
     // point of the viewport, since there is no other way to release the button. A dialog is waited out first, as
-    // the viewport can't be read under one
+    // the viewport can't be read under one. The page answers for its viewport's size, so anything but two positive
+    // numbers leaves the refusal standing, and the release owed
     const releaseInside = Effect.fnUntraced(
-      function*(sent: ReadonlyArray<ReadonlyArray<Record<string, unknown>>>) {
+      function*(sent: ReadonlyArray<ReadonlyArray<Record<string, unknown>>>, refused: Protocol.ProtocolError) {
+        const first = events.findIndex((event) => event._tag === "Mouse" && event.inPlace)
+        ran = first
         yield* settleDialog(state, page, handle, process)
         const { result } = yield* Automation.evaluateJavaScriptFunction({
           browsingContextHandle: handle,
@@ -172,17 +188,28 @@ export const dispatchInputLaunched = Effect.fnUntraced(
           function: "function() { return [visualViewport.width, visualViewport.height] }",
           arguments: []
         }).pipe(Protocol.on(process.automation))
-        const [width, height] = Option.getOrThrow(resultOf(result)) as [number, number]
+        const size = resultOf(result)
+        if (Option.isNone(size) || !Array.isArray(size.value)) return yield* Effect.fail(refused)
+        const [width, height] = size.value as ReadonlyArray<unknown>
+        if (typeof width !== "number" || typeof height !== "number" || !(width > 0 && height > 0)) {
+          return yield* Effect.fail(refused)
+        }
         const within = (value: number, size: number) => Math.max(0, Math.min(value, Math.floor(size) - 1))
         const releases = new Map(
           events.flatMap((event, index) => event._tag === "Mouse" && event.inPlace ? [[index, event] as const] : [])
         )
-        return yield* perform(sent.map((states, index) => {
+        const moved = sent.map((states, index) => {
           const event = releases.get(index)
           if (event === undefined) return states
           const location = { x: within(event.x, width), y: within(event.y, height) }
           return states.map((each) => each.sourceId === "mouse" ? { ...each, location } : each)
-        }))
+        })
+        ran = events.length
+        return yield* perform(moved).pipe(Effect.tapError((error) =>
+          Effect.sync(() => {
+            if (outOfBounds(error)) ran = first
+          })
+        ))
       }
     )
     // Says which event the browser refused, so the ones after it aren't taken to have run. The window's size is
@@ -196,7 +223,9 @@ export const dispatchInputLaunched = Effect.fnUntraced(
           (Math.trunc(event.x) < 0 || Math.trunc(event.y) < 0 ||
             Math.trunc(event.x) > width || Math.trunc(event.y) > height)
         )
-        if (index >= 0) Gestures.stoppedAt(events, index)
+        if (index < 0) return
+        ran = index
+        Gestures.stoppedAt(events, index)
       }),
       Effect.ignore
     )
@@ -206,14 +235,15 @@ export const dispatchInputLaunched = Effect.fnUntraced(
       steps = []
       return perform(sent).pipe(
         Effect.catch((error) => {
-          if (error.reason._tag !== "Rejected" || !error.reason.description.includes("TargetOutOfBounds")) {
-            return Effect.fail(error)
-          }
+          if (!outOfBounds(error)) return Effect.fail(error)
           // Each step is one event's, in order
           return events.some((event) => event._tag === "Mouse" && event.inPlace)
-            ? releaseInside(sent)
+            ? releaseInside(sent, error)
             : reportStop.pipe(Effect.andThen(Effect.fail(error)))
         }),
+        Effect.ensuring(Effect.sync(() => {
+          for (const event of events.slice(0, ran)) countModifier(held, event)
+        })),
         // The sequence names only the page's window, so a window Automation no longer has is the page gone, as when
         // a press whose handler closes the page leaves its release. The page's own end may not have been seen yet
         Effect.mapError((error) =>
@@ -224,7 +254,15 @@ export const dispatchInputLaunched = Effect.fnUntraced(
             )
             : Kit.protocolError(error)
         ),
-        Effect.andThen(settleDialog(state, page, handle, process))
+        // Every event was accepted, so a wait that fails or is interrupted from here owes none of them again
+        Effect.andThen(
+          settleDialog(state, page, handle, process).pipe(
+            Effect.mapError(Kit.protocolError),
+            Effect.onExit((exit) =>
+              Exit.isFailure(exit) ? Effect.sync(() => Gestures.acknowledged(events)) : Effect.void
+            )
+          )
+        )
       )
     })
     for (const event of events) {
@@ -261,15 +299,11 @@ export const dispatchInputLaunched = Effect.fnUntraced(
         case "Key": {
           const named = virtualCodes[event.code] ?? virtualKeys[event.key]
           const pressed = event.type === "down"
-          if (modifierCodes.has(event.code)) {
-            const count = (down.get(event.code) ?? 0) + (pressed ? 1 : -1)
-            if (count > 0) down.set(event.code, count)
-            else down.delete(event.code)
-          }
-          const held = heldKeys(event.modifiers, down)
+          countModifier(down, event)
+          const keys = heldKeys(event.modifiers, down)
           steps.push([{
             sourceId: "keyboard",
-            pressedVirtualKeys: pressed && named !== undefined && !held.includes(named) ? [...held, named] : held,
+            pressedVirtualKeys: pressed && named !== undefined && !keys.includes(named) ? [...keys, named] : keys,
             ...(pressed && named === undefined ? { pressedCharKey: event.key } : {})
           }])
           break
