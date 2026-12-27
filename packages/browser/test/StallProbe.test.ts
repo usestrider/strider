@@ -201,6 +201,33 @@ describe("stall probe", () => {
     cat.kill("SIGKILL")
   })
 
+  it("doesn't crash the test process when the child closes its command pipe before the ping", () => {
+    // Run the real spawn observer in isolation so an unhandled stream error fails only this case.
+    const probe = new URL("./integration/stallProbe.ts", import.meta.url).href
+    const processes = new URL("./integration/traceProcesses.ts", import.meta.url).href
+    const script = `
+      import { spawn } from "node:child_process"
+      const { settings } = await import(${JSON.stringify(probe)})
+      settings.enabled = true
+      settings.thresholdMs = 50
+      await import(${JSON.stringify(processes)})
+      const child = spawn("/bin/sh", [
+        "-c", "head -c 18 <&3 >/dev/null; exec 3<&-; printf '%s\\\\000' '{\\\"id\\\":1}' >&4; sleep 1",
+        "sh", "--remote-debugging-pipe"
+      ], { stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"] })
+      // Keep the local writer open to reproduce the window before Node notices the peer has closed.
+      child.stdio[3].allowHalfOpen = true
+      child.stdio[4].resume()
+      child.stdio[3].write('{"id":1}\\0{"id":2}\\0')
+      child.once("exit", code => {
+        child.stdio[3].destroy()
+        process.exitCode = code ?? 1
+      })
+    `
+    const run = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8" })
+    assert.strictEqual(run.status, 0, run.stderr)
+  })
+
   it("pings on time in a process with nothing else to wake it", async () => {
     const module = new URL("./integration/stallProbe.ts", import.meta.url).href
     // The only other timer is far off, as in a test waiting on a stopped browser.
