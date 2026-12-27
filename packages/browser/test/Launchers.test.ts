@@ -398,22 +398,29 @@ const bidiResults = {
 }
 
 describe("A new tab's setup", () => {
-  /** Connects as a launch would, resolving `outcome` with the first page that's ready or removed. */
+  /**
+   * Connects as a launch would, resolving `outcome` when a page is first ready or removed, with the page facts
+   * reported by then.
+   */
   const launchedWith = Effect.fnUntraced(function*(
     transport: Transport.Transport,
     deadline: "5 seconds" | "300 millis",
     commandTimeout: "5 millis" | "5 seconds" = "5 millis"
   ) {
-    const outcome = yield* Deferred.make<"PageReady" | "NavigableRemoved">()
+    const outcome = yield* Deferred.make<ReadonlyArray<"PageAdded" | "PageReady" | "NavigableRemoved">>()
+    const facts: Array<"PageAdded" | "PageReady" | "NavigableRemoved"> = []
     const connection = yield* Effect.flatMap(Operation.record, (record) =>
       Launch.bound(
         record,
         CdpAdapter.connect(transport, {
           ownership: "launched",
           sink: (fact) =>
-            fact._tag === "PageReady" || fact._tag === "NavigableRemoved"
-              ? Deferred.succeed(outcome, fact._tag).pipe(Effect.asVoid)
-              : Effect.void
+            Effect.suspend(() => {
+              if (fact._tag === "PageAdded") facts.push(fact._tag)
+              if (fact._tag !== "PageReady" && fact._tag !== "NavigableRemoved") return Effect.void
+              facts.push(fact._tag)
+              return Deferred.succeed(outcome, [...facts]).pipe(Effect.asVoid)
+            })
         })
       )).pipe(
         Operation.named("Browser.launch"),
@@ -436,14 +443,14 @@ describe("A new tab's setup", () => {
     Effect.gen(function*() {
       const browser = yield* firstPage({ delay: 80 })
       const { outcome } = yield* launchedWith(browser.transport, "5 seconds")
-      assert.strictEqual(yield* Deferred.await(outcome), "PageReady")
+      assert.deepStrictEqual(yield* Deferred.await(outcome), ["PageAdded", "PageReady"])
     }).pipe(Effect.scoped))
 
   it.live("CDP: a short launch deadline doesn't cut the first page's setup short", () =>
     Effect.gen(function*() {
       const browser = yield* firstPage({ delay: 600 })
       const { outcome } = yield* launchedWith(browser.transport, "300 millis", "5 seconds")
-      assert.strictEqual(yield* Deferred.await(outcome), "PageReady")
+      assert.deepStrictEqual(yield* Deferred.await(outcome), ["PageAdded", "PageReady"])
     }).pipe(Effect.scoped))
 
   const worker = (options: { readonly unanswered?: string | undefined }) =>
@@ -479,7 +486,7 @@ describe("A new tab's setup", () => {
       })
       const { outcome } = yield* launchedWith(browser.transport, "5 seconds")
       yield* browser.report(attachedTarget("P1", "S1", "page", "OPENER"))
-      assert.strictEqual(yield* Deferred.await(outcome), "NavigableRemoved")
+      assert.deepStrictEqual(yield* Deferred.await(outcome), ["PageAdded", "NavigableRemoved"])
     }).pipe(Effect.scoped))
 
   const newPage = Effect.fnUntraced(function*(
