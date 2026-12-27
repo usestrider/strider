@@ -3168,18 +3168,19 @@ export function engine(
     ["«‹›»", "am az-cyrl fa fr-ch"],
     ["”’‘“", "ar ur"],
     ["„„““", "bg lt"],
-    ["«“”»", "ca el es-us it pt-pt"],
+    ["«“”»", "ca el es-us it pt-pt pt-ao pt-ch pt-cv pt-gq pt-gw pt-lu pt-mo pt-mz pt-st pt-tl"],
     ["„‚‘“", "bs-cyrl cs de et hr sk sl"],
     ["”’’”", "fi he sv"],
     ["««»»", "fr"],
     ["„»«”", "hu"],
     ["「『』」", "ja zh-hant"],
     ["«‘’»", "nb nn no"],
-    ["‘‘’’", "nl"],
-    ["„««”", "pl ro"],
+    ["‘‘’’", "nl ti-er"],
+    ["„«»”", "pl ro"],
     ["«„“»", "ru uk"],
     ["„’’”", "sr"],
-    ["«”“»", "fr-ca"]
+    ["«”“»", "fr-ca"],
+    ["»›‹«", "kk-arab"]
   ]
   const DEFAULT_QUOTES = "“‘’”"
 
