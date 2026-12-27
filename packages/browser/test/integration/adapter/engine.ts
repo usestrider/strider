@@ -5365,7 +5365,11 @@ i::before {
 <div hidden><div class="f" id="unrendered">hELLO</div></div><button data-t aria-labelledby="unrendered"></button>
 <div style="visibility:hidden"><div class="f" id="invisible">hELLO</div></div><button data-t aria-labelledby="invisible"></button>
 <div class="f"><h1 data-t>hELLO</h1></div>
-<div class="f">x<h1 data-t>hELLO</h1></div>`
+<div class="f">x<h1 data-t>hELLO</h1></div>
+<h2 data-t class="f" style="white-space:pre">\n\nhELLO</h2>
+<h2 data-t class="f" style="white-space:pre-line"> \n hELLO</h2>
+<button data-t class="f">x</button>
+<button data-t class="f"><b>h</b>ELLO</button>`
             )
             assert.deepStrictEqual(namesOf(yield* send(marked)), [
               "Hello",
@@ -5398,28 +5402,10 @@ i::before {
               "hELLO",
               "Hello",
               "Hello",
-              "hello"
-            ])
-          }), timeout)
-
-        it.effect("a name from content keeps a first letter that is all of its text node", () =>
-          Effect.gen(function*() {
-            const { send } = yield* open(
-              backend,
-              `<style>
-.f { text-transform: lowercase }
-.f::first-letter, .g::first-letter { text-transform: uppercase }
-.cn { text-transform: capitalize }
-.plain::first-letter, .cn::first-letter { text-transform: none }
-.word::before { content: "aBC " }
-.quote::before { content: "“" }
-.empty::before { content: "" }
-.spoken::before { content: "aBC" / "xYZ" }
-</style>
-<button data-t class="f">x</button>
-<button data-t class="f"><b>h</b>ELLO</button>`
-            )
-            assert.deepStrictEqual(namesOf(yield* send(marked)), [
+              "hello",
+              "hello",
+              "hello",
+              // Chromium leaves a first letter that is all of its text node out of these two
               "X",
               "Hello"
             ])
