@@ -12126,5 +12126,112 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           timeout
         )
       }
+
+      // Firefox and stock WebKit refuse a pointer move to a point outside the viewport; Chromium takes it
+      const recordsInput =
+        `<script>window.events = [];for (const type of ['mousedown', 'mouseup', 'click', 'keydown']) ` +
+        `addEventListener(type, (event) => events.push(type === 'keydown' ? type + ' ' + event.key : type + ' ' + event.target.id), true)</script>`
+      const inputEvents = (page: Page.Page) =>
+        page.evaluateInMainWorld(() => (globalThis as unknown as { events: Array<string> }).events)
+      const clickEvents = ["mousedown go", "mouseup go", "click go"]
+      // Chromium takes the gesture and the page's root receives it, which is forgotten here; a refused one leaves
+      // the record as it is, so whatever it or its release sends the page shows up below
+      const outsideViewport = <E>(page: Page.Page, gesture: Effect.Effect<void, E>) =>
+        gesture.pipe(
+          Effect.exit,
+          Effect.tap((exit) =>
+            Exit.isSuccess(exit)
+              ? page.evaluateInMainWorld(() => {
+                ;(globalThis as unknown as { events: Array<string> }).events.length = 0
+              })
+              : Effect.void
+          )
+        )
+
+      it.effect(
+        "clicks and types after a locator click refused outside the viewport",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<button id="go" style="position:absolute;top:1500px">Go</button>${recordsInput}`
+            )
+            const page = yield* newPage
+            yield* page.emulate({ viewport: { width: 500, height: 500 } })
+            yield* page.goto(url, { waitUntil: "load" })
+            const button = page.locator("#go")
+            const unchecked = {
+              visible: false,
+              stable: false,
+              enabled: false,
+              notInert: false,
+              receivesPointer: false,
+              rendered: false
+            }
+            yield* outsideViewport(
+              page,
+              button.click({ position: { x: 3, y: 3 }, checks: { ...unchecked, inViewport: false } })
+            )
+            yield* button.click({ checks: unchecked })
+            yield* page.keyboard.press("a")
+            assert.deepStrictEqual(yield* inputEvents(page), [...clickEvents, "keydown a"])
+          })),
+        timeout
+      )
+
+      it.effect(
+        "types and clicks after a coordinate click refused outside the viewport",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() => `<button id="go" style="margin:40px">Go</button>${recordsInput}`)
+            const page = yield* newPage
+            yield* page.emulate({ viewport: { width: 500, height: 500 } })
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* outsideViewport(page, page.mouse.click({ x: 600, y: 600 }))
+            yield* page.keyboard.press("a")
+            yield* page.locator("#go").click()
+            assert.deepStrictEqual(yield* inputEvents(page), ["keydown a", ...clickEvents])
+          })),
+        timeout
+      )
+
+      it.effect(
+        "releases a button held while the viewport shrinks past the pointer, outside the viewport",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() => `<button id="go" style="margin:40px">Go</button>${recordsInput}`)
+            const page = yield* newPage
+            yield* page.emulate({ viewport: { width: 700, height: 700 } })
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.mouse.move({ x: 600, y: 600 })
+            const held = yield* page.mouse.hold("left")
+            yield* page.emulate({ viewport: { width: 500, height: 500 } })
+            yield* held.release
+            yield* page.locator("#go").click()
+            yield* page.keyboard.press("a")
+            const events = yield* inputEvents(page)
+            assert.strictEqual(events[0]?.split(" ")[0], "mousedown", String(events))
+            assert.deepStrictEqual(events.slice(-4), [...clickEvents, "keydown a"], String(events))
+          })),
+        timeout
+      )
+
+      it.effect(
+        "clicks after a hold refused because the viewport shrank past the pointer, outside the viewport",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() => `<button id="go" style="margin:40px">Go</button>${recordsInput}`)
+            const page = yield* newPage
+            yield* page.emulate({ viewport: { width: 700, height: 700 } })
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.mouse.move({ x: 600, y: 600 })
+            yield* page.emulate({ viewport: { width: 500, height: 500 } })
+            yield* Effect.scoped(page.mouse.hold("left")).pipe(Effect.exit)
+            yield* page.locator("#go").click()
+            yield* page.keyboard.press("a")
+            const events = yield* inputEvents(page)
+            assert.deepStrictEqual(events.slice(-4), [...clickEvents, "keydown a"], String(events))
+          })),
+        timeout
+      )
     })
   })
