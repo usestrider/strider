@@ -4214,7 +4214,8 @@ export function engine(
       return label
     }
     // 2D: the host language's label, `label` elements first
-    const presentational = role === "none" || role === "presentation"
+    // A native option is named as any other whatever its role, as Chromium names it
+    const presentational = !isHTML(element, "option") && (role === "none" || role === "presentation")
     const labelled = presentational ? null : labelElementsName(element, context)
     if (labelled !== null) {
       nameSource(context, element, "native")
@@ -4260,7 +4261,7 @@ export function engine(
       }
     }
     // 2I: the tooltip, except on a presentational element, then an image input's default, then a placeholder
-    const title = role === "none" || role === "presentation" ? "" : dom.getAttribute(element, "title") ?? ""
+    const title = presentational ? "" : dom.getAttribute(element, "title") ?? ""
     if (title.trim() !== "") {
       nameSource(context, element, "title")
       return title
@@ -4399,7 +4400,9 @@ export function engine(
    * `aria-label`, `aria-labelledby` and `title` the browsers keep.
    */
   const prohibitsName = (element: Element, role: string | null): boolean =>
-    role !== null && NAME_PROHIBITED.has(role) && (role !== "generic" || explicitRole(element) === "generic")
+    role !== null && NAME_PROHIBITED.has(role) && (role !== "generic" || explicitRole(element) === "generic") &&
+    // A presentational native option keeps its name, as Chromium has it
+    !(isHTML(element, "option") && presentational(role))
 
   /** An element's accessible name, as a flat string. With `includeHidden`, hidden descendants count too. */
   const accessibleName = (element: Element, includeHidden: boolean): string => {
@@ -9003,9 +9006,12 @@ export function engine(
           reader.text?.(cssContent(parent, "::before") ?? "", parent)
           reader.text?.(generatedObjectChildren(parent), parent)
         }
-        // A native option with a label shows that in place of its child nodes. Where the browser draws the label as
-        // the option's own `::before`, it has been read, or an author's `::before` shows instead of it.
-        const label = isHTML(parent, "option") ? dom.getAttribute(parent, "label") ?? "" : ""
+        // A native option with a label shows that in place of its child nodes, in stock WebKit only inside a
+        // `select`. Where the browser draws the label as the option's own `::before`, it has been read, or an
+        // author's `::before` shows instead of it.
+        const label = isHTML(parent, "option") && (!webkit || selectOf(parent) !== null)
+          ? dom.getAttribute(parent, "label") ?? ""
+          : ""
         if (label === "") { for (const child of renderedChildNodes(parent)) visit(child, shown) }
         else if (shown && !optionLabelIsBefore) reader.text?.(label, parent)
         if (shown) reader.text?.(cssContent(parent, "::after") ?? "", parent)
