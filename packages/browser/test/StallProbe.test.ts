@@ -1,5 +1,6 @@
 /** The macOS stall probe's parts that need no macOS: when it pings and captures, what it samples, and shortening. */
 import { spawn, spawnSync } from "node:child_process"
+import type * as ChildProcess from "node:child_process"
 import { once } from "node:events"
 import * as fs from "node:fs"
 import * as os from "node:os"
@@ -8,6 +9,22 @@ import { setTimeout as sleep } from "node:timers/promises"
 import { afterEach, assert, describe, it, vi } from "vitest"
 import { pingId, selectProcesses, settings, shorten, watch } from "./integration/stallProbe.ts"
 import type { Capture } from "./integration/stallProbe.ts"
+
+// Exercise the command output limits before the probe picks the processes to sample.
+const host = vi.hoisted(() => ({ ps: "" }))
+vi.mock("node:child_process", async (original) => ({
+  ...await original<typeof ChildProcess>(),
+  execFile: (
+    file: string,
+    _args: ReadonlyArray<string>,
+    _options: unknown,
+    done: (error: Error | null, stdout: string, stderr: string) => void
+  ) => {
+    const error = file === "/usr/bin/sudo" ? new Error("sudo: a password is required") : null
+    queueMicrotask(() => done(error, file === "/bin/ps" ? host.ps : "", ""))
+    return {}
+  }
+}))
 
 const saved = { ...settings }
 const directories: Array<string> = []
@@ -76,6 +93,23 @@ describe("stall probe", () => {
     const selected = selectProcesses(table, 100)
     assert.deepStrictEqual(selected.live, [104, 101, 103, 105])
     assert.deepStrictEqual(selected.exited, [102])
+  })
+
+  it("finds the GPU after a long list of unrelated processes even when sudo is refused", async () => {
+    const { captures, watched } = fake()
+    settings.run = undefined
+    const [header, ...rows] = table.split("\n")
+    const unrelated = Array.from(
+      { length: 600 },
+      (_, i) => `${1000 + i} 1 1 S 00:20 0:00 1 - helper --argument=${"x".repeat(200)}`
+    )
+    host.ps = [header, ...unrelated, ...rows].join("\n")
+    watched.sent(command(1, "Browser.getVersion"))
+    await pass(10_100)
+    const capture = captures[0]!
+    assert.isFalse(capture.spindump.ok)
+    assert.isDefined(capture.artifact, capture.artifactError)
+    assert.deepStrictEqual(capture.samples.map(({ pid }) => pid), [100, 104, 101, 103, 105])
   })
 
   it("keeps the main thread's stack and the framework's image line of a long report", () => {
