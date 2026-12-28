@@ -3320,7 +3320,8 @@ export const engine = (backend: Backend) =>
             point: null
           }
           yield* send({ ...read, watch: { token: updates, frames: 2 } })
-          const response = yield* send({ ...read, collect: updates, cap: 1000 })
+          // No wait can end early where no update arrives
+          const response = yield* send({ ...read, collect: updates, cap: updates === "never" ? 200 : 1000 })
           assert(response._tag === "Frame", JSON.stringify(response))
           return response
         })

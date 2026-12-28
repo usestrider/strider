@@ -1323,7 +1323,7 @@ export const contents = (
           const target = page.frame(page.locator("iframe")).locator("#target")
           yield* target.pipe(Expect.toBeVisible)
           const error = yield* page.screenshot({ area: { element: target }, animations: "allow" }).pipe(
-            Deadline.within("1500 millis"),
+            Deadline.within("1 second"),
             Effect.flip
           )
           assert(Deadline.isTimeout(error), String(error))
