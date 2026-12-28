@@ -54,6 +54,28 @@ const show = Effect.fnUntraced(function*(body: string) {
   return page
 })
 
+/**
+ * A parent page with a counting button under a cross-site iframe, which it removes as the frame's button is first
+ * pressed.
+ */
+const removedOnPress = Effect.gen(function*() {
+  const { crossSite, origin } = yield* site
+  const inner = "<button style='position:fixed;inset:0;width:100%;height:100%'>in</button>" +
+    "<script>addEventListener('mousedown',()=>{parent.postMessage('remove','*')})</script>"
+  const page = yield* SharedContext.newPage
+  yield* page.goto(
+    fixtureUrl(
+      origin,
+      "<script>window.clicks=0;onmessage=()=>document.querySelector('iframe').remove()</script>" +
+        "<button id='under' onclick='window.clicks++' style='position:absolute;left:0;top:0;width:200px;height:100px'>under</button>" +
+        "<iframe style='position:absolute;left:0;top:0;width:200px;height:100px;border:0'" +
+        ` src="${fixtureUrl(crossSite, inner)}"></iframe>`
+    ),
+    { waitUntil: "load" }
+  )
+  return page
+})
+
 export const childFrames = (name: string, backend: Layer.Layer<Browser.Browser, unknown>) =>
   describe(`${name} child frames`, () => {
     layer(SharedContext.layer(backend), { excludeTestServices: true, timeout })((suite) => {
@@ -242,6 +264,27 @@ export const childFrames = (name: string, backend: Layer.Layer<Browser.Browser, 
           }),
         timeout
       )
+
+      // Stock WebKit sends the whole gesture again
+      if (name !== "WebKit") {
+        it.effect("completes a double-click whose first press removes its cross-site iframe", () =>
+          Effect.gen(function*() {
+            const page = yield* removedOnPress
+            yield* page.frame(page.locator("iframe")).locator("button").dblclick().pipe(Deadline.within("3 seconds"))
+            assert.strictEqual(yield* page.locator("iframe").count, 0)
+            yield* page.locator("#under").click()
+            yield* assertClicks(page, 1)
+          }), timeout)
+
+        it.effect("completes two clicks of the mouse whose first press removes the cross-site iframe under it", () =>
+          Effect.gen(function*() {
+            const page = yield* removedOnPress
+            yield* page.mouse.click({ x: 50, y: 50 }, { clickCount: 2 }).pipe(Deadline.within("3 seconds"))
+            assert.strictEqual(yield* page.locator("iframe").count, 0)
+            yield* page.locator("#under").click()
+            yield* assertClicks(page, 1)
+          }), timeout)
+      }
 
       it.effect("holds a child frame's URL once the page has awaited its load", () =>
         Effect.gen(function*() {
