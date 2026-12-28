@@ -1615,7 +1615,10 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                   ...descriptor,
                   value: ((realm, call) => {
                     const arg = call.arguments[0]
-                    if (arg?._tag === "Value" && arg.value.type === "string" && arg.value.value.includes(`"Measure"`)) {
+                    if (
+                      arg?._tag === "Value" && arg.value.type === "string" &&
+                      /"Measure"|"watch":|"collect":/.test(arg.value.value)
+                    ) {
                       samples++
                     }
                     return original(realm, call)
@@ -1651,6 +1654,57 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             )
             assert(Result.isFailure(result) && Deadline.isTimeout(result.failure))
             assert.strictEqual(yield* frame.locator("#out").readText, "")
+          })),
+        timeout
+      )
+
+      it.effect(
+        "watches each iframe once to scroll an element in still ones into view",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { origin } = yield* site
+            const page = yield* newPage
+            const child = fixtureUrl(
+              origin,
+              `<!doctype html><style>body{margin:0;height:2000px}</style>
+            <p id="far" style="position:absolute;top:1000px">far</p><output id="out" style="position:fixed"></output>
+            <script>onscroll = () => out.textContent = "scrolled"</script>`
+            )
+            const middle = fixtureUrl(origin, `<iframe src="${child}"></iframe>`)
+            yield* page.goto(fixtureUrl(origin, `<iframe src="${middle}" style="height:250px"></iframe>`), {
+              waitUntil: "load"
+            })
+            const outer = page.frame(page.locator("iframe"))
+            const frame = outer.frame(outer.locator("iframe"))
+            const far = frame.locator("#far")
+            yield* frame.locator("#out").readText
+            assert(far instanceof LocatorImpl)
+            const adapter = far.owner.runtime.model.adapter
+            const descriptor = Object.getOwnPropertyDescriptor(adapter, "evaluate")!
+            const original = adapter.evaluate
+            let watches = 0
+            let collects = 0
+            let samples = 0
+            yield* Effect.acquireRelease(
+              Effect.sync(() => {
+                Object.defineProperty(adapter, "evaluate", {
+                  ...descriptor,
+                  value: ((realm, call) => {
+                    const arg = call.arguments[0]
+                    if (arg?._tag === "Value" && arg.value.type === "string") {
+                      if (arg.value.value.includes(`"watch":`)) watches++
+                      if (arg.value.value.includes(`"collect":`)) collects++
+                      if (arg.value.value.includes(`"Measure"`)) samples++
+                    }
+                    return original(realm, call)
+                  }) as typeof adapter.evaluate
+                })
+              }),
+              () => Effect.sync(() => Object.defineProperty(adapter, "evaluate", descriptor))
+            )
+            yield* far.scrollIntoView().pipe(Deadline.within("5 seconds"))
+            yield* frame.locator("#out").pipe(Expect.toHaveText("scrolled"))
+            assert.deepStrictEqual({ watches, collects, samples }, { watches: 2, collects: 2, samples: 0 })
           })),
         timeout
       )
