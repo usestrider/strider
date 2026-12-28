@@ -345,7 +345,11 @@ export const childFrames = (name: string, backend: Layer.Layer<Browser.Browser, 
             }),
           timeout
         )
+      }
 
+      // Firefox's input can fail while the frame it goes to navigates, and only Chromium ends a frame's session before
+      // the page's own when the whole page closes
+      if (name === "Chromium") {
         it.effect(
           "completes a double-click whose first press navigates its cross-site iframe to the parent's site",
           () =>
@@ -364,10 +368,7 @@ export const childFrames = (name: string, backend: Layer.Layer<Browser.Browser, 
             }),
           timeout
         )
-      }
 
-      // The frame's session ends before the page's own, as it does where the frame alone goes
-      if (name === "Chromium") {
         it.effect(
           "fails a double-click whose first click closes its page from a cross-site iframe",
           () =>
