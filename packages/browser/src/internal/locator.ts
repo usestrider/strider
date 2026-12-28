@@ -3914,9 +3914,10 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                       return within
                     })
                   )
-                const inTurn = yield* takingTurns(owner.runtime, owner.page)
-                const armEach = (within: ReadonlySet<Target.NavigableId>) =>
-                  Effect.forEach(
+                // The turns' time starts with the first arm, after the lookup of the frames the target shows
+                const armEach = Effect.fnUntraced(function*(within: ReadonlySet<Target.NavigableId>) {
+                  const inTurn = yield* takingTurns(owner.runtime, owner.page)
+                  yield* Effect.forEach(
                     others,
                     (other) =>
                       inTurn(
@@ -3950,6 +3951,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                       ),
                     { concurrency: "unbounded", discard: true }
                   )
+                })
                 const batch = meant.pipe(Effect.flatMap(armEach), Effect.as("armed" as const))
                 const requiredNavigating = requiredFrames.length === 1
                   ? Effect.as(Runtime.navigationPending(owner.page, sourceFrame), { navigating: sourceFrame } as const)
