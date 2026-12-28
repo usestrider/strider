@@ -5206,7 +5206,10 @@ i::before {
                 "kanji"
               ],
               ["<ruby><rb>kan</rb><rb>ji</rb><rt>a</rt><rt>b</rt></ruby>", "kanji"],
-              [`one<rp id="abc" style="display:inline"><span style="display:inline-block">(</span></rp>two`, "one ( two"],
+              [
+                `one<rp id="abc" style="display:inline"><span style="display:inline-block">(</span></rp>two`,
+                "one ( two"
+              ],
               ["one<span><rt>read</rt></span>two", "onetwo"],
               [`<span style="text-transform:capitalize">one<span><rt>read</rt></span>two</span>`, "Onetwo"],
               [between(`kanji<rt><span role="button">kana</span></rt>`), "onekanjitwo"],
