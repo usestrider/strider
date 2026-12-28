@@ -6213,6 +6213,8 @@ cart.querySelector("x-badge").attachShadow({ mode: "open" }).innerHTML = '<butto
 #quote::after { content: "x" no-open-quote }
 #escaped-alt::after { content: counter(n\\"m) / "item" }
 #none::after { content: "x"; content: "x" counter(n, none) }
+.blk::after, .blkb::before { content: "word"; display: block }
+.cnt::after { content: counter(n); display: block }
 </style>
 <button data-t class="c">one<span style="display:contents"><span style="display:block">two</span></span>three</button>
 <button data-t class="c">one<span style="display:inline-block"><div>two</div><!--comment--></span>three</button>
@@ -6246,7 +6248,21 @@ cart.querySelector("x-badge").attachShadow({ mode: "open" }).innerHTML = '<butto
 document.getElementById("host").attachShadow({ mode: "open" }).innerHTML =
   '<slot style="text-transform:lowercase"><slot style="text-transform:uppercase">aBc</slot></slot>'
 </script>
-<button data-t class="u">i</button>`
+<button data-t class="u">i</button>
+<button data-t class="c">one<span><b style="display:block">word</b></span>two</button>
+<button data-t class="c"><div>one<span><div>word</div></span>two</div></button>
+<button data-t class="c"><span>one<b style="display:block">word</b>two</span></button>
+<button data-t class="c">one<span><u style="display:contents"><b style="display:block">word</b></u></span>two</button>
+<button data-t class="c">one<span class="blk"></span>two</button>
+<button data-t class="c"><span class="blkb">two</span></button>
+<button data-t class="c">one<span><u class="blk" style="display:contents"></u></span>two</button>
+<button data-t class="c">one <span class="cnt"></span>two</button>
+<button data-t class="c">one<span>word<b style="display:block"></b></span>two</button>
+<button data-t class="c">one<b style="display:block">word</b>two</button>
+<button data-t class="c"><span style="display:inline-block">one<b style="display:block">word</b>two</span></button>
+<button data-t class="c"><ruby>one<b style="display:block">word</b>two</ruby></button>
+<button data-t class="c">one<ruby>two</ruby></button>
+<button data-t class="c">one<span style="display:inline list-item">two</span></button>`
             )
             assert.deepStrictEqual(namesOf(yield* send(marked)), [
               "One Two Three",
@@ -6277,7 +6293,21 @@ document.getElementById("host").attachShadow({ mode: "open" }).innerHTML =
               "item",
               "Three",
               "ABC",
-              "İ"
+              "İ",
+              "One Word two",
+              "One Word two",
+              "One Word two",
+              "One Word two",
+              "OneWord two",
+              "Word two",
+              "One Word two",
+              "One two",
+              "Oneword Two",
+              "One Word Two",
+              "One Word Two",
+              "One Word two",
+              "Onetwo",
+              "Onetwo"
             ])
           }), timeout)
 
