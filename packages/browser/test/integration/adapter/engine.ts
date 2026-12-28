@@ -5268,6 +5268,52 @@ i::before {
             assert.deepStrictEqual(namesOf(yield* send(marked)), ["Top-level", "Heading", "Flash times"])
           }), timeout)
 
+        it.effect("a native label, legend, and caption skip descendants whose role gives no name", () =>
+          Effect.gen(function*() {
+            const label = (content: string) =>
+              `<label>${content} <input data-t></label>`
+            const rows: ReadonlyArray<readonly [html: string, name: string]> = [
+              [label(`<i role="img" title="Home">home</i> Address`), "Home Address"],
+              ...["img", "group", "alert", "separator"].map((role) =>
+                [label(`<span role="${role}">word</span> rest`), "rest"] as const
+              ),
+              [label(`<svg role="img"><text y="10">word</text></svg> rest`), "rest"],
+              [label(`<svg role="img"><use href="#mail"/></svg> rest`), "rest"],
+              [label(`<span role="group"><a href="x">word</a></span> rest`), "rest"],
+              [label(`<math><mi>x</mi></math> rest`), "rest"],
+              [label(`<span role="math">x</span> rest`), "x rest"],
+              [label(`<ul><li>word</li></ul> rest`), "word rest"],
+              [label(`<svg><text y="10">word</text></svg> rest`), "word rest"],
+              [`<fieldset data-t><legend><span role="img">word</span> rest</legend></fieldset>`, "rest"],
+              [`<table data-t><caption><span role="img">word</span> rest</caption><tr><td>1</td></tr></table>`, "rest"],
+              [`<figure data-t><figcaption><span role="img">word</span> rest</figcaption></figure>`, "rest"],
+              [`<label role="group" for="grouped">word</label><input data-t id="grouped">`, ""],
+              // Content that counts though its role gives no name
+              [label(`<address>word</address> rest`), "word rest"],
+              [`<table><tr><td data-t><address>word</address> rest</td></tr></table>`, "word rest"],
+              [label(`<details open><summary>sum</summary>word</details> rest`), "sum word rest"],
+              [`<h2 data-t><details open><summary>sum</summary>word</details> rest</h2>`, "sum word rest"],
+              [`<button data-t><svg><g role="group"><text y="10">word</text></g></svg> rest</button>`, "word rest"],
+              // Through a reference, every descendant counts
+              [
+                `<span id="shown"><span role="img">word</span> rest</span><button data-t aria-labelledby="shown"></button>`,
+                "word rest"
+              ]
+            ]
+            const symbol = `<svg width="0" height="0"><symbol id="mail"><title>Mail</title><path/></symbol></svg>`
+            const { send } = yield* open(
+              backend,
+              symbol + rows.map(([html]) =>
+                `<div>${html}</div>`
+              ).join("\n")
+            )
+            const names = namesOf(yield* send(marked))
+            assert.deepStrictEqual(
+              rows.map(([html], index) => [html, names[index]]),
+              rows.map(([html, name]) => [html, name])
+            )
+          }), timeout)
+
         it.effect("an embedded combobox or listbox contributes its selected option", () =>
           Effect.gen(function*() {
             const { send } = yield* open(
@@ -5436,7 +5482,7 @@ i::before {
               `<label for="colour">Colour <span role="listbox"><span role="option" aria-selected="true"><span role="alert">Blue</span></span></span></label><input data-t id="colour">
 <button data-t aria-labelledby="choice"></button><span id="choice" role="listbox" aria-owns="selected"></span><span id="selected" role="option" aria-selected="true"><span role="alert">Green</span></span>`
             )
-            assert.deepStrictEqual(namesOf(yield* send(marked)), ["Colour Blue", "Green"])
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["Colour", "Green"])
           }), timeout)
 
         it.effect("a native select in a label contributes its chosen option's label, or its first option's", () =>
