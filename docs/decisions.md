@@ -2672,6 +2672,15 @@ the hint, which matches no browser. Rejected: the HTML-AAM draft as written, whi
 such as a table's summary and an image input's value; and Playwright's `roleUtils`, which reads no label on a submit,
 reset, or button input and names one with a blank value `Submit` or `Reset`.
 
+## Skipped content doesn't count in a reference
+
+A hidden element named by `aria-labelledby`, `aria-describedby`, `aria-errormessage`, or a native label, legend, or
+caption gives its hidden text, but what the browser skips, under `content-visibility: hidden` or in a closed
+`details`, counts as absent without `includeHidden`, so the next source applies. Chromium, Firefox, and stock WebKit
+all read nothing there, and the accessible name specification, which counts a hidden target, says nothing of skipped
+content. Inside `display: none` nothing is skipped, and all of it counts. Reading skipped content as Playwright does
+was rejected: it finds an element by a name no screen reader gives it.
+
 ## A role that prohibits a name gives none
 
 An element whose role prohibits a name, such as `paragraph`, `code`, or an explicit `generic`, has none, focusable or

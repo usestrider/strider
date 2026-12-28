@@ -4199,11 +4199,32 @@ export const engine = (backend: Backend) =>
 <button data-t aria-labelledby="n">fallback</button><div id="n" style="display:none" aria-owns="o">a</div><details><summary>s</summary><b id="o">hello</b></details>
 <input data-t id="p" placeholder="ph"><details><summary>s</summary><label for="p">two</label></details>
 <input data-t id="q" placeholder="ph"><label for="q">one</label><details><summary>s</summary><label for="q">two</label></details>
-<fieldset data-t title="tip" style="content-visibility:hidden"><legend>Legend</legend></fieldset>`
+<fieldset data-t title="tip" style="content-visibility:hidden"><legend>Legend</legend></fieldset>
+<button data-t aria-labelledby="r">fallback</button><table style="content-visibility:hidden"><tr><td id="r">hello</td></tr></table>
+<table data-t title="tip" style="content-visibility:hidden"><caption>Caption</caption></table>`
             )
             assert.deepStrictEqual(
               namesOf(yield* send(marked)),
-              ["fallback", "fallback", "fallback", "fallback", "fallback", "fallback", "fallback", "hello", "a s hello", "a", "a s", "shown", "a", "ph", "one", "tip"]
+              [
+                "fallback",
+                "fallback",
+                "fallback",
+                "fallback",
+                "fallback",
+                "fallback",
+                "fallback",
+                "hello",
+                "a s hello",
+                "a",
+                "a s",
+                "shown",
+                "a",
+                "ph",
+                "one",
+                "tip",
+                "hello",
+                "Caption"
+              ]
             )
           }), timeout)
 
@@ -4215,13 +4236,15 @@ export const engine = (backend: Backend) =>
 <button aria-describedby="b" title="tip">two</button>
 <button aria-describedby="c" title="tip">three</button>
 <button aria-describedby="d" title="tip">four</button>
-<table title="tip" style="content-visibility:hidden"><caption>Caption</caption></table>
 <details><summary>s</summary><span id="a">hello</span><span id="b">hello</span></details>
 <div id="c" style="visibility:hidden">a <div style="content-visibility:hidden">hello</div></div>
 <span id="d"></span>`
             )
             const described = (name: string, description: string) =>
-              send({ op: "count", steps: [{ ...role("button", text(name, true)), description: text(description, true) }] })
+              send({
+                op: "count",
+                steps: [{ ...role("button", text(name, true)), description: text(description, true) }]
+              })
                 .pipe(Effect.map(count))
             assert.deepStrictEqual(
               [

@@ -320,8 +320,10 @@ export interface Queries<L> {
    * only eligible `::before` and `::after` text contributes to the name. Fallback elements with `display: contents`
    * can paint generated text while being excluded from role matches and contributing none of their labels.
    * A pseudo-element with both `perspective-origin` and `transform-origin` set in pixels can contribute text even
-   * while the object displays an image or document. Names computed with `includeHidden` or from a hidden reference
-   * can use hidden descendants and skipped contents. An element is inert when it or an ancestor has the `inert`
+   * while the object displays an image or document. Names computed with `includeHidden` can use hidden
+   * descendants and skipped contents. A referenced element or label that is hidden gives its hidden text too, but one
+   * the browser skips, in a closed `<details>` or under `content-visibility: hidden`, counts as absent without
+   * `includeHidden`, unless it's inside `display: none`. An element is inert when it or an ancestor has the `inert`
    * attribute, or, while a modal dialog opened with `showModal()` is open,
    * when it is outside the topmost one. The topmost modal dialog isn't inert because of its ancestors, so it and its
    * content stay matched inside an inert subtree. The topmost is the open modal dialog that comes last in document

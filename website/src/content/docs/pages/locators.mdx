@@ -60,9 +60,12 @@ gives roles to a few elements HTML-AAM leaves without one: an `svg` is an `img`,
 and time inputs are a `textbox`.
 
 When `content-visibility: hidden` applies to a button, `getByRole("button")` can still find it. Its skipped text
-and pseudo-elements are omitted from its accessible name unless the query sets `includeHidden` or the name
-traverses a hidden label reference. With this property, Chromium renders table caption contents, and Firefox
+and pseudo-elements are omitted from its accessible name unless the query sets `includeHidden`. With this property, Chromium renders table caption contents, and Firefox
 and stock WebKit render table cell contents. Those rendered contents still contribute to accessible names.
+
+A hidden element that `aria-labelledby` or a `label` points at still gives its text. One that the browser skips, in a
+closed `<details>` or under `content-visibility: hidden`, doesn't: as in the browsers, the element it would name takes
+its next source, such as its own text. `includeHidden` reads it, and so does any reference into `display: none`.
 
 An `object` contributes fallback children when its layout shows them. When layout cannot establish that the
 children render, Strider reads only eligible `::before` and `::after` text for accessible names and snapshots.
