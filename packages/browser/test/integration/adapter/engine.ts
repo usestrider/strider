@@ -3297,6 +3297,47 @@ export const engine = (backend: Backend) =>
             assert.strictEqual(response.reason._tag, "NoRenderingOpportunity")
           }), timeout)
 
+        // The iframe moves only as a rendering update arrives, and they come 250 ms apart, or never: no browser can be
+        // made to render one document that seldom, so the engine's frame callback is held back
+        const watched = Effect.fnUntraced(function*(updates: "seldom" | "never") {
+          const { send } = yield* open(
+            backend,
+            `<iframe style="position:absolute;left:0;top:0"></iframe>`,
+            updates === "never"
+              ? "() => { globalThis.requestAnimationFrame = () => 0 }"
+              : `() => {
+                let left = 0
+                globalThis.requestAnimationFrame = (callback) => setTimeout(() => {
+                  document.querySelector("iframe").style.left = (left += 10) + "px"
+                  callback(performance.now())
+                }, 250)
+              }`
+          )
+          const read: Extract<Engine.Request, { op: "frame" }> = {
+            op: "frame",
+            steps: [{ _tag: "Css", selector: "iframe" }],
+            scroll: false,
+            point: null
+          }
+          yield* send({ ...read, watch: { token: updates, frames: 2 } })
+          const response = yield* send({ ...read, collect: updates, cap: 1000 })
+          assert(response._tag === "Frame", JSON.stringify(response))
+          return response
+        })
+
+        it.effect("says an iframe moved when its rendering updates come seldom", () =>
+          Effect.gen(function*() {
+            const response = yield* watched("seldom")
+            assert.isDefined(response.moved)
+          }), timeout)
+
+        it.effect("says nothing of whether an iframe held still when no rendering update arrives", () =>
+          Effect.gen(function*() {
+            const response = yield* watched("never")
+            assert.strictEqual(response.unrendered, true)
+            assert.isUndefined(response.moved)
+          }), timeout)
+
         const measure = (stable: number): Extract<Engine.Request, { op: "act" }> => ({
           op: "act",
           steps: [{ _tag: "Css", selector: "#go" }],
