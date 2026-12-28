@@ -114,12 +114,7 @@ export const instrument = (source: string, id: string) => {
       "const request = JSON.parse(text) as Request; (request as any).__rendering ??= { events: [], omitted: 0 }",
       1
     )
-    // A call outside an action's round, such as an iframe's watch, passes no observations, and its waits go unrecorded
-    replace(
-      "const nextFrame = (timeout: number)",
-      "const nextFrame = (timeout: number, __rendering: any = { events: [], omitted: 0 })",
-      1
-    )
+    replace("const nextFrame = (timeout: number)", "const nextFrame = (timeout: number, __rendering: any)", 1)
     replace(
       "const timer = setTimer(() => resume(false), Math.max(0, timeout))",
       [

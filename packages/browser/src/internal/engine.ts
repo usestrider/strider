@@ -649,8 +649,9 @@ export type Request =
      */
     readonly watch?: { readonly token: string; readonly frames: number }
     /**
-     * The token of an earlier reading's watch: the answer waits for it, and says the iframe moved unless it held
-     * still throughout and still does. A watch that is gone says nothing, so it counts as moved.
+     * The token of an earlier reading's watch: the answer waits for it, `cap` at most, and says the iframe moved unless
+     * it held still throughout and still does. A watch that is gone says nothing, so it counts as moved, and one that
+     * has seen too few rendering updates answers `unrendered`.
      */
     readonly collect?: string
     /** Milliseconds available for native clipping observation; 1000 when omitted, as for reads that never scroll. */
@@ -1008,6 +1009,8 @@ export const Response = Schema.Union([
     held: Schema.optionalKey(Schema.Boolean),
     /** Given `seen`, the iframe's description, when its box is no longer the one seen. */
     moved: Schema.optionalKey(Schema.String),
+    /** Given `collect`, whether too few rendering updates have come to say the iframe held still. */
+    unrendered: Schema.optionalKey(Schema.Boolean),
     /** Given `collect`, the iframe's box, for a later reading's `seen`. */
     box: Schema.optionalKey(
       Schema.Struct({ x: Schema.Number, y: Schema.Number, width: Schema.Number, height: Schema.Number })
@@ -10190,37 +10193,67 @@ export function engine(
       : [one, frameIdentity(one), frameShown(one)]
   }
 
-  /** The iframes being watched for movement, by the token of the reading that started each. */
-  const frameWatches = new Map<string, Promise<{ iframe: Element; box: Box; moved: boolean }>>()
-  /** How long a watch's result is kept for a later reading to collect. */
+  /** A watch on an iframe's box, as far as it has got. */
+  interface FrameWatch {
+    readonly iframe: Element
+    readonly box: Box
+    moved: boolean
+    /** The rendering updates it has yet to sample. */
+    left: number
+    /** Settles once it has moved or has none left, which it never does in a document that renders none. */
+    readonly done: Promise<void>
+  }
+
+  /** The iframes being watched, by the token of the reading that started each. */
+  const frameWatches = new Map<string, FrameWatch>()
+  /** How long a watch is kept for a later reading to collect. */
   const frameWatchLifetime = 10_000
 
   /**
-   * Samples an iframe's box at each of `frames` rendering updates after a reading of it. A document that renders no
-   * frame still runs its timers, which can move the iframe, so a sample is taken after `measureInterval` at most.
+   * Samples an iframe's box at each of `frames` rendering updates after a reading of it. Never on a timer: a box
+   * can't change between updates, so two samples with none between would call a moving iframe still.
    */
   const watchFrame = (token: string, iframe: Element, box: Box, frames: number) => {
-    const watching = (async () => {
-      let moved = false
-      for (let taken = 0; taken < frames && !moved; taken++) {
-        await nextFrame(measureInterval)
-        moved = !sameRect(box, dom.getBoundingClientRect(iframe))
-      }
-      return { iframe, box, moved }
-    })()
-    frameWatches.set(token, watching)
+    let settle!: () => void
+    const watch: FrameWatch = {
+      iframe,
+      box,
+      moved: false,
+      left: frames,
+      done: new Promise<void>((resolve) => settle = resolve)
+    }
+    const sample = () => {
+      // A replaced or dropped watch ends
+      if (frameWatches.get(token) !== watch) return
+      watch.left--
+      watch.moved = !sameRect(box, dom.getBoundingClientRect(iframe))
+      if (watch.moved || watch.left <= 0) settle()
+      else onFrame(sample)
+    }
+    frameWatches.set(token, watch)
+    onFrame(sample)
     setTimer(() => {
-      if (frameWatches.get(token) === watching) frameWatches.delete(token)
+      if (frameWatches.get(token) === watch) frameWatches.delete(token)
     }, frameWatchLifetime)
   }
+
+  /** Waits for a watch to finish, `cap` at most. */
+  const collectFrame = (watch: FrameWatch, cap: number): Promise<void> =>
+    new Promise((resume) => {
+      const timer = setTimer(() => resume(), cap)
+      void watch.done.then(() => {
+        clearTimer(timer)
+        resume()
+      })
+    })
 
   /** Where an iframe places its frame, scrolled into view when asked, and what the pointer would hit at a point. */
   const frame = async (request: Extract<Request, { op: "frame" }>): Promise<Response> => {
     // The request's own reading, which the re-resolve after the clipping observation judges by too
     const shown = shownOf(request)
-    let watched: { iframe: Element; box: Box; moved: boolean } | undefined
-    if (request.collect !== undefined) {
-      watched = await frameWatches.get(request.collect)
+    const watched = request.collect === undefined ? undefined : frameWatches.get(request.collect)
+    if (watched !== undefined && !watched.moved && watched.left > 0) {
+      await collectFrame(watched, request.cap ?? 1000)
       clearTreeCaches()
     }
     const found = resolve(request.steps, shown)
@@ -10258,6 +10291,8 @@ export function engine(
     const unmoved = (request.seen === undefined || sameRect(request.seen, rect)) &&
       (request.collect === undefined ||
         (watched !== undefined && !watched.moved && watched.iframe === iframe && sameRect(watched.box, rect)))
+    // Too few rendering updates to say it held still, which is not to say it moved
+    const unrendered = unmoved && watched !== undefined && watched.left > 0
     const style = getComputedStyle(iframe)
     const origin = {
       x: rect.left + parseFloat(style.borderLeftWidth) + parseFloat(style.paddingLeft),
@@ -10270,6 +10305,7 @@ export function engine(
       shown: ownShown,
       ...(inertness === null ? {} : { inert: inertness }),
       ...(unmoved ? {} : { moved: describe(iframe) }),
+      ...(unrendered ? { unrendered } : {}),
       ...(request.collect === undefined
         ? {}
         : { box: { x: rect.x, y: rect.y, width: rect.width, height: rect.height } }),

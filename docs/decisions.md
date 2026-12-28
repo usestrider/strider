@@ -515,18 +515,6 @@ and checks every condition; only the stability wait can be reused, and only for 
 requested frame count. The next rendering update or another action attempt invalidates the token, and an attempt that
 paused to draw an `overlay.actions` annotation withholds the token. The engine retains at most one such record.
 
-**Stable covers the iframes around the element.** A box read in the element's own document doesn't change when an
-iframe around it moves, so each iframe on the way is held to the same rule in the document that holds it. An action
-that maps a point through its iframes already reads each one before and after the element's checks: the first reading
-takes the box as a baseline and watches it for the same number of rendering updates, without holding up its answer,
-and the second collects the result, requiring the iframe to have held still throughout and to be there still. A watch
-that is gone counts as movement. A round with the stability token compares with the boxes the first round saw. Where
-there is no earlier reading, as for a capture, the iframes are sampled beside the element, and before it where the
-round acts or arms a guard in the page. Rejected: sampling beside the element in every round, whose answer arrives on
-the same rendering update as the element's, a second small message that stock Firefox on Linux holds back for about
-40 ms; sampling the iframes before the element, which adds their whole wait to every action in a frame; and comparing
-only the two readings, which can fall within one rendering update.
-
 - **Why.** Repeating the observation window for a target just observed to be stable adds two frames to every
   stability-checked action (`click`, `dblclick`, `tap`, `hover`, `dragTo`, `check`, `uncheck`, `scrollIntoView`, and
   actions with explicit `checks.stable`). Immediate revalidation retains that observation while checking the conditions
@@ -538,6 +526,20 @@ only the two readings, which can fall within one rendering update.
   updates; or treating matching rectangles on different elements as the same observation. Each of the latter can
   dispatch input using stale readiness. Moving the entire wait under the input permit would also block other actions
   while a target isn't ready.
+
+**Stable covers the iframes around the element.** A box read in the element's own document doesn't change when an
+iframe around it moves, so each iframe on the way is held to the same rule in the document that holds it. An action
+that maps a point through its iframes already reads each one before and after the element's checks: the first reading
+takes the box as a baseline and watches it for the same number of rendering updates, without holding up its answer,
+and the second collects the result, requiring the iframe to have held still throughout and to be there still. A watch
+counts rendering updates only, never a timer's samples, since a box can't change between updates: the second reading
+waits for it within its round's cap, and where too few have come the round isn't ready, as when the element's document
+renders none. A watch that is gone counts as movement. A round with the stability token compares with the boxes the
+first round saw. Where there is no earlier reading, as for a capture, the iframes are sampled beside the element, and
+before it where the round acts or arms a guard in the page. Rejected: sampling beside the element in every round,
+whose answer arrives on the same rendering update as the element's, a second small message that stock Firefox on Linux
+holds back for about 40 ms; sampling the iframes before the element, which adds their whole wait to every action in a
+frame; and comparing only the two readings, which can fall within one rendering update.
 
 **A value means the same on every backend.** Where backends measure differently, Strider measures once itself. HAR
 timings are an example. Chromium, Firefox, and WebKit each time a response on their own base, so `wait` and `receive`

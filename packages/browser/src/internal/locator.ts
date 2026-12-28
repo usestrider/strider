@@ -3170,6 +3170,8 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         // by the next round
         const reason = frame.inert ?? (frame.scrolled
           ? { _tag: "OutsideViewport" } as const
+          : frame.unrendered === true
+          ? { _tag: "NoRenderingOpportunity" } as const
           : frame.moved === undefined
           ? frame.covered
           : { _tag: "NotStable", frame: frame.moved } as const)
