@@ -1531,6 +1531,61 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
       })
 
       it.effect(
+        "reports no rendering update in a nested iframe after waiting for the outer iframe",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { origin } = yield* site
+            const page = yield* newPage
+            const child = fixtureUrl(origin, offCentreButton)
+            const middle = fixtureUrl(origin, `<iframe src="${child}"></iframe>`)
+            yield* page.goto(fixtureUrl(origin, `<iframe src="${middle}" style="height:250px"></iframe>`), {
+              waitUntil: "load"
+            })
+            const outer = page.frame(page.locator("iframe"))
+            const button = outer.frame(outer.locator("iframe")).locator("#go")
+            assert(button instanceof LocatorImpl)
+            const adapter = button.owner.runtime.model.adapter
+            const descriptor = Object.getOwnPropertyDescriptor(adapter, "evaluate")!
+            const original = adapter.evaluate
+            // The outer iframe takes two slow updates to settle. Its document renders none.
+            yield* Effect.acquireRelease(
+              Effect.sync(() => {
+                Object.defineProperty(adapter, "evaluate", {
+                  ...descriptor,
+                  value: ((realm, call) => {
+                    const run = original(realm, call)
+                    if (call.functionDeclaration !== Engine.install) return run
+                    return Effect.andThen(
+                      original(realm, {
+                        ...call,
+                        arguments: [],
+                        functionDeclaration: `() => {
+                          const frame = globalThis.requestAnimationFrame.bind(globalThis)
+                          if (window === top) {
+                            globalThis.requestAnimationFrame = callback => setTimeout(() => frame(callback), 180)
+                          } else if (parent === top) {
+                            globalThis.requestAnimationFrame = () => 0
+                          }
+                        }`
+                      }),
+                      run
+                    )
+                  }) as typeof adapter.evaluate
+                })
+              }),
+              () => Effect.sync(() => Object.defineProperty(adapter, "evaluate", descriptor))
+            )
+            const error = yield* button.focus({ trial: true, checks: { stable: true, rendered: true } }).pipe(
+              Deadline.within("1200 millis"),
+              Effect.flip
+            )
+            assert(Deadline.isTimeout(error), String(error))
+            assert.include(error.message, "rendered no frame")
+          })),
+        timeout
+      )
+
+      it.effect(
         "a click needs fresh rendering updates for a replacement iframe at the same coordinates",
         () =>
           Effect.scoped(Effect.gen(function*() {
