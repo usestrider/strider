@@ -3,7 +3,7 @@
  * arm/disarm scripts (including out-of-order disarm before arm and gesture-start filtering), zero extra work on
  * single-document pages, skipping navigating siblings, and tolerating broken/sandboxed sibling frames.
  */
-import { assert, describe, it } from "@effect/vitest"
+import { assert, beforeEach, describe, it } from "@effect/vitest"
 import { Browser, Deadline, type Dialog, Locator, type PageNavigation, Target, type Url } from "@usestrider/browser"
 import * as Clock from "effect/Clock"
 import * as Deferred from "effect/Deferred"
@@ -18,6 +18,9 @@ import * as Engine from "../src/internal/engine.ts"
 import * as Fake from "../src/internal/fake.ts"
 import * as Runtime from "../src/internal/runtime.ts"
 import * as Protocol from "../src/protocol/Protocol.ts"
+
+/** What a harness's adapter says of its answers where the case doesn't. */
+let defaultAnswersInTurn = false
 
 const makeHarness = Effect.fnUntraced(function*(options: {
   readonly onEngine?: (
@@ -39,6 +42,7 @@ const makeHarness = Effect.fnUntraced(function*(options: {
   readonly contentFrame?: Adapter.AdapterConnection["contentFrame"]
   readonly releaseNodes?: Adapter.AdapterConnection["releaseNodes"]
   readonly guardVerdicts?: string
+  readonly answersInTurn?: boolean
 } = {}) {
   let emitFact!: (fact: Adapter.Fact) => Effect.Effect<void>
   const engineInstalls: Array<Target.DocumentId> = []
@@ -62,6 +66,7 @@ const makeHarness = Effect.fnUntraced(function*(options: {
       return {
         ...fake,
         ...(options.guardVerdicts === undefined ? {} : { guardVerdicts: options.guardVerdicts }),
+        answersInTurn: options.answersInTurn ?? defaultAnswersInTurn,
         realm: (document, world) => {
           const custom = options.onRealm?.(document, world)
           if (custom !== undefined) return custom
@@ -231,7 +236,11 @@ const makeHarness = Effect.fnUntraced(function*(options: {
   }
 })
 
-describe("multi-document pointer guard", () => {
+describe.each([false, true])("multi-document pointer guard, answersInTurn: %s", (answersInTurn) => {
+  beforeEach(() => {
+    defaultAnswersInTurn = answersInTurn
+  })
+
   it.effect("makes zero stray guard calls on single-document pages, hover, and receivesPointer: false", () =>
     Effect.gen(function*() {
       const child = Target.NavigableId.make("child-1")
@@ -1134,4 +1143,180 @@ describe("multi-document pointer guard", () => {
     arm(scopeA, 2)
     assert.strictEqual(countListeners(), 0, "a delayed arm must leave the document free of gesture listeners")
   })
+})
+
+/**
+ * A click in one of three child frames, so the page's other documents are its own, `first` and `second`, with the calls
+ * in `held` left unanswered until released. `sent` names the document of each call of the kind, in the order sent.
+ */
+const heldGuardCalls = Effect.fnUntraced(function*(options: {
+  readonly answersInTurn: boolean
+  readonly kind: "arm" | "disarm"
+  readonly held: ReadonlyArray<string>
+}) {
+  const frames = ["target", "first", "second"].map((name) => ({
+    name,
+    frame: Target.NavigableId.make(`frame-${name}`),
+    document: Target.DocumentId.make(`doc-${name}`)
+  }))
+  const nameOf = (document: Target.DocumentId) => frames.find((entry) => entry.document === document)?.name ?? "page"
+  const sent: Array<string> = []
+  const replies = new Map(
+    ["page", "target", "first", "second"].map((name) => [name, Deferred.makeUnsafe<void>()] as const)
+  )
+  const h = yield* makeHarness({
+    answersInTurn: options.answersInTurn,
+    contentFrame: () => Effect.succeedSome(frames[0]!.frame),
+    onEvaluate: (document, _realm, call) => {
+      const raw = call.arguments[0]
+      const isKind = options.kind === "arm"
+        ? call.functionDeclaration === Runtime.strayPointerGuardArm
+        : call.functionDeclaration === Runtime.strayPointerGuardDisarm ||
+          (call.functionDeclaration === Engine.run && raw?._tag === "Value" && raw.value.type === "string" &&
+            (JSON.parse(raw.value.value) as Engine.Request).op === "disarm")
+      if (!isKind) return undefined
+      const name = nameOf(document)
+      sent.push(name)
+      if (!options.held.includes(name)) return undefined
+      return Deferred.await(replies.get(name)!).pipe(
+        Effect.as(
+          call.functionDeclaration === Engine.run
+            ? {
+              _tag: "Value" as const,
+              value: {
+                type: "string" as const,
+                value: JSON.stringify({ _tag: "Guarded", blocked: null, decided: true })
+              }
+            }
+            : { _tag: "Value" as const, value: { type: "null" as const } }
+        )
+      )
+    }
+  })
+  return {
+    h,
+    sent,
+    release: (name: string) => Deferred.succeed(replies.get(name)!, undefined),
+    frameOf: (name: string) => frames.find((entry) => entry.name === name)!.frame,
+    /** Opens the page and starts the click. */
+    click: Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      for (const entry of frames) {
+        yield* h.commitFrame(page.id, entry.frame, entry.document, `https://example.com/${entry.name}`)
+      }
+      const clicking = yield* page.frame(page.locator("#target")).locator("#pay").click().pipe(Effect.forkScoped)
+      return { page, clicking }
+    })
+  }
+})
+
+/** Lets every fiber that can run do so, well within the 40 ms the calls take turns for. */
+const settle = TestClock.adjust("1 millis")
+
+describe("guard calls on a backend whose answers are asked for in turn", () => {
+  const removals = ["target", "page", "first", "second"]
+  const arms = ["page", "first", "second"]
+
+  for (const [kind, order] of [["disarm", removals], ["arm", arms]] as const) {
+    it.effect(`sends each ${kind} once the one before it is answered`, () =>
+      Effect.gen(function*() {
+        const calls = yield* heldGuardCalls({ answersInTurn: true, kind, held: order })
+        yield* Effect.scoped(Effect.gen(function*() {
+          const { clicking } = yield* calls.click
+          for (const [index, name] of order.entries()) {
+            yield* settle
+            assert.deepStrictEqual(calls.sent, order.slice(0, index + 1))
+            assert.strictEqual(calls.h.inputDispatches, kind === "arm" ? 0 : 1)
+            yield* calls.release(name)
+          }
+          yield* Fiber.join(clicking)
+          assert.strictEqual(calls.h.inputDispatches, 1)
+        })).pipe(Effect.provide(calls.h.layer), Effect.provideService(BrowserClock.CurrentClock, calls.h.clock))
+      }))
+
+    it.effect(`sends every ${kind} together elsewhere`, () =>
+      Effect.gen(function*() {
+        const calls = yield* heldGuardCalls({ answersInTurn: false, kind, held: order })
+        yield* Effect.scoped(Effect.gen(function*() {
+          const { clicking } = yield* calls.click
+          yield* settle
+          assert.deepStrictEqual(calls.sent, order)
+          for (const name of order) yield* calls.release(name)
+          yield* Fiber.join(clicking)
+        })).pipe(Effect.provide(calls.h.layer), Effect.provideService(BrowserClock.CurrentClock, calls.h.clock))
+      }))
+  }
+
+  for (const held of ["target", "first"] as const) {
+    const before = removals.slice(0, removals.indexOf(held) + 1)
+
+    it.effect(`sends the other removals 40 ms on while the ${held} document's goes unanswered`, () =>
+      Effect.gen(function*() {
+        const calls = yield* heldGuardCalls({ answersInTurn: true, kind: "disarm", held: [held] })
+        yield* Effect.scoped(Effect.gen(function*() {
+          const { clicking } = yield* calls.click
+          yield* TestClock.adjust("39 millis")
+          assert.deepStrictEqual(calls.sent, before)
+          yield* TestClock.adjust("1 millis")
+          assert.deepStrictEqual(calls.sent, removals)
+          yield* calls.release(held)
+          yield* Fiber.join(clicking)
+        })).pipe(Effect.provide(calls.h.layer), Effect.provideService(BrowserClock.CurrentClock, calls.h.clock))
+      }))
+
+    it.effect(`sends the other removals once the ${held} document's frame starts navigating`, () =>
+      Effect.gen(function*() {
+        const calls = yield* heldGuardCalls({ answersInTurn: true, kind: "disarm", held: [held] })
+        yield* Effect.scoped(Effect.gen(function*() {
+          yield* calls.click
+          yield* settle
+          assert.deepStrictEqual(calls.sent, before)
+          yield* calls.h.emit({
+            _tag: "NavigationStarted",
+            navigation: "next" as PageNavigation.Id,
+            navigable: calls.frameOf(held),
+            url: "https://example.com/next" as Url.Url,
+            initiatedAs: "crossDocument",
+            sameDocument: false
+          })
+          yield* settle
+          assert.deepStrictEqual(calls.sent, removals)
+          yield* calls.release(held)
+        })).pipe(Effect.provide(calls.h.layer), Effect.provideService(BrowserClock.CurrentClock, calls.h.clock))
+      }))
+  }
+
+  it.effect("removes every guard when the action is interrupted partway through the removals", () =>
+    Effect.gen(function*() {
+      const calls = yield* heldGuardCalls({ answersInTurn: true, kind: "disarm", held: removals })
+      yield* Effect.scoped(Effect.gen(function*() {
+        const { clicking, page } = yield* calls.click
+        yield* settle
+        yield* Fiber.interrupt(clicking).pipe(Effect.forkScoped)
+        const next = yield* page.mouse.click({ x: 10, y: 10 }).pipe(Effect.forkScoped)
+        yield* settle
+        assert.deepStrictEqual(calls.sent, ["target"])
+        for (const name of removals) {
+          yield* calls.release(name)
+          yield* settle
+        }
+        assert.deepStrictEqual(calls.sent, removals)
+        yield* Fiber.join(next)
+      })).pipe(Effect.provide(calls.h.layer), Effect.provideService(BrowserClock.CurrentClock, calls.h.clock))
+    }))
+
+  it.effect("removes every guard armed when the action is interrupted partway through arming", () =>
+    Effect.gen(function*() {
+      const calls = yield* heldGuardCalls({ answersInTurn: true, kind: "arm", held: ["first"] })
+      yield* Effect.scoped(Effect.gen(function*() {
+        const { clicking } = yield* calls.click
+        yield* settle
+        assert.deepStrictEqual(calls.sent, ["page", "first"])
+        yield* Fiber.interrupt(clicking)
+        yield* TestClock.adjust("40 millis")
+        const disarmed = calls.h.strayDisarms.map((entry) => entry.document)
+        for (const { document } of calls.h.strayArms) assert.include(disarmed, document)
+        assert.lengthOf(calls.h.strayArms, 2)
+      })).pipe(Effect.provide(calls.h.layer), Effect.provideService(BrowserClock.CurrentClock, calls.h.clock))
+    }))
 })
