@@ -16,7 +16,7 @@ import { webkitgtk } from "../browsers.ts"
 import { silentListener } from "../silentListener.ts"
 import { socketConnector } from "../sockets.ts"
 import { startMiniBrowser, useXvfb } from "../stockWebKit.ts"
-import { connectionState } from "./connectionState.ts"
+import { connectionState, ownedProcesses } from "./connectionState.ts"
 
 const display = Layer.effectDiscard(useXvfb()).pipe(Layer.provide(NodeServices.layer))
 
@@ -39,14 +39,7 @@ connectionState(
 )
 
 it.live("an externally killed MiniBrowser ends only its independent context and held targets", () => {
-  const pids: Array<number> = []
-  const ledger: Ledger.Ledger = {
-    add: (item) =>
-      Effect.sync(() => {
-        if (item._tag === "Browser" && item.executable === webkitgtk.executable) pids.push(item.pid)
-      }),
-    remove: () => Effect.void
-  }
+  const { ledger, pids } = ownedProcesses(webkitgtk.executable)
   return Effect.gen(function*() {
     const taken = yield* silentListener(() => {})
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner
