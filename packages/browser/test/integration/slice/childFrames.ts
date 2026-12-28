@@ -4,7 +4,7 @@
  * means, without waiting on either: the child is at the iframe's URL, and its navigation is logged once.
  */
 import { assert, describe, layer } from "@effect/vitest"
-import { type Browser, Deadline, type Page, PageNavigation } from "@usestrider/browser"
+import { type Browser, Deadline, type Page, PageNavigation, Popup } from "@usestrider/browser"
 import * as Effect from "effect/Effect"
 import type * as Layer from "effect/Layer"
 import { site } from "../adapter/harness.ts"
@@ -267,23 +267,64 @@ export const childFrames = (name: string, backend: Layer.Layer<Browser.Browser, 
 
       // Stock WebKit sends the whole gesture again
       if (name !== "WebKit") {
-        it.effect("completes a double-click whose first press removes its cross-site iframe", () =>
-          Effect.gen(function*() {
-            const page = yield* removedOnPress
-            yield* page.frame(page.locator("iframe")).locator("button").dblclick().pipe(Deadline.within("3 seconds"))
-            assert.strictEqual(yield* page.locator("iframe").count, 0)
-            yield* page.locator("#under").click()
-            yield* assertClicks(page, 1)
-          }), timeout)
+        it.effect(
+          "completes a double-click whose first press removes its cross-site iframe",
+          () =>
+            Effect.gen(function*() {
+              const page = yield* removedOnPress
+              yield* page.frame(page.locator("iframe")).locator("button").dblclick().pipe(Deadline.within("3 seconds"))
+              assert.strictEqual(yield* page.locator("iframe").count, 0)
+              yield* page.locator("#under").click()
+              yield* assertClicks(page, 1)
+            }),
+          timeout
+        )
 
-        it.effect("completes two clicks of the mouse whose first press removes the cross-site iframe under it", () =>
-          Effect.gen(function*() {
-            const page = yield* removedOnPress
-            yield* page.mouse.click({ x: 50, y: 50 }, { clickCount: 2 }).pipe(Deadline.within("3 seconds"))
-            assert.strictEqual(yield* page.locator("iframe").count, 0)
-            yield* page.locator("#under").click()
-            yield* assertClicks(page, 1)
-          }), timeout)
+        it.effect(
+          "completes two clicks of the mouse whose first press removes the cross-site iframe under it",
+          () =>
+            Effect.gen(function*() {
+              const page = yield* removedOnPress
+              yield* page.mouse.click({ x: 50, y: 50 }, { clickCount: 2 }).pipe(Deadline.within("3 seconds"))
+              assert.strictEqual(yield* page.locator("iframe").count, 0)
+              yield* page.locator("#under").click()
+              yield* assertClicks(page, 1)
+            }),
+          timeout
+        )
+      }
+
+      // The frame's session ends before the page's own, as it does where the frame alone goes
+      if (name === "Chromium") {
+        it.effect(
+          "fails a double-click whose first click closes its page from a cross-site iframe",
+          () =>
+            Effect.gen(function*() {
+              const { crossSite, origin } = yield* site
+              const inner = "<button style='position:fixed;inset:0;width:100%;height:100%'>in</button>" +
+                "<script>onclick=()=>parent.postMessage('close','*')</script>"
+              const popup = fixtureUrl(
+                origin,
+                "<script>onmessage=()=>window.close()</script>" +
+                  `<iframe src="${fixtureUrl(crossSite, inner)}"></iframe>`
+              )
+              const page = yield* SharedContext.newPage
+              yield* page.goto(
+                fixtureUrl(
+                  origin,
+                  `<button onclick='window.open(${JSON.stringify(popup.replaceAll("'", "%27"))})'>Open</button>`
+                )
+              )
+              const next = yield* Popup.next(page)
+              yield* page.getByText("Open").click()
+              const opened = yield* next
+              const button = opened.frame(opened.locator("iframe")).locator("button")
+              const error = yield* Effect.flip(button.dblclick().pipe(Deadline.within("3 seconds")))
+              assert.strictEqual(error._tag, "LocatorError")
+              assert.strictEqual((yield* opened.closed)._tag, "PageClosed")
+            }),
+          timeout
+        )
       }
 
       it.effect("holds a child frame's URL once the page has awaited its load", () =>

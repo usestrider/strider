@@ -3015,7 +3015,9 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
     ) => Effect.Effect<Fiber.Fiber<Option.Option<Runtime.StrayVerdict>>>,
     onTargetDisarmed?: () => void,
     /** What the guards have reported as they saw it, where they do (`Adapter.guardReports`). */
-    reported: ReadonlyArray<string> = []
+    reported: ReadonlyArray<string> = [],
+    /** The target's frame was removed under the gesture, so a guard that decided nothing saw nothing land. */
+    frameEnded = false
   ): Effect.Effect<Option.Option<string>> {
     return Effect.gen({ self: this }, function*() {
       const started = yield* Effect.uninterruptible(
@@ -3053,11 +3055,16 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         return undefined
       }
       const orReported = (verdict: TargetVerdict): TargetVerdict => verdict.gone ? targetReported() ?? verdict : verdict
+      /** The answer the target's verdict gives: what stopped the gesture, or that a removed frame never got it. */
+      const answerOf = (verdict: TargetVerdict): Option.Option<string> =>
+        frameEnded && verdict.blocked === null && !verdict.decided
+          ? Option.some("a frame that was removed")
+          : Option.fromNullishOr(verdict.blocked)
       if (started._tag === "Direct") {
         const target = yield* this.disarm(started.targetDoc, guard, id).pipe(
           Effect.tap(() => Effect.sync(() => onTargetDisarmed?.()))
         )
-        return Option.fromNullishOr(orReported(target).blocked)
+        return answerOf(orReported(target))
       }
       const fromEvent = (blocked: string | null): TargetVerdict => ({ blocked, decided: true, gone: false })
       const settledDecided = (): Effect.Effect<TargetVerdict | undefined> =>
@@ -3080,7 +3087,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         })
       if (started.strayRemovals.length === 0) {
         const target = yield* awaitTarget
-        return Option.fromNullishOr(target.blocked)
+        return answerOf(target)
       }
       // Run target disarm wait and all stray disarms in parallel; await every non-navigating stray disarm
       // (racing navigationPending and promptBlocked) before releasing page.input.
@@ -3131,7 +3138,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         const target = joined.blocked !== null || joined.decided
           ? joined
           : (yield* settledDecided()) ?? joined
-        return landed ? Option.none() : Option.fromNullishOr(target.blocked)
+        return landed ? Option.none() : answerOf(target)
       }
       // A stray document stopped a gesture start. Still check the target verdict when available (so an accepted
       // tap whose handler removed its iframe, or click 1 of dblclick, never retries), unless sourceFrame has or
@@ -3167,7 +3174,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       if (target.blocked !== null) return Option.some(target.blocked)
       if (target.decided) return Option.none()
       // With no `pointerdown` stopped and the target's document gone, the gesture began in the target
-      if (!strayPointerdown && target.gone) return Option.none()
+      if (!frameEnded && !strayPointerdown && target.gone) return Option.none()
       return Option.some(strayBlocked)
     })
   }
@@ -3660,6 +3667,8 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
               return yield* this.unmatched(operation, response, id)
           }
         })
+      // Whether the last input sent lost the frame it went to, which left the rest of it unsent
+      let frameEnded = false
       // Input reaches the page from here: a dialog it opens may block it, and a dialog nothing will decide fails it
       const send = (ready: Ready) =>
       (
@@ -3739,8 +3748,14 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                       matrix: ready.path.at(-1)?.matrix ?? Matrix.translation(0, 0),
                       path: ready.path
                     },
-                  pointer ? frames : undefined
+                  pointer ? frames : undefined,
+                  action._tag === "Point" && action.guard
                 ).pipe(
+                  Effect.tap((outcome) =>
+                    Effect.sync(() => {
+                      frameEnded = outcome === "FrameEnded"
+                    })
+                  ),
                   Effect.tapError((error) =>
                     Effect.sync(() => {
                       // A page that is gone took its input with it, and input refused before any of it was written
@@ -4220,7 +4235,8 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                     () => {
                       armedDoc = undefined
                     },
-                    reported
+                    reported,
+                    frameEnded
                   ),
                 attempt,
                 unconfirmed: (said) => {

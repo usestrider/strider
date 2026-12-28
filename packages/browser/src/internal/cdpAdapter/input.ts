@@ -743,6 +743,34 @@ const leaveSessions = Effect.fnUntraced(function*(
   }
 })
 
+/**
+ * Whether a command's failure is an out-of-process frame's session ending because the frame was removed from a page
+ * that lives on. Chromium says the frame is removed, on its parent's session, before it detaches the frame's; a
+ * crashed frame stays.
+ */
+const removedUnder = Effect.fnUntraced(function*(
+  state: State,
+  page: PageEntry,
+  target: TargetEntry,
+  error: Adapter.AdapterError
+) {
+  if (target === page.target || target.frame === undefined) return false
+  if (error.reason._tag !== "Protocol") return false
+  const reason = error.reason.error.reason
+  if (reason._tag !== "SessionEnded" || reason.why !== "detached") return false
+  // The reply that says the session ended can come ahead of the model's word of it
+  yield* target.session.ended
+  yield* Responses.waitDelivered(state, "Input.dispatchMouseEvent")
+  if (!target.frame.removed || page.ended || page.closing !== undefined) return false
+  // A closing page's renderer says its frames are removed too, ahead of the page's own end. A call into that
+  // renderer is answered only after what it was doing, so an answer says the page was still there once the frame went
+  return yield* Runtime.evaluate({ expression: "0" }).pipe(
+    Protocol.on(page.target.session),
+    Effect.as(true),
+    Effect.orElseSucceed(() => false)
+  )
+})
+
 // Marks `events` acknowledged only when the post-dispatch delivery wait fails or is interrupted, never when
 // `dispatchInput` succeeds, so a successful dispatch leaves no stale acknowledgment on `events`.
 const waitInputDelivered = (state: State, method: string, events: ReadonlyArray<Adapter.InputEvent>) =>
@@ -761,6 +789,10 @@ const isAccessKey = (state: State, { key, modifiers }: Extract<Adapter.InputEven
  (`framelessSession`); from a press until every button is up, or from a touch's start until its end, it goes where
  the press or the start went, a release outside that frame included, as a pointer's input stays with the element
  it pressed.
+ *
+ * Where the out-of-process frame that pointer input goes to is removed under it, nothing more is sent, and the call
+ * answers `"FrameEnded"`. Input that isn't `guarded` answers that only once Chromium has answered its press, or with
+ * a button already held; otherwise it fails with the error of the command the frame's end stopped.
  */
 export const dispatchInput = Effect.fnUntraced(
   function*(
@@ -768,7 +800,8 @@ export const dispatchInput = Effect.fnUntraced(
     id: L1Target.NavigableId,
     events: ReadonlyArray<Adapter.InputEvent>,
     frame?: Adapter.InputFrame,
-    lands?: ReadonlyArray<L1Target.NavigableId>
+    lands?: ReadonlyArray<L1Target.NavigableId>,
+    guarded?: boolean
   ) {
     // Whatever fails before the first command is written sent nothing
     const page = yield* pageOf(state, id).pipe(Effect.mapError(Adapter.unsent))
@@ -796,7 +829,7 @@ export const dispatchInput = Effect.fnUntraced(
           })
         )
     // The page's own session ending under a command is the page gone, for the reason the page ends with; a frame's
-    // session ending while the page lives stays the protocol's error
+    // session ending while the page lives is the protocol's error, which the frame's removal takes back below
     const protocol = (session: ProtocolClient.Session) => <A, R>(effect: Effect.Effect<A, Protocol.ProtocolError, R>) =>
       Effect.mapError(effect, (error) =>
         error.reason._tag === "SessionEnded" && session === page.target.session
@@ -916,383 +949,420 @@ export const dispatchInput = Effect.fnUntraced(
       return
     }
     let written = false
-    for (const event of events) {
-      written ||= event !== events[0]
-      const last = event === events.at(-1)
-      switch (event._tag) {
-        case "Mouse": {
-          // A held press keeps input that names no frame, as one that names its frame keeps it below; an
-          // intercepted drag's events go by their points, as the gesture's points land
-          const holder = frameless && !state.drags.has(page.id) ? pressTarget(state, page.id) : undefined
-          let hit: FrameEntry | undefined
-          if (holder !== undefined) sent = holder
-          else if (frameless) {
-            const found = yield* aim(event.x, event.y)
-            hit = found.frame
-            sent = found
-          }
-          const previousButtons = state.heldButtons.get(page.id) ?? 0
-          state.heldButtons.set(page.id, event.buttons)
-          if (event.type === "down" && (previousButtons & 1) === 0 && (event.buttons & 1) !== 0) {
-            state.pressedAt.set(page.id, { x: event.x, y: event.y, id: ++state.pressSequence, watched: false })
-          } else if ((event.buttons & 1) === 0) {
-            state.pressedAt.delete(page.id)
-          }
-          const announced = state.drags.get(page.id)
-          if (announced?.stale === true) {
-            // A drag Chromium announced after its gesture's release belongs to no gesture: it is canceled before
-            // this one, which would otherwise continue it (QUIRKS.md, Q88)
-            state.drags.delete(page.id)
-            yield* Input.dispatchDragEvent({
-              type: "dragCancel",
-              ...Matrix.local(sent, event.x, event.y),
-              data: announced.data
-            }).pipe(
-              on,
-              Effect.ignore
-            )
-          }
-          if (event.type === "down" && previousButtons === 0) state.pendingDrag.delete(page.id)
-          if (event.type === "down" && frameless) {
-            // The frame the lookup found takes the press, as a frame the press names does; a press on the page's
-            // own session lands in no frame it knows, so any of the page's documents may start its drag
-            if (holder === undefined) {
-              state.pressedIn.set(page.id, hit === undefined ? [] : [hit])
-              state.pressedOn.set(page.id, sent)
+    // Chromium answered a press, or a button was held before this call: the gesture began
+    let pressed = false
+    // The target the last pointer command went to
+    let recipient = sent.target
+    const gesture = Effect.gen(function*() {
+      for (const event of events) {
+        written ||= event !== events[0]
+        const last = event === events.at(-1)
+        switch (event._tag) {
+          case "Mouse": {
+            // A held press keeps input that names no frame, as one that names its frame keeps it below; an
+            // intercepted drag's events go by their points, as the gesture's points land
+            const holder = frameless && !state.drags.has(page.id) ? pressTarget(state, page.id) : undefined
+            let hit: FrameEntry | undefined
+            if (holder !== undefined) sent = holder
+            else if (frameless) {
+              const found = yield* aim(event.x, event.y)
+              hit = found.frame
+              sent = found
             }
-          } else if (event.type === "down") {
-            const pressedFrame = frame === undefined ? undefined : landed.find((each) => each.id === frame.frame)
-            // The frame the press itself went to, not the gesture's destination
-            state.pressedIn.set(page.id, pressedFrame === undefined ? landed : [pressedFrame])
-            // A real mouse is captured by the frame its press went to, until every button is released; Chromium
-            // routes input sent on the page's session by its point alone, so a held move or a release out of an
-            // out-of-process frame that got the press goes on that frame's session, in its coordinates
-            const into = frame === undefined ? undefined : landed.find((each) => each.id === frame.frame)
-            state.pressedOn.set(page.id, into === undefined ? sent : yield* pointerSession(page, frame, [into]))
-          }
-          const captured = pressTarget(state, page.id) ?? sent
-          const onCaptured = Protocol.on(captured.target.session)
-          const drag = state.drags.get(page.id)
-          if (drag !== undefined && event.type !== "down") {
-            // An intercepted HTML drag: moves are drag events, and the release drops it
-            yield* dragEvents(state, page, drag, event, sent)
-            break
-          }
-          // A move with a button held may start an HTML drag, which an interception lets Strider finish. Chromium
-          // offers a drag to the sessions of the tab's main frame alone, wherever in the tab it starts, so the
-          // interception is the page's, and its drag events go where the gesture's mouse events go
-          const held = event.type === "move" && event.buttons !== 0
-          if (held && !state.interceptingDrags.has(page.id)) {
-            state.interceptingDrags.add(page.id)
-            yield* protocol(page.target.session)(Input.setInterceptDrags({ enabled: true }).pipe(onPageSession))
-          }
-          if (!held) {
-            if (event.type === "up" && event.buttons === 0) releasePress(state, page)
-            const to = event.type === "down" ? sent : captured
-            yield* leaveSessions(state, page, to.target, modifierBits(event.modifiers))
-            yield* write([mouseCommand(event, to)], to.target.session, last)
-            break
-          }
-          // Chromium announces the drag a held move starts after the move's reply, in no fixed order with it, but
-          // has fired its `dragstart` before replying: the documents the press and the move land in say whether
-          // the move started a drag, and one that started is owed its announcement before the next event
-          const candidates = [...dragDocuments(state, page, state.pressedIn.get(page.id), landed)]
-          yield* Effect.forEach(candidates, ({ document, target }) => watchDragStart(state, document, target), {
-            concurrency: "unbounded"
-          })
-          const press = state.pressedAt.get(page.id)
-          if (press !== undefined && !press.watched && state.drags.get(page.id) === undefined) {
-            const watched = yield* watchPressedShadowRoots(state, page, captured, press)
-            press.watched = true
-            if (watched !== undefined) {
-              press.hitDocument = watched.document
-              if (!candidates.some((each) => each.document === watched.document)) {
-                candidates.push(watched)
-              }
+            const previousButtons = state.heldButtons.get(page.id) ?? 0
+            pressed ||= previousButtons !== 0
+            state.heldButtons.set(page.id, event.buttons)
+            if (event.type === "down" && (previousButtons & 1) === 0 && (event.buttons & 1) !== 0) {
+              state.pressedAt.set(page.id, { x: event.x, y: event.y, id: ++state.pressSequence, watched: false })
+            } else if ((event.buttons & 1) === 0) {
+              state.pressedAt.delete(page.id)
             }
-          } else if (press?.hitDocument !== undefined) {
-            const hitFrame = press.hitDocument.frame
-            if (
-              hitFrame.page === page && !hitFrame.removed &&
-              hitFrame.document === press.hitDocument && !frameCrashed(state, hitFrame)
-            ) {
-              const hitTarget = hitFrame.owner
-              yield* watchDragStart(state, press.hitDocument, hitTarget)
-              if (!candidates.some((each) => each.document === press.hitDocument)) {
-                candidates.push({ document: press.hitDocument, target: hitTarget })
-              }
-            } else {
-              press.hitDocument = undefined
-            }
-          }
-          yield* leaveSessions(state, page, captured.target, modifierBits(event.modifiers))
-          const arrived = state.drags.get(page.id)
-          if (arrived !== undefined) {
-            const target = holder !== undefined ? yield* aim(event.x, event.y) : sent
-            if (
-              state.drags.get(page.id) === arrived &&
-              (arrived.source === undefined || (!arrived.source.ended && !rendererGone(arrived.source))) &&
-              !target.target.ended &&
-              !rendererGone(target.target)
-            ) {
-              yield* dragEvents(state, page, arrived, event, target)
-            }
-            break
-          }
-          const priorPending = state.pendingDrag.get(page.id)
-          const heldAnnouncements: Array<DragEntry> | undefined = priorPending === undefined ? undefined : []
-          let settled = false
-          const settleHeld = (consume: boolean) => {
-            if (settled) return
-            settled = true
-            if (priorPending === undefined || heldAnnouncements === undefined) return
-            priorPending.holding = undefined
-            if (consume && heldAnnouncements.length > 0 && state.pendingDrag.get(page.id) === priorPending) {
-              state.pendingDrag.delete(page.id)
-              if (isLivePending(priorPending) && !page.ended) {
-                const latest = heldAnnouncements.at(-1)!
-                latest.source = priorPending.source
-                state.drags.set(page.id, latest)
-              }
-            }
-          }
-          const started = yield* Effect.gen(function*() {
-            if (priorPending !== undefined && heldAnnouncements !== undefined) {
-              priorPending.holding = heldAnnouncements
-            }
-            yield* protocol(captured.target.session)(
-              mouseCommand(event, captured).pipe(
-                onCaptured,
-                Effect.tapError((error) =>
-                  (error.reason._tag === "SessionEnded" || captured.target.ended || rendererGone(captured.target)) &&
-                    (!isLivePending(priorPending) || captured.target === priorPending.source)
-                    ? Effect.sync(() => {
-                      settleHeld(false)
-                      dropOrphanedDrag(state, page, captured.target)
-                    })
-                    : Effect.void
-                )
-              )
-            )
-            written = true
-            return yield* Effect.forEach(
-              candidates,
-              ({ document, target }) => dragStarted(state, document, target, press?.id ?? 0),
-              { concurrency: "unbounded" }
-            )
-          }).pipe(
-            Effect.onExit((exit) => Exit.isFailure(exit) ? Effect.sync(() => settleHeld(true)) : Effect.void)
-          )
-          const startedOutcome = started.find((outcome) => outcome._tag === "Started")
-          if (startedOutcome !== undefined) {
-            settleHeld(false)
-            if (priorPending !== undefined && state.pendingDrag.get(page.id) === priorPending) {
-              state.pendingDrag.delete(page.id)
-            }
-            const source = startedOutcome.target
-            if (source.ended || rendererGone(source)) {
-              dropOrphanedDrag(state, page, source)
-              break
-            }
-            if (
-              state.drags.get(page.id) === undefined &&
-              heldAnnouncements !== undefined &&
-              heldAnnouncements.length > 0 &&
-              !page.ended
-            ) {
-              state.drags.set(page.id, heldAnnouncements.at(-1)!)
-            }
-            const owed = yield* state.buffer.waitFor(() =>
-              page.ended || source.ended || rendererGone(source) ? ("ended" as const) : state.drags.get(page.id)
-            )
-            if (owed === "ended" || source.ended || rendererGone(source)) {
-              dropOrphanedDrag(state, page, source)
-              break
-            }
-            owed.source = source
-            const target = holder !== undefined ? yield* aim(event.x, event.y) : sent
-            if (state.drags.get(page.id) !== owed || source.ended || rendererGone(source)) {
-              if (state.drags.get(page.id) === owed) state.drags.delete(page.id)
-              break
-            }
-            if (target.target.ended || rendererGone(target.target)) break
-            // The move that started the drag is its first drag event, at the move's own point
-            yield* dragEvents(state, page, owed, event, target)
-            break
-          }
-          const closedShadow = started.find((outcome) => outcome._tag === "ClosedShadow")
-          if (closedShadow !== undefined) {
-            settleHeld(false)
-            if (priorPending !== undefined && state.pendingDrag.get(page.id) === priorPending) {
-              state.pendingDrag.delete(page.id)
-            }
-            const source = closedShadow.target
-            if (source.ended || rendererGone(source)) {
-              dropOrphanedDrag(state, page, source)
-              break
-            }
-            let current = state.drags.get(page.id)
-            if (
-              current === undefined &&
-              heldAnnouncements !== undefined &&
-              heldAnnouncements.length > 0 &&
-              !page.ended
-            ) {
-              current = heldAnnouncements.at(-1)!
-              current.source = source
-              state.drags.set(page.id, current)
-            } else if (current !== undefined && current.source === undefined) {
-              current.source = source
-            }
-            if (current === undefined) {
-              if (!page.ended) state.pendingDrag.set(page.id, { source, dead: false })
-              break
-            }
-            const target = holder !== undefined ? yield* aim(event.x, event.y) : sent
-            if (state.drags.get(page.id) !== current || source.ended || rendererGone(source)) {
-              if (state.drags.get(page.id) === current) state.drags.delete(page.id)
-              break
-            }
-            if (target.target.ended || rendererGone(target.target)) break
-            yield* dragEvents(state, page, current, event, target)
-            break
-          }
-          const crashedTarget = (priorPending !== undefined &&
-              started.some((outcome) => outcome._tag === "Crashed" && outcome.target === priorPending.source)
-            ? priorPending.source
-            : undefined) ??
-            started.find((outcome) => outcome._tag === "Crashed")?.target ??
-            (captured.target.ended || rendererGone(captured.target) ? captured.target : undefined)
-          if (crashedTarget !== undefined && (!isLivePending(priorPending) || crashedTarget === priorPending.source)) {
-            settleHeld(false)
-            dropOrphanedDrag(state, page, crashedTarget)
-            break
-          }
-          settleHeld(true)
-          break
-        }
-        case "Wheel":
-          // A wheel goes to what is under its point, a button held or not
-          if (frameless) sent = yield* aim(event.x, event.y)
-          yield* write(
-            [Input.dispatchMouseEvent({
-              type: "mouseWheel",
-              ...Matrix.local(sent, event.x, event.y),
-              deltaX: event.deltaX,
-              deltaY: event.deltaY,
-              modifiers: modifierBits(event.modifiers)
-            })],
-            sent.target.session,
-            last
-          )
-          break
-        case "Key": {
-          const drag = state.drags.get(page.id)
-          if (event.key === "Escape" && event.type === "down" && drag !== undefined) {
-            const live = (target: TargetEntry) => state.targets.get(target.session) === target && !rendererGone(target)
-            const at = drag.at !== undefined && live(drag.at.target) ? drag.at : undefined
-            const cancel = at ??
-              (drag.source !== undefined && live(drag.source) ? { target: drag.source, x: -1, y: -1 } : undefined)
-            if (cancel !== undefined) {
-              // Escape cancels an intercepted drag, which the page sees end without a drop, and like a drag of
-              // Chromium's own, the page gets no key event while it lasts; the release after it is a mouse release.
-              // Chromium's `dragCancel` leaves the target's document with the drag over it, so the next drag's enter
-              // fired only `dragover`: a `dragOver` outside the viewport first takes it off the target, which sees
-              // `dragleave`, and the source then sees `dragend`. When the hovered target crashed while the source
-              // stays live, `at` is gone and `dragCancel` goes directly to the live source.
+            const announced = state.drags.get(page.id)
+            if (announced?.stale === true) {
+              // A drag Chromium announced after its gesture's release belongs to no gesture: it is canceled before
+              // this one, which would otherwise continue it (QUIRKS.md, Q88)
               state.drags.delete(page.id)
-              state.escapeCanceled.add(page.id)
-              if (at !== undefined) {
-                yield* protocol(at.target.session)(
-                  Input.dispatchDragEvent({ type: "dragOver", x: -1, y: -1, data: drag.data }).pipe(
-                    Protocol.on(at.target.session)
+              yield* Input.dispatchDragEvent({
+                type: "dragCancel",
+                ...Matrix.local(sent, event.x, event.y),
+                data: announced.data
+              }).pipe(
+                on,
+                Effect.ignore
+              )
+            }
+            if (event.type === "down" && previousButtons === 0) state.pendingDrag.delete(page.id)
+            if (event.type === "down" && frameless) {
+              // The frame the lookup found takes the press, as a frame the press names does; a press on the page's
+              // own session lands in no frame it knows, so any of the page's documents may start its drag
+              if (holder === undefined) {
+                state.pressedIn.set(page.id, hit === undefined ? [] : [hit])
+                state.pressedOn.set(page.id, sent)
+              }
+            } else if (event.type === "down") {
+              const pressedFrame = frame === undefined ? undefined : landed.find((each) => each.id === frame.frame)
+              // The frame the press itself went to, not the gesture's destination
+              state.pressedIn.set(page.id, pressedFrame === undefined ? landed : [pressedFrame])
+              // A real mouse is captured by the frame its press went to, until every button is released; Chromium
+              // routes input sent on the page's session by its point alone, so a held move or a release out of an
+              // out-of-process frame that got the press goes on that frame's session, in its coordinates
+              const into = frame === undefined ? undefined : landed.find((each) => each.id === frame.frame)
+              state.pressedOn.set(page.id, into === undefined ? sent : yield* pointerSession(page, frame, [into]))
+            }
+            const captured = pressTarget(state, page.id) ?? sent
+            const onCaptured = Protocol.on(captured.target.session)
+            const drag = state.drags.get(page.id)
+            if (drag !== undefined && event.type !== "down") {
+              // An intercepted HTML drag: moves are drag events, and the release drops it
+              recipient = sent.target
+              yield* dragEvents(state, page, drag, event, sent)
+              break
+            }
+            // A move with a button held may start an HTML drag, which an interception lets Strider finish. Chromium
+            // offers a drag to the sessions of the tab's main frame alone, wherever in the tab it starts, so the
+            // interception is the page's, and its drag events go where the gesture's mouse events go
+            const held = event.type === "move" && event.buttons !== 0
+            if (held && !state.interceptingDrags.has(page.id)) {
+              state.interceptingDrags.add(page.id)
+              yield* protocol(page.target.session)(Input.setInterceptDrags({ enabled: true }).pipe(onPageSession))
+            }
+            if (!held) {
+              if (event.type === "up" && event.buttons === 0) releasePress(state, page)
+              const to = event.type === "down" ? sent : captured
+              recipient = to.target
+              yield* leaveSessions(state, page, to.target, modifierBits(event.modifiers))
+              yield* write([mouseCommand(event, to)], to.target.session, last)
+              pressed ||= event.type === "down"
+              break
+            }
+            // Chromium announces the drag a held move starts after the move's reply, in no fixed order with it, but
+            // has fired its `dragstart` before replying: the documents the press and the move land in say whether
+            // the move started a drag, and one that started is owed its announcement before the next event
+            const candidates = [...dragDocuments(state, page, state.pressedIn.get(page.id), landed)]
+            yield* Effect.forEach(candidates, ({ document, target }) => watchDragStart(state, document, target), {
+              concurrency: "unbounded"
+            })
+            const press = state.pressedAt.get(page.id)
+            if (press !== undefined && !press.watched && state.drags.get(page.id) === undefined) {
+              const watched = yield* watchPressedShadowRoots(state, page, captured, press)
+              press.watched = true
+              if (watched !== undefined) {
+                press.hitDocument = watched.document
+                if (!candidates.some((each) => each.document === watched.document)) {
+                  candidates.push(watched)
+                }
+              }
+            } else if (press?.hitDocument !== undefined) {
+              const hitFrame = press.hitDocument.frame
+              if (
+                hitFrame.page === page && !hitFrame.removed &&
+                hitFrame.document === press.hitDocument && !frameCrashed(state, hitFrame)
+              ) {
+                const hitTarget = hitFrame.owner
+                yield* watchDragStart(state, press.hitDocument, hitTarget)
+                if (!candidates.some((each) => each.document === press.hitDocument)) {
+                  candidates.push({ document: press.hitDocument, target: hitTarget })
+                }
+              } else {
+                press.hitDocument = undefined
+              }
+            }
+            yield* leaveSessions(state, page, captured.target, modifierBits(event.modifiers))
+            const arrived = state.drags.get(page.id)
+            if (arrived !== undefined) {
+              const target = holder !== undefined ? yield* aim(event.x, event.y) : sent
+              if (
+                state.drags.get(page.id) === arrived &&
+                (arrived.source === undefined || (!arrived.source.ended && !rendererGone(arrived.source))) &&
+                !target.target.ended &&
+                !rendererGone(target.target)
+              ) {
+                recipient = target.target
+                yield* dragEvents(state, page, arrived, event, target)
+              }
+              break
+            }
+            const priorPending = state.pendingDrag.get(page.id)
+            const heldAnnouncements: Array<DragEntry> | undefined = priorPending === undefined ? undefined : []
+            let settled = false
+            const settleHeld = (consume: boolean) => {
+              if (settled) return
+              settled = true
+              if (priorPending === undefined || heldAnnouncements === undefined) return
+              priorPending.holding = undefined
+              if (consume && heldAnnouncements.length > 0 && state.pendingDrag.get(page.id) === priorPending) {
+                state.pendingDrag.delete(page.id)
+                if (isLivePending(priorPending) && !page.ended) {
+                  const latest = heldAnnouncements.at(-1)!
+                  latest.source = priorPending.source
+                  state.drags.set(page.id, latest)
+                }
+              }
+            }
+            const started = yield* Effect.gen(function*() {
+              if (priorPending !== undefined && heldAnnouncements !== undefined) {
+                priorPending.holding = heldAnnouncements
+              }
+              recipient = captured.target
+              yield* protocol(captured.target.session)(
+                mouseCommand(event, captured).pipe(
+                  onCaptured,
+                  Effect.tapError((error) =>
+                    (error.reason._tag === "SessionEnded" || captured.target.ended || rendererGone(captured.target)) &&
+                      (!isLivePending(priorPending) || captured.target === priorPending.source)
+                      ? Effect.sync(() => {
+                        settleHeld(false)
+                        dropOrphanedDrag(state, page, captured.target)
+                      })
+                      : Effect.void
                   )
                 )
-              }
-              yield* protocol(cancel.target.session)(
-                Input.dispatchDragEvent({ type: "dragCancel", x: cancel.x, y: cancel.y, data: drag.data }).pipe(
-                  Protocol.on(cancel.target.session)
-                )
               )
+              written = true
+              return yield* Effect.forEach(
+                candidates,
+                ({ document, target }) => dragStarted(state, document, target, press?.id ?? 0),
+                { concurrency: "unbounded" }
+              )
+            }).pipe(
+              Effect.onExit((exit) => Exit.isFailure(exit) ? Effect.sync(() => settleHeld(true)) : Effect.void)
+            )
+            const startedOutcome = started.find((outcome) => outcome._tag === "Started")
+            if (startedOutcome !== undefined) {
+              settleHeld(false)
+              if (priorPending !== undefined && state.pendingDrag.get(page.id) === priorPending) {
+                state.pendingDrag.delete(page.id)
+              }
+              const source = startedOutcome.target
+              if (source.ended || rendererGone(source)) {
+                dropOrphanedDrag(state, page, source)
+                break
+              }
+              if (
+                state.drags.get(page.id) === undefined &&
+                heldAnnouncements !== undefined &&
+                heldAnnouncements.length > 0 &&
+                !page.ended
+              ) {
+                state.drags.set(page.id, heldAnnouncements.at(-1)!)
+              }
+              const owed = yield* state.buffer.waitFor(() =>
+                page.ended || source.ended || rendererGone(source) ? ("ended" as const) : state.drags.get(page.id)
+              )
+              if (owed === "ended" || source.ended || rendererGone(source)) {
+                dropOrphanedDrag(state, page, source)
+                break
+              }
+              owed.source = source
+              const target = holder !== undefined ? yield* aim(event.x, event.y) : sent
+              if (state.drags.get(page.id) !== owed || source.ended || rendererGone(source)) {
+                if (state.drags.get(page.id) === owed) state.drags.delete(page.id)
+                break
+              }
+              if (target.target.ended || rendererGone(target.target)) break
+              // The move that started the drag is its first drag event, at the move's own point
+              recipient = target.target
+              yield* dragEvents(state, page, owed, event, target)
               break
             }
+            const closedShadow = started.find((outcome) => outcome._tag === "ClosedShadow")
+            if (closedShadow !== undefined) {
+              settleHeld(false)
+              if (priorPending !== undefined && state.pendingDrag.get(page.id) === priorPending) {
+                state.pendingDrag.delete(page.id)
+              }
+              const source = closedShadow.target
+              if (source.ended || rendererGone(source)) {
+                dropOrphanedDrag(state, page, source)
+                break
+              }
+              let current = state.drags.get(page.id)
+              if (
+                current === undefined &&
+                heldAnnouncements !== undefined &&
+                heldAnnouncements.length > 0 &&
+                !page.ended
+              ) {
+                current = heldAnnouncements.at(-1)!
+                current.source = source
+                state.drags.set(page.id, current)
+              } else if (current !== undefined && current.source === undefined) {
+                current.source = source
+              }
+              if (current === undefined) {
+                if (!page.ended) state.pendingDrag.set(page.id, { source, dead: false })
+                break
+              }
+              const target = holder !== undefined ? yield* aim(event.x, event.y) : sent
+              if (state.drags.get(page.id) !== current || source.ended || rendererGone(source)) {
+                if (state.drags.get(page.id) === current) state.drags.delete(page.id)
+                break
+              }
+              if (target.target.ended || rendererGone(target.target)) break
+              yield* dragEvents(state, page, current, event, target)
+              break
+            }
+            const crashedTarget = (priorPending !== undefined &&
+                started.some((outcome) => outcome._tag === "Crashed" && outcome.target === priorPending.source)
+              ? priorPending.source
+              : undefined) ??
+              started.find((outcome) => outcome._tag === "Crashed")?.target ??
+              (captured.target.ended || rendererGone(captured.target) ? captured.target : undefined)
+            if (
+              crashedTarget !== undefined && (!isLivePending(priorPending) || crashedTarget === priorPending.source)
+            ) {
+              settleHeld(false)
+              dropOrphanedDrag(state, page, crashedTarget)
+              break
+            }
+            settleHeld(true)
+            break
           }
-          if (event.key === "Escape" && event.type === "up" && state.escapeCanceled.delete(page.id)) break
-          const text = Option.getOrUndefined(event.text)
-          const code = keyCode(event.key, event.code)
-          // A key that inserts text takes its own command, if it has one, from Chromium
-          const command = state.macOS && event.type === "down" && text === undefined
-            ? macEditingCommand(event.key, event.modifiers)
-            : undefined
-          const keyEvent = Input.dispatchKeyEvent({
-            type: event.type === "up" ? "keyUp" : text === undefined ? "rawKeyDown" : "keyDown",
-            key: event.key,
-            code: event.code,
-            modifiers: modifierBits(event.modifiers),
-            autoRepeat: event.autoRepeat,
-            // Chromium places a key on the keypad by `isKeypad`, and reads `location` only for the left and right
-            ...(keyLocation(event.code) === 3 ? { isKeypad: true } : { location: keyLocation(event.code) }),
-            ...(text === undefined ? {} : { text: Redacted.make(text), unmodifiedText: Redacted.make(text) }),
-            // No `nativeVirtualKeyCode`: without it, Chromium keeps the key in the page. With it, a key may run the
-            // browser's shortcuts, such as `Control+T`, and on macOS an unhandled `Delete` can open `chrome://help`.
-            ...(code === undefined ? {} : { windowsVirtualKeyCode: code }),
-            ...(command === undefined ? {} : { commands: [command] })
-          })
-          // Chromium matches an element's `accesskey` on the `char` a person's key press sends after its key down.
-          // `isSystemKey` keeps it from typing or firing `keypress` where no element matches. Written with the key
-          // down, so nothing comes between them
-          const accessKey = event.type === "down" && text === undefined && isAccessKey(state, event)
-          yield* write(
-            accessKey
-              ? [
-                keyEvent,
-                Input.dispatchKeyEvent({
-                  type: "char",
-                  modifiers: modifierBits(event.modifiers),
-                  autoRepeat: event.autoRepeat,
-                  text: Redacted.make(event.key),
-                  unmodifiedText: Redacted.make(event.key),
-                  isSystemKey: true
-                })
-              ]
-              : [keyEvent],
-            page.target.session,
-            last
-          )
-          break
+          case "Wheel":
+            // A wheel goes to what is under its point, a button held or not
+            if (frameless) sent = yield* aim(event.x, event.y)
+            yield* write(
+              [Input.dispatchMouseEvent({
+                type: "mouseWheel",
+                ...Matrix.local(sent, event.x, event.y),
+                deltaX: event.deltaX,
+                deltaY: event.deltaY,
+                modifiers: modifierBits(event.modifiers)
+              })],
+              sent.target.session,
+              last
+            )
+            break
+          case "Key": {
+            const drag = state.drags.get(page.id)
+            if (event.key === "Escape" && event.type === "down" && drag !== undefined) {
+              const live = (target: TargetEntry) =>
+                state.targets.get(target.session) === target && !rendererGone(target)
+              const at = drag.at !== undefined && live(drag.at.target) ? drag.at : undefined
+              const cancel = at ??
+                (drag.source !== undefined && live(drag.source) ? { target: drag.source, x: -1, y: -1 } : undefined)
+              if (cancel !== undefined) {
+                // Escape cancels an intercepted drag, which the page sees end without a drop, and like a drag of
+                // Chromium's own, the page gets no key event while it lasts; the release after it is a mouse release.
+                // Chromium's `dragCancel` leaves the target's document with the drag over it, so the next drag's enter
+                // fired only `dragover`: a `dragOver` outside the viewport first takes it off the target, which sees
+                // `dragleave`, and the source then sees `dragend`. When the hovered target crashed while the source
+                // stays live, `at` is gone and `dragCancel` goes directly to the live source.
+                state.drags.delete(page.id)
+                state.escapeCanceled.add(page.id)
+                if (at !== undefined) {
+                  yield* protocol(at.target.session)(
+                    Input.dispatchDragEvent({ type: "dragOver", x: -1, y: -1, data: drag.data }).pipe(
+                      Protocol.on(at.target.session)
+                    )
+                  )
+                }
+                yield* protocol(cancel.target.session)(
+                  Input.dispatchDragEvent({ type: "dragCancel", x: cancel.x, y: cancel.y, data: drag.data }).pipe(
+                    Protocol.on(cancel.target.session)
+                  )
+                )
+                break
+              }
+            }
+            if (event.key === "Escape" && event.type === "up" && state.escapeCanceled.delete(page.id)) break
+            const text = Option.getOrUndefined(event.text)
+            const code = keyCode(event.key, event.code)
+            // A key that inserts text takes its own command, if it has one, from Chromium
+            const command = state.macOS && event.type === "down" && text === undefined
+              ? macEditingCommand(event.key, event.modifiers)
+              : undefined
+            const keyEvent = Input.dispatchKeyEvent({
+              type: event.type === "up" ? "keyUp" : text === undefined ? "rawKeyDown" : "keyDown",
+              key: event.key,
+              code: event.code,
+              modifiers: modifierBits(event.modifiers),
+              autoRepeat: event.autoRepeat,
+              // Chromium places a key on the keypad by `isKeypad`, and reads `location` only for the left and right
+              ...(keyLocation(event.code) === 3 ? { isKeypad: true } : { location: keyLocation(event.code) }),
+              ...(text === undefined ? {} : { text: Redacted.make(text), unmodifiedText: Redacted.make(text) }),
+              // No `nativeVirtualKeyCode`: without it, Chromium keeps the key in the page. With it, a key may run the
+              // browser's shortcuts, such as `Control+T`, and on macOS an unhandled `Delete` can open `chrome://help`.
+              ...(code === undefined ? {} : { windowsVirtualKeyCode: code }),
+              ...(command === undefined ? {} : { commands: [command] })
+            })
+            // Chromium matches an element's `accesskey` on the `char` a person's key press sends after its key down.
+            // `isSystemKey` keeps it from typing or firing `keypress` where no element matches. Written with the key
+            // down, so nothing comes between them
+            const accessKey = event.type === "down" && text === undefined && isAccessKey(state, event)
+            yield* write(
+              accessKey
+                ? [
+                  keyEvent,
+                  Input.dispatchKeyEvent({
+                    type: "char",
+                    modifiers: modifierBits(event.modifiers),
+                    autoRepeat: event.autoRepeat,
+                    text: Redacted.make(event.key),
+                    unmodifiedText: Redacted.make(event.key),
+                    isSystemKey: true
+                  })
+                ]
+                : [keyEvent],
+              page.target.session,
+              last
+            )
+            break
+          }
+          case "InsertText":
+            yield* write([Input.insertText({ text: Redacted.make(event.text) })], page.target.session, last)
+            break
+          case "Touch":
+            if (frameless) {
+              const first = event.points[0]
+              sent = captured(state, state.touchCapture, page.id) ??
+                (first === undefined ? { target: page.target, x: 0, y: 0 } : yield* aim(first.x, first.y))
+              if (event.type === "end" || event.type === "cancel") state.touchCapture.delete(page.id)
+              else state.touchCapture.set(page.id, sent)
+            }
+            // A touch that moves or ends was started by a call before this one, or by an event of this one
+            pressed ||= event.type !== "start"
+            recipient = sent.target
+            yield* write(
+              [Input.dispatchTouchEvent({
+                type: event.type === "start"
+                  ? "touchStart"
+                  : event.type === "move"
+                  ? "touchMove"
+                  : event.type === "end"
+                  ? "touchEnd"
+                  : "touchCancel",
+                touchPoints: event.points.map((point) => ({ ...Matrix.local(sent, point.x, point.y), id: point.id })),
+                modifiers: modifierBits(event.modifiers)
+              })],
+              sent.target.session,
+              last
+            )
+            pressed ||= event.type === "start"
+            break
         }
-        case "InsertText":
-          yield* write([Input.insertText({ text: Redacted.make(event.text) })], page.target.session, last)
-          break
-        case "Touch":
-          if (frameless) {
-            const first = event.points[0]
-            sent = captured(state, state.touchCapture, page.id) ??
-              (first === undefined ? { target: page.target, x: 0, y: 0 } : yield* aim(first.x, first.y))
-            if (event.type === "end" || event.type === "cancel") state.touchCapture.delete(page.id)
-            else state.touchCapture.set(page.id, sent)
-          }
-          yield* write(
-            [Input.dispatchTouchEvent({
-              type: event.type === "start"
-                ? "touchStart"
-                : event.type === "move"
-                ? "touchMove"
-                : event.type === "end"
-                ? "touchEnd"
-                : "touchCancel",
-              touchPoints: event.points.map((point) => ({ ...Matrix.local(sent, point.x, point.y), id: point.id })),
-              modifiers: modifierBits(event.modifiers)
-            })],
-            sent.target.session,
-            last
-          )
-          break
       }
+    })
+    const frameEnded = yield* gesture.pipe(
+      Effect.as(false),
+      Effect.catch((error) =>
+        Effect.flatMap(
+          removedUnder(state, page, recipient, error),
+          (removed) => removed && (guarded === true || pressed) ? Effect.succeed(true) : Effect.fail(error)
+        )
+      )
+    )
+    if (frameEnded) {
+      // The frame took the held buttons and the press with it
+      state.heldButtons.delete(page.id)
+      state.touchCapture.delete(page.id)
+      state.drags.delete(page.id)
+      releasePress(state, page)
     }
     if (events.length > 0 && !terminal && !page.ended) {
       yield* waitInputDelivered(state, "Input.dispatchInput", events)
     }
+    if (frameEnded) return "FrameEnded" as const
   }
 )
 

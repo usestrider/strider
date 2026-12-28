@@ -579,7 +579,8 @@ export const connect = Effect.fnUntraced(
       releaseHandles: (list) => Evaluation.releaseHandles(state, list),
       textInsertion: "native",
       guardVerdicts: Input.guardBinding,
-      dispatchInput: (page, events, frame, lands) => Input.dispatchInput(state, page, events, frame, lands),
+      dispatchInput: (page, events, frame, lands, guarded) =>
+        Input.dispatchInput(state, page, events, frame, lands, guarded),
       contentFrame: (node) => Input.contentFrame(state, node),
       focusedElement: (document, world) => Input.focusedElement(state, document, world),
       releaseNodes: () => Effect.void,

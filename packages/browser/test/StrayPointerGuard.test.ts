@@ -39,7 +39,7 @@ const makeHarness = Effect.fnUntraced(function*(options: {
   ) => Effect.Effect<Adapter.RemoteResult, Adapter.AdapterError> | undefined
   readonly onInput?: (
     events: ReadonlyArray<Adapter.InputEvent>
-  ) => Effect.Effect<void, Adapter.AdapterError>
+  ) => Effect.Effect<void | "FrameEnded", Adapter.AdapterError>
   readonly contentFrame?: Adapter.AdapterConnection["contentFrame"]
   readonly releaseNodes?: Adapter.AdapterConnection["releaseNodes"]
   readonly guardVerdicts?: string
@@ -670,6 +670,35 @@ describe.each([false, true])("multi-document pointer guard, answersInTurn: %s", 
       assert.strictEqual(h.inputDispatches, 1)
       assert.deepStrictEqual(h.strayArms.map((entry) => entry.witness), [true])
     }))
+
+  for (
+    const [title, decided, dispatches] of [
+      ["sends a gesture again whose frame went away before its guard decided", false, 2],
+      ["counts a gesture as sent whose frame went away after its guard accepted it", true, 1]
+    ] as const
+  ) {
+    it.effect(title, () =>
+      Effect.gen(function*() {
+        const frame = Target.NavigableId.make("gone-frame")
+        const doc = Target.DocumentId.make("gone-document")
+        let gestures = 0
+        const h = yield* makeHarness({
+          contentFrame: () => Effect.succeedSome(frame),
+          // The frame goes away under the first gesture alone
+          onInput: () => Effect.sync(() => ++gestures === 1 ? "FrameEnded" as const : undefined),
+          onEngine: (document, request) =>
+            document === doc && request.op === "disarm" && gestures === 1
+              ? { _tag: "Guarded", blocked: null, decided }
+              : undefined
+        })
+        yield* Effect.scoped(Effect.gen(function*() {
+          const page = yield* Browser.newPage()
+          yield* h.commitFrame(page.id, frame, doc, "https://example.com/child")
+          yield* page.frame(page.locator("iframe")).locator("#go").dblclick()
+          assert.strictEqual(h.inputDispatches, dispatches)
+        })).pipe(Effect.provide(h.layer), Effect.provideService(BrowserClock.CurrentClock, h.clock))
+      }))
+  }
 
   it.effect("never retries dblclick once the target guard already decided (accepted click 1)", () =>
     Effect.gen(function*() {

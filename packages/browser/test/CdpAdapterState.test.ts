@@ -708,6 +708,163 @@ describe("CDP durable response collection", () => {
   }
 })
 
+describe("CDP input into an iframe that goes away", () => {
+  const modifiers = { alt: false, control: false, meta: false, shift: false }
+  const mouse = (type: "move" | "down" | "up", buttons: number): Adapter.InputEvent => ({
+    _tag: "Mouse",
+    type,
+    x: 10,
+    y: 10,
+    button: type === "move" ? "none" : "left",
+    buttons,
+    clickCount: type === "move" ? 0 : 1,
+    modifiers
+  })
+  const click = [mouse("move", 0), mouse("down", 1), mouse("up", 0), mouse("down", 1), mouse("up", 0)]
+
+  /** A page with an out-of-process iframe, whose session ends under its first command of the type `endsAt`. */
+  const setup = Effect.fnUntraced(function*(endsAt: string, goes: "removed" | "stays", pageAnswers = true) {
+    const sent: Array<string> = []
+    let ends: () => void = () => {}
+    let flush: Effect.Effect<void> = Effect.void
+    const record = (on: string, command: Protocol.Command<string, unknown, unknown>) =>
+      `${on} ${(command.params as { readonly type?: string } | undefined)?.type ?? command.method}`
+    const main = {
+      ...session,
+      key: "main",
+      send: (command: Protocol.Command<string, unknown, unknown>) =>
+        Effect.suspend(() => {
+          // What is asked of the page once a frame has ended is no input of the gesture's
+          if (command.method !== "Runtime.evaluate") sent.push(record("page", command))
+          return pageAnswers
+            ? Effect.succeed({})
+            : Effect.fail(new Protocol.ProtocolError({ reason: new Protocol.SessionEnded({ why: "detached" }) }))
+        })
+    } as unknown as ProtocolClient.Session
+    const childSession = {
+      ...session,
+      key: "child",
+      // Done once what the browser said before the end has reached the model
+      ended: Effect.suspend(() => flush),
+      send: (command: Protocol.Command<string, unknown, unknown>) =>
+        Effect.suspend(() => {
+          const name = record("child", command)
+          sent.push(name)
+          if (name !== `child ${endsAt}`) return Effect.succeed({})
+          ends()
+          return Effect.fail(new Protocol.ProtocolError({ reason: new Protocol.SessionEnded({ why: "detached" }) }))
+        })
+    } as unknown as ProtocolClient.Session
+    const { state, page, target: parent } = yield* withPage(main)
+    Object.assign(parent, { page })
+    const frame = Tree.addFrame(state, "child", state.frames.get("T1")!, parent)
+    const child: State.TargetEntry = {
+      ...parent,
+      kind: "iframe",
+      targetId: "child",
+      session: childSession,
+      frame,
+      page
+    }
+    frame.owner = child
+    state.targets.set(childSession, child)
+    state.targetsById.set("child", child)
+    flush = state.buffer.flush
+    yield* flush
+    if (goes === "removed") {
+      ends = () => Tree.removeFrame(state, frame, new Target.FrameDetached({}), "test")
+    }
+    const identity = Matrix.translation(0, 0)
+    const dispatch = (events: ReadonlyArray<Adapter.InputEvent>, guarded: boolean) =>
+      CdpInput.dispatchInput(
+        state,
+        page.id,
+        events,
+        { frame: frame.id, matrix: identity, path: [{ frame: frame.id, matrix: identity }] },
+        [frame.id],
+        guarded
+      )
+    return { state, page, sent, child, dispatch }
+  })
+
+  const assertCleared = (state: State.State, page: State.PageEntry) => {
+    assert.isFalse(state.heldButtons.has(page.id))
+    assert.isFalse(state.pressedOn.has(page.id))
+    assert.isFalse(state.pressedAt.has(page.id))
+  }
+
+  it.effect("ends a guarded gesture whose press the session ended under, and leaves the answer to the guard", () =>
+    Effect.gen(function*() {
+      const { state, page, sent, dispatch } = yield* setup("mousePressed", "removed")
+      assert.strictEqual(yield* dispatch(click, true), "FrameEnded")
+      assert.deepStrictEqual(sent, ["child mouseMoved", "child mousePressed"])
+      assertCleared(state, page)
+    }).pipe(Effect.scoped))
+
+  it.effect("sends nothing more where the session ends between a press and its release", () =>
+    Effect.gen(function*() {
+      const { state, page, sent, dispatch } = yield* setup("mouseReleased", "removed")
+      assert.strictEqual(yield* dispatch(click, false), "FrameEnded")
+      assert.deepStrictEqual(sent, ["child mouseMoved", "child mousePressed", "child mouseReleased"])
+      assertCleared(state, page)
+    }).pipe(Effect.scoped))
+
+  it.effect("ends a held move whose session ends under it", () =>
+    Effect.gen(function*() {
+      const { state, page, sent, child, dispatch } = yield* setup("mouseMoved", "removed")
+      state.heldButtons.set(page.id, 1)
+      state.pressedOn.set(page.id, { target: child, x: 0, y: 0 })
+      assert.strictEqual(yield* dispatch([mouse("move", 1), mouse("up", 0)], false), "FrameEnded")
+      assert.deepStrictEqual(sent.filter((each) => !each.startsWith("page Input.setInterceptDrags")), [
+        "child mouseMoved"
+      ])
+      assertCleared(state, page)
+    }).pipe(Effect.scoped))
+
+  it.effect("ends a touch whose session ends under its end", () =>
+    Effect.gen(function*() {
+      const { state, page, sent, dispatch } = yield* setup("touchEnd", "removed")
+      const events: ReadonlyArray<Adapter.InputEvent> = [
+        { _tag: "Touch", type: "start", points: [{ id: 1, x: 10, y: 10 }], modifiers },
+        { _tag: "Touch", type: "end", points: [], modifiers },
+        { _tag: "Touch", type: "start", points: [{ id: 1, x: 10, y: 10 }], modifiers }
+      ]
+      assert.strictEqual(yield* dispatch(events, false), "FrameEnded")
+      assert.deepStrictEqual(sent, ["child touchStart", "child touchEnd"])
+      assert.isFalse(state.touchCapture.has(page.id))
+    }).pipe(Effect.scoped))
+
+  for (
+    const [title, endsAt, goes, guarded] of [
+      ["fails unguarded input whose press was never answered", "mousePressed", "removed", false],
+      // A crashed frame stays in its page, as every frame does while its page closes
+      ["fails as before where the frame whose session ended is still there", "mouseReleased", "stays", true]
+    ] as const
+  ) {
+    it.effect(title, () =>
+      Effect.gen(function*() {
+        const { dispatch } = yield* setup(endsAt, goes)
+        const error = yield* Effect.flip(dispatch(click, guarded))
+        assert.strictEqual(error.reason._tag, "Protocol")
+      }).pipe(Effect.scoped))
+  }
+
+  it.effect("fails as before where the page doesn't answer after the frame went", () =>
+    Effect.gen(function*() {
+      const { dispatch } = yield* setup("mouseReleased", "removed", false)
+      const error = yield* Effect.flip(dispatch(click, true))
+      assert.strictEqual(error.reason._tag, "Protocol")
+    }).pipe(Effect.scoped))
+
+  it.effect("fails as before where the page is closing", () =>
+    Effect.gen(function*() {
+      const { page, dispatch } = yield* setup("mouseReleased", "removed")
+      page.closing = new Target.PageClosed({ by: "command" })
+      const error = yield* Effect.flip(dispatch(click, true))
+      assert.strictEqual(error.reason._tag, "Protocol")
+    }).pipe(Effect.scoped))
+})
+
 describe("CDP iframe crash lifetime", () => {
   it.effect("keeps a crashed iframe's target until its detach, and ends only its renderer's realms", () =>
     Effect.gen(function*() {
