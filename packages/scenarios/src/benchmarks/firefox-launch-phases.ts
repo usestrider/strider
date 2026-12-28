@@ -262,10 +262,17 @@ export const firefoxLaunchPhases = async (options: {
     fs.copyFileSync(path.join(import.meta.dirname, file), path.join(output, "driver/benchmarks", file))
   }
 
-  const caches = fs.mkdtempSync(path.join(os.tmpdir(), "strider-launch-cache-"))
   const children: Array<ReturnType<typeof fork>> = []
+  let caches: string | undefined
+  // Runs on exit too: the driver's time limit ends the process without unwinding to the `finally` below
+  const cleanUp = () => {
+    killWorkers(children)
+    if (caches !== undefined) fs.rmSync(caches, { recursive: true, force: true })
+  }
+  process.on("exit", cleanUp)
   let site: Awaited<ReturnType<typeof start>> | undefined
   try {
+    caches = fs.mkdtempSync(path.join(os.tmpdir(), "strider-launch-cache-"))
     // Once per checkout, before any worker starts: two arms share head's, and a rewrite under a starting one empties it
     for (const root of [roots.base, roots.head]) {
       const file = path.join(root, "packages/scenarios/src/benchmarks", workerFile)
@@ -360,8 +367,8 @@ export const firefoxLaunchPhases = async (options: {
       `${summarize(samples)}\n${fillSummary(fills)}\n${stallSummary(logged)}`
     )
   } finally {
-    killWorkers(children)
+    process.off("exit", cleanUp)
+    cleanUp()
     await site?.close()
-    fs.rmSync(caches, { recursive: true, force: true })
   }
 }
