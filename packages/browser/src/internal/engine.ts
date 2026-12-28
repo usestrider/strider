@@ -2316,8 +2316,9 @@ export function engine(
   ])
 
   /**
-   * Roles that also take their name from content as a descendant of the target's own content, after w3c/aria#1821,
-   * as Chromium and Firefox do. A descendant of another role, such as a nested tree item's group, contributes nothing.
+   * Roles that also give their content as a descendant of another element's content, or of a native label, legend,
+   * caption, or figcaption, after w3c/aria#1821, as Chromium and Firefox do. A descendant of another role, such as a
+   * nested tree item's group or an image, contributes none of it, apart from `countsDespiteRole`'s.
    */
   const NAME_FROM_CONTENT_DESCENDANT = new Set([
     "caption",
@@ -5249,6 +5250,17 @@ export function engine(
     return text
   }
 
+  /**
+   * Whether an element's content counts in the content around it though its role is one that gives none, as in
+   * Chromium: an `address`, a `details` with no role of its own, or an SVG group, and `role="math"` on an element
+   * other than MathML's `math`.
+   */
+  const countsDespiteRole = (element: Element, role: string | null): boolean =>
+    role === "group"
+      ? isHTML(element, "address") || isSVGElement(element) ||
+        (isHTML(element, "details") && explicitRole(element) === null)
+      : role === "math" && dom.localName(element) !== "math"
+
   const nameOfElementValue = (element: Element, context: NameContext): string => {
     // 2A: hidden, unless asked for. A traversal from a hidden reference reads hidden content, but not what the browser
     // skips. Ahead of the visited check, so a second visit still reports the element as unseen
@@ -5347,18 +5359,21 @@ export function engine(
       role !== "none" &&
       role !== "presentation" && elementsOf(dom.children(element)).some((child) => dom.localName(child) === "caption")
     // A native option is never named by what it renders
-    // An element marked as an image gives its content only through a reference, or a native label, legend, or caption
+    // Elsewhere, a descendant in another element's content, a native label, legend, caption, or figcaption included,
+    // gives its content only if its role allows it, and one marked as an image gives none
     // A ruby annotation gives its content only through a reference, or to its own name
     const fromContent = !captioned && !isHTML(element, "option") && (context.embedded === "reference" ||
-      (rubyAnnotation(element, role) ? context.embedded === "self" : context.embedded === "native" || (
+      (rubyAnnotation(element, role) ? context.embedded === "self" : (
         !markedAsImage(element) && (
           (role !== null && NAME_FROM_CONTENT.has(role)) ||
           // A summary without a role is named by its content too, before its title, as Chromium names it
           (role === null && dom.localName(element) === "summary") ||
           // An `svg` with no role of its own is a container for what it draws, though its own role is `img`, as
           // Chromium has it
-          (context.embedded === "descendant" &&
-            (role === null || NAME_FROM_CONTENT_DESCENDANT.has(role) || svgContainer(element)))
+          ((context.embedded === "descendant" || context.embedded === "native") && (
+            role === null || NAME_FROM_CONTENT_DESCENDANT.has(role) || svgContainer(element) ||
+            countsDespiteRole(element, role)
+          ))
         )
       )))
     // Through a reference, and on the element being named, every title counts

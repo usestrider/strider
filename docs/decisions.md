@@ -2653,16 +2653,21 @@ When an element is named from its content, a descendant in that content contribu
 roles always named from content, no role, and the structural roles w3c/aria#1821 lists, such as `generic`, `list`,
 `paragraph`, and `table`. An `svg` with no role of its own counts as a container, as in Chromium, though its role to a
 query is `img`, so a button labelled by text drawn in it has that name; one the page marks as an image doesn't count.
-Inside an `aria-labelledby` or `aria-describedby` target or a native label, legend, or caption, every descendant counts,
-except that a native one leaves out a ruby annotation, an `<rt>` with no role of its own, as a name from content does, as
-in Chromium.
+A native label, legend, caption, or figcaption follows the same rule, so an icon marked `role=img` adds nothing to a
+field's name, and neither rule takes a ruby annotation, an `<rt>` with no role of its own. An `address`, a `details`
+with no role of its own, an SVG group, and `role=math` on an element other than MathML's `math` count though the list
+leaves out their roles, as in Chromium. Inside an `aria-labelledby` or `aria-describedby` target, every descendant
+counts. Chromium never names a figure from its `figcaption`; Strider does, as HTML-AAM, Playwright, and Firefox do.
 A `table` with a `caption` element is the exception, as in Chromium: it gives its content only when the innermost of
 those traversals is an ARIA reference, so not through a native label inside one, unless its role is `none` or
-`presentation`. Chromium, Firefox, and Playwright compute names this way, so a nested tree item's group or a heading's
-`alert` adds nothing. Names keep U+00A0 as accname's flat string does, while name matching collapses whitespace on both
+`presentation`. Chromium, Firefox, and Playwright compute names from content this way, so a nested tree item's group or a
+heading's `alert` adds nothing. In a label, Chromium and Firefox do, though Firefox counts a group or an alert both
+there and in a button. Names keep U+00A0 as accname's flat string does, while name matching collapses whitespace on both
 sides and folds it into a space, as Playwright's role selector does. Snapshot names fold it too, as Playwright's aria
 snapshot does: a snapshot is text to read and diff, where a non-breaking space can't be seen. Rejected: recursing into
-every child, which gave names no browser reports, and exact matches that tell a non-breaking space from a space, which
+every child, which gave names no browser reports, counting every descendant of a label, legend, or caption, which the
+accessible name computation and Playwright do but neither browser does, so an icon font's ligature text became part of
+a field's name, and exact matches that tell a non-breaking space from a space, which
 would make a name typed with an ordinary space miss a `&nbsp;` the page author chose for layout. An icon drawn
 with an SVG `<use>` counts as the copy the browser draws, except where the page hides the `<use>` or the `<svg>` around
 it with `aria-hidden`. Chromium reads the copy's title even then, naming
