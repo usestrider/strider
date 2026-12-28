@@ -2908,6 +2908,9 @@ export const strayPointerGuardArm = `function(scope, seq, witness, report) {
       const target = typeof event.composedPath === "function" ? event.composedPath()[0] : event.target;
       entry.blocked = describe(target);
       send((entry.pointerdown ? "+" : "-") + entry.blocked);
+    } else if (event.type === "pointerdown") {
+      // Each further press it stops is said too, so a caller can count the presses of a gesture that were stopped
+      send("+" + entry.blocked);
     }
     event.preventDefault();
     event.stopImmediatePropagation();
