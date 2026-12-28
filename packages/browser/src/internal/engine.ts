@@ -2490,9 +2490,8 @@ export function engine(
    */
   const IMAGE_ROLES: ReadonlySet<string> = new Set(["image", "graphics-document", "graphics-symbol"])
 
-  /** Role tokens Chromium knows and `KNOWN_ROLES` doesn't have. It knows the `doc-` ones too. */
+  /** Role tokens Chromium knows, apart from the ones above and those in `KNOWN_ROLES`. It knows the `doc-` ones too. */
   const OTHER_ROLES: ReadonlySet<string> = new Set([
-    ...IMAGE_ROLES,
     "comment",
     "graphics-object",
     "sectionfooter",
@@ -2505,7 +2504,9 @@ export function engine(
     const value = dom.getAttribute(element, "role")
     if (value === null) return null
     for (const token of asciiLowercase(value).split(/[\t\n\f\r ]+/)) {
-      if (KNOWN_ROLES.has(token) || OTHER_ROLES.has(token) || token.startsWith("doc-")) return token
+      if (KNOWN_ROLES.has(token) || IMAGE_ROLES.has(token) || OTHER_ROLES.has(token) || token.startsWith("doc-")) {
+        return token
+      }
     }
     return null
   }
