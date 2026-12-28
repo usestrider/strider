@@ -1403,6 +1403,9 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         <output id="out"></output><script>go.onclick = (event) =>
           out.textContent = Math.round(event.clientX - 120) + "," + Math.round(event.clientY - 50)</script>`
 
+      const slidTo = (page: Page.Page) =>
+        page.evaluateInMainWorld(() => document.querySelector("iframe")!.getBoundingClientRect().left)
+
       it.effect("times out on a button in a frame that keeps sliding, naming the frame", () =>
         Effect.scoped(Effect.gen(function*() {
           const { origin } = yield* site
@@ -1425,6 +1428,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           yield* page.goto(fixtureUrl(origin, slidingFrame(child, "forwards")), { waitUntil: "load" })
           const frame = page.frame(page.locator("iframe"))
           yield* frame.locator("#go").click()
+          assert.strictEqual(yield* slidTo(page), 290)
           assert.strictEqual(yield* frame.locator("#out").readText, "0,0")
         })), timeout)
 
@@ -1442,6 +1446,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           const outer = page.frame(page.locator("iframe"))
           const inner = outer.frame(outer.locator("iframe"))
           yield* inner.locator("#go").click()
+          assert.strictEqual(yield* slidTo(page), 290)
           assert.strictEqual(yield* inner.locator("#out").readText, "0,0")
         })), timeout)
 
