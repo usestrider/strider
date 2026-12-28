@@ -1287,6 +1287,8 @@ const heldGuardCalls = Effect.fnUntraced(function*(options: {
   readonly unarmed?: string
   /** A document whose stray guard stopped the press; the target's then decided nothing. */
   readonly stopped?: string
+  /** Round trip for the stopped press, in milliseconds. Defaults to one. */
+  readonly stoppedMillis?: number
 }) {
   const frames = ["target", "first", "second"].map((name) => ({
     name,
@@ -1353,7 +1355,7 @@ const heldGuardCalls = Effect.fnUntraced(function*(options: {
       sent.push(name)
       if (name === options.stopped && inputs.length === 1) {
         // A round trip, so that what happens as the call is sent comes before its answer
-        return Effect.sleep("1 millis").pipe(
+        return Effect.sleep(options.stoppedMillis ?? 1).pipe(
           Effect.as({
             _tag: "Value" as const,
             value: { type: "string" as const, value: "+div#cover (in another document)" }
@@ -1548,6 +1550,34 @@ describe("guard calls on a backend whose answers are asked for in turn", () => {
         // The first frame already started navigating, so the second needn't wait for its answer.
         assert.deepStrictEqual(calls.sent, ["target", "first", "page", "second"])
         yield* calls.release("first")
+        yield* Fiber.join(clicking)
+      })).pipe(Effect.provide(calls.h.layer), Effect.provideService(BrowserClock.CurrentClock, calls.h.clock))
+    }))
+
+  it.effect("a stopped click retries when source navigation ends before the blocking frame answers", () =>
+    Effect.gen(function*() {
+      const calls = yield* heldGuardCalls({
+        answersInTurn: true,
+        kind: "disarm",
+        held: ["target"],
+        stopped: "first",
+        stoppedMillis: 4
+      })
+      yield* Effect.scoped(Effect.gen(function*() {
+        const { clicking } = yield* calls.click
+        // With concurrent removals the block is known before navigation starts. With turns it arrives after the 204.
+        yield* TestClock.adjust("6 millis")
+        yield* calls.navigate("target")
+        yield* TestClock.adjust("2 millis")
+        yield* calls.h.emit({
+          _tag: "NavigationEnded",
+          navigation: "next" as PageNavigation.Id,
+          outcome: { _tag: "NoContent", status: 204, response: Option.none() },
+          evidence: "test"
+        })
+        yield* TestClock.adjust("50 millis")
+        assert.lengthOf(calls.inputs, 2)
+        yield* calls.release("target")
         yield* Fiber.join(clicking)
       })).pipe(Effect.provide(calls.h.layer), Effect.provideService(BrowserClock.CurrentClock, calls.h.clock))
     }))
