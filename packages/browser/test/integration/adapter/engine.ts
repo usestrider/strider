@@ -6621,6 +6621,8 @@ src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">`
             const svg = (attributes: string, content = text) =>
               `<svg ${attributes}>${content}</svg>`
             const path = `<path d="M0 0h5v5z"/>`
+            const capitalized = (content: string) =>
+              `<button data-t style="text-transform: capitalize">${content}</button>`
             const rows: ReadonlyArray<readonly [html: string, name: string]> = [
               [button(svg("")), "word"],
               [`<div role="listbox"><div data-t role="option">${svg("")}</div></div>`, "word"],
@@ -6664,6 +6666,12 @@ src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">`
               [svg("data-t", `<title>tip</title>${text}`), "tip"],
               [svg(`data-t title="attr"`), "attr"],
               [svg(`data-t title="attr"`, `<title> </title>${text}`), ""],
+              // A word ends at each svg text, in an SVG link too, but not between the spans of one
+              [capitalized(svg("", "<text>one</text><text>two</text>")), "One Two"],
+              [capitalized(svg("", "<a><text>one</text><text>two</text></a>")), "One Two"],
+              [capitalized(svg("", "<text><tspan>one</tspan><tspan>two</tspan></text>")), "Onetwo"],
+              [capitalized(`<span>one<div>two</div>three${svg("")}</span>`), "One Two three Word"],
+              [capitalized(`one${svg(`title="attr"`, ` ${path} `)}two`), "One attr Two"],
               // Read through a hidden reference, where nothing has a box
               [
                 `<div id="hidden" hidden>${svg("", "<text>one</text><text>two</text>")}</div>` +
