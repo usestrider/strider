@@ -3266,17 +3266,14 @@ export function engine(
     }
   }
 
-  /** The elements a `<use>` can draw a copy of. */
-  const USE_TARGETS = new Set([
-    ...[...SVG_DRAWN].filter((name) => name !== "foreignObject"),
-    "switch",
-    "symbol",
-    "text"
-  ])
+  /** Whether an SVG element of this name is one a `<use>` can draw a copy of. */
+  const useTarget = (name: string): boolean =>
+    // Asked of each name, since a set made from another reads it as the engine loads, on a page that may have none
+    name !== "foreignObject" && (SVG_DRAWN.has(name) || name === "switch" || name === "symbol" || name === "text")
 
   /** Whether a `<use>`'s copy keeps an element that its target contains. */
   const keptInCopy = (element: Element): boolean =>
-    isSVGElement(element) && (USE_TARGETS.has(dom.localName(element)) || SVG_UNDRAWN.has(dom.localName(element)))
+    isSVGElement(element) && (useTarget(dom.localName(element)) || SVG_UNDRAWN.has(dom.localName(element)))
 
   const withoutFragment = (url: string): string => url.replace(/#.*$/s, "")
 
@@ -3311,7 +3308,7 @@ export function engine(
     if (hash < 0 || (hash > 0 && !inThisDocument(href))) return null
     const id = decodedFragment(href.slice(hash + 1))
     const target = id === "" ? null : byId(use, id)
-    if (target === null || !isSVGElement(target) || !USE_TARGETS.has(dom.localName(target))) return null
+    if (target === null || !isSVGElement(target) || !useTarget(dom.localName(target))) return null
     if (copies.includes(target)) return null
     for (let current: Element | null = use; current !== null; current = composedParent(current)) {
       if (current === target) return null
