@@ -7557,8 +7557,9 @@ export function engine(
 
   /**
    * Arms a guard on `element`, the pointer's recipient: the gesture's first trusted event must land in it, or the
-   * gesture is stopped. Also tracks whether this guard observed a trusted event (`decided`), so the host can tell an
-   * accepted gesture apart from one the guard never saw. The guard survives `document.open()`. One that saw nothing
+   * gesture is stopped. Also tracks whether this guard decided (`decided`), so the host can tell an accepted gesture
+   * apart from one the guard never saw: it decides at the first start of a press in the element, or at an event
+   * outside it, and a release or a click in the element alone decides nothing. The guard survives `document.open()`. One that saw nothing
    * doesn't fail the action: the browser's own media controls and a page's earlier listeners can hide the events. With
    * `verdict`, the guard also sends its verdict as it decides, through the function the adapter installed in this
    * world, which reaches the host while a reply into the frame is held. `report` hears the verdict at the document's
@@ -7576,12 +7577,13 @@ export function engine(
     const send = verdict === undefined ? undefined : (globalThis as any)[verdict.binding]
     const handler = (event: Event) => {
       if (!event.isTrusted || current === null) return
-      if (!current.decided) {
+      const target = event.composedPath()[0]
+      const inside = isElement(target) && flatContains(element, target)
+      // Only the start of a press shows that one landed in the element: a release can arrive where the press didn't
+      const start = event.type === "pointerdown" || event.type === "mousedown" || event.type === "touchstart"
+      if (!current.decided && (start || !inside)) {
         current.decided = true
-        const target = event.composedPath()[0]
-        if (!(isElement(target)) || !flatContains(element, target)) {
-          current.blocked = isElement(target) ? describe(target) : "nothing at that point"
-        }
+        if (!inside) current.blocked = isElement(target) ? describe(target) : "nothing at that point"
         if (typeof send === "function") {
           try {
             send(JSON.stringify({ token: verdict!.token, blocked: current.blocked }))
