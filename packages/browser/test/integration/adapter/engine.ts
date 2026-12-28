@@ -6778,6 +6778,18 @@ src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">`
               [capitalized(svg("", "<text><tspan>one</tspan><tspan>two</tspan></text>")), "Onetwo"],
               [capitalized(`<span>one<div>two</div>three${svg("")}</span>`), "One Two three Word"],
               [capitalized(`one${svg(`title="attr"`, ` ${path} `)}two`), "One attr Two"],
+              // An svg element draws no generated content, whatever its computed style says, but a foreignObject does
+              [button(svg(`class="b"`, path)), ""],
+              [button(svg(`class="b" title="attr"`, path)), "attr"],
+              [button(`one${svg(`class="b"`)}two`), "one word two"],
+              [button(svg(`role="presentation" class="b"`, path)), ""],
+              [button(svg("", `<text class="b">word</text>`)), "word"],
+              [capitalized(svg("", `<text class="b">word</text>`)), "Word"],
+              [
+                button(svg("", `<foreignObject class="b" width="50" height="50"><span>word</span></foreignObject>`)),
+                "Bword"
+              ],
+              [svg(`data-t role="button" class="b"`), "word"],
               // Read through a hidden reference, where nothing has a box
               [
                 `<div id="hidden" hidden>${svg("", "<text>one</text><text>two</text>")}</div>` +
@@ -6787,15 +6799,27 @@ src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">`
             ]
             const { send } = yield* open(
               backend,
-              rows.map(([html]) =>
-                `<div>${html}</div>`
-              ).join("")
+              `<style>.b::before { content: "B" }</style>` +
+                rows.map(([html]) =>
+                  `<div>${html}</div>`
+                ).join("")
             )
             const names = namesOf(yield* send(marked))
             assert.deepStrictEqual(
               rows.map(([html], index) => [html, names[index]]),
               rows.map(([html, name]) => [html, name])
             )
+          }), timeout)
+
+        it.effect("a snapshot reads no generated content of an svg element", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<style>.b::before { content: "B" }</style><button><svg class="b"><path d="M0 0h5v5z"/></svg></button>`
+            )
+            const snapshot = yield* send({ op: "snapshot", steps: null, interactivity: false, depth: null })
+            assert(snapshot._tag === "Snapshot")
+            assert.notInclude(JSON.stringify(snapshot.root), `"B"`)
           }), timeout)
 
         it.effect("a snapshot keeps an svg's image and text under the button its text names", () =>
