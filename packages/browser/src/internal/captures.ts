@@ -154,6 +154,7 @@ const elementBox = (
         // What each round sampled, for the next to go on from: the page keeps none of it, so a capture that ends,
         // however it ends, leaves nothing there
         let samples: Engine.MeasureSamples | undefined
+        let frameSamples: Runtime.FrameEvidence["samples"]
         const rounds = Effect.gen(function*() {
           while (true) {
             const left = record.left()
@@ -173,7 +174,9 @@ const elementBox = (
                 ...(samples === undefined ? {} : { samples })
               },
               id,
-              at
+              at,
+              undefined,
+              { samples: frameSamples }
             ).pipe(
               Effect.mapError((failure): Runtime.SendFailure =>
                 failure._tag === "Deadline" && failure.hint === undefined && failure.error === undefined
@@ -189,7 +192,11 @@ const elementBox = (
               for (const reason of response.history) {
                 record.observe(reason)
               }
-              samples = response.samples
+              frameSamples = answer.frameSamples ?? frameSamples
+              // An iframe's answer says nothing of the element's samples, which still stand
+              if (answer.frameMoved !== true) {
+                samples = response.samples
+              }
               continue
             }
             if (response._tag !== "Ready" || response.box === undefined) {
@@ -232,6 +239,7 @@ const elementBox = (
                 scroll: false,
                 point: null,
                 identity: hop.identity,
+                ...(answer.seen === undefined ? {} : { seen: answer.seen[index]! }),
                 ...Runtime.shownAt(answer.routed.hops, index)
               },
               id,
@@ -250,9 +258,13 @@ const elementBox = (
         if (Option.isNone(response) || response.value._tag !== "Frame") {
           return Option.none()
         }
-        const matrix = response.value.matrix
+        const { matrix, moved } = response.value
         if (matrix === null) {
           unmappable = frame.value.unmappable ?? { _tag: "NotStable" }
+          break
+        }
+        if (moved !== undefined) {
+          unmappable = { _tag: "NotStable", frame: moved }
           break
         }
         corners = corners.map((corner) =>

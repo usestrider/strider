@@ -1310,7 +1310,7 @@ export const contents = (
       it.effect("waits for a sliding frame to stop before capturing an element in it", () =>
         Effect.scoped(Effect.gen(function*() {
           const { origin } = yield* site
-          const page = yield* newPage
+          const page = yield* SharedContext.newPage
           const child = fixtureUrl(origin, `<p id="target" style="width:100px;height:40px;background:teal">still</p>`)
           yield* page.goto(
             fixtureUrl(
@@ -3237,7 +3237,9 @@ register(function (self, n) {
             )
             const several = reasonOf(
               yield* Effect.exit(
-                page.locator("p").evaluateHandle((element) => element)
+                page.locator("p").evaluateHandle((element) =>
+                  element
+                )
               )
             ) as unknown as Locator.LocatorError
             assert.strictEqual(several.reason._tag, "StrictViolation")
@@ -3289,7 +3291,8 @@ register(function (self, n) {
               return
             }
             assert.strictEqual(
-              yield* page.locator("#x").evaluate((element, suffix: string) => element.textContent + suffix, "!"),
+              yield* page.locator("#x").evaluate((element, suffix: string) =>
+                element.textContent + suffix, "!"),
               "hello!"
             )
             assert.strictEqual(
@@ -3376,7 +3379,9 @@ register(function (self, n) {
                     (window as { flag?: boolean }).flag = true, 300)
                   return false
                 })
-                : page.evaluateInMainWorld(() => (window as { flag?: boolean }).flag === true)
+                : page.evaluateInMainWorld(() =>
+                  (window as { flag?: boolean }).flag === true
+                )
             )
             yield* Expect.that(flag, Condition.make("set", (set: boolean) => set)).pipe(
               Expect.withChecks(Expect.Checks.animationFrame(page)),
@@ -3449,8 +3454,7 @@ register(function (self, n) {
             // The watches it armed can't be released behind the dialog, and the expectation doesn't wait for them
             yield* Expect.that(
               ready,
-              Condition.make("ready", (value: boolean) =>
-                value)
+              Condition.make("ready", (value: boolean) => value)
             ).pipe(
               Expect.withChecks(Expect.Checks.mutation(page)),
               Deadline.within("1 second"),

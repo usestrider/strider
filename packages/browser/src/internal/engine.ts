@@ -166,7 +166,8 @@ export const NotReady = Schema.Union([
    * on the way to it may have been.
    */
   Schema.TaggedStruct("OutsideViewport", { unscrolled: Schema.optional(Schema.Boolean) }),
-  Schema.TaggedStruct("NotStable", {}),
+  // `frame` names the iframe that moved, on the way to the element's document; without it, the element did
+  Schema.TaggedStruct("NotStable", { frame: Schema.optionalKey(Schema.String) }),
   Schema.TaggedStruct("NoRenderingOpportunity", {}),
   Schema.TaggedStruct("Covered", { by: Schema.String }),
   /** The hit test skips `element`, the target or an iframe holding it, because its `pointer-events` is `none`. */
@@ -241,7 +242,8 @@ export type Action =
   | { readonly _tag: "Checked" }
   | { readonly _tag: "FileInput" }
   /** Answer the element's box in its viewport, and the document's scroll offset, from the round that passed. */
-  | { readonly _tag: "Measure" }
+  // `frame` says the element measured is an iframe on the way to another's document
+  | { readonly _tag: "Measure"; readonly frame?: true }
   | { readonly _tag: "None" }
 
 /** Whether the action can change the element in its applying round, before native input dispatch. */
@@ -639,6 +641,8 @@ export type Request =
    */
   | {
     readonly op: "frame"
+    /** The iframe's box as its samples saw it hold still: the answer says whether it is still there. */
+    readonly seen?: { readonly x: number; readonly y: number; readonly width: number; readonly height: number }
     /** Milliseconds available for native clipping observation; 1000 when omitted, as for reads that never scroll. */
     readonly cap?: number
     readonly steps: ReadonlyArray<Step>
@@ -992,6 +996,8 @@ export const Response = Schema.Union([
     scroll: Point,
     /** Given an identity, whether the iframe found has it: the same iframe, holding the same frame. */
     held: Schema.optionalKey(Schema.Boolean),
+    /** Given `seen`, the iframe's description, when its box is no longer the one seen. */
+    moved: Schema.optionalKey(Schema.String),
     /** How the iframe shows the document it holds, in this document alone. */
     shown: Schema.optionalKey(Schema.Literals(["visible", "rendered", "hidden", "boxless"])),
     /** Given `inert`, why this document makes the iframe inert, when it does. */
@@ -8013,7 +8019,11 @@ export function engine(
         state.box = rect
         const unchanged = evidence !== null && evidence.element === element && evidence.frames === checks.stable &&
           sameRect(evidence.rect, rect)
-        if (!unchanged && state.still < checks.stable + 1) reason = { _tag: "NotStable" }
+        if (!unchanged && state.still < checks.stable + 1) {
+          reason = action._tag === "Measure" && action.frame === true
+            ? { _tag: "NotStable", frame: describe(element) }
+            : { _tag: "NotStable" }
+        }
       }
       const points = reason === null && element !== undefined && (action._tag === "Point" || checks.receivesPointer)
         ? actionPoints(element, position, request.clip, checks.receivesPointer)
@@ -10210,6 +10220,7 @@ export function engine(
       scroll: { x: scrollX, y: scrollY },
       shown: ownShown,
       ...(inertness === null ? {} : { inert: inertness }),
+      ...(request.seen === undefined || sameRect(request.seen, rect) ? {} : { moved: describe(iframe) }),
       ...(request.identity === undefined ? {} : { held: frameIdentity(iframe) === request.identity })
     }
     if (plane === undefined ? !translatedOnly(iframe, rect) : !onPlane(plane, rect)) {
