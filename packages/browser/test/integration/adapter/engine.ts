@@ -6928,6 +6928,38 @@ src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">`
             assert.deepStrictEqual(namesOf(yield* send(marked)), ["Chart", "Home"])
           }), timeout)
 
+        it.effect("an SVG a with href or xlink:href is a link, named by its content", () =>
+          Effect.gen(function*() {
+            const svgLink = (attributes: string) =>
+              `<svg><a data-t ${attributes}><text>word</text></a></svg>`
+            const { send } = yield* open(
+              backend,
+              [
+                svgLink(`xlink:href="#"`),
+                svgLink(`xlink:href=""`),
+                svgLink(`href="#"`),
+                svgLink(`href="#" xlink:href="#"`),
+                svgLink(""),
+                `<a data-t xlink:href="#">word</a>`,
+                // A link takes focus outside an editor, which cancels a presentation role on it
+                svgLink(`xlink:href="#" role="none"`),
+                `<div contenteditable>${svgLink(`xlink:href="#" role="none"`)}</div>`
+              ].join("")
+            )
+            const response = yield* send(marked)
+            assert(response._tag === "Roles", JSON.stringify(response))
+            assert.deepStrictEqual(response.roles, [
+              { role: "link", name: "word" },
+              { role: "link", name: "word" },
+              { role: "link", name: "word" },
+              { role: "link", name: "word" },
+              { role: "generic", name: "" },
+              { role: "generic", name: "" },
+              { role: "link", name: "word" },
+              { role: "none", name: "" }
+            ])
+          }), timeout)
+
         it.effect("text drawn in an svg names the element around it, unless the svg is marked as an image", () =>
           Effect.gen(function*() {
             const text = "<text>word</text>"
@@ -6974,6 +7006,27 @@ src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">`
               [button(svg("", `<text>word<tspan title="attr"></tspan>more</text>`)), "wordmore"],
               [button(`one${svg("", `<text><a title="attr"></a></text>`)}two`), "one two"],
               [button(`one${svg("", `<text><a href="#" title="attr"></a></text>`)}two`), "one attr two"],
+              [button(`one${svg("", `<a xlink:href="#" role="none" title="attr"></a>`)}two`), "one attr two"],
+              // A link in a text counts inside an editor too, where it takes no focus
+              [
+                `<div contenteditable>${
+                  button(`one${svg("", `<text><a href="#" title="attr"></a></text>`)}two`)
+                }</div>`,
+                "one attr two"
+              ],
+              [
+                `<div contenteditable>${
+                  button(`one${svg("", `<text><a xlink:href="#" title="attr"></a></text>`)}two`)
+                }</div>`,
+                "one attr two"
+              ],
+              // Inside an editor a link takes no focus, so a role that can't be named leaves its title out
+              [
+                `<div contenteditable>${
+                  button(`one${svg("", `<text><a xlink:href="#" role="strong" title="attr"></a></text>`)}two`)
+                }</div>`,
+                "one two"
+              ],
               [button(`one${svg("", `<text role="img" title="attr"></text>`)}two`), "one attr two"],
               [button(`one${svg("", `<text tabindex="0" title="attr"></text>`)}two`), "one attr two"],
               [button(`one${svg("", `<defs title="attr"></defs>`)}two`), "one two"],

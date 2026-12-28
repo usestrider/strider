@@ -109,7 +109,8 @@ export const record = (
         if (method === undefined) return
         const becomes = ProtocolClient.match(wire.errors, incoming.error)?.becomes ??
           { _tag: "Rejected", reason: "Unrecognized" }
-        return keep({ kind: "error", method, error: incoming.error, becomes })
+        const { code, message } = incoming.error
+        return keep({ kind: "error", method, error: { code, message }, becomes })
       }
     }
   }
