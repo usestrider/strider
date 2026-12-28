@@ -3263,7 +3263,7 @@ export function engine(
     let read: ((keyword: string) => string) | undefined
     return (keyword) => {
       if (read === undefined) {
-        if (!laidOut(element)) read = () => ""
+        if (!rendersPseudos(element)) read = () => ""
         else {
           const parent = flatParent(element)
           // The parent in the DOM, not the slot a `q` is assigned to
@@ -3431,12 +3431,25 @@ export function engine(
     !style.perspectiveOrigin.includes("%") && !style.transformOrigin.includes("%")
 
   /**
+   * Whether an element's `::before` and `::after` render, as far as its boxes tell: it has a box, or it's inside a
+   * `<select>` that has one, where the element needn't have its own, and nothing below the select is `display: none`.
+   */
+  const rendersPseudos = (element: Element): boolean => {
+    const select = selectOf(element)
+    if (select === null) return laidOut(element)
+    for (let current: Element | null = element; current !== null && current !== select; current = flatParent(current)) {
+      if (getComputedStyle(current).display === "none") return false
+    }
+    return laidOut(select)
+  }
+
+  /**
    * The CSS content an element or one of its pseudo-elements contributes to a name or to snapshot text, or
    * `undefined` for none (`parseCssContent`). A pseudo-element with content gives a string, empty where all of it is
    * a counter or an image. A `display: none` or `visibility: hidden` pseudo-element contributes nothing, nor does one
    * of an element with no box, as in a `display: none` subtree, which has none although `getComputedStyle` gives its
-   * `content`. A rendered `display: contents` element has no box of its own and keeps its generated text (`laidOut`).
-   * One that isn't inline is separated by spaces.
+   * `content`. A rendered `display: contents` element has no box of its own and keeps its generated text, as does
+   * what a `<select>` holds (`rendersPseudos`). One that isn't inline is separated by spaces.
    */
   const cssContent = (
     element: Element,
@@ -3448,7 +3461,7 @@ export function engine(
     const value = style.content
     if (value === "" || value === "none" || value === "normal") return undefined
     if (style.display === "none" || style.visibility === "hidden") return undefined
-    if (pseudo !== undefined && !laidOut(element)) return undefined
+    if (pseudo !== undefined && !rendersPseudos(element)) return undefined
     const content = parseCssContent(element, value, pseudo, undefined, style)
     if (content === undefined || pseudo === undefined) return content
     if (!hidden && object !== undefined && !rendersObjectFallback(object) && !readsObjectPseudo(object, style)) {
