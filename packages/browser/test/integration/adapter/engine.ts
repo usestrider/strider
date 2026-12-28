@@ -5190,6 +5190,69 @@ i::before {
             assert.strictEqual(count(yield* send({ op: "count", steps: [role("button", text("a b", true))] })), 1)
           }), timeout)
 
+        it.effect("leaves a ruby annotation and its parentheses out of names from content", () =>
+          Effect.gen(function*() {
+            const ruby = "<ruby>kanji<rt>kana</rt></ruby>"
+            // Text around a ruby, to show which spaces reach the name
+            const between = (content: string) =>
+              `one<ruby>${content}</ruby>two`
+            const annotated = (attribute: string) =>
+              between(`kanji<rt ${attribute}>kana</rt>`)
+            const buttons: ReadonlyArray<readonly [content: string, name: string]> = [
+              [ruby, "kanji"],
+              ["<ruby>kanji<rp>(</rp><rt>kana</rt><rp>)</rp></ruby>", "kanji"],
+              [
+                `<ruby>kanji<rp style="display:inline">(</rp><rt>kana</rt><rp style="display:inline">)</rp></ruby>`,
+                "kanji"
+              ],
+              ["<ruby><rb>kan</rb><rb>ji</rb><rt>a</rt><rt>b</rt></ruby>", "kanji"],
+              ["one<span><rt>read</rt></span>two", "onetwo"],
+              [`<span style="text-transform:capitalize">one<span><rt>read</rt></span>two</span>`, "Onetwo"],
+              [between(`kanji<rt><span role="button">kana</span></rt>`), "onekanjitwo"],
+              [`one<ruby title="tip"><rt>kana</rt></ruby>two`, "one tip two"],
+              [annotated(`tabindex="0"`), "onekanjitwo"],
+              [annotated(`role="none"`), "onekanjikanatwo"],
+              [annotated(`role="button"`), "onekanji kanatwo"],
+              [annotated(`aria-label="tag"`), "onekanji tagtwo"],
+              [annotated(`title="tip"`), "onekanji tiptwo"],
+              [between(`kanji<b style="display:inline-block">kana</b>`), "onekanji kanatwo"],
+              [between(`<b style="display:block">kana</b>kanji`), "onekana kanjitwo"]
+            ]
+            const elsewhere: ReadonlyArray<readonly [html: string, name: string]> = [
+              [`<label for="field">${ruby} x</label><input data-t id="field">`, "kanji x"],
+              [`<fieldset data-t><legend>${ruby} x</legend></fieldset>`, "kanji x"],
+              [`<table data-t><caption>${ruby} x</caption><tr><td>1</td></tr></table>`, "kanji x"],
+              // Through a reference, an annotation counts
+              [`<span id="shown">${ruby} x</span><button data-t aria-labelledby="shown"></button>`, "kanjikana x"],
+              [
+                `<span id="unshown" hidden>${ruby} x</span><button data-t aria-labelledby="unshown"></button>`,
+                "kanji kana x"
+              ],
+              [
+                `<ruby>kanji<rt id="reading">kana</rt></ruby><button data-t aria-labelledby="reading"></button>`,
+                "kana"
+              ],
+              ["<ruby>kanji<rt data-t>kana</rt></ruby>", "kana"]
+            ]
+            const rows = [
+              ...buttons.map(([content, name]) =>
+                [`<button data-t>${content}</button>`, name] as const
+              ),
+              ...elsewhere
+            ]
+            const { send } = yield* open(
+              backend,
+              rows.map(([html]) =>
+                `<div>${html}</div>`
+              ).join("\n")
+            )
+            const names = namesOf(yield* send(marked))
+            assert.deepStrictEqual(
+              rows.map(([html], index) => [html, names[index]]),
+              rows.map(([html, name]) => [html, name])
+            )
+          }), timeout)
+
         it.effect("names from content skip descendants whose role doesn't allow it", () =>
           Effect.gen(function*() {
             const { send } = yield* open(
