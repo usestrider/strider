@@ -375,7 +375,9 @@ export const childFrames = (name: string, backend: Layer.Layer<Browser.Browser, 
             Effect.gen(function*() {
               const { crossSite, origin } = yield* site
               const inner = "<button style='position:fixed;inset:0;width:100%;height:100%'>in</button>" +
-                "<script>onclick=()=>parent.postMessage('close','*')</script>"
+                // The click's handler stays busy, so the page closes before the first release is answered
+                "<script>onclick=()=>{parent.postMessage('close','*');const t=performance.now();" +
+                "while(performance.now()-t<500);}</script>"
               const popup = fixtureUrl(
                 origin,
                 "<script>onmessage=()=>window.close()</script>" +
