@@ -124,7 +124,8 @@ const makeHarness = Effect.fnUntraced(function*(options: {
                       draggable: false,
                       checked: null,
                       fill: null,
-                      selected: null
+                      selected: null,
+                      box: { rect: { x: 0, y: 0, width: 100, height: 100 }, scroll: { x: 0, y: 0 } }
                     })
                   }
                 } as const
@@ -2356,7 +2357,8 @@ describe("PendingNavigation", () => {
                         draggable: false,
                         checked: null,
                         fill: null,
-                        selected: null
+                        selected: null,
+                        box: { rect: { x: 0, y: 0, width: 100, height: 100 }, scroll: { x: 0, y: 0 } }
                       }
                     })
                   }
@@ -2718,7 +2720,8 @@ describe("PendingNavigation", () => {
                     draggable: false,
                     checked: null,
                     fill: null,
-                    selected: null
+                    selected: null,
+                    box: { rect: { x: 0, y: 0, width: 100, height: 100 }, scroll: { x: 0, y: 0 } }
                   }
                 }
                 : { _tag: "Disposed" }
@@ -2750,7 +2753,8 @@ describe("PendingNavigation", () => {
                 draggable: false,
                 checked: null,
                 fill: request.apply ? "guarded" : null,
-                selected: null
+                selected: null,
+                box: { rect: { x: 0, y: 0, width: 100, height: 100 }, scroll: { x: 0, y: 0 } }
               }
             }
             return undefined
@@ -2882,7 +2886,8 @@ describe("PendingNavigation", () => {
                 draggable: false,
                 checked: null,
                 fill: request.apply ? "guarded" : null,
-                selected: null
+                selected: null,
+                box: { rect: { x: 0, y: 0, width: 100, height: 100 }, scroll: { x: 0, y: 0 } }
               }
             }
             return undefined
@@ -3052,7 +3057,8 @@ describe("PendingNavigation", () => {
                   draggable: false,
                   checked: null,
                   fill: null,
-                  selected: null
+                  selected: null,
+                  box: { rect: { x: 0, y: 0, width: 100, height: 100 }, scroll: { x: 0, y: 0 } }
                 }
               }
               : { _tag: "Disposed" }
@@ -3128,7 +3134,8 @@ describe("PendingNavigation", () => {
                 draggable: true,
                 checked: null,
                 fill: null,
-                selected: null
+                selected: null,
+                box: { rect: { x: 0, y: 0, width: 100, height: 100 }, scroll: { x: 0, y: 0 } }
               }
             }
             return undefined
@@ -3221,7 +3228,8 @@ describe("PendingNavigation", () => {
               draggable: false,
               checked: null,
               fill: request.apply ? "guarded" : null,
-              selected: null
+              selected: null,
+              box: { rect: { x: 0, y: 0, width: 100, height: 100 }, scroll: { x: 0, y: 0 } }
             }
           }
           return undefined
@@ -3417,7 +3425,8 @@ describe("PendingNavigation", () => {
                 draggable: false,
                 checked: null,
                 fill: request.apply ? "guarded" : null,
-                selected: null
+                selected: null,
+                box: { rect: { x: 0, y: 0, width: 100, height: 100 }, scroll: { x: 0, y: 0 } }
               }
             }
             return undefined
@@ -3484,7 +3493,8 @@ describe("PendingNavigation", () => {
             draggable: false,
             checked: null,
             fill: request.apply ? "guarded" : null,
-            selected: null
+            selected: null,
+            box: { rect: { x: 0, y: 0, width: 100, height: 100 }, scroll: { x: 0, y: 0 } }
           }
         },
         onInput: () =>
@@ -3559,7 +3569,8 @@ describe("PendingNavigation", () => {
           draggable: false,
           checked: null,
           fill: request.apply ? "guarded" : null,
-          selected: null
+          selected: null,
+          box: { rect: { x: 0, y: 0, width: 100, height: 100 }, scroll: { x: 0, y: 0 } }
         }
       },
       onInput: () =>
@@ -3653,7 +3664,8 @@ describe("PendingNavigation", () => {
                 draggable: false,
                 checked: null,
                 fill: request.apply ? "guarded" : null,
-                selected: null
+                selected: null,
+                box: { rect: { x: 0, y: 0, width: 100, height: 100 }, scroll: { x: 0, y: 0 } }
               }
             }
             return undefined
@@ -3751,7 +3763,8 @@ describe("PendingNavigation", () => {
             draggable: false,
             checked: null,
             fill: request.apply ? "guarded" : null,
-            selected: null
+            selected: null,
+            box: { rect: { x: 0, y: 0, width: 100, height: 100 }, scroll: { x: 0, y: 0 } }
           }
         }
         return undefined
@@ -3875,7 +3888,8 @@ describe("PendingNavigation", () => {
             draggable: false,
             checked: null,
             fill: request.apply ? "guarded" : null,
-            selected: null
+            selected: null,
+            box: { rect: { x: 0, y: 0, width: 100, height: 100 }, scroll: { x: 0, y: 0 } }
           }
         }
         return undefined
@@ -4014,7 +4028,8 @@ describe("PendingNavigation", () => {
                 draggable: false,
                 checked: null,
                 fill: request.apply ? "guarded" : null,
-                selected: null
+                selected: null,
+                box: { rect: { x: 0, y: 0, width: 100, height: 100 }, scroll: { x: 0, y: 0 } }
               }
             }
             return undefined
@@ -4166,7 +4181,8 @@ describe("PendingNavigation", () => {
                 draggable: false,
                 checked: null,
                 fill: request.apply ? "guarded" : null,
-                selected: null
+                selected: null,
+                box: { rect: { x: 0, y: 0, width: 100, height: 100 }, scroll: { x: 0, y: 0 } }
               }
             }
             return undefined
