@@ -3551,8 +3551,8 @@ export function engine(
    * treats an element's: `none` when it generates no box (no `content`, or `display: none`), `outOfFlow` when
    * absolutely or fixed positioned, `float` when floated, `inline` for an inline box (`laysOutInline`, or
    * `display: contents`, which makes no box for `position` or `float` to apply to), `inlineLevel` for another
-   * inline-level box, such as an `inline-block`, and `block` for a block-level one, which ends a walk back only where
-   * its host's box isn't an inline one. The host's name plays no part, so a button's `::before` is not a replaced
+   * inline-level box, such as an `inline-block`, and `block` for a block-level one, which ends a walk back only where the
+   * nearest box around it, its host's or else an ancestor's, isn't an inline one. The host's name plays no part, so a button's `::before` is not a replaced
    * element.
    */
   type GeneratedKind = "none" | "outOfFlow" | "float" | "inline" | "inlineLevel" | "block"
@@ -3570,8 +3570,9 @@ export function engine(
    * One step of a walk back through a pseudo-element's box, as `stepBack` takes one through an element of the same
    * kind: an inline box gives the last code unit of its string, or nothing when empty, and is inline content; a
    * positioned box gives its last code unit, or nothing, and the walk goes on past it; a block-level box is a word
-   * break when inline content follows it in the walk and its host's box isn't an inline one, and otherwise, like a
-   * float or another inline-level box, gives its last code unit, or a space when empty.
+   * break when inline content follows it in the walk and the nearest box around it, its host's or else an
+   * ancestor's, isn't an inline one, and otherwise, like a float or another inline-level box, gives its last code
+   * unit, or a space when empty.
    */
   const stepBackGenerated = (
     element: Element,
@@ -3612,20 +3613,33 @@ export function engine(
     return readThrough(boxKind(element, style)) ? undefined : " "
   }
 
+  /** The `display` of a flex, grid, or table box, which draws no text of only white space, even preserved. */
+  const WHITE_SPACE_DROPPING_DISPLAY = /flex|grid|^(inline-)?table$|^table-(row|column|header|footer)/
+
   /** Text of only collapsible white space, which renders only where `whiteSpaceRenders` says. */
   const blank = (value: string): boolean => /^[ \t\n\r\f]*$/.test(value)
 
   /**
    * Whether a text node of only collapsible white space renders, as Chromium decides whether such a node gets a
-   * layout box: by what comes before it in its parent, not what follows it. It renders after inline content, such as
-   * text that doesn't end in white space, an inline box, even an empty one, an inline-level box other than a line
-   * break, or inline generated content, and, with nothing before it, first in an inline box. It renders nothing after
-   * text ending in white space, white space alone included, since either it renders and this node follows it, or it
-   * doesn't for the reason this node doesn't, after a block-level box or generated content, or a line break, or first
-   * in a block container. Comments, empty text, boxes and generated content out of flow or floated, and elements not
-   * displayed are passed over, and a `display: contents` box's children and generated content stand in its place.
+   * layout box. Where its `white-space` preserves newlines (`pre`, `pre-wrap`, `pre-line`, or `break-spaces`), it
+   * renders unless the box it's in, looking past `display: contents`, is a flex, grid, or table box (a table, row
+   * group, row, or column, not a cell or caption). Otherwise it depends on what comes before it in its parent, not
+   * what follows it. It renders after inline content, such as text that doesn't end in white space, an inline box,
+   * even an empty one, an inline-level box other than a line break, or inline generated content, and, with nothing
+   * before it, first in an inline box. It renders nothing after text ending in white space, white space alone
+   * included, since either it renders and this node follows it, or it doesn't for the reason this node doesn't, after
+   * a block-level box or generated content, or a line break, or first in a block container. Comments, empty text,
+   * boxes and generated content out of flow or floated, and elements not displayed are passed over, and a
+   * `display: contents` box's children and generated content stand in its place.
    */
   const whiteSpaceRenders = (node: Text): boolean => {
+    const own = nodeParent(node)
+    if (own !== null && preservesNewlines(getComputedStyle(own))) {
+      for (let box: Element | null = own; box !== null; box = nodeParent(box)) {
+        const display = getComputedStyle(box).display
+        if (display !== "contents") return !WHITE_SPACE_DROPPING_DISPLAY.test(display)
+      }
+    }
     for (let current: Node = node;;) {
       for (let sibling = previousFlatSibling(current); sibling !== null; sibling = previousFlatSibling(sibling)) {
         const found = inlineBefore(sibling)
@@ -3692,10 +3706,12 @@ export function engine(
    * `undefined` when it renders nothing and the walk goes on before it. `inline` says whether inline content
    * follows the node, which makes a block-level box in a block container a word break, since that content sits in a
    * block of its own; a block-level box in an inline one is read into all the same. An inline box is inline content
-   * even when empty, and nodes that render nothing, such as comments, leave `inline` as it was. White space alone is a word break when it renders, which depends on what precedes it, not on what
-   * follows (`whiteSpaceRenders`). An inline box's content is on the same line as what follows it, so the walk goes
-   * on into it; every other box's content is read by a walk of its own, which starts with no inline content after
-   * it, so a block at the end of an inline-block's, a float's, or a positioned box's content is read into.
+   * even when empty, and nodes that render nothing, such as comments, leave `inline` as it was. White space alone is
+   * a word break when it renders, which its `white-space` decides where it preserves newlines, and otherwise what
+   * precedes it, not what follows (`whiteSpaceRenders`). An inline box's content is on the same line as what follows
+   * it, so the walk goes on into it; every other box's content is read by a walk of its own, which starts with no
+   * inline content after it, so a block at the end of an inline-block's, a float's, or a positioned box's content is
+   * read into.
    */
   const stepBack = (node: Node, walk: { inline: boolean }): string | undefined => {
     if (isText(node)) {
