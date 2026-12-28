@@ -5042,6 +5042,8 @@ i::before {
 #block-counter::after { content: counter(n); display: block }
 #counter-word::before { content: counter(n) "word"; display: inline-block }
 #counter-first::before { content: counter(n) "word" }
+#punctuation-counter::before { content: "(" counter(n) "word" }
+#punctuation-counter::first-letter { text-transform: uppercase }
 #counter-between-words::before { content: "ab " counter(n) "cd" }
 #after-close::before { content: open-quote "ab" close-quote "cd" }
 #alt-counter::before { content: "x" / "step " counter(n) " " }
@@ -5088,6 +5090,8 @@ i::before {
 <button data-t style="counter-reset:n 2;text-transform:capitalize"><span id="counter-first"></span><span>three</span></button>
 <button data-t style="counter-reset:n 2;text-transform:capitalize"><span id="counter-between-words"></span>x</button>
 <button data-t style="text-transform:capitalize"><span id="after-close"></span>x</button>
+<button data-t id="punctuation-counter" style="counter-reset:n 2;text-transform:lowercase">three</button>
+<button data-t><span lang="de"><template shadowrootmode="open"><slot lang="fr"></slot></template><span><template shadowrootmode="open"><slot lang="en"></slot></template><q>hi</q></span></span></button>
 <button data-t><span><template shadowrootmode="open"><i lang="fr"><slot></slot></i></template><q>hi</q></span></button>`
             )
             assert.deepStrictEqual(namesOf(yield* send(marked)), [
@@ -5132,6 +5136,8 @@ i::before {
               "wordthree",
               "Ab cdx",
               "“Ab”cdx",
+              "(wordthree",
+              "„hi“",
               "“hi”"
             ])
           }), timeout)
