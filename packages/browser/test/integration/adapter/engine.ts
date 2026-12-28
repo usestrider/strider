@@ -7366,6 +7366,18 @@ src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">`
             assert.deepStrictEqual(namesOf(yield* send(marked)), ["", ""])
           }), timeout)
 
+        it.effect("a copied listbox ignores a large owned subtree outside the copy", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<div hidden id="outside"></div>
+              <script>document.getElementById("outside").innerHTML = "<i></i>".repeat(140000)</script>
+              <svg style="display:none"><symbol id="s"><g role="listbox" aria-owns="outside"/></symbol></svg>
+              <button data-t>Save<svg><use href="#s"/></svg></button>`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["Save"])
+          }), timeout)
+
         it.effect("a copied group owning a desc gains no text from it", () =>
           Effect.gen(function*() {
             const { send } = yield* open(
