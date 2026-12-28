@@ -3010,14 +3010,15 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
             return { _tag: "Direct" as const, targetDoc }
           }
           const state = this.owner.page.state.getUnsafe()
-          // Where the removals take turns, one may not have been sent when a navigation or a dialog begins, so those
-          // cut the wait for its answer short only 40 ms after it was. One under way as the removals start does at once.
+          // Where the removals take turns, another document's may not have been sent when a navigation or a dialog begins,
+          // so those cut the wait for its answer short only 40 ms after it was. One under way as the removals start does
+          // at once. The target's goes first, so it waits for no turn.
           const graced = this.owner.runtime.model.adapter.answersInTurn === true &&
             !(state.status._tag === "Open" && Option.isSome(state.status.undecided))
           const underWay = (frame: Target.NavigableId) =>
             Runtime.pendingNavigation(state, this.owner.page.id, frame) !== undefined
           const inTurn = yield* takingTurns(this.owner.runtime, this.owner.page)
-          /** `inTurn`, saying until when an answer to the call is waited for once it is sent. */
+          /** `inTurn`, saying until when an answer to another document's call is waited for once it is sent. */
           const timed = (until: Deferred.Deferred<MonotonicInstant.MonotonicInstant>): InTurn => (frame, call) =>
             inTurn(
               frame,
@@ -3028,8 +3029,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                 )
                 : call
             )
-          const targetUntil = Deferred.makeUnsafe<MonotonicInstant.MonotonicInstant>()
-          const targetRemoval = yield* timed(targetUntil)(sourceFrame, this.disarm(targetDoc, guard, id)).pipe(
+          const targetRemoval = yield* inTurn(sourceFrame, this.disarm(targetDoc, guard, id)).pipe(
             Operation.detached,
             Effect.forkIn(this.owner.runtime.model.scope, { startImmediately: true })
           )
@@ -3046,8 +3046,6 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           return {
             _tag: "Concurrent" as const,
             targetRemoval,
-            targetUntil,
-            sourceUnderWay: underWay(sourceFrame),
             strayRemovals,
             graced
           }
@@ -3084,7 +3082,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         return Option.fromNullishOr(target.blocked)
       }
       const { graced } = started
-      /** Completes when the wait for a removal's answer is over, once `cut` has: see `graced`. */
+      /** Completes when the wait for another document's answer is over, once `cut` has: see `graced`. */
       const cutShort = (cut: Effect.Effect<unknown>, until: Deferred.Deferred<MonotonicInstant.MonotonicInstant>) =>
         graced
           ? cut.pipe(
@@ -3157,13 +3155,12 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           target = polled.value.blocked !== null || polled.value.decided
             ? polled.value
             : (yield* settledDecided()) ?? polled.value
-        } else if (!unwaited(sourceFrame, started.sourceUnderWay)) {
+        } else if (
+          Runtime.pendingNavigation(this.owner.page.state.getUnsafe(), this.owner.page.id, sourceFrame) === undefined
+        ) {
           const settled = yield* Effect.raceFirst(
             Effect.map(Fiber.join(targetFiber), (verdict) => ({ _tag: "Target" as const, verdict })),
-            Effect.as(
-              cutShort(Runtime.navigationPending(this.owner.page, sourceFrame), started.targetUntil),
-              { _tag: "Navigating" as const }
-            )
+            Effect.as(Runtime.navigationPending(this.owner.page, sourceFrame), { _tag: "Navigating" as const })
           )
           if (settled._tag === "Target") {
             target = settled.verdict.blocked !== null || settled.verdict.decided

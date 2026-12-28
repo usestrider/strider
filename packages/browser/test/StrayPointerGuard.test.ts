@@ -785,8 +785,6 @@ describe.each([false, true])("multi-document pointer guard, answersInTurn: %s", 
           initiatedAs: "crossDocument",
           sameDocument: false
         })
-        // Where answers are asked for in turn, a removal under way as its frame starts navigating has 40 ms to answer
-        yield* TestClock.adjust("40 millis")
         // Because disarmSent stopped waiting on targetDoc1's held disarm, clickFiber released page.input and is now
         // waiting for targetFrame's navigation — so an unrelated main-frame click succeeds immediately.
         yield* page.locator("#main").click().pipe(Deadline.within("1 second"))

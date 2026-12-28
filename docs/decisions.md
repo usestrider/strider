@@ -3382,11 +3382,11 @@ between them, so an interruption still takes every guard off.
 
 A document that is navigating may answer only until the navigation commits, so a call whose frame, or a frame above it,
 has or starts a navigation doesn't wait for its turn, and an undecided dialog that opens sends every call still waiting.
-The wait for a removal's answer after the input follows from that: a navigation or a dialog that begins once the
-removals have started can find one not yet sent, or only just sent, so it ends the wait 40 ms after the removal was sent
-rather than at once, and a press another document stopped, or one a frame saw land, is still heard of. One already under
-way when the removals start ends it at once, as elsewhere. Rejected: taking turns
-on every backend, which costs Chromium and WebKit a round trip for each document; and not waiting for the other
+The wait for another document's answer after the input follows from that: a navigation or a dialog that begins once the
+removals have started can find its removal not yet sent, or only just sent, so it ends the wait 40 ms after that removal
+was sent rather than at once, and a press another document stopped, or one a frame saw land, is still heard of. One
+already under way when the removals start ends it at once, as elsewhere. The target's removal goes first and waits for
+no turn, so its wait ends as on any other backend. Rejected: taking turns on every backend, which costs Chromium and WebKit a round trip for each document; and not waiting for the other
 documents' answers, which changes what the guards decide.
 
 The documents the target shows are not other documents. Where the point a gesture starts at is over an `iframe`,
