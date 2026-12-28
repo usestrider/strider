@@ -4323,6 +4323,38 @@ caption, td { content-visibility: hidden }
             )
           }), timeout)
 
+        it.effect("reads what a table holds, which content-visibility doesn't skip", () =>
+          Effect.gen(function*() {
+            // A table takes no size containment, so content-visibility doesn't apply to it, unless it's displayed as
+            // something else
+            const { send } = yield* open(
+              backend,
+              `<style>.skip { content-visibility: hidden }</style>
+<div role="button" data-t><table class="skip"><tr><td>inner</td></tr></table></div>
+<div role="button" data-t><span class="skip" style="display:inline-table">inner</span></div>
+<div role="button" data-t><div class="skip" style="display:table">inner</div></div>
+<div role="button" data-t><table class="skip" style="display:block"><tr><td>inner</td></tr></table></div>
+<main><table class="skip"><tr><td>cell</td></tr></table></main>`
+            )
+            const snapshot = yield* send({
+              op: "snapshot",
+              steps: [{ _tag: "Css", selector: "main" }],
+              interactivity: false,
+              depth: null
+            })
+            assert(snapshot._tag === "Snapshot")
+            const entries = (node: typeof snapshot.root): Array<readonly [string, string]> => {
+              const children = node.children.flatMap(entries)
+              if (node.role._tag !== "Aria" || !["table", "cell", "text"].includes(node.role.role)) return children
+              return [[node.role.role, node.name._tag === "None" ? "" : node.name.value], ...children]
+            }
+            const names = namesOf(yield* send(marked))
+            assert.deepStrictEqual({ names, snapshot: entries(snapshot.root) }, {
+              names: ["inner", "inner", "inner", ""],
+              snapshot: [["table", ""], ["cell", "cell"]]
+            })
+          }), timeout)
+
         it.effect("reads skipped content by whether the box is atomic, not by its computed display alone", () =>
           Effect.gen(function*() {
             // A button is an atomic inline box even when its computed display stays inline, so its contents are
