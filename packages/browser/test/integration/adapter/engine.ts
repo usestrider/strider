@@ -3338,6 +3338,34 @@ export const engine = (backend: Backend) =>
             assert.isUndefined(response.moved)
           }), timeout)
 
+        it.effect("an expired iframe watch releases its pending frame callback", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(
+              backend,
+              "<iframe></iframe>",
+              `() => {
+                globalThis.pending = new Map()
+                globalThis.requestAnimationFrame = callback => { pending.set(1, callback); return 1 }
+                globalThis.cancelAnimationFrame = id => pending.delete(id)
+                const timer = globalThis.setTimeout.bind(globalThis)
+                globalThis.setTimeout = (callback, delay) => timer(callback, delay === 10000 ? 0 : delay)
+              }`
+            )
+            const read: Extract<Engine.Request, { op: "frame" }> = {
+              op: "frame",
+              steps: [{ _tag: "Css", selector: "iframe" }],
+              scroll: false,
+              point: null
+            }
+            yield* send({ ...read, watch: { token: "expired", frames: 2 } })
+            yield* call("() => new Promise(resolve => setTimeout(resolve, 20))", [])
+            const response = yield* send({ ...read, collect: "expired", cap: 10 })
+            assert(response._tag === "Frame" && response.moved !== undefined)
+            const pending = yield* call("() => pending.size", [])
+            assert(pending._tag === "Value" && pending.value.type === "number")
+            assert.strictEqual(pending.value.value, 0)
+          }), timeout)
+
         const measure = (stable: number): Extract<Engine.Request, { op: "act" }> => ({
           op: "act",
           steps: [{ _tag: "Css", selector: "#go" }],

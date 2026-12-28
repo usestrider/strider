@@ -1457,6 +1457,120 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         timeout
       )
 
+      it.effect(
+        "a focus trial that checks the pointer waits for a sliding iframe",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { origin } = yield* site
+            const page = yield* newPage
+            const child = fixtureUrl(origin, offCentreButton)
+            yield* page.goto(fixtureUrl(origin, slidingFrame(child, "infinite alternate")), { waitUntil: "load" })
+            const button = page.frame(page.locator("iframe")).locator("#go")
+            const result = yield* button.focus({ trial: true, checks: { stable: true, receivesPointer: true } }).pipe(
+              Deadline.within("1500 millis"),
+              Effect.result
+            )
+            assert(Result.isFailure(result) && Deadline.isTimeout(result.failure))
+          })),
+        timeout
+      )
+
+      // Hold back rendering updates in the enclosing document alone, leaving timers and the button's updates running.
+      const unrenderedParent = Effect.fnUntraced(function*(replace = false) {
+        const { origin } = yield* site
+        const page = yield* newPage
+        const child = fixtureUrl(origin, offCentreButton)
+        const first = replace ? `<iframe id="first" src="${child}"></iframe>` : ""
+        yield* page.goto(
+          fixtureUrl(origin, `<style>iframe{display:block}</style>${first}<iframe src="${child}"></iframe>`),
+          { waitUntil: "load" }
+        )
+        const button = page.frame(page.locator("iframe").first).locator("#go")
+        assert(button instanceof LocatorImpl)
+        const adapter = button.owner.runtime.model.adapter
+        const descriptor = Object.getOwnPropertyDescriptor(adapter, "evaluate")!
+        const original = adapter.evaluate
+        yield* Effect.acquireRelease(
+          Effect.sync(() => {
+            Object.defineProperty(adapter, "evaluate", {
+              ...descriptor,
+              value: ((realm, call) => {
+                const run = original(realm, call)
+                if (call.functionDeclaration === Engine.install) {
+                  return Effect.andThen(
+                    original(realm, {
+                      ...call,
+                      arguments: [],
+                      functionDeclaration: `() => {
+                        if (window !== top) return
+                        const frame = globalThis.requestAnimationFrame.bind(globalThis)
+                        globalThis.requestAnimationFrame = callback => document.querySelector("#first") ? frame(callback) : 0
+                      }`
+                    }),
+                    run
+                  )
+                }
+                const arg = call.arguments[0]
+                if (
+                  replace && arg?._tag === "Value" && arg.value.type === "string" &&
+                  arg.value.value.includes("\"op\":\"frame\"") && arg.value.value.includes("\"point\":{")
+                ) {
+                  // After the first round's frame check the next iframe takes its place, at the very same coordinates.
+                  return Effect.tap(
+                    run,
+                    () => page.evaluateInMainWorld(() => document.querySelector("#first")?.remove()).pipe(Effect.orDie)
+                  )
+                }
+                return run
+              }) as typeof adapter.evaluate
+            })
+          }),
+          () => Effect.sync(() => Object.defineProperty(adapter, "evaluate", descriptor))
+        )
+        return button
+      })
+
+      it.effect(
+        "a click needs fresh rendering updates for a replacement iframe at the same coordinates",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const button = yield* unrenderedParent(true)
+            const result = yield* button.click().pipe(Deadline.within("2 seconds"), Effect.result)
+            assert(Result.isFailure(result) && Deadline.isTimeout(result.failure))
+          })),
+        timeout
+      )
+
+      it.effect(
+        "an explicit click without viewport or pointer checks still needs iframe rendering updates",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const button = yield* unrenderedParent()
+            const result = yield* button.click({
+              position: { x: 5, y: 5 },
+              checks: { inViewport: false, receivesPointer: false }
+            }).pipe(Deadline.within("1500 millis"), Effect.result)
+            assert(Result.isFailure(result) && Deadline.isTimeout(result.failure))
+            assert.include(result.failure.message, "rendered no frame")
+          })),
+        timeout
+      )
+
+      it.effect(
+        "a click with rendered off omits the no-frame hint for an iframe",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const button = yield* unrenderedParent()
+            const error = yield* button.click({ checks: { rendered: false } }).pipe(
+              Deadline.within("1500 millis"),
+              Effect.flip
+            )
+            assert(Deadline.isTimeout(error), String(error))
+            assert.notInclude(error.message, "rendered no frame")
+          })),
+        timeout
+      )
+
       it.effect("waits for a sliding frame that holds a cross-site frame", () =>
         Effect.scoped(Effect.gen(function*() {
           const { crossSite, origin } = yield* site
