@@ -7068,13 +7068,18 @@ src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">`
             const word = "<text>word</text>"
             const symbol = (id: string, content = tip, attributes = "") =>
               `<symbol id="${id}" ${attributes}>${content}</symbol>`
-            const sprite = (content: string, hiding = `style="display:none"`) => `<svg ${hiding}>${content}</svg>`
+            const sprite = (content: string, hiding = `style="display:none"`) =>
+              `<svg ${hiding}>${content}</svg>`
             const use = (id: string, attributes = "", content = "") =>
               `<use href="#${id}" ${attributes}>${content}</use>`
-            const icon = (content: string, attributes = "") => `<svg ${attributes}>${content}</svg>`
-            const button = (content: string) => `<button data-t>${content}</button>`
-            const between = (content: string) => button(`one${icon(content)}two`)
-            const shadow = (content: string) => `<span><template shadowrootmode="open">${content}</template></span>`
+            const icon = (content: string, attributes = "") =>
+              `<svg ${attributes}>${content}</svg>`
+            const button = (content: string) =>
+              `<button data-t>${content}</button>`
+            const between = (content: string) =>
+              button(`one${icon(content)}two`)
+            const shadow = (content: string) =>
+              `<span><template shadowrootmode="open">${content}</template></span>`
             const rows: ReadonlyArray<readonly [html: string, name: string]> = [
               [sprite(symbol("a")) + button(icon(use("a"))), "tip"],
               [button(icon(`<use xlink:href="#a"/>`)), "tip"],
@@ -7140,7 +7145,9 @@ src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">`
             ]
             const { send } = yield* open(
               backend,
-              rows.map(([html]) => `<div>${html}</div>`).join("") +
+              rows.map(([html]) =>
+                `<div>${html}</div>`
+              ).join("") +
                 // The document's own address, which only the page can say
                 `<script>document.getElementById("own").setAttribute("href", location.href + "#a")</script>`
             )

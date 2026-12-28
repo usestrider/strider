@@ -2661,7 +2661,11 @@ those traversals is an ARIA reference, so not through a native label inside one,
 sides and folds it into a space, as Playwright's role selector does. Snapshot names fold it too, as Playwright's aria
 snapshot does: a snapshot is text to read and diff, where a non-breaking space can't be seen. Rejected: recursing into
 every child, which gave names no browser reports, and exact matches that tell a non-breaking space from a space, which
-would make a name typed with an ordinary space miss a `&nbsp;` the page author chose for layout.
+would make a name typed with an ordinary space miss a `&nbsp;` the page author chose for layout. An icon drawn
+with an SVG `<use>` counts as the copy the browser draws, except where the page hides the `<use>` or the `<svg>` around
+it with `aria-hidden`. Chromium reads the copy's title even then, naming
+`<button><svg aria-hidden="true"><use href="#save"/></svg> Save</button>` `tip Save`; Strider names it `Save`, since
+ARIA leaves hidden content out, the page asked for that, and this is a common way to write an icon.
 
 ## Native names are the ones Chromium computes where the specifications and Playwright disagree
 

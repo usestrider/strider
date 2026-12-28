@@ -1130,6 +1130,7 @@ const constructorNames = [
   "ShadowRoot",
   "Text",
   "TypeError",
+  "URL",
   "WeakMap",
   "WeakRef",
   "XMLSerializer",
@@ -1248,6 +1249,7 @@ export function engine(
   const DOMTokenList = constructorOf("DOMTokenList")
   const Range = constructorOf("Range")
   const SVGElement = constructorOf("SVGElement")
+  const URL = constructorOf("URL")
   const Selection = constructorOf("Selection")
   const ShadowRoot = constructorOf("ShadowRoot")
   const Text = constructorOf("Text")
@@ -3240,6 +3242,10 @@ export function engine(
     /** The element the innermost reference or label traversal started from, or `null` outside one. */
     readonly referent: Element | null
     readonly includeHidden: boolean
+    /** The elements whose copies, each drawn by a `<use>`, the traversal is inside, the innermost last. */
+    readonly copies: ReadonlyArray<Element>
+    /** Inside a `<symbol>` where it's written, which draws nothing, so only its text counts. */
+    readonly undrawn: boolean
     /**
      * What a traversal reports back: whether a field's text is in the name, the last element named by its content,
      * the last named by its CSS content's alternative text, whether a block box was inside, and what of it Chromium's
@@ -3258,6 +3264,81 @@ export function engine(
       renders: boolean
       inTree: boolean
     }
+  }
+
+  /** The elements a `<use>` can draw a copy of. */
+  const USE_TARGETS = new Set([
+    ...[...SVG_DRAWN].filter((name) => name !== "foreignObject"),
+    "switch",
+    "symbol",
+    "text"
+  ])
+
+  /** Whether a `<use>`'s copy keeps an element that its target contains. */
+  const keptInCopy = (element: Element): boolean =>
+    isSVGElement(element) && (USE_TARGETS.has(dom.localName(element)) || SVG_UNDRAWN.has(dom.localName(element)))
+
+  const withoutFragment = (url: string): string => url.replace(/#.*$/s, "")
+
+  /** Whether a URL with a fragment is this document's own address. One that can't be parsed isn't. */
+  const inThisDocument = (url: string): boolean => {
+    try {
+      return withoutFragment(new URL(url, document.baseURI).href) === withoutFragment(document.URL)
+    } catch {
+      return false
+    }
+  }
+
+  /** A URL's fragment, percent-decoded, or as written where its escapes aren't UTF-8. */
+  const decodedFragment = (fragment: string): string => {
+    try {
+      return decodeURIComponent(fragment)
+    } catch {
+      return fragment
+    }
+  }
+
+  /**
+   * The element a `<use>` draws a copy of, from the same tree: the one its `href`, or else its older `xlink:href`,
+   * names. `null` for one in another document, which can't be read, for an element that isn't drawn so, and for one
+   * the `<use>` is inside, or is already a copy of, which would never end.
+   */
+  const usedElement = (use: Element, copies: ReadonlyArray<Element>): Element | null => {
+    const href = (dom.getAttribute(use, "href") ??
+      dom.getAttributeNS(use, "http://www.w3.org/1999/xlink", "href") ?? "").trim()
+    const hash = href.indexOf("#")
+    // A fragment alone names this document whatever its base
+    if (hash < 0 || (hash > 0 && !inThisDocument(href))) return null
+    const id = decodedFragment(href.slice(hash + 1))
+    const target = id === "" ? null : byId(use, id)
+    if (target === null || !isSVGElement(target) || !USE_TARGETS.has(dom.localName(target))) return null
+    if (copies.includes(target)) return null
+    for (let current: Element | null = use; current !== null; current = composedParent(current)) {
+      if (current === target) return null
+    }
+    return target
+  }
+
+  /**
+   * Whether an element is the `<symbol>` a copy is of. A `<symbol>` is drawn only in a copy, and some browsers give it
+   * `display: none` where it's written.
+   */
+  const copiedSymbol = (element: Element, copies: ReadonlyArray<Element>): boolean =>
+    element === copies[copies.length - 1] && dom.localName(element) === "symbol"
+
+  /**
+   * Whether an element is hidden in the copy a `<use>` draws of it: by its own `aria-hidden`, `display` or
+   * `visibility`, and not by what is around it where it's written, such as a hidden sprite. The traversal reaches it
+   * from the target down, and stops at what hides the rest.
+   */
+  const hiddenInCopy = (element: Element, copies: ReadonlyArray<Element>): boolean => {
+    if (ariaHidden(element)) return true
+    const style = getComputedStyle(element)
+    if (style.display === "none" && !copiedSymbol(element, copies)) return true
+    if (style.visibility === "visible") return false
+    // Inherited from what hides the sprite, unless the parent is visible
+    const parent = flatParent(element)
+    return parent === null || getComputedStyle(parent).visibility === "visible"
   }
 
   /** What separates the ids of an ID reference list: ASCII whitespace, so a non-breaking space can be part of an id. */
@@ -4715,6 +4796,37 @@ export function engine(
    * its children, or its children and the elements it owns through `aria-owns`, then its `::after`. `child` is
    * the context its children are read in.
    */
+  /** Whether the traversal leaves an element out as hidden. */
+  const skippedAsHidden = (element: Element, context: NameContext): boolean => {
+    if (context.copies.length === 0) {
+      return context.hiddenReference ? inSkippedContent(element) : hiddenFromAccessibility(element)
+    }
+    // A hidden reference reads all of a copy, as it does any content
+    return !context.hiddenReference && hiddenInCopy(element, context.copies)
+  }
+
+  /**
+   * The nodes an element's content is read from, each with the context it's read in: its rendered children, or, for a
+   * `<use>`, the element it draws a copy of.
+   */
+  const contentNodes = (
+    element: Element,
+    context: NameContext,
+    hidden: boolean
+  ): ReadonlyArray<readonly [Node, NameContext]> => {
+    if (isSVGElement(element) && dom.localName(element) === "use") {
+      const target = usedElement(element, context.copies)
+      if (target === null) return []
+      // Each copy is read afresh, so one element can be in the name once for each
+      return [[target, { ...context, visited: new Set(), copies: [...context.copies, target], undrawn: false }]]
+    }
+    return renderedChildNodes(element, hidden).flatMap((node): Array<readonly [Node, NameContext]> => {
+      if (!isElement(node)) return [[node, context]]
+      if (SKIPPED.has(dom.localName(node)) || (context.copies.length > 0 && !keptInCopy(node))) return []
+      return [[node, isSVGElement(node) && dom.localName(node) === "symbol" ? { ...context, undrawn: true } : context]]
+    })
+  }
+
   const contentOf = (element: Element, child: NameContext): string => {
     const hidden = child.includeHidden || child.hiddenReference
     const style = hidden ? undefined : getComputedStyle(element)
@@ -4743,12 +4855,12 @@ export function engine(
       if (renders) {
         if (!hidden) content += generatedObjectChildren(element, true)
         // An object's fallback is read as hidden content is, whether or not the browser shows it
-        for (const node of renderedChildNodes(element, isHTML(element, "object") ? hidden : everything)) {
-          if (isElement(node) && SKIPPED.has(dom.localName(node))) continue
+        const nodes = contentNodes(element, child, isHTML(element, "object") ? hidden : everything)
+        for (const [node, context] of nodes) {
           // A slot's fallback content can be a nested slot's, whose text renders in that slot's style
-          const name = nameOfNode(node, child, nodeParent(node) === element ? style : undefined)
+          const name = nameOfNode(node, context, nodeParent(node) === element ? style : undefined)
           if (isElement(node)) {
-            const part = childName(node, name, child)
+            const part = childName(node, name, context)
             content += part
             filled ||= span ? child.contribution.inTree && part !== "" : child.contribution.renders
           } else {
@@ -4914,7 +5026,7 @@ export function engine(
     }
     const style = getComputedStyle(element)
     const display = style.display
-    if (display === "none") return ""
+    if (display === "none" && !copiedSymbol(element, context.copies)) return ""
     context.contribution.renders = true
     // Unseen as the traversal found it, `inert` included, and hidden from view or by its own `aria-hidden`
     const unseen = context.contribution.unseen === element
@@ -4994,15 +5106,19 @@ export function engine(
   const nameOfElementValue = (element: Element, context: NameContext): string => {
     // 2A: hidden, unless asked for. A traversal from a hidden reference reads hidden content, but not what the browser
     // skips. Ahead of the visited check, so a second visit still reports the element as unseen
-    if (
-      !context.includeHidden &&
-      (context.hiddenReference ? inSkippedContent(element) : hiddenFromAccessibility(element))
-    ) {
+    if (!context.includeHidden && skippedAsHidden(element, context)) {
       context.visited.add(element)
       context.contribution.unseen = element
       return ""
     }
     if (context.visited.has(element)) return ""
+    // Nothing but a `<text>` is there to be named in a `<symbol>` where it's written
+    if (context.undrawn && isSVGElement(element) && dom.localName(element) !== "text") {
+      context.visited.add(element)
+      const content = contentOf(element, context)
+      context.contribution.contentNamed = element
+      return content
+    }
     // An editor inside another element's name, reached as a descendant or through a reference, gives the text it
     // renders, as Chromium gives it: ahead of its own aria-labelledby, aria-label and any range value, whatever its
     // role, and without the names of its children or its hidden descendants, unless it isn't rendered itself, when
@@ -5016,7 +5132,10 @@ export function engine(
     }
     // 2B: aria-labelledby, not followed twice
     if (!context.labelledBy) {
-      const parts = referencedElements(element, "aria-labelledby").map((target) =>
+      const parts = referencedElements(element, "aria-labelledby").filter((target) =>
+        // A copy's ids name what is in the copy
+        context.copies.length === 0 || dom.contains(context.copies[context.copies.length - 1]!, target)
+      ).map((target) =>
         nameOfElement(target, {
           ...context,
           labelledBy: true,
@@ -5087,7 +5206,8 @@ export function engine(
       )))
     // Through a reference, and on the element being named, every title counts
     const inside = context.embedded === "descendant" || context.embedded === "native"
-    const untitled = presentational || (inside && isSVGElement(element) && !svgTitleCounts(element))
+    const untitled = presentational || (inside && isSVGElement(element) && !svgTitleCounts(element) &&
+      element !== context.copies[context.copies.length - 1])
     const title = untitled ? "" : dom.getAttribute(element, "title") ?? ""
     if (fromContent) {
       const child: NameContext = context.embedded === "self" ? { ...context, embedded: "descendant" } : context
@@ -5213,7 +5333,9 @@ export function engine(
     // A skipped legend, caption or title is as good as none, but for an option group's legend, read as written
     const first = (selector: string) => {
       const child = elementsOf(dom.children(element)).find((child) => dom.matches(child, selector))
-      return child === undefined || !readable(child, context.includeHidden) ? undefined : child
+      return child === undefined || (context.copies.length === 0 && !readable(child, context.includeHidden))
+        ? undefined
+        : child
     }
     if (isHTML(element, "optgroup")) {
       // Returned as written: the whole name is flattened at the end, which keeps the non-breaking spaces inside it
@@ -5309,6 +5431,8 @@ export function engine(
           embedded: "self",
           referent: null,
           includeHidden,
+          copies: [],
+          undrawn: false,
           contribution
         })
       )
@@ -5327,6 +5451,8 @@ export function engine(
     embedded: "reference",
     referent: target,
     includeHidden,
+    copies: [],
+    undrawn: false,
     contribution: {
       fieldContent: false,
       contentNamed: null,
