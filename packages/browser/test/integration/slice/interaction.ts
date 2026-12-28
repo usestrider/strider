@@ -1394,6 +1394,115 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           }))
         }), timeout)
 
+      // A frame slides along the page in one second, its button reporting where in it a click landed
+      const slidingFrame = (src: string, animation: string) =>
+        `<!doctype html><style>body{margin:0}@keyframes slide{from{left:40px}to{left:290px}}</style>
+        <iframe style="position:absolute;left:40px;top:40px;width:300px;height:200px;animation:slide 1s linear ${animation}" src="${src}"></iframe>`
+      const offCentreButton = `<!doctype html><style>body{margin:0}</style>
+        <button id="go" style="position:absolute;left:100px;top:40px;width:40px;height:20px;border:0;padding:0"></button>
+        <output id="out"></output><script>go.onclick = (event) =>
+          out.textContent = Math.round(event.clientX - 120) + "," + Math.round(event.clientY - 50)</script>`
+
+      it.effect("times out on a button in a frame that keeps sliding, naming the frame", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* newPage
+          const child = fixtureUrl(origin, offCentreButton)
+          yield* page.goto(fixtureUrl(origin, slidingFrame(child, "infinite alternate")), { waitUntil: "load" })
+          const frame = page.frame(page.locator("iframe"))
+          const error = yield* frame.locator("#go").click().pipe(Deadline.within("1500 millis"), Effect.flip)
+          assert.strictEqual(yield* frame.locator("#out").readText, "")
+          assert(Deadline.isTimeout(error), String(error))
+          assert.include(error.message, "kept moving")
+          assert.include(error.message, "iframe")
+        })), timeout)
+
+      it.effect("clicks the centre of a button once its frame has slid into place", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* newPage
+          const child = fixtureUrl(origin, offCentreButton)
+          yield* page.goto(fixtureUrl(origin, slidingFrame(child, "forwards")), { waitUntil: "load" })
+          const frame = page.frame(page.locator("iframe"))
+          yield* frame.locator("#go").click()
+          assert.strictEqual(yield* frame.locator("#out").readText, "0,0")
+        })), timeout)
+
+      it.effect("waits for a sliding frame that holds a cross-site frame", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const { crossSite, origin } = yield* site
+          const page = yield* newPage
+          const middle = fixtureUrl(
+            origin,
+            `<!doctype html><style>body{margin:0}iframe{width:300px;height:200px;border:0}</style><iframe src="${
+              fixtureUrl(crossSite, offCentreButton)
+            }"></iframe>`
+          )
+          yield* page.goto(fixtureUrl(origin, slidingFrame(middle, "forwards")), { waitUntil: "load" })
+          const outer = page.frame(page.locator("iframe"))
+          const inner = outer.frame(outer.locator("iframe"))
+          yield* inner.locator("#go").click()
+          assert.strictEqual(yield* inner.locator("#out").readText, "0,0")
+        })), timeout)
+
+      it.effect("clicks in a sliding frame with stable off, sampling no frame", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* newPage
+          const child = fixtureUrl(
+            origin,
+            `<!doctype html><style>body{margin:0}</style>
+            <button id="go" style="width:300px;height:200px" onclick="out.textContent = 'clicked'"></button>
+            <output id="out" style="position:absolute;left:0;top:0"></output>`
+          )
+          yield* page.goto(fixtureUrl(origin, slidingFrame(child, "infinite alternate")), { waitUntil: "load" })
+          const frame = page.frame(page.locator("iframe"))
+          const button = frame.locator("#go")
+          assert(button instanceof LocatorImpl)
+          const adapter = button.owner.runtime.model.adapter
+          const descriptor = Object.getOwnPropertyDescriptor(adapter, "evaluate")!
+          const original = adapter.evaluate
+          let samples = 0
+          yield* Effect.acquireRelease(
+            Effect.sync(() => {
+              Object.defineProperty(adapter, "evaluate", {
+                ...descriptor,
+                value: ((realm, call) => {
+                  const arg = call.arguments[0]
+                  if (arg?._tag === "Value" && arg.value.type === "string" && arg.value.value.includes(`"Measure"`)) {
+                    samples++
+                  }
+                  return original(realm, call)
+                }) as typeof adapter.evaluate
+              })
+            }),
+            () => Effect.sync(() => Object.defineProperty(adapter, "evaluate", descriptor))
+          )
+          yield* button.click({ checks: { stable: false } }).pipe(Deadline.within("5 seconds"))
+          assert.strictEqual(yield* frame.locator("#out").readText, "clicked")
+          assert.strictEqual(samples, 0)
+        })), timeout)
+
+      it.effect("waits for a sliding frame to stop before scrolling an element in it into view", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* newPage
+          const child = fixtureUrl(
+            origin,
+            `<!doctype html><style>body{margin:0;height:2000px}</style>
+            <p id="far" style="position:absolute;top:1000px">far</p><output id="out" style="position:fixed"></output>
+            <script>onscroll = () => out.textContent = "scrolled"</script>`
+          )
+          yield* page.goto(fixtureUrl(origin, slidingFrame(child, "infinite alternate")), { waitUntil: "load" })
+          const frame = page.frame(page.locator("iframe"))
+          const result = yield* frame.locator("#far").scrollIntoView().pipe(
+            Deadline.within("1500 millis"),
+            Effect.result
+          )
+          assert(Result.isFailure(result) && Deadline.isTimeout(result.failure))
+          assert.strictEqual(yield* frame.locator("#out").readText, "")
+        })), timeout)
+
       it.effect("retries a frame-bounds NoMatch response", () =>
         Effect.gen(function*() {
           const { url } = yield* fixture(() =>

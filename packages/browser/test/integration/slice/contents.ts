@@ -1307,6 +1307,29 @@ export const contents = (
           assert.strictEqual(yield* frame.locator("b").and(frame.locator("b").first).readText, "B")
         }), timeout)
 
+      it.effect("waits for a sliding frame to stop before capturing an element in it", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* newPage
+          const child = fixtureUrl(origin, `<p id="target" style="width:100px;height:40px;background:teal">still</p>`)
+          yield* page.goto(
+            fixtureUrl(
+              origin,
+              `<!doctype html><style>body{margin:0}@keyframes slide{from{left:40px}to{left:290px}}</style>
+              <iframe style="position:absolute;left:40px;top:40px;width:300px;height:200px;animation:slide 1s linear infinite alternate" src="${child}"></iframe>`
+            ),
+            { waitUntil: "load" }
+          )
+          const target = page.frame(page.locator("iframe")).locator("#target")
+          yield* target.pipe(Expect.toBeVisible)
+          const error = yield* page.screenshot({ area: { element: target }, animations: "allow" }).pipe(
+            Deadline.within("1500 millis"),
+            Effect.flip
+          )
+          assert(Deadline.isTimeout(error), String(error))
+          assert.include(error.message, "kept moving")
+        })), timeout)
+
       it.effect("a locator names the page it was built from, at the access it was built with", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
