@@ -317,7 +317,7 @@ describe("Firefox over WebDriver BiDi", () => {
                 assert.isAtLeast(message, 0, JSON.stringify(events.map((event) => event.method)))
                 assert.strictEqual(
                   events[message]!.params.data.value,
-                  witness ? "scope 1 !" : "scope 1 +body (in another document)"
+                  witness ? "scope 1 !" : "scope 1 body (in another document)"
                 )
                 for (const method of endEvents) {
                   const end = events.findIndex((event) => event.method === method)
