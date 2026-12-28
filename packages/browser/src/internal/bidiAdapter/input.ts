@@ -12,9 +12,12 @@ import type * as Protocol from "../../protocol/Protocol.ts"
 import * as L1Target from "../../Target.ts"
 import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
+import { isPublicSuffix } from "../cookiePublicSuffix.ts"
 import * as Keys from "../keys.ts"
+import * as Matrix from "../matrix.ts"
 import * as Operation from "../operation.ts"
 import * as WorldNames from "../worldNames.ts"
+import * as Geometry from "./geometry.ts"
 import { buttons, keyValue } from "./mapping.ts"
 import {
   closingReason,
@@ -34,51 +37,99 @@ export interface PointerTarget {
   readonly y: number
   readonly width: number
   readonly height: number
+  /** For a frame that isn't simply translated, the map from the page's coordinates to the context's. */
+  readonly into?: Matrix.Matrix | undefined
   /** The context whose frame element the point was found in, for input that names no frame. */
   readonly above?: PointerTarget | undefined
 }
 
+/** A context whose viewport `matrix` maps to the page's coordinates. */
+const targetAt = (
+  navigable: NavigableEntry,
+  matrix: Matrix.Matrix,
+  above?: PointerTarget,
+  width = Infinity,
+  height = Infinity
+): PointerTarget => ({
+  navigable,
+  ...(Matrix.isTranslation(matrix)
+    ? { x: matrix[2], y: matrix[5] }
+    : { x: 0, y: 0, into: Matrix.invert(matrix) }),
+  width,
+  height,
+  ...(above === undefined ? {} : { above })
+})
+
+/** The map from a target's viewport to the page's coordinates. */
+const matrixOf = (target: PointerTarget): Matrix.Matrix =>
+  target.into === undefined ? Matrix.translation(target.x, target.y) : Matrix.invert(target.into)
+
+/**
+ * Where pointer input meant for a frame goes, named or found under its point: the outermost context of the frame's
+ * site, at the point mapped into it. Firefox takes a point sent to a frame's context as if CSS had moved no frame
+ * between it and that outermost one, and takes the outermost context's points as drawn.
+ */
+const delivered = (target: PointerTarget): PointerTarget => {
+  let at = target
+  while (at.above !== undefined && siteOfContext(at.navigable) === siteOfContext(at.above.navigable)) at = at.above
+  return at
+}
+
 /**
  * The context pointer input that names no frame goes on at a point in the page's coordinates, and its origin.
- * Firefox delivers page coordinates into a frame of the page's origin but not into one of another, so in a context
+ * Firefox delivers page coordinates into a frame of the page's site but not into a cross-site one, so in a context
  * holding a frame whose origin isn't its parent's (`crossesOrigin`) the boxes of its frame elements are read
  * (`frameBoxes`), once in an operation, and a point outside all of them stays in that context. A point inside one is
  * hit-tested in a sandbox, through open shadow roots, so an element drawn over the frame keeps the point, and where
- * it lands on a frame's element, input goes to that frame's context, from the element's content box. A context
- * holding none costs no call, a point outside its frames one call in an operation, and a point inside one more for
- * each level; a point that hits no frame element ends the search where it is.
+ * it lands on a frame's element, the search goes on in that frame's context, from the element's content box, or from
+ * its plane (`Geometry.read`) where it isn't only moved. What is found is then reached as a named frame is
+ * (`delivered`). A frame of the context's site that holds no cross-site frame needs neither: the context reaches it as
+ * it is, so the search ends before reading its plane, which Firefox can't read for every frame. A context holding none
+ * costs no call, a point outside its frames one call in an operation, and a point inside one more for each level; a
+ * point that hits no frame element ends the search where it is.
  */
 const framelessContext = Effect.fnUntraced(function*(state: State, page: NavigableEntry, x: number, y: number) {
   // The frame tree read here holds every event received before the reply the caller acted on: the protocol client
   // hands over a reply only once those are folded, a frame's commit included
-  let sent: PointerTarget = { navigable: page, x: 0, y: 0, width: Infinity, height: Infinity }
+  let sent = targetAt(page, Matrix.translation(0, 0))
   while (crossesOrigin(sent.navigable)) {
     const boxes = yield* frameBoxes(state, page, sent.navigable)
-    const within = (box: Box) =>
-      x - sent.x >= box[0] && x - sent.x <= box[2] && y - sent.y >= box[1] && y - sent.y <= box[3]
-    if (boxes !== undefined && !boxes.some(within)) return sent
+    const at = Matrix.local(sent, x, y)
+    const within = (box: Box) => at.x >= box[0] && at.x <= box[2] && at.y >= box[1] && at.y <= box[3]
+    if (boxes !== undefined && !boxes.some(within)) break
     const reply = yield* Kit.protocol(state.send(Script.callFunction({
       functionDeclaration: hitFrame,
       target: { context: sent.navigable.bidi, sandbox: WorldNames.wire(state.worlds, "__strider_utility__") },
-      arguments: [{ type: "number", value: x - sent.x }, { type: "number", value: y - sent.y }],
+      arguments: [{ type: "number", value: at.x }, { type: "number", value: at.y }],
       awaitPromise: false,
-      resultOwnership: "none"
+      resultOwnership: "none",
+      serializationOptions: { maxDomDepth: 0 }
     })))
     const value = reply.type === "success" && reply.result.type === "array" ? reply.result.value : undefined
-    const [window, ...box] = value ?? []
+    const [window, element, moved, ...box] = value ?? []
     const numbers = box.map((each) => each.type === "number" && typeof each.value === "number" ? each.value : NaN)
     const child = window?.type === "window" ? navigableOf(state, window.value.context) : undefined
-    if (child === undefined || child.page !== page || numbers.length !== 4 || numbers.some(Number.isNaN)) return sent
-    sent = {
-      navigable: child,
-      x: sent.x + numbers[0]!,
-      y: sent.y + numbers[1]!,
-      width: numbers[2]!,
-      height: numbers[3]!,
-      above: sent
+    if (child === undefined || child.page !== page || numbers.length !== 4 || numbers.some(Number.isNaN)) break
+    let matrix = Matrix.translation(numbers[0]!, numbers[1]!)
+    if (moved?.type !== "boolean" || !moved.value) {
+      // A frame of the context's site that holds no cross-site one is reached from the context, as Firefox places the
+      // point, so no plane is needed
+      if (siteOfContext(child) === siteOfContext(sent.navigable) && !crossesSite(child)) break
+      const document = sent.navigable.document
+      if (document === undefined || element?.type !== "node" || element.sharedId === undefined) break
+      const plane = yield* Geometry.read(state, { document: document.id, binding: element.sharedId }, "frame").pipe(
+        Effect.mapError((error) =>
+          error.reason._tag === "Unsupported"
+            ? Kit.unsupported("boundingBox.frameTransforms", error.reason.hint)
+            : error
+        )
+      )
+      if (plane.data.matrix === null || plane.data.quads.length === 0) break
+      matrix = plane.data.matrix
     }
+    sent = targetAt(child, Matrix.compose(matrixOf(sent), matrix), sent, numbers[2]!, numbers[3]!)
   }
-  return sent
+  return delivered(sent)
 })
 
 /** A frame element's bounds in its document's viewport: left, top, right and bottom. */
@@ -89,7 +140,7 @@ type Box = readonly [number, number, number, number]
  * context. A context whose boxes couldn't be read holds `undefined`, and its points are hit-tested. The boxes are
  * those of the operation's start: a frame that moves, grows or appears while an operation's events are sent, as
  * one its own input scrolls or a page's handler inserts, is where it was, so a point that has come into the frame
- * since goes to the context above it, which Firefox doesn't deliver into a frame of another origin.
+ * since goes to the context above it, which Firefox doesn't deliver into a cross-site frame.
  */
 const operationBoxes = new WeakMap<
   Operation.Record,
@@ -158,6 +209,47 @@ const frameBoxes = Effect.fnUntraced(function*(state: State, page: NavigableEntr
   return boxes
 })
 
+/**
+ * The site of a context's document, which is what Firefox puts in one process: a document at `about:` or `data:` is in
+ * its parent's.
+ */
+const siteOfContext = (navigable: NavigableEntry): string | undefined => {
+  const url = navigable.document?.url
+  const parsed = url === undefined || url.startsWith("about:") || url.startsWith("data:") ? null : URL.parse(url)
+  if (parsed === null) return navigable.parent === undefined ? undefined : siteOfContext(navigable.parent)
+  const origin = URL.parse(parsed.origin)
+  if (origin === null) return parsed.protocol
+  const host = origin.hostname
+  if (/^[\d.]+$/.test(host) || host.startsWith("[")) return `${origin.protocol}//${host}`
+  const labels = host.split(".")
+  let from = labels.length - 1
+  while (from > 0 && isPublicSuffix(labels.slice(from).join("."))) from--
+  return `${origin.protocol}//${labels.slice(from).join(".")}`
+}
+
+/** Where pointer input goes for a frame its caller names, with the contexts above it from the frame's path. */
+const namedTarget = (
+  state: State,
+  page: NavigableEntry,
+  frame: Adapter.InputFrame | undefined
+): PointerTarget => {
+  const onPage = targetAt(page, Matrix.translation(0, 0))
+  const target = frame === undefined ? undefined : state.navigablesById.get(frame.frame)
+  if (frame === undefined || target === undefined) return onPage
+  let at = onPage
+  for (const step of frame.path) {
+    const navigable = state.navigablesById.get(step.frame)
+    if (navigable === undefined || navigable.page !== page) continue
+    at = targetAt(navigable, step.matrix, at)
+  }
+  // A frame the path doesn't reach is entered from the page
+  return delivered(at.navigable === target ? at : targetAt(target, frame.matrix, onPage))
+}
+
+/** Whether a context holds, at any depth, a frame of another site than its parent's. */
+const crossesSite = (navigable: NavigableEntry): boolean =>
+  [...navigable.children].some((child) => siteOfContext(child) !== siteOfContext(navigable) || crossesSite(child))
+
 /** The origin of a context's document; one at `about:` has its parent's, as `about:blank` and `srcdoc` do. */
 const originOf = (navigable: NavigableEntry): string | undefined => {
   const url = navigable.document?.url
@@ -168,15 +260,18 @@ const originOf = (navigable: NavigableEntry): string | undefined => {
 }
 
 /**
- * Whether a context holds, at any depth, a frame whose origin isn't its parent's. Origin is narrower than site, so
- * this also holds for a frame of the same site and another origin, which costs a call it didn't need.
+ * Whether a context holds, at any depth, a frame whose origin isn't its parent's: where the search for the frame
+ * under a point looks further. Input goes to the outermost context of the frame's site (`delivered`), and origin is
+ * narrower than site, so this also holds for a frame of the same site and another origin, which costs a call. Only the
+ * pointer's moves between frames go by origin (`ownOrigin`). Whether a frame needs its plane read is by site
+ * (`crossesSite`), as a plane that isn't needed may be one that can't be read.
  */
 const crossesOrigin = (navigable: NavigableEntry): boolean =>
   [...navigable.children].some((child) => originOf(child) !== originOf(navigable) || crossesOrigin(child))
 
 /**
- * The window of the frame element at a point, through open shadow roots, and its content box: left, top, width and
- * height.
+ * The frame element at a point, through open shadow roots: its window, the element, whether it is only moved, and its
+ * content box: left, top, width and height.
  */
 const hitFrame = `(x, y) => {
   let element = document.elementFromPoint(x, y)
@@ -192,7 +287,15 @@ const hitFrame = `(x, y) => {
   const top = rect.top + element.clientTop + parseFloat(style.paddingTop)
   const width = element.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight)
   const height = element.clientHeight - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom)
-  return [element.contentWindow, left, top, width, height]
+  // Whether nothing scales, turns, or zooms the element, so its content box's origin alone places its frame
+  let moved = Math.abs(rect.width - element.offsetWidth) <= 1 && Math.abs(rect.height - element.offsetHeight) <= 1 &&
+    (element.currentCSSZoom ?? 1) === 1
+  for (let each = element; moved && each !== null; each = each.assignedSlot ?? each.parentElement ?? each.getRootNode().host ?? null) {
+    const css = getComputedStyle(each)
+    moved = (css.transform === "none" || css.transform.startsWith("matrix(1, 0, 0, 1, ")) && css.rotate === "none" &&
+      css.scale === "none" && css.translate.split(" ").length <= 2 && css.offsetPath === "none"
+  }
+  return [element.contentWindow, element, moved, left, top, width, height]
 }`
 
 /**
@@ -218,7 +321,10 @@ const contextsAbove = (navigable: NavigableEntry): ReadonlyArray<NavigableEntry>
   return chain
 }
 
-/** Whether a frame's document has another origin than its parent's, which Firefox delivers no page coordinates into. */
+/**
+ * Whether a frame's document has another origin than its parent's, which the pointer's moves between frames treat as
+ * a document of its own, though Firefox divides input by site.
+ */
 const ownOrigin = (navigable: NavigableEntry): boolean =>
   navigable.parent !== undefined && originOf(navigable) !== originOf(navigable.parent)
 
@@ -280,16 +386,11 @@ export const dispatchInput = Effect.fnUntraced(
         Kit.unsupported("input.mediaKeys", `WebDriver has no key for ${media.code}`)
       ))
     }
-    // Firefox doesn't deliver page coordinates into a frame of another origin, so input aimed inside a frame goes to
-    // the frame's own context, in its own coordinates
-    const target = frame === undefined ? undefined : state.navigablesById.get(frame.frame)
-    const named: PointerTarget = {
-      navigable: target ?? navigable.page,
-      x: target === undefined || frame === undefined ? 0 : frame.origin.x,
-      y: target === undefined || frame === undefined ? 0 : frame.origin.y,
-      width: Infinity,
-      height: Infinity
-    }
+    // Firefox doesn't deliver page coordinates into a cross-site frame, so pointer input aimed inside a frame goes to
+    // the outermost context of the frame's site (`delivered`), at the point mapped into it
+    const named = namedTarget(state, navigable.page, frame)
+    // Keys go to the frame itself, whichever context its pointer input goes to
+    const focused = (frame === undefined ? undefined : state.navigablesById.get(frame.frame)) ?? navigable.page
     let sent = named
     let aimed: { readonly x: number; readonly y: number; readonly sent: PointerTarget } | undefined
     // Pointer input that names no frame goes to the context under each event's point, once for consecutive events
@@ -313,13 +414,13 @@ export const dispatchInput = Effect.fnUntraced(
       }
       return aimed.sent
     })
-    // Firefox refuses a point outside the viewport of the context it is sent to. A pointer held in a frame and
-    // moved outside it stays at its last point in the frame, and its release is sent there, so the frame that got
-    // the press gets the release
-    const inside = (x: number, y: number) =>
-      x - sent.x >= 0 && y - sent.y >= 0 && x - sent.x < sent.width && y - sent.y < sent.height
-    const dx = () => sent.x
-    const dy = () => sent.y
+    // Firefox refuses a point outside the viewport of the context it is sent to. A pointer held in a context and
+    // moved outside it stays at its last point there, and its release is sent there, so the context that got the
+    // press gets the release
+    const inside = (x: number, y: number) => {
+      const at = Matrix.local(sent, x, y)
+      return at.x >= 0 && at.y >= 0 && at.x < sent.width && at.y < sent.height
+    }
     // Consecutive events of one kind to one context go in one source of actions, in order
     const sources: Array<Building> = []
     const pointer = (id: "strider-mouse" | "strider-touch", to: NavigableEntry = sent.navigable) => {
@@ -346,7 +447,7 @@ export const dispatchInput = Effect.fnUntraced(
       const last = sources.at(-1)
       if (last?.type === "key") return last.actions
       const actions: Array<Input.KeySourceAction> = []
-      sources.push({ navigable: named.navigable, type: "key", id: "strider-keyboard", actions })
+      sources.push({ navigable: focused, type: "key", id: "strider-keyboard", actions })
       return actions
     }
     // Firefox delivers a move sent to a frame of another origin to that frame's document alone, and one sent to the
@@ -357,19 +458,6 @@ export const dispatchInput = Effect.fnUntraced(
     // own point, outermost first, which moves its hover onto the frame's element. The page's own context is never
     // left. The contexts above a frame its caller names come from the frame's path, as those above a frame the hit
     // test found come from the test.
-    // The contexts from the page down to a frame its caller names, each with its origin, from the frame's path; a
-    // frame the path doesn't reach is entered from the page
-    const namedChain = (): PointerTarget => {
-      let at: PointerTarget = { navigable: navigable.page, x: 0, y: 0, width: Infinity, height: Infinity }
-      for (const step of frame?.path ?? []) {
-        const each = state.navigablesById.get(step.frame)
-        if (each === undefined || each.page !== navigable.page) continue
-        at = { navigable: each, x: step.origin.x, y: step.origin.y, width: Infinity, height: Infinity, above: at }
-      }
-      if (at.navigable === sent.navigable) return at
-      const page: PointerTarget = { navigable: navigable.page, x: 0, y: 0, width: Infinity, height: Infinity }
-      return { ...sent, above: page }
-    }
     // The context the pointer was last sent to, while it is live; the one the input names otherwise
     const pointerContext = (): NavigableEntry => {
       const last = state.pointerIn.get(navigable.page.id)
@@ -391,12 +479,13 @@ export const dispatchInput = Effect.fnUntraced(
         if (width !== undefined) pointer("strider-mouse", left).push({ type: "pointerMove", x: width, y: 0 })
       }
       const entered: Array<PointerTarget> = []
-      for (let at = frameless ? sent : namedChain(); at.above !== undefined; at = at.above) {
+      for (let at = sent; at.above !== undefined; at = at.above) {
         if (from.includes(at.navigable)) break
         if (ownOrigin(at.navigable)) entered.push(at.above)
       }
-      for (const above of entered.reverse()) {
-        pointer("strider-mouse", above.navigable).push({ type: "pointerMove", x: x - above.x, y: y - above.y })
+      for (const context of entered.reverse()) {
+        const above = delivered(context)
+        pointer("strider-mouse", above.navigable).push({ type: "pointerMove", ...Matrix.local(above, x, y) })
       }
     })
     for (const event of events) {
@@ -419,17 +508,18 @@ export const dispatchInput = Effect.fnUntraced(
           }
           yield* crossFrames(event.x, event.y)
           const actions = pointer("strider-mouse")
-          if (inside(event.x, event.y)) actions.push({ type: "pointerMove", x: event.x - dx(), y: event.y - dy() })
+          if (inside(event.x, event.y)) actions.push({ type: "pointerMove", ...Matrix.local(sent, event.x, event.y) })
           if (event.type !== "move") actions.push({ type: event.type === "down" ? "pointerDown" : "pointerUp", button })
           break
         }
         case "Wheel":
           // A wheel goes to what is under its point, a button held or not
           sent = yield* aim(event.x, event.y)
+          const at = Matrix.local(sent, event.x, event.y)
           wheel().push({
             type: "scroll",
-            x: Math.round(event.x - dx()),
-            y: Math.round(event.y - dy()),
+            x: Math.round(at.x),
+            y: Math.round(at.y),
             deltaX: Math.round(event.deltaX),
             deltaY: Math.round(event.deltaY)
           })
@@ -458,7 +548,7 @@ export const dispatchInput = Effect.fnUntraced(
           const actions = pointer("strider-touch")
           for (const point of event.points) {
             if ((event.type === "move" || event.type === "start") && inside(point.x, point.y)) {
-              actions.push({ type: "pointerMove", x: point.x - dx(), y: point.y - dy() })
+              actions.push({ type: "pointerMove", ...Matrix.local(sent, point.x, point.y) })
             }
             if (event.type === "start") actions.push({ type: "pointerDown", button: 0 })
             if (event.type === "end" || event.type === "cancel") actions.push({ type: "pointerUp", button: 0 })

@@ -16,9 +16,11 @@ import type * as L1Target from "../../Target.ts"
 import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Gestures from "../input.ts"
+import * as Matrix from "../matrix.ts"
 import * as Operation from "../operation.ts"
 import * as ProtocolClient from "../protocolClient.ts"
 import * as Evaluation from "./evaluation.ts"
+import * as Geometry from "./geometry.ts"
 import { macEditingCommand } from "./macEditingCommands.ts"
 import { heldButton, keyCode, keyLocation, modifierBits } from "./mapping.ts"
 import * as Responses from "./responses.ts"
@@ -95,12 +97,11 @@ const decodeVerdict = (payload: string): { readonly token: string; readonly bloc
 
 const mouseCommand = (
   event: Extract<Adapter.InputEvent, { _tag: "Mouse" }>,
-  origin: { readonly x: number; readonly y: number }
+  sent: PointerTarget
 ) =>
   Input.dispatchMouseEvent({
     type: event.type === "move" ? "mouseMoved" : event.type === "down" ? "mousePressed" : "mouseReleased",
-    x: event.x - origin.x,
-    y: event.y - origin.y,
+    ...Matrix.local(sent, event.x, event.y),
     // Chromium starts an HTML drag only when the move names the button held.
     button: event.type === "move" ? heldButton(event.buttons) : event.button,
     buttons: event.buttons,
@@ -121,14 +122,13 @@ const dragEvents = Effect.fnUntraced(function*(
   page: PageEntry,
   drag: DragEntry,
   event: Extract<Adapter.InputEvent, { _tag: "Mouse" }>,
-  sent: { readonly target: TargetEntry; readonly x: number; readonly y: number }
+  sent: PointerTarget
 ) {
   const dragEvent = (type: "dragEnter" | "dragOver" | "drop") =>
     Kit.protocol(
       Input.dispatchDragEvent({
         type,
-        x: event.x - sent.x,
-        y: event.y - sent.y,
+        ...Matrix.local(sent, event.x, event.y),
         data: drag.data,
         modifiers: modifierBits(event.modifiers)
       }).pipe(Protocol.on(sent.target.session))
@@ -137,7 +137,7 @@ const dragEvents = Effect.fnUntraced(function*(
     state.drags.delete(page.id)
     if (event.buttons === 0) releasePress(state, page)
   }
-  drag.at = { target: sent.target, x: event.x - sent.x, y: event.y - sent.y }
+  drag.at = { target: sent.target, ...Matrix.local(sent, event.x, event.y) }
   if (!drag.entered) {
     drag.entered = true
     yield* dragEvent("dragEnter")
@@ -233,11 +233,11 @@ const releaseObject = (state: State, target: TargetEntry, objectId: Runtime.Remo
 
 /**
  * Watches a document for the trusted `dragstart` a held move fires, and its source, the event's first target before
- * an open shadow tree retargets it. `window` alone sees only the host of a closed shadow tree, so `watch(node, pressId)`
- * also attaches the same capture listeners to every closed `ShadowRoot` enclosing the press point (behind any capture
- * listener the page added there first) and a bubble-phase `dragstart` listener on each watched host (`r.host`, behind
- * any pre-existing listener on the host). That host bubble listener sets `w.bubbled` only when `w.source` is still
- * `e.currentTarget`, confirming the host before any `document`/ancestor bubble listener — or the host's own
+ * an open shadow tree retargets it. `window` alone sees only the host of a closed shadow tree, so `watch(node,
+ * pressId)` also attaches the same capture listeners to every closed `ShadowRoot` enclosing the press point (behind any
+ * capture listener the page added there first) and a bubble-phase `dragstart` listener on each watched host (`r.host`,
+ * behind any pre-existing listener on the host). That host bubble listener sets `w.bubbled` only when `w.source` is
+ * still `e.currentTarget`, confirming the host before any `document`/ancestor bubble listener — or the host's own
  * `stopPropagation()` — can stop propagation, while staying `false` if capture on the host or a pre-existing capture
  * listener on the closed root stops `dragstart` before reaching the host's bubble listener, or if a pre-existing
  * listener on the host calls `stopImmediatePropagation()`. On a new document generation (such as `document.open()`),
@@ -323,10 +323,11 @@ const watchPressedShadowRoots = Effect.fnUntraced(function*(
     const scroll: unknown = scrollResult.value
     if (!Array.isArray(scroll) || typeof scroll[0] !== "number" || typeof scroll[1] !== "number") return undefined
     const [scrollX, scrollY] = scroll as [number, number]
+    const at = Matrix.local(captured, press.x, press.y)
     const hit = yield* Kit.protocol(
       DOM.getNodeForLocation({
-        x: Math.floor(press.x - captured.x + scrollX),
-        y: Math.floor(press.y - captured.y + scrollY),
+        x: Math.floor(at.x + scrollX),
+        y: Math.floor(at.y + scrollY),
         includeUserAgentShadowDOM: false,
         ignorePointerEventsNone: false
       }).pipe(Protocol.on(captured.target.session))
@@ -470,13 +471,14 @@ const dragStarted = Effect.fnUntraced(function*(
 })
 
 /**
- * The session pointer input aimed into a frame goes on, and the origin of that session's viewport in the page's.
- * Chromium picks the target of input sent on the page's session from hit-test data that includes an out-of-process
- * frame only once the frame has been drawn; until then, input aimed into it reaches the parent's iframe element.
- * Input sent on the out-of-process frame's own session is hit-tested from that frame, and goes to it while the data
- * doesn't include it yet. So input whose points all land in frames of one out-of-process session goes on that
- * session, in the coordinates of its outermost frame; any other goes on the page's. Nothing hit-tests the parent
- * documents for the frame's own session: the caller checks that the element receives the pointer there first.
+ * The session pointer input aimed into a frame goes on, and the origin of that session's viewport in the page's, or,
+ * for a frame that isn't only moved, the map into it. Chromium picks the target of input sent on the page's session
+ * from hit-test data that includes an out-of-process frame only once the frame has been drawn; until then, input aimed
+ * into it reaches the parent's iframe element. Input sent on the out-of-process frame's own session is hit-tested from
+ * that frame, and goes to it while the data doesn't include it yet. So input whose points all land in frames of one
+ * out-of-process session goes on that session, in the coordinates of its outermost frame; any other goes on the page's.
+ * Nothing hit-tests the parent documents for the frame's own session: the caller checks that the element receives the
+ * pointer there first.
  */
 const pointerSession = Effect.fnUntraced(function*(
   page: PageEntry,
@@ -489,8 +491,11 @@ const pointerSession = Effect.fnUntraced(function*(
   if (owner === page.target || lands.some((each) => each.owner !== owner)) return onPage
   let root = lands[0]!
   while (root.parent !== undefined && root.parent.owner === owner) root = root.parent
-  const origin = frame.path.find((each) => each.frame === root.id)?.origin
-  return origin === undefined ? onPage : { target: owner, x: origin.x, y: origin.y }
+  const matrix = frame.path.find((each) => each.frame === root.id)?.matrix
+  if (matrix === undefined) return onPage
+  return Matrix.isTranslation(matrix)
+    ? { target: owner, x: matrix[2], y: matrix[5] }
+    : { target: owner, x: 0, y: 0, into: Matrix.invert(matrix) }
 })
 
 /** Where pointer input that names no frame goes, and the out-of-process frame whose element its point hit, if any. */
@@ -499,7 +504,8 @@ interface Aimed extends PointerTarget {
 }
 
 /**
- * The session pointer input that names no frame goes on at a point in the page's coordinates, and its origin. It
+ * The session pointer input that names no frame goes on at a point in the page's coordinates, and its origin or, for
+ * a frame that isn't only moved, the map into its coordinates, from the frame's plane (`Geometry.read`). It
  * follows the rule of `pointerSession`: on a page with an out-of-process frame, each session from the page's down
  * that owns one has its frame elements' boxes read (`frameBoxes`), once in an operation, and a point outside all of
  * them goes on that session. A point inside one is hit-tested there (`DOM.getNodeForLocation`, which descends into
@@ -507,7 +513,8 @@ interface Aimed extends PointerTarget {
  * element of a frame another session owns (`DOM.describeNode`), input goes on that session, from the element's
  * content box (`DOM.getBoxModel`). A session that owns no out-of-process frame of the page is read no further, so a
  * page without one costs no call, a point outside its out-of-process frames one call in an operation, and a point
- * inside three more for each level. A point that hits nothing ends the search where it is.
+ * inside three more for each level, and the plane's where the frame is scaled, turned, or zoomed. A point that hits
+ * nothing ends the search where it is.
  */
 const framelessSession = Effect.fnUntraced(function*(state: State, page: PageEntry, x: number, y: number) {
   let sent: Aimed = { target: page.target, x: 0, y: 0 }
@@ -523,17 +530,20 @@ const framelessSession = Effect.fnUntraced(function*(state: State, page: PageEnt
     if (!ownsRemote) return sent
     const boxes = yield* frameBoxes(state, page, target)
     // Boxes are padded by a pixel, as the hit test takes the pixel a point is in
-    const within = (box: Box) =>
-      x - sent.x >= box[0] - 1 && x - sent.x <= box[2] + 1 && y - sent.y >= box[1] - 1 && y - sent.y <= box[3] + 1
+    const within = (box: Box) => {
+      const at = Matrix.local(sent, x, y)
+      return at.x >= box[0] - 1 && at.x <= box[2] + 1 && at.y >= box[1] - 1 && at.y <= box[3] + 1
+    }
     if (boxes !== undefined && !boxes.some(within)) return sent
     const on = Protocol.on(target.session)
     const found = yield* Kit.protocol(
       Effect.gen(function*() {
         // A point the session's document doesn't cover hits no node
         // It takes whole CSS pixels: the pixel the point is in
+        const at = Matrix.local(sent, x, y)
         const hit = yield* DOM.getNodeForLocation({
-          x: Math.floor(x - sent.x),
-          y: Math.floor(y - sent.y),
+          x: Math.floor(at.x),
+          y: Math.floor(at.y),
           includeUserAgentShadowDOM: true,
           ignorePointerEventsNone: false
         }).pipe(on, Effect.catchIf((error) => error.reason._tag === "Rejected", () => Effect.succeed(undefined)))
@@ -542,18 +552,46 @@ const framelessSession = Effect.fnUntraced(function*(state: State, page: PageEnt
         const child = frameOf(state, described.node.frameId)
         if (child === undefined || child.page !== page || child.owner.targetId === target.targetId) return undefined
         const box = yield* DOM.getBoxModel({ backendNodeId: hit.backendNodeId }).pipe(on)
-        return {
-          target: child.owner,
-          x: sent.x + box.model.content[0]!,
-          y: sent.y + box.model.content[1]!,
-          frame: child
-        }
+        return { child, hit, model: box.model }
       })
     )
     if (found === undefined) return sent
-    sent = found
+    const { child, hit, model } = found
+    // The child's content box in this session's viewport, whose first corner places a frame that is only moved
+    const [left, top] = model.content as unknown as [number, number]
+    let matrix: Matrix.Matrix = Matrix.translation(left, top)
+    if (!uprightAtSize(model)) {
+      const parent = frameOf(state, hit.frameId)?.document
+      if (parent === undefined) return sent
+      const plane = yield* Geometry.read(state, { document: parent.id, binding: String(hit.backendNodeId) }, "frame")
+      if (plane.data.matrix === null || plane.data.quads.length === 0) return sent
+      matrix = plane.data.matrix
+    }
+    const outer = sent.into ?? Matrix.translation(-sent.x, -sent.y)
+    sent = sent.into === undefined && Matrix.isTranslation(matrix)
+      ? { target: child.owner, x: sent.x + matrix[2], y: sent.y + matrix[5], frame: child }
+      : { target: child.owner, x: 0, y: 0, into: Matrix.compose(Matrix.invert(matrix), outer), frame: child }
   }
 })
+
+/**
+ * Whether a box is drawn upright at its layout size, so nothing scales, turns, or zooms it and its origin alone places
+ * what it holds.
+ */
+const uprightAtSize = (model: DOM.BoxModel): boolean => {
+  const [x0, y0, x1, y1, x2, y2, x3, y3] = model.border as unknown as [
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+    number
+  ]
+  return Math.abs(y1 - y0) < .01 && Math.abs(x3 - x0) < .01 && Math.abs(x2 - x1) < .01 && Math.abs(y2 - y3) < .01 &&
+    Math.abs(x1 - x0 - model.width) <= 1 && Math.abs(y3 - y0 - model.height) <= 1
+}
 
 /** A frame element's bounds in its document's viewport: left, top, right and bottom. */
 type Box = readonly [number, number, number, number]
@@ -907,8 +945,7 @@ export const dispatchInput = Effect.fnUntraced(
             state.drags.delete(page.id)
             yield* Input.dispatchDragEvent({
               type: "dragCancel",
-              x: event.x - sent.x,
-              y: event.y - sent.y,
+              ...Matrix.local(sent, event.x, event.y),
               data: announced.data
             }).pipe(
               on,
@@ -1140,8 +1177,7 @@ export const dispatchInput = Effect.fnUntraced(
           yield* write(
             [Input.dispatchMouseEvent({
               type: "mouseWheel",
-              x: event.x - sent.x,
-              y: event.y - sent.y,
+              ...Matrix.local(sent, event.x, event.y),
               deltaX: event.deltaX,
               deltaY: event.deltaY,
               modifiers: modifierBits(event.modifiers)
@@ -1245,7 +1281,7 @@ export const dispatchInput = Effect.fnUntraced(
                 : event.type === "end"
                 ? "touchEnd"
                 : "touchCancel",
-              touchPoints: event.points.map((point) => ({ x: point.x - sent.x, y: point.y - sent.y, id: point.id })),
+              touchPoints: event.points.map((point) => ({ ...Matrix.local(sent, point.x, point.y), id: point.id })),
               modifiers: modifierBits(event.modifiers)
             })],
             sent.target.session,

@@ -47,6 +47,7 @@ import * as Handoff from "../src/internal/handoff.ts"
 import * as HeaderFields from "../src/internal/headerFields.ts"
 import * as Ingestion from "../src/internal/ingestion.ts"
 import * as Input from "../src/internal/input.ts"
+import * as Matrix from "../src/internal/matrix.ts"
 import type * as Model from "../src/internal/model.ts"
 import * as Groups from "../src/internal/objectGroups.ts"
 import * as Operation from "../src/internal/operation.ts"
@@ -3746,7 +3747,11 @@ describe("CDP crash session cleanup", () => {
               clickCount: 0,
               modifiers
             }],
-            { frame: frame.id, origin: { x: 0, y: 0 }, path: [{ frame: frame.id, origin: { x: 0, y: 0 } }] },
+            {
+              frame: frame.id,
+              matrix: Matrix.translation(0, 0),
+              path: [{ frame: frame.id, matrix: Matrix.translation(0, 0) }]
+            },
             [frame.id]
           ).pipe(Effect.forkChild)
           yield* drain
@@ -3774,7 +3779,7 @@ describe("CDP crash session cleanup", () => {
             buttons: 0,
             clickCount: 1,
             modifiers
-          }], { frame: page.id, origin: { x: 0, y: 0 }, path: [] })
+          }], { frame: page.id, matrix: Matrix.translation(0, 0), path: [] })
           assert.deepStrictEqual(parentInput, ["mouseReleased"])
         }).pipe(Effect.scoped)
       )
@@ -3905,7 +3910,11 @@ describe("CDP crash session cleanup", () => {
               clickCount: 0,
               modifiers
             }],
-            { frame: frame.id, origin: { x: 0, y: 0 }, path: [{ frame: frame.id, origin: { x: 0, y: 0 } }] },
+            {
+              frame: frame.id,
+              matrix: Matrix.translation(0, 0),
+              path: [{ frame: frame.id, matrix: Matrix.translation(0, 0) }]
+            },
             [frame.id]
           ).pipe(Effect.forkChild)
           yield* drain
@@ -3934,7 +3943,7 @@ describe("CDP crash session cleanup", () => {
             buttons: 0,
             clickCount: 1,
             modifiers
-          }], { frame: page.id, origin: { x: 0, y: 0 }, path: [] })
+          }], { frame: page.id, matrix: Matrix.translation(0, 0), path: [] })
           assert.deepStrictEqual(parentInput, ["dragEnter", "drop"])
         }).pipe(Effect.scoped)
       )
@@ -4056,7 +4065,11 @@ describe("CDP crash session cleanup", () => {
             clickCount: 0,
             modifiers
           }],
-          { frame: frame.id, origin: { x: 0, y: 0 }, path: [{ frame: frame.id, origin: { x: 0, y: 0 } }] },
+          {
+            frame: frame.id,
+            matrix: Matrix.translation(0, 0),
+            path: [{ frame: frame.id, matrix: Matrix.translation(0, 0) }]
+          },
           [frame.id]
         ).pipe(Effect.forkChild)
         yield* drain
@@ -4079,7 +4092,7 @@ describe("CDP crash session cleanup", () => {
             buttons: 1,
             clickCount: 0,
             modifiers
-          }], { frame: page.id, origin: { x: 0, y: 0 }, path: [] })
+          }], { frame: page.id, matrix: Matrix.translation(0, 0), path: [] })
           assert.deepStrictEqual(parentInput, ["mouseMoved"])
           parentInput.length = 0
         }
@@ -4103,7 +4116,7 @@ describe("CDP crash session cleanup", () => {
           buttons: 0,
           clickCount: 1,
           modifiers
-        }], { frame: page.id, origin: { x: 0, y: 0 }, path: [] })
+        }], { frame: page.id, matrix: Matrix.translation(0, 0), path: [] })
         assert.deepStrictEqual(parentInput, ["mouseReleased"])
         assert.isUndefined(announced)
         assert.isUndefined(pending)
@@ -4247,7 +4260,11 @@ describe("CDP crash session cleanup", () => {
               clickCount: 0,
               modifiers
             }],
-            { frame: frame.id, origin: { x: 0, y: 0 }, path: [{ frame: frame.id, origin: { x: 0, y: 0 } }] },
+            {
+              frame: frame.id,
+              matrix: Matrix.translation(0, 0),
+              path: [{ frame: frame.id, matrix: Matrix.translation(0, 0) }]
+            },
             [frame.id]
           ).pipe(Effect.forkChild)
           yield* drain
@@ -4273,7 +4290,7 @@ describe("CDP crash session cleanup", () => {
               clickCount: 0,
               modifiers
             }],
-            { frame: page.id, origin: { x: 0, y: 0 }, path: [] }
+            { frame: page.id, matrix: Matrix.translation(0, 0), path: [] }
           ).pipe(Effect.forkChild)
           yield* drain
           yield* Deferred.await(parentMoving)
@@ -4306,7 +4323,7 @@ describe("CDP crash session cleanup", () => {
             buttons: 0,
             clickCount: 1,
             modifiers
-          }], { frame: page.id, origin: { x: 0, y: 0 }, path: [] })
+          }], { frame: page.id, matrix: Matrix.translation(0, 0), path: [] })
           assert.deepStrictEqual(parentInput, ["mouseReleased"])
         }).pipe(Effect.scoped)
       )
@@ -4452,7 +4469,11 @@ describe("CDP crash session cleanup", () => {
             clickCount: 0,
             modifiers
           }],
-          { frame: frame.id, origin: { x: 0, y: 0 }, path: [{ frame: frame.id, origin: { x: 0, y: 0 } }] },
+          {
+            frame: frame.id,
+            matrix: Matrix.translation(0, 0),
+            path: [{ frame: frame.id, matrix: Matrix.translation(0, 0) }]
+          },
           [frame.id]
         ).pipe(Effect.forkChild)
         yield* drain
@@ -4480,7 +4501,7 @@ describe("CDP crash session cleanup", () => {
             clickCount: 0,
             modifiers
           }],
-          { frame: page.id, origin: { x: 0, y: 0 }, path: [] },
+          { frame: page.id, matrix: Matrix.translation(0, 0), path: [] },
           [page.id]
         ).pipe(Effect.forkChild)
         yield* drain
@@ -4523,7 +4544,7 @@ describe("CDP crash session cleanup", () => {
           buttons: 0,
           clickCount: 1,
           modifiers
-        }], { frame: page.id, origin: { x: 0, y: 0 }, path: [] })
+        }], { frame: page.id, matrix: Matrix.translation(0, 0), path: [] })
         assert.deepStrictEqual(parentInput, ["drop"])
       }).pipe(Effect.scoped)
     )
@@ -4660,7 +4681,11 @@ describe("CDP crash session cleanup", () => {
             clickCount: 0,
             modifiers
           }],
-          { frame: frame.id, origin: { x: 0, y: 0 }, path: [{ frame: frame.id, origin: { x: 0, y: 0 } }] },
+          {
+            frame: frame.id,
+            matrix: Matrix.translation(0, 0),
+            path: [{ frame: frame.id, matrix: Matrix.translation(0, 0) }]
+          },
           [frame.id]
         )
         assert.strictEqual(state.pendingDrag.get(page.id)?.source, child)
@@ -4681,7 +4706,7 @@ describe("CDP crash session cleanup", () => {
             clickCount: 0,
             modifiers
           }],
-          { frame: page.id, origin: { x: 0, y: 0 }, path: [] },
+          { frame: page.id, matrix: Matrix.translation(0, 0), path: [] },
           [page.id]
         ).pipe(Effect.forkChild)
         yield* drain
@@ -4739,7 +4764,7 @@ describe("CDP crash session cleanup", () => {
           buttons: 0,
           clickCount: 1,
           modifiers
-        }], { frame: page.id, origin: { x: 0, y: 0 }, path: [] })
+        }], { frame: page.id, matrix: Matrix.translation(0, 0), path: [] })
         assert.deepStrictEqual(
           parentInput,
           outcome === "crashedBeforeAnnouncement" ? ["mouseReleased"] : ["dragEnter", "drop"]
@@ -4956,7 +4981,11 @@ describe("CDP crash session cleanup", () => {
               modifiers
             }
           ],
-          { frame: frameA.id, origin: { x: 0, y: 0 }, path: [{ frame: frameA.id, origin: { x: 0, y: 0 } }] },
+          {
+            frame: frameA.id,
+            matrix: Matrix.translation(0, 0),
+            path: [{ frame: frameA.id, matrix: Matrix.translation(0, 0) }]
+          },
           [frameA.id]
         )
         assert.deepStrictEqual(state.pressedIn.get(page.id), [frameA])
@@ -4979,7 +5008,11 @@ describe("CDP crash session cleanup", () => {
             clickCount: 0,
             modifiers
           }],
-          { frame: frameB.id, origin: { x: 0, y: 0 }, path: [{ frame: frameB.id, origin: { x: 0, y: 0 } }] },
+          {
+            frame: frameB.id,
+            matrix: Matrix.translation(0, 0),
+            path: [{ frame: frameB.id, matrix: Matrix.translation(0, 0) }]
+          },
           [frameB.id]
         ).pipe(Effect.forkChild)
         yield* drain
@@ -5040,7 +5073,7 @@ describe("CDP crash session cleanup", () => {
           buttons: 0,
           clickCount: 1,
           modifiers
-        }], { frame: page.id, origin: { x: 0, y: 0 }, path: [] })
+        }], { frame: page.id, matrix: Matrix.translation(0, 0), path: [] })
         assert.deepStrictEqual(
           parentInput,
           outcome === "bothCrashed" ? ["mouseReleased"] : ["dragEnter", "drop"]
@@ -5178,7 +5211,7 @@ describe("CDP crash session cleanup", () => {
 
         const handlers = CdpInput.register(Targets.register(Kit.handlers<State.Event>()))
         const modifiers = { alt: false, control: false, meta: false, shift: false }
-        const origin = { x: 100, y: 100 }
+        const matrix = Matrix.translation(100, 100)
         yield* CdpInput.dispatchInput(state, page.id, [{
           _tag: "Mouse",
           type: "down",
@@ -5188,7 +5221,7 @@ describe("CDP crash session cleanup", () => {
           buttons: 1,
           clickCount: 1,
           modifiers
-        }], { frame: frame.id, origin, path: [{ frame: frame.id, origin }] })
+        }], { frame: frame.id, matrix, path: [{ frame: frame.id, matrix }] })
         const move = yield* CdpInput.dispatchInput(state, page.id, [{
           _tag: "Mouse",
           type: "move",
@@ -5279,7 +5312,12 @@ describe("CDP crash session cleanup", () => {
                 }
                 if (command.method === "DOM.getBoxModel") {
                   return Effect.succeed({
-                    model: { content: [100, 100, 200, 100, 200, 200, 100, 200] }
+                    model: {
+                      content: [100, 100, 200, 100, 200, 200, 100, 200],
+                      border: [100, 100, 200, 100, 200, 200, 100, 200],
+                      width: 100,
+                      height: 100
+                    }
                   })
                 }
                 if (command.params.type !== undefined) {
@@ -5537,7 +5575,7 @@ describe("CDP crash session cleanup", () => {
 
           const handlers = CdpInput.register(Targets.register(Kit.handlers<State.Event>()))
           const modifiers = { alt: false, control: false, meta: false, shift: false }
-          const origin = { x: 100, y: 100 }
+          const matrix = Matrix.translation(100, 100)
           yield* CdpInput.dispatchInput(state, page.id, [{
             _tag: "Mouse",
             type: "down",
@@ -5547,7 +5585,7 @@ describe("CDP crash session cleanup", () => {
             buttons: 1,
             clickCount: 1,
             modifiers
-          }], { frame: frame.id, origin, path: [{ frame: frame.id, origin }] })
+          }], { frame: frame.id, matrix, path: [{ frame: frame.id, matrix }] })
           const move = yield* CdpInput.dispatchInput(state, page.id, [{
             _tag: "Mouse",
             type: "move",
@@ -5614,7 +5652,7 @@ describe("CDP crash session cleanup", () => {
           buttons: 3,
           clickCount: 1,
           modifiers
-        }], { frame: page.id, origin: { x: 0, y: 0 }, path: [] })
+        }], { frame: page.id, matrix: Matrix.translation(0, 0), path: [] })
         assert.strictEqual(state.pendingDrag.get(page.id), pending)
 
         // Release all buttons, then a fresh press clears pendingDrag
@@ -5627,7 +5665,7 @@ describe("CDP crash session cleanup", () => {
           buttons: 0,
           clickCount: 1,
           modifiers
-        }], { frame: page.id, origin: { x: 0, y: 0 }, path: [] })
+        }], { frame: page.id, matrix: Matrix.translation(0, 0), path: [] })
         assert.strictEqual(state.pendingDrag.get(page.id), pending)
 
         yield* CdpInput.dispatchInput(state, page.id, [{
@@ -5639,7 +5677,7 @@ describe("CDP crash session cleanup", () => {
           buttons: 1,
           clickCount: 1,
           modifiers
-        }], { frame: page.id, origin: { x: 0, y: 0 }, path: [] })
+        }], { frame: page.id, matrix: Matrix.translation(0, 0), path: [] })
         assert.isUndefined(state.pendingDrag.get(page.id))
       }).pipe(Effect.scoped)
   )
@@ -5740,7 +5778,11 @@ describe("CDP crash session cleanup", () => {
               clickCount: 0,
               modifiers
             }],
-            { frame: frame.id, origin: { x: 0, y: 0 }, path: [{ frame: frame.id, origin: { x: 0, y: 0 } }] },
+            {
+              frame: frame.id,
+              matrix: Matrix.translation(0, 0),
+              path: [{ frame: frame.id, matrix: Matrix.translation(0, 0) }]
+            },
             [frame.id]
           ).pipe(Effect.exit, Effect.forkChild)
           yield* drain
@@ -5768,7 +5810,7 @@ describe("CDP crash session cleanup", () => {
             buttons: 0,
             clickCount: 1,
             modifiers
-          }], { frame: page.id, origin: { x: 0, y: 0 }, path: [] })
+          }], { frame: page.id, matrix: Matrix.translation(0, 0), path: [] })
           assert.deepStrictEqual(parentInput, ["mouseReleased"])
         }).pipe(Effect.scoped)
       )
@@ -5858,7 +5900,7 @@ describe("CDP crash session cleanup", () => {
             clickCount: 0,
             modifiers
           }],
-          { frame: page.id, origin: { x: 0, y: 0 }, path: [] },
+          { frame: page.id, matrix: Matrix.translation(0, 0), path: [] },
           [page.id]
         )
         assert.deepStrictEqual(isolatedWorlds, [])
@@ -6210,7 +6252,7 @@ describe("CDP closed-shadow drag watching", () => {
             clickCount: 0,
             modifiers
           }],
-          { frame: page.id, origin: { x: 0, y: 0 }, path: [] },
+          { frame: page.id, matrix: Matrix.translation(0, 0), path: [] },
           [page.id]
         ).pipe(Effect.forkChild)
         yield* drain
@@ -6245,7 +6287,7 @@ describe("CDP closed-shadow drag watching", () => {
             clickCount: 1,
             modifiers
           }],
-          { frame: page.id, origin: { x: 0, y: 0 }, path: [] }
+          { frame: page.id, matrix: Matrix.translation(0, 0), path: [] }
         )
         assert.deepStrictEqual(parentInput, [{ type: "drop", x: 120, y: 45 }])
       }).pipe(Effect.scoped)
@@ -6345,8 +6387,8 @@ describe("CDP closed-shadow drag watching", () => {
 
       const childInputFrame: Adapter.InputFrame = {
         frame: childFrame.id,
-        origin: { x: 10, y: 20 },
-        path: [{ frame: childFrame.id, origin: { x: 10, y: 20 } }]
+        matrix: Matrix.translation(10, 20),
+        path: [{ frame: childFrame.id, matrix: Matrix.translation(10, 20) }]
       }
       // Primary press at (40.7, 50.9) followed by secondary button press: keeps the primary press point and id
       yield* CdpInput.dispatchInput(
@@ -6764,7 +6806,7 @@ describe("CDP closed-shadow drag watching", () => {
         state,
         page.id,
         [{ _tag: "Mouse", type: "move", x: 20, y: 20, button: "left", buttons: 1, clickCount: 0, modifiers }],
-        { frame: page.id, origin: { x: 0, y: 0 }, path: [] },
+        { frame: page.id, matrix: Matrix.translation(0, 0), path: [] },
         [page.id]
       )
       assert.isFalse(state.pressedOn.has(page.id))

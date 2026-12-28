@@ -2214,7 +2214,7 @@ describe("ProtocolClient", () => {
             model: {
               content: [10, 10, 210, 10, 210, 210, 10, 210],
               padding: [],
-              border: [],
+              border: [10, 10, 210, 10, 210, 210, 10, 210],
               margin: [],
               width: 200,
               height: 200

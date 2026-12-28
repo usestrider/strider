@@ -46,6 +46,7 @@ import * as Engine from "../../../src/internal/engine.ts"
 import { LocatorImpl } from "../../../src/internal/locator.ts"
 import * as InternalOperation from "../../../src/internal/operation.ts"
 import * as Reason from "../../../src/Reason.ts"
+import { pngRegion } from "../../pngRegion.ts"
 import { site } from "../adapter/harness.ts"
 import { type LinkGeometry, wrappedLinkHtml, wrappedLinks } from "../wrappedLinks.ts"
 import { fullySupports, listboxOptionsVisible, pointerQuantization, supports } from "./capabilities.ts"
@@ -1651,6 +1652,334 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             yield* page.locator("#out").pipe(Expect.toHaveText("go:true"))
           }))
         }), timeout)
+
+      // A frame's own document says where input landed, as the offset from its button's centre in its coordinates
+      const offCentre = (top: number, left = 170) =>
+        `<!doctype html><style>html{scrollbar-width:none}body{margin:0;height:900px}</style><button id="go" aria-label="Go" style="position:absolute;left:${left}px;top:${top}px;width:20px;height:10px;border:0;padding:0;background:#f00"></button><output id="out"></output><script>addEventListener("click",e=>{const r=go.getBoundingClientRect();out.textContent=JSON.stringify({target:e.target.id,x:e.clientX-r.x-r.width/2,y:e.clientY-r.y-r.height/2})})</script>`
+      const framed = (src: string, css: string) =>
+        `<iframe style="position:absolute;left:40px;top:40px;width:300px;height:200px;border:7px solid;padding:11px;${css}" src="${src}"></iframe>`
+      const assertCentred = Effect.fnUntraced(function*(frame: Pick<Page.Page, "locator">) {
+        // Another process's document can take a moment to write what it saw
+        const text = yield* frame.locator("#out").readText.pipe(
+          Effect.repeat({ until: (text) => text !== "", times: 20, schedule: Schedule.spaced("50 millis") })
+        )
+        assert.notStrictEqual(text, "", "the frame saw no click")
+        const seen = JSON.parse(text) as { target: string; x: number; y: number }
+        assert.strictEqual(seen.target, "go", text)
+        assert.closeTo(seen.x, 0, 2, text)
+        assert.closeTo(seen.y, 0, 2, text)
+      })
+
+      it.effect("clicks in a frame translated inside a closed shadow root", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const { origin } = yield* site
+          // The frame counts its clicks, since what the first one wrote would answer for the second
+          const child = fixtureUrl(
+            (yield* site).origin,
+            `${
+              offCentre(40, 230)
+            }<script>let n=0;addEventListener("click",()=>document.body.dataset.clicks=++n)</script>`
+          )
+          const page = yield* newPage
+          // The iframe is in the light DOM. Only the ancestor moving its slot is inside the closed root.
+          yield* page.goto(
+            fixtureUrl(
+              origin,
+              `<!doctype html><body style="margin:0"><div id="widget">${framed(child, "")}</div>
+                <script>widget.attachShadow({mode:"closed"}).innerHTML='<div style="translate:60px 20px"><slot></slot></div>'</script>`
+            ),
+            { waitUntil: "load" }
+          )
+          const frame = page.frame(page.locator("iframe"))
+          assert.strictEqual(yield* frame.locator("#go").count, 1)
+          yield* frame.locator("#go").click().pipe(Deadline.within("3 seconds"))
+          yield* assertCentred(frame)
+          yield* page.mouse.click({ x: 40 + 18 + 60 + 240, y: 40 + 18 + 20 + 45 })
+          yield* assertCentred(frame)
+          assert.deepStrictEqual(yield* frame.locator("body").readAttribute("data-clicks"), Option.some("2"))
+        })), timeout)
+
+      for (
+        const { css, left, plane, title, top, where, world } of [
+          {
+            title: "a frame shifted by a CSS translation",
+            css: "transform:translate(60px,20px)",
+            where: "sameOrigin" as const,
+            top: 40,
+            left: 230
+          },
+          {
+            title: "a cross-site frame on a straight horizontal motion path",
+            css: "offset-path:path('M 180 160 H 350');offset-distance:25%",
+            where: "crossSite" as const,
+            top: 40,
+            left: 230
+          },
+          {
+            title: "a scaled frame, scrolling inside it",
+            css: "transform:scale(.5)",
+            where: "sameOrigin" as const,
+            top: 500
+          },
+          {
+            title: "a translated, scaled, and 3D-rotated cross-site frame",
+            css: "transform:translate(100px,100px) scale(1.2) rotate3d(1,1,1,25deg)",
+            where: "crossSite" as const,
+            top: 3,
+            left: 275
+          },
+          { title: "a zoomed frame", css: "zoom:1.5", where: "sameOrigin" as const, top: 90 },
+          // Firefox puts a site in one process, whatever the origin
+          {
+            title: "a turned frame of the same site and another origin",
+            css: "transform:scale(.8) rotate(20deg)",
+            where: "sameSite" as const,
+            top: 90
+          },
+          {
+            title: "a flat turned frame under its parent's perspective",
+            css: "transform:rotate(15deg)",
+            world: "perspective:400px",
+            where: "sameOrigin" as const,
+            top: 90
+          },
+          {
+            title: "a frame turned in its parent's perspective",
+            css: "transform:rotateY(35deg)",
+            world: "perspective:400px",
+            where: "sameOrigin" as const,
+            top: 90,
+            plane: "3D" as const
+          }
+        ]
+      ) {
+        it.effect(`clicks an element in ${title}`, () =>
+          Effect.scoped(Effect.gen(function*() {
+            const served = yield* site
+            const other = where === "sameSite" ? (yield* site).origin : undefined
+            const child = fixtureUrl(
+              where === "crossSite" ? served.crossSite : other ?? served.origin,
+              offCentre(top, left)
+            )
+            const page = yield* newPage
+            yield* page.goto(
+              fixtureUrl(
+                served.origin,
+                `<!doctype html><style>body{margin:0}</style><div style="${world ?? ""}">${framed(child, css)}</div>`
+              ),
+              { waitUntil: "load" }
+            )
+            const frame = page.frame(page.locator("iframe"))
+            // A backend without native point conversion can't map a point through a plane turned out of the page's
+            if (plane === "3D" && !(yield* fullySupports("boundingBox.frameTransforms"))) {
+              const error = yield* frame.locator("#go").click().pipe(Deadline.within("1 second"), Effect.flip)
+              assert.include(error.message, "can't map a point through a frame")
+              return
+            }
+            yield* frame.locator("#go").click().pipe(Deadline.within("3 seconds"))
+            yield* assertCentred(frame)
+          })), timeout)
+      }
+
+      it.effect(
+        "clicks an element in a turned cross-site frame nested in a transformed frame",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { origin, crossSite } = yield* site
+            const inner =
+              `<iframe style="position:absolute;left:10px;top:10px;width:240px;height:140px;border:7px solid;padding:11px;transform:rotate(-30deg)" src="${
+                fixtureUrl(crossSite, offCentre(100, 215))
+              }"></iframe>`
+            const middle = fixtureUrl(origin, `<!doctype html><style>body{margin:0}</style>${inner}`)
+            const page = yield* newPage
+            yield* page.goto(
+              fixtureUrl(
+                origin,
+                `<!doctype html><style>body{margin:0}</style>${framed(middle, "transform:scale(.8) rotate(40deg)")}`
+              ),
+              { waitUntil: "load" }
+            )
+            const outer = page.frame(page.locator("iframe"))
+            const frame = outer.frame(outer.locator("iframe"))
+            yield* frame.locator("#go").click().pipe(Deadline.within("3 seconds"))
+            yield* assertCentred(frame)
+          })),
+        timeout
+      )
+
+      it.effect("clicks by coordinates into a scaled cross-site frame", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const { origin, crossSite } = yield* site
+          const page = yield* newPage
+          yield* page.goto(
+            fixtureUrl(
+              origin,
+              `<!doctype html><style>body{margin:0}</style>${
+                framed(fixtureUrl(crossSite, offCentre(90)), "transform:scale(.5);transform-origin:0 0")
+              }`
+            ),
+            { waitUntil: "load" }
+          )
+          const frame = page.frame(page.locator("iframe"))
+          assert.strictEqual(yield* frame.locator("#go").count, 1)
+          // The content box starts 18px inside the frame's border box, and everything from there is at half size
+          yield* page.mouse.click({ x: 40 + (18 + 180) / 2, y: 40 + (18 + 95) / 2 })
+          yield* assertCentred(frame)
+        })), timeout)
+
+      it.effect(
+        "clicks by coordinates in and beside a cross-site frame inside a scaled frame",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { origin, crossSite } = yield* site
+            const inner = `<iframe style="position:absolute;left:0;top:0;width:200px;height:120px;border:0" src="${
+              fixtureUrl(crossSite, offCentre(90))
+            }"></iframe>`
+            const middle = fixtureUrl(origin, offCentre(150, 250) + inner)
+            const page = yield* newPage
+            yield* page.goto(
+              fixtureUrl(
+                origin,
+                `<!doctype html><style>body{margin:0}</style>${
+                  framed(middle, "transform:scale(.5);transform-origin:0 0")
+                }`
+              ),
+              { waitUntil: "load" }
+            )
+            const outer = page.frame(page.locator("iframe"))
+            const frame = outer.frame(outer.locator("iframe"))
+            assert.strictEqual(yield* frame.locator("#go").count, 1)
+            yield* page.mouse.click({ x: 40 + (18 + 180) / 2, y: 40 + (18 + 95) / 2 })
+            yield* assertCentred(frame)
+            yield* page.mouse.click({ x: 40 + (18 + 260) / 2, y: 40 + (18 + 155) / 2 })
+            yield* assertCentred(outer)
+          })),
+        timeout
+      )
+
+      it.effect(
+        "clicks by coordinates into a perspective-turned frame on another port",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { origin } = yield* site
+            const other = (yield* site).origin
+            assert.notStrictEqual(new URL(other).port, new URL(origin).port)
+            const page = yield* newPage
+            yield* page.goto(
+              fixtureUrl(
+                origin,
+                `<!doctype html><style>body{margin:0}</style><div style="perspective:400px">${
+                  framed(fixtureUrl(other, offCentre(95, 140)), "transform:rotateY(35deg)")
+                }</div>`
+              ),
+              { waitUntil: "load" }
+            )
+            const frame = page.frame(page.locator("iframe"))
+            assert.strictEqual(yield* frame.locator("#go").count, 1)
+            // Rotation about the frame's centre leaves the button's centre at the same page point.
+            yield* page.mouse.click({ x: 40 + 18 + 150, y: 40 + 18 + 100 })
+            yield* assertCentred(frame)
+          })),
+        timeout
+      )
+
+      it.effect(
+        "clicks by coordinates into a translated frame on another port",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { origin } = yield* site
+            const other = (yield* site).origin
+            const page = yield* newPage
+            yield* page.goto(
+              fixtureUrl(
+                origin,
+                `<!doctype html><style>body{margin:0}</style>${
+                  framed(fixtureUrl(other, offCentre(40, 230)), "transform:translate(60px,20px)")
+                }`
+              ),
+              { waitUntil: "load" }
+            )
+            const frame = page.frame(page.locator("iframe"))
+            assert.strictEqual(yield* frame.locator("#go").count, 1)
+            yield* page.mouse.click({ x: 40 + 18 + 60 + 240, y: 40 + 18 + 20 + 45 })
+            yield* assertCentred(frame)
+          })),
+        timeout
+      )
+
+      it.effect("drags from a frame to a point outside its viewport", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* newPage
+          const child = fixtureUrl(
+            origin,
+            `<button id="handle">Drag</button><script>
+              handle.onpointerdown = () => parent.document.querySelector("output").textContent = "down"
+              onpointerup = () => parent.document.querySelector("output").textContent += " up"
+            </script>`
+          )
+          yield* page.goto(
+            fixtureUrl(
+              origin,
+              `<!doctype html>${framed(child, "")}
+              <button id="end" style="position:absolute;left:400px;top:350px">End</button>
+              <output></output><script>onpointerup = () => document.querySelector("output").textContent += " up"</script>`
+            ),
+            { waitUntil: "load" }
+          )
+          const frame = page.frame(page.locator("iframe"))
+          yield* frame.locator("#handle").dragTo(page.locator("#end")).pipe(Deadline.within("3 seconds"))
+          assert.strictEqual(yield* page.locator("output").readText, "down up")
+        })), timeout)
+
+      it.effect("refuses input by coordinates into a frame it can't map", () =>
+        Effect.scoped(Effect.gen(function*() {
+          // Every backend with native point conversion maps the frame
+          if (yield* fullySupports("boundingBox.frameTransforms")) return
+          const { origin, crossSite } = yield* site
+          const page = yield* newPage
+          yield* page.goto(
+            fixtureUrl(
+              origin,
+              `<!doctype html><style>body{margin:0}</style><div style="perspective:400px">${
+                framed(fixtureUrl(crossSite, offCentre(90)), "transform:rotateY(35deg)")
+              }</div>`
+            ),
+            { waitUntil: "load" }
+          )
+          const frame = page.frame(page.locator("iframe"))
+          assert.strictEqual(yield* frame.locator("#go").count, 1)
+          const error = yield* page.mouse.click({ x: 190, y: 140 }).pipe(Effect.flip)
+          assert.deepInclude((error as { readonly reason: unknown }).reason, {
+            _tag: "Unsupported",
+            capability: "boundingBox.frameTransforms"
+          })
+          assert.strictEqual(yield* frame.locator("#out").readText, "")
+        })), timeout)
+
+      it.effect("captures an element in a scaled frame", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* newPage
+          yield* page.goto(
+            fixtureUrl(
+              origin,
+              `<!doctype html><style>body{margin:0}</style>${
+                framed(fixtureUrl(origin, offCentre(90)), "transform:scale(.5)")
+              }`
+            ),
+            { waitUntil: "load" }
+          )
+          const target = page.frame(page.locator("iframe")).locator("#go")
+          const shot = yield* page.screenshot({ area: { element: target } }).pipe(Deadline.within("3 seconds"))
+          const view = new DataView(shot.buffer, shot.byteOffset, shot.byteLength)
+          const size = { width: view.getUint32(16), height: view.getUint32(20) }
+          assert.closeTo(size.width, 10, 1, JSON.stringify(size))
+          assert.closeTo(size.height, 5, 1, JSON.stringify(size))
+          const red = pngRegion(shot, { x: 0, y: 0, ...size })
+            .filter((pixel) => pixel[0]! > 240 && pixel[1]! < 10 && pixel[2]! < 10)
+          assert.isAtLeast(red.length, 36, "pixels of the red button")
+        })), timeout)
 
       for (const mode of ["visible control", "explicit scroll control", "automatic scroll"] as const) {
         it.effect(`clicks a wholly hidden nested-scroller link: ${mode}`, () =>
@@ -3689,12 +4018,20 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         "clicks normally after a click whose mousedown removes its iframe",
         () =>
           Effect.scoped(Effect.gen(function*() {
-            const { url } = yield* fixture(() =>
-              `<iframe srcdoc='<div id="go" style="height:40px">Go</div><script>go.addEventListener("mousedown",()=>frameElement.remove())</script>'></iframe><button id="b" style="display:block;width:100px;height:40px">Next</button><script>window.events=[];for(const type of ["mousedown","mouseup","click"])document.addEventListener(type,e=>events.push(e.type+" "+e.target.id+" "+e.buttons),true)</script>`
+            // Cross-site, so the input goes to the frame's own context. The frame is busy while its parent removes it
+            const { origin, crossSite } = yield* site
+            const child =
+              `<div id="go" style="height:40px">Go</div><script>go.addEventListener("mousedown",()=>{parent.postMessage("remove","*");const end=Date.now()+200;while(Date.now()<end);})</script>`
+            const url = fixtureUrl(
+              origin,
+              `<iframe src="${
+                fixtureUrl(crossSite, child)
+              }"></iframe><button id="b" style="display:block;width:100px;height:40px">Next</button><script>onmessage=()=>document.querySelector("iframe").remove();window.events=[];for(const type of ["mousedown","mouseup","click"])document.addEventListener(type,e=>events.push(e.type+" "+e.target.id+" "+e.buttons),true)</script>`
             )
             const page = yield* newPage
             yield* page.goto(url, { waitUntil: "load" })
             yield* page.frame(page.locator("iframe")).locator("#go").click().pipe(Deadline.within("1 second"))
+            yield* page.locator("iframe").pipe(Expect.toHaveCount(0))
             yield* page.locator("#b").click().pipe(Deadline.within("1 second"))
             const events = yield* page.evaluateInMainWorld(() =>
               (globalThis as unknown as { events: Array<string> }).events

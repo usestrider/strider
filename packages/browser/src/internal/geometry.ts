@@ -5,12 +5,12 @@ import * as Reason from "../Reason.ts"
 import type * as Target from "../Target.ts"
 import * as Adapter from "./adapter.ts"
 import * as Kit from "./adapterKit.ts"
+import type { Matrix as PlaneMatrix } from "./matrix.ts"
 
 const finite = Schema.Number.check(Schema.isFinite())
 export const Point = Schema.Struct({ x: finite, y: finite })
 export type Point = typeof Point.Type
-export const Matrix = Schema.Tuple([finite, finite, finite, finite, finite, finite, finite, finite, finite])
-export type Matrix = typeof Matrix.Type
+const Matrix = Schema.Tuple([finite, finite, finite, finite, finite, finite, finite, finite, finite])
 const Quad = Schema.Tuple([Point, Point, Point, Point])
 export const Data = Schema.Struct({
   quads: Schema.Array(Quad),
@@ -29,11 +29,6 @@ export interface Result {
   readonly data: Data
 }
 
-export const project = (m: Matrix, p: Point): Point => {
-  const w = m[6] * p.x + m[7] * p.y + m[8]
-  return { x: (m[0] * p.x + m[1] * p.y + m[2]) / w, y: (m[3] * p.x + m[4] * p.y + m[5]) / w }
-}
-
 /** A native border quad defines the projectivity of its plane, before any bounds are taken. */
 export const fromQuad = (
   q: Data["quads"][number],
@@ -41,7 +36,7 @@ export const fromQuad = (
   height: number,
   x: number,
   y: number
-): Matrix | null => {
+): PlaneMatrix | null => {
   if (width === 0 || height === 0) return null
   const [p0, p1, p2, p3] = q
   const dx1 = p1.x - p2.x, dx2 = p3.x - p2.x, dx3 = p0.x - p1.x + p2.x - p3.x
@@ -294,26 +289,119 @@ export const dom = function(
     data.matrix = mapQuad(quad, data.width, data.height, data.contentX, data.contentY)
     return finish(data)
   }
-  // Without native point conversion, an axis-aligned frame rect supplies its scale and origin.
-  // Inspect the flat tree (including serialized closed roots) only to reject ambiguous orientation;
-  // never recover layout positions or reconstruct transformed element corners.
+  // Without native point conversion, compose the 2D linear part of each ancestor's transforms, and take the
+  // translation from the browser's own bounding rect (serialized closed roots included, through the flat tree).
+  // Nothing here recovers layout positions.
+  const refused = () =>
+    finish({
+      ...data,
+      hint:
+        "This browser cannot compose a frame rect through perspective, preserved 3D depth, or a motion path whose turn it can't read: an automatic angle on a shape other than `path()`, at a corner, or at a distance that isn't a length, a percentage, or `calc()` of one of each; native frame point conversion is unavailable"
+    })
+  const near = (n: number) => Math.abs(n) < 1e-9
+  // The linear part, mapping (x, y) to (a x + c y, b x + d y)
+  let a = 1, b = 0, c = 0, d = 1
+  let perspective = false, preserved = false, tilted = false
   for (const node of chain) {
     const s = getComputedStyle(node)
-    const m = s.transform === "none" ? null : new DOMMatrixReadOnly(s.transform)
-    const scale = s.scale === "none" ? [] : s.scale.split(" ").map(Number)
+    // No transform is drawn on an element without a box of its own, or on an inline box; the iframe is replaced
     if (
-      (m !== null && (!m.is2D || m.b !== 0 || m.c !== 0 || m.a <= 0 || m.d <= 0)) ||
-      s.rotate !== "none" || s.perspective !== "none" || s.offsetPath !== "none" ||
-      s.translate.split(" ").length > 2 || scale.length > 2 || scale.some((value) => !(value > 0))
-    ) {
-      return finish({
-        ...data,
-        hint:
-          "This browser cannot reliably compose a frame rect through rotation, skew, reflection, 3D, perspective, or motion paths; native frame point conversion is unavailable"
-      })
+      s.display === "contents" ||
+      (s.display === "inline" && node !== element &&
+        Reflect.apply(namespaceGetter, node, []) === "http://www.w3.org/1999/xhtml")
+    ) continue
+    const own = new DOMMatrix()
+    const moved = s.translate === "none" ? [] : s.translate.split(" ")
+    if (moved.length > 2) own.translateSelf(0, 0, number(moved[2]!))
+    if (s.rotate !== "none") {
+      const parts = s.rotate.split(" ")
+      const angle = number(parts[parts.length - 1]!)
+      const axis = parts.length === 4
+        ? parts.slice(0, 3).map(Number)
+        : parts[0] === "x"
+        ? [1, 0, 0]
+        : parts[0] === "y"
+        ? [0, 1, 0]
+        : [0, 0, 1]
+      own.rotateAxisAngleSelf(axis[0]!, axis[1]!, axis[2]!, angle)
     }
+    if (s.scale !== "none") {
+      const [x, y, z] = s.scale.split(" ").map(Number)
+      own.scaleSelf(x!, y ?? x!, z ?? 1)
+    }
+    if (s.offsetPath !== "none" && s.offsetPath !== undefined) {
+      let angle = number(s.offsetRotate.replace(/auto|reverse/, ""))
+      if (/auto|reverse/.test(s.offsetRotate)) {
+        // An automatic angle follows the path's tangent, which a detached SVG path of the same data gives
+        const d = /^path\("(.*)"\)$/.exec(s.offsetPath)?.[1]
+        if (d === undefined) return refused()
+        const path = document.createElementNS("http://www.w3.org/2000/svg", "path")
+        path.setAttribute("d", d)
+        const length = path.getTotalLength()
+        // The distance's computed value: a length, a percentage of the path's, or `calc()` of one of each
+        const distance = /^(?:calc\()?(-?[\d.e+-]+)(px|%)(?: ([+-]) (-?[\d.e+-]+)(px|%)\))?$/.exec(s.offsetDistance)
+        if (distance === null || distance[2] === distance[5]) return refused()
+        const measured = (value: string, unit: string) => Number(value) * (unit === "%" ? length / 100 : 1)
+        const along = measured(distance[1]!, distance[2]!) + (distance[3] === undefined
+          ? 0
+          : measured(distance[4]!, distance[5]!) * (distance[3] === "-" ? -1 : 1))
+        const closed = /z\s*$/i.test(d)
+        const wrap = (l: number) => ((l % length) + length) % length
+        const clamp = (l: number) => Math.min(Math.max(l, 0), length)
+        const at = closed ? wrap(along) : clamp(along)
+        const point = (l: number) => path.getPointAtLength(closed ? wrap(l) : clamp(l))
+        // The path's direction on each side of the distance, none past an open path's end
+        const [before, after] = ([[at - .01, at], [at, at + .01]] as const).map(([start, end]) => {
+          const from = point(start)
+          const to = point(end)
+          const x = to.x - from.x, y = to.y - from.y
+          return x === 0 && y === 0 ? undefined : Math.atan2(y, x) * 180 / Math.PI
+        })
+        // A curve turns far less than a degree over so short a length, so sides that differ by more meet at a corner,
+        // where the path has no direction
+        const turn = before === undefined || after === undefined ? 0 : ((after - before + 540) % 360) - 180
+        if (Math.abs(turn) > 1) return refused()
+        angle += (before ?? after ?? 0) + turn / 2 + (s.offsetRotate.includes("reverse") ? 180 : 0)
+      }
+      own.rotateSelf(angle)
+    }
+    if (s.transform !== "none") own.multiplySelf(new DOMMatrixReadOnly(s.transform))
+    const deep = !near(own.m13) || !near(own.m23) || !near(own.m43)
+    // Perspective changes the plane only of content that leaves it, and preserved 3D only where a tilted box holds
+    // content with depth of its own
+    if (!near(own.m14) || !near(own.m24) || (deep && (perspective || (preserved && tilted)))) return refused()
+    const w = own.m44
+    ;[a, b, c, d] = [
+      (a * own.a + c * own.b) / w,
+      (b * own.a + d * own.b) / w,
+      (a * own.c + c * own.d) / w,
+      (b * own.c + d * own.d) / w
+    ]
+    const tilts = !near(own.m31) || !near(own.m32)
+    tilted = preserved ? tilted || tilts : tilts
+    perspective = s.perspective !== "none" || (preserved && perspective)
+    preserved = s.transformStyle === "preserve-3d"
   }
-  data.matrix = mapQuad(rectangle(rect), data.width, data.height, data.contentX, data.contentY)
+  // An upright frame's rect is its border box, scaled and moved
+  if (near(b) && near(c) && a > 0 && d > 0) {
+    data.matrix = mapQuad(rectangle(rect), data.width, data.height, data.contentX, data.contentY)
+    return finish(data)
+  }
+  const zoom = (element as Element & { currentCSSZoom?: number }).currentCSSZoom ??
+    chain.reduce((z, n) => z * (number(getComputedStyle(n).zoom) || 1), 1)
+  const turned = ([[0, 0], [data.width, 0], [data.width, data.height], [0, data.height]] as const).map(([x, y]) => ({
+    x: zoom * (a * x + c * y),
+    y: zoom * (b * x + d * y)
+  }))
+  const [left, top, right, bottom] = bounds(turned) as [number, number, number, number]
+  // A size the rect doesn't have means something turned or scaled the frame that wasn't composed. A zoomed frame's
+  // borders are snapped to device pixels, which the computed widths don't say
+  const tolerance = zoom === 1 ? .1 : 2
+  if (
+    !(Math.abs(right - left - rect.width) < tolerance) || !(Math.abs(bottom - top - rect.height) < tolerance)
+  ) return refused()
+  quad = turned.map((p) => ({ x: p.x - left + rect.left, y: p.y - top + rect.top })) as Q
+  data.matrix = mapQuad(quad, data.width, data.height, data.contentX, data.contentY)
   return finish(data)
 }
 
