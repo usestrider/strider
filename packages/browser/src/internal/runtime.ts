@@ -2097,11 +2097,10 @@ const withFrames = <A extends Answer | { readonly _tag: "Restart" } | Navigating
     const applying = request.apply && Engine.appliesInRound(request.action)
     const compare = () =>
       readFrames(runtime, page, hops, id, (index) => ({ seen: seen![index]! }), request.checks.rendered)
-    const collectAfter = watch.token !== undefined
     // Whether the round itself must still ask, after the element's checks, about iframes that no point is mapped through
     const pointless = (answer: A): answer is A & Answer =>
       "response" in answer && answer.response._tag === "Ready" && answer.response.point === null
-    if (collectAfter) {
+    if (watch.token !== undefined) {
       const answer = yield* round
       if (!("response" in answer) || answer.response._tag !== "Ready") return answer
       const started = watch.started()
