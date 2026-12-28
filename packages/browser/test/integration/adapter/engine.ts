@@ -7416,6 +7416,7 @@ src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">`
             const rows: ReadonlyArray<readonly [symbol: string, name: string]> = [
               // A textbox gives what the copy draws, which a title isn't
               [`<g role="textbox"><title>tip</title>${path}</g>`, "one two"],
+              [`<g role="textbox"><path d="M0 0h5v5z"><title>tip</title></path></g>`, "one two"],
               [`<g role="listbox"><switch><text>first</text><text ${option}>opt</text></switch></g>`, "one two"],
               [`<g role="listbox" aria-owns="o"/><defs><text ${option} id="o">opt</text></defs>`, "one two"],
               // A label reference finds what the copy keeps, drawn or not
