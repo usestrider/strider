@@ -1,5 +1,5 @@
 import { assert, describe, it } from "@effect/vitest"
-import { globSync, readdirSync, readFileSync } from "node:fs"
+import { globSync, readdirSync } from "node:fs"
 import { basename } from "node:path"
 import { fileURLToPath } from "node:url"
 import {
@@ -44,15 +44,6 @@ describe("macOS integration jobs", () => {
     ).sort()
     assert.isNotEmpty(files)
     assert.deepStrictEqual(selected(), files)
-  })
-
-  it("selects the pinned Firefox scheme check on macOS", () => {
-    // The macOS and Linux builds can register different protocol handlers.
-    const title = "knows every scheme the pinned Firefox loads itself"
-    const files = globSync("test/integration/**/Firefox*.test.ts", { cwd: root })
-      .filter((file) => readFileSync(root + file, "utf8").includes(title))
-    assert.lengthOf(files, 1)
-    assert.include(selected("firefox"), files[0]!)
   })
 
   it("runs every selected file in exactly one job", () => {

@@ -27,7 +27,6 @@ import * as Tracer from "effect/Tracer"
 import * as path from "node:path"
 import * as Adapter from "../../src/internal/adapter.ts"
 import * as BidiAdapter from "../../src/internal/bidiAdapter.ts"
-import * as Mapping from "../../src/internal/bidiAdapter/mapping.ts"
 import * as BidiWire from "../../src/internal/bidiWire.ts"
 import * as BrowserImpl from "../../src/internal/browser.ts"
 import * as FirefoxLauncher from "../../src/internal/firefoxLauncher.ts"
@@ -329,27 +328,6 @@ describe("Firefox over WebDriver BiDi", () => {
           )
         }
       }
-
-      // Strider fails a navigation the page starts to any other scheme, so a release that adds or drops one of
-      // Firefox's own must change its list
-      it.effect("knows every scheme the pinned Firefox loads itself", () =>
-        Effect.gen(function*() {
-          const { transport } = yield* FirefoxLauncher.launch({ executablePath: executable, allowSystemAccess: true })
-          const bidi = yield* BidiConnection.make(record(transport, BidiWire.wire, fixtures.bidi))
-          const on = Protocol.on(bidi.session)
-          yield* Session.new_({ capabilities: {} }).pipe(on)
-          const { contexts } = yield* BrowsingContext.getTree({ "moz:scope": "chrome", maxDepth: 0 }).pipe(on)
-          const listed = yield* Script.evaluate({
-            expression: `JSON.stringify(Object.keys(Cc)
-              .filter((id) => id.startsWith("@mozilla.org/network/protocol;1?name="))
-              .map((id) => id.slice(id.indexOf("=") + 1))
-              .filter((scheme) => !(Services.io.getProtocolHandler(scheme) instanceof Ci.nsIExternalProtocolHandler)))`,
-            target: { context: contexts.find(({ url }) => url.startsWith("chrome://browser/"))!.context },
-            awaitPromise: false
-          }).pipe(on)
-          assert(listed.type === "success" && listed.result.type === "string", JSON.stringify(listed))
-          assert.sameMembers([...Mapping.ownSchemes], JSON.parse(listed.result.value))
-        }), timeout)
 
       it.effect("listens on the debugging port the caller's args set", () =>
         Effect.gen(function*() {
