@@ -307,35 +307,44 @@ export const anyFrame = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer
         timeout
       )
 
-      it.effect(
-        "stops a stray click when the covering frame handles pointerdown first",
-        () =>
-          Effect.scoped(Effect.gen(function*() {
-            const { origin } = yield* site
-            const page = yield* newPage
-            const cover = `<script>addEventListener('pointerdown', e => e.stopImmediatePropagation(), true)</script>
+      for (const scenario of ["the covering frame handles pointerdown first", "another button is held"] as const) {
+        it.effect(
+          `stops a stray click when ${scenario}`,
+          () =>
+            Effect.scoped(Effect.gen(function*() {
+              const { origin } = yield* site
+              const page = yield* newPage
+              const held = scenario === "another button is held"
+              const cover = `${
+                held ? "" : "<script>addEventListener('pointerdown', e => e.stopImmediatePropagation(), true)</script>"
+              }
             <style>button { position:fixed; inset:0; width:100%; height:100% }</style>${button("Decoy")}`
-            yield* page.goto(
-              fixtureUrl(
-                origin,
-                `<style>button, iframe { position:fixed; left:0; top:0; width:200px; height:100px; border:0 }
+              yield* page.goto(
+                fixtureUrl(
+                  origin,
+                  `<style>button, iframe { position:fixed; left:0; top:0; width:200px; height:100px; border:0 }
                 iframe { top:200px }</style>${button("Main")}${frame(origin, cover)}
                 <script>document.querySelector('button').addEventListener('mousemove', () => {
                   const other = document.querySelector('iframe')
                   other.style.top = '0px'
                   setTimeout(() => other.style.top = '200px', 500)
                 }, {once:true})</script>`
-              ),
-              { waitUntil: "load" }
-            )
-            yield* page.getByRole("button", { name: "Main" }).click()
-            assert.deepEqual({
-              main: yield* page.locator("#out").readText,
-              decoy: yield* page.frame(page.locator("iframe")).locator("#out").readText
-            }, { main: "clicked", decoy: "" })
-          })),
-        timeout
-      )
+                ),
+                { waitUntil: "load" }
+              )
+              if (held) {
+                yield* page.mouse.move({ x: 300, y: 50 })
+                yield* page.mouse.hold("right")
+              }
+              yield* page.getByRole("button", { name: "Main" }).click()
+              assert.deepEqual({
+                main: yield* page.locator("#out").readText,
+                decoy: yield* page.frame(page.locator("iframe")).locator("#out").readText
+              }, { main: "clicked", decoy: "" })
+            })),
+          timeout
+        )
+      }
 
       it.effect(
         "keeps main-document input safe when a child iframe shifts over it after the last check",
