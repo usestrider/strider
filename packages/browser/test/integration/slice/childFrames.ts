@@ -351,6 +351,26 @@ export const childFrames = (name: string, backend: Layer.Layer<Browser.Browser, 
       // the page's own when the whole page closes
       if (name === "Chromium") {
         it.effect(
+          "releases Shift on the page after a double-click removes its cross-site iframe",
+          () =>
+            Effect.gen(function*() {
+              const page = yield* removedOn("mousedown")
+              yield* page.evaluateInMainWorld(() => {
+                for (const type of ["keydown", "keyup"] as const) {
+                  window.addEventListener(type, (event) => {
+                    if (event.key === "Shift") document.title += type
+                  })
+                }
+              })
+              yield* page.frame(page.locator("iframe")).locator("button").dblclick({ modifiers: ["Shift"] }).pipe(
+                Deadline.within("3 seconds")
+              )
+              assert.strictEqual(yield* page.evaluateInMainWorld(() => document.title), "keydownkeyup")
+            }),
+          timeout
+        )
+
+        it.effect(
           "completes a double-click whose first press navigates its cross-site iframe to the parent's site",
           () =>
             Effect.gen(function*() {
