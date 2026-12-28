@@ -4254,7 +4254,8 @@ export function engine(
    * `before` giving the code unit rendered before it, for `capitalize`. Its first letter is read in the style
    * `firstLetter` gives, if any. Only text with a layout box is transformed: text that isn't rendered, as in a
    * `display: none` subtree, is read as written. Where the text joins generated strings, each is transformed for
-   * itself: `starts` gives, by the offset where one begins, the code unit rendered before it.
+   * itself: `runs` gives, by the offset where one begins, the code unit rendered before it, and is read only where
+   * some part of the text is transformed.
    */
   const transformed = (
     text: string,
@@ -4262,7 +4263,7 @@ export function engine(
     style: CSSStyleDeclaration,
     before: () => string,
     firstLetter: () => CSSStyleDeclaration | undefined,
-    starts?: ReadonlyMap<number, string>
+    runs?: () => ReadonlyMap<number, string>
   ): string => {
     if (text === "") return text
     const transform = caseTransform(style)
@@ -4275,6 +4276,7 @@ export function engine(
       if (as === "capitalize") return capitalize(part, previous())
       return changeCase(part, as === "uppercase", languageOf(element))
     }
+    let starts: ReadonlyMap<number, string> | undefined
     // A part of the text, which begins at `from`, a string at a time
     const casedRuns = (
       from: number,
@@ -4282,6 +4284,8 @@ export function engine(
       as: ReturnType<typeof caseTransform>,
       previous: () => string
     ): string => {
+      if (as === undefined) return part
+      starts ??= runs?.()
       let out = ""
       let at = 0
       for (let end = 1; end <= part.length; end++) {
@@ -4343,16 +4347,13 @@ export function engine(
         ? (readThrough(boxKind(element, getComputedStyle(element))) ? characterBefore(element) : " ")
         : (pseudo === "::after" ? lastRenderedIn(element, false) : startOfContent(element)) ?? characterBefore(element)
     // Where each generated string begins in the content, which `separated` may have moved by one
-    const starts = new Map<number, string>()
-    if (pseudo !== undefined) {
+    const runs = (): ReadonlyMap<number, string> => {
+      const starts = new Map<number, string>()
+      if (pseudo === undefined) return starts
       const read = parseCssContent(element, style.content, pseudo, undefined, style, starts)
-      if (content !== read) {
-        const offsets = [...starts]
-        starts.clear()
-        for (const [offset, unit] of offsets) starts.set(offset + 1, unit)
-      }
+      return content === read ? starts : new Map([...starts].map(([offset, unit]) => [offset + 1, unit]))
     }
-    return transformed(content, element, style, before, () => cachedFirstLetterStyle(element, pseudo), starts)
+    return transformed(content, element, style, before, () => cachedFirstLetterStyle(element, pseudo), runs)
   }
 
   /**
