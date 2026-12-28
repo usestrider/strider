@@ -140,6 +140,61 @@ export const childFrames = (name: string, backend: Layer.Layer<Browser.Browser, 
       )
 
       it.effect(
+        "retries a double-click when a parent guard stops both clicks but an earlier listener hides both pointerdowns",
+        () =>
+          Effect.gen(function*() {
+            const page = yield* show(
+              `<iframe id="target" style="position:absolute;left:0;top:0" srcdoc="${escaped(counting)}"></iframe>`
+            )
+            yield* page.evaluateInMainWorld(() => {
+              const target = document.querySelector<HTMLIFrameElement>("#target")!
+              const replacement = target.cloneNode() as HTMLIFrameElement
+              // After the last check, both presses go to the parent instead.
+              target.contentWindow!.addEventListener("mousemove", () => {
+                target.style.left = "400px"
+              }, { once: true })
+              let presses = 0
+              window.addEventListener("pointerdown", (event) => {
+                presses++
+                event.stopImmediatePropagation()
+              }, true)
+              window.addEventListener("mouseup", () => {
+                if (presses === 2) target.replaceWith(replacement)
+              }, true)
+            })
+            yield* page.frame(page.locator("#target")).locator("button").dblclick().pipe(Deadline.within("3 seconds"))
+            yield* assertClicks(page, 2)
+          }),
+        timeout
+      )
+
+      it.effect(
+        "retries a click made while another button is held when its press lands in the parent",
+        () =>
+          Effect.gen(function*() {
+            const page = yield* show(
+              `<iframe id="target" style="position:absolute;left:0;top:0" srcdoc="${escaped(counting)}"></iframe>`
+            )
+            // A press made while another button is held fires no `pointerdown`
+            yield* page.mouse.move({ x: 600, y: 400 })
+            const held = yield* page.mouse.hold("right")
+            yield* page.evaluateInMainWorld(() => {
+              const target = document.querySelector<HTMLIFrameElement>("#target")!
+              const replacement = target.cloneNode() as HTMLIFrameElement
+              // After the last check, the press goes to the parent instead, whose release ends the target's document
+              target.contentWindow!.addEventListener("mousemove", () => {
+                target.style.left = "400px"
+              }, { once: true })
+              window.addEventListener("mouseup", () => target.replaceWith(replacement), { capture: true, once: true })
+            })
+            yield* page.frame(page.locator("#target")).locator("button").click().pipe(Deadline.within("3 seconds"))
+            yield* assertClicks(page, 1)
+            yield* held.release
+          }),
+        timeout
+      )
+
+      it.effect(
         "does not replay a double-click after the first click replaces its frame and the sibling navigates",
         () =>
           Effect.gen(function*() {
