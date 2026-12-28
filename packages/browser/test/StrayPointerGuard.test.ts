@@ -432,7 +432,7 @@ describe.each([false, true])("multi-document pointer guard, answersInTurn: %s", 
         let gestures = 0
         const h = yield* makeHarness({
           contentFrame: () => Effect.succeedSome(frame),
-          sees: (document) => document === shown ? "!" : "+div#cover (in another document)",
+          sees: (document) => document === shown ? "!" : "div#cover (in another document)",
           onInput: () =>
             Effect.sync(() => {
               gestures++
@@ -474,7 +474,7 @@ describe.each([false, true])("multi-document pointer guard, answersInTurn: %s", 
               ? Effect.succeed({ _tag: "Value" as const, value: { type: "boolean" as const, value: true } })
               : Effect.succeed({
                 _tag: "Value" as const,
-                value: { type: "string" as const, value: "+div#cover (in another document)" }
+                value: { type: "string" as const, value: "div#cover (in another document)" }
               })
             // Allow a round trip before the old document ends. An answer still in flight then is lost.
             return change === "starts navigating" ? answer : Effect.delay(answer, "1 millis")
@@ -568,7 +568,7 @@ describe.each([false, true])("multi-document pointer guard, answersInTurn: %s", 
             : document === siblingDoc
             ? Effect.succeed({
               _tag: "Value" as const,
-              value: { type: "string" as const, value: "+div#cover (in another document)" }
+              value: { type: "string" as const, value: "div#cover (in another document)" }
             })
             : undefined
         }
@@ -687,7 +687,7 @@ describe.each([false, true])("multi-document pointer guard, answersInTurn: %s", 
           document === siblingDoc && call.functionDeclaration === Runtime.strayPointerGuardDisarm
             ? Effect.succeed({
               _tag: "Value" as const,
-              value: { type: "string" as const, value: "+button#decoy (in another document)" }
+              value: { type: "string" as const, value: "button#decoy (in another document)" }
             })
             : undefined
       })
@@ -714,7 +714,7 @@ describe.each([false, true])("multi-document pointer guard, answersInTurn: %s", 
           request.op === "disarm" ? { _tag: "Guarded", blocked: null, decided: false } : undefined,
         onEvaluate: (_document, _realm, call): Effect.Effect<Adapter.RemoteResult> | undefined =>
           call.functionDeclaration === Runtime.strayPointerGuardDisarm && h.inputDispatches === 1
-            ? Effect.succeed({ _tag: "Value", value: { type: "string", value: "+body (in another document)" } })
+            ? Effect.succeed({ _tag: "Value", value: { type: "string", value: "body (in another document)" } })
             : undefined
       })
       yield* Effect.scoped(Effect.gen(function*() {
@@ -781,7 +781,7 @@ describe.each([false, true])("multi-document pointer guard, answersInTurn: %s", 
             ? Effect.succeed({
               _tag: "Value" as const,
               value: attempt === 1
-                ? { type: "string" as const, value: "+button#decoy (in another document)" }
+                ? { type: "string" as const, value: "button#decoy (in another document)" }
                 : { type: "null" as const }
             })
             : undefined
@@ -837,7 +837,7 @@ describe.each([false, true])("multi-document pointer guard, answersInTurn: %s", 
             return Effect.succeed({
               _tag: "Value" as const,
               value: attempt === 1
-                ? { type: "string" as const, value: "+button#decoy (in another document)" }
+                ? { type: "string" as const, value: "button#decoy (in another document)" }
                 : { type: "null" as const }
             })
           }
@@ -1092,7 +1092,7 @@ describe.each([false, true])("multi-document pointer guard, answersInTurn: %s", 
             // Invalid forged text must be rejected defensively by validateStrayBlocked.
             return Effect.succeed({
               _tag: "Value" as const,
-              value: { type: "string" as const, value: "+forged secret payload" }
+              value: { type: "string" as const, value: "forged secret payload" }
             })
           }
           return undefined
@@ -1274,13 +1274,13 @@ describe.each([false, true])("multi-document pointer guard, answersInTurn: %s", 
     assert.deepStrictEqual(dispatch("mousedown", true, btn), { prevented: true, stopped: true })
     assert.deepStrictEqual(dispatch("mouseup", true, btn), { prevented: true, stopped: true })
     assert.deepStrictEqual(dispatch("click", true, btn), { prevented: true, stopped: true })
-    assert.strictEqual(disarm(scopeA, 84), "+button#drop.zone.active (in another document)")
+    assert.strictEqual(disarm(scopeA, 84), "button#drop.zone.active (in another document)")
     assert.strictEqual(countListeners(), 0)
 
     // 6. Non-Element target falls back to "another document".
     arm(scopeA, 85)
     assert.deepStrictEqual(dispatch("pointerdown", true, {}), { prevented: true, stopped: true })
-    assert.strictEqual(disarm(scopeA, 85), "+another document")
+    assert.strictEqual(disarm(scopeA, 85), "another document")
     assert.strictEqual(countListeners(), 0)
 
     // A press whose pointerdown never gets here is stopped too, and reported as such.
@@ -1288,7 +1288,7 @@ describe.each([false, true])("multi-document pointer guard, answersInTurn: %s", 
       arm(scopeA, seq)
       assert.deepStrictEqual(dispatch(start, true, btn), { prevented: true, stopped: true })
       assert.deepStrictEqual(dispatch("click", true, btn), { prevented: true, stopped: true })
-      assert.strictEqual(disarm(scopeA, seq), "-button#drop.zone.active (in another document)")
+      assert.strictEqual(disarm(scopeA, seq), "button#drop.zone.active (in another document)")
     }
 
     // 7. A replaced document, which `document.open()` does along with removing the window's listeners, gets the guard
@@ -1340,7 +1340,7 @@ const heldGuardCalls = Effect.fnUntraced(function*(options: {
   const h = yield* makeHarness({
     answersInTurn: options.answersInTurn,
     contentFrame: () => Effect.succeedSome(frames[0]!.frame),
-    sees: (document) => nameOf(document) === options.stopped ? "+div#cover (in another document)" : undefined,
+    sees: (document) => nameOf(document) === options.stopped ? "div#cover (in another document)" : undefined,
     onInput: () =>
       Effect.sync(() => {
         inputs.push([...sent])
@@ -1393,7 +1393,7 @@ const heldGuardCalls = Effect.fnUntraced(function*(options: {
         return Effect.sleep(options.stoppedMillis ?? 1).pipe(
           Effect.as({
             _tag: "Value" as const,
-            value: { type: "string" as const, value: "+div#cover (in another document)" }
+            value: { type: "string" as const, value: "div#cover (in another document)" }
           })
         )
       }
@@ -1453,6 +1453,19 @@ const heldGuardCalls = Effect.fnUntraced(function*(options: {
 /** Lets every fiber that can run do so, well within the 40 ms the calls take turns for. */
 const settle = TestClock.adjust("1 millis")
 
+it("distinguishes target, stray and witness reports even when a target report fits the stray description pattern", () => {
+  const by = "button#cover (in another document)"
+  assert.deepStrictEqual(Runtime.reportedStrayVerdict(by), Option.some({ _tag: "Blocked", by }))
+  assert.deepStrictEqual(Runtime.reportedStrayVerdict("!"), Option.some({ _tag: "Landed" }))
+  assert.deepStrictEqual(Runtime.reportedTargetVerdict(by), Option.none())
+  assert.deepStrictEqual(Runtime.reportedTargetVerdict("!"), Option.none())
+  for (const blocked of [null, by]) {
+    const report = "=" + (blocked ?? "")
+    assert.deepStrictEqual(Runtime.reportedTargetVerdict(report), Option.some({ blocked }))
+    assert.deepStrictEqual(Runtime.reportedStrayVerdict(report), Option.none())
+  }
+})
+
 describe("a target's guard that reports as its document ends", () => {
   for (
     const { target, sibling, presses, change, sent } of [
@@ -1495,7 +1508,7 @@ describe("a target's guard that reports as its document ends", () => {
           answersInTurn: true,
           contentFrame: () => Effect.succeedSome(targetFrame),
           sees: (document) =>
-            sibling === true && document === siblingDoc ? "+div#cover (in another document)" : undefined,
+            sibling === true && document === siblingDoc ? "div#cover (in another document)" : undefined,
           onEvaluate: (_document, _realm, call): Effect.Effect<Adapter.RemoteResult> | undefined => {
             if (call.functionDeclaration !== Engine.run) return undefined
             const raw = call.arguments[0]

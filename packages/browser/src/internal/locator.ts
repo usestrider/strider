@@ -2984,7 +2984,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
    * together back to back, and the second answer waits about 40 ms. A document can then end before its removal is sent,
    * so what its guard reported as it saw it (`reported`) counts too. What the target's guard reported that it decided,
    * as its document ended, stands in for its removal's answer only where that settled with none, the document gone;
-   * with no report either, a gesture another document stopped is sent again, save in the case below. Every
+   * with no report either, a gesture another document stopped is sent again. Every
    * non-navigating stray document's disarm settles before releasing `page.input` (and any still in flight on
    * interruption are held via `page.inputGuard`), while navigating ones finish detached in `model.scope`.
    * Verdict precedence: if a witness saw a press, return `None`, whatever any guard stopped; else if the target guard
@@ -2992,11 +2992,9 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
    * `dblclick` or a `tap` whose handler removed its iframe), return `None`; else retry if any stray document reported a
    * block (without waiting on the target's disarm if `sourceFrame` has or starts a pending navigation, except where the
    * guards report and the gesture sent two or more `presses`: a press that was stopped can then follow one the target
-   * accepted). A stray block is overruled in one more case: no stray guard's first event was a `pointerdown`, and the
-   * target's document is gone, so its guard answers nothing and reported nothing. The gesture began in the target then,
-   * as a tap whose `touchstart` removes its iframe, the rest of which the parent document gets from its `mousedown` on;
-   * return `None`. No decision and no block returns `None`: the guards survive `document.open()`, and the events they
-   * still don't see, on the browser's own media controls or behind a page's earlier listener, may have arrived.
+   * accepted), also where the target's document is gone and reported nothing. No decision and no block returns `None`:
+   * the guards survive `document.open()`, and the events they still don't see, on the browser's own media controls or
+   * behind a page's earlier listener, may have arrived.
    */
   private disarmSent(
     document: Target.DocumentId,
@@ -3109,17 +3107,13 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         )
       )
       let strayBlocked: string | undefined
-      let strayPointerdown = false
       // A press a witness saw is one the target accepted: it isn't sent again, whatever stopped another
       let landed = false
       // A document that ended first answers no removal, so what it reported counts too
       for (const result of [...strayResults, ...reported.map(Runtime.reportedStrayVerdict)]) {
         if (Option.isNone(result)) continue
         if (result.value._tag === "Landed") landed = true
-        else {
-          strayBlocked ??= result.value.by
-          strayPointerdown ||= result.value.pointerdown
-        }
+        else strayBlocked ??= result.value.by
       }
       if (strayBlocked === undefined) {
         const immediate = yield* settledDecided()
@@ -3166,8 +3160,6 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       if (target === undefined) return Option.some(strayBlocked)
       if (target.blocked !== null) return Option.some(target.blocked)
       if (target.decided) return Option.none()
-      // With no `pointerdown` stopped and the target's document gone, the gesture began in the target
-      if (!strayPointerdown && target.gone) return Option.none()
       return Option.some(strayBlocked)
     })
   }

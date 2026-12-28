@@ -3272,10 +3272,9 @@ export const insertedLineBreak = (
  * leaks listeners. A trusted gesture-start event (`pointerdown`, `mousedown`, `touchstart`) triggers `blocked`, so a
  * cross-frame `dragTo` drop's `pointerup` and `mouseup` in the destination document are not blocked. A press is
  * stopped where its `pointerdown` never gets here, as when a page's earlier listener stops it, or another button is
- * held. Once blocked, that event and every remaining guarded event are stopped, and the guard notes whether it was a
- * `pointerdown`: a tap that began in a frame its `touchstart` removed can reach the parent document from its
- * `mousedown` on, which only the target's verdict tells apart. As a `witness` it stops nothing, and only notes such an
- * event. Given a `report` function, it also calls it as it first stops or notes a press, with `scope seq saw`, where
+ * held. Once blocked, that event and every remaining guarded event are stopped. As a `witness` it stops nothing, and
+ * only notes such an event. Given a `report` function, it also calls it as it first stops or notes a press, with
+ * `scope seq saw`, where
  * `saw` is what the disarm script would return, or `!` for a witness.
  */
 export const strayPointerGuardArm = `function(scope, seq, witness, report) {
@@ -3375,10 +3374,9 @@ export const strayPointerGuardArm = `function(scope, seq, witness, report) {
     }
     if (entry.blocked === null) {
       if (!STARTS.has(event.type)) return;
-      entry.pointerdown = event.type === "pointerdown";
       const target = typeof event.composedPath === "function" ? event.composedPath()[0] : event.target;
       entry.blocked = describe(target);
-      send((entry.pointerdown ? "+" : "-") + entry.blocked);
+      send(entry.blocked);
     }
     event.preventDefault();
     event.stopImmediatePropagation();
@@ -3391,8 +3389,7 @@ export const strayPointerGuardArm = `function(scope, seq, witness, report) {
 /**
  * Lightweight stray-document pointer guard disarm script. Advances `maxDisarmed` for `scope` to at least `seq`,
  * removes capture listeners for `seq` and any active entry with `activeSeq <= maxDisarmed`, and returns `seq`'s
- * intercepted element description, after `+` where the first event it stopped was a `pointerdown` and `-` where it
- * wasn't, `true` where it was a witness that saw a press, or `null`.
+ * intercepted element description, `true` where it was a witness that saw a press, or `null`.
  */
 export const strayPointerGuardDisarm = `function(scope, seq) {
   if (typeof scope !== "string" || typeof seq !== "number" || !Number.isFinite(seq)) return null;
@@ -3413,9 +3410,7 @@ export const strayPointerGuardDisarm = `function(scope, seq) {
     if (activeSeq <= state.maxDisarmed) {
       state.active.delete(activeSeq);
       entry.remove();
-      if (activeSeq === seq && typeof entry.blocked === "string") {
-        blocked = (entry.pointerdown === true ? "+" : "-") + entry.blocked;
-      }
+      if (activeSeq === seq && typeof entry.blocked === "string") blocked = entry.blocked;
       else if (activeSeq === seq && entry.landed === true) blocked = true;
     }
   }
@@ -3513,22 +3508,21 @@ export const armStrayPointerGuard = (
 
 /** What a stray guard saw: a press it stopped, or, as a witness, one that landed where it was meant to. */
 export type StrayVerdict =
-  | { readonly _tag: "Blocked"; readonly by: string; readonly pointerdown: boolean }
+  | { readonly _tag: "Blocked"; readonly by: string }
   | { readonly _tag: "Landed" }
 
-/** A stopped press as a guard says it, `+` or `-` then the element's description, checked. */
-const blockedVerdict = (saw: string): Option.Option<StrayVerdict> => {
-  const kind = saw.slice(0, 1)
-  if (kind !== "+" && kind !== "-") return Option.none()
-  return Option.map(
-    validateStrayBlocked(saw.slice(1)),
-    (by) => ({ _tag: "Blocked", by, pointerdown: kind === "+" })
-  )
-}
+/** A stopped press as a guard says it, the element's description, checked. */
+const blockedVerdict = (saw: string): Option.Option<StrayVerdict> =>
+  Option.map(validateStrayBlocked(saw), (by) => ({ _tag: "Blocked", by }))
 
-/** What a guard's report says it saw (`Adapter.guardReports`), checked as a removal's answer is. */
-export const reportedStrayVerdict = (saw: string): Option.Option<StrayVerdict> =>
-  saw === "!" ? Option.some({ _tag: "Landed" }) : blockedVerdict(saw)
+/**
+ * What a guard's report says it saw (`Adapter.guardReports`), checked as a removal's answer is. `None` for the target's
+ * guard's report, which starts with `=`, as no element's description does.
+ */
+export const reportedStrayVerdict = (saw: string): Option.Option<StrayVerdict> => {
+  if (saw === "!") return Option.some({ _tag: "Landed" })
+  return saw.startsWith("=") ? Option.none() : blockedVerdict(saw)
+}
 
 /**
  * What the report of the target's guard says it decided (`Adapter.guardReports`): `=`, then the element that stopped
