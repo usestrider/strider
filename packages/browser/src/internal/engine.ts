@@ -2033,11 +2033,30 @@ export function engine(
     renderedChildNodes(parent).includes(child)
 
   /**
+   * Whether an element's `::before` and `::after` draw nothing because it's SVG, a `<foreignObject>` apart, whose
+   * content browsers lay out as HTML's. Computed style can't say so, as Chromium and Firefox report the `content` a
+   * stylesheet gives such a pseudo-element, though they never draw it.
+   */
+  const drawsNoContent = (element: Element): boolean =>
+    isSVGElement(element) && dom.localName(element) !== "foreignObject"
+
+  /**
+   * Whether an element is SVG that lays out as a block of its own: a `<text>` or a `<foreignObject>`. Its computed
+   * `display` doesn't say so everywhere, as Firefox reports `inline` for both.
+   */
+  const svgBlock = (element: Element): boolean => {
+    if (!isSVGElement(element)) return false
+    const name = dom.localName(element)
+    return name === "text" || name === "foreignObject"
+  }
+
+  /**
    * Whether a node's text runs into its neighbours': text and inline elements do, and `<br>` always separates. A
    * `display: contents` element has no box, so it adds no boundary of its own and its children decide.
    */
   const runsInline = (node: Node): boolean => {
     if (!(isElement(node))) return true
+    if (svgBlock(node)) return false
     const display = getComputedStyle(node).display
     return display === "contents" || (display === "inline" && dom.localName(node) !== "br")
   }
@@ -2463,6 +2482,91 @@ export function engine(
       if (KNOWN_ROLES.has(token)) return token
     }
     return null
+  }
+
+  /**
+   * Role tokens by which a page marks an element as an image, whose content stays out of its own name and the names
+   * around it.
+   */
+  const IMAGE_ROLES: ReadonlySet<string> = new Set(["image", "graphics-document", "graphics-symbol"])
+
+  /** Role tokens Chromium knows, apart from the ones above and those in `KNOWN_ROLES`. It knows the `doc-` ones too. */
+  const OTHER_ROLES: ReadonlySet<string> = new Set([
+    "comment",
+    "graphics-object",
+    "sectionfooter",
+    "sectionheader",
+    "suggestion"
+  ])
+
+  /** The first `role` token the engine or Chromium knows, which can be one `explicitRole` skips; `null` for none. */
+  const markedRole = (element: Element): string | null => {
+    const value = dom.getAttribute(element, "role")
+    if (value === null) return null
+    for (const token of asciiLowercase(value).split(/[\t\n\f\r ]+/)) {
+      if (KNOWN_ROLES.has(token) || IMAGE_ROLES.has(token) || OTHER_ROLES.has(token) || token.startsWith("doc-")) {
+        return token
+      }
+    }
+    return null
+  }
+
+  /** Whether an element's role marks it as an image. `img` is left to the element's role. */
+  const markedAsImage = (element: Element): boolean => {
+    const role = markedRole(element)
+    return role !== null && IMAGE_ROLES.has(role)
+  }
+
+  /**
+   * Whether an element is an `svg` that is a container for what it draws, as in Chromium: one its `role` attribute
+   * gives no role but the one it has by itself, or `graphics-object`.
+   */
+  const svgContainer = (element: Element): boolean => {
+    if (!isSVGElement(element) || dom.localName(element) !== "svg") return false
+    const role = markedRole(element)
+    return role === null || role === "none" || role === "presentation" || role === "graphics-object"
+  }
+
+  /** The SVG elements that draw something other than text: containers, shapes, and images. */
+  const SVG_DRAWN = new Set([
+    "a",
+    "circle",
+    "ellipse",
+    "foreignObject",
+    "g",
+    "image",
+    "line",
+    "path",
+    "polygon",
+    "polyline",
+    "rect",
+    "svg",
+    "use"
+  ])
+
+  /** The other SVG elements that render, and so can take focus. */
+  const SVG_UNDRAWN = new Set(["switch", "text", "textPath", "tspan"])
+  const FOCUS_HANDLERS = ["onblur", "onfocus", "onfocusin", "onfocusout"]
+
+  /** Whether Chromium lets a rendered SVG element take focus: an `xlink:href` or a focus handler attribute is enough. */
+  const svgFocusable = (element: Element): boolean =>
+    focusable(element) || FOCUS_HANDLERS.some((name) => dom.hasAttribute(element, name)) ||
+    (dom.localName(element) === "a" && dom.hasAttributeNS(element, "http://www.w3.org/1999/xlink", "href"))
+
+  /**
+   * Whether an SVG element's `title` attribute counts in the name of an element around it, as in Chromium. One that
+   * renders and takes focus counts. Otherwise its `role` attribute decides, where it has one: a role that can't be
+   * named, such as `strong`, doesn't count, and any other does. With no role, only an element that draws something
+   * other than text counts, which leaves out a link inside a `<text>`, and what never renders, such as `<defs>`.
+   */
+  const svgTitleCounts = (element: Element): boolean => {
+    const name = dom.localName(element)
+    const drawn = SVG_DRAWN.has(name)
+    if ((drawn || SVG_UNDRAWN.has(name)) && svgFocusable(element)) return true
+    const role = markedRole(element)
+    // A presentation role gets here only when something cancels it, such as a global ARIA attribute
+    if (role !== null && role !== "none" && role !== "presentation") return !NAME_PROHIBITED.has(role)
+    return drawn && (name !== "a" || dom.closest(element, "text") === null)
   }
 
   const SECTIONING_TAGS = new Set(["article", "aside", "main", "nav", "section"])
@@ -3322,6 +3426,7 @@ export function engine(
    * alternative text hold no quote keyword.
    */
   const depthAfterPseudo = (element: Element, pseudo: "::before" | "::after", depth: number): number => {
+    if (drawsNoContent(element)) return depth
     const style = getComputedStyle(element, pseudo)
     if (style.display === "none" || !style.content.includes("-quote")) return depth
     const visible = style.content.replace(/"(?:\\[\s\S]|[^"\\])*"/g, "").split("/")[0]!
@@ -3531,6 +3636,7 @@ export function engine(
   /**
    * Whether an element's `::before` and `::after` render, as far as its boxes tell: it has a box, or it's inside a
    * `<select>` that has one, where the element needn't have its own, and nothing below the select is `display: none`.
+   * An SVG element's draw nothing whatever its boxes (`drawsNoContent`).
    */
   const rendersPseudos = (element: Element): boolean => {
     const select = selectOf(element)
@@ -3544,10 +3650,11 @@ export function engine(
   /**
    * The CSS content an element or one of its pseudo-elements contributes to a name or to snapshot text, or
    * `undefined` for none (`parseCssContent`). A pseudo-element with content gives a string, empty where all of it is
-   * a counter or an image. A `display: none` or `visibility: hidden` pseudo-element contributes nothing, nor does one
-   * of an element with no box, as in a `display: none` subtree, which has none although `getComputedStyle` gives its
-   * `content`. A rendered `display: contents` element has no box of its own and keeps its generated text, as does
-   * what a `<select>` holds (`rendersPseudos`). One that isn't inline is separated by spaces.
+   * a counter or an image. An SVG element gives none, a `<foreignObject>` apart (`drawsNoContent`). A
+   * `display: none` or `visibility: hidden` pseudo-element contributes nothing, nor does one of an element with no
+   * box, as in a `display: none` subtree, which has none although `getComputedStyle` gives its `content`. A rendered
+   * `display: contents` element has no box of its own and keeps its generated text, as does what a `<select>` holds
+   * (`rendersPseudos`). One that isn't inline is separated by spaces.
    */
   const cssContent = (
     element: Element,
@@ -3556,6 +3663,7 @@ export function engine(
     object = isHTML(element, "object") ? element : undefined,
     style = getComputedStyle(element, pseudo)
   ): string | undefined => {
+    if (drawsNoContent(element)) return undefined
     const value = style.content
     if (value === "" || value === "none" || value === "normal") return undefined
     if (style.display === "none" || style.visibility === "hidden") return undefined
@@ -3819,15 +3927,16 @@ export function engine(
 
   /**
    * How a walk back through rendered text treats a pseudo-element's box, by its own computed style, as `BoxKind`
-   * treats an element's: `none` when it generates no box (no `content`, or `display: none`), `outOfFlow` when
-   * absolutely or fixed positioned, `float` when floated, `inline` for an inline box (`laysOutInline`, or
-   * `display: contents`, which makes no box for `position` or `float` to apply to), `inlineLevel` for another
-   * inline-level box, such as an `inline-block`, and `block` for a block-level one, which ends a walk back only where
-   * the nearest box around it, its host's or else an ancestor's, isn't an inline one. The host's name plays no part,
-   * so a button's `::before` is not a replaced element.
+   * treats an element's: `none` when it generates no box (no `content`, `display: none`, or a host that draws none,
+   * as `drawsNoContent` says), `outOfFlow` when absolutely or fixed positioned, `float` when floated, `inline` for an
+   * inline box (`laysOutInline`, or `display: contents`, which makes no box for `position` or `float` to apply to),
+   * `inlineLevel` for another inline-level box, such as an `inline-block`, and `block` for a block-level one, which
+   * ends a walk back only where the nearest box around it, its host's or else an ancestor's, isn't an inline one. The
+   * host's name plays no part, so a button's `::before` is not a replaced element.
    */
   type GeneratedKind = "none" | "outOfFlow" | "float" | "inline" | "inlineLevel" | "block"
-  const generatedKind = (style: CSSStyleDeclaration): GeneratedKind => {
+  const generatedKind = (element: Element, style: CSSStyleDeclaration): GeneratedKind => {
+    if (drawsNoContent(element)) return "none"
     const display = style.display
     if (style.content === "none" || style.content === "normal" || display === "none") return "none"
     if (display === "contents") return "inline"
@@ -3851,7 +3960,7 @@ export function engine(
     walk: { inline: boolean }
   ): string | undefined => {
     const style = getComputedStyle(element, pseudo)
-    const kind = generatedKind(style)
+    const kind = generatedKind(element, style)
     if (kind === "none") return undefined
     const text = generatedString(element, pseudo, style)
     const last = text === "" ? undefined : text[text.length - 1]
@@ -3932,7 +4041,7 @@ export function engine(
    * `false` for a block-level box, and `true` for an inline or inline-level one.
    */
   const generatedBefore = (element: Element, pseudo: "::before" | "::after"): boolean | undefined => {
-    const kind = generatedKind(getComputedStyle(element, pseudo))
+    const kind = generatedKind(element, getComputedStyle(element, pseudo))
     if (kind === "none" || kind === "outOfFlow" || kind === "float") return undefined
     return kind !== "block"
   }
@@ -4155,7 +4264,7 @@ export function engine(
   /** Whether a pseudo-element renders nothing that takes a block's first letter, which a counter doesn't. */
   const generatedPassesFirstLetter = (element: Element, pseudo: "::before" | "::after"): boolean => {
     const style = getComputedStyle(element, pseudo)
-    const kind = generatedKind(style)
+    const kind = generatedKind(element, style)
     if (kind === "none" || kind === "outOfFlow" || kind === "float") return true
     if (firstLetterBox(style.display) !== "inline") return false
     return onlySpaces(parseCssContent(element, style.content, pseudo, "literal", style) ?? "", () => style)
@@ -4203,7 +4312,7 @@ export function engine(
    */
   const generatedMakesNoBox = (element: Element, pseudo: "::before" | "::after"): boolean => {
     const style = getComputedStyle(element, pseudo)
-    const kind = generatedKind(style)
+    const kind = generatedKind(element, style)
     return kind === "none" || kind === "outOfFlow" || kind === "float"
   }
 
@@ -4310,7 +4419,7 @@ export function engine(
     if (isElement(node)) {
       element = node
       const generated = getComputedStyle(element, pseudo)
-      const kind = generatedKind(generated)
+      const kind = generatedKind(element, generated)
       if (kind === "none" || kind === "outOfFlow" || kind === "float") return undefined
       const box = firstLetterBox(generated.display)
       if (box !== "inline" && box !== "block") return undefined
@@ -4801,7 +4910,7 @@ export function engine(
       return (blank && hidden) || empty ? "" : separated(name)
     }
     const outOfFlow = style.float !== "none" || style.position === "absolute" || style.position === "fixed"
-    if (blockLevel(display) && !outOfFlow) {
+    if (svgBlock(element) || (blockLevel(display) && !outOfFlow)) {
       context.contribution.block = true
       return separated(name)
     }
@@ -4940,18 +5049,28 @@ export function engine(
       role !== "none" &&
       role !== "presentation" && elementsOf(dom.children(element)).some((child) => dom.localName(child) === "caption")
     // A native option is never named by what it renders
+    // An element marked as an image gives its content only through a reference, or a native label, legend, or caption
     const fromContent = !captioned && !isHTML(element, "option") && (context.embedded === "reference" ||
-      context.embedded === "native" ||
-      (role !== null && NAME_FROM_CONTENT.has(role)) ||
-      // A summary without a role is named by its content too, before its title, as Chromium names it
-      (role === null && dom.localName(element) === "summary") ||
-      (context.embedded === "descendant" && (role === null || NAME_FROM_CONTENT_DESCENDANT.has(role))))
+      context.embedded === "native" || (!markedAsImage(element) && (
+        (role !== null && NAME_FROM_CONTENT.has(role)) ||
+        // A summary without a role is named by its content too, before its title, as Chromium names it
+        (role === null && dom.localName(element) === "summary") ||
+        // An `svg` with no role of its own is a container for what it draws, though its own role is `img`, as
+        // Chromium has it
+        (context.embedded === "descendant" &&
+          (role === null || NAME_FROM_CONTENT_DESCENDANT.has(role) || svgContainer(element)))
+      )))
+    // Through a reference, and on the element being named, every title counts
+    const inside = context.embedded === "descendant" || context.embedded === "native"
+    const untitled = presentational || (inside && isSVGElement(element) && !svgTitleCounts(element))
+    const title = untitled ? "" : dom.getAttribute(element, "title") ?? ""
     if (fromContent) {
       const child: NameContext = context.embedded === "self" ? { ...context, embedded: "descendant" } : context
       const content = contentOf(element, child)
-      // Blank content leaves the target's own name, and a referenced element's, to go on to the title. Deeper down,
-      // whitespace separates its neighbours.
-      const whole = context.embedded === "self" || element === context.referent
+      // Blank content leaves the target's own name, a referenced element's, and that of an SVG element with a title
+      // attribute to go on to the title. Elsewhere deeper down, whitespace separates its neighbours.
+      const whole = context.embedded === "self" || element === context.referent ||
+        (isSVGElement(element) && title.trim() !== "")
       if (whole ? content.trim() !== "" : content !== "") {
         if (provenance && context.embedded === "self") namesFromContent.add(element)
         nameSource(context, element, "content")
@@ -4961,7 +5080,6 @@ export function engine(
       }
     }
     // 2I: the tooltip, except on a presentational element other than a native option or option group, then an image input's default, then a placeholder
-    const title = presentational ? "" : dom.getAttribute(element, "title") ?? ""
     if (title.trim() !== "") {
       nameSource(context, element, "title")
       return title
@@ -5106,8 +5224,9 @@ export function engine(
       const title = first("title")
       if (title !== undefined) {
         if (textContainsField(title)) context.contribution.fieldContent = true
-        const name = given(dom.textContent(title) ?? "")
-        if (name !== null) return name
+        // A title names the element unless it's empty, even one of whitespace, as Chromium has it
+        const name = dom.textContent(title) ?? ""
+        if (name !== "") return name
       }
       // An SVG link's xlink:title, after its title child
       return dom.localName(element) === "a" ? given(dom.getAttribute(element, "xlink:title") ?? "") : null
