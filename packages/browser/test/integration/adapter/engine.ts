@@ -4238,7 +4238,8 @@ export const engine = (backend: Backend) =>
 <button aria-describedby="d" title="tip">four</button>
 <details><summary>s</summary><span id="a">hello</span><span id="b">hello</span></details>
 <div id="c" style="visibility:hidden">a <div style="content-visibility:hidden">hello</div></div>
-<span id="d"></span>`
+<span id="d"></span>
+<table style="display:block;content-visibility:hidden" aria-label="grid" title="tip"><caption>cap</caption></table>`
             )
             const described = (name: string, description: string) =>
               send({
@@ -4254,6 +4255,16 @@ export const engine = (backend: Backend) =>
                 yield* described("four", "")
               ],
               [1, 1, 1, 1]
+            )
+            // A skipped caption leaves the title to describe a table named by aria-label.
+            assert.strictEqual(
+              count(
+                yield* send({
+                  op: "count",
+                  steps: [{ ...role("table", text("grid", true)), description: text("tip", true) }]
+                })
+              ),
+              1
             )
           }), timeout)
 
