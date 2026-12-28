@@ -234,7 +234,7 @@ label can still name a visible control. Roles that prohibit naming, such as para
 with an ARIA label, except an element made editable by its own `contenteditable` attribute that has a non-empty
 `aria-placeholder`, which is named by its `aria-labelledby`, `aria-label`, or `<label>`, or else by that hint. An
 explicit `role="generic"` prohibits a name too, with the same exception, while a plain element such as a `div`, a
-`span`, or an `a` without `href` keeps its `aria-label`, `aria-labelledby`, or `title`. Their content can still name
+`span`, or an `a` that isn't a link keeps its `aria-label`, `aria-labelledby`, or `title`. Their content can still name
 another element, and an explicit nameable role overrides the implicit role. Role locators use this same name
 computation. Missing or multiple matches retry until the deadline and report their count on failure.
 

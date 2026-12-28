@@ -2365,6 +2365,13 @@ export function engine(
   const HTML_INTEGER_PREFIX = /^[\t\n\f\r ]*[+-]?[0-9]/
   const DISABLABLE_TAGS = new Set(["button", "fieldset", "input", "optgroup", "option", "select", "textarea"])
   const NATIVE_FOCUSABLE_TAGS = new Set(["button", "select", "textarea"])
+  /** Whether an element is a link: an `a` or `area` with an `href`, or an SVG `a` with the older `xlink:href`. */
+  const linked = (element: Element): boolean => {
+    const name = dom.localName(element)
+    return ((name === "a" || name === "area") && dom.hasAttribute(element, "href")) ||
+      (name === "a" && isSVGElement(element) && dom.hasAttributeNS(element, "http://www.w3.org/1999/xlink", "href"))
+  }
+
   const focusable = (element: Element): boolean => {
     const tag = dom.localName(element)
     // Custom-element definitions live in the main world. A hyphen conservatively includes form-associated hosts.
@@ -2376,7 +2383,7 @@ export function engine(
       NATIVE_FOCUSABLE_TAGS.has(tag) ||
       (isHTML(element, "input") && element.type !== "hidden")
     ) return true
-    const link = (tag === "a" || tag === "area") && dom.hasAttribute(element, "href")
+    const link = linked(element)
     // Only an HTML element has `isContentEditable`, so another link, as in SVG, is judged by what is declared alone
     if (!isHTMLElement(element)) return link && !declaredEditable(element)
     if (!dom.isContentEditable(element) || !declaredEditable(element)) return link
@@ -2577,16 +2584,16 @@ export function engine(
   const SVG_UNDRAWN = new Set(["switch", "text", "textPath", "tspan"])
   const FOCUS_HANDLERS = ["onblur", "onfocus", "onfocusin", "onfocusout"]
 
-  /** Whether Chromium lets a rendered SVG element take focus: an `xlink:href` or a focus handler attribute is enough. */
+  /** Whether Chromium lets a rendered SVG element take focus: a focus handler attribute is enough, and so is a link outside an editor. */
   const svgFocusable = (element: Element): boolean =>
-    focusable(element) || FOCUS_HANDLERS.some((name) => dom.hasAttribute(element, name)) ||
-    (dom.localName(element) === "a" && dom.hasAttributeNS(element, "http://www.w3.org/1999/xlink", "href"))
+    focusable(element) || FOCUS_HANDLERS.some((name) => dom.hasAttribute(element, name))
 
   /**
    * Whether an SVG element's `title` attribute counts in the name of an element around it, as in Chromium. One that
    * renders and takes focus counts. Otherwise its `role` attribute decides, where it has one: a role that can't be
    * named, such as `strong`, doesn't count, and any other does. With no role, only an element that draws something
-   * other than text counts, which leaves out a link inside a `<text>`, and what never renders, such as `<defs>`.
+   * other than text counts, or a link. That leaves out an `a` inside a `<text>` that isn't a link, and what never
+   * renders, such as `<defs>`.
    */
   const svgTitleCounts = (element: Element): boolean => {
     const name = dom.localName(element)
@@ -2595,7 +2602,7 @@ export function engine(
     const role = markedRole(element)
     // A presentation role gets here only when something cancels it, such as a global ARIA attribute
     if (role !== null && role !== "none" && role !== "presentation") return !NAME_PROHIBITED.has(role)
-    return drawn && (name !== "a" || dom.closest(element, "text") === null)
+    return drawn && (name !== "a" || linked(element) || dom.closest(element, "text") === null)
   }
 
   const SECTIONING_TAGS = new Set(["article", "aside", "main", "nav", "section"])
@@ -2641,7 +2648,7 @@ export function engine(
     switch (dom.localName(element)) {
       case "a":
       case "area":
-        return dom.hasAttribute(element, "href") ? "link" : dom.localName(element) === "a" ? "generic" : null
+        return linked(element) ? "link" : dom.localName(element) === "a" ? "generic" : null
       case "address":
       case "details":
       case "fieldset":
@@ -4978,7 +4985,7 @@ export function engine(
     if (explicit !== null && !presentational(explicit)) return true
     const name = dom.localName(element)
     const parent = nodeParent(element)
-    return HOLDING_ELEMENTS.has(name) || (name === "a" && dom.hasAttribute(element, "href")) ||
+    return HOLDING_ELEMENTS.has(name) || linked(element) ||
       (name === "a" && (dom.getAttribute(element, "name") ?? "") !== "") ||
       (name !== "span" && parent !== null && isHTML(parent, "label")) ||
       ["id", "title", "lang"].some((attribute) => (dom.getAttribute(element, attribute) ?? "") !== "") ||
@@ -6495,11 +6502,8 @@ export function engine(
     const role = roleOf(element)
     return dom.matches(
       element,
-      "button, input, select, textarea, details, summary, iframe, frame, embed, object, a[href], area[href], img[usemap], audio[controls], video[controls]"
-    ) || (
-      dom.namespaceURI(element) === "http://www.w3.org/2000/svg" && dom.localName(element) === "a" &&
-      dom.hasAttributeNS(element, "http://www.w3.org/1999/xlink", "href")
-    ) || contentEditable(element) || (role !== null && LABEL_WIDGET_ROLES.has(role))
+      "button, input, select, textarea, details, summary, iframe, frame, embed, object, img[usemap], audio[controls], video[controls]"
+    ) || linked(element) || contentEditable(element) || (role !== null && LABEL_WIDGET_ROLES.has(role))
   }
 
   const enclosingLabel = (element: Element): HTMLLabelElement | null => {
