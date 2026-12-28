@@ -61,8 +61,9 @@ and time inputs are a `textbox`.
 
 When `content-visibility: hidden` applies to a button, `getByRole("button")` can still find it. Its skipped text
 and pseudo-elements are omitted from its accessible name unless the query sets `includeHidden`. A table skips nothing
-under `content-visibility: hidden`. Under it, Chromium renders table caption contents, and Firefox and stock WebKit
-render table cell contents. Those rendered contents still contribute to accessible names.
+under `content-visibility: hidden`. Set on a caption or a cell itself, the property doesn't always skip: Chromium still
+renders a caption's contents, and Firefox and stock WebKit a cell's. Those rendered contents still contribute to
+accessible names.
 
 A hidden element that `aria-labelledby` or a `label` points at still gives its text. One that the browser skips, in a
 closed `<details>` or under `content-visibility: hidden`, doesn't: as in the browsers, the element it would name takes
