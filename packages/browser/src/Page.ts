@@ -407,8 +407,8 @@ export type ScreenshotOptions = ScreenshotFormat & {
   readonly beyondViewport?: boolean | undefined
   /**
    * What an element capture waits for before it measures the element, within the capture's deadline: that it is
-   * visible and that its box, and that of each iframe around it, is stable. Only an `{ element }` area has them: on any other area they fail the capture with
-   * `InvalidInput` naming `checks`.
+   * visible and that its box, and that of each iframe around it, is stable. Only an `{ element }` area has them: on
+   * any other area they fail the capture with `InvalidInput` naming `checks`.
    *
    * @default { visible: true, stable: true }
    */

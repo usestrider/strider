@@ -245,10 +245,10 @@ const scenario = Effect.fnUntraced(function*(options: Scenario) {
 
   /** Maps a point through the iframes, collecting a watch, as the round that found it does. */
   const translate = Effect.fnUntraced(
-    function*(deadline: `${number} millis`) {
+    function*(deadline: `${number} millis`, rendered?: boolean) {
       const page = yield* Browser.newPage()
       const locator = page.locator("#go") as LocatorImpl
-      const request = act(options.depth, { apply: false })
+      const request = act(options.depth, { apply: false, ...(rendered === undefined ? {} : { rendered }) })
       const fiber = yield* Effect.gen(function*() {
         const record = yield* Operation.record
         const answer = yield* Runtime.sendRouted(
@@ -321,6 +321,12 @@ describe("rounds through iframes", () => {
       const translated = yield* translate("600 millis")
       assert.deepStrictEqual(translated, { _tag: "NotReady", reason: { _tag: "NoRenderingOpportunity" } })
       assert.strictEqual(collects.length, 1)
+    }))
+
+  it.effect("gives no reason for an unrendered iframe when mapping a point with rendered off", () =>
+    Effect.gen(function*() {
+      const { translate } = yield* scenario({ depth: 1, unrendered: 0 })
+      assert.deepStrictEqual(yield* translate("600 millis", false), { _tag: "Unsettled" })
     }))
 
   it.effect("caps each wait for a scaled iframe by the time left when it is sent", () =>

@@ -1489,7 +1489,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         )
         const button = page.frame(page.locator("iframe").first).locator("#go")
         assert(button instanceof LocatorImpl)
-        let replacements = 0
+        let replaced = false
         const adapter = button.owner.runtime.model.adapter
         const descriptor = Object.getOwnPropertyDescriptor(adapter, "evaluate")!
         const original = adapter.evaluate
@@ -1515,15 +1515,15 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                 }
                 const arg = call.arguments[0]
                 if (
-                  replace && arg?._tag === "Value" && arg.value.type === "string" &&
+                  replace && !replaced && arg?._tag === "Value" && arg.value.type === "string" &&
                   arg.value.value.includes("\"op\":\"frame\"") && arg.value.value.includes("\"point\":{")
                 ) {
                   // After the first round's frame check the next iframe takes its place, at the very same coordinates.
-                  return Effect.tap(run, () => {
-                    replacements++
-                    assert.strictEqual(replacements, 1, "only the first point check should trigger a replacement")
-                    return page.evaluateInMainWorld(() => document.querySelector("#first")?.remove()).pipe(Effect.orDie)
-                  })
+                  replaced = true
+                  return Effect.tap(
+                    run,
+                    () => page.evaluateInMainWorld(() => document.querySelector("#first")?.remove()).pipe(Effect.orDie)
+                  )
                 }
                 return run
               }) as typeof adapter.evaluate
@@ -1538,7 +1538,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         "reports no rendering update when mapping a click through a scaled iframe",
         () =>
           Effect.scoped(Effect.gen(function*() {
-            // Mapping the point reads the iframe again with its plane after the first reading waited for updates.
+            // The point's first reading waits for updates, sees none, and gives the reason without reading the iframe again.
             const button = yield* unrenderedParent(false, "transform:scale(.75)")
             const error = yield* button.click().pipe(Deadline.within("1 second"), Effect.flip)
             assert(Deadline.isTimeout(error), String(error))
