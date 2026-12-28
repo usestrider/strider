@@ -4174,8 +4174,110 @@ export const engine = (backend: Backend) =>
                   child.role
                 )
               ],
-              [["Fallback", "Hidden label", "Owned text"], [{ _tag: "Aria", role: "strong" }]]
+              [["Fallback", "", "Owned text"], [{ _tag: "Aria", role: "strong" }]]
             )
+          }), timeout)
+
+        it.effect("leaves skipped content out of the names that references and labels give", () =>
+          Effect.gen(function*() {
+            // Skipped content counts for nothing, unless it's inside `display: none`, where all of it does
+            const { send } = yield* open(
+              backend,
+              `<style>.generated::before { content: "gen" }</style>
+<button data-t aria-labelledby="a">fallback</button><details><summary>s</summary><span id="a">hello</span></details>
+<button data-t aria-labelledby="b">fallback</button><div style="content-visibility:hidden"><span id="b">hello</span></div>
+<button data-t aria-labelledby="c">fallback</button><div hidden="until-found"><span id="c">hello</span></div>
+<button data-t aria-labelledby="d">fallback</button><div style="content-visibility:hidden"><span id="d" class="generated"></span></div>
+<button data-t aria-labelledby="e">fallback</button><details><summary>s</summary><div style="display:none"><span id="e">hello</span></div></details>
+<button data-t aria-labelledby="f">fallback</button><div style="content-visibility:hidden"><span id="f" style="display:contents">hello</span></div>
+<button data-t aria-labelledby="g">fallback</button><select style="content-visibility:hidden"><option id="g">hello</option></select>
+<button data-t aria-labelledby="h">fallback</button><div style="display:none"><div style="content-visibility:hidden"><span id="h">hello</span></div></div>
+<button data-t aria-labelledby="i">fallback</button><div id="i" style="display:none">a <details><summary>s</summary>hello</details></div>
+<button data-t aria-labelledby="j">fallback</button><div id="j" style="visibility:hidden">a <div style="content-visibility:hidden">hello</div></div>
+<button data-t aria-labelledby="k">fallback</button><div id="k" style="visibility:hidden">a <details><summary>s</summary>hello</details></div>
+<button data-t aria-labelledby="l m">fallback</button><details><summary>s</summary><span id="l">hello</span></details><span id="m">shown</span>
+<button data-t aria-labelledby="n">fallback</button><div id="n" style="display:none" aria-owns="o">a</div><details><summary>s</summary><b id="o">hello</b></details>
+<input data-t id="p" placeholder="ph"><details><summary>s</summary><label for="p">two</label></details>
+<input data-t id="q" placeholder="ph"><label for="q">one</label><details><summary>s</summary><label for="q">two</label></details>
+<fieldset data-t title="tip" style="content-visibility:hidden"><legend>Legend</legend></fieldset>
+<button data-t aria-labelledby="r">fallback</button><table style="content-visibility:hidden"><tr><td id="r">hello</td></tr></table>
+<table data-t title="tip" style="content-visibility:hidden"><caption>Caption</caption></table>`
+            )
+            assert.deepStrictEqual(
+              namesOf(yield* send(marked)),
+              [
+                "fallback",
+                "fallback",
+                "fallback",
+                "fallback",
+                "fallback",
+                "fallback",
+                "fallback",
+                "hello",
+                "a s hello",
+                "a",
+                "a s",
+                "shown",
+                "a",
+                "ph",
+                "one",
+                "tip",
+                "hello",
+                "Caption"
+              ]
+            )
+          }), timeout)
+
+        it.effect("leaves skipped targets out of descriptions, as if they weren't referenced", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<button aria-describedby="a" aria-description="description" title="tip">one</button>
+<button aria-describedby="b" title="tip">two</button>
+<button aria-describedby="c" title="tip">three</button>
+<button aria-describedby="d" title="tip">four</button>
+<details><summary>s</summary><span id="a">hello</span><span id="b">hello</span></details>
+<div id="c" style="visibility:hidden">a <div style="content-visibility:hidden">hello</div></div>
+<span id="d"></span>
+<table style="display:block;content-visibility:hidden" aria-label="grid" title="tip"><caption>cap</caption></table>`
+            )
+            const described = (name: string, description: string) =>
+              send({
+                op: "count",
+                steps: [{ ...role("button", text(name, true)), description: text(description, true) }]
+              })
+                .pipe(Effect.map(count))
+            assert.deepStrictEqual(
+              [
+                yield* described("one", "description"),
+                yield* described("two", "tip"),
+                yield* described("three", "a"),
+                yield* described("four", "")
+              ],
+              [1, 1, 1, 1]
+            )
+            // A skipped caption leaves the title to describe a table named by aria-label.
+            assert.strictEqual(
+              count(
+                yield* send({
+                  op: "count",
+                  steps: [{ ...role("table", text("grid", true)), description: text("tip", true) }]
+                })
+              ),
+              1
+            )
+          }), timeout)
+
+        it.effect("reads skipped content in references where hidden content is asked for", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<button aria-labelledby="a">fallback</button><details><summary>s</summary><span id="a">hello</span></details>
+<button aria-labelledby="b">fallback</button><div style="content-visibility:hidden"><span id="b">hello</span></div>`
+            )
+            const matching = (includeHidden: boolean) =>
+              send({ op: "count", steps: [role("button", text("hello", true), includeHidden)] }).pipe(Effect.map(count))
+            assert.deepStrictEqual([yield* matching(true), yield* matching(false)], [2, 0])
           }), timeout)
 
         it.effect("reads the table cell and caption contents that the browser renders", () =>
@@ -4232,6 +4334,40 @@ caption, td { content-visibility: hidden }
             )
           }), timeout)
 
+        it.effect("reads what a table holds, which content-visibility doesn't skip", () =>
+          Effect.gen(function*() {
+            // A table takes no size containment, so content-visibility doesn't apply to it, unless it's displayed as
+            // something else
+            const { send } = yield* open(
+              backend,
+              `<style>.skip { content-visibility: hidden }</style>
+<div role="button" data-t><table class="skip"><tr><td>inner</td></tr></table></div>
+<div role="button" data-t><span class="skip" style="display:inline-table">inner</span></div>
+<div role="button" data-t><div class="skip" style="display:table">inner</div></div>
+<div role="button" data-t><table class="skip" style="display:block"><tr><td>inner</td></tr></table></div>
+<main><table class="skip"><tr><td>cell</td></tr></table></main>`
+            )
+            const snapshot = yield* send({
+              op: "snapshot",
+              steps: [{ _tag: "Css", selector: "main" }],
+              interactivity: false,
+              depth: null
+            })
+            assert(snapshot._tag === "Snapshot")
+            const entries = (node: typeof snapshot.root): Array<readonly [string, string]> => {
+              const children = node.children.flatMap(entries)
+              if (node.role._tag !== "Aria" || !["table", "cell", "text"].includes(node.role.role)) {
+                return children
+              }
+              return [[node.role.role, node.name._tag === "None" ? "" : node.name.value], ...children]
+            }
+            const names = namesOf(yield* send(marked))
+            assert.deepStrictEqual({ names, snapshot: entries(snapshot.root) }, {
+              names: ["inner", "inner", "inner", ""],
+              snapshot: [["table", ""], ["cell", "cell"]]
+            })
+          }), timeout)
+
         it.effect("reads skipped content by whether the box is atomic, not by its computed display alone", () =>
           Effect.gen(function*() {
             // A button is an atomic inline box even when its computed display stays inline, so its contents are
@@ -4267,7 +4403,10 @@ fieldset[data-t]::before { content: "Before " }
 <fieldset>Fieldset text</fieldset>
 <fieldset data-t><legend>Legend</legend>Named fieldset text</fieldset>`
             )
-            assert.deepStrictEqual(namesOf(yield* send(marked)), ["Legend"])
+            assert.deepStrictEqual(
+              namesOf(yield* send(marked)),
+              [adapter.info.protocol === "webkit" ? "Legend" : ""]
+            )
             const snapshot = yield* send({ op: "snapshot", steps: null, interactivity: false, depth: null })
             assert(snapshot._tag === "Snapshot")
             const texts = snapshot.root.children.map((group) =>

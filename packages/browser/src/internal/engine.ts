@@ -2716,17 +2716,18 @@ export function engine(
   }
 
   /**
-   * Whether accessibility skips an element's contents. Content-visibility needs layout containment. For table cells
-   * and captions, use the browser's rendering behavior, including when all the content is text or pseudo-elements.
+   * Whether accessibility skips an element's contents. Content-visibility applies to what can take size containment,
+   * which a table can't. For table cells and captions, use the browser's rendering behavior, including when all the
+   * content is text or pseudo-elements.
    */
   const skipsContent = (element: Element, style = getComputedStyle(element)): boolean => {
     if (style.contentVisibility !== "hidden") return false
     const display = style.display
     if (display === "inline" || display === "inline list-item") return atomicInline(element, style)
-    return !NO_LAYOUT_CONTAINMENT.has(display)
+    return !NO_SIZE_CONTAINMENT.has(display)
   }
 
-  const NO_LAYOUT_CONTAINMENT = new Set([
+  const NO_SIZE_CONTAINMENT = new Set([
     "none",
     "contents",
     "ruby",
@@ -2735,6 +2736,8 @@ export function engine(
     "ruby-text",
     "ruby-base-container",
     "ruby-text-container",
+    "table",
+    "inline-table",
     "table-row",
     "table-row-group",
     "table-header-group",
@@ -2857,6 +2860,62 @@ export function engine(
     if (getComputedStyle(element).display === "contents") return !contentsShown(element)
     return !dom.checkVisibility(element, { visibilityProperty: true })
   }
+
+  /** What an element's flat-tree ancestors and its own style say about it. */
+  interface Ancestry {
+    readonly element: Element
+    readonly style: CSSStyleDeclaration
+    /** It or a flat-tree ancestor is `display: none`. */
+    readonly undisplayed: boolean
+    /**
+     * A flat-tree ancestor has `content-visibility: hidden`, or is a closed `details` that doesn't render the child on
+     * the way, and neither it nor anything above it is `display: none`.
+     */
+    readonly skipped: boolean
+  }
+  const ancestries = new Map<Element, Ancestry>()
+  const ancestryOf = (element: Element): Ancestry => {
+    // Each ancestor is walked once per call: from the nearest one already answered, or the root, down to the element
+    const path: Array<Element> = []
+    let above: Ancestry | undefined
+    for (let current: Element | null = element; current !== null; current = flatParent(current)) {
+      above = ancestries.get(current)
+      if (above !== undefined) break
+      path.push(current)
+    }
+    for (let current = path.pop(); current !== undefined; current = path.pop()) {
+      const style = getComputedStyle(current)
+      const skips = above !== undefined && !above.undisplayed &&
+        ((isHTML(above.element, "details") && !rendersChild(above.element, current)) ||
+          skipsContent(above.element, above.style))
+      above = {
+        element: current,
+        style,
+        undisplayed: above?.undisplayed === true || style.display === "none",
+        skipped: above?.skipped === true || skips
+      }
+      ancestries.set(current, above)
+    }
+    return above!
+  }
+
+  /** Whether an element or a flat-tree ancestor is `display: none`. */
+  const undisplayed = (element: Element): boolean => ancestryOf(element).undisplayed
+
+  /**
+   * Whether the browser skips an element: a flat-tree ancestor has `content-visibility: hidden`, or is a closed
+   * `details` that doesn't render the child on the way. Only an ancestor that is displayed skips anything, so a
+   * closed `details` or `content-visibility: hidden` that is itself inside `display: none` skips nothing.
+   */
+  const inSkippedContent = (element: Element): boolean =>
+    // A box that renders isn't skipped, so most labels and targets need no walk
+    !dom.checkVisibility(element) && ancestryOf(element).skipped
+
+  /**
+   * Whether a referenced element or a label, legend or caption is there to be read: one the browser skips counts as
+   * absent, unless hidden content is asked for.
+   */
+  const readable = (element: Element, includeHidden: boolean): boolean => includeHidden || !inSkippedContent(element)
 
   // Inertness
   /** What the document holds that makes anything inert, read once per call, so a page without it walks nothing. */
@@ -3037,7 +3096,10 @@ export function engine(
     readonly visited: Set<Element>
     /** Inside an `aria-labelledby` traversal, so `aria-labelledby` isn't followed again. */
     readonly labelledBy: boolean
-    /** The element a reference or label traversal started from was hidden, so its hidden descendants count. */
+    /**
+     * The element a reference or label traversal started from was hidden, so its hidden descendants count, but for
+     * those the browser skips.
+     */
     readonly hiddenReference: boolean
     /**
      * Where the node is: the target itself, a descendant in the target's own content, or inside the innermost
@@ -4522,7 +4584,10 @@ export function engine(
   const contentOf = (element: Element, child: NameContext): string => {
     const hidden = child.includeHidden || child.hiddenReference
     const style = hidden ? undefined : getComputedStyle(element)
-    const renders = hidden || !skipsContent(element, style)
+    // A hidden reference reads what its element skips only when the element is inside `display: none`, where its
+    // skipping has no effect
+    const everything = child.includeHidden || (child.hiddenReference && undisplayed(element))
+    const renders = everything || !skipsContent(element, style)
     const outerBlock = child.contribution.block
     child.contribution.block = false
     const before = renders ? cssContentOfName(element, "::before", hidden) : undefined
@@ -4543,7 +4608,8 @@ export function engine(
     } else {
       if (renders) {
         if (!hidden) content += generatedObjectChildren(element, true)
-        for (const node of renderedChildNodes(element, hidden)) {
+        // An object's fallback is read as hidden content is, whether or not the browser shows it
+        for (const node of renderedChildNodes(element, isHTML(element, "object") ? hidden : everything)) {
           if (isElement(node) && SKIPPED.has(dom.localName(node))) continue
           // A slot's fallback content can be a nested slot's, whose text renders in that slot's style
           const name = nameOfNode(node, child, nodeParent(node) === element ? style : undefined)
@@ -4792,9 +4858,12 @@ export function engine(
   }
 
   const nameOfElementValue = (element: Element, context: NameContext): string => {
-    // 2A: hidden, unless asked for or in a traversal from a hidden reference. Ahead of the visited check, so a
-    // second visit still reports the element as unseen
-    if (!context.includeHidden && !context.hiddenReference && hiddenFromAccessibility(element)) {
+    // 2A: hidden, unless asked for. A traversal from a hidden reference reads hidden content, but not what the browser
+    // skips. Ahead of the visited check, so a second visit still reports the element as unseen
+    if (
+      !context.includeHidden &&
+      (context.hiddenReference ? inSkippedContent(element) : hiddenFromAccessibility(element))
+    ) {
       context.visited.add(element)
       context.contribution.unseen = element
       return ""
@@ -4907,7 +4976,7 @@ export function engine(
     // Only a text field with no label takes a placeholder, as Chromium names it, even when the label is empty: a
     // non-empty placeholder attribute, even one of whitespace, without the line breaks HTML strips from it, then
     // aria-placeholder
-    if (!typed(element) || labelsOf(element).length > 0) return ""
+    if (!typed(element) || labelsOf(element).some((label) => readable(label, context.includeHidden))) return ""
     const placeholder = (dom.getAttribute(element, "placeholder") ?? "").replace(/[\r\n]/g, "")
     if (placeholder !== "") return placeholder
     return hint.trim() !== "" ? hint : ""
@@ -4942,7 +5011,7 @@ export function engine(
 
   /** The text of an element's `label` elements, else `null` where they give none. */
   const labelElementsName = (element: Element, context: NameContext): string | null => {
-    const labels = labelsOf(element)
+    const labels = labelsOf(element).filter((label) => readable(label, context.includeHidden))
     if (labels.length === 0) return null
     const name = labels.map((label) => nameOfElement(label, reference(context, label))).join(" ")
     return name.trim() === "" ? null : name
@@ -4998,7 +5067,11 @@ export function engine(
       if (provenance && context.embedded === "self" && byText) namesFromContent.add(element)
       return name
     }
-    const first = (selector: string) => elementsOf(dom.children(element)).find((child) => dom.matches(child, selector))
+    // A skipped legend, caption or title is as good as none, but for an option group's legend, read as written
+    const first = (selector: string) => {
+      const child = elementsOf(dom.children(element)).find((child) => dom.matches(child, selector))
+      return child === undefined || !readable(child, context.includeHidden) ? undefined : child
+    }
     if (isHTML(element, "optgroup")) {
       // Returned as written: the whole name is flattened at the end, which keeps the non-breaking spaces inside it
       const label = dom.getAttribute(element, "label") ?? ""
@@ -5007,7 +5080,7 @@ export function engine(
         return label
       }
       // Without a label, Chromium takes the text of a `legend` child, as written, even when it's only white space
-      const legend = first("legend")
+      const legend = elementsOf(dom.children(element)).find((child) => dom.matches(child, "legend"))
       if (legend === undefined) return null
       const name = textOfNode(legend)
       if (name === "") return null
@@ -5124,15 +5197,15 @@ export function engine(
 
   /**
    * The text of an ID reference list's elements, each computed as a reference traversal, so a hidden element
-   * named there counts with its hidden content, joined by a space; `null` when it resolves to no element, by its ids
-   * or its element property, so the relation counts as absent.
+   * named there counts with its hidden content, joined by a space; `null` when it resolves to no element that can be
+   * read, by its ids or its element property, so the relation counts as absent.
    */
   const referencedText = (
     element: Element,
     attribute: "aria-describedby" | "aria-errormessage",
     includeHidden: boolean
   ): string | null => {
-    const targets = referencedElements(element, attribute)
+    const targets = referencedElements(element, attribute).filter((target) => readable(target, includeHidden))
     return targets.length === 0
       ? null
       : targets.map((target) => nameOfElement(target, referenceContext(target, includeHidden))).join(" ")
@@ -5143,7 +5216,9 @@ export function engine(
    * `aria-describedby` names, when any exists, even if their text is empty; else `aria-description`, when
    * present; else, when it didn't give the name, a table's caption or a button, submit or reset input's value;
    * else a summary element's content, when `aria-label` or `aria-labelledby` gave the name; else the title, when
-   * it isn't the name. With `includeHidden`, a hidden element has its description too, and hidden content counts.
+   * it isn't the name. A referenced element or a caption the browser skips counts as absent, so the next source applies,
+   * while a readable one with no text gives an empty description. With `includeHidden`, a hidden element has its
+   * description too, and hidden and skipped content counts.
    */
   const accessibleDescription = (element: Element, includeHidden: boolean): string => {
     const cache = includeHidden ? hiddenDescriptionCache : descriptionCache
@@ -5161,7 +5236,7 @@ export function engine(
       if (source !== "native" && source !== "content") {
         if (isHTML(element, "table")) {
           const caption = elementsOf(dom.children(element)).find((child) => dom.localName(child) === "caption")
-          if (caption !== undefined) {
+          if (caption !== undefined && readable(caption, includeHidden)) {
             return nameOfElement(caption, reference(referenceContext(caption, includeHidden), caption))
           }
         } else if (dom.localName(element) === "summary") {
@@ -9538,6 +9613,7 @@ export function engine(
     inertness = undefined
     inertAncestors.clear()
     selectsAbove.clear()
+    ancestries.clear()
     insideModal.clear()
     escaped = undefined
     namesFromContent.clear()
@@ -10837,6 +10913,7 @@ export function engine(
       inertness = undefined
       inertAncestors.clear()
       selectsAbove.clear()
+      ancestries.clear()
       insideModal.clear()
       escaped = undefined
       const name = full ? accessibleName(element, hiddenFromAccessibility(element)) : ""
