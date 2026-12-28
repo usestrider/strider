@@ -6582,6 +6582,8 @@ src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">`
               `<svg ${attributes}>${content}</svg>`
             const rows: ReadonlyArray<readonly [html: string, name: string]> = [
               [button(svg("")), "word"],
+              [`<div role="listbox"><div data-t role="option">${svg("")}</div></div>`, "word"],
+              [`<div data-t role="option">${svg("")}</div>`, ""],
               [button(`one${svg("")}two`), "one word two"],
               [button(svg(`role="presentation"`)), "word"],
               [button(svg(`aria-hidden="true"`)), ""],
