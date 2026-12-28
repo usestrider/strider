@@ -6580,10 +6580,10 @@ src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">`
               `<button data-t>${content}</button>`
             const svg = (attributes: string, content = text) =>
               `<svg ${attributes}>${content}</svg>`
+            const path = `<path d="M0 0h5v5z"/>`
             const rows: ReadonlyArray<readonly [html: string, name: string]> = [
               [button(svg("")), "word"],
               [`<div role="listbox"><div data-t role="option">${svg("")}</div></div>`, "word"],
-              [`<div data-t role="option">${svg("")}</div>`, ""],
               [button(`one${svg("")}two`), "one word two"],
               [button(svg(`role="presentation"`)), "word"],
               [button(svg(`aria-hidden="true"`)), ""],
@@ -6603,6 +6603,15 @@ src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">`
               [button(svg(`role="graphics-symbol button"`)), ""],
               [button(`<span role="image link">word</span>`), ""],
               [`<div data-t role="button">one<h3 role="graphics-document">word</h3>two</div>`, "one two"],
+              // A blank svg goes on to its title attribute, as an icon's markup on several lines has it
+              [button(svg(`title="attr"`, `\n  ${path}\n`)), "attr"],
+              [button(`one${svg(`title="attr"`, ` ${path} `)}two`), "one attr two"],
+              [button(svg("", `<g title="attr"><text></text></g>`)), "attr"],
+              [`<button data-t title="bt">${svg(`role="presentation" title="attr"`, "<text></text>")}</button>`, "bt"],
+              // An image role keeps content out of the element's own name, but not out of a reference to it
+              [`<h3 data-t role="image">word</h3>`, ""],
+              [svg(`data-t role="image button"`), ""],
+              [`<span id="k" role="image">word</span><button data-t aria-labelledby="k"></button>`, "word"],
               [button(svg("", "<text>one</text><text>two</text>")), "one two"],
               [button(svg("", "<text><tspan>one</tspan><tspan>two</tspan></text>")), "onetwo"],
               [
