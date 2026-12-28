@@ -378,10 +378,19 @@ describe.each([false, true])("multi-document pointer guard, answersInTurn: %s", 
       }))
   }
 
-  for (const landed of [true, false]) {
+  for (
+    const { change, landed } of [
+      { change: "starts navigating", landed: true },
+      { change: "starts navigating", landed: false },
+      { change: "commits a navigation", landed: true },
+      { change: "commits a navigation", landed: false },
+      { change: "detaches", landed: true },
+      { change: "detaches", landed: false }
+    ]
+  ) {
     const title = landed
-      ? "never replays a double-click when the witness starts navigating during target removal"
-      : "retries a stopped click when the blocking frame starts navigating during target removal"
+      ? `never replays a double-click when the witness ${change} during target removal`
+      : `retries a stopped click when the blocking frame ${change} during target removal`
     it.effect(title, () =>
       Effect.gen(function*() {
         const frame = Target.NavigableId.make("frame-shown")
@@ -429,12 +438,14 @@ describe.each([false, true])("multi-document pointer guard, answersInTurn: %s", 
             }
             if (call.functionDeclaration !== Runtime.strayPointerGuardDisarm) return undefined
             // A sibling stopped the only press, or the second after the first landed in the shown frame.
-            return document === shown
+            const answer: Effect.Effect<Adapter.RemoteResult> = document === shown
               ? Effect.succeed({ _tag: "Value" as const, value: { type: "boolean" as const, value: true } })
               : Effect.succeed({
                 _tag: "Value" as const,
                 value: { type: "string" as const, value: "+div#cover (in another document)" }
               })
+            // Allow a round trip before the old document ends. An answer still in flight then is lost.
+            return change === "starts navigating" ? answer : Effect.delay(answer, "1 millis")
           }
         })
         yield* Effect.scoped(Effect.gen(function*() {
@@ -443,18 +454,51 @@ describe.each([false, true])("multi-document pointer guard, answersInTurn: %s", 
           yield* h.commitFrame(page.id, other, sibling, "https://example.com/other")
           const target = page.locator("#target")
           const clicking = yield* (landed ? target.dblclick() : target.click()).pipe(Effect.forkScoped)
-          yield* TestClock.adjust("1 millis")
+          yield* TestClock.adjust(change === "starts navigating" ? "1 millis" : "2 millis")
           assert.strictEqual(h.inputDispatches, 1)
-          yield* h.emit({
-            _tag: "NavigationStarted",
-            navigation: "next" as PageNavigation.Id,
-            navigable: landed ? frame : other,
-            url: "https://example.com/next" as Url.Url,
-            initiatedAs: "crossDocument",
-            sameDocument: false
-          })
+          const navigable = landed ? frame : other
+          if (change === "detaches") {
+            yield* h.emit({
+              _tag: "NavigableRemoved",
+              navigable,
+              reason: new Target.FrameDetached({}),
+              evidence: "test"
+            })
+          } else {
+            const navigation = "next" as PageNavigation.Id
+            const url = "https://example.com/next" as Url.Url
+            yield* h.emit({
+              _tag: "NavigationStarted",
+              navigation,
+              navigable,
+              url,
+              initiatedAs: "crossDocument",
+              sameDocument: false
+            })
+            if (change === "commits a navigation") {
+              const document = Target.DocumentId.make("doc-next")
+              yield* h.emit({
+                _tag: "DocumentCommitted",
+                navigable,
+                document,
+                url,
+                origin: "https://example.com",
+                name: Option.none(),
+                createdBy: { _tag: "Navigation", navigation },
+                replaced: Option.some(landed ? shown : sibling),
+                evidence: "test"
+              })
+              yield* h.emit({
+                _tag: "NavigationEnded",
+                navigation,
+                outcome: { _tag: "Committed", document, response: Option.none() },
+                evidence: "test"
+              })
+            }
+          }
           yield* TestClock.adjust("1 millis")
           yield* Deferred.succeed(release, undefined)
+          if (change !== "starts navigating") yield* TestClock.adjust("2 millis")
           yield* Fiber.join(clicking)
           assert.strictEqual(h.inputDispatches, landed ? 1 : 2)
         })).pipe(Effect.provide(h.layer), Effect.provideService(BrowserClock.CurrentClock, h.clock))
