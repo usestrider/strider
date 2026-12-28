@@ -5080,7 +5080,12 @@ i::before {
 <button data-t aria-labelledby="boxless-counter"></button><span id="boxless-counter" class="boxless-counter" hidden>three</span>
 <button data-t aria-labelledby="boxless-string"></button><span id="boxless-string" class="boxless-string" hidden>three</span>
 <button data-t aria-labelledby="boxless-alt"></button><span id="boxless-alt" class="boxless-alt" hidden>three</span>
-<button data-t aria-labelledby="boxless-child"></button><span id="boxless-child" hidden>x <b class="boxless-string">three</b></span>`
+<button data-t aria-labelledby="boxless-child"></button><span id="boxless-child" hidden>x <b class="boxless-string">three</b></span>
+<button data-t aria-labelledby="closed">fallback</button>
+<details><summary>aa</summary><span id="closed" class="boxless-counter"></span></details>
+<button data-t aria-labelledby="skipped">fallback</button>
+<div style="content-visibility:hidden"><span id="skipped" class="boxless-counter"></span></div>
+<button data-t><object><span class="boxless-counter" style="display:contents"></span></object></button>`
             )
             assert.deepStrictEqual(namesOf(yield* send(marked)), [
               "alt label",
@@ -5119,7 +5124,10 @@ i::before {
               "three",
               "three",
               "three",
-              "x three"
+              "x three",
+              "fallback",
+              "fallback",
+              ""
             ])
           }), timeout)
 
