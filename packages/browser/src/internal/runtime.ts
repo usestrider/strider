@@ -1485,6 +1485,7 @@ const prepareRound = Effect.fnUntraced(function*(
   request: Engine.Request | Engine.CooperativeRequest,
   route: Exclude<Route, { readonly _tag: "Answer" }>,
   id: Diagnostics.OperationId,
+  at: MonotonicInstant.MonotonicInstant,
   waitForNavigation = true,
   /** The token to watch each iframe read here under (`watchToken`). */
   token?: string
@@ -1597,7 +1598,15 @@ const prepareRound = Effect.fnUntraced(function*(
   if (!read && token !== undefined && route._tag === "Entered" && request.op === "act") {
     const targetFrame = routed.hops.at(-1)?.frame ?? page.id
     const watched = yield* Effect.raceFirst(
-      readFrames(runtime, page, routed.hops, id, () => ({ watch: { token, frames: request.checks.stable } }), false),
+      readFrames(
+        runtime,
+        page,
+        routed.hops,
+        id,
+        at,
+        () => ({ watch: { token, frames: request.checks.stable } }),
+        false
+      ),
       Effect.as(navigationPending(page, targetFrame), { _tag: "Navigating" as const })
     )
     if (watched instanceof Again) return watched
@@ -1904,13 +1913,18 @@ const readFrames = Effect.fnUntraced(function*(
   page: Model.PageEntry,
   hops: ReadonlyArray<Hop>,
   id: Diagnostics.OperationId,
+  at: MonotonicInstant.MonotonicInstant,
   part: (index: number) => Partial<Extract<Engine.Request, { op: "frame" }>>,
   rendered: boolean
 ): Effect.fn.Return<Checked, SendFailure> {
   const seen: Array<FrameBox> = []
   for (const [index, hop] of hops.entries()) {
     let gone: ReportedGone | undefined
-    const request = part(index)
+    const asked = part(index)
+    // A collect waits for updates, so each is capped by the time left when it is sent
+    const request = asked.cap === undefined
+      ? asked
+      : { ...asked, cap: Math.min(asked.cap, roundCap(yield* BrowserClock.left(at))) }
     const answer = yield* sendToDocument(
       runtime,
       page,
@@ -1955,17 +1969,19 @@ const watchThrough = Effect.fnUntraced(function*(
   page: Model.PageEntry,
   request: ActRequest,
   hops: ReadonlyArray<Hop>,
-  id: Diagnostics.OperationId
+  id: Diagnostics.OperationId,
+  at: MonotonicInstant.MonotonicInstant
 ): Effect.fn.Return<Checked, SendFailure> {
   const token = crypto.randomUUID()
   const frames = request.checks.stable
-  const started = yield* readFrames(runtime, page, hops, id, () => ({ watch: { token, frames } }), false)
+  const started = yield* readFrames(runtime, page, hops, id, at, () => ({ watch: { token, frames } }), false)
   if (started._tag !== "Still") return started
   return yield* readFrames(
     runtime,
     page,
     hops,
     id,
+    at,
     () => ({ collect: token, cap: request.cap }),
     request.checks.rendered
   )
@@ -2085,6 +2101,7 @@ const withFrames = <A extends Answer | { readonly _tag: "Restart" } | Navigating
   frames: NonNullable<ReturnType<typeof framesToCheck>>,
   routed: Routed,
   id: Diagnostics.OperationId,
+  at: MonotonicInstant.MonotonicInstant,
   /** The watch the round's first readings started, if it wants one. */
   watch: { readonly token: string | undefined; readonly started: () => string | undefined },
   /** Ends the wait for the iframes before the round is sent, as a navigation does. */
@@ -2096,7 +2113,7 @@ const withFrames = <A extends Answer | { readonly _tag: "Restart" } | Navigating
     const { hops } = routed
     const applying = request.apply && Engine.appliesInRound(request.action)
     const compare = () =>
-      readFrames(runtime, page, hops, id, (index) => ({ seen: seen![index]! }), request.checks.rendered)
+      readFrames(runtime, page, hops, id, at, (index) => ({ seen: seen![index]! }), request.checks.rendered)
     // Whether the round itself must still ask, after the element's checks, about iframes that no point is mapped through
     const pointless = (answer: A): answer is A & Answer =>
       "response" in answer && answer.response._tag === "Ready" && answer.response.point === null
@@ -2112,6 +2129,7 @@ const withFrames = <A extends Answer | { readonly _tag: "Restart" } | Navigating
         page,
         hops,
         id,
+        at,
         () => ({ collect: started, cap: request.cap }),
         request.checks.rendered
       )
@@ -2138,7 +2156,7 @@ const withFrames = <A extends Answer | { readonly _tag: "Restart" } | Navigating
         if (unmoved instanceof Again) return unmoved
         if (unmoved._tag === "Still") return { _tag: "Still", seen } as const
       }
-      return yield* watchThrough(runtime, page, request, hops, id)
+      return yield* watchThrough(runtime, page, request, hops, id, at)
     })
     const checked = yield* unsent(before)
     if (checked instanceof Again) return checked
@@ -2213,7 +2231,7 @@ const sendRoutedImpl = (
         const stale = replaced(routed.document, last)
         if (route._tag === "Entered" && Option.isSome(stale)) return { response: stale.value, routed }
         const watch = watchToken(request, routed, held)
-        const prepared = yield* prepareRound(runtime, page, request, route, id, waitForNavigation, watch)
+        const prepared = yield* prepareRound(runtime, page, request, route, id, at, waitForNavigation, watch)
         if (prepared._tag === "Navigating") return prepared
         if (prepared._tag === "Again") return prepared
         if (prepared._tag === "Answer") return prepared.answer
@@ -2279,10 +2297,8 @@ const sendRoutedImpl = (
             Engine.run,
             Effect.gen(function*() {
               // Recompute after every route and install, including a stale realm's replacement.
-              const computedCap = request.op === "expect"
+              const computedCap = request.op === "expect" || request.op === "act"
                 ? Math.min(request.cap, roundCap(yield* BrowserClock.left(at)))
-                : request.op === "act"
-                ? request.cap
                 : 0
               const blockedWait = blockingIndex !== undefined && computedCap > 0
               waitCap = blockedWait ? computedCap : 0
@@ -2295,6 +2311,8 @@ const sendRoutedImpl = (
                 }
                 : diagnosingBlockedFrame
                 ? { ...request, cap: 0, diagnoseBlockedFrame: true }
+                : request.op === "act"
+                ? { ...request, cap: computedCap }
                 : request
               return JSON.stringify({
                 ...retarget(
@@ -2461,6 +2479,7 @@ const sendRoutedImpl = (
           frames,
           routed,
           id,
+          at,
           { token: watch, started: () => prepared.watch },
           // Before the round is sent, a navigation in the target frame must still end the wait
           (effect) =>
@@ -2557,7 +2576,7 @@ export const sendCooperative = <E, R>(
           return { response: stale.value, routed: destination }
         }
         const watch = watchToken(request, destination, options?.held)
-        let prepared = yield* prepareRound(runtime, page, request, routed, id, waitForNavigation, watch)
+        let prepared = yield* prepareRound(runtime, page, request, routed, id, at, waitForNavigation, watch)
         if (prepared._tag === "Navigating") return prepared
         if (prepared._tag === "Again") return prepared
         if (prepared._tag === "Answer") return prepared.answer
@@ -2738,6 +2757,8 @@ export const sendCooperative = <E, R>(
               last,
               routed._tag === "Missing"
             ),
+            // The iframes may have been waited for since the round's cap was worked out
+            ...(request.op === "act" ? { cap: Math.min(request.cap, roundCap(budget)) } : {}),
             ...frameShown(destination.hops)
           } as Engine.CooperativeRequest
           started = true
@@ -2847,7 +2868,7 @@ export const sendCooperative = <E, R>(
             // A handler invalidates viewport coordinates as well as samples and resolved elements.
             if (decision === "invalidate") {
               const reprepared = yield* raceNavigation(
-                prepareRound(runtime, page, request, again.value.route, id, waitForNavigation, watch)
+                prepareRound(runtime, page, request, again.value.route, id, at, waitForNavigation, watch)
               )
               if (reprepared._tag === "Navigating") {
                 navigated = true
@@ -2864,7 +2885,7 @@ export const sendCooperative = <E, R>(
               const frames = framesToCheck(request, again.value.route.routed, undefined)
               if (frames !== undefined && actsInPage(frames.request)) {
                 const checked = yield* raceNavigation(
-                  watchThrough(runtime, page, frames.request, again.value.route.routed.hops, id)
+                  watchThrough(runtime, page, frames.request, again.value.route.routed.hops, id, at)
                 )
                 if (checked._tag === "Navigating") {
                   navigated = true
@@ -2956,6 +2977,7 @@ export const sendCooperative = <E, R>(
             frames,
             destination,
             id,
+            at,
             { token: watch, started: () => prepared._tag === "Prepared" ? prepared.watch : undefined },
             (effect) =>
               applying ? effect : Effect.map(
