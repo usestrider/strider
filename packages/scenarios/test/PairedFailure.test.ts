@@ -156,6 +156,42 @@ it.each([
   expectFailedRun(output, error)
 }, 60_000)
 
+it("ends at its own time limit, with its browser, when the browser runs inside the driver", () => {
+  const stubs = directory("paired-stubs-")
+  const output = directory("paired-out-")
+  const pids = path.join(stubs, "pids")
+  const preload = path.join(stubs, "limit.mjs")
+  fs.writeFileSync(preload, shorten(90 * 60_000, 5_000))
+  // A browser that launches and then never says anything
+  const browser = fakeChromium(stubs, `echo $$ >> ${pids}\nexec sleep 100`)
+  const ref = checkout()
+  // What the role diagnostic reads of each ref's engine: the text between these markers, which it replaces
+  fs.mkdirSync(path.join(ref, "packages/browser/src/internal"))
+  fs.writeFileSync(
+    path.join(ref, "packages/browser/src/internal/engine.ts"),
+    `export const engine = \`\\nconst focusable = 0\n// ARIA 1.2 global\nconst presentationConflict = 0\n// Only required structural children\`\n`
+  )
+
+  const result = runDriver(
+    preload,
+    browser,
+    output,
+    "--base",
+    ref,
+    "--head",
+    ref,
+    "--only",
+    "role-engine-diagnostic"
+  )
+  const browsers = started(pids)
+
+  expect(browsers, result.stderr).toHaveLength(1)
+  expect(result.error, "the driver ended by itself").toBeUndefined()
+  expect(result.status).toBe(1)
+  expect(browsers.filter(alive)).toEqual([])
+  expectFailedRun(output, "Comparison exceeded 90 minutes")
+}, 60_000)
+
 it("ends the Firefox phases run if a later worker's log cannot be opened", () => {
   const stubs = directory("phases-stubs-")
   const output = directory("phases-out-")
