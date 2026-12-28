@@ -2688,8 +2688,8 @@ A hidden element named by `aria-labelledby`, `aria-describedby`, `aria-errormess
 caption gives its hidden text, but what the browser skips, under `content-visibility: hidden` or in a closed
 `details`, counts as absent without `includeHidden`, so the next source applies. Chromium, Firefox, and stock WebKit
 all read nothing there, and the accessible name specification, which counts a hidden target, says nothing of skipped
-content. Inside `display: none` nothing is skipped, and all of it counts. Reading skipped content as Playwright does
-was rejected: it finds an element by a name no screen reader gives it.
+content. A closed `details` or `content-visibility: hidden` that is itself inside `display: none` skips nothing.
+Reading skipped content as Playwright does was rejected: it finds an element by a name no screen reader gives it.
 
 ## A role that prohibits a name gives none
 

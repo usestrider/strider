@@ -65,9 +65,10 @@ under `content-visibility: hidden`. Set on a caption or a cell itself, the prope
 renders a caption's contents, and Firefox and stock WebKit a cell's. Those rendered contents still contribute to
 accessible names.
 
-A hidden element that `aria-labelledby` or a `label` points at still gives its text. One that the browser skips, in a
-closed `<details>` or under `content-visibility: hidden`, doesn't: as in the browsers, the element it would name takes
-its next source, such as its own text. `includeHidden` reads it, and so does any reference into `display: none`.
+A hidden element that `aria-labelledby` points at, or a hidden `<label>`, still gives its text. One that the browser
+skips, in a closed `<details>` or under `content-visibility: hidden`, doesn't: as in the browsers, the element it would
+name takes its next source, such as its own text. `includeHidden` reads it. A closed `<details>` or
+`content-visibility: hidden` that is itself inside `display: none` skips nothing.
 
 An `object` contributes fallback children when its layout shows them. When layout cannot establish that the
 children render, Strider reads only eligible `::before` and `::after` text for accessible names and snapshots.
@@ -212,7 +213,8 @@ return `ExpectationFailed`. See
 An element's accessible description is the extra text assistive technology reads after its name. It comes from
 the first of these that applies: the elements `aria-describedby` names; `aria-description`; a table's caption or a
 button input's `value`, when that didn't give the name; a `summary`'s content, when `aria-label` or
-`aria-labelledby` gave the name; and a `title` that isn't the name. It's the description
+`aria-labelledby` gave the name; and a `title` that isn't the name. A referenced element or a caption that the browser
+skips counts as absent, while a readable one with no text still gives an empty description. It's the description
 [`Expect.toHaveAccessibleDescription`](/docs/api/browser/Expect#toHaveAccessibleDescription) reads. `description`
 narrows a role query by it, matching as a name does; `exact` applies to both:
 

@@ -5216,7 +5216,9 @@ export function engine(
    * `aria-describedby` names, when any exists, even if their text is empty; else `aria-description`, when
    * present; else, when it didn't give the name, a table's caption or a button, submit or reset input's value;
    * else a summary element's content, when `aria-label` or `aria-labelledby` gave the name; else the title, when
-   * it isn't the name. With `includeHidden`, a hidden element has its description too, and hidden content counts.
+   * it isn't the name. A referenced element or a caption the browser skips counts as absent, so the next source applies,
+   * while a readable one with no text gives an empty description. With `includeHidden`, a hidden element has its
+   * description too, and hidden and skipped content counts.
    */
   const accessibleDescription = (element: Element, includeHidden: boolean): string => {
     const cache = includeHidden ? hiddenDescriptionCache : descriptionCache

@@ -251,11 +251,14 @@ const saveName = Effect.fn("saveName")(function*(page: Page.ReadonlyPage) {
 ```
 
 The accessible description comes from the first of these an element has, even when its text is empty: the elements
-`aria-describedby` names, `aria-description`, a table's caption or a button input's `value` when that isn't the name,
-a `summary` element's content when `aria-label` or `aria-labelledby` gave the name, and last a `title` that isn't
-the name. The accessible error message is the text of the elements `aria-errormessage` names while the element is invalid, and empty otherwise. An element is invalid
-when its `aria-invalid` is anything but blank or `false`, or when the browser's own validation rejects its value. Both compare as names do, take `ignoreCase`, and take `not`, which negates the
-comparison but still needs exactly one match:
+`aria-describedby` names, `aria-description`, a table's caption or a button input's `value` when that isn't the name, a
+`summary` element's content when `aria-label` or `aria-labelledby` gave the name, and last a `title` that isn't the
+name. A referenced element or a caption that the browser skips, in a closed `<details>` or under `content-visibility:
+hidden`, counts as absent, while a readable one with no text still gives an empty description. The accessible error
+message is the text of the elements `aria-errormessage` names while the element is invalid, and empty otherwise. An
+element is invalid when its `aria-invalid` is anything but blank or `false`, or when the browser's own validation
+rejects its value. Both compare as names do, take `ignoreCase`, and take `not`, which negates the comparison but still
+needs exactly one match:
 
 ```ts
 import { Expect, Page } from "@usestrider/browser"

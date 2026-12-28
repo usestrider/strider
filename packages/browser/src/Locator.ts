@@ -227,9 +227,11 @@ export interface RoleOptions {
    * The accessible description, from the first of these that applies: the elements `aria-describedby` names;
    * `aria-description`; a table's caption or a button, submit, or reset input's `value`, when that didn't give the
    * name; a `summary` element's content, when `aria-label` or `aria-labelledby` gave the name; and the `title`, when
-   * it isn't the name. It's the description `Expect.toHaveAccessibleDescription` reads. A string matches as a
-   * case-insensitive substring unless `exact` is set; a `RegExp` is used as given. Both sides have their whitespace
-   * collapsed first. With `includeHidden`, a hidden element's description is computed too, hidden content included.
+   * it isn't the name. A referenced element or a caption the browser skips counts as absent, while a readable one
+   * with no text still gives an empty description. It's the description `Expect.toHaveAccessibleDescription` reads.
+   * A string matches as a case-insensitive substring unless `exact` is set; a `RegExp` is used as given. Both sides
+   * have their whitespace collapsed first. With `includeHidden`, a hidden element's description is computed too,
+   * hidden and skipped content included.
    *
    * **Example** (Filter by description)
    *
@@ -323,8 +325,8 @@ export interface Queries<L> {
    * while the object displays an image or document. Names computed with `includeHidden` can use hidden
    * descendants and skipped contents. A referenced element or label that is hidden gives its hidden text too, but one
    * the browser skips, in a closed `<details>` or under `content-visibility: hidden`, counts as absent without
-   * `includeHidden`, unless it's inside `display: none`. An element is inert when it or an ancestor has the `inert`
-   * attribute, or, while a modal dialog opened with `showModal()` is open,
+   * `includeHidden`. A closed `<details>` or `content-visibility: hidden` that is itself inside `display: none` skips
+   * nothing. An element is inert when it or an ancestor has the `inert` attribute, or, while a modal dialog opened with `showModal()` is open,
    * when it is outside the topmost one. The topmost modal dialog isn't inert because of its ancestors, so it and its
    * content stay matched inside an inert subtree. The topmost is the open modal dialog that comes last in document
    * order, open shadow roots included, which isn't always the one opened last.
