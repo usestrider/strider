@@ -61,6 +61,14 @@ export const workerMessages = (child: EventEmitter, role: string) => {
   }
 }
 
+/**
+ * Ends workers with a signal they can't handle. While Playwright has a browser open, its `SIGTERM` handler closes it
+ * and leaves the process running, where it waits for the driver as the driver waits for it to exit.
+ */
+export const killWorkers = (children: Iterable<{ kill: (signal: "SIGKILL") => unknown }>) => {
+  for (const child of children) child.kill("SIGKILL")
+}
+
 /** Keep the original cause when shutdown generates secondary child errors. */
 export const comparisonDeadline = (abort: (error: Error) => void) => {
   let cause: unknown

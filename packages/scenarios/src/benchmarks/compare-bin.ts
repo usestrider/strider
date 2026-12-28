@@ -4,7 +4,7 @@ import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
 import { parseArgs } from "node:util"
-import { comparisonDeadline, type Message, workerMessages } from "./lifecycle.ts"
+import { comparisonDeadline, killWorkers, type Message, workerMessages } from "./lifecycle.ts"
 import { instrument, instrumentRunner } from "./many-pages-phases.ts"
 import { pairedInterval, rotation } from "./paired.ts"
 import { comparisonBrowser, playwrightComparison } from "./playwright-comparison.ts"
@@ -83,7 +83,7 @@ const deadline = comparisonDeadline((error) => {
   report.error ??= String(error)
   save()
   for (const inbox of inboxes) inbox.fail(error)
-  for (const child of children) child.kill("SIGKILL")
+  killWorkers(children)
 })
 save()
 try {
@@ -323,10 +323,11 @@ try {
 } catch (error) {
   report.status = "failed"
   report.error ??= String(deadline.failure(error))
+  console.error(report.error)
   process.exitCode = 1
 } finally {
   deadline.close()
-  for (const child of children) child.kill()
+  killWorkers(children)
   save()
   const format = (c: ReturnType<typeof pairedInterval>) =>
     `${c.ratio.toFixed(3)} [${c.low.toFixed(3)}, ${c.high.toFixed(3)}]`
