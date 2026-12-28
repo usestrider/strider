@@ -2317,8 +2317,9 @@ export function engine(
 
   /**
    * Roles that also give their content as a descendant of another element's content, or of a native label, legend,
-   * caption, or figcaption, after w3c/aria#1821, as Chromium and Firefox do. A descendant of another role, such as a
-   * nested tree item's group or an image, contributes none of it, apart from `countsDespiteRole`'s.
+   * caption, or figcaption, after w3c/aria#1821, as Chromium does; Firefox counts a group or an alert too. A
+   * descendant of another role, such as a nested tree item's group or an image, contributes none of its content, apart
+   * from `countsDespiteRole`'s and, in those native ones, what a `<symbol>` holds where it's written.
    */
   const NAME_FROM_CONTENT_DESCENDANT = new Set([
     "caption",
@@ -2546,6 +2547,19 @@ export function engine(
     "sectionfooter",
     "sectionheader",
     "suggestion"
+  ])
+
+  /**
+   * Roles Chromium reads as part of the content around them when one is the first it knows among an element's `role`
+   * tokens, whatever role `explicitRole` falls back to.
+   */
+  const CONTENT_ROLES: ReadonlySet<string> = new Set([
+    "doc-backlink",
+    "doc-biblioref",
+    "doc-glossref",
+    "doc-noteref",
+    "doc-subtitle",
+    "graphics-object"
   ])
 
   /** The first `role` token the engine or Chromium knows, which can be one `explicitRole` skips; `null` for none. */
@@ -3256,9 +3270,10 @@ export function engine(
     readonly hiddenReference: boolean
     /**
      * Where the node is: the target itself, a descendant in the target's own content, or inside the innermost
-     * traversal that started elsewhere, where every descendant counts: an ARIA reference (`aria-labelledby`,
-     * `aria-describedby` or `aria-errormessage`), or a native label, legend or caption, which alone leaves out a ruby
-     * annotation. Only inside an ARIA reference does a table with a caption give its cells.
+     * traversal that started elsewhere: an ARIA reference (`aria-labelledby`, `aria-describedby` or
+     * `aria-errormessage`), where every descendant counts, or a native label, legend or caption, where a descendant
+     * counts as it does in the target's own content. Only inside an ARIA reference does a table with a caption give its
+     * cells.
      */
     readonly embedded: "self" | "descendant" | "reference" | "native"
     /** The element the innermost reference or label traversal started from, or `null` outside one. */
@@ -5251,15 +5266,16 @@ export function engine(
   }
 
   /**
-   * Whether an element's content counts in the content around it though its role is one that gives none, as in
-   * Chromium: an `address`, a `details` with no role of its own, or an SVG group, and `role="math"` on an element
-   * other than MathML's `math`.
+   * Whether an element's content counts in the content around it though the role `explicitRole` or HTML gives it may be
+   * one that gives none, as in Chromium: an `address`, a `details` with no role of its own, or an SVG group,
+   * `role="math"`, and a first known `role` token in `CONTENT_ROLES`. MathML's `math` never does.
    */
-  const countsDespiteRole = (element: Element, role: string | null): boolean =>
-    role === "group"
-      ? isHTML(element, "address") || isSVGElement(element) ||
-        (isHTML(element, "details") && explicitRole(element) === null)
-      : role === "math" && dom.localName(element) !== "math"
+  const countsDespiteRole = (element: Element, role: string | null): boolean => {
+    if (dom.localName(element) === "math") return false
+    if (role === "math" || CONTENT_ROLES.has(markedRole(element) ?? "")) return true
+    return role === "group" && (isHTML(element, "address") || isSVGElement(element) ||
+      (isHTML(element, "details") && explicitRole(element) === null))
+  }
 
   const nameOfElementValue = (element: Element, context: NameContext): string => {
     // 2A: hidden, unless asked for. A traversal from a hidden reference reads hidden content, but not what the browser
@@ -5372,7 +5388,10 @@ export function engine(
           // Chromium has it
           ((context.embedded === "descendant" || context.embedded === "native") && (
             role === null || NAME_FROM_CONTENT_DESCENDANT.has(role) || svgContainer(element) ||
-            countsDespiteRole(element, role)
+            countsDespiteRole(element, role) ||
+            // In a label, what a `<symbol>` holds where it's written gives its text whatever its role, but for a `text`
+            (context.undrawn && context.embedded === "native" && isSVGElement(element) &&
+              dom.localName(element) !== "text")
           ))
         )
       )))

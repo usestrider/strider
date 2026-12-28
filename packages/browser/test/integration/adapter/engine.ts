@@ -5282,6 +5282,8 @@ i::before {
               [label(`<span role="group"><a href="x">word</a></span> rest`), "rest"],
               [label(`<math><mi>x</mi></math> rest`), "rest"],
               [label(`<span role="math">x</span> rest`), "x rest"],
+              [label(`<math role="graphics-object"><mi>x</mi></math> rest`), "rest"],
+              [`<button data-t><span role="graphics-object group">word</span> rest</button>`, "word rest"],
               [label(`<ul><li>word</li></ul> rest`), "word rest"],
               [label(`<svg><text y="10">word</text></svg> rest`), "word rest"],
               [`<fieldset data-t><legend><span role="img">word</span> rest</legend></fieldset>`, "rest"],
@@ -5299,7 +5301,7 @@ i::before {
               // A symbol where it is defined contributes text even with an image role
               [
                 label(`<svg><symbol id="currency" role="img"><text y="10">USD</text></symbol></svg> Price`) +
-                  `<svg><use href="#currency"/></svg>`,
+                `<svg><use href="#currency"/></svg>`,
                 "USD Price"
               ],
               // Content that counts though its role gives no name
