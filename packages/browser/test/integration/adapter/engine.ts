@@ -5030,7 +5030,7 @@ i::before {
 #step::after { content: "step " counter(n) ": " }
 #step-end::after { content: "step " counter(n) }
 #dot::after { content: counter(n) ". " }
-#image-word::after { content: url(data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7) "word" }
+#image-word::after, #image-mid::after { content: url(data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7) "word" }
 #image-between::after { content: "a" url(data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7) "b" }
 #image-spaced::after { content: "a " url(data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7) " b" }
 #counter-between::after { content: "a" counter(n) "b" }
@@ -5039,7 +5039,7 @@ i::before {
 #own-lang::before { content: open-quote }
 #own-lang::after { content: close-quote }
 #stray::before { content: close-quote }
-#block-counter::after { content: counter(n); display: block }
+#block-counter::after, #block-mid::after { content: counter(n); display: block }
 #counter-word::before { content: counter(n) "word"; display: inline-block }
 #alt-counter::before { content: "x" / "step " counter(n) " " }
 .boxless-counter::before { content: counter(n) ". " }
@@ -5072,6 +5072,8 @@ i::before {
 <button data-t aria-labelledby="hidden-quote"></button><span id="hidden-quote" hidden>say <q>hi</q></span>
 <button data-t><span id="stray"></span>three</button>
 <button data-t>one<span id="block-counter"></span>two</button>
+<button data-t style="text-transform:capitalize">one<span id="block-mid"></span>two</button>
+<button data-t style="text-transform:capitalize">one<span id="image-mid"></span>two</button>
 <button data-t style="text-transform:capitalize">one<i id="counter-word"></i>two</button>
 <button data-t><span><template shadowrootmode="open"><q><slot lang="fr"></slot></q></template><q>hi</q></span></button>
 <button data-t style="counter-reset:n 2"><span id="alt-counter"></span>three</button>
@@ -5114,6 +5116,8 @@ i::before {
               "say hi",
               "three",
               "one two",
+              "One two",
+              "OneWordtwo",
               "Onewordtwo",
               "“ ‘hi’ ”",
               // Chromium puts the counter's value in alternative text, "step 2 three"; Firefox and WebKit take no
