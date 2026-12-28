@@ -9216,8 +9216,8 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           ["slotted into a shadow button", slotted, shadowed("<button><slot></slot></button>")],
           ["slotted into a shadow link", slotted, shadowed(`<a href="#away"><slot></slot></a>`)],
           [
-            "in an SVG xlink:href link",
-            `<svg width="100" height="30" xmlns:xlink="http://www.w3.org/1999/xlink"><a xlink:href="#away"><rect id="target" width="100" height="30"/></a></svg>`,
+            "in an SVG xlink:href link with role=group",
+            `<svg width="100" height="30" xmlns:xlink="http://www.w3.org/1999/xlink"><a xlink:href="#away" role="group"><rect id="target" width="100" height="30"/></a></svg>`,
             ""
           ]
         ] as const
