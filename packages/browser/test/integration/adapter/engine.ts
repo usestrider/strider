@@ -7322,6 +7322,70 @@ src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">`
             assert.include(result.text, "The page has no URL")
           }), timeout)
 
+        it.effect("a hidden label can follow a deep chain of svg copies within the copy limit", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<svg id="sprite" style="display:none"></svg>
+              <script>
+                let sprite = '<symbol id="s0"><path/></symbol>'
+                for (let i = 1; i <= 30; i++) {
+                  sprite += '<symbol id="s' + i + '">' + '<g>'.repeat(48) +
+                    '<use href="#s' + (i - 1) + '"/>' + '</g>'.repeat(48) + '</symbol>'
+                }
+                document.getElementById("sprite").innerHTML = sprite
+              </script>
+              <span id="ref" hidden><svg><use href="#s30"/></svg></span>
+              <button data-t aria-labelledby="ref">Save</button>`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["Save"])
+          }), timeout)
+
+        it.effect("a group in an undrawn symbol can still refer to its title", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<button data-t><svg><symbol><g aria-labelledby="t"><title id="t">title</title></g></symbol></svg></button>
+              <button data-t><svg><symbol><g aria-labelledby="d"/><desc id="d">description</desc></symbol></svg></button>`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["title", "description"])
+          }), timeout)
+
+        it.effect("a copied listbox takes selected options only from the copy", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<span role="option" aria-selected="true" id="outside">outside</span>
+              <svg style="display:none">
+                <symbol id="a"><g role="listbox" aria-owns="outside"/></symbol>
+                <symbol id="b"><g role="listbox"><defs><text role="option" aria-selected="true">hidden</text></defs></g></symbol>
+              </svg>
+              <button data-t><svg><use href="#a"/></svg></button>
+              <button data-t><svg><use href="#b"/></svg></button>`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["", ""])
+          }), timeout)
+
+        it.effect("a copied group owning a desc gains no text from it", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<svg style="display:none"><symbol id="a"><g aria-owns="d"/><desc id="d">description</desc></symbol></svg>
+              <button data-t><svg><use href="#a"/></svg></button>`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), [""])
+          }), timeout)
+
+        it.effect("a desc is the first branch of a copied switch when it precedes text", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<svg style="display:none"><symbol id="a"><switch><desc>desc</desc><text>fallback</text></switch></symbol></svg>
+              <button data-t><svg><use href="#a"/></svg></button>`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), [""])
+          }), timeout)
+
         it.effect("a hidden label with nested svg copies takes bounded work even when each level doubles", () =>
           Effect.gen(function*() {
             const levels = Array.from({ length: 12 }, (_, i) =>
