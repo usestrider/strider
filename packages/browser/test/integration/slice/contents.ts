@@ -1718,7 +1718,7 @@ export const contents = (
           }
         }), timeout)
 
-      it.effect("maps or refuses browser rects through a rotated closed-slot frame", () =>
+      it.effect("maps browser rects through a rotated closed-slot frame", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
           const page = yield* SharedContext.newPage
@@ -1738,9 +1738,6 @@ export const contents = (
               `<div style="position:absolute;left:100px;top:100px;transform:rotate(90deg);transform-origin:0 0"><slot></slot></div>`
           })
           const target = page.frame(page.locator("#frame")).locator("#target")
-          if (yield* frameRectRefused(target.boundingBox)) {
-            return
-          }
           const box = Option.getOrThrow(yield* target.boundingBox)
           for (const [key, expected] of Object.entries({ x: 40, y: 110, width: 40, height: 30 })) {
             assert.closeTo(box[key as keyof typeof box], expected, .05, key)
@@ -1756,6 +1753,23 @@ export const contents = (
           {
             name: "auto-rotating motion path",
             css: "offset-path:path('M 0 0 L 100 100');offset-distance:50%;offset-rotate:auto;offset-anchor:0 0",
+            world: ""
+          },
+          {
+            name: "motion path at a corner",
+            css:
+              "offset-path:path('M 0 0 H 100 V 100');offset-distance:50%;offset-rotate:auto -45deg;offset-anchor:0 0",
+            world: ""
+          },
+          {
+            name: "motion path at a calculated distance",
+            css:
+              "offset-path:path('M 0 0 H 100 V 100');offset-distance:calc(75% + 5px);offset-rotate:auto;offset-anchor:0 0",
+            world: ""
+          },
+          {
+            name: "auto-rotating circle motion path",
+            css: "offset-path:circle(50px at 50px 50px);offset-distance:25%;offset-rotate:auto;offset-anchor:0 0",
             world: ""
           },
           {
@@ -1818,7 +1832,14 @@ export const contents = (
                 assert.closeTo(direct[key], expected[key], .05, `direct ${rule.name} ${key}, scrolled=${scrolled}`)
               }
               if (
-                !["scaling", "nested CSS zoom"].includes(rule.name) &&
+                ![
+                  "scaling",
+                  "rotation and skew",
+                  "nested CSS zoom",
+                  "reflection",
+                  "auto-rotating motion path",
+                  "motion path at a calculated distance"
+                ].includes(rule.name) &&
                 (yield* frameRectRefused(target.boundingBox))
               ) {
                 continue
@@ -1860,9 +1881,6 @@ export const contents = (
           )
           const outer = page.frame(page.locator("#outer"))
           const target = outer.frame(outer.locator("#inner")).locator("#target")
-          if (yield* frameRectRefused(target.boundingBox)) {
-            return
-          }
           // Replace the reference element by its child-document rect before the frame transforms.
           const childRect = yield* page.evaluateInMainWorld((css) => {
             const el = document.createElement("div")
@@ -1910,14 +1928,11 @@ export const contents = (
             { waitUntil: "load" }
           )
           const target = page.frame(page.locator("#frame")).locator("#target")
-          if (yield* frameRectRefused(target.boundingBox)) {
-            return
-          }
           const expected = yield* page.evaluateInMainWorld(() => {
             const r = document.querySelector("#expected")!.getBoundingClientRect()
             return { x: r.x, y: r.y, width: r.width, height: r.height }
           })
-          const box = Option.getOrThrow(yield* page.frame(page.locator("#frame")).locator("#target").boundingBox)
+          const box = Option.getOrThrow(yield* target.boundingBox)
           for (const key of ["x", "y", "width", "height"] as const) {
             assert.closeTo(box[key], expected[key], .05, key)
           }
@@ -1942,9 +1957,6 @@ export const contents = (
             { waitUntil: "load" }
           )
           const target = page.frame(page.locator("#frame")).locator("#target")
-          if (yield* frameRectRefused(target.boundingBox)) {
-            return
-          }
           const childRect = yield* page.evaluateInMainWorld((url: string) => {
             // A same-document SVG copy supplies the browser's own rect, before frame composition.
             const container = document.createElement("div")
@@ -1966,7 +1978,7 @@ export const contents = (
             const r = document.querySelector("#expected")!.getBoundingClientRect()
             return { x: r.x, y: r.y, width: r.width, height: r.height }
           })
-          const box = Option.getOrThrow(yield* page.frame(page.locator("#frame")).locator("#target").boundingBox)
+          const box = Option.getOrThrow(yield* target.boundingBox)
           for (const key of ["x", "y", "width", "height"] as const) {
             assert.closeTo(box[key], expected[key], .05, key)
           }
@@ -3341,9 +3353,7 @@ register(function (self, n) {
                     (window as { flag?: boolean }).flag = true, 300)
                   return false
                 })
-                : page.evaluateInMainWorld(() =>
-                  (window as { flag?: boolean }).flag === true
-                )
+                : page.evaluateInMainWorld(() => (window as { flag?: boolean }).flag === true)
             )
             yield* Expect.that(flag, Condition.make("set", (set: boolean) => set)).pipe(
               Expect.withChecks(Expect.Checks.animationFrame(page)),
@@ -3416,7 +3426,8 @@ register(function (self, n) {
             // The watches it armed can't be released behind the dialog, and the expectation doesn't wait for them
             yield* Expect.that(
               ready,
-              Condition.make("ready", (value: boolean) => value)
+              Condition.make("ready", (value: boolean) =>
+                value)
             ).pipe(
               Expect.withChecks(Expect.Checks.mutation(page)),
               Deadline.within("1 second"),

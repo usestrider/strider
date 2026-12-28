@@ -27,6 +27,7 @@ const kinds: { readonly [K in Observation["_tag"]]: true } = {
   NoSuchOption: true,
   DisabledOption: true,
   PreparingFocus: true,
+  UnmappableFrame: true,
   InputBusy: true
 }
 

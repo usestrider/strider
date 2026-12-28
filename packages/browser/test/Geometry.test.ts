@@ -1,6 +1,7 @@
 /** Projective frame mappings retain corners, including collapsed affine planes. */
 import { assert, describe, it } from "@effect/vitest"
 import * as Geometry from "../src/internal/geometry.ts"
+import * as Matrix from "../src/internal/matrix.ts"
 
 describe("frame plane geometry", () => {
   it("maps a content origin through perspective without taking intermediate bounds", () => {
@@ -17,7 +18,7 @@ describe("frame plane geometry", () => {
       3
     )
     assert.isNotNull(matrix)
-    const point = Geometry.project(matrix!, { x: 1, y: 1 })
+    const point = Matrix.project(matrix!, { x: 1, y: 1 })
     assert.closeTo(point.x, 18 / 1.01, 1e-10)
     assert.closeTo(point.y, 32.75 / 1.01, 1e-10)
   })
@@ -31,6 +32,6 @@ describe("frame plane geometry", () => {
       0
     )
     assert.isNotNull(matrix)
-    assert.deepStrictEqual(Geometry.project(matrix!, { x: 4, y: 2 }), { x: 11, y: 26 })
+    assert.deepStrictEqual(Matrix.project(matrix!, { x: 4, y: 2 }), { x: 11, y: 26 })
   })
 })

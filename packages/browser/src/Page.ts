@@ -231,7 +231,11 @@ export const FrameTree: Schema.Codec<FrameTree, FrameTreeEncoded> = Schema.Struc
  * the box every 100 ms on a timer instead, and a box that keeps changing times out. A locator that matches nothing waits too, since
  * nothing is visible yet; one that matches several fails at once with `StrictViolation`. Turning both off measures
  * the element once, now, so a capture of an element mid-transition is possible, and a locator that matches nothing
- * then fails at once with `NoMatch`.
+ * then fails at once with `NoMatch`. Even then, an iframe that moves while the element is measured is read again,
+ * within the deadline.
+ *
+ * In a frame Firefox can't map, as `Locator`'s `boundingBox` describes, a capture that checks waits until its
+ * deadline, and one with both checks off fails at once with `InvalidInput` naming `area`.
  *
  * **Example** (Capturing a banner as it slides in, without waiting for it to stop)
  *

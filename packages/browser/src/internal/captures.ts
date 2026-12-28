@@ -1,7 +1,7 @@
 /**
  * Captures: a page's options mapped onto the contract's. A screenshot's area is the
  * viewport, the full page, a clip in the document's CSS pixels, or an element's box, which the engine measures in
- * its frame and each iframe's origin carries into the page's document. A PDF's paper and margins are inches.
+ * its frame and each iframe's place carries into the page's document. A PDF's paper and margins are inches.
  * What a backend can't do fails with `Unsupported`, from the adapter.
  */
 import * as Effect from "effect/Effect"
@@ -17,6 +17,7 @@ import type * as Adapter from "./adapter.ts"
 import * as BrowserClock from "./browserClock.ts"
 import type * as Engine from "./engine.ts"
 import * as LocatorImpl from "./locator.ts"
+import * as Matrix from "./matrix.ts"
 import type * as Model from "./model.ts"
 import * as Operation from "./operation.ts"
 import * as Redaction from "./redaction.ts"
@@ -73,10 +74,11 @@ export const captureChecks = (checks: Page.ScreenshotChecks | undefined): Engine
 }
 
 /**
- * An element's box in the page's document, in CSS pixels: its box in its frame's viewport, each iframe's origin
- * added, and the page's scroll offset. With checks, the engine checks the element at each animation frame until
+ * An element's box in the page's document, in CSS pixels: its box in its frame's viewport, mapped through each
+ * iframe's place, and the page's scroll offset. The box of a turned one is the upright box that holds it. With checks, the engine checks the element at each animation frame until
  * they pass, within the capture's deadline, and the box is the one the passing check read; nothing is scrolled.
- * Without, the box is read once, now.
+ * Without, the element is measured once, now; an iframe that moves while its place is read is read again, and one
+ * the backend can't map fails the capture.
  */
 const elementBox = (
   runtime: Runtime.Runtime,
@@ -204,8 +206,13 @@ const elementBox = (
       }
       const { answer, rect } = measured
       const targetFrame = answer.routed.hops.at(-1)?.frame ?? page.id
-      let x = rect.x
-      let y = rect.y
+      let corners = [
+        { x: rect.x, y: rect.y },
+        { x: rect.x + rect.width, y: rect.y },
+        { x: rect.x + rect.width, y: rect.y + rect.height },
+        { x: rect.x, y: rect.y + rect.height }
+      ]
+      let unmappable: Engine.NotReady | undefined
       let scroll = measured.scroll
       let navigating = false
       for (const [index, hop] of [...answer.routed.hops.entries()].reverse()) {
@@ -215,13 +222,22 @@ const elementBox = (
         }
         const frame = yield* Effect.raceFirst(
           Effect.map(
-            Runtime.sendToDocument(runtime, page, hop.document, {
-              op: "frame",
-              steps: hop.steps,
-              scroll: false,
-              point: null,
-              ...Runtime.shownAt(answer.routed.hops, index)
-            }, id),
+            Runtime.readFrame(
+              runtime,
+              answer.routed,
+              index,
+              {
+                op: "frame",
+                steps: hop.steps,
+                scroll: false,
+                point: null,
+                identity: hop.identity,
+                ...Runtime.shownAt(answer.routed.hops, index)
+              },
+              id,
+              (request) =>
+                Runtime.sendToDocument(runtime, page, hop.document, request, id)
+            ),
             (value) => ({ _tag: "Answer" as const, value })
           ),
           Effect.as(Runtime.navigationPending(page, targetFrame), { _tag: "Navigating" as const })
@@ -230,18 +246,44 @@ const elementBox = (
           navigating = true
           break
         }
-        if (Option.isNone(frame.value) || frame.value.value._tag !== "Frame") {
+        const { response } = frame.value
+        if (Option.isNone(response) || response.value._tag !== "Frame") {
           return Option.none()
         }
-        x += frame.value.value.origin.x
-        y += frame.value.value.origin.y
-        scroll = frame.value.value.scroll
+        const matrix = response.value.matrix
+        if (matrix === null) {
+          unmappable = frame.value.unmappable ?? { _tag: "NotStable" }
+          break
+        }
+        corners = corners.map((corner) =>
+          Matrix.project(matrix, corner)
+        )
+        scroll = response.value.scroll
       }
       if (navigating) {
         yield* Runtime.awaitNavigations(page, targetFrame, id, at)
         continue
       }
-      return Option.some({ x: x + scroll.x, y: y + scroll.y, width: rect.width, height: rect.height })
+      if (unmappable !== undefined) {
+        // A frame that moved as it was read is read again, until the deadline. One the browser can't map is waited for
+        // by a capture that waits for its element, and said at once by one with its checks off
+        if (checks === undefined && unmappable._tag === "UnmappableFrame") {
+          const why = LocatorImpl.explain(unmappable, 0, false)
+          return invalid(operation, id, "area", "an element in a frame the browser can map", () => why)
+        }
+        record.observe(unmappable)
+        continue
+      }
+      const xs = corners.map((corner) => corner.x)
+      const ys = corners.map((corner) => corner.y)
+      const left = Math.min(...xs)
+      const top = Math.min(...ys)
+      return Option.some({
+        x: left + scroll.x,
+        y: top + scroll.y,
+        width: Math.max(...xs) - left,
+        height: Math.max(...ys) - top
+      })
     }
   })
 

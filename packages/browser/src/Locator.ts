@@ -894,9 +894,11 @@ export interface ReadonlyLocator
    * child frames, including borders and padding; scrolling can make coordinates negative. Target transforms,
    * motion paths, and camera clipping follow `getBoundingClientRect`, rather than an original-corner hull.
    * Missing and multiple matches fail with `NoMatch` and `StrictViolation`. Chromium and WebKit use native
-   * frame point conversion. Firefox supports positive axis-aligned frame scaling, CSS zoom, and translation;
-   * rotation, skew, reflection, 3D, perspective, and motion paths on frame ancestors fail with descriptive
-   * typed `Unsupported`. Browser defaults stay unchanged; no launch profile or preference is required.
+   * frame point conversion. Firefox composes the 2D transforms and CSS zoom on a frame and its ancestors;
+   * perspective or preserved 3D depth that takes a frame out of its plane, and motion paths with an automatic angle over a shape
+   * other than `path()`, at a corner of one, or at a distance other than a length, a percentage, or `calc()` of one of
+   * each, fail with
+   * descriptive typed `Unsupported`. Browser defaults stay unchanged; no launch profile or preference is required.
    *
    * **Example** (Reading an element's position)
    *
