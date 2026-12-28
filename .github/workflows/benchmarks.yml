@@ -42,7 +42,7 @@ jobs:
     runs-on: ubuntu-24.04
     # Holds SOPS_AGE_KEY, the benchmarks' own age key, which decrypts only the recordings bucket's keys (.sops.yaml)
     environment: benchmarks
-    timeout-minutes: 120
+    timeout-minutes: 100
     defaults:
       run:
         shell: bash
