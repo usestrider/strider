@@ -370,14 +370,12 @@ export const childFrames = (name: string, backend: Layer.Layer<Browser.Browser, 
         )
 
         it.effect(
-          "fails a double-click whose first click closes its page from a cross-site iframe",
+          "fails clicks whose first one closes their page from a cross-site iframe",
           () =>
             Effect.gen(function*() {
               const { crossSite, origin } = yield* site
               const inner = "<button style='position:fixed;inset:0;width:100%;height:100%'>in</button>" +
-                // The click's handler stays busy, so the page closes before the first release is answered
-                "<script>onclick=()=>{parent.postMessage('close','*');const t=performance.now();" +
-                "while(performance.now()-t<500);}</script>"
+                "<script>onclick=()=>parent.postMessage('close','*')</script>"
               const popup = fixtureUrl(
                 origin,
                 "<script>onmessage=()=>window.close()</script>" +
@@ -394,7 +392,9 @@ export const childFrames = (name: string, backend: Layer.Layer<Browser.Browser, 
               yield* page.getByText("Open").click()
               const opened = yield* next
               const button = opened.frame(opened.locator("iframe")).locator("button")
-              const error = yield* Effect.flip(button.dblclick().pipe(Deadline.within("3 seconds")))
+              // The page closes while the gesture is under way, however long its close takes: were all of it sent first,
+              // as two clicks can be, it would complete
+              const error = yield* Effect.flip(button.click({ clickCount: 100 }).pipe(Deadline.within("3 seconds")))
               assert.strictEqual(error._tag, "LocatorError")
               assert.strictEqual((yield* opened.closed)._tag, "PageClosed")
             }),
