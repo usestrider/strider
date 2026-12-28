@@ -7388,6 +7388,17 @@ src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">`
             assert.deepStrictEqual(namesOf(yield* send(marked)), [""])
           }), timeout)
 
+        it.effect("a wide copied switch reads its first branch once", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<svg style="display:none"><symbol id="s"><switch id="branches"></switch></symbol></svg>
+              <script>document.getElementById("branches").innerHTML = "<g/>".repeat(80000)</script>
+              <button data-t>Save<svg><use href="#s"/></svg></button>`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["Save"])
+          }), timeout)
+
         it.effect("a desc is the first branch of a copied switch when it precedes text", () =>
           Effect.gen(function*() {
             const { send } = yield* open(
