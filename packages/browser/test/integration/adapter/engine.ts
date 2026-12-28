@@ -7158,6 +7158,108 @@ src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">`
             )
           }), timeout)
 
+        it.effect("a symbol in a label or reference keeps the names of its contents", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<label><svg><symbol><title>tip</title><path/></symbol></svg><input data-t></label>
+              <svg id="icon"><symbol><title>tip</title></symbol></svg>
+              <button data-t aria-labelledby="icon"></button>
+              <div hidden><svg id="text"><symbol><text><tspan aria-label="name">word</tspan></text></symbol></svg></div>
+              <button data-t aria-labelledby="text"></button>
+              <div hidden><svg id="group"><symbol><g aria-labelledby="title"><text>fallback</text></g>
+              <title id="title">title</title></symbol></svg></div>
+              <button data-t aria-labelledby="group"></button>`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["tip", "tip", "name", "title"])
+          }), timeout)
+
+        it.effect("a copied svg switch contributes only its first matching branch", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<svg style="display:none"><symbol id="icon"><switch>
+                <text requiredExtensions="urn:unsupported">unsupported</text>
+                <text>first</text><text>second</text>
+              </switch></symbol></svg>
+              <button data-t><svg><use href="#icon"/></svg></button>`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["first"])
+          }), timeout)
+
+        it.effect("a copied svg element resolves ARIA references only to elements in the copy", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<span id="outside">outside</span>
+              <svg style="display:none">
+                <symbol id="a"><g aria-owns="outside"><path/></g></symbol>
+                <symbol id="b"><g aria-labelledby="alt"/><defs><text id="alt">alt</text></defs></symbol>
+              </svg>
+              <button data-t><svg><use href="#a"/></svg></button>
+              <button data-t><svg><use href="#b"/></svg></button>`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["", ""])
+          }), timeout)
+
+        it.effect("a document member shadowed by a named form still identifies a local svg use", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<form name="URL"></form><form name="baseURI"></form>
+              <svg style="display:none"><symbol id="icon"><title>tip</title></symbol></svg>
+              <button data-t><svg><use id="copy"/></svg></button>
+              <script>document.getElementById("copy").setAttribute("href", location.href + "#icon")</script>`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["tip"])
+          }), timeout)
+
+        it.effect("a missing URL constructor fails only a query that needs to resolve a document address", () =>
+          Effect.gen(function*() {
+            const { send, call } = yield* open(
+              backend,
+              `<svg style="display:none"><symbol id="icon"><title>tip</title></symbol></svg>
+              <button data-t><svg><use href="#icon"/></svg></button>
+              <button id="full"><svg><use id="copy"/></svg></button>
+              <script>document.getElementById("copy").setAttribute("href", location.href + "#icon")</script>`,
+              `() => { Object.defineProperty(globalThis, "URL", { value: undefined, configurable: true }) }`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["tip"])
+            const request: Engine.Request = { op: "role", steps: [{ _tag: "Css", selector: "#full" }] }
+            if (backend.name.startsWith("WebKit")) {
+              assert.deepStrictEqual(namesOf(yield* send(request)), ["tip"])
+              return
+            }
+            const result = yield* call(Engine.run, [string(JSON.stringify(request))])
+            assert(result._tag === "Exception", JSON.stringify(result))
+            assert.include(result.text, "The page has no URL")
+          }), timeout)
+
+        it.effect("a hidden label with nested svg copies takes bounded work even when each level doubles", () =>
+          Effect.gen(function*() {
+            const levels = Array.from({ length: 12 }, (_, i) =>
+              `<symbol id="s${i + 1}"><use href="#s${i}"/><use href="#s${i}"/></symbol>`)
+            const { send, call } = yield* open(
+              backend,
+              `<svg style="display:none"><symbol id="s0"><path/></symbol>${levels.join("")}</svg>
+              <span id="ref" hidden><svg><use href="#s12"/></svg></span>
+              <button data-t aria-labelledby="ref">Save</button>`,
+              `() => {
+                const lookup = Document.prototype.getElementById
+                globalThis.lookups = 0
+                Document.prototype.getElementById = function(id) {
+                  globalThis.lookups++
+                  return lookup.call(this, id)
+                }
+              }`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["Save"])
+            // Count lookups instead of timing the query. Expanding the whole tree takes over 8000.
+            const result = yield* call("() => globalThis.lookups", [])
+            assert(result._tag === "Value" && result.value.type === "number")
+            assert.isBelow(Number(result.value.value), 1000)
+          }), timeout)
+
         it.effect("a snapshot reads no generated content of an svg element", () =>
           Effect.gen(function*() {
             const { send } = yield* open(
