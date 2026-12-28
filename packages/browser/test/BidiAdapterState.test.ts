@@ -17338,6 +17338,20 @@ describe("a page's navigation to a scheme Firefox doesn't load itself", () => {
       assert.strictEqual(started.at(-1), goto)
     }))
 
+  it.effect("leaves a traversal waiting for its start when the page starts a navigation Firefox can't load", () =>
+    Effect.gen(function*() {
+      const { ends, facts, page, start, state } = yield* pageStarts()
+      const back = Kit.expect(state.ids, page.expected, "", "traversal")
+      start("C1", "page", "nosuchscheme:x")
+      const [failed, ...others] = yield* ends
+      assert.isEmpty(others)
+      assert.strictEqual(failed!.outcome._tag, "Failed")
+      assert.notStrictEqual(failed!.navigation, back)
+      start("C1", "command", "http://example.test/earlier")
+      const started = facts.flatMap((fact) => fact._tag === "NavigationStarted" ? [fact.navigation] : [])
+      assert.strictEqual(started.at(-1), back)
+    }))
+
   it.effect("gives a goto the start of its own URL whose scheme Firefox doesn't load", () =>
     Effect.gen(function*() {
       // Firefox refuses the command after this start, and shows an error page under its id for an unknown scheme
