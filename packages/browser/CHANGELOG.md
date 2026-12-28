@@ -2,6 +2,29 @@
 
 Before 1.0, each minor release may change behavior. Code that must be edited is listed only under Breaking API changes.
 
+## 0.21.0
+
+### Behavior changes
+
+- **Locator actions, `page.mouse` input, and element screenshots map through transformed and zoomed iframes** (#965): scaled, rotated, skewed, and zoomed iframes are no longer aimed by only adding each frame's content-box origin, Firefox's `boundingBox` reads through 2D frame transforms instead of failing as `Unsupported`, and dragging out of a same-site iframe now works on Firefox. On Firefox, a frame taken out of its plane by perspective or preserved 3D depth, or placed on an unsupported automatic-angle motion path (a shape other than `path()`, at a corner, or at a distance other than a length, percentage, or `calc()` of one of each), can no longer be mapped: actions in it time out, cross-site `page.mouse` input into or through it fails as `Unsupported`, and element screenshots in it fail.
+- **Stability checks wait for enclosing iframes to stop moving** (#970): actions and element screenshots that wait for `stable` now also wait for every ancestor iframe's box to hold still, avoiding clicks that land off-target in a sliding iframe. An action in an iframe that never stops moving now times out unless `checks: { stable: false }` is passed.
+- **Accessible names and snapshots follow Chromium's rules for `<option>` and `<optgroup>` labels** (#960, #964):
+  - An `<option>` is named by its non-empty `label` attribute or else its text as written (keeping hidden text and non-breaking spaces, ignoring `text-transform`, `::before`/`::after`, image `alt`, and child element names, and falling back to `title` only when both are absent); snapshots read `label` where they read text, except outside a `<select>` on stock WebKit (#960).
+  - An `<optgroup>` is named by its non-whitespace `label` attribute (counting U+00A0, U+2029, U+202F, and U+FEFF as text), or else the raw text of its first `legend` child even with `role="none"` or `presentation`; snapshots show the group's name and list its label as text when another source names the group (#964).
+- **Accessible names and descriptions skip content inside closed `<details>` and `content-visibility: hidden`, except on tables** (#968): `aria-labelledby`, `aria-describedby`, `aria-errormessage`, `<label>`, legends, and captions ignore skipped content (unless `includeHidden` is set or the skipped subtree is itself inside `display: none`), and a table's skipped caption no longer describes it so `title` can. Because `content-visibility: hidden` does not apply to tables, a table with it keeps its contents in accessible names and snapshots.
+- **Accessible names and snapshots match Chromium for CSS `text-transform`, `::first-letter`, and generated content** (#962, #966, #967):
+  - `::first-letter`'s `text-transform` applies to a block's accessible name from content (`<button>SAVE</button>` with lowercase plus uppercase `::first-letter` is named `Save`), while snapshot text and `getByText` keep the text as written (#962).
+  - `capitalize` names continue a word past a block inside an inline element (including block `::before`/`::after`), treat `display: ruby`, `ruby-base`, and `inline list-item` as inline, and end words on preserved whitespace after a block in an inline-block (#966).
+  - `::before` and `::after` keep their string and quote-mark content when combined with `counter()`, images, or quote keywords, `<q>` emits quote marks in names and snapshots, and pseudo-elements of unrendered subtrees (such as `display: none`) no longer contribute to names even via `aria-labelledby` or `includeHidden` (#967).
+- **SVG `<text>`, `xlink:href` links, and SVG roles match Chromium in accessible names and queries** (#969, #972):
+  - Elements get names from descendant `<svg><text>` content unless the `<svg>` carries an image role (`img`, `image`, `graphics-document`, or `graphics-symbol`); those roles keep content out of their own name; blank SVG shapes and groups (but not empty `<text>`/`<tspan>`) contribute `title` to enclosing button or label names; whitespace-only SVG `<title>` yields a blank name; Firefox no longer joins separate SVG `<text>` words; and non-`<foreignObject>` SVG elements ignore stylesheet `::before`/`::after` and CSS `content` alternative text (#969).
+  - An SVG `<a>` with `xlink:href` has the `link` role and name from content (ignoring `role="none"` outside an editor), and inside an editor the `title` of an SVG `href` link in `<text>` counts toward its enclosing element's name (#972).
+
+### Fixed
+
+- **On Firefox and stock WebKit, pointer input refused outside the viewport no longer breaks subsequent input** (#961): a held mouse button is released even if the viewport shrinks past the pointer (delivering `mouseup` at the nearest in-viewport point on stock WebKit). On stock WebKit, a refused `mouse.wheel` no longer carries its delta into the next wheel, concurrent wheels on two pages of a context each scroll by their own distance, and releasing a held button or key no longer waits past `Protocol.CommandTimeout` for an open dialog.
+- **On Firefox, `data:` loads under an active route no longer send a rejected BiDi command** (#963): loading a `data:` page, iframe, or icon while a route is installed no longer triggers a Firefox rejection that could delay the next call by tens of milliseconds.
+
 ## 0.20.0
 
 ### Breaking API changes

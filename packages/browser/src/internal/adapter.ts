@@ -360,12 +360,17 @@ export type Fact =
     readonly evidence: string
   }
   /**
-   * A pointer guard's verdict, sent by the page as the gesture's first trusted event decides it: the element that
+   * A pointer guard's verdict, sent by the page as its guard decides it: the element that
    * stopped the gesture, or `null` when nothing did. A native fill's watch sends it too, with `null`, once it knows
    * the text wasn't lost: at the insertion's `input`, or after a `beforeinput` without one, as a canceled one
    * (`Adapter.guardVerdicts`).
    */
   | { readonly _tag: "GuardDecided"; readonly token: string; readonly blocked: string | null }
+  /**
+   * What a pointer guard says it saw (another document's as it sees it, the target's as its document ends): the
+   * arming's scope, its sequence number, and what was seen, separated by spaces (`Adapter.guardReports`). What the target's guard decided starts with `=`.
+   */
+  | { readonly _tag: "GuardReported"; readonly report: string }
   /** Associates an already observed error document with an already ended navigation; never commits it again. */
   | {
     readonly _tag: "ErrorDocumentAttributed"
@@ -612,6 +617,8 @@ export type LocalValue =
   | { readonly _tag: "Value"; readonly value: RemoteValue }
   | { readonly _tag: "Handle"; readonly handle: HandleId }
   | { readonly _tag: "Node"; readonly node: NodeBinding }
+  /** A function that sends its argument to the adapter on the named channel, where the protocol has channels. */
+  | { readonly _tag: "Channel"; readonly name: string }
 
 /** A function to call in a realm. */
 export interface EvaluationCall {
@@ -1451,6 +1458,21 @@ export interface AdapterConnection {
    * on a gesture that starts one comes this way; a fill that works needs no reply.
    */
   readonly guardVerdicts?: string | undefined
+  /**
+   * The name of the channel that the pointer guards in a page's documents report on: one in another document as it sees
+   * a press, and the target's, as its document ends, what it decided. The adapter reports each as a `GuardReported`
+   * fact; absent where that comes only as the reply that removes the guard. A document can end before its guard is
+   * removed, the target's on the gesture's own first click, and another one's later where the removals take turns
+   * ({@link Adapter.answersInTurn}).
+   */
+  readonly guardReports?: string | undefined
+  /**
+   * Whether calls that L1 makes of several documents at once, a pointer guard's arming and removal, are better sent one
+   * after the answer to the last. Firefox's WebSocket server holds an answer written straight after another until the
+   * first is acknowledged, about 40 ms on Linux, and a request sent in between carries the acknowledgment. Absent where
+   * answers that come together cost nothing.
+   */
+  readonly answersInTurn?: boolean | undefined
   /**
    * Sends input to a page, in its viewport's coordinates. Input aimed inside a frame names it, with the viewport
    * origin, in the page's coordinates, of it and each frame it is inside: a backend that can't deliver page

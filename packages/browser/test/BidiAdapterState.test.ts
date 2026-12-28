@@ -15367,15 +15367,62 @@ describe("BiDi uncaught exception stack", () => {
 })
 
 describe("BiDi null realm lookup retry", () => {
-  const nullRealmError = (method: string) =>
+  const realmIsNull = `TypeError: can't access property "context", realm is null`
+  const ofNull = `TypeError: can't access property "context" of null`
+  const lookupStack =
+    "#getWindowRealmInfos/<@chrome://remote/content/webdriver-bidi/modules/root/script.sys.mjs:961:25\n" +
+    "#getWindowRealmInfos@chrome://remote/content/webdriver-bidi/modules/root/script.sys.mjs:960:8\n"
+  /** An error reply as the client classifies it, or as `reason` would if BiDi's table said so. */
+  const rejection = (
+    method: string,
+    reply: { readonly code: string; readonly message: string; readonly stacktrace?: string },
+    reason?: "InvalidArgument"
+  ) =>
     new Protocol.ProtocolError({
-      reason: new Protocol.Rejected({
+      reason: ProtocolClient.classify(
+        reason === undefined
+          ? BidiWire.wire.errors
+          : [{ match: { code: reply.code }, becomes: { _tag: "Rejected", reason }, evidence: "" }],
         method,
-        reason: "Unrecognized",
-        code: "unknown error",
-        description: `TypeError: can't access property "context", realm is null`
-      })
+        reply
+      )
     })
+  const nullRealmError = (method: string) =>
+    rejection(method, { code: "unknown error", message: realmIsNull, stacktrace: lookupStack })
+
+  it.effect("retries Firefox's other wording of the lookup failure, as it arrives on the wire", () =>
+    Effect.gen(function*() {
+      const browser = yield* makeBrowser
+      const client = yield* ProtocolClient.make(browser.transport, BidiWire.wire)
+      const { realm, state } = yield* withPage({}, {}, client.root)
+      const running = yield* Evaluation.evaluate(state, realm.id, {
+        functionDeclaration: "() => 'ran'",
+        arguments: [],
+        awaitPromise: false,
+        result: "value",
+        userActivation: false
+      }).pipe(Effect.forkChild)
+      const first = yield* browser.next
+      // As Firefox 158.0 sent it, but for the id
+      yield* browser.receive({
+        type: "error",
+        id: first.id,
+        error: "unknown error",
+        message: ofNull,
+        stacktrace: lookupStack
+      })
+      const second = yield* Effect.raceFirst(
+        browser.next,
+        Effect.flatMap(Fiber.join(running), () => Effect.die("the call ended without sending again"))
+      )
+      assert.strictEqual(second.method, "script.callFunction")
+      yield* browser.receive({
+        type: "success",
+        id: second.id,
+        result: { type: "success", realm: "R1", result: { type: "string", value: "ran" } }
+      })
+      assert.deepStrictEqual(yield* Fiber.join(running), { _tag: "Value", value: { type: "string", value: "ran" } })
+    }))
 
   it.effect("retries evaluate initial call and settle on exact null realm lookup and stops at 8 retries", () =>
     Effect.gen(function*() {
@@ -15436,31 +15483,23 @@ describe("BiDi null realm lookup retry", () => {
 
   it.effect("does not retry non-matching rejections on realm-addressed calls", () =>
     Effect.gen(function*() {
+      const unknown = "unknown error"
+      const elsewhere =
+        "#getContextFromTarget@chrome://remote/content/webdriver-bidi/modules/root/script.sys.mjs:1010:11\n" +
+        lookupStack
       const nonMatching: ReadonlyArray<Protocol.ProtocolError> = [
-        new Protocol.ProtocolError({
-          reason: new Protocol.Rejected({
-            method: "script.callFunction",
-            reason: "Unrecognized",
-            code: "javascript error",
-            description: `TypeError: can't access property "context", realm is null`
-          })
-        }),
-        new Protocol.ProtocolError({
-          reason: new Protocol.Rejected({
-            method: "script.callFunction",
-            reason: "Unrecognized",
-            code: "unknown error",
-            description: `TypeError: can't access property "context", other is null`
-          })
-        }),
-        new Protocol.ProtocolError({
-          reason: new Protocol.Rejected({
-            method: "script.callFunction",
-            reason: "InvalidArgument",
-            code: "unknown error",
-            description: `TypeError: can't access property "context", realm is null`
-          })
-        }),
+        ...[realmIsNull, ofNull].flatMap((message) => [
+          // No stack, another stack, and the lookup only further down the stack
+          rejection("script.callFunction", { code: unknown, message }),
+          rejection("script.callFunction", { code: unknown, message, stacktrace: "" }),
+          rejection("script.callFunction", { code: unknown, message, stacktrace: elsewhere })
+        ]),
+        rejection("script.callFunction", { code: "javascript error", message: ofNull, stacktrace: lookupStack }),
+        rejection(
+          "script.callFunction",
+          { code: unknown, message: ofNull, stacktrace: lookupStack },
+          "InvalidArgument"
+        ),
         new Protocol.ProtocolError({
           reason: new Protocol.NoReply({
             method: "script.callFunction",

@@ -143,12 +143,12 @@ export const instrument = (source: string, id: string) => {
     const stash = (entry: string) =>
       `{ const __k = Symbol.for("strider.trace.pageCalls"); if (globalThis[__k] === undefined) Object.defineProperty(globalThis, __k, { value: { calls: [], omitted: 0 } }); const __s = globalThis[__k]; if (__s.calls.length < 64) __s.calls.push(${entry}); else __s.omitted++; }`
     replace(
-      "const run = async (text: string): Promise<string> => {",
+      "const run = async (text: string, channel?: (report: string) => void): Promise<string> => {",
       [
-        `const run = async (text: string): Promise<string> => { const start = ${pageClock}; const reply = await __untimedRun(text); const end = ${pageClock}; if (!text.includes('"__rendering":{"round":')) return reply;`,
+        `const run = async (text: string, channel?: (report: string) => void): Promise<string> => { const start = ${pageClock}; const reply = await __untimedRun(text, channel); const end = ${pageClock}; if (!text.includes('"__rendering":{"round":')) return reply;`,
         "const store = (globalThis as any)[Symbol.for(\"strider.trace.pageCalls\")]; const earlier = store === undefined ? [] : store.calls.splice(0); const earlierOmitted = store === undefined ? 0 : store.omitted; if (store !== undefined) store.omitted = 0;",
         "return reply.length > 2 && reply.startsWith(\"{\") && reply.endsWith(\"}\") ? reply.slice(0, -1) + ',\"__page\":' + JSON.stringify({ clock: \"page-epoch-ms\", start, end, earlier, earlierOmitted }) + \"}\" : reply };",
-        "const __untimedRun = async (text: string): Promise<string> => {"
+        "const __untimedRun = async (text: string, channel?: (report: string) => void): Promise<string> => {"
       ].join(" "),
       1
     )
@@ -173,14 +173,14 @@ export const instrument = (source: string, id: string) => {
   if (runtime) {
     source = "let __roundSequence = 0;" + source
     replace(
-      "call(runtime, realm, functionDeclaration, [string(encoded)], releaseResult, userActivation, awaitPromise)",
+      "call(runtime, realm, functionDeclaration, passed(encoded), releaseResult, userActivation, awaitPromise)",
       [
         "(() => { const __trace = __failureConnection(\"engine-round\"); const parsed = JSON.parse(encoded);",
         "const metadata = { round: ++__roundSequence, operationId: id, document, realm, call: functionDeclaration === Engine.element ? \"element\" : functionDeclaration === Engine.run ? \"run\" : \"other\", op: parsed.op, cap: parsed.cap ?? null };",
         "__trace(\"engine-round-start\", { ...metadata, hostEpochMs: Date.now() });",
         "const __stop = __pageCallWatch(runtime.backend, metadata, __trace);",
         "const diagnostic = { ...metadata, events: [], omitted: 0 };",
-        "return call(runtime, realm, functionDeclaration, [string(JSON.stringify({ ...parsed, __rendering: diagnostic }))], releaseResult, userActivation, awaitPromise).pipe(Effect.onExit(() => Effect.sync(__stop)), Effect.tap((reply) => Effect.sync(() => {",
+        "return call(runtime, realm, functionDeclaration, passed(JSON.stringify({ ...parsed, __rendering: diagnostic })), releaseResult, userActivation, awaitPromise).pipe(Effect.onExit(() => Effect.sync(__stop)), Effect.tap((reply) => Effect.sync(() => {",
         "const hostEpochMs = Date.now(); let rendering = null; let response = null; let page = null; try { const value = JSON.parse((reply as any).value.value); rendering = value.__rendering ?? null; page = value.__page ?? null; response = { tag: value._tag, reason: value.reason ?? null, checked: value.checked ?? null } } catch {}",
         "__trace(\"engine-round-reply\", { ...metadata, hostEpochMs, page, rendering, response }); }))); })()"
       ].join(" "),

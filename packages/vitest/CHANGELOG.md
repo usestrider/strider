@@ -2,6 +2,12 @@
 
 Before 1.0, each minor release may change behavior. Code that must be edited is listed only under Breaking API changes.
 
+## 0.3.1
+
+### Patch Changes
+
+- Uses `@usestrider/browser` 0.21.0.
+
 ## 0.3.0
 
 ### Breaking API changes
