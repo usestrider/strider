@@ -25,6 +25,8 @@ interface Scenario {
   readonly collect?: ReadonlyArray<number>
   /** The document that renders no frame, counted from the page's: it answers once the cap it was given has passed. */
   readonly unrendered?: number
+  /** Whether the iframes are scaled, so their documents map through them only given the browser's plane. */
+  readonly scaled?: boolean
 }
 
 const act = (depth: number, options?: {
@@ -60,6 +62,8 @@ const scenario = Effect.fnUntraced(function*(options: Scenario) {
   const documents = new Map<Target.RealmId, Target.DocumentId>()
   /** The cap of each round sent for the element. */
   const caps: Array<number> = []
+  /** The cap of each collect of a watch. */
+  const collects: Array<number> = []
 
   // How far a document is from the page's own, which is none of the frames'
   const depthOf = (document: Target.DocumentId) => frames.findIndex((frame) => frame.document === document) + 1
@@ -103,13 +107,15 @@ const scenario = Effect.fnUntraced(function*(options: Scenario) {
       held: true,
       shown: "visible"
     } satisfies Engine.Response
-    if (request.collect === undefined) return answer
+    const mapped = options.scaled === true && request.plane === undefined ? { ...answer, matrix: null } : answer
+    if (request.collect === undefined) return mapped
+    collects.push(request.cap!)
     if (options.unrendered === depth) {
       yield* Effect.sleep(request.cap!)
-      return { ...answer, unrendered: true, blank: true }
+      return { ...mapped, unrendered: true, blank: true }
     }
     yield* Effect.sleep(options.collect?.[depth] ?? 0)
-    return answer
+    return mapped
   })
 
   const text = (value: unknown): Adapter.RemoteResult => ({
@@ -151,6 +157,20 @@ const scenario = Effect.fnUntraced(function*(options: Scenario) {
           documents.set(realm, document)
           return realm
         }),
+      geometry: (node) =>
+        Effect.succeed({
+          document: node.document,
+          data: {
+            matrix: [0.5, 0, 0, 0, 0.5, 0, 0, 0, 1],
+            width: 200,
+            height: 150,
+            contentX: 0,
+            contentY: 0,
+            pixelRatio: 1,
+            hint: null,
+            quads: [[{ x: 0, y: 0 }, { x: 100, y: 0 }, { x: 100, y: 75 }, { x: 0, y: 75 }]]
+          }
+        }),
       contentFrame: (node) => Effect.succeedSome(Target.NavigableId.make(node.binding)),
       evaluate: Effect.fnUntraced(function*(realm, call) {
         const document = documents.get(realm)!
@@ -159,12 +179,17 @@ const scenario = Effect.fnUntraced(function*(options: Scenario) {
           return { _tag: "Value", value: { type: "string", value: "installed" } } as const
         }
         if (call.functionDeclaration === Engine.element) {
+          const node = { type: "node", node: { document, binding: frames[depthOf(document)]!.frame } } as const
+          // The route asks for the iframe with its identity; reading its plane asks for the node alone
+          const asked = call.arguments[0]
+          assert(asked?._tag === "Value" && asked.value.type === "string")
+          if (JSON.parse(asked.value.value).identify !== true) return { _tag: "Value", value: node } as const
           return {
             _tag: "Value",
             value: {
               type: "array",
               value: [
-                { type: "node", node: { document, binding: frames[depthOf(document)]!.frame } },
+                node,
                 { type: "string", value: `iframe-${depthOf(document)}` },
                 { type: "string", value: "visible" }
               ]
@@ -218,7 +243,39 @@ const scenario = Effect.fnUntraced(function*(options: Scenario) {
     Effect.provideService(BrowserClock.CurrentClock, clock)
   )
 
-  return { send, caps }
+  /** Maps a point through the iframes, collecting a watch, as the round that found it does. */
+  const translate = Effect.fnUntraced(
+    function*(deadline: `${number} millis`) {
+      const page = yield* Browser.newPage()
+      const locator = page.locator("#go") as LocatorImpl
+      const request = act(options.depth, { apply: false })
+      const fiber = yield* Effect.gen(function*() {
+        const record = yield* Operation.record
+        const answer = yield* Runtime.sendRouted(
+          locator.owner.runtime,
+          locator.owner.page,
+          { ...request, checks: { ...request.checks, stable: 0 } },
+          record.id,
+          record.budget.at
+        )
+        return yield* locator.translate(
+          answer.routed,
+          { x: 10, y: 10 },
+          request.checks,
+          record.id,
+          undefined,
+          "watch"
+        )
+      }).pipe(Operation.named("Test.translate"), Deadline.within(deadline), Effect.forkScoped)
+      yield* TestClock.adjust(deadline)
+      return yield* Fiber.join(fiber)
+    },
+    Effect.scoped,
+    Effect.provide(layer),
+    Effect.provideService(BrowserClock.CurrentClock, clock)
+  )
+
+  return { send, translate, caps, collects }
 })
 
 const reasonOf = (response: Engine.Response) => response._tag === "NotReady" ? response.reason._tag : response._tag
@@ -257,6 +314,23 @@ describe("rounds through iframes", () => {
         assert.deepStrictEqual(caps, [400])
       }))
   }
+
+  it.effect("waits once for a scaled iframe that renders no frame", () =>
+    Effect.gen(function*() {
+      const { translate, collects } = yield* scenario({ depth: 1, scaled: true, unrendered: 0 })
+      const translated = yield* translate("600 millis")
+      assert.deepStrictEqual(translated, { _tag: "NotReady", reason: { _tag: "NoRenderingOpportunity" } })
+      assert.strictEqual(collects.length, 1)
+    }))
+
+  it.effect("caps each wait for a scaled iframe by the time left when it is sent", () =>
+    Effect.gen(function*() {
+      const { translate, collects } = yield* scenario({ depth: 1, scaled: true, collect: [200] })
+      const translated = yield* translate("600 millis")
+      assert.strictEqual(translated._tag, "Point")
+      // Half the time left: 600 ms at the first request, 400 at the second
+      assert.deepStrictEqual(collects, [300, 200])
+    }))
 
   for (const rendered of [true, false]) {
     it.effect(
