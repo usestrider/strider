@@ -377,6 +377,89 @@ describe.each([false, true])("multi-document pointer guard, answersInTurn: %s", 
       }))
   }
 
+  for (const landed of [true, false]) {
+    const title = landed
+      ? "never replays a double-click when the witness starts navigating during target removal"
+      : "retries a stopped click when the blocking frame starts navigating during target removal"
+    it.effect(title, () =>
+      Effect.gen(function*() {
+        const frame = Target.NavigableId.make("frame-shown")
+        const shown = Target.DocumentId.make("doc-shown")
+        const sibling = Target.DocumentId.make("doc-sibling")
+        const release = Deferred.makeUnsafe<void>()
+        const other = Target.NavigableId.make("sibling")
+        let gestures = 0
+        const h = yield* makeHarness({
+          contentFrame: () => Effect.succeedSome(frame),
+          onInput: () =>
+            Effect.sync(() => {
+              gestures++
+            }),
+          onEngine: (_document, request) =>
+            landed && request.op === "act"
+              ? {
+                _tag: "Ready",
+                element: "<iframe>",
+                scrolled: false,
+                point: { x: 10, y: 10 },
+                shows: true,
+                draggable: false,
+                checked: null,
+                fill: null,
+                selected: null
+              }
+              : undefined,
+          onEvaluate: (document, _realm, call) => {
+            if (gestures !== 1) return undefined
+            if (call.functionDeclaration === Engine.run) {
+              const raw = call.arguments[0]
+              if (
+                raw?._tag === "Value" && raw.value.type === "string" &&
+                (JSON.parse(raw.value.value) as Engine.Request).op === "disarm"
+              ) {
+                return Deferred.await(release).pipe(Effect.as({
+                  _tag: "Value" as const,
+                  value: {
+                    type: "string" as const,
+                    value: JSON.stringify({ _tag: "Guarded", blocked: null, decided: false })
+                  }
+                }))
+              }
+            }
+            if (call.functionDeclaration !== Runtime.strayPointerGuardDisarm) return undefined
+            // A sibling stopped the only press, or the second after the first landed in the shown frame.
+            return document === shown
+              ? Effect.succeed({ _tag: "Value" as const, value: { type: "boolean" as const, value: true } })
+              : Effect.succeed({
+                _tag: "Value" as const,
+                value: { type: "string" as const, value: "+div#cover (in another document)" }
+              })
+          }
+        })
+        yield* Effect.scoped(Effect.gen(function*() {
+          const page = yield* Browser.newPage()
+          if (landed) yield* h.commitFrame(page.id, frame, shown, "https://example.com/shown")
+          yield* h.commitFrame(page.id, other, sibling, "https://example.com/other")
+          const target = page.locator("#target")
+          const clicking = yield* (landed ? target.dblclick() : target.click()).pipe(Effect.forkScoped)
+          yield* TestClock.adjust("1 millis")
+          assert.strictEqual(h.inputDispatches, 1)
+          yield* h.emit({
+            _tag: "NavigationStarted",
+            navigation: "next" as PageNavigation.Id,
+            navigable: landed ? frame : other,
+            url: "https://example.com/next" as Url.Url,
+            initiatedAs: "crossDocument",
+            sameDocument: false
+          })
+          yield* TestClock.adjust("1 millis")
+          yield* Deferred.succeed(release, undefined)
+          yield* Fiber.join(clicking)
+          assert.strictEqual(h.inputDispatches, landed ? 1 : 2)
+        })).pipe(Effect.provide(h.layer), Effect.provideService(BrowserClock.CurrentClock, h.clock))
+      }))
+  }
+
   it.effect("never replays a gesture a witness in a frame nested in the target's saw land", () =>
     Effect.gen(function*() {
       const targetFrame = Target.NavigableId.make("frame-target")
