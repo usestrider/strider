@@ -882,7 +882,7 @@ export const Response = Schema.Union([
   Schema.TaggedStruct("Final", { final: Final }),
   Schema.TaggedStruct("Guarded", {
     blocked: Schema.NullOr(Schema.String),
-    /** Whether the target guard observed a first trusted event (accepted or blocked). */
+    /** Whether the target guard decided: a press started in the element, or an event landed outside it. */
     decided: Schema.optional(Schema.Boolean)
   }),
   Schema.TaggedStruct("Overlaid", {}),

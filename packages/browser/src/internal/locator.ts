@@ -2916,7 +2916,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
 
   /**
    * Removes the guard an action armed in the target document, the one `guard` names, and reports whether it stopped
-   * the gesture (`blocked`) and whether it observed a first trusted event (`decided`). A gone document or failed
+   * the gesture (`blocked`) and whether it decided (`decided`). A gone document or failed
    * request reads as `{ blocked: null, decided: false }`, which doesn't fail the action: a gesture can arrive and
    * show the guard nothing, as on the browser's own media controls or behind a listener the page registered first.
    */
@@ -2979,11 +2979,11 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
    * together back to back, and the second answer waits about 40 ms. A document can then end before its removal is sent,
    * so what its guard reported as it saw it (`reported`) counts too. What the target's guard reported that it decided,
    * as its document ended, stands in for its removal's answer only where that settled with none, the document gone;
-   * with no report either, a gesture another document stopped is sent again. Every non-navigating stray document's
-   * disarm settles before releasing `page.input` (and any still in flight on interruption are held via
-   * `page.inputGuard`), while navigating ones finish detached in `model.scope`.
+   * with no report either, a gesture another document stopped is sent again, save in the case below. Every
+   * non-navigating stray document's disarm settles before releasing `page.input` (and any still in flight on
+   * interruption are held via `page.inputGuard`), while navigating ones finish detached in `model.scope`.
    * Verdict precedence: if a witness saw a press, return `None`, whatever any guard stopped; else if the target guard
-   * blocked, retry; else if the target guard decided (accepted the first trusted event, e.g. click 1 of `dblclick` or a
+   * blocked, retry; else if the target guard decided (accepted the start of a press, e.g. click 1 of `dblclick` or a
    * `tap` whose handler removed its iframe), return `None`; else retry if any stray document reported a block (without
    * waiting on the target's disarm if `sourceFrame` has or starts a pending navigation, except where the guards report
    * and the gesture sent two or more `presses`: a press that was stopped can then follow one the target accepted). A

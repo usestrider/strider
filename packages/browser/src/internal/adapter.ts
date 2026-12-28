@@ -360,7 +360,7 @@ export type Fact =
     readonly evidence: string
   }
   /**
-   * A pointer guard's verdict, sent by the page as the gesture's first trusted event decides it: the element that
+   * A pointer guard's verdict, sent by the page as its guard decides it: the element that
    * stopped the gesture, or `null` when nothing did. A native fill's watch sends it too, with `null`, once it knows
    * the text wasn't lost: at the insertion's `input`, or after a `beforeinput` without one, as a canceled one
    * (`Adapter.guardVerdicts`).
