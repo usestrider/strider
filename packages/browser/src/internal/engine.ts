@@ -10221,8 +10221,8 @@ export function engine(
   }
 
   /**
-   * Samples an iframe's box at each of `frames` rendering updates after a reading of it. Never on a timer: a box
-   * timer samples may have no rendering update between them, and would call a moving iframe still.
+   * Samples an iframe's box at each of `frames` rendering updates after a reading of it. It never samples on a timer:
+   * two timer samples may have no rendering update between them, and would call a moving iframe still.
    */
   const watchFrame = (token: string, iframe: Element, box: Box, frames: number) => {
     let settle!: () => void

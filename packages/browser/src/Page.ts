@@ -225,14 +225,14 @@ export const FrameTree: Schema.Codec<FrameTree, FrameTreeEncoded> = Schema.Struc
  * Visible means its own box has a positive width and height and it isn't `visibility: hidden`; an element with no
  * width or height isn't visible, so a capture of it waits for it, and so does a `display: contents` element, which has
  * no box of its own even when its content shows, until the capture times out. Stable means its box, and that of each
- * iframe around it, stayed the same across `frames` animation frames. The capture checks at each animation frame until
- * both pass, within its deadline, and captures the box the passing check measured. It never scrolls. A frame that renders nothing, as an iframe out of
- * view does on Chromium and Firefox, still runs its timers: once 100 ms pass without a frame, the capture compares
- * the box every 100 ms on a timer instead, and a box that keeps changing times out. A locator that matches nothing waits too, since
- * nothing is visible yet; one that matches several fails at once with `StrictViolation`. Turning both off measures
- * the element once, now, so a capture of an element mid-transition is possible, and a locator that matches nothing
- * then fails at once with `NoMatch`. Even then, an iframe that moves while the element is measured is read again,
- * within the deadline.
+ * iframe around it, stayed the same across `frames` animation frames. The capture checks at each animation frame
+ * until both pass, within its deadline, and captures the box the passing check measured. It never scrolls. A frame
+ * that renders nothing, as an iframe out of view does on Chromium and Firefox, still runs its timers: once 100 ms
+ * pass without a frame, the capture compares the box every 100 ms on a timer instead, and a box that keeps changing
+ * times out. A locator that matches nothing waits too, since nothing is visible yet; one that matches several fails
+ * at once with `StrictViolation`. Turning both off measures the element once, now, so a capture of an element
+ * mid-transition is possible, and a locator that matches nothing then fails at once with `NoMatch`. Even then, an
+ * iframe that moves while the element is measured is read again, within the deadline.
  *
  * In a frame Firefox can't map, as `Locator`'s `boundingBox` describes, a capture that checks waits until its
  * deadline, and one with both checks off fails at once with `InvalidInput` naming `area`.
@@ -346,14 +346,15 @@ export type ScreenshotOptions = ScreenshotFormat & {
    * What to capture: `"viewport"`, `"fullPage"`, `{ clip }`, a rectangle of the page in CSS pixels, or
    * `{ element }`, the one element a locator matches: the smallest rectangle of whole CSS pixels that holds its box
    * to within a thousandth of a pixel, at least one pixel on each side, so an element with fractional edges keeps its
-   * last row and column. A clip or an element is captured beyond the viewport if needed,
-   * unless `beyondViewport` is `false`, never by scrolling. The element is measured once it is visible and its box,
-   * and that of each iframe around it, stable, as `checks` says. A clip without a positive width and height fails the capture with `InvalidInput`, and
-   * so does an element's box with `checks` that don't wait for it to be visible. Firefox can't capture an image wider or taller than 65535 pixels: a
-   * larger area fails the capture with `InvalidInput` naming `area`, with Firefox's message. Chromium fails a clip
-   * that needs expansion with `InvalidInput` naming `area` if the clip is wholly outside the capture area or the
-   * area is too small to fit a pixel on a side that needs expansion. Firefox reports a clip wholly outside its
-   * document capture area as `BackendFailure` with kind `Rejected`.
+   * last row and column. A clip or an element is captured beyond the viewport if needed, unless `beyondViewport` is
+   * `false`, never by scrolling. The element is measured once it is visible and its box, and that of each iframe
+   * around it, stable, as `checks` says. A clip without a positive width and height fails the capture with
+   * `InvalidInput`, and so does an element's box with `checks` that don't wait for it to be visible. Firefox can't
+   * capture an image wider or taller than 65535 pixels: a larger area fails the capture with `InvalidInput` naming
+   * `area`, with Firefox's message. Chromium fails a clip that needs expansion with `InvalidInput` naming `area` if
+   * the clip is wholly outside the capture area or the area is too small to fit a pixel on a side that needs
+   * expansion. Firefox reports a clip wholly outside its document capture area as `BackendFailure` with kind
+   * `Rejected`.
    *
    * @default "viewport"
    */
