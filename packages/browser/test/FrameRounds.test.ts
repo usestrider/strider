@@ -1,0 +1,270 @@
+/** What the host decides about a round's cap and hint around its iframes, on the fake adapter. */
+import { assert, describe, it } from "@effect/vitest"
+import { Browser, Deadline, Target } from "@usestrider/browser"
+import * as Clock from "effect/Clock"
+import * as Effect from "effect/Effect"
+import * as Fiber from "effect/Fiber"
+import * as Option from "effect/Option"
+import { TestClock } from "effect/testing"
+import type * as Adapter from "../src/internal/adapter.ts"
+import * as BrowserImpl from "../src/internal/browser.ts"
+import * as BrowserClock from "../src/internal/browserClock.ts"
+import * as Engine from "../src/internal/engine.ts"
+import * as Fake from "../src/internal/fake.ts"
+import type { LocatorImpl } from "../src/internal/locator.ts"
+import * as Operation from "../src/internal/operation.ts"
+import * as Runtime from "../src/internal/runtime.ts"
+import * as Urls from "../src/internal/urls.ts"
+
+interface Scenario {
+  /** How many iframes, each in the one before, hold the element. */
+  readonly depth: number
+  /** The milliseconds each document takes to install the engine, outermost first. */
+  readonly install?: ReadonlyArray<number>
+  /** The milliseconds each document's watch of its iframe takes to be collected, outermost first. */
+  readonly collect?: ReadonlyArray<number>
+  /** The document that renders no frame, counted from the page's: it answers once the cap it was given has passed. */
+  readonly unrendered?: number
+}
+
+const act = (depth: number, options?: {
+  readonly apply?: boolean
+  readonly rendered?: boolean
+}): Extract<Engine.Request, { readonly op: "act" }> => ({
+  op: "act",
+  steps: [
+    ...Array.from({ length: depth }, () => [{ _tag: "Css", selector: "iframe" }, { _tag: "Frame" }] as const).flat(),
+    { _tag: "Css", selector: "#go" }
+  ],
+  cap: 400,
+  apply: options?.apply ?? true,
+  checks: {
+    rendered: options?.rendered ?? true,
+    visible: false,
+    enabled: false,
+    editable: false,
+    notInert: false,
+    inViewport: false,
+    stable: 2,
+    receivesPointer: false
+  },
+  action: { _tag: "Focus" }
+})
+
+const scenario = Effect.fnUntraced(function*(options: Scenario) {
+  const clock = BrowserClock.fromClock(yield* Effect.service(Clock.Clock))
+  const frames = Array.from({ length: options.depth }, (_, index) => ({
+    frame: Target.NavigableId.make(`frame-${index}`),
+    document: Target.DocumentId.make(`doc-${index}`)
+  }))
+  const documents = new Map<Target.RealmId, Target.DocumentId>()
+  /** The cap of each round sent for the element. */
+  const caps: Array<number> = []
+
+  // How far a document is from the page's own, which is none of the frames'
+  const depthOf = (document: Target.DocumentId) => frames.findIndex((frame) => frame.document === document) + 1
+
+  const round = (document: Target.DocumentId, cap: number): Effect.Effect<Engine.Response> => {
+    caps.push(cap)
+    if (options.unrendered !== depthOf(document)) {
+      return Effect.succeed({
+        _tag: "Ready",
+        element: "<button>",
+        scrolled: false,
+        point: null,
+        draggable: false,
+        checked: null,
+        fill: null,
+        selected: null
+      })
+    }
+    const reason = { _tag: cap >= 100 ? "NoRenderingOpportunity" as const : "NotStable" as const }
+    return Effect.as(Effect.sleep(cap), {
+      _tag: "NotReady",
+      reason,
+      history: [reason],
+      scrolled: false,
+      checked: true
+    })
+  }
+
+  const frameAnswer = Effect.fnUntraced(function*(
+    document: Target.DocumentId,
+    request: Extract<Engine.Request, { readonly op: "frame" }>
+  ) {
+    const depth = depthOf(document)
+    const answer = {
+      _tag: "Frame",
+      matrix: [1, 0, 0, 0, 1, 0, 0, 0, 1],
+      viewport: { left: 0, top: 0, right: 200, bottom: 150 },
+      scrolled: false,
+      covered: null,
+      scroll: { x: 0, y: 0 },
+      held: true,
+      shown: "visible"
+    } satisfies Engine.Response
+    if (request.collect === undefined) return answer
+    if (options.unrendered === depth) {
+      yield* Effect.sleep(request.cap!)
+      return { ...answer, unrendered: true, blank: true }
+    }
+    yield* Effect.sleep(options.collect?.[depth] ?? 0)
+    return answer
+  })
+
+  const text = (value: unknown): Adapter.RemoteResult => ({
+    _tag: "Value",
+    value: { type: "string", value: JSON.stringify(value) }
+  })
+
+  const layer = BrowserImpl.layer((sink) =>
+    Fake.connect([], {
+      info: new Browser.Info(Fake.info),
+      capabilities: new Browser.CapabilitySet({ entries: Fake.capabilities })
+    })(sink).pipe(Effect.map((adapter): Adapter.AdapterConnection => ({
+      ...adapter,
+      createPage: (context) =>
+        adapter.createPage(context).pipe(
+          Effect.tap((page) =>
+            Effect.forEach(
+              frames.flatMap(({ document, frame }, index): Array<Adapter.Fact> => [
+                { _tag: "FrameAdded", frame, parent: index === 0 ? page : frames[index - 1]!.frame, page },
+                {
+                  _tag: "DocumentCommitted",
+                  document,
+                  navigable: frame,
+                  url: Urls.reported("https://example.test/child"),
+                  origin: "https://example.test",
+                  name: Option.none(),
+                  createdBy: { _tag: "InitialBlank" },
+                  replaced: Option.none(),
+                  evidence: "test: child frame"
+                }
+              ]),
+              sink
+            )
+          )
+        ),
+      realm: (document) =>
+        Effect.sync(() => {
+          const realm = Target.RealmId.make(`realm-${document}`)
+          documents.set(realm, document)
+          return realm
+        }),
+      contentFrame: (node) => Effect.succeedSome(Target.NavigableId.make(node.binding)),
+      evaluate: Effect.fnUntraced(function*(realm, call) {
+        const document = documents.get(realm)!
+        if (call.functionDeclaration === Engine.install) {
+          yield* Effect.sleep(options.install?.[depthOf(document)] ?? 0)
+          return { _tag: "Value", value: { type: "string", value: "installed" } } as const
+        }
+        if (call.functionDeclaration === Engine.element) {
+          return {
+            _tag: "Value",
+            value: {
+              type: "array",
+              value: [
+                { type: "node", node: { document, binding: frames[depthOf(document)]!.frame } },
+                { type: "string", value: `iframe-${depthOf(document)}` },
+                { type: "string", value: "visible" }
+              ]
+            }
+          } as const
+        }
+        const arg = call.arguments[0]
+        assert(arg?._tag === "Value" && arg.value.type === "string")
+        if (call.functionDeclaration === Engine.cooperate) {
+          const command = JSON.parse(arg.value.value) as Engine.CooperativeCommand
+          assert(command.command === "start" && command.request.op === "act", command.command)
+          return text({ _tag: "Done", response: yield* round(document, command.request.cap) })
+        }
+        const request = JSON.parse(arg.value.value) as Engine.Request
+        if (request.op === "frame") return text(yield* frameAnswer(document, request))
+        assert(request.op === "act", request.op)
+        return text(yield* round(document, request.cap))
+      })
+    })))
+  )
+
+  /** Sends the request within a deadline, and answers with what the round or the iframes' check said. */
+  const send = (
+    request: Extract<Engine.Request, { readonly op: "act" }>,
+    handlers: boolean,
+    deadline: `${number} millis`
+  ) =>
+    Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const owner = (page.locator("#go") as LocatorImpl).owner
+      const fiber = yield* Effect.gen(function*() {
+        const record = yield* Operation.record
+        return handlers
+          ? yield* Runtime.sendCooperative(
+            owner.runtime,
+            owner.page,
+            request,
+            record.id,
+            record.budget.at,
+            () => Effect.succeed("continue" as const)
+          )
+          : yield* Runtime.sendRouted(owner.runtime, owner.page, request, record.id, record.budget.at)
+      }).pipe(Operation.named("Test.frameRound"), Deadline.within(deadline), Effect.forkScoped)
+      yield* TestClock.adjust(deadline)
+      const answer = yield* Fiber.join(fiber)
+      assert("response" in answer, answer._tag)
+      return answer.response
+    }).pipe(Effect.scoped, Effect.provide(layer), Effect.provideService(BrowserClock.CurrentClock, clock))
+
+  return { send, caps }
+})
+
+const reasonOf = (response: Engine.Response) => response._tag === "NotReady" ? response.reason._tag : response._tag
+
+describe("rounds through iframes", () => {
+  it.effect("reports no rendering update in a nested iframe after waiting for the outer iframe", () =>
+    Effect.gen(function*() {
+      const { send } = yield* scenario({ depth: 2, collect: [360], unrendered: 1 })
+      const response = yield* send(act(2), false, "600 millis")
+      assert.strictEqual(reasonOf(response), "NoRenderingOpportunity")
+    }))
+
+  for (const handlers of [false, true]) {
+    const path = handlers ? ", with a locator handler" : ""
+
+    it.effect(`reports no rendering update in an element's document after waiting for its iframe${path}`, () =>
+      Effect.gen(function*() {
+        const { send } = yield* scenario({ depth: 1, collect: [360], unrendered: 1 })
+        const response = yield* send(act(1), handlers, "600 millis")
+        assert.strictEqual(reasonOf(response), "NoRenderingOpportunity")
+      }))
+
+    // Installing the engine takes 200 ms of 500, so a cap worked out again as the round is sent would be 150 ms
+    it.effect(`a top-level round keeps its cap when installing the engine takes time${path}`, () =>
+      Effect.gen(function*() {
+        const { send, caps } = yield* scenario({ depth: 0, install: [200] })
+        yield* send(act(0), handlers, "500 millis")
+        assert.deepStrictEqual(caps, [400])
+      }))
+
+    it.effect(`a round in an iframe it didn't wait for keeps its cap${path}`, () =>
+      Effect.gen(function*() {
+        const { send, caps } = yield* scenario({ depth: 1, install: [0, 200] })
+        // A round that only reads has its iframe watched beside it, and collected after
+        yield* send(act(1, { apply: false }), handlers, "500 millis")
+        assert.deepStrictEqual(caps, [400])
+      }))
+  }
+
+  for (const rendered of [true, false]) {
+    it.effect(
+      `${rendered ? "names" : "omits"} the rendering hint for an unrendered iframe with rendered ${
+        rendered ? "on" : "off"
+      }`,
+      () =>
+        Effect.gen(function*() {
+          const { send } = yield* scenario({ depth: 1, unrendered: 0 })
+          const response = yield* send(act(1, { rendered }), false, "600 millis")
+          assert.strictEqual(reasonOf(response), rendered ? "NoRenderingOpportunity" : "NotStable")
+        })
+    )
+  }
+})
