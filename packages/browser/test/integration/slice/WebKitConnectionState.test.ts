@@ -79,14 +79,19 @@ it.live("an externally killed MiniBrowser ends only its independent context and 
       const fixture = yield* site
       const main = yield* browser.defaultContext.control
       const mainPage = yield* main.newPage
+      const secondLaunch = ports.length
       takeNext = true
       const independent = yield* browser.newContext()
       const page = yield* independent.newPage
       const nextWorker = yield* BrowserWorker.next(page)
       yield* page.goto(`${fixture.origin}/worker`)
       const worker = yield* nextWorker
-      // Each launch's first MiniBrowser was given the taken port, and another followed it on another port
-      assert.deepStrictEqual(ports.map((port) => port === taken), [true, false, true, false])
+      // Each launch's first MiniBrowser was given the taken port, and its last another one. A port picked in between may
+      // be in use too, so the number of attempts isn't fixed.
+      assert.deepStrictEqual(
+        [ports[0], ports[secondLaunch - 1], ports[secondLaunch], ports.at(-1)].map((port) => port === taken),
+        [true, false, true, false]
+      )
       assert.lengthOf(pids, 2, "the default and independent contexts have separate processes")
       yield* Effect.sync(() => process.kill(pids[1]!, "SIGKILL"))
       const reasons = yield* Effect.all([independent.closed, page.closed, worker.closed], {
