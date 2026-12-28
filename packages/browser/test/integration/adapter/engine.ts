@@ -5288,6 +5288,20 @@ i::before {
               [`<table data-t><caption><span role="img">word</span> rest</caption><tr><td>1</td></tr></table>`, "rest"],
               [`<figure data-t><figcaption><span role="img">word</span> rest</figcaption></figure>`, "rest"],
               [`<label role="group" for="grouped">word</label><input data-t id="grouped">`, ""],
+              // The first recognized role can contribute text even when a fallback or implicit role would not
+              [label(`<span role="doc-subtitle group">USD</span> Price`), "USD Price"],
+              [
+                `<label for="price"><output role="graphics-object">USD</output> Price</label><input data-t id="price">`,
+                "USD Price"
+              ],
+              [label(`<span role="graphics-object group">USD</span> Price`), "USD Price"],
+              [label(`<svg><g role="graphics-object img"><text y="10">USD</text></g></svg> Price`), "USD Price"],
+              // A symbol where it is defined contributes text even with an image role
+              [
+                label(`<svg><symbol id="currency" role="img"><text y="10">USD</text></symbol></svg> Price`) +
+                  `<svg><use href="#currency"/></svg>`,
+                "USD Price"
+              ],
               // Content that counts though its role gives no name
               [label(`<address>word</address> rest`), "word rest"],
               [`<table><tr><td data-t><address>word</address> rest</td></tr></table>`, "word rest"],
