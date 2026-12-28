@@ -2984,15 +2984,14 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
    * settles before releasing `page.input` (and any still in flight on interruption are held via `page.inputGuard`),
    * while navigating ones finish detached in `model.scope`.
    * Verdict precedence: if a witness saw a press, return `None`, whatever any guard stopped; else if the target guard
-   * blocked, retry; else if the target guard decided (accepted the first trusted event, e.g. click 1 of `dblclick` or
-   * a `tap` whose handler removed its iframe), return `None`; else retry if any stray document reported a block
-   * (without waiting on the target's disarm if `sourceFrame` has or starts a pending navigation). A stray block is
-   * overruled in one more case: no stray guard's first event was a `pointerdown`, and the target's document is gone,
-   * so its guard answers nothing and reported no stop. The gesture
-   * began in the target then, as a tap whose `touchstart` removes its iframe, the rest of which the parent document
-   * gets from its `mousedown` on; return `None`. No decision and no
-   * block returns `None`: the guards survive `document.open()`, and the events they still don't see, on the browser's
-   * own media controls or behind a page's earlier listener, may have arrived.
+   * blocked, retry; else if the target guard decided (accepted the first trusted event, e.g. click 1 of `dblclick` or a
+   * `tap` whose handler removed its iframe), return `None`; else retry if any stray document reported a block (without
+   * waiting on the target's disarm if `sourceFrame` has or starts a pending navigation). A stray block is overruled in
+   * one more case: no stray guard's first event was a `pointerdown`, and the target's document is gone, so its guard
+   * answers nothing and reported no stop. The gesture began in the target then, as a tap whose `touchstart` removes its
+   * iframe, the rest of which the parent document gets from its `mousedown` on; return `None`. No decision and no block
+   * returns `None`: the guards survive `document.open()`, and the events they still don't see, on the browser's own
+   * media controls or behind a page's earlier listener, may have arrived.
    */
   private disarmSent(
     document: Target.DocumentId,
@@ -3389,9 +3388,9 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         readonly attempt: object
         /**
          * Removes the guard the round armed once the gesture is sent: what stopped the gesture, if anything did,
-         * taking the guard's verdict event if it arrives before the removal's reply.
+         * taking the guard's verdict event if it arrives before the removal's reply. Takes how many presses the gesture
+         * sent.
          */
-        /** Takes how many presses the gesture sent. */
         readonly disarmSent: (presses: number) => Effect.Effect<Option.Option<string>>
         /**
          * Says what the input `perform` sends from here may have done, the hint of the action's timeout while it may
