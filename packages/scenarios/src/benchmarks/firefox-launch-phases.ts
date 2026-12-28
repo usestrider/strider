@@ -9,6 +9,7 @@ import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
 import { start } from "../site.ts"
+import { killWorkers } from "./lifecycle.ts"
 import { tCritical } from "./paired.ts"
 
 /** When each boundary passed, in milliseconds from the start of the attempt */
@@ -352,7 +353,7 @@ export const firefoxLaunchPhases = async (options: {
       `${summarize(samples)}\n${fillSummary(fills)}\n${stallSummary(logged)}`
     )
   } finally {
-    for (const { child } of Object.values(workers)) child.kill()
+    killWorkers(Object.values(workers).map(({ child }) => child))
     await site.close()
     fs.rmSync(caches, { recursive: true, force: true })
   }
