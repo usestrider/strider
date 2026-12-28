@@ -1525,6 +1525,33 @@ describe("guard calls on a backend whose answers are asked for in turn", () => {
       })).pipe(Effect.provide(calls.h.layer), Effect.provideService(BrowserClock.CurrentClock, calls.h.clock))
     }))
 
+  it.effect("remembers an out-of-turn removal's navigation after a 204 while earlier calls are pending", () =>
+    Effect.gen(function*() {
+      const calls = yield* heldGuardCalls({ answersInTurn: true, kind: "disarm", held: ["target", "page", "first"] })
+      yield* Effect.scoped(Effect.gen(function*() {
+        const { clicking } = yield* calls.click
+        yield* settle
+        yield* calls.navigate("first")
+        yield* settle
+        assert.deepStrictEqual(calls.sent, ["target", "first"])
+        yield* calls.h.emit({
+          _tag: "NavigationEnded",
+          navigation: "next" as PageNavigation.Id,
+          outcome: { _tag: "NoContent", status: 204, response: Option.none() },
+          evidence: "test"
+        })
+        yield* calls.release("target")
+        yield* settle
+        assert.deepStrictEqual(calls.sent, ["target", "first", "page"])
+        yield* calls.release("page")
+        yield* settle
+        // The first frame already started navigating, so the second needn't wait for its answer.
+        assert.deepStrictEqual(calls.sent, ["target", "first", "page", "second"])
+        yield* calls.release("first")
+        yield* Fiber.join(clicking)
+      })).pipe(Effect.provide(calls.h.layer), Effect.provideService(BrowserClock.CurrentClock, calls.h.clock))
+    }))
+
   it.effect("removes a navigating drag destination's guard at once before trying again", () =>
     Effect.gen(function*() {
       const calls = yield* heldGuardCalls({
