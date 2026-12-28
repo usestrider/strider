@@ -638,9 +638,13 @@ const callInDocument = Effect.fnUntraced(function*(
   // Whether the call runs as a user gesture, as an action's round that moves the focus does
   userActivation = false,
   // Whether the adapter should await a returned promise; false for strictly synchronous internal entry points
-  awaitPromise = true
+  awaitPromise = true,
+  // The channel passed after the request, which the guard an action's round arms reports on (`Adapter.guardReports`)
+  channel?: string
 ) {
   let sent = false
+  const passed = (encoded: string): ReadonlyArray<Adapter.LocalValue> =>
+    channel === undefined ? [string(encoded)] : [string(encoded), { _tag: "Channel", name: channel }]
   return yield* prepareRealm.pipe(
     Effect.flatMap((realm) =>
       Effect.flatMap(
@@ -655,7 +659,7 @@ const callInDocument = Effect.fnUntraced(function*(
           sent = true
           return yield* encoded === undefined
             ? call(runtime, realm, functionDeclaration, [], releaseResult, userActivation, awaitPromise)
-            : call(runtime, realm, functionDeclaration, [string(encoded)], releaseResult, userActivation, awaitPromise)
+            : call(runtime, realm, functionDeclaration, passed(encoded), releaseResult, userActivation, awaitPromise)
         })
       )
     ),
@@ -1956,7 +1960,11 @@ const sendRoutedImpl = (
             (gone) => roundGone = gone,
             // A round that applies an action checks and applies it in one call
             applying,
-            applying && Engine.focusesInRound(request.action)
+            applying && Engine.focusesInRound(request.action),
+            true,
+            request.op === "act" && request.action._tag === "Point" && request.action.reportAs !== undefined
+              ? runtime.model.adapter.guardReports
+              : undefined
           )
         const owned = token !== undefined
           ? pending.pipe(
@@ -3050,6 +3058,13 @@ const blockedVerdict = (saw: string): Option.Option<StrayVerdict> => {
 /** What a guard's report says it saw (`Adapter.guardReports`), checked as a removal's answer is. */
 export const reportedStrayVerdict = (saw: string): Option.Option<StrayVerdict> =>
   saw === "!" ? Option.some({ _tag: "Landed" }) : blockedVerdict(saw)
+
+/**
+ * What the report of the target's guard says it decided (`Adapter.guardReports`): `=`, then the element that stopped
+ * the press, if one did; any text, as the removal's answer takes. `None` for another document's guard's report.
+ */
+export const reportedTargetVerdict = (saw: string): Option.Option<{ readonly blocked: string | null }> =>
+  saw.startsWith("=") ? Option.some({ blocked: saw.slice(1) || null }) : Option.none()
 
 /**
  * Removes the lightweight stray-document pointer guard `(scope, seq)` from `document` and returns what it saw, with

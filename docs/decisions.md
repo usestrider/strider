@@ -3388,8 +3388,11 @@ what the guards decide.
 A removal waiting its turn can find its document ended, and an ended document has no answer to give. So where the calls
 take turns, a guard in another document also reports what it sees as it sees it, over a BiDi channel its arming call
 passes it, which costs no command, and what it reported counts whether or not its removal is answered. A navigation or
-a dialog then ends the wait for a document's answer at once, as elsewhere. Rejected: waiting longer for the answers,
-which can't bring one from an ended document.
+a dialog then ends the wait for a document's answer at once, as elsewhere. The target's guard reports what it decides
+the same way, for its removal to stand in for when it gets no answer: without it, a press it accepted that ended its
+document looks undelivered beside a press another document stopped, and the gesture is sent again. Rejected: waiting
+longer for the answers, which can't bring one from an ended document; and taking the report as the target's verdict as
+soon as it comes, as on Chromium, which would leave the removal's answer to arrive beside the next command's.
 
 The documents the target shows are not other documents. Where the point a gesture starts at is over an `iframe`,
 `frame`, `object`, or `embed` that is the target or inside it, the browser delivers the press to the document that

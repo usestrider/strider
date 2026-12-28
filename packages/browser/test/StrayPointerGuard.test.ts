@@ -1449,6 +1449,116 @@ const heldGuardCalls = Effect.fnUntraced(function*(options: {
 /** Lets every fiber that can run do so, well within the 40 ms the calls take turns for. */
 const settle = TestClock.adjust("1 millis")
 
+describe("a target's guard that reports what it decided", () => {
+  for (
+    const { decided, frames, change, sent } of [
+      { decided: "accepted", frames: true, change: "ends", sent: 1 },
+      { decided: "accepted", frames: true, change: "navigates", sent: 1 },
+      { decided: "stopped", frames: true, change: "ends", sent: 2 },
+      { decided: "stopped", frames: true, change: "navigates", sent: 2 },
+      { decided: "stopped", frames: false, change: "ends", sent: 2 },
+      { decided: "nothing", frames: true, change: "ends", sent: 2 },
+      { decided: "nothing", frames: true, change: "navigates", sent: 2 }
+    ] as const
+  ) {
+    const where = frames ? "its frame's document" : "the only document"
+    const title = `sends a double-click ${
+      sent === 1 ? "once" : "again"
+    } when the target's guard reported ${decided} and ${where} ${change} before its removal answers`
+    it.effect(title, () =>
+      Effect.gen(function*() {
+        const targetFrame = Target.NavigableId.make("frame-target")
+        const targetDoc = Target.DocumentId.make("doc-target")
+        const nextDoc = Target.DocumentId.make("doc-target-next")
+        const siblingFrame = Target.NavigableId.make("frame-sibling")
+        const siblingDoc = Target.DocumentId.make("doc-sibling")
+        const removing = Deferred.makeUnsafe<void>()
+        const release = Deferred.makeUnsafe<void>()
+        let reportAs: string | undefined
+        let channel: Adapter.LocalValue | undefined
+        let removals = 0
+        const h = yield* makeHarness({
+          answersInTurn: true,
+          contentFrame: () => Effect.succeedSome(targetFrame),
+          // Another document stops a press wherever the target's guard didn't stop it first
+          sees: (document) =>
+            decided !== "stopped" && document === siblingDoc ? "+div#cover (in another document)" : undefined,
+          onInput: (): Effect.Effect<void> =>
+            Effect.suspend(() => {
+              if (h.inputDispatches !== 1) return Effect.void
+              const report = decided === "nothing"
+                ? Effect.void
+                : h.emit({
+                  _tag: "GuardReported",
+                  report: `${reportAs} =${decided === "stopped" ? "div#cover" : ""}`
+                })
+              return report
+            }),
+          onEvaluate: (_document, _realm, call) => {
+            if (call.functionDeclaration !== Engine.run) return undefined
+            const raw = call.arguments[0]
+            const request = JSON.parse(
+              raw?._tag === "Value" && raw.value.type === "string" ? raw.value.value : "{}"
+            ) as Engine.Request
+            if (request.op === "act" && request.action._tag === "Point" && reportAs === undefined) {
+              reportAs = request.action.reportAs
+              channel = call.arguments[1]
+            }
+            if (request.op !== "disarm" || ++removals !== 1) return undefined
+            // A removal that gets no answer, as from a document that has ended
+            return Deferred.succeed(removing, undefined).pipe(
+              Effect.andThen(change === "navigates" ? Deferred.await(release) : Effect.void),
+              Effect.as({ _tag: "Value" as const, value: { type: "undefined" as const } })
+            )
+          }
+        })
+        yield* Effect.scoped(Effect.gen(function*() {
+          const page = yield* Browser.newPage()
+          if (frames) {
+            yield* h.commitFrame(page.id, targetFrame, targetDoc, "https://example.com/target")
+            yield* h.commitFrame(page.id, siblingFrame, siblingDoc, "https://example.com/sibling")
+          }
+          const target = frames ? page.frame(page.locator("#target")).locator("#pay") : page.locator("#pay")
+          const clicking = yield* target.dblclick().pipe(Deadline.within("5 seconds"), Effect.forkScoped)
+          yield* Deferred.await(removing)
+          if (change === "navigates") {
+            const navigation = "nav-target" as PageNavigation.Id
+            const url = "https://example.com/target-2" as Url.Url
+            yield* h.emit({
+              _tag: "NavigationStarted",
+              navigation,
+              navigable: targetFrame,
+              url,
+              initiatedAs: "crossDocument",
+              sameDocument: false
+            })
+            yield* h.emit({
+              _tag: "DocumentCommitted",
+              navigable: targetFrame,
+              document: nextDoc,
+              url,
+              origin: "https://example.com",
+              name: Option.none(),
+              createdBy: { _tag: "Navigation", navigation },
+              replaced: Option.some(targetDoc),
+              evidence: "test"
+            })
+            yield* h.emit({
+              _tag: "NavigationEnded",
+              navigation,
+              outcome: { _tag: "Committed", document: nextDoc, response: Option.none() },
+              evidence: "test"
+            })
+            yield* Deferred.succeed(release, undefined)
+          }
+          yield* Fiber.join(clicking)
+          assert.deepStrictEqual(channel, { _tag: "Channel", name: "test-guard-reports" })
+          assert.strictEqual(h.inputDispatches, sent)
+        })).pipe(Effect.provide(h.layer), Effect.provideService(BrowserClock.CurrentClock, h.clock))
+      }))
+  }
+})
+
 describe("guard calls on a backend whose answers are asked for in turn", () => {
   const removals = ["target", "page", "first", "second"]
   const arms = ["page", "first", "second"]

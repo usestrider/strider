@@ -203,6 +203,11 @@ export type Action =
      * that tells the action it belongs to.
      */
     readonly verdict?: { readonly binding: string; readonly token: string } | undefined
+    /**
+     * The token the guard names itself by when it reports what it decided on the channel `run` was given, for a
+     * caller whose document may end before the guard can be removed.
+     */
+    readonly reportAs?: string | undefined
     /** The id the armed guard takes, which only a `disarm` naming it removes. */
     readonly guardId?: string | undefined
     readonly checked?: boolean | undefined
@@ -7481,9 +7486,15 @@ export function engine(
    * accepted gesture apart from one the guard never saw. The guard survives `document.open()`. One that saw nothing
    * doesn't fail the action: the browser's own media controls and a page's earlier listeners can hide the events. With
    * `verdict`, the guard also sends its verdict as it decides, through the function the adapter installed in this
-   * world, which reaches the host while a reply into the frame is held.
+   * world, which reaches the host while a reply into the frame is held. `report` hears the verdict as it is decided
+   * too, and reaches the host though the document ends before the guard is removed.
    */
-  const arm = (element: Element, id: string, verdict?: { readonly binding: string; readonly token: string }) => {
+  const arm = (
+    element: Element,
+    id: string,
+    verdict?: { readonly binding: string; readonly token: string },
+    report?: (blocked: string | null) => void
+  ) => {
     guard?.remove()
     guard = null
     const send = verdict === undefined ? undefined : (globalThis as any)[verdict.binding]
@@ -7501,6 +7512,11 @@ export function engine(
           } catch {
             // The reply that removes the guard still carries the verdict
           }
+        }
+        try {
+          report?.(current.blocked)
+        } catch {
+          // As above
         }
       }
       if (current.blocked !== null) {
@@ -8548,7 +8564,9 @@ export function engine(
         for (let current: Element | null = element; current !== null; current = composedParent(current)) {
           if (dom.getAttribute(current, "draggable") === "true") draggable = true
         }
-        if (apply && action.guard) arm(pointerRecipient(element), action.guardId ?? "", action.verdict)
+        if (apply && action.guard) {
+          arm(pointerRecipient(element), action.guardId ?? "", action.verdict, guardReporters.get(action))
+        }
         return { ...answer, point, draggable }
       }
       case "Checked":
@@ -10855,8 +10873,18 @@ export function engine(
     })
   }
 
-  const run = async (text: string): Promise<string> => {
+  /** How the guard an action's round arms reports what it decided, for a call that was given a channel. */
+  const guardReporters = new WeakMap<Action, (blocked: string | null) => void>()
+
+  const run = async (text: string, channel?: (report: string) => void): Promise<string> => {
     const request = JSON.parse(text) as Request
+    if (typeof channel === "function" && request.op === "act" && request.action._tag === "Point") {
+      const token = request.action.reportAs
+      // `=` for a verdict, then the element that stopped the press, if one did
+      if (token !== undefined) {
+        guardReporters.set(request.action, (blocked) => channel(`${token} =${blocked ?? ""}`))
+      }
+    }
     clearTreeCaches()
     return dispatch(request)
   }
@@ -11071,9 +11099,9 @@ export const install = `function(webkit, renderedTableBox, optionLabelIsBefore) 
 }`
 
 /** Runs one request: a function declaration for `evaluate`, taking the request as JSON text. */
-export const run = `function(request) {
+export const run = `function(request, report) {
   const engine = globalThis[Symbol.for(${JSON.stringify(installKey)})];
-  return engine === undefined ? "\\u0000missing" : engine.run(request);
+  return engine === undefined ? "\\u0000missing" : engine.run(request, report);
 }`
 
 /**

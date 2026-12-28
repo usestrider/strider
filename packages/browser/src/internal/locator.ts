@@ -2973,15 +2973,17 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
    * in parallel. Where the backend's answers are better asked for in turn ({@link takingTurns}), the removals are sent
    * one after another instead, the target's first, all of them registered at once: Firefox answers two removals sent
    * together back to back, and the second answer waits about 40 ms. A document can then end before its removal is sent,
-   * so what its guard reported as it saw it (`reported`) counts too. Every non-navigating stray document's disarm
+   * so what its guard reported as it saw it (`reported`) counts too. What the target's guard reported that it decided
+   * stands in for its removal's answer only where there is none: its document is gone, or a navigation of its frame
+   * ended the wait. Every non-navigating stray document's disarm
    * settles before releasing `page.input` (and any still in flight on interruption are held via `page.inputGuard`),
    * while navigating ones finish detached in `model.scope`.
    * Verdict precedence: if a witness saw a press, return `None`, whatever any guard stopped; else if the target guard
    * blocked, retry; else if the target guard decided (accepted the first trusted event, e.g. click 1 of `dblclick` or
    * a `tap` whose handler removed its iframe), return `None`; else retry if any stray document reported a block
    * (without waiting on the target's disarm if `sourceFrame` has or starts a pending navigation). A stray block is
-   * overruled in one case: no stray guard's first event was a `pointerdown`, and the target's document is gone, so its
-   * guard answers nothing. The gesture began in the target then, as a tap whose `touchstart` removes its iframe, the
+   * overruled in one more case: no stray guard's first event was a `pointerdown`, and the target's document is gone,
+   * so its guard answers nothing and reported nothing. The gesture began in the target then, as a tap whose `touchstart` removes its iframe, the
    * rest of which the parent document gets from its `mousedown` on; return `None`. No decision and no
    * block returns `None`: the guards survive `document.open()`, and the events they still don't see, on the browser's
    * own media controls or behind a page's earlier listener, may have arrived.
@@ -3001,7 +3003,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       inTurn: InTurn
     ) => Effect.Effect<Fiber.Fiber<Option.Option<Runtime.StrayVerdict>>>,
     onTargetDisarmed?: () => void,
-    /** What the stray guards have reported as they saw it, where they do (`Adapter.guardReports`). */
+    /** What the guards have reported as they saw it, where they do (`Adapter.guardReports`). */
     reported: ReadonlyArray<string> = []
   ): Effect.Effect<Option.Option<string>> {
     return Effect.gen({ self: this }, function*() {
@@ -3030,20 +3032,29 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           return { _tag: "Concurrent" as const, targetRemoval, strayRemovals, sourceNavigating }
         })
       )
+      type TargetVerdict = { readonly blocked: string | null; readonly decided: boolean; readonly gone: boolean }
+      /** What the target's guard reported that it decided, which stands in for a removal that gave no answer. */
+      const targetReported = (): TargetVerdict | undefined => {
+        for (const saw of reported) {
+          const said = Runtime.reportedTargetVerdict(saw)
+          if (Option.isSome(said)) return { blocked: said.value.blocked, decided: true, gone: true }
+        }
+        return undefined
+      }
+      const orReported = (verdict: TargetVerdict): TargetVerdict => verdict.gone ? targetReported() ?? verdict : verdict
       if (started._tag === "Direct") {
         const target = yield* this.disarm(started.targetDoc, guard, id).pipe(
           Effect.tap(() => Effect.sync(() => onTargetDisarmed?.()))
         )
-        return Option.fromNullishOr(target.blocked)
+        return Option.fromNullishOr(orReported(target).blocked)
       }
-      type TargetVerdict = { readonly blocked: string | null; readonly decided: boolean; readonly gone: boolean }
       const fromEvent = (blocked: string | null): TargetVerdict => ({ blocked, decided: true, gone: false })
       const settledDecided = (): Effect.Effect<TargetVerdict | undefined> =>
         decided !== undefined && Deferred.isDoneUnsafe(decided)
           ? Effect.map(Deferred.await(decided), fromEvent)
           : Effect.succeed(undefined)
       const awaitTarget: Effect.Effect<TargetVerdict> = decided === undefined
-        ? Fiber.join(started.targetRemoval)
+        ? Effect.map(Fiber.join(started.targetRemoval), orReported)
         : Effect.gen(function*() {
           // Chromium's GuardDecided binding is authoritative once resolved, even if target removal is
           // inconclusive because the gesture itself removed or replaced the target frame.
@@ -3137,6 +3148,8 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       }
       if (targetFiber.pollUnsafe() === undefined) yield* Fiber.interrupt(targetFiber)
       if (landed) return Option.none()
+      // A navigation of the source frame ended the wait for the removal
+      target ??= targetReported()
       if (target === undefined) return Option.some(strayBlocked)
       if (target.blocked !== null) return Option.some(target.blocked)
       if (target.decided) return Option.none()
@@ -3429,7 +3442,9 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         final = false,
         sample = false,
         verdict?: { readonly binding: string; readonly token: string },
-        guardId: string = id
+        guardId: string = id,
+        // What the guard this round arms names itself by when it reports (`Adapter.guardReports`)
+        reportAs?: string
       ) => {
         const call = Effect.suspend(() => {
           return owner.page.execution.action(
@@ -3442,7 +3457,12 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
               cap,
               // The guard a round arms takes an id unique to this attempt, so only this attempt's removal takes it down
               action: action._tag === "Point" && action.guard
-                ? { ...action, guardId, ...(verdict === undefined ? {} : { verdict }) }
+                ? {
+                  ...action,
+                  guardId,
+                  ...(verdict === undefined ? {} : { verdict }),
+                  ...(reportAs === undefined ? {} : { reportAs })
+                }
                 : apply && action._tag === "Fill" && this.watches(action)
                 ? {
                   ...action,
@@ -4025,7 +4045,8 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                 true,
                 false,
                 Option.isSome(verdict) ? verdict.value.request : undefined,
-                guardId
+                guardId,
+                reported === undefined ? undefined : reportToken
               ).pipe(
                 Effect.tap((result) =>
                   Effect.sync(() => {

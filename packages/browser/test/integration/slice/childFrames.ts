@@ -85,6 +85,36 @@ export const childFrames = (name: string, backend: Layer.Layer<Browser.Browser, 
         timeout
       )
 
+      // Not stock WebKit: its target guard has no way to report what it decided before it is removed, so a removal
+      // that the document ends before leaves the gesture to be sent again
+      if (name !== "WebKit") {
+        it.effect(
+          "does not replay a double-click after the first click replaces its frame and the sibling stays",
+          () =>
+            Effect.gen(function*() {
+              const page = yield* show(
+                `<iframe id="cover" style="position:absolute;left:0;top:0" srcdoc="cover"></iframe>` +
+                  `<iframe id="target" style="position:absolute;left:0;top:0" srcdoc="${escaped(counting)}"></iframe>`
+              )
+              yield* page.evaluateInMainWorld(() => {
+                const target = document.querySelector<HTMLIFrameElement>("#target")!
+                const sibling = document.querySelector<HTMLIFrameElement>("#cover")!
+                target.contentWindow!.addEventListener("click", () => {
+                  const replacement = target.cloneNode() as HTMLIFrameElement
+                  replacement.style.left = "400px"
+                  target.replaceWith(replacement)
+                }, { once: true })
+                sibling.contentWindow!.addEventListener("pointerdown", () => {
+                  document.querySelector<HTMLIFrameElement>("#target")!.style.left = "0px"
+                }, true)
+              })
+              yield* page.frame(page.locator("#target")).locator("button").dblclick().pipe(Deadline.within("3 seconds"))
+              yield* assertClicks(page, 1)
+            }),
+          timeout
+        )
+      }
+
       it.effect(
         "does not replay a dblclick when the first click inside the target iframe brings a sibling over it",
         () =>
