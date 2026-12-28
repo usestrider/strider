@@ -5040,6 +5040,7 @@ i::before {
 #own-lang::after { content: close-quote }
 #stray::before { content: close-quote }
 #block-counter::after { content: counter(n); display: block }
+#counter-word::before { content: counter(n) "word"; display: inline-block }
 #alt-counter::before { content: "x" / "step " counter(n) " " }
 .boxless-counter::before { content: counter(n) ". " }
 .boxless-string::before { content: "pre " }
@@ -5071,6 +5072,8 @@ i::before {
 <button data-t aria-labelledby="hidden-quote"></button><span id="hidden-quote" hidden>say <q>hi</q></span>
 <button data-t><span id="stray"></span>three</button>
 <button data-t>one<span id="block-counter"></span>two</button>
+<button data-t style="text-transform:capitalize">one<i id="counter-word"></i>two</button>
+<button data-t><span><template shadowrootmode="open"><q><slot lang="fr"></slot></q></template><q>hi</q></span></button>
 <button data-t style="counter-reset:n 2"><span id="alt-counter"></span>three</button>
 <button data-t style="text-transform:capitalize">say <q>hi</q></button>
 <button data-t lang="JA-jp">say <q>hi <q>yo</q></q></button>
@@ -5106,6 +5109,8 @@ i::before {
               "say hi",
               "three",
               "one two",
+              "Onewordtwo",
+              "“ ‘hi’ ”",
               // Chromium puts the counter's value in alternative text, "step 2 three"; Firefox and WebKit take no
               // counter there, which leaves the declaration out
               backend.name.startsWith("Chromium") ? "step three" : "three",
