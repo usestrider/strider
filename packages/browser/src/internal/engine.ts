@@ -4271,8 +4271,8 @@ export function engine(
    * `firstLetter` gives, if any. Only text with a layout box is transformed: text that isn't rendered, as in a
    * `display: none` subtree, is read as written. Where the text joins generated strings, each is transformed for
    * itself: `runs` gives, by the offset where one begins, the code unit rendered before it, and is read only where
-   * some part of the text has a first letter or is transformed. There is no first letter where what renders inside it
-   * isn't in the text, as a counter or an image after punctuation, or where an image comes ahead of it.
+   * some part of the text has a first letter or is transformed. There is no first letter where what renders ahead of
+   * the letter isn't in the text, as a counter or an image after punctuation, or where an image comes first.
    */
   const transformed = (
     text: string,
@@ -4296,10 +4296,12 @@ export function engine(
     let read: ReadonlyMap<number, string> | undefined
     const starts = (): ReadonlyMap<number, string> | undefined => read ??= runs?.()
     if (letter !== undefined) {
-      // Only white space, which a first letter passes over, is ahead of it up to here
+      // Only white space, which a first letter passes over, is ahead of it up to `spaces`, and the letter itself
+      // begins at `begins`, after any punctuation: what renders later comes too late to stop it
       const spaces = firstLetterSpaces(text).length
+      const begins = spaces + PUNCTUATION.exec(text.slice(spaces))![0].length
       for (const [at, unit] of starts() ?? []) {
-        if (at < length && (at <= spaces ? unit === "\ufffc" : unit !== text[at - 1])) letter = undefined
+        if (at <= begins && (at <= spaces ? unit === "\ufffc" : unit !== text[at - 1])) letter = undefined
       }
     }
     // A part of the text, which begins at `from`, a string at a time
