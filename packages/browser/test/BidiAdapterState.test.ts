@@ -8022,6 +8022,18 @@ describe("BidiAdapter state", () => {
     return t
   })
 
+  it.effect("keeps a held goto open when the page starts a navigation Firefox can't load", () =>
+    Effect.gen(function*() {
+      const t = yield* openGoto()
+      assert.isEmpty(yield* t.ends)
+      t.event("browsingContext.navigationStarted", t.info("app", at(906), "tel:123"))
+      assert.deepStrictEqual((yield* t.ends).map((fact) => fact.outcome), [])
+      t.event("browsingContext.navigationFailed", t.info("N", at(908), t.slow))
+      const [ended] = yield* t.ends
+      assert(ended?.outcome._tag === "Failed")
+      assert.include(ended.outcome.error, "NS_BINDING_ABORTED")
+    }))
+
   it.effect("fails an overtaken goto once the page answers that nothing replaced the other load", () =>
     Effect.gen(function*() {
       const t = yield* openGoto()
@@ -17269,8 +17281,8 @@ describe("a route's answer to a request Firefox no longer holds", () => {
 
 describe("a page's navigation to a scheme Firefox doesn't load itself", () => {
   // Firefox sends a start and no end for a navigation the page starts to a scheme it doesn't load itself
-  const pageStarts = Effect.fnUntraced(function*() {
-    const world = yield* withPage()
+  const pageStarts = Effect.fnUntraced(function*(replies: Readonly<Record<string, unknown>> = {}) {
+    const world = yield* withPage(replies)
     const handlers = Navigation.register(Kit.handlers<State.Event>())
     const start = (context: string, navigation: string, url?: string) =>
       handlers.apply("browsingContext.navigationStarted", {
@@ -17340,8 +17352,14 @@ describe("a page's navigation to a scheme Firefox doesn't load itself", () => {
 
   it.effect("leaves a traversal waiting for its start when the page starts a navigation Firefox can't load", () =>
     Effect.gen(function*() {
-      const { ends, facts, page, start, state } = yield* pageStarts()
-      const back = Kit.expect(state.ids, page.expected, "", "traversal")
+      const entered = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      const { ends, facts, page, start, state } = yield* pageStarts({
+        "browsingContext.traverseHistory": Effect.andThen(Deferred.succeed(entered, undefined), Deferred.await(release))
+      })
+      const traversal = yield* Effect.forkChild(Navigation.traverse(state, page.id, -1))
+      yield* Deferred.await(entered)
+      const back = page.expected.list[0]!.id
       start("C1", "page", "nosuchscheme:x")
       const [failed, ...others] = yield* ends
       assert.isEmpty(others)
@@ -17350,6 +17368,8 @@ describe("a page's navigation to a scheme Firefox doesn't load itself", () => {
       start("C1", "command", "http://example.test/earlier")
       assert.lengthOf(yield* ends, 1)
       const started = facts.flatMap((fact) => fact._tag === "NavigationStarted" ? [fact.navigation] : [])
+      yield* Deferred.succeed(release, undefined)
+      assert.deepStrictEqual(yield* Fiber.join(traversal), Option.some(back))
       assert.strictEqual(started.at(-1), back)
     }))
 
