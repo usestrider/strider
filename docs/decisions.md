@@ -2683,6 +2683,15 @@ itself leaves out of the names of visible content; and counting quote depth over
 two styles of every element on the page for one mark. Depth is counted from the element's ancestors, so it is
 Chromium's wherever quotes are balanced.
 
+## Skipped content doesn't count in a reference
+
+A hidden element named by `aria-labelledby`, `aria-describedby`, `aria-errormessage`, or a native label, legend, or
+caption gives its hidden text, but what the browser skips, under `content-visibility: hidden` or in a closed
+`details`, counts as absent without `includeHidden`, so the next source applies. Chromium, Firefox, and stock WebKit
+all read nothing there, and the accessible name specification, which counts a hidden target, says nothing of skipped
+content. A closed `details` or `content-visibility: hidden` that is itself inside `display: none` skips nothing.
+Reading skipped content as Playwright does was rejected: it finds an element by a name no screen reader gives it.
+
 ## A role that prohibits a name gives none
 
 An element whose role prohibits a name, such as `paragraph`, `code`, or an explicit `generic`, has none, focusable or

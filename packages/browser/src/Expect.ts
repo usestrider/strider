@@ -596,7 +596,9 @@ export const toHaveAccessibleName: DualMatcher<
  * when present; a table's caption or a button, submit, or reset input's `value`, when that didn't give the element
  * its name; a `summary` element's content, when `aria-label` or `aria-labelledby` gave it its name; and the `title`
  * attribute, when it isn't the element's name. An element named there counts even when it's hidden, with its
- * hidden content; a hidden element itself has an empty description. Strings and regular expressions match as in `toHaveAccessibleName`, and so does
+ * hidden content, but one the browser skips, in a closed `<details>` or under `content-visibility: hidden`, counts
+ * as absent, as a skipped caption does, while a readable one with no text still gives an empty description. A hidden
+ * element itself has an empty description. Strings and regular expressions match as in `toHaveAccessibleName`, and so does
  * `ignoreCase`. `not` negates only the comparison: missing or multiple matches keep retrying and fail with their
  * match count, with or without it.
  *
@@ -648,7 +650,8 @@ export const toHaveAccessibleDescription: DualMatcher<
  * The error message is the text of the elements `aria-errormessage` names, joined by a space, while the element is
  * invalid: its `aria-invalid` is set to anything but a blank value or exactly `false` (in any case), or the browser's
  * own validation finds its value invalid, as a `required` field left empty or an email field holding no address.
- * Otherwise it's empty. An element named there counts even when it's hidden. Strings and regular expressions
+ * Otherwise it's empty. An element named there counts even when it's hidden, but one the browser skips, in a closed
+ * `<details>` or under `content-visibility: hidden`, counts as absent. Strings and regular expressions
  * match as in `toHaveAccessibleName`, and so does `ignoreCase`. `not` negates only the comparison: missing or
  * multiple matches keep retrying and fail with their match count, with or without it.
  *
