@@ -2490,18 +2490,30 @@ export function engine(
    */
   const IMAGE_ROLES: ReadonlySet<string> = new Set(["image", "graphics-document", "graphics-symbol"])
 
-  /**
-   * Whether the first `role` token the engine or Chromium knows marks an element as an image. `img` is left to the
-   * element's role.
-   */
-  const markedAsImage = (element: Element): boolean => {
+  /** Role tokens Chromium knows and `KNOWN_ROLES` doesn't have. It knows the `doc-` ones too. */
+  const OTHER_ROLES: ReadonlySet<string> = new Set([
+    ...IMAGE_ROLES,
+    "comment",
+    "graphics-object",
+    "sectionfooter",
+    "sectionheader",
+    "suggestion"
+  ])
+
+  /** The first `role` token the engine or Chromium knows, which can be one `explicitRole` skips; `null` for none. */
+  const markedRole = (element: Element): string | null => {
     const value = dom.getAttribute(element, "role")
-    if (value === null) return false
+    if (value === null) return null
     for (const token of asciiLowercase(value).split(/[\t\n\f\r ]+/)) {
-      if (IMAGE_ROLES.has(token)) return true
-      if (KNOWN_ROLES.has(token)) return false
+      if (KNOWN_ROLES.has(token) || OTHER_ROLES.has(token) || token.startsWith("doc-")) return token
     }
-    return false
+    return null
+  }
+
+  /** Whether an element's role marks it as an image. `img` is left to the element's role. */
+  const markedAsImage = (element: Element): boolean => {
+    const role = markedRole(element)
+    return role !== null && IMAGE_ROLES.has(role)
   }
 
   /** Whether an element is an `svg` whose `role` attribute gives it no role but the one it has by itself. */
@@ -2528,16 +2540,29 @@ export function engine(
     "use"
   ])
 
+  /** The other SVG elements that render, and so can take focus. */
+  const SVG_UNDRAWN = new Set(["switch", "text", "textPath", "tspan"])
+  const FOCUS_HANDLERS = ["onblur", "onfocus", "onfocusin", "onfocusout"]
+
+  /** Whether Chromium lets a rendered SVG element take focus: an `xlink:href` or a focus handler attribute is enough. */
+  const svgFocusable = (element: Element): boolean =>
+    focusable(element) || FOCUS_HANDLERS.some((name) => dom.hasAttribute(element, name)) ||
+    (dom.localName(element) === "a" && dom.hasAttributeNS(element, "http://www.w3.org/1999/xlink", "href"))
+
   /**
-   * Whether an SVG element's `title` attribute counts in the name of an element around it, as in Chromium. It counts
-   * on an element that draws something other than text, and on any that has a role or takes focus. It doesn't on other
-   * SVG text, which includes a link without an `href` inside a `<text>`, or on an element that never renders, such as
-   * `<defs>`.
+   * Whether an SVG element's `title` attribute counts in the name of an element around it, as in Chromium. One that
+   * renders and takes focus counts. Otherwise its `role` attribute decides, where it has one: a role that can't be
+   * named, such as `strong`, doesn't count, and any other does. With no role, only an element that draws something
+   * other than text counts, which leaves out a link inside a `<text>`, and what never renders, such as `<defs>`.
    */
-  const svgTitleCounts = (element: Element, role: string | null): boolean => {
-    if ((role !== null && role !== "generic") || focusable(element)) return true
+  const svgTitleCounts = (element: Element): boolean => {
     const name = dom.localName(element)
-    return SVG_DRAWN.has(name) && (name !== "a" || dom.closest(element, "text") === null)
+    const drawn = SVG_DRAWN.has(name)
+    if ((drawn || SVG_UNDRAWN.has(name)) && svgFocusable(element)) return true
+    const role = markedRole(element)
+    // A presentation role gets here only when something cancels it, such as a global ARIA attribute
+    if (role !== null && role !== "none" && role !== "presentation") return !NAME_PROHIBITED.has(role)
+    return drawn && (name !== "a" || dom.closest(element, "text") === null)
   }
 
   const SECTIONING_TAGS = new Set(["article", "aside", "main", "nav", "section"])
@@ -4964,7 +4989,7 @@ export function engine(
       )))
     // Through a reference, and on the element being named, every title counts
     const inside = context.embedded === "descendant" || context.embedded === "native"
-    const untitled = presentational || (inside && isSVGElement(element) && !svgTitleCounts(element, role))
+    const untitled = presentational || (inside && isSVGElement(element) && !svgTitleCounts(element))
     const title = untitled ? "" : dom.getAttribute(element, "title") ?? ""
     if (fromContent) {
       const child: NameContext = context.embedded === "self" ? { ...context, embedded: "descendant" } : context
