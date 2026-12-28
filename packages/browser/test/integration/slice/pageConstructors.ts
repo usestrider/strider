@@ -286,5 +286,31 @@ export const pageConstructors = <R>(
         yield* input.fill("new").pipe(Deadline.within("5 seconds"))
         assert.strictEqual(yield* input.readValue, "new")
       }), timeout)
+
+    it.effect("clicks in frames after the page takes away HTMLElement and DOMMatrix", () =>
+      Effect.gen(function*() {
+        const { origin } = yield* site
+        const page = yield* SharedContext.newPage
+        const child = fixtureUrl(origin, `<button onclick="this.textContent='Clicked'">Add</button>`)
+        // The inline box around them and the turn of one are what make Strider ask what kind an element is, and
+        // whether its transform moves anything
+        yield* page.goto(
+          fixtureUrl(
+            origin,
+            `<body style="margin:100px"><span><iframe id="moved" src="${child}"></iframe><iframe id="turned" style="transform:rotate(20deg)" src="${child}"></iframe></span>`
+          ),
+          { waitUntil: "load" }
+        )
+        yield* page.evaluateInMainWorld(() => {
+          Reflect.deleteProperty(globalThis, "HTMLElement")
+          Reflect.deleteProperty(globalThis, "DOMMatrix")
+          Reflect.deleteProperty(globalThis, "DOMMatrixReadOnly")
+        })
+        for (const id of ["#moved", "#turned"]) {
+          const button = page.frame(page.locator(id)).locator("button")
+          yield* button.click().pipe(Deadline.within("5 seconds"))
+          yield* button.pipe(Expect.toHaveText("Clicked"), Deadline.within("5 seconds"))
+        }
+      }), timeout)
   })
 }
