@@ -19,13 +19,14 @@ it("keeps timeout as the first cause when killing workers immediately emits an e
   vi.useFakeTimers()
   const child = new EventEmitter()
   const worker = workerMessages(child, "head")
-  const waiting = worker.next()
-  const failed = expect(waiting).rejects.toThrow("Comparison exceeded 90 minutes")
   const deadline = comparisonDeadline((error) => {
     worker.fail(error)
     child.emit("exit", null)
   })
-  vi.advanceTimersByTime(90 * 60 * 1000)
+  // A wait has a shorter limit of its own, so start this one near the comparison's
+  vi.advanceTimersByTime(89 * 60 * 1000)
+  const failed = expect(worker.next()).rejects.toThrow("Comparison exceeded 90 minutes")
+  vi.advanceTimersByTime(60 * 1000)
   await failed
   await expect(worker.next()).rejects.toThrow("Comparison exceeded 90 minutes")
   expect(String(deadline.failure(new Error("head worker failed (null)")))).toContain("Comparison exceeded 90 minutes")
