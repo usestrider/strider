@@ -1319,6 +1319,8 @@ export function engine(
     firstChild: getter(Node.prototype, "firstChild"),
     nextSibling: getter(Node.prototype, "nextSibling"),
     textContent: getter(Node.prototype, "textContent"),
+    baseURI: getter(Node.prototype, "baseURI"),
+    documentURL: getter(Document.prototype, "URL"),
     isConnected: getter(Node.prototype, "isConnected"),
     getRootNode: method(Node.prototype, "getRootNode"),
     contains: method(Node.prototype, "contains"),
@@ -3244,7 +3246,9 @@ export function engine(
     readonly includeHidden: boolean
     /** The elements whose copies, each drawn by a `<use>`, the traversal is inside, the innermost last. */
     readonly copies: ReadonlyArray<Element>
-    /** Inside a `<symbol>` where it's written, which draws nothing, so only its text counts. */
+    /** The copies inside another copy read for this name so far. */
+    readonly nested: { count: number }
+    /** Inside a `<symbol>` where it's written, which draws nothing, so in an element's content only its text counts. */
     readonly undrawn: boolean
     /**
      * What a traversal reports back: whether a field's text is in the name, the last element named by its content,
@@ -3279,12 +3283,46 @@ export function engine(
 
   /** Whether a URL with a fragment is this document's own address. One that can't be parsed isn't. */
   const inThisDocument = (url: string): boolean => {
+    // Outside the `try`, so a page without the constructor fails the query instead of reading as another document
+    const own = new URL(dom.documentURL(document)).href
     try {
-      return withoutFragment(new URL(url, document.baseURI).href) === withoutFragment(document.URL)
+      return withoutFragment(new URL(url, dom.baseURI(document)).href) === withoutFragment(own)
     } catch {
       return false
     }
   }
+
+  /**
+   * Whether a copy of `target` holds an element: it is `target` or inside it, through elements the copy keeps. Its
+   * ARIA references find only these.
+   */
+  const inCopy = (element: Element, target: Element): boolean => {
+    for (let current: Element | null = element; current !== null; current = dom.parentElement(current)) {
+      if (current === target) return true
+      const name = dom.localName(current)
+      if (!keptInCopy(current) && !(isSVGElement(current) && (name === "title" || name === "desc"))) return false
+    }
+    return false
+  }
+
+  /**
+   * The child a copied `<switch>` draws: the first with no condition on the browser, so not one for a language or an
+   * extension.
+   */
+  const switchBranch = (element: Element): ReadonlyArray<Node> => {
+    const branch = elementsOf(dom.children(element)).find((child) =>
+      keptInCopy(child) && !dom.hasAttribute(child, "systemLanguage") &&
+      !dom.hasAttribute(child, "requiredExtensions")
+    )
+    return branch === undefined ? [] : [branch]
+  }
+
+  /**
+   * How many copies inside another copy one name reads. Symbols that use each other, twice a level, hold exponentially
+   * many copies, even in a sprite the browser never draws. A `<use>` on the page itself isn't limited, as the page
+   * bounds those.
+   */
+  const NESTED_COPIES = 500
 
   /** A URL's fragment, percent-decoded, or as written where its escapes aren't UTF-8. */
   const decodedFragment = (fragment: string): string => {
@@ -3373,6 +3411,17 @@ export function engine(
       })
     }
     return Array.from(REFERENCES[attribute]?.(element) ?? [])
+  }
+
+  /** The elements an ID reference names, where inside a `<use>`'s copy only what the copy holds. */
+  const referencedInCopy = (
+    element: Element,
+    attribute: keyof typeof REFERENCES,
+    copies: ReadonlyArray<Element>
+  ): Array<Element> => {
+    const targets = referencedElements(element, attribute)
+    const copied = copies[copies.length - 1]
+    return copied === undefined ? targets : targets.filter((target) => inCopy(target, copied))
   }
 
   const RANGE_ROLES = new Set(["meter", "progressbar", "scrollbar", "slider", "spinbutton"])
@@ -4788,11 +4837,6 @@ export function engine(
     if (source !== "label" || !sources.has(element)) sources.set(element, source)
   }
 
-  /**
-   * An element's content as name from content reads it: its `::before`, then its own CSS content, which replaces
-   * its children, or its children and the elements it owns through `aria-owns`, then its `::after`. `child` is
-   * the context its children are read in.
-   */
   /** Whether the traversal leaves an element out as hidden. */
   const skippedAsHidden = (element: Element, context: NameContext): boolean => {
     if (context.copies.length === 0) {
@@ -4812,18 +4856,30 @@ export function engine(
     hidden: boolean
   ): ReadonlyArray<readonly [Node, NameContext]> => {
     if (isSVGElement(element) && dom.localName(element) === "use") {
+      const nested = context.copies.length > 0
+      // Asked before the lookup, so a name past the limit does no more work for the copies it leaves out
+      if (nested && context.nested.count >= NESTED_COPIES) return []
       const target = usedElement(element, context.copies)
       if (target === null) return []
+      if (nested) context.nested.count++
       // Each copy is read afresh, so one element can be in the name once for each
       return [[target, { ...context, visited: new Set(), copies: [...context.copies, target], undrawn: false }]]
     }
-    return renderedChildNodes(element, hidden).flatMap((node): Array<readonly [Node, NameContext]> => {
+    const children = context.copies.length > 0 && isSVGElement(element) && dom.localName(element) === "switch"
+      ? switchBranch(element)
+      : renderedChildNodes(element, hidden)
+    return children.flatMap((node): Array<readonly [Node, NameContext]> => {
       if (!isElement(node)) return [[node, context]]
       if (SKIPPED.has(dom.localName(node)) || (context.copies.length > 0 && !keptInCopy(node))) return []
       return [[node, isSVGElement(node) && dom.localName(node) === "symbol" ? { ...context, undrawn: true } : context]]
     })
   }
 
+  /**
+   * An element's content as name from content reads it: its `::before`, then its own CSS content, which replaces
+   * its children, or its children and the elements it owns through `aria-owns`, then its `::after`. `child` is
+   * the context its children are read in.
+   */
   const contentOf = (element: Element, child: NameContext): string => {
     const hidden = child.includeHidden || child.hiddenReference
     const style = hidden ? undefined : getComputedStyle(element)
@@ -4867,7 +4923,7 @@ export function engine(
         }
       }
       // Elements it owns through aria-owns follow its children
-      const owned = referencedElements(element, "aria-owns")
+      const owned = referencedInCopy(element, "aria-owns", child.copies)
       // An owned element renders elsewhere, so it's spaced from what it follows when another block holds it
       const ownBlock = !hidden && owned.length > 0 ? blockOf(element) : null
       let previousBlock = ownBlock
@@ -5110,7 +5166,11 @@ export function engine(
     }
     if (context.visited.has(element)) return ""
     // Nothing but a `<text>` is there to be named in a `<symbol>` where it's written
-    if (context.undrawn && isSVGElement(element) && dom.localName(element) !== "text") {
+    // A label or a reference reads a symbol's titles and labels as it does any others
+    if (
+      context.undrawn && context.embedded === "descendant" && isSVGElement(element) &&
+      dom.localName(element) !== "text"
+    ) {
       context.visited.add(element)
       const content = contentOf(element, context)
       context.contribution.contentNamed = element
@@ -5129,10 +5189,7 @@ export function engine(
     }
     // 2B: aria-labelledby, not followed twice
     if (!context.labelledBy) {
-      const parts = referencedElements(element, "aria-labelledby").filter((target) =>
-        // A copy's ids name what is in the copy
-        context.copies.length === 0 || dom.contains(context.copies[context.copies.length - 1]!, target)
-      ).map((target) =>
+      const parts = referencedInCopy(element, "aria-labelledby", context.copies).map((target) =>
         nameOfElement(target, {
           ...context,
           labelledBy: true,
@@ -5429,6 +5486,7 @@ export function engine(
           referent: null,
           includeHidden,
           copies: [],
+          nested: { count: 0 },
           undrawn: false,
           contribution
         })
@@ -5449,6 +5507,7 @@ export function engine(
     referent: target,
     includeHidden,
     copies: [],
+    nested: { count: 0 },
     undrawn: false,
     contribution: {
       fieldContent: false,

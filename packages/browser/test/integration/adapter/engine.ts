@@ -7187,6 +7187,39 @@ src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">`
             assert.deepStrictEqual(namesOf(yield* send(marked)), ["first"])
           }), timeout)
 
+        it.effect("a copied svg switch takes the branch that has no language of its own", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<svg style="display:none"><symbol id="icon"><switch>
+                <text systemLanguage="fr">non</text><text>yes</text>
+              </switch></symbol></svg>
+              <button data-t><svg><use href="#icon"/></svg></button>`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["yes"])
+          }), timeout)
+
+        it.effect("a copied svg element keeps an ARIA reference to a title in the copy", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<svg style="display:none"><symbol id="icon"><g aria-labelledby="t"><title id="t">Close</title>
+              <path/></g></symbol></svg><button data-t><svg><use href="#icon"/></svg></button>`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["Close"])
+          }), timeout)
+
+        it.effect("every svg use written on the page counts, however many", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<svg style="display:none"><symbol id="icon"><title>tip</title></symbol></svg>
+              <button data-t><svg id="all"></svg></button>
+              <script>document.getElementById("all").innerHTML = '<use href="#icon"/>'.repeat(501)</script>`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), [Array(501).fill("tip").join(" ")])
+          }), timeout)
+
         it.effect("a copied svg element resolves ARIA references only to elements in the copy", () =>
           Effect.gen(function*() {
             const { send } = yield* open(
