@@ -3390,16 +3390,16 @@ press made while another button is held fires only `mousedown`. Where a stray gu
 guard decided nothing, the gesture is sent again, also where the target's document is gone. Rejected: counting
 `pointerdown` alone, which lets a stray press through to the wrong element; and taking a gesture as begun in a gone
 target where no stray guard first stopped a `pointerdown`, which reports success for a lost gesture where the page hides
-that event or another button is held. On single-document pages no stray
-guard calls are made; navigating sibling frames are skipped, and per-document failures on unrelated frames (gone,
-sandboxed without scripts, crashed) are tolerated. Each stray guard is keyed by a per-connection, per-page scope
-(`${runtime.guardScope}:${page.id}`) and a strictly monotonic sequence number allocated under `page.input`; disarming
-advances that scope's watermark (`maxDisarmed`, O(1) memory with no eviction) and removes any active guard at or below
-it, so any out-of-order or delayed arm is a no-op without colliding across independent connections. Non-navigating stray
-disarms settle before releasing `page.input`, and any stray removal still in flight on exit, failure, or interruption
-holds `page.input` closed via `page.inputGuard` (`failOnError: false`) until it settles or its document ends (except
-while only a child-frame navigation holds that child's removal, re-acquiring the hold if the child document survives),
-while letting the interrupted caller return promptly.
+that event or another button is held. On single-document pages no stray guard calls are made; navigating sibling frames
+are skipped, and per-document failures on unrelated frames (gone, sandboxed without scripts, crashed) are tolerated.
+Each stray guard is keyed by a per-connection, per-page scope (`${runtime.guardScope}:${page.id}`) and a strictly
+monotonic sequence number allocated under `page.input`; disarming advances that scope's watermark (`maxDisarmed`, O(1)
+memory with no eviction) and removes any active guard at or below it, so any out-of-order or delayed arm is a no-op
+without colliding across independent connections. Non-navigating stray disarms settle before releasing `page.input`, and
+any stray removal still in flight on exit, failure, or interruption holds `page.input` closed via `page.inputGuard`
+(`failOnError: false`) until it settles or its document ends (except while only a child-frame navigation holds that
+child's removal, re-acquiring the hold if the child document survives), while letting the interrupted caller return
+promptly.
 
 The calls that put the stray guards on, and that take every guard off, go to all their documents at once, except on
 Firefox. It answers calls sent together back to back, and holds an answer written straight after another until the first
@@ -3422,12 +3422,13 @@ dialog then ends the wait for a document's answer at once, as elsewhere. The tar
 its removal to stand in for when that gets no answer: without it, a press it accepted that ended its document looks
 undelivered beside a press another document stopped, and the gesture is sent again. It reports from its document's
 `pagehide`, so an ordinary gesture sends no message; with no report, as from a page whose own earlier listener hides
-`pagehide`, a gesture another document stopped is sent again. A navigation still waiting for its response reaches no `pagehide`, but its document answers the
-removal, so a gesture of two or more presses waits for that answer. Rejected: waiting longer for the answers, which
-can't bring one from an ended document; reporting every decision as it is made, which delays the input's answer;
-counting the presses the other documents' guards stopped and taking the rest as landed, since a page's earlier listener
-can hide one, which reports success for a gesture that never landed; and taking the report as the target's verdict as
-soon as it comes, as on Chromium, which would leave the removal's answer to arrive beside the next command's.
+`pagehide`, a gesture another document stopped is sent again. A navigation still waiting for its response reaches no
+`pagehide`, but its document answers the removal, so a gesture of two or more presses waits for that answer. Rejected:
+waiting longer for the answers, which can't bring one from an ended document; reporting every decision as it is made,
+which delays the input's answer; counting the presses the other documents' guards stopped and taking the rest as landed,
+since a page's earlier listener can hide one, which reports success for a gesture that never landed; and taking the
+report as the target's verdict as soon as it comes, as on Chromium, which would leave the removal's answer to arrive
+beside the next command's.
 
 The documents the target shows are not other documents. Where the point a gesture starts at is over an `iframe`,
 `frame`, `object`, or `embed` that is the target or inside it, the browser delivers the press to the document that
