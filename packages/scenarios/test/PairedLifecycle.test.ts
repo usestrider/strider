@@ -15,33 +15,76 @@ it("rejects an already pending waiter on child error without waiting for exit", 
   await expect(worker.next()).rejects.toThrow("IPC failed")
 })
 
-it("keeps timeout as the first cause when killing workers immediately emits an exit failure", async () => {
+it("aborts a comparison that runs for 90 minutes", () => {
+  vi.useFakeTimers()
+  const abort = vi.fn()
+  comparisonDeadline(abort)
+  vi.advanceTimersByTime(90 * 60 * 1000 - 1)
+  expect(abort).not.toHaveBeenCalled()
+  vi.advanceTimersByTime(1)
+  expect(abort).toHaveBeenCalledExactlyOnceWith(new Error("Comparison exceeded 90 minutes"))
+})
+
+it("does not abort a comparison whose limit was closed", () => {
+  vi.useFakeTimers()
+  const abort = vi.fn()
+  comparisonDeadline(abort).close()
+  vi.advanceTimersByTime(90 * 60 * 1000)
+  expect(abort).not.toHaveBeenCalled()
+  expect(vi.getTimerCount()).toBe(0)
+})
+
+it("fails a wait no worker answers in 5 minutes, naming what it waited for", async () => {
   vi.useFakeTimers()
   const child = new EventEmitter()
   const worker = workerMessages(child, "head")
-  const waiting = worker.next()
-  const failed = expect(waiting).rejects.toThrow("Comparison exceeded 90 minutes")
-  const deadline = comparisonDeadline((error) => {
-    worker.fail(error)
-    child.emit("exit", null)
-  })
-  vi.advanceTimersByTime(90 * 60 * 1000)
+  child.emit("message", { type: "case", name: "click" })
+  const failed = expect(worker.next({ library: "playwright", repetition: 3, warmup: false })).rejects.toThrow(
+    "head worker gave no answer in 5 minutes to the sample of click (playwright, repetition 3)"
+  )
+  await vi.advanceTimersByTimeAsync(5 * 60 * 1000)
   await failed
-  await expect(worker.next()).rejects.toThrow("Comparison exceeded 90 minutes")
-  expect(String(deadline.failure(new Error("head worker failed (null)")))).toContain("Comparison exceeded 90 minutes")
-  deadline.close()
+  await expect(worker.next()).rejects.toThrow("gave no answer")
+  expect(vi.getTimerCount()).toBe(0)
 })
 
-it("clears a completed deadline and retains the first non-timeout failure", () => {
+it("names a warmup sample, and a wait for the next case or the exit", async () => {
   vi.useFakeTimers()
-  const abort = vi.fn()
-  const deadline = comparisonDeadline(abort)
-  const error = new Error("setup failed")
-  expect(deadline.failure(error)).toBe(error)
-  deadline.close()
-  vi.advanceTimersByTime(90 * 60 * 1000)
-  expect(abort).not.toHaveBeenCalled()
-  expect(deadline.failure(new Error("later"))).toBe(error)
+  const warmup = workerMessages(new EventEmitter(), "base")
+  const first = expect(warmup.next({ library: "strider", repetition: -2, warmup: true })).rejects.toThrow(
+    "base worker gave no answer in 5 minutes to the sample of its first case (strider, warmup repetition -2)"
+  )
+  const child = new EventEmitter()
+  const worker = workerMessages(child, "head")
+  child.emit("message", { type: "case", name: "click" })
+  const second = expect(worker.next()).rejects.toThrow(
+    "head worker gave no answer in 5 minutes: no next case or exit (last case: click)"
+  )
+  await vi.advanceTimersByTimeAsync(5 * 60 * 1000)
+  await Promise.all([first, second])
+})
+
+it("leaves no timer behind once a wait is answered or the worker fails", async () => {
+  vi.useFakeTimers()
+  const child = new EventEmitter()
+  const worker = workerMessages(child, "base")
+  const answered = worker.next()
+  child.emit("message", { type: "ready", name: "click" })
+  await expect(answered).resolves.toMatchObject({ type: "ready" })
+  expect(vi.getTimerCount()).toBe(0)
+  child.emit("message", { type: "sample", name: "click" })
+  await worker.next()
+  expect(vi.getTimerCount()).toBe(0)
+  const exited = expect(worker.next()).resolves.toMatchObject({ type: "exit" })
+  child.emit("exit", 0)
+  await exited
+  expect(vi.getTimerCount()).toBe(0)
+  const other = new EventEmitter()
+  const failing = workerMessages(other, "head")
+  const failed = expect(failing.next()).rejects.toThrow("IPC failed")
+  other.emit("error", new Error("IPC failed"))
+  await failed
+  expect(vi.getTimerCount()).toBe(0)
 })
 
 it("ends a worker that outlives SIGTERM", async () => {
