@@ -2033,6 +2033,14 @@ export function engine(
     renderedChildNodes(parent).includes(child)
 
   /**
+   * Whether an element's `::before` and `::after` draw nothing because it's SVG, a `<foreignObject>` apart, whose
+   * content browsers lay out as HTML's. Computed style can't say so, as Chromium and Firefox report the `content` a
+   * stylesheet gives such a pseudo-element, though they never draw it.
+   */
+  const drawsNoContent = (element: Element): boolean =>
+    isSVGElement(element) && dom.localName(element) !== "foreignObject"
+
+  /**
    * Whether an element is SVG that lays out as a block of its own: a `<text>` or a `<foreignObject>`. Its computed
    * `display` doesn't say so everywhere, as Firefox reports `inline` for both.
    */
@@ -3298,6 +3306,7 @@ export function engine(
    * alternative text hold no quote keyword.
    */
   const depthAfterPseudo = (element: Element, pseudo: "::before" | "::after", depth: number): number => {
+    if (drawsNoContent(element)) return depth
     const style = getComputedStyle(element, pseudo)
     if (style.display === "none" || !style.content.includes("-quote")) return depth
     const visible = style.content.replace(/"(?:\\[\s\S]|[^"\\])*"/g, "").split("/")[0]!
@@ -3507,6 +3516,7 @@ export function engine(
   /**
    * Whether an element's `::before` and `::after` render, as far as its boxes tell: it has a box, or it's inside a
    * `<select>` that has one, where the element needn't have its own, and nothing below the select is `display: none`.
+   * An SVG element's draw nothing whatever its boxes (`drawsNoContent`).
    */
   const rendersPseudos = (element: Element): boolean => {
     const select = selectOf(element)
@@ -3520,8 +3530,9 @@ export function engine(
   /**
    * The CSS content an element or one of its pseudo-elements contributes to a name or to snapshot text, or
    * `undefined` for none (`parseCssContent`). A pseudo-element with content gives a string, empty where all of it is
-   * a counter or an image. A `display: none` or `visibility: hidden` pseudo-element contributes nothing, nor does one
-   * of an element with no box, as in a `display: none` subtree, which has none although `getComputedStyle` gives its
+   * a counter or an image. An SVG element gives none, a `<foreignObject>` apart (`drawsNoContent`). A
+   * `display: none` or `visibility: hidden` pseudo-element contributes nothing, nor does one of an element with no
+   * box, as in a `display: none` subtree, which has none although `getComputedStyle` gives its
    * `content`. A rendered `display: contents` element has no box of its own and keeps its generated text, as does
    * what a `<select>` holds (`rendersPseudos`). One that isn't inline is separated by spaces.
    */
@@ -3532,6 +3543,7 @@ export function engine(
     object = isHTML(element, "object") ? element : undefined,
     style = getComputedStyle(element, pseudo)
   ): string | undefined => {
+    if (drawsNoContent(element)) return undefined
     const value = style.content
     if (value === "" || value === "none" || value === "normal") return undefined
     if (style.display === "none" || style.visibility === "hidden") return undefined
@@ -3795,7 +3807,8 @@ export function engine(
 
   /**
    * How a walk back through rendered text treats a pseudo-element's box, by its own computed style, as `BoxKind`
-   * treats an element's: `none` when it generates no box (no `content`, or `display: none`), `outOfFlow` when
+   * treats an element's: `none` when it generates no box (no `content`, `display: none`, or a host that draws none, as `drawsNoContent`
+   * says), `outOfFlow` when
    * absolutely or fixed positioned, `float` when floated, `inline` for an inline box (`laysOutInline`, or
    * `display: contents`, which makes no box for `position` or `float` to apply to), `inlineLevel` for another
    * inline-level box, such as an `inline-block`, and `block` for a block-level one, which ends a walk back only where
@@ -3803,7 +3816,8 @@ export function engine(
    * so a button's `::before` is not a replaced element.
    */
   type GeneratedKind = "none" | "outOfFlow" | "float" | "inline" | "inlineLevel" | "block"
-  const generatedKind = (style: CSSStyleDeclaration): GeneratedKind => {
+  const generatedKind = (element: Element, style: CSSStyleDeclaration): GeneratedKind => {
+    if (drawsNoContent(element)) return "none"
     const display = style.display
     if (style.content === "none" || style.content === "normal" || display === "none") return "none"
     if (display === "contents") return "inline"
@@ -3827,7 +3841,7 @@ export function engine(
     walk: { inline: boolean }
   ): string | undefined => {
     const style = getComputedStyle(element, pseudo)
-    const kind = generatedKind(style)
+    const kind = generatedKind(element, style)
     if (kind === "none") return undefined
     const text = generatedString(element, pseudo, style)
     const last = text === "" ? undefined : text[text.length - 1]
@@ -3908,7 +3922,7 @@ export function engine(
    * `false` for a block-level box, and `true` for an inline or inline-level one.
    */
   const generatedBefore = (element: Element, pseudo: "::before" | "::after"): boolean | undefined => {
-    const kind = generatedKind(getComputedStyle(element, pseudo))
+    const kind = generatedKind(element, getComputedStyle(element, pseudo))
     if (kind === "none" || kind === "outOfFlow" || kind === "float") return undefined
     return kind !== "block"
   }
@@ -4131,7 +4145,7 @@ export function engine(
   /** Whether a pseudo-element renders nothing that takes a block's first letter, which a counter doesn't. */
   const generatedPassesFirstLetter = (element: Element, pseudo: "::before" | "::after"): boolean => {
     const style = getComputedStyle(element, pseudo)
-    const kind = generatedKind(style)
+    const kind = generatedKind(element, style)
     if (kind === "none" || kind === "outOfFlow" || kind === "float") return true
     if (firstLetterBox(style.display) !== "inline") return false
     return onlySpaces(parseCssContent(element, style.content, pseudo, "literal", style) ?? "", () => style)
@@ -4179,7 +4193,7 @@ export function engine(
    */
   const generatedMakesNoBox = (element: Element, pseudo: "::before" | "::after"): boolean => {
     const style = getComputedStyle(element, pseudo)
-    const kind = generatedKind(style)
+    const kind = generatedKind(element, style)
     return kind === "none" || kind === "outOfFlow" || kind === "float"
   }
 
@@ -4286,7 +4300,7 @@ export function engine(
     if (isElement(node)) {
       element = node
       const generated = getComputedStyle(element, pseudo)
-      const kind = generatedKind(generated)
+      const kind = generatedKind(element, generated)
       if (kind === "none" || kind === "outOfFlow" || kind === "float") return undefined
       const box = firstLetterBox(generated.display)
       if (box !== "inline" && box !== "block") return undefined
