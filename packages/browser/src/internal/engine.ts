@@ -2511,6 +2511,35 @@ export function engine(
     return explicit === null || explicit === "none" || explicit === "presentation"
   }
 
+  /** The SVG elements that draw something other than text: containers, shapes, and images. */
+  const SVG_DRAWN = new Set([
+    "a",
+    "circle",
+    "ellipse",
+    "foreignObject",
+    "g",
+    "image",
+    "line",
+    "path",
+    "polygon",
+    "polyline",
+    "rect",
+    "svg",
+    "use"
+  ])
+
+  /**
+   * Whether an SVG element's `title` attribute counts in the name of an element around it, as in Chromium. It counts
+   * on an element that draws something other than text, and on any that has a role or takes focus. It doesn't on other
+   * SVG text, which includes a link without an `href` inside a `<text>`, or on an element that never renders, such as
+   * `<defs>`.
+   */
+  const svgTitleCounts = (element: Element, role: string | null): boolean => {
+    if ((role !== null && role !== "generic") || focusable(element)) return true
+    const name = dom.localName(element)
+    return SVG_DRAWN.has(name) && (name !== "a" || dom.closest(element, "text") === null)
+  }
+
   const SECTIONING_TAGS = new Set(["article", "aside", "main", "nav", "section"])
   const SECTIONING_ROLES = new Set(["article", "complementary", "main", "navigation", "region"])
   // An ancestor scopes a header or footer when its explicit role is a sectioning role, or when it is a sectioning
@@ -3532,9 +3561,9 @@ export function engine(
    * `undefined` for none (`parseCssContent`). A pseudo-element with content gives a string, empty where all of it is
    * a counter or an image. An SVG element gives none, a `<foreignObject>` apart (`drawsNoContent`). A
    * `display: none` or `visibility: hidden` pseudo-element contributes nothing, nor does one of an element with no
-   * box, as in a `display: none` subtree, which has none although `getComputedStyle` gives its
-   * `content`. A rendered `display: contents` element has no box of its own and keeps its generated text, as does
-   * what a `<select>` holds (`rendersPseudos`). One that isn't inline is separated by spaces.
+   * box, as in a `display: none` subtree, which has none although `getComputedStyle` gives its `content`. A rendered
+   * `display: contents` element has no box of its own and keeps its generated text, as does what a `<select>` holds
+   * (`rendersPseudos`). One that isn't inline is separated by spaces.
    */
   const cssContent = (
     element: Element,
@@ -3807,13 +3836,12 @@ export function engine(
 
   /**
    * How a walk back through rendered text treats a pseudo-element's box, by its own computed style, as `BoxKind`
-   * treats an element's: `none` when it generates no box (no `content`, `display: none`, or a host that draws none, as `drawsNoContent`
-   * says), `outOfFlow` when
-   * absolutely or fixed positioned, `float` when floated, `inline` for an inline box (`laysOutInline`, or
-   * `display: contents`, which makes no box for `position` or `float` to apply to), `inlineLevel` for another
-   * inline-level box, such as an `inline-block`, and `block` for a block-level one, which ends a walk back only where
-   * the nearest box around it, its host's or else an ancestor's, isn't an inline one. The host's name plays no part,
-   * so a button's `::before` is not a replaced element.
+   * treats an element's: `none` when it generates no box (no `content`, `display: none`, or a host that draws none,
+   * as `drawsNoContent` says), `outOfFlow` when absolutely or fixed positioned, `float` when floated, `inline` for an
+   * inline box (`laysOutInline`, or `display: contents`, which makes no box for `position` or `float` to apply to),
+   * `inlineLevel` for another inline-level box, such as an `inline-block`, and `block` for a block-level one, which
+   * ends a walk back only where the nearest box around it, its host's or else an ancestor's, isn't an inline one. The
+   * host's name plays no part, so a button's `::before` is not a replaced element.
    */
   type GeneratedKind = "none" | "outOfFlow" | "float" | "inline" | "inlineLevel" | "block"
   const generatedKind = (element: Element, style: CSSStyleDeclaration): GeneratedKind => {
@@ -4934,7 +4962,10 @@ export function engine(
         (context.embedded === "descendant" &&
           (role === null || NAME_FROM_CONTENT_DESCENDANT.has(role) || svgWithoutRole(element)))
       )))
-    const title = presentational ? "" : dom.getAttribute(element, "title") ?? ""
+    // Through a reference, and on the element being named, every title counts
+    const inside = context.embedded === "descendant" || context.embedded === "native"
+    const untitled = presentational || (inside && isSVGElement(element) && !svgTitleCounts(element, role))
+    const title = untitled ? "" : dom.getAttribute(element, "title") ?? ""
     if (fromContent) {
       const child: NameContext = context.embedded === "self" ? { ...context, embedded: "descendant" } : context
       const content = contentOf(element, child)
