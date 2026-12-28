@@ -3362,11 +3362,11 @@ document are not blocked; once tripped, it cancels that event and the remaining 
 element description (`localName`, `#id`, and up to two classes, suffixed `(in another document)`). The target guard's
 `Guarded` reply also reports whether it decided (`decided`), which it does at the first start of a press, `click`, or
 `auxclick` in the target, or at an event outside it, never at a release in the target alone, which can arrive where the
-press didn't; a click is sent only where both the press and the release landed, and a page whose own earlier listener
-hides it and the press starts gets the gesture again, and on Chromium a resolved `GuardDecided` binding verdict takes
-precedence over an inconclusive target removal reply, so a gesture whose first event the target already accepted (such
-as the first click of `dblclick` or a `tap` whose handler removes its iframe) is never retried even if a later event
-lands in another document. All three events count as a start because a press can reach a document without its
+press didn't; a click is sent only where both the press and the release landed. A page whose own earlier listener hides
+it and the press starts leaves the guard only the release, so a gesture whose press another document stops is sent
+again. On Chromium a resolved `GuardDecided` binding verdict takes precedence over an inconclusive target removal reply,
+so a gesture whose first event the target already accepted (such as the first click of `dblclick` or a `tap` whose
+handler removes its iframe) is never retried even if a later event lands in another document. All three events count as a start because a press can reach a document without its
 `pointerdown`: a page's earlier listener can stop it, and a press made while another button is held fires only
 `mousedown`. A stray guard reports whether the event it first stopped was a `pointerdown`. Where none did, and the
 target's guard gives no answer because its document is gone, the gesture began in the target and is delivered: Firefox
