@@ -3063,11 +3063,11 @@ export const reportedStrayVerdict = (saw: string): Option.Option<StrayVerdict> =
   saw === "!" ? Option.some({ _tag: "Landed" }) : blockedVerdict(saw)
 
 /**
- * What the report of the target's guard says it decided (`Adapter.guardReports`): `=`, then the element that stopped
- * the press, if one did; any text, as the removal's answer takes. `None` for another document's guard's report.
+ * The element that the target's guard reports stopped the gesture (`Adapter.guardReports`): what follows its report's
+ * `=`, any text, as the removal's answer takes. `None` for another document's guard's report.
  */
-export const reportedTargetVerdict = (saw: string): Option.Option<{ readonly blocked: string | null }> =>
-  saw.startsWith("=") ? Option.some({ blocked: saw.slice(1) || null }) : Option.none()
+export const reportedTargetStop = (saw: string): Option.Option<string> =>
+  saw.startsWith("=") ? Option.some(saw.slice(1)) : Option.none()
 
 /**
  * Removes the lightweight stray-document pointer guard `(scope, seq)` from `document` and returns what it saw, with

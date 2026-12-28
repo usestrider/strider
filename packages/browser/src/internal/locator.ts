@@ -2378,7 +2378,11 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           if (!guard) {
             return "done" as const
           }
-          const blocked = yield* io.disarmSent
+          const blocked = yield* io.disarmSent(
+            events.filter((event) =>
+              (event._tag === "Mouse" && event.type === "down") || (event._tag === "Touch" && event.type === "start")
+            ).length
+          )
           return Option.isSome(blocked)
             ? { retry: { _tag: "Intercepted", by: blocked.value } as Engine.NotReady }
             : "done" as const
@@ -2973,9 +2977,10 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
    * in parallel. Where the backend's answers are better asked for in turn ({@link takingTurns}), the removals are sent
    * one after another instead, the target's first, all of them registered at once: Firefox answers two removals sent
    * together back to back, and the second answer waits about 40 ms. A document can then end before its removal is sent,
-   * so what its guard reported as it saw it (`reported`) counts too. What the target's guard reported that it decided
-   * stands in for its removal's answer only where there is none: its document is gone, or a navigation of its frame
-   * ended the wait. Every non-navigating stray document's disarm
+   * so what its guard reported as it saw it (`reported`) counts too. The target's guard reports only a stop, which
+   * stands in for its removal's answer where there is none: its document is gone, or a navigation of its frame ended
+   * the wait. There, where the guards report, a gesture whose guards in other documents stopped fewer presses than the
+   * `presses` it sent landed the rest in the target: it isn't sent again. Every non-navigating stray document's disarm
    * settles before releasing `page.input` (and any still in flight on interruption are held via `page.inputGuard`),
    * while navigating ones finish detached in `model.scope`.
    * Verdict precedence: if a witness saw a press, return `None`, whatever any guard stopped; else if the target guard
@@ -2983,8 +2988,9 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
    * a `tap` whose handler removed its iframe), return `None`; else retry if any stray document reported a block
    * (without waiting on the target's disarm if `sourceFrame` has or starts a pending navigation). A stray block is
    * overruled in one more case: no stray guard's first event was a `pointerdown`, and the target's document is gone,
-   * so its guard answers nothing and reported nothing. The gesture began in the target then, as a tap whose `touchstart` removes its iframe, the
-   * rest of which the parent document gets from its `mousedown` on; return `None`. No decision and no
+   * so its guard answers nothing and reported no stop. The gesture
+   * began in the target then, as a tap whose `touchstart` removes its iframe, the rest of which the parent document
+   * gets from its `mousedown` on; return `None`. No decision and no
    * block returns `None`: the guards survive `document.open()`, and the events they still don't see, on the browser's
    * own media controls or behind a page's earlier listener, may have arrived.
    */
@@ -2993,6 +2999,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
     sourceFrame: Target.NavigableId,
     guard: string,
     id: Diagnostics.OperationId,
+    presses: number,
     decided: Deferred.Deferred<string | null> | undefined,
     takeArmed: () => {
       readonly doc: Target.DocumentId | undefined
@@ -3033,11 +3040,11 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         })
       )
       type TargetVerdict = { readonly blocked: string | null; readonly decided: boolean; readonly gone: boolean }
-      /** What the target's guard reported that it decided, which stands in for a removal that gave no answer. */
+      /** The stop the target's guard reported, which stands in for a removal that gave no answer. */
       const targetReported = (): TargetVerdict | undefined => {
         for (const saw of reported) {
-          const said = Runtime.reportedTargetVerdict(saw)
-          if (Option.isSome(said)) return { blocked: said.value.blocked, decided: true, gone: true }
+          const by = Runtime.reportedTargetStop(saw)
+          if (Option.isSome(by)) return { blocked: by.value, decided: true, gone: true }
         }
         return undefined
       }
@@ -3099,15 +3106,24 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       )
       let strayBlocked: string | undefined
       let strayPointerdown = false
+      // Presses the stray guards stopped, one for each in the removals' answers and one for each report: the larger
+      // of the two counts them, so a lost report can't make a gesture of one press look landed
+      let answeredStops = 0
+      let reportedStops = 0
       // A press a witness saw is one the target accepted: it isn't sent again, whatever stopped another
       let landed = false
       // A document that ended first answers no removal, so what it reported counts too
-      for (const result of [...strayResults, ...reported.map(Runtime.reportedStrayVerdict)]) {
+      const reportedResults = reported.map(Runtime.reportedStrayVerdict)
+      for (const [index, result] of [...strayResults, ...reportedResults].entries()) {
         if (Option.isNone(result)) continue
         if (result.value._tag === "Landed") landed = true
         else {
           strayBlocked ??= result.value.by
           strayPointerdown ||= result.value.pointerdown
+          if (result.value.pointerdown) {
+            if (index < strayResults.length) answeredStops++
+            else reportedStops++
+          }
         }
       }
       if (strayBlocked === undefined) {
@@ -3148,8 +3164,13 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       }
       if (targetFiber.pollUnsafe() === undefined) yield* Fiber.interrupt(targetFiber)
       if (landed) return Option.none()
-      // A navigation of the source frame ended the wait for the removal
-      target ??= targetReported()
+      // A removal that gave no answer, its document gone or a navigation having ended the wait: where the guards
+      // report, the target's says what it stopped, and a press no other document stopped landed there
+      if (this.owner.runtime.model.adapter.guardReports !== undefined && (target === undefined || target.gone)) {
+        const stopped = targetReported()
+        if (stopped !== undefined) return Option.fromNullishOr(stopped.blocked)
+        return Math.max(answeredStops, reportedStops) < presses ? Option.none() : Option.some(strayBlocked)
+      }
       if (target === undefined) return Option.some(strayBlocked)
       if (target.blocked !== null) return Option.some(target.blocked)
       if (target.decided) return Option.none()
@@ -3370,7 +3391,8 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
          * Removes the guard the round armed once the gesture is sent: what stopped the gesture, if anything did,
          * taking the guard's verdict event if it arrives before the removal's reply.
          */
-        readonly disarmSent: Effect.Effect<Option.Option<string>>
+        /** Takes how many presses the gesture sent. */
+        readonly disarmSent: (presses: number) => Effect.Effect<Option.Option<string>>
         /**
          * Says what the input `perform` sends from here may have done, the hint of the action's timeout while it may
          * have reached the page, and returns that timeout, for `perform`'s own waits at the deadline to fail with.
@@ -4143,26 +4165,28 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                         watchedDoc = undefined
                       }
                     ),
-                disarmSent: this.disarmSent(
-                  again.value.routed.document,
-                  sourceFrame,
-                  guardId,
-                  id,
-                  Option.isSome(verdict) ? verdict.value.decided : undefined,
-                  () => {
-                    const doc = armedDoc
-                    const others = armedOthers.splice(0)
-                    // In the direct single-document non-verdict path, keep armedDoc set until disarm completes so an
-                    // interrupt mid-disarm still cleans up via underPermit's ensuring finalizer.
-                    if (Option.isSome(verdict) || others.length > 0) armedDoc = undefined
-                    return { doc, others }
-                  },
-                  disarmStrayDetached,
-                  () => {
-                    armedDoc = undefined
-                  },
-                  reported
-                ),
+                disarmSent: (presses) =>
+                  this.disarmSent(
+                    again.value.routed.document,
+                    sourceFrame,
+                    guardId,
+                    id,
+                    presses,
+                    Option.isSome(verdict) ? verdict.value.decided : undefined,
+                    () => {
+                      const doc = armedDoc
+                      const others = armedOthers.splice(0)
+                      // In the direct single-document non-verdict path, keep armedDoc set until disarm completes so an
+                      // interrupt mid-disarm still cleans up via underPermit's ensuring finalizer.
+                      if (Option.isSome(verdict) || others.length > 0) armedDoc = undefined
+                      return { doc, others }
+                    },
+                    disarmStrayDetached,
+                    () => {
+                      armedDoc = undefined
+                    },
+                    reported
+                  ),
                 attempt,
                 unconfirmed: (said) => {
                   unconfirmed = said

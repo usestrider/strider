@@ -204,8 +204,8 @@ export type Action =
      */
     readonly verdict?: { readonly binding: string; readonly token: string } | undefined
     /**
-     * The token the guard names itself by when it reports what it decided on the channel `run` was given, for a
-     * caller whose document may end before the guard can be removed.
+     * The token the guard names itself by when it reports on the channel `run` was given that it stopped the gesture,
+     * for a caller whose document may end before the guard can be removed.
      */
     readonly reportAs?: string | undefined
     /** The id the armed guard takes, which only a `disarm` naming it removes. */
@@ -7486,14 +7486,15 @@ export function engine(
    * accepted gesture apart from one the guard never saw. The guard survives `document.open()`. One that saw nothing
    * doesn't fail the action: the browser's own media controls and a page's earlier listeners can hide the events. With
    * `verdict`, the guard also sends its verdict as it decides, through the function the adapter installed in this
-   * world, which reaches the host while a reply into the frame is held. `report` hears the verdict as it is decided
-   * too, and reaches the host though the document ends before the guard is removed.
+   * world, which reaches the host while a reply into the frame is held. `report` hears of a gesture the guard stops,
+   * as it stops it, and reaches the host though the document ends before the guard is removed. It hears nothing of one
+   * the guard accepts: a message sent just before the input's answer was observed to hold that answer back on Firefox.
    */
   const arm = (
     element: Element,
     id: string,
     verdict?: { readonly binding: string; readonly token: string },
-    report?: (blocked: string | null) => void
+    report?: (blocked: string) => void
   ) => {
     guard?.remove()
     guard = null
@@ -7513,10 +7514,12 @@ export function engine(
             // The reply that removes the guard still carries the verdict
           }
         }
-        try {
-          report?.(current.blocked)
-        } catch {
-          // As above
+        if (current.blocked !== null) {
+          try {
+            report?.(current.blocked)
+          } catch {
+            // As above
+          }
         }
       }
       if (current.blocked !== null) {
@@ -10873,16 +10876,16 @@ export function engine(
     })
   }
 
-  /** How the guard an action's round arms reports what it decided, for a call that was given a channel. */
-  const guardReporters = new WeakMap<Action, (blocked: string | null) => void>()
+  /** How the guard an action's round arms reports that it stopped the gesture, for a call that was given a channel. */
+  const guardReporters = new WeakMap<Action, (blocked: string) => void>()
 
   const run = async (text: string, channel?: (report: string) => void): Promise<string> => {
     const request = JSON.parse(text) as Request
     if (typeof channel === "function" && request.op === "act" && request.action._tag === "Point") {
       const token = request.action.reportAs
-      // `=` for a verdict, then the element that stopped the press, if one did
+      // `=`, which tells the target's guard's report from another's, then the element that stopped the press
       if (token !== undefined) {
-        guardReporters.set(request.action, (blocked) => channel(`${token} =${blocked ?? ""}`))
+        guardReporters.set(request.action, (blocked) => channel(`${token} =${blocked}`))
       }
     }
     clearTreeCaches()
