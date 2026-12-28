@@ -8,6 +8,7 @@ import { Browser, Deadline, type Dialog, Locator, type PageNavigation, Target, t
 import * as Clock from "effect/Clock"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
+import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as Option from "effect/Option"
 import * as TestClock from "effect/testing/TestClock"
@@ -784,6 +785,8 @@ describe.each([false, true])("multi-document pointer guard, answersInTurn: %s", 
           initiatedAs: "crossDocument",
           sameDocument: false
         })
+        // Where answers are asked for in turn, a removal under way as its frame starts navigating has 40 ms to answer
+        yield* TestClock.adjust("40 millis")
         // Because disarmSent stopped waiting on targetDoc1's held disarm, clickFiber released page.input and is now
         // waiting for targetFrame's navigation — so an unrelated main-frame click succeeds immediately.
         yield* page.locator("#main").click().pipe(Deadline.within("1 second"))
@@ -1238,6 +1241,10 @@ const heldGuardCalls = Effect.fnUntraced(function*(options: {
   readonly held: ReadonlyArray<string>
   /** Clicks an element of the page's own document that shows a frame, which is looked up until `found`. */
   readonly shows?: boolean
+  /** A document whose arm is left unanswered for good. */
+  readonly unarmed?: string
+  /** A document whose stray guard stopped the press; the target's then decided nothing. */
+  readonly stopped?: string
 }) {
   const frames = ["target", "first", "second"].map((name) => ({
     name,
@@ -1250,9 +1257,15 @@ const heldGuardCalls = Effect.fnUntraced(function*(options: {
     ["page", "target", "first", "second"].map((name) => [name, Deferred.makeUnsafe<void>()] as const)
   )
   const found = Deferred.makeUnsafe<void>()
+  /** The calls of the kind that had been sent as each input was dispatched. */
+  const inputs: Array<Array<string>> = []
   const h = yield* makeHarness({
     answersInTurn: options.answersInTurn,
     contentFrame: () => Effect.succeedSome(frames[0]!.frame),
+    onInput: () =>
+      Effect.sync(() => {
+        inputs.push([...sent])
+      }),
     onEngine: (_document, request) =>
       options.shows === true && request.op === "act"
         ? {
@@ -1290,9 +1303,21 @@ const heldGuardCalls = Effect.fnUntraced(function*(options: {
         : call.functionDeclaration === Runtime.strayPointerGuardDisarm ||
           (call.functionDeclaration === Engine.run && raw?._tag === "Value" && raw.value.type === "string" &&
             (JSON.parse(raw.value.value) as Engine.Request).op === "disarm")
+      if (call.functionDeclaration === Runtime.strayPointerGuardArm && nameOf(document) === options.unarmed) {
+        return Effect.never
+      }
       if (!isKind) return undefined
       const name = nameOf(document)
       sent.push(name)
+      if (name === options.stopped && inputs.length === 1) {
+        // A round trip, so that what happens as the call is sent comes before its answer
+        return Effect.sleep("1 millis").pipe(
+          Effect.as({
+            _tag: "Value" as const,
+            value: { type: "string" as const, value: "+div#cover (in another document)" }
+          })
+        )
+      }
       if (!options.held.includes(name)) return undefined
       return Deferred.await(replies.get(name)!).pipe(
         Effect.as(
@@ -1301,7 +1326,7 @@ const heldGuardCalls = Effect.fnUntraced(function*(options: {
               _tag: "Value" as const,
               value: {
                 type: "string" as const,
-                value: JSON.stringify({ _tag: "Guarded", blocked: null, decided: true })
+                value: JSON.stringify({ _tag: "Guarded", blocked: null, decided: options.stopped === undefined })
               }
             }
             : { _tag: "Value" as const, value: { type: "null" as const } }
@@ -1309,18 +1334,34 @@ const heldGuardCalls = Effect.fnUntraced(function*(options: {
       )
     }
   })
+  const open = Effect.gen(function*() {
+    const page = yield* Browser.newPage({ dialogs: "leaveOpen" })
+    for (const entry of frames) {
+      yield* h.commitFrame(page.id, entry.frame, entry.document, `https://example.com/${entry.name}`)
+    }
+    return page
+  })
   return {
     h,
     sent,
+    inputs,
+    /** Starts a navigation in the named document's frame. */
+    navigate: (name: string) =>
+      h.emit({
+        _tag: "NavigationStarted",
+        navigation: "next" as PageNavigation.Id,
+        navigable: frames.find((entry) => entry.name === name)!.frame,
+        url: "https://example.com/next" as Url.Url,
+        initiatedAs: "crossDocument",
+        sameDocument: false
+      }),
     release: (name: string) => Deferred.succeed(replies.get(name)!, undefined),
     found: Deferred.succeed(found, undefined),
     frameOf: (name: string) => frames.find((entry) => entry.name === name)!.frame,
+    open,
     /** Opens the page and starts the click. */
     click: Effect.gen(function*() {
-      const page = yield* Browser.newPage()
-      for (const entry of frames) {
-        yield* h.commitFrame(page.id, entry.frame, entry.document, `https://example.com/${entry.name}`)
-      }
+      const page = yield* open
       const target = options.shows === true
         ? page.locator("#target")
         : page.frame(page.locator("#target")).locator("#pay")
@@ -1423,6 +1464,123 @@ describe("guard calls on a backend whose answers are asked for in turn", () => {
         })).pipe(Effect.provide(calls.h.layer), Effect.provideService(BrowserClock.CurrentClock, calls.h.clock))
       }))
   }
+
+  it.effect("removes a navigating frame's guard at once while the target's removal is unanswered", () =>
+    Effect.gen(function*() {
+      const calls = yield* heldGuardCalls({ answersInTurn: true, kind: "disarm", held: ["target"] })
+      yield* Effect.scoped(Effect.gen(function*() {
+        const { clicking, page } = yield* calls.click
+        yield* settle
+        const next = yield* page.mouse.click({ x: 10, y: 10 }).pipe(Effect.forkScoped)
+        yield* calls.navigate("second")
+        yield* settle
+        assert.deepStrictEqual(calls.sent, ["target", "second"])
+        assert.lengthOf(calls.inputs, 1)
+        yield* calls.release("target")
+        yield* Fiber.join(clicking)
+        yield* Fiber.join(next)
+        assert.include(calls.inputs[1]!, "second")
+      })).pipe(Effect.provide(calls.h.layer), Effect.provideService(BrowserClock.CurrentClock, calls.h.clock))
+    }))
+
+  it.effect("removes a navigating drag destination's guard at once before trying again", () =>
+    Effect.gen(function*() {
+      const calls = yield* heldGuardCalls({
+        answersInTurn: true,
+        kind: "disarm",
+        held: ["page"],
+        unarmed: "second"
+      })
+      yield* Effect.scoped(Effect.gen(function*() {
+        const page = yield* calls.open
+        yield* page.locator("#source").dragTo(page.frame(page.locator("iframe")).locator("#drop")).pipe(
+          Effect.forkScoped
+        )
+        yield* settle
+        yield* calls.navigate("target")
+        yield* settle
+        assert.deepStrictEqual(calls.sent.slice(0, 2), ["page", "target"])
+        assert.lengthOf(calls.inputs, 0)
+        yield* calls.release("page")
+      })).pipe(Effect.provide(calls.h.layer), Effect.provideService(BrowserClock.CurrentClock, calls.h.clock))
+    }))
+
+  it.effect("removes a navigating frame's guard at once in the cleanup after an interruption", () =>
+    Effect.gen(function*() {
+      const calls = yield* heldGuardCalls({
+        answersInTurn: true,
+        kind: "disarm",
+        held: ["target"],
+        unarmed: "second"
+      })
+      yield* Effect.scoped(Effect.gen(function*() {
+        const { clicking, page } = yield* calls.click
+        yield* settle
+        yield* Fiber.interrupt(clicking)
+        const next = yield* page.mouse.click({ x: 10, y: 10 }).pipe(Effect.forkScoped)
+        yield* settle
+        assert.deepStrictEqual(calls.sent, ["target"])
+        yield* calls.navigate("first")
+        yield* settle
+        assert.deepStrictEqual(calls.sent, ["target", "first"])
+        yield* calls.release("target")
+        yield* TestClock.adjust("40 millis")
+        yield* Fiber.join(next)
+        assert.include(calls.inputs[0]!, "first")
+      })).pipe(Effect.provide(calls.h.layer), Effect.provideService(BrowserClock.CurrentClock, calls.h.clock))
+    }))
+
+  it.effect("keeps a stopped press's verdict when a dialog opens before its guard is asked", () =>
+    Effect.gen(function*() {
+      const calls = yield* heldGuardCalls({ answersInTurn: true, kind: "disarm", held: ["target"], stopped: "first" })
+      yield* Effect.scoped(Effect.gen(function*() {
+        const { clicking, page } = yield* calls.click
+        // Long enough for the removals sent with the target's to be answered, before the dialog opens
+        yield* TestClock.adjust("2 millis")
+        yield* calls.h.emit(
+          {
+            _tag: "ObligationOpened",
+            obligation: "prompt-obligation",
+            subject: {
+              _tag: "Prompt",
+              prompt: "prompt",
+              page: page.id,
+              kind: "alert",
+              message: "",
+              defaultValue: ""
+            }
+          } as unknown as Adapter.Fact
+        )
+        yield* settle
+        yield* calls.release("target")
+        yield* settle
+        // Sent again, or failed on the dialog: never done with the one press that was stopped
+        const exit = clicking.pollUnsafe()
+        assert.isFalse(
+          exit !== undefined && Exit.isSuccess(exit) && calls.h.inputDispatches === 1,
+          "a stopped press reported success"
+        )
+      })).pipe(Effect.provide(calls.h.layer), Effect.provideService(BrowserClock.CurrentClock, calls.h.clock))
+    }))
+
+  it.effect("waits 40 ms after its removal is sent for a navigating document that never answers", () =>
+    Effect.gen(function*() {
+      const calls = yield* heldGuardCalls({ answersInTurn: true, kind: "disarm", held: ["target", "first"] })
+      yield* Effect.scoped(Effect.gen(function*() {
+        const { clicking } = yield* calls.click
+        yield* TestClock.adjust("5 millis")
+        yield* calls.navigate("first")
+        yield* settle
+        assert.include(calls.sent, "first")
+        yield* calls.release("target")
+        // Sent 4 to 5 ms into the removals, so waited for until 44 to 45 ms
+        yield* TestClock.adjust("37 millis")
+        assert.isUndefined(clicking.pollUnsafe())
+        yield* TestClock.adjust("2 millis")
+        assert.isDefined(clicking.pollUnsafe())
+        yield* calls.release("first")
+      })).pipe(Effect.provide(calls.h.layer), Effect.provideService(BrowserClock.CurrentClock, calls.h.clock))
+    }))
 
   it.effect("removes every guard when the action is interrupted partway through the removals", () =>
     Effect.gen(function*() {
