@@ -529,17 +529,19 @@ paused to draw an `overlay.actions` annotation withholds the token. The engine r
 
 **Stable covers the iframes around the element.** A box read in the element's own document doesn't change when an
 iframe around it moves, so each iframe on the way is held to the same rule in the document that holds it. An action
-that maps a point through its iframes already reads each one before and after the element's checks: the first reading
-takes the box as a baseline and watches it for the same number of rendering updates, without holding up its answer,
-and the second collects the result, requiring the iframe to have held still throughout and to be there still. A watch
-counts rendering updates only, never a timer's samples, since a box can't change between updates: the second reading
-waits for it within its round's cap, and where too few have come the round isn't ready, as when the element's document
-renders none. A watch that is gone counts as movement. A round with the stability token compares with the boxes the
-first round saw. Where there is no earlier reading, as for a capture, the iframes are sampled beside the element, and
-before it where the round acts or arms a guard in the page. Rejected: sampling beside the element in every round,
-whose answer arrives on the same rendering update as the element's, a second small message that stock Firefox on Linux
-holds back for about 40 ms; sampling the iframes before the element, which adds their whole wait to every action in a
-frame; and comparing only the two readings, which can fall within one rendering update.
+watches it there: a reading before the element's checks takes its box as a baseline and samples it at the same number
+of rendering updates without holding up its answer, and a later reading collects the result. That later reading is
+the one that maps a point through the iframe, or one the round makes where it maps none, and a round that acts or arms
+a guard in the page collects before it is sent. A watch counts rendering updates only: two samples taken on a timer may
+have none between them and would call a moving iframe still. Too few updates in the round's cap isn't ready, saying
+the page rendered no frame only where the element's own check would. A watch that is gone counts as movement, and one
+that expires or is replaced cancels its frame callback. A round with the stability token compares with the boxes the
+first round saw, each kept with its iframe's identity, so another iframe in the same place starts over. A capture
+samples its iframes beside the element instead, on the element's own rule, and carries the samples between rounds,
+so it leaves nothing in the page. Rejected: sampling beside the element in an action's round, whose two answers arrive
+on the same rendering update, which stock Firefox on Linux holds back for about 40 ms, and whose timer is wrong for
+input; sampling the iframes before the element in every round, which adds their whole wait to every action in a frame;
+and comparing only the two readings, which can fall within one rendering update.
 
 **A value means the same on every backend.** Where backends measure differently, Strider measures once itself. HAR
 timings are an example. Chromium, Firefox, and WebKit each time a response on their own base, so `wait` and `receive`

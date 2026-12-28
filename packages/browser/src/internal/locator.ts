@@ -2097,6 +2097,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       if (translated._tag === "Navigating") return translated
       // The frame the point is in, which decides where the gesture's input is sent
       const frame = answer.routed.hops.at(-1)!.frame
+      if (translated._tag === "Unsettled") return { _tag: "NotReady", reasons: [] } as const
       return translated._tag === "Point"
         ? { _tag: "Point", point: { ...translated.point, frame }, local: response.point } as const
         : { _tag: "NotReady", reasons: [translated.reason] } as const
@@ -3093,6 +3094,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       readonly notInert: boolean
       readonly inViewport: boolean
       readonly receivesPointer: boolean
+      readonly rendered?: boolean
     },
     id: Diagnostics.OperationId,
     /** Each iframe's box as the round's samples saw it hold still, by hop: one that left it isn't ready. */
@@ -3108,6 +3110,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       readonly seen?: ReadonlyArray<Runtime.FrameBox>
     }
     | { readonly _tag: "NotReady"; readonly reason: Engine.NotReady }
+    | { readonly _tag: "Unsettled" }
     | { readonly _tag: "Navigating"; readonly frame: Target.NavigableId },
     Runtime.SendFailure
   > {
@@ -3128,6 +3131,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         if (Runtime.pendingNavigation(page.state.getUnsafe(), page.id, targetFrame) !== undefined) {
           return { _tag: "Navigating", frame: targetFrame } as const
         }
+        const cap = Runtime.roundCap((yield* Operation.record).left())
         const answer = yield* Effect.raceFirst(
           Effect.map(
             Runtime.readFrame(
@@ -3139,7 +3143,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                 steps: hop.steps,
                 scroll: missed === undefined && checks.inViewport,
                 visible: checks.visible,
-                cap: Runtime.roundCap((yield* Operation.record).left()),
+                cap,
                 point: missed === undefined && checks.receivesPointer ? at : null,
                 identity: hop.identity,
                 ...(seen === undefined ? {} : { seen: seen[index]! }),
@@ -3171,11 +3175,15 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         const reason = frame.inert ?? (frame.scrolled
           ? { _tag: "OutsideViewport" } as const
           : frame.unrendered === true
-          ? { _tag: "NoRenderingOpportunity" } as const
+          ? Runtime.rendersNone(checks.rendered === true, frame.blank, cap)
+            ? { _tag: "NoRenderingOpportunity" } as const
+            : undefined
           : frame.moved === undefined
           ? frame.covered
           : { _tag: "NotStable", frame: frame.moved } as const)
         const { matrix } = frame
+        // Too few rendering updates, with nothing to say about it
+        if (reason === undefined) return { _tag: "Unsettled" } as const
         if (reason !== null || matrix === null) {
           const why = reason ?? unmappable ?? { _tag: "NotStable" } as const
           if (!checks.notInert) return { _tag: "NotReady", reason: why } as const
@@ -3184,7 +3192,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         }
         at = Matrix.project(matrix, at)
         planes[index] = matrix
-        if (frame.box !== undefined) boxes[index] = frame.box
+        if (frame.box !== undefined) boxes[index] = { ...frame.box, identity: hop.identity }
       }
       if (missed !== undefined) return { _tag: "NotReady", reason: inert ?? missed } as const
       const path: Array<Adapter.InputFrame["path"][number]> = []
@@ -3500,7 +3508,13 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
               return response.checked ? notReady(response.reason) : Option.none<Ready>()
             case "Ready": {
               if (answer.routed.hops.length === 0 || response.point === null) {
-                return Option.some<Ready>({ response, routed: answer.routed, path: [], local: response.point })
+                return Option.some<Ready>({
+                  response,
+                  routed: answer.routed,
+                  seen: answer.seen,
+                  path: [],
+                  local: response.point
+                })
               }
               const points = checks.receivesPointer && action._tag === "Point" && action.position === null &&
                   response.candidates !== undefined && response.candidates.length > 0
@@ -3518,6 +3532,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                   navigatingFrame = translated.frame
                   return Option.none<Ready>()
                 }
+                if (translated._tag === "Unsettled") return Option.none<Ready>()
                 if (translated._tag === "NotReady") {
                   const { reason } = translated
                   // A parent's miss, covered or out of view with the inViewport check off, leaves the next candidate

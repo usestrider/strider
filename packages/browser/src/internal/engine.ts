@@ -651,7 +651,7 @@ export type Request =
     /**
      * The token of an earlier reading's watch: the answer waits for it, `cap` at most, and says the iframe moved unless
      * it held still throughout and still does. A watch that is gone says nothing, so it counts as moved, and one that
-     * has seen too few rendering updates answers `unrendered`.
+     * has seen too few rendering updates answers `unrendered`, and `blank` too when it has seen none.
      */
     readonly collect?: string
     /** Milliseconds available for native clipping observation; 1000 when omitted, as for reads that never scroll. */
@@ -1011,6 +1011,8 @@ export const Response = Schema.Union([
     moved: Schema.optionalKey(Schema.String),
     /** Given `collect`, whether too few rendering updates have come to say the iframe held still. */
     unrendered: Schema.optionalKey(Schema.Boolean),
+    /** Given `collect`, whether no rendering update at all has come. */
+    blank: Schema.optionalKey(Schema.Boolean),
     /** Given `collect`, the iframe's box, for a later reading's `seen`. */
     box: Schema.optionalKey(
       Schema.Struct({ x: Schema.Number, y: Schema.Number, width: Schema.Number, height: Schema.Number })
@@ -10198,8 +10200,11 @@ export function engine(
     readonly iframe: Element
     readonly box: Box
     moved: boolean
-    /** The rendering updates it has yet to sample. */
+    /** The rendering updates it was to sample, and those it has yet to. */
+    readonly frames: number
     left: number
+    /** The frame callback it waits on. */
+    pending: number
     /** Settles once it has moved or has none left, which it never does in a document that renders none. */
     readonly done: Promise<void>
   }
@@ -10209,9 +10214,15 @@ export function engine(
   /** How long a watch is kept for a later reading to collect. */
   const frameWatchLifetime = 10_000
 
+  const dropWatch = (token: string) => {
+    const watch = frameWatches.get(token)
+    if (watch !== undefined) cancelFrame(watch.pending)
+    frameWatches.delete(token)
+  }
+
   /**
    * Samples an iframe's box at each of `frames` rendering updates after a reading of it. Never on a timer: a box
-   * can't change between updates, so two samples with none between would call a moving iframe still.
+   * timer samples may have no rendering update between them, and would call a moving iframe still.
    */
   const watchFrame = (token: string, iframe: Element, box: Box, frames: number) => {
     let settle!: () => void
@@ -10219,7 +10230,9 @@ export function engine(
       iframe,
       box,
       moved: false,
+      frames,
       left: frames,
+      pending: 0,
       done: new Promise<void>((resolve) => settle = resolve)
     }
     const sample = () => {
@@ -10228,12 +10241,13 @@ export function engine(
       watch.left--
       watch.moved = !sameRect(box, dom.getBoundingClientRect(iframe))
       if (watch.moved || watch.left <= 0) settle()
-      else onFrame(sample)
+      else watch.pending = onFrame(sample)
     }
+    dropWatch(token)
     frameWatches.set(token, watch)
-    onFrame(sample)
+    watch.pending = onFrame(sample)
     setTimer(() => {
-      if (frameWatches.get(token) === watch) frameWatches.delete(token)
+      if (frameWatches.get(token) === watch) dropWatch(token)
     }, frameWatchLifetime)
   }
 
@@ -10306,6 +10320,7 @@ export function engine(
       ...(inertness === null ? {} : { inert: inertness }),
       ...(unmoved ? {} : { moved: describe(iframe) }),
       ...(unrendered ? { unrendered } : {}),
+      ...(unrendered && watched.left === watched.frames ? { blank: true } : {}),
       ...(request.collect === undefined
         ? {}
         : { box: { x: rect.x, y: rect.y, width: rect.width, height: rect.height } }),

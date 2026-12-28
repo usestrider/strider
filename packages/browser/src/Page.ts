@@ -224,9 +224,9 @@ export const FrameTree: Schema.Codec<FrameTree, FrameTreeEncoded> = Schema.Struc
  *
  * Visible means its own box has a positive width and height and it isn't `visibility: hidden`; an element with no
  * width or height isn't visible, so a capture of it waits for it, and so does a `display: contents` element, which has
- * no box of its own even when its content shows, until the capture times out. Stable means its box stayed the same across
- * `frames` animation frames, and so did the box of each iframe around it. The capture checks at each animation frame until both pass, within its deadline, and
- * captures the box the passing check measured. It never scrolls. A frame that renders nothing, as an iframe out of
+ * no box of its own even when its content shows, until the capture times out. Stable means its box, and that of each
+ * iframe around it, stayed the same across `frames` animation frames. The capture checks at each animation frame until
+ * both pass, within its deadline, and captures the box the passing check measured. It never scrolls. A frame that renders nothing, as an iframe out of
  * view does on Chromium and Firefox, still runs its timers: once 100 ms pass without a frame, the capture compares
  * the box every 100 ms on a timer instead, and a box that keeps changing times out. A locator that matches nothing waits too, since
  * nothing is visible yet; one that matches several fails at once with `StrictViolation`. Turning both off measures
@@ -266,8 +266,8 @@ export interface ScreenshotChecks {
    */
   readonly visible?: boolean | undefined
   /**
-   * Wait for the element's box to hold still across animation frames: `true` for 2 frames, or `{ frames }`, a
-   * positive integer.
+   * Wait for the element's box, and that of each iframe around it, to hold still across animation frames: `true` for
+   * 2 frames, or `{ frames }`, a positive integer.
    *
    * @default true
    */
@@ -347,8 +347,8 @@ export type ScreenshotOptions = ScreenshotFormat & {
    * `{ element }`, the one element a locator matches: the smallest rectangle of whole CSS pixels that holds its box
    * to within a thousandth of a pixel, at least one pixel on each side, so an element with fractional edges keeps its
    * last row and column. A clip or an element is captured beyond the viewport if needed,
-   * unless `beyondViewport` is `false`, never by scrolling. The element is measured once it is visible and its box
-   * stable, as `checks` says. A clip without a positive width and height fails the capture with `InvalidInput`, and
+   * unless `beyondViewport` is `false`, never by scrolling. The element is measured once it is visible and its box,
+   * and that of each iframe around it, stable, as `checks` says. A clip without a positive width and height fails the capture with `InvalidInput`, and
    * so does an element's box with `checks` that don't wait for it to be visible. Firefox can't capture an image wider or taller than 65535 pixels: a
    * larger area fails the capture with `InvalidInput` naming `area`, with Firefox's message. Chromium fails a clip
    * that needs expansion with `InvalidInput` naming `area` if the clip is wholly outside the capture area or the
@@ -406,7 +406,7 @@ export type ScreenshotOptions = ScreenshotFormat & {
   readonly beyondViewport?: boolean | undefined
   /**
    * What an element capture waits for before it measures the element, within the capture's deadline: that it is
-   * visible and its box stable. Only an `{ element }` area has them: on any other area they fail the capture with
+   * visible and that its box, and that of each iframe around it, is stable. Only an `{ element }` area has them: on any other area they fail the capture with
    * `InvalidInput` naming `checks`.
    *
    * @default { visible: true, stable: true }

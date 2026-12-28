@@ -1377,8 +1377,14 @@ export interface Answer {
   readonly frameMoved?: true
 }
 
-/** An iframe's box in the viewport of the document it is in. */
-export type FrameBox = { readonly x: number; readonly y: number; readonly width: number; readonly height: number }
+/** An iframe's box in the viewport of the document it is in, and which iframe it is (`Hop.identity`). */
+export type FrameBox = {
+  readonly identity: string
+  readonly x: number
+  readonly y: number
+  readonly width: number
+  readonly height: number
+}
 
 type FrameSamples = ReadonlyArray<Engine.MeasureSamples | undefined>
 
@@ -1587,8 +1593,19 @@ const prepareRound = Effect.fnUntraced(function*(
         : { x: frameOrigin.x + matrix[2], y: frameOrigin.y + matrix[5] }
     }
   }
-  // Read, and watched, only where the point is mapped through the iframes: any other round samples them itself
-  return { _tag: "Prepared", clip, frameOrigin, watch: read ? token : undefined } as const
+  // A round that reads no iframe for its point has them read for the watch alone, scrolling nothing
+  if (!read && token !== undefined && route._tag === "Entered" && request.op === "act") {
+    const targetFrame = routed.hops.at(-1)?.frame ?? page.id
+    const watched = yield* Effect.raceFirst(
+      readFrames(runtime, page, routed.hops, id, () => ({ watch: { token, frames: request.checks.stable } }), false),
+      Effect.as(navigationPending(page, targetFrame), { _tag: "Navigating" as const })
+    )
+    if (watched instanceof Again) return watched
+    if (watched._tag === "Navigating") {
+      return waitForNavigation ? new Again() : { _tag: "Navigating", frame: targetFrame } as const
+    }
+  }
+  return { _tag: "Prepared", clip, frameOrigin, watch: token } as const
 })
 
 /**
@@ -1853,14 +1870,106 @@ const expectationRouteStillCurrent = Effect.fnUntraced(function*(
 
 type ActRequest = Extract<Engine.Request, { op: "act" }>
 
+type NotReadyResponse = Extract<Engine.Response, { _tag: "NotReady" }>
+
 type Sampled =
   | { readonly _tag: "Still"; readonly seen: ReadonlyArray<FrameBox> }
   | {
     readonly _tag: "Moving"
-    readonly response: Extract<Engine.Response, { _tag: "NotReady" }>
+    readonly response: NotReadyResponse
     readonly samples: FrameSamples
   }
   | Again
+
+type Checked =
+  | { readonly _tag: "Still"; readonly seen: ReadonlyArray<FrameBox> }
+  | { readonly _tag: "Moving"; readonly response: NotReadyResponse }
+  | Again
+
+/** A round's answer while an iframe isn't known to hold still; without a reason, it adds nothing to what was seen. */
+const frameNotReady = (reason: Engine.NotReady | undefined): NotReadyResponse => ({
+  _tag: "NotReady",
+  reason: reason ?? { _tag: "NotStable" },
+  history: reason === undefined ? [] : [reason],
+  scrolled: false,
+  checked: reason !== undefined
+})
+
+/**
+ * Reads each iframe on the way once, one after another: Firefox holds back answers that leave a page together.
+ * Still when each is the iframe the route found and none says it moved or has yet to render.
+ */
+const readFrames = Effect.fnUntraced(function*(
+  runtime: Runtime,
+  page: Model.PageEntry,
+  hops: ReadonlyArray<Hop>,
+  id: Diagnostics.OperationId,
+  part: (index: number) => Partial<Extract<Engine.Request, { op: "frame" }>>,
+  rendered: boolean
+): Effect.fn.Return<Checked, SendFailure> {
+  const seen: Array<FrameBox> = []
+  for (const [index, hop] of hops.entries()) {
+    let gone: ReportedGone | undefined
+    const request = part(index)
+    const answer = yield* sendToDocument(
+      runtime,
+      page,
+      hop.document,
+      {
+        op: "frame",
+        steps: hop.steps,
+        scroll: false,
+        point: null,
+        identity: hop.identity,
+        ...shownAt(hops, index),
+        ...request
+      },
+      id,
+      true,
+      (reported) => gone = reported
+    )
+    if (Option.isNone(answer) || answer.value._tag !== "Frame" || answer.value.held !== true) return new Again(gone)
+    const { blank, box, moved, unrendered } = answer.value
+    if (moved !== undefined) {
+      return { _tag: "Moving", response: frameNotReady({ _tag: "NotStable", frame: moved }) }
+    }
+    if (unrendered === true) {
+      const hinted = rendersNone(rendered, blank, request.cap ?? 0)
+      return {
+        _tag: "Moving",
+        response: frameNotReady(hinted ? { _tag: "NoRenderingOpportunity" } : undefined)
+      }
+    }
+    if (box !== undefined) seen.push({ ...box, identity: hop.identity })
+  }
+  return { _tag: "Still", seen }
+})
+
+/** Whether an iframe's watch says the page rendered no frame, by the rule an element's own check follows. */
+export const rendersNone = (rendered: boolean, blank: boolean | undefined, cap: number): boolean =>
+  rendered && blank === true && cap >= 100
+
+/** Watches each iframe on the way, then waits for the watches. */
+const watchThrough = Effect.fnUntraced(function*(
+  runtime: Runtime,
+  page: Model.PageEntry,
+  request: ActRequest,
+  hops: ReadonlyArray<Hop>,
+  id: Diagnostics.OperationId
+): Effect.fn.Return<Checked, SendFailure> {
+  const token = crypto.randomUUID()
+  const frames = request.checks.stable
+  const started = yield* readFrames(runtime, page, hops, id, () => ({ watch: { token, frames } }), false)
+  if (started._tag !== "Still") return started
+  return yield* readFrames(
+    runtime,
+    page,
+    hops,
+    id,
+    () => ({ collect: token, cap: request.cap }),
+    request.checks.rendered
+  )
+})
 
 /**
  * Waits for each iframe on the way to hold still as the element is waited for, in the document that holds it, all at
@@ -1913,7 +2022,7 @@ const sampleFrames = Effect.fnUntraced(function*(
   let moving: Extract<Engine.Response, { _tag: "NotReady" }> | undefined
   for (const [index, { answer, gone }] of answers.entries()) {
     if (answer?._tag === "Ready" && answer.box !== undefined) {
-      seen.push(answer.box.rect)
+      seen.push({ ...answer.box.rect, identity: hops[index]!.identity })
       samples.push(prior?.[index])
     } else if (answer?._tag === "NotReady") {
       moving ??= answer
@@ -1926,111 +2035,155 @@ const sampleFrames = Effect.fnUntraced(function*(
   return moving === undefined ? { _tag: "Still", seen } : { _tag: "Moving", response: moving, samples }
 })
 
-/** Whether every iframe on the way is still where `seen` has it, read once. */
-const framesUnmoved = Effect.fnUntraced(function*(
-  runtime: Runtime,
-  page: Model.PageEntry,
-  hops: ReadonlyArray<Hop>,
-  seen: ReadonlyArray<FrameBox>,
-  id: Diagnostics.OperationId
-) {
-  const answers = yield* Effect.forEach(hops, (hop, index) =>
-    sendToDocument(runtime, page, hop.document, {
-      op: "frame",
-      steps: hop.steps,
-      scroll: false,
-      point: null,
-      identity: hop.identity,
-      seen: seen[index]!,
-      ...shownAt(hops, index)
-    }, id), { concurrency: "unbounded" })
-  return answers.every((answer) =>
-    Option.isSome(answer) && answer.value._tag === "Frame" && answer.value.held === true &&
-    answer.value.moved === undefined
-  )
-})
+/** Whether a round acts in the page or arms a guard there, so the iframes are checked before it is sent. */
+const actsInPage = (request: ActRequest): boolean =>
+  request.apply &&
+  (Engine.appliesInRound(request.action) || (request.action._tag === "Point" && request.action.guard))
 
-/** The iframes' part of one round: `undefined` for a round with no iframe to wait for. */
-const framesToSample = (
+/** The iframes an action's round has to see hold still; none for a capture's, which samples them. */
+const framesToCheck = (
   request: Engine.Request | Engine.CooperativeRequest,
   routed: Routed,
   held: FrameEvidence | undefined
 ) => {
-  if (request.op !== "act" || !(request.checks.stable > 0) || routed.hops.length === 0) return undefined
-  // A round with the first round's stability token is compared with what that round saw, sampling nothing again
+  if (
+    request.op !== "act" || !(request.checks.stable > 0) || routed.hops.length === 0 ||
+    request.action._tag === "Measure"
+  ) return undefined
+  // A round with the first round's stability token is compared with what that round saw, if the iframes are the same
   const seen = request.stability !== undefined && request.stability !== "capture" &&
-      held?.seen?.length === routed.hops.length
+      held?.seen?.length === routed.hops.length &&
+      held.seen.every((box, index) => box.identity === routed.hops[index]!.identity)
     ? held.seen
     : undefined
   return { request: request as ActRequest, seen }
 }
 
 /**
- * The token a round's first readings of its iframes watch them under, when those readings can carry the stability
- * check: the reading that maps the point after the element's checks collects it, so no call of its own is made. None
- * for a capture, a round that acts in the page or arms a guard there, or one compared with what an earlier round saw.
+ * The token a round's readings before its element checks watch the iframes under, for the reading that maps the point,
+ * or else the round itself, to collect. None for a round compared with an earlier one's boxes, or one that acts.
  */
 const watchToken = (
   request: Engine.Request | Engine.CooperativeRequest,
   routed: Routed,
   held: FrameEvidence | undefined
 ): string | undefined => {
-  const frames = framesToSample(request, routed, held)
-  if (frames === undefined || frames.seen !== undefined) return undefined
-  const { action, apply } = frames.request
-  if (action._tag === "Measure") return undefined
-  if (apply && (Engine.appliesInRound(action) || (action._tag === "Point" && action.guard))) return undefined
-  return crypto.randomUUID()
+  const frames = framesToCheck(request, routed, held)
+  return frames === undefined || frames.seen !== undefined || actsInPage(frames.request)
+    ? undefined
+    : crypto.randomUUID()
 }
 
 /**
- * Runs a round's element checks with its iframes' samples. A round that acts in the page (`applying`) or arms a
- * guard there (`before`) has the iframes' evidence before it is sent. Any other samples them beside it, so an iframe
- * that isn't moving costs a call and no wait.
+ * An action's round with the check of its iframes: by an earlier round's boxes, by the watch its first readings
+ * started (`watchToken`), or, for a round that acts or arms a guard with neither, by a watch collected before it is
+ * sent.
  */
-const withFrames = <A extends Answer | { readonly _tag: "Restart" } | Navigating | Again, E, R>(
+const withFrames = <A extends Answer | { readonly _tag: "Restart" } | Navigating | Again, E, R, E2, R2>(
   runtime: Runtime,
   page: Model.PageEntry,
-  frames: NonNullable<ReturnType<typeof framesToSample>>,
+  frames: NonNullable<ReturnType<typeof framesToCheck>>,
+  routed: Routed,
+  id: Diagnostics.OperationId,
+  /** The watch the round's first readings started, if it wants one. */
+  watch: { readonly token: string | undefined; readonly started: () => string | undefined },
+  /** Ends the wait for the iframes before the round is sent, as a navigation does. */
+  unsent: <X>(effect: Effect.Effect<X, SendFailure>) => Effect.Effect<X | Navigating | Again, SendFailure | E2, R2>,
+  round: Effect.Effect<A, E, R>
+): Effect.Effect<A | Answer | Navigating | Again, E | E2 | SendFailure, R | R2> =>
+  Effect.gen(function*(): Effect.fn.Return<A | Answer | Navigating | Again, E | E2 | SendFailure, R | R2> {
+    const { request, seen } = frames
+    const { hops } = routed
+    const applying = request.apply && Engine.appliesInRound(request.action)
+    const compare = () =>
+      readFrames(runtime, page, hops, id, (index) => ({ seen: seen![index]! }), request.checks.rendered)
+    const collectAfter = watch.token !== undefined
+    // Whether the round itself must still ask, after the element's checks, about iframes that no point is mapped through
+    const pointless = (answer: A): answer is A & Answer =>
+      "response" in answer && answer.response._tag === "Ready" && answer.response.point === null
+    if (collectAfter) {
+      const answer = yield* round
+      if (!("response" in answer) || answer.response._tag !== "Ready") return answer
+      const started = watch.started()
+      // A round whose iframes weren't watched is never ready
+      if (started === undefined) return { response: frameNotReady(undefined), routed, frameMoved: true }
+      if (!pointless(answer)) return { ...answer, watch: started }
+      const checked = yield* readFrames(
+        runtime,
+        page,
+        hops,
+        id,
+        () => ({ collect: started, cap: request.cap }),
+        request.checks.rendered
+      )
+      if (checked instanceof Again) return checked
+      return checked._tag === "Still"
+        ? { ...answer, seen: checked.seen }
+        : { response: checked.response, routed, frameMoved: true }
+    }
+    if (seen !== undefined && !applying) {
+      // The reading that maps a point compares; a round without one compares here
+      const answer = yield* round
+      if (!("response" in answer)) return answer
+      if (!pointless(answer)) return { ...answer, seen }
+      const checked = yield* compare()
+      if (checked instanceof Again) return checked
+      return checked._tag === "Still"
+        ? { ...answer, seen }
+        : { response: checked.response, routed, frameMoved: true }
+    }
+    // Only a round that acts has nothing after it to compare the first round's boxes with
+    const before = Effect.gen(function*() {
+      if (seen !== undefined) {
+        const unmoved = yield* compare()
+        if (unmoved instanceof Again) return unmoved
+        if (unmoved._tag === "Still") return { _tag: "Still", seen } as const
+      }
+      return yield* watchThrough(runtime, page, request, hops, id)
+    })
+    const checked = yield* unsent(before)
+    if (checked instanceof Again) return checked
+    if (checked._tag === "Navigating") return checked
+    if (checked._tag === "Moving") return { response: checked.response, routed, frameMoved: true }
+    const answer = yield* round
+    return "response" in answer ? { ...answer, seen: checked.seen } : answer
+  })
+
+/**
+ * Runs a capture's round beside its iframes' samples, which it carries to the next round, so the page keeps none.
+ */
+const withSamples = <A extends Answer | { readonly _tag: "Restart" } | Navigating | Again, E, R>(
+  runtime: Runtime,
+  page: Model.PageEntry,
+  request: ActRequest,
   routed: Routed,
   id: Diagnostics.OperationId,
   held: FrameEvidence | undefined,
-  order: { readonly applying: boolean; readonly before: boolean },
   round: Effect.Effect<A, E, R>
-): Effect.Effect<A | Answer | Again, E | SendFailure, R> => {
-  const { request, seen } = frames
-  const sample = sampleFrames(runtime, page, request, routed.hops, id, held?.samples)
-  const attach = (answer: A, sampled: Sampled): A | Answer | Again => {
+): Effect.Effect<A | Answer | Again, E | SendFailure, R> =>
+  Effect.scoped(Effect.gen(function*() {
+    const sampling = yield* Effect.forkScoped(
+      sampleFrames(runtime, page, request, routed.hops, id, held?.samples)
+    )
+    const answer = yield* round
+    // A round that answers neither way says nothing to carry the samples on with
+    if (!("response" in answer) || (answer.response._tag !== "Ready" && answer.response._tag !== "NotReady")) {
+      return answer
+    }
+    const sampled = yield* Fiber.join(sampling)
     if (sampled instanceof Again) return sampled
-    if (!("response" in answer)) return answer
     if (sampled._tag === "Still") return { ...answer, seen: sampled.seen }
     return answer.response._tag === "Ready"
-      ? { response: sampled.response, routed, frameSamples: sampled.samples, frameMoved: true }
+      ? { response: sampled.response, routed, frameSamples: sampled.samples, frameMoved: true as const }
       : { ...answer, frameSamples: sampled.samples }
-  }
-  if (order.before) {
-    return Effect.gen(function*(): Effect.fn.Return<A | Answer | Again, E | SendFailure, R> {
-      // Only a round that acts has nothing after it to compare the first round's evidence with
-      const unmoved = seen !== undefined &&
-        (!order.applying || (yield* framesUnmoved(runtime, page, routed.hops, seen, id)))
-      const sampled: Sampled = unmoved ? { _tag: "Still", seen } : yield* sample
-      if (sampled instanceof Again) return sampled
-      if (sampled._tag === "Moving") return { response: sampled.response, routed, frameMoved: true }
-      return attach(yield* round, sampled)
-    })
-  }
-  if (seen !== undefined) return Effect.map(round, (answer) => attach(answer, { _tag: "Still", seen }))
-  return Effect.scoped(Effect.gen(function*() {
-    const sampling = yield* Effect.forkScoped(sample)
-    const answer = yield* round
-    // An element that isn't ready leaves the round at once, unless a capture carries the samples on
-    if (
-      !("response" in answer) ||
-      !(answer.response._tag === "Ready" || (answer.response._tag === "NotReady" && request.action._tag === "Measure"))
-    ) return answer
-    return attach(answer, yield* Fiber.join(sampling))
   }))
-}
+
+/** Whether a capture's round has iframes to sample. */
+const samplesFrames = (
+  request: Engine.Request | Engine.CooperativeRequest,
+  routed: Routed
+): request is ActRequest =>
+  request.op === "act" && request.action._tag === "Measure" && request.checks.stable > 0 && routed.hops.length > 0
 
 const sendRoutedImpl = (
   runtime: Runtime,
@@ -2297,35 +2450,30 @@ const sendRoutedImpl = (
           })
         )
         // A blocked frame's round only says why it is blocked
-        const frames = blockingIndex === undefined ? framesToSample(request, routed, held) : undefined
-        if (prepared.watch !== undefined) {
-          return yield* Effect.map(
-            answered,
-            (answer) => "response" in answer ? { ...answer, watch: prepared.watch } : answer
-          )
+        if (blockingIndex !== undefined) return yield* answered
+        if (samplesFrames(request, routed)) {
+          return yield* withSamples(runtime, page, request, routed, id, held, answered)
         }
+        const frames = framesToCheck(request, routed, held)
         if (frames === undefined) return yield* answered
-        const before = applying || guardedPoint !== undefined
-        const sampled = withFrames(
+        return yield* withFrames(
           runtime,
           page,
           frames,
           routed,
           id,
-          held,
-          { applying, before },
+          { token: watch, started: () => prepared.watch },
+          // Before the round is sent, a navigation in the target frame must still end the wait
+          (effect) =>
+            applying ? effect : Effect.raceFirst(
+              effect,
+              Effect.as(
+                navigationPending(page, targetFrame),
+                waitForNavigation ? new Again() : { _tag: "Navigating" as const, frame: targetFrame }
+              )
+            ),
           answered
         )
-        // Before the round is sent, a navigation in the target frame must still end the wait
-        return yield* before && !applying
-          ? Effect.raceFirst(
-            sampled,
-            Effect.as(
-              navigationPending(page, targetFrame),
-              waitForNavigation ? new Again() : { _tag: "Navigating" as const, frame: targetFrame }
-            )
-          )
-          : sampled
       }),
       waitForNavigation,
       request.op === "act" && request.checks.notInert
@@ -2559,6 +2707,7 @@ export const sendCooperative = <E, R>(
           routed: destination
         })
         let navigated = false
+        let rewatched: ReadonlyArray<FrameBox> | undefined
         const navigationResult = (): Again | Navigating =>
           waitForNavigation
             ? new Again()
@@ -2713,21 +2862,20 @@ export const sendCooperative = <E, R>(
               if (prepared._tag === "Again") return prepared
               if (prepared._tag === "Answer") return prepared.answer
               // A handler may have set an iframe moving, so a round that acts waits for them again before it does
-              const frames = applying || guardedPoint !== undefined
-                ? framesToSample(request, again.value.route.routed, undefined)
-                : undefined
-              if (frames !== undefined) {
-                const sampled = yield* raceNavigation(
-                  sampleFrames(runtime, page, frames.request, again.value.route.routed.hops, id, undefined)
+              const frames = framesToCheck(request, again.value.route.routed, undefined)
+              if (frames !== undefined && actsInPage(frames.request)) {
+                const checked = yield* raceNavigation(
+                  watchThrough(runtime, page, frames.request, again.value.route.routed.hops, id)
                 )
-                if (sampled._tag === "Navigating") {
+                if (checked._tag === "Navigating") {
                   navigated = true
                   return navigationResult()
                 }
-                if (sampled.value instanceof Again) return sampled.value
-                if (sampled.value._tag === "Moving") {
-                  return { response: sampled.value.response, routed: destination, frameMoved: true as const }
+                if (checked.value instanceof Again) return checked.value
+                if (checked.value._tag === "Moving") {
+                  return { response: checked.value.response, routed: destination, frameMoved: true as const }
                 }
+                rewatched = checked.value.seen
               }
             }
             const resumePayload = {
@@ -2798,15 +2946,32 @@ export const sendCooperative = <E, R>(
             return Effect.andThen(disarm, cleanup)
           }))
         )
-        const frames = framesToSample(request, destination, options?.held)
-        const before = applying || guardedPoint !== undefined
-        return yield* (prepared.watch !== undefined
-          ? Effect.map(driven, (answer) => "response" in answer ? { ...answer, watch } : answer)
+        const frames = framesToCheck(request, destination, options?.held)
+        const checked = samplesFrames(request, destination)
+          ? withSamples(runtime, page, request, destination, id, options?.held, driven)
           : frames === undefined
           ? driven
-          : withFrames(runtime, page, frames, destination, id, options?.held, { applying, before }, driven)).pipe(
-            Effect.raceFirst(promptBlocked(page))
+          : withFrames(
+            runtime,
+            page,
+            frames,
+            destination,
+            id,
+            { token: watch, started: () => prepared._tag === "Prepared" ? prepared.watch : undefined },
+            (effect) =>
+              applying ? effect : Effect.map(
+                raceNavigation(effect),
+                (raced) => raced._tag === "Value" ? raced.value : navigationResult()
+              ),
+            driven
           )
+        return yield* checked.pipe(
+          // What a handler's round saw of the iframes replaces what was seen before it
+          Effect.map((answer) =>
+            rewatched !== undefined && "response" in answer ? { ...answer, seen: rewatched } : answer
+          ),
+          Effect.raceFirst(promptBlocked(page))
+        )
       }),
     waitForNavigation,
     request.op === "act" && request.checks.notInert
