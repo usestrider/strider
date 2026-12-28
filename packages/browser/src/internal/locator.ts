@@ -4,8 +4,8 @@
  * `evaluate` and `snapshot`.
  *
  * A frame locator is a boundary in the steps: the runtime resolves each document's part
- * with that document's engine. An action in a frame answers its point in the frame's viewport; the origin of each
- * iframe on the way is added to it, outermost last, and the pointer must reach the iframe at that point in each
+ * with that document's engine. An action in a frame answers its point in the frame's viewport; it is mapped through
+ * the place of each iframe on the way, outermost last, and the pointer must reach the iframe at that point in each
  * parent document as well as the element in its own.
  *
  * An action checks in rounds in the page, at each frame, until its checks pass; then it takes the page's input
@@ -58,10 +58,11 @@ import * as FileInputImpl from "./fileInput.ts"
 import * as Filters from "./filters.ts"
 import * as FrameImpl from "./frame.ts"
 import * as FunctionSource from "./functionSource.ts"
-import * as Geometry from "./geometry.ts"
+import type * as Geometry from "./geometry.ts"
 import * as Input from "./input.ts"
 import * as Keys from "./keys.ts"
 import type { Locate, Owner } from "./locatorOwner.ts"
+import * as Matrix from "./matrix.ts"
 import type * as Model from "./model.ts"
 import * as Operation from "./operation.ts"
 import * as Recorders from "./recorders.ts"
@@ -83,8 +84,8 @@ const defaultFrames = 2
 type CheckSet = Omit<Engine.Checks, "stable"> & { readonly stable: boolean }
 
 /**
- * A round that passed: the engine's answer with its point in the page's viewport, where it ran, and the viewport
- * origin of each frame on the way, outermost first.
+ * A round that passed: the engine's answer with its point in the page's viewport, where it ran, and the map to the
+ * page of each frame on the way, outermost first.
  */
 interface Ready {
   readonly response: Extract<Engine.Response, { _tag: "Ready" }>
@@ -179,6 +180,8 @@ export const explain = (reason: Engine.NotReady, frames: number, emulatesFocus: 
       return `The select has no option with that ${reason.option}`
     case "DisabledOption":
       return `The select's option with that ${reason.option}, or its optgroup, is disabled`
+    case "UnmappableFrame":
+      return `${reason.backend} can't map a point through a frame on the way to the element: ${reason.why}`
     case "PreparingFocus":
       return `Focus was being moved from ${reason.from} before filling the target`
   }
@@ -582,7 +585,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
               )
             )
           }
-          points = points.map((point) => Geometry.project(geometry.data.matrix!, point))
+          points = points.map((point) => Matrix.project(geometry.data.matrix!, point))
           space = geometry.document
         }
       }
@@ -2861,7 +2864,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
     document: Target.DocumentId,
     guard: string,
     id: Diagnostics.OperationId
-  ): Effect.Effect<{ readonly blocked: string | null; readonly decided: boolean }> {
+  ): Effect.Effect<{ readonly blocked: string | null; readonly decided: boolean; readonly gone: boolean }> {
     return Runtime.sendToDocument(this.owner.runtime, this.owner.page, document, { op: "disarm", guard }, id).pipe(
       Effect.option,
       // No guard reported a block: none in the document, a document that is gone, or a failed request all read as
@@ -2870,9 +2873,10 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         Option.isSome(response) && Option.isSome(response.value) && response.value.value._tag === "Guarded"
           ? {
             blocked: response.value.value.blocked,
-            decided: response.value.value.decided === true || response.value.value.blocked !== null
+            decided: response.value.value.decided === true || response.value.value.blocked !== null,
+            gone: false
           }
-          : { blocked: null, decided: false }
+          : { blocked: null, decided: false, gone: true }
       )
     )
   }
@@ -2915,7 +2919,10 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
    * Verdict precedence: if a witness saw a press, return `None`, whatever any guard stopped; else if the target guard
    * blocked, retry; else if the target guard decided (accepted the first trusted event, e.g. click 1 of `dblclick` or
    * a `tap` whose handler removed its iframe), return `None`; else retry if any stray document reported a block
-   * (without waiting on the target's disarm if `sourceFrame` has or starts a pending navigation). No decision and no
+   * (without waiting on the target's disarm if `sourceFrame` has or starts a pending navigation). A stray block is
+   * overruled in one case: no stray guard's first event was a `pointerdown`, and the target's document is gone, so its
+   * guard answers nothing. The gesture began in the target then, as a tap whose `touchstart` removes its iframe, the
+   * rest of which the parent document gets from its `mousedown` on; return `None`. No decision and no
    * block returns `None`: the guards survive `document.open()`, and the events they still don't see, on the browser's
    * own media controls or behind a page's earlier listener, may have arrived.
    */
@@ -2959,27 +2966,26 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         )
         return Option.fromNullishOr(target.blocked)
       }
-      const settledDecided = (): Effect.Effect<
-        { readonly blocked: string | null; readonly decided: boolean } | undefined
-      > =>
+      type TargetVerdict = { readonly blocked: string | null; readonly decided: boolean; readonly gone: boolean }
+      const fromEvent = (blocked: string | null): TargetVerdict => ({ blocked, decided: true, gone: false })
+      const settledDecided = (): Effect.Effect<TargetVerdict | undefined> =>
         decided !== undefined && Deferred.isDoneUnsafe(decided)
-          ? Effect.map(Deferred.await(decided), (blocked) => ({ blocked, decided: true }))
+          ? Effect.map(Deferred.await(decided), fromEvent)
           : Effect.succeed(undefined)
-      const awaitTarget: Effect.Effect<{ readonly blocked: string | null; readonly decided: boolean }> =
-        decided === undefined
-          ? Fiber.join(started.targetRemoval)
-          : Effect.gen(function*() {
-            // Chromium's GuardDecided binding is authoritative once resolved, even if target removal is
-            // inconclusive because the gesture itself removed or replaced the target frame.
-            const immediate = yield* settledDecided()
-            if (immediate !== undefined) return immediate
-            const first = yield* Effect.raceFirst(
-              Effect.map(Deferred.await(decided), (blocked) => ({ blocked, decided: true })),
-              Fiber.join(started.targetRemoval)
-            )
-            if (first.blocked !== null || first.decided) return first
-            return (yield* settledDecided()) ?? first
-          })
+      const awaitTarget: Effect.Effect<TargetVerdict> = decided === undefined
+        ? Fiber.join(started.targetRemoval)
+        : Effect.gen(function*() {
+          // Chromium's GuardDecided binding is authoritative once resolved, even if target removal is
+          // inconclusive because the gesture itself removed or replaced the target frame.
+          const immediate = yield* settledDecided()
+          if (immediate !== undefined) return immediate
+          const first = yield* Effect.raceFirst(
+            Effect.map(Deferred.await(decided), fromEvent),
+            Fiber.join(started.targetRemoval)
+          )
+          if (first.blocked !== null || first.decided) return first
+          return (yield* settledDecided()) ?? first
+        })
       if (started.strayRemovals.length === 0) {
         const target = yield* awaitTarget
         return Option.fromNullishOr(target.blocked)
@@ -3011,12 +3017,16 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         )
       )
       let strayBlocked: string | undefined
+      let strayPointerdown = false
       // A press a witness saw is one the target accepted: it isn't sent again, whatever stopped another
       let landed = false
       for (const result of strayResults) {
         if (Option.isNone(result)) continue
         if (result.value._tag === "Landed") landed = true
-        else strayBlocked ??= result.value.by
+        else {
+          strayBlocked ??= result.value.by
+          strayPointerdown ||= result.value.pointerdown
+        }
       }
       if (strayBlocked === undefined) {
         const immediate = yield* settledDecided()
@@ -3059,15 +3069,17 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       if (target === undefined) return Option.some(strayBlocked)
       if (target.blocked !== null) return Option.some(target.blocked)
       if (target.decided) return Option.none()
+      // With no `pointerdown` stopped and the target's document gone, the gesture began in the target
+      if (!strayPointerdown && target.gone) return Option.none()
       return Option.some(strayBlocked)
     })
   }
 
   /**
-   * An action point in a frame, in the page's viewport: each iframe's content-box origin
-   * added, innermost first, each iframe scrolled into view in its parent when the checks ask for the viewport, and,
-   * when they ask for the pointer, the iframe hit at the point in its parent; with each frame's viewport origin in the
-   * page's, outermost first. `NotReady` when one isn't.
+   * An action point in a frame, in the page's viewport: mapped through each iframe's
+   * place, innermost first, each iframe scrolled into view in its parent when the checks ask for the viewport, and,
+   * when they ask for the pointer, the iframe hit at the point in its parent; with the map from each frame's viewport to
+   * the page's, outermost first. `NotReady` when one isn't.
    */
   translate(
     routed: Runtime.Routed,
@@ -3094,8 +3106,8 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
     const targetFrame = routed.hops.at(-1)?.frame ?? page.id
     return Effect.gen(function*() {
       let at = { ...point }
-      // Each iframe's origin in its parent's viewport, by hop
-      const origins: Array<{ readonly x: number; readonly y: number }> = []
+      // The map from each frame's viewport to its parent's, by hop
+      const planes: Array<Matrix.Matrix> = []
       // Why the hop that missed, or is inert, isn't ready, and the outermost reason an iframe is inert. One that turned
       // inert since the round answers as inert, not as covered, and a document inside an inert iframe is hit by
       // nothing, so from there on the iframes further out are asked only whether they are the same and inert
@@ -3107,47 +3119,58 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         }
         const answer = yield* Effect.raceFirst(
           Effect.map(
-            Runtime.sendToDocument(runtime, page, hop.document, {
-              op: "frame",
-              steps: hop.steps,
-              scroll: missed === undefined && checks.inViewport,
-              visible: checks.visible,
-              cap: Runtime.roundCap((yield* Operation.record).left()),
-              point: missed === undefined && checks.receivesPointer ? at : null,
-              identity: hop.identity,
-              ...(checks.notInert ? { inert: true } : {}),
-              ...Runtime.shownAt(routed.hops, index)
-            }, id),
+            Runtime.readFrame(
+              runtime,
+              routed,
+              index,
+              {
+                op: "frame",
+                steps: hop.steps,
+                scroll: missed === undefined && checks.inViewport,
+                visible: checks.visible,
+                cap: Runtime.roundCap((yield* Operation.record).left()),
+                point: missed === undefined && checks.receivesPointer ? at : null,
+                identity: hop.identity,
+                ...(checks.notInert ? { inert: true } : {}),
+                ...Runtime.shownAt(routed.hops, index)
+              },
+              id,
+              (request) => Runtime.sendToDocument(runtime, page, hop.document, request, id)
+            ),
             (value) => ({ _tag: "Answer" as const, value })
           ),
           Effect.as(Runtime.navigationPending(page, targetFrame), { _tag: "Navigating" as const })
         )
         if (answer._tag === "Navigating") return { _tag: "Navigating", frame: targetFrame } as const
         // The geometry is the hop's iframe's only while the steps find the iframe that holds its frame
-        if (Option.isNone(answer.value) || answer.value.value._tag !== "Frame" || answer.value.value.held !== true) {
+        const { response, unmappable } = answer.value
+        if (Option.isNone(response) || response.value._tag !== "Frame" || response.value.held !== true) {
           return { _tag: "NotReady", reason: { _tag: "NoMatch" } } as const
         }
-        const frame = answer.value.value
+        const frame = response.value
         inert = frame.inert ?? inert
         if (missed !== undefined) continue
         if (frame.shown === "boxless" || (checks.visible && frame.shown === "hidden")) {
           return { _tag: "NotReady", reason: { _tag: "NotVisible" } } as const
         }
-        // The iframe moved into view: the point inside it is right, but the next round reads it again
+        // An iframe just scrolled into view, moved while its plane was read, or that can't be mapped yet is read again
+        // by the next round
         const reason = frame.inert ?? (frame.scrolled ? { _tag: "OutsideViewport" } as const : frame.covered)
-        if (reason !== null) {
-          if (!checks.notInert) return { _tag: "NotReady", reason } as const
-          missed = reason
+        const { matrix } = frame
+        if (reason !== null || matrix === null) {
+          const why = reason ?? unmappable ?? { _tag: "NotStable" } as const
+          if (!checks.notInert) return { _tag: "NotReady", reason: why } as const
+          missed = why
           continue
         }
-        at = { x: at.x + frame.origin.x, y: at.y + frame.origin.y }
-        origins[index] = frame.origin
+        at = Matrix.project(matrix, at)
+        planes[index] = matrix
       }
       if (missed !== undefined) return { _tag: "NotReady", reason: inert ?? missed } as const
       const path: Array<Adapter.InputFrame["path"][number]> = []
       for (const [index, hop] of routed.hops.entries()) {
-        const outer = path.at(-1)?.origin ?? { x: 0, y: 0 }
-        path.push({ frame: hop.frame, origin: { x: outer.x + origins[index]!.x, y: outer.y + origins[index]!.y } })
+        const outer = path.at(-1)?.matrix ?? Matrix.translation(0, 0)
+        path.push({ frame: hop.frame, matrix: Matrix.compose(outer, planes[index]!) })
       }
       return { _tag: "Point", point: at, path } as const
     })
@@ -3568,7 +3591,11 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                   events,
                   frame === undefined
                     ? undefined
-                    : { frame: frame.frame, origin: ready.path.at(-1)?.origin ?? { x: 0, y: 0 }, path: ready.path },
+                    : {
+                      frame: frame.frame,
+                      matrix: ready.path.at(-1)?.matrix ?? Matrix.translation(0, 0),
+                      path: ready.path
+                    },
                   pointer ? frames : undefined
                 ).pipe(
                   Effect.tapError((error) =>
