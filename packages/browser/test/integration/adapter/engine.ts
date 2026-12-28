@@ -6950,6 +6950,13 @@ src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">`
                 }</div>`,
                 "one attr two"
               ],
+              // Inside an editor a link takes no focus, so a role that can't be named leaves its title out
+              [
+                `<div contenteditable>${
+                  button(`one${svg("", `<text><a xlink:href="#" role="strong" title="attr"></a></text>`)}two`)
+                }</div>`,
+                "one two"
+              ],
               [button(`one${svg("", `<text role="img" title="attr"></text>`)}two`), "one attr two"],
               [button(`one${svg("", `<text tabindex="0" title="attr"></text>`)}two`), "one attr two"],
               [button(`one${svg("", `<defs title="attr"></defs>`)}two`), "one two"],

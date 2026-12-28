@@ -2555,7 +2555,7 @@ export function engine(
   const SVG_UNDRAWN = new Set(["switch", "text", "textPath", "tspan"])
   const FOCUS_HANDLERS = ["onblur", "onfocus", "onfocusin", "onfocusout"]
 
-  /** Whether Chromium lets a rendered SVG element take focus: a link or a focus handler attribute is enough. */
+  /** Whether Chromium lets a rendered SVG element take focus: a focus handler attribute is enough, and so is a link outside an editor. */
   const svgFocusable = (element: Element): boolean =>
     focusable(element) || FOCUS_HANDLERS.some((name) => dom.hasAttribute(element, name))
 
