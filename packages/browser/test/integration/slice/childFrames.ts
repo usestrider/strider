@@ -351,6 +351,45 @@ export const childFrames = (name: string, backend: Layer.Layer<Browser.Browser, 
       // the page's own when the whole page closes
       if (name === "Chromium") {
         it.effect(
+          "never presses both a hovered cross-site iframe's button and its replacement",
+          () =>
+            Effect.gen(function*() {
+              const { origin, crossSite } = yield* site
+              // Both buttons can write synchronously to a sibling on their site. A message from the original
+              // iframe to the page can be lost when the page removes it.
+              const button = (mark: string, hover = "") =>
+                fixtureUrl(
+                  crossSite,
+                  "<button style='position:fixed;inset:0;width:100%;height:100%'>in</button>" +
+                    "<script>const log=top[0];" +
+                    `onpointerdown=()=>log.document.body.classList.add('${mark}');${hover}</script>`
+                )
+              const first = button("first", "onmousemove=()=>parent.postMessage('replace','*')")
+              const next = button("next")
+              const url = fixtureUrl(
+                origin,
+                "<script>onmessage=()=>{const f=document.querySelector('#target');const n=f.cloneNode();" +
+                  `n.src=${JSON.stringify(next)};f.replaceWith(n)}</script>` +
+                  `<iframe id="log" hidden src="${fixtureUrl(crossSite, "<body>log</body>")}"></iframe>` +
+                  `<iframe id="target" src="${first}"></iframe>`
+              )
+              // Race the press against the removal. Either button can receive the gesture, but only one can.
+              for (let i = 0; i < 15; i++) {
+                yield* Effect.scoped(Effect.gen(function*() {
+                  const page = yield* SharedContext.newPage
+                  yield* page.goto(url, { waitUntil: "load" })
+                  yield* page.frame(page.locator("#target")).locator("button").dblclick().pipe(
+                    Deadline.within("3 seconds")
+                  )
+                  const log = page.frame(page.locator("#log"))
+                  assert.strictEqual((yield* log.locator(".first").count) + (yield* log.locator(".next").count), 1)
+                }))
+              }
+            }),
+          timeout
+        )
+
+        it.effect(
           "releases Shift on the page after a double-click removes its cross-site iframe",
           () =>
             Effect.gen(function*() {
