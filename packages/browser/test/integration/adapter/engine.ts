@@ -6576,8 +6576,10 @@ src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">`
         it.effect("text drawn in an svg names the element around it, unless the svg is marked as an image", () =>
           Effect.gen(function*() {
             const text = "<text>word</text>"
-            const button = (content: string) => `<button data-t>${content}</button>`
-            const svg = (attributes: string, content = text) => `<svg ${attributes}>${content}</svg>`
+            const button = (content: string) =>
+              `<button data-t>${content}</button>`
+            const svg = (attributes: string, content = text) =>
+              `<svg ${attributes}>${content}</svg>`
             const rows: ReadonlyArray<readonly [html: string, name: string]> = [
               [button(svg("")), "word"],
               [button(`one${svg("")}two`), "one word two"],
@@ -6613,7 +6615,12 @@ src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">`
                 "one two"
               ]
             ]
-            const { send } = yield* open(backend, rows.map(([html]) => `<div>${html}</div>`).join(""))
+            const { send } = yield* open(
+              backend,
+              rows.map(([html]) =>
+                `<div>${html}</div>`
+              ).join("")
+            )
             const names = namesOf(yield* send(marked))
             assert.deepStrictEqual(
               rows.map(([html], index) => [html, names[index]]),
