@@ -116,3 +116,66 @@ it("ends with a failed worker's error, leaving no worker behind, when the other 
   expect(summary).toContain("Comparison status: **failed**")
   expect(summary).toContain("base worker failed (1)")
 }, 60_000)
+
+it("ends the Firefox phases run if a later worker's log cannot be opened", () => {
+  const stubs = directory("phases-stubs-")
+  const output = directory("phases-out-")
+  // Opening the second log fails after the base worker and the local site have started.
+  fs.mkdirSync(path.join(output, "head.log"))
+  const preload = path.join(stubs, "phases.mjs")
+  const version = JSON.parse(
+    fs.readFileSync(path.join(repository, "packages/browser/test/integration/browsers.json"), "utf8")
+  ).chromium.version
+  // Stand in for the Nix build and executable version probes. The first worker waits for commands over IPC.
+  fs.writeFileSync(
+    preload,
+    `
+import childProcess from "node:child_process"
+import { syncBuiltinESMExports } from "node:module"
+if (process.send) {
+  process.on("message", () => {})
+  process.send({ ready: true })
+  await new Promise(() => {})
+}
+childProcess.execFileSync = (_, args) => args[0] === "build" ? "/unused" : "Chromium ${version}"
+syncBuiltinESMExports()
+`
+  )
+  const ref = checkout()
+  fs.mkdirSync(path.join(ref, "packages/scenarios/src/benchmarks"))
+  const result = spawnSync(
+    process.execPath,
+    [
+      "--single-threaded",
+      "--import",
+      pathToFileURL(preload).href,
+      driver,
+      "--base",
+      ref,
+      "--head",
+      ref,
+      "--output",
+      output,
+      "--only",
+      "firefox-launch-phases",
+      "--runs",
+      "4"
+    ],
+    {
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        STRIDER_CHROMIUM: process.execPath,
+        STRIDER_FIREFOX: process.execPath,
+        STRIDER_ENVIRONMENT: "nix-integration",
+        TMPDIR: stubs
+      },
+      killSignal: "SIGKILL",
+      timeout: 15_000
+    }
+  )
+  expect(fs.existsSync(path.join(output, "base.log"))).toBe(true)
+  expect(result.stderr).toContain("head.log")
+  expect(result.error, "the driver ended by itself").toBeUndefined()
+  expect(result.status).toBe(1)
+}, 30_000)
