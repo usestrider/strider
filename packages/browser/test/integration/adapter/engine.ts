@@ -6791,6 +6791,10 @@ src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">`
               [button(`one${svg("", `<defs tabindex="-1" title="attr"></defs>`)}two`), "one two"],
               [button(`one${svg("", `<text role="strong" title="attr"></text>`)}two`), "one two"],
               [`<button data-t title="bt">${svg(`role="presentation" title="attr"`, "<text></text>")}</button>`, "bt"],
+              [
+                button(`one${svg("", `<g role="presentation" aria-live="polite" title="attr"></g>`)}two`),
+                "one attr two"
+              ],
               // An image role keeps content out of the element's own name, but not out of a reference to it
               [`<h3 data-t role="image">word</h3>`, ""],
               [svg(`data-t role="image button"`), ""],
