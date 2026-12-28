@@ -25,11 +25,22 @@ afterEach(() => {
   for (const directory of temporary.splice(0)) fs.rmSync(directory, { recursive: true, force: true })
 })
 
-// Shortens one of the driver's time limits, in the driver alone: its workers have `STRIDER_PAIRED` set
-const shorten = (limit: number, to: number) => `
+// Lets one of the driver's time limits pass as soon as a stand-in has written to `record`, so a slow start can't race
+// it. In the driver alone: its paired workers have `STRIDER_PAIRED` set. `clearTimeout` clears the interval too.
+const expireOnceRecorded = (limit: number, record: string) => `
+import { existsSync, statSync } from "node:fs"
 if (process.env.STRIDER_PAIRED !== "1") {
   const original = globalThis.setTimeout
-  globalThis.setTimeout = (run, ms, ...args) => original(run, ms === ${limit} ? ${to} : ms, ...args)
+  globalThis.setTimeout = (run, ms, ...args) => {
+    if (ms !== ${limit}) return original(run, ms, ...args)
+    const record = ${JSON.stringify(record)}
+    const poll = setInterval(() => {
+      if (!existsSync(record) || statSync(record).size === 0) return
+      clearInterval(poll)
+      run(...args)
+    }, 20)
+    return poll
+  }
 }
 `
 
@@ -99,7 +110,7 @@ const checkout = () => {
 // Preloaded into the driver and, through its `execArgv`, into the workers, where it stands in for the benchmark. The
 // base worker exits on its first command, or answers where the head worker is to say nothing. The head worker, like one
 // with a Playwright browser open, outlives SIGTERM.
-const standIn = (pids: string, head: "answers" | "is silent") => `
+const standIn = (pids: string, head: "answers" | "is silent", ignored: string) => `
 import * as fs from "node:fs"
 import * as path from "node:path"
 if (process.env.STRIDER_PAIRED === "1") {
@@ -111,7 +122,10 @@ if (process.env.STRIDER_PAIRED === "1") {
   }
   process.on("message", (command) => {
     if (role === "base" && ${head === "answers"}) process.exit(1)
-    if (role === "head" && ${head === "is silent"}) return
+    if (role === "head" && ${head === "is silent"}) {
+      fs.appendFileSync(${JSON.stringify(ignored)}, JSON.stringify(command))
+      return
+    }
     if (command.library) process.send({ type: "sample", name: "case", library: command.library, ms: 1 })
   })
   process.send({ type: "ready", name: "case" })
@@ -143,7 +157,8 @@ it.each([
   const output = directory("paired-out-")
   const pids = path.join(stubs, "pids")
   const preload = path.join(stubs, "stand-in.mjs")
-  fs.writeFileSync(preload, shorten(5 * 60_000, 5_000) + standIn(pids, head))
+  const ignored = path.join(stubs, "ignored")
+  fs.writeFileSync(preload, expireOnceRecorded(5 * 60_000, ignored) + standIn(pids, head, ignored))
 
   const result = runDriver(preload, fakeChromium(stubs), output, "--base", checkout(), "--head", checkout())
   const pidsStarted = started(pids)
@@ -161,7 +176,7 @@ it("ends at its own time limit, with its browser, when the browser runs inside t
   const output = directory("paired-out-")
   const pids = path.join(stubs, "pids")
   const preload = path.join(stubs, "limit.mjs")
-  fs.writeFileSync(preload, shorten(90 * 60_000, 5_000))
+  fs.writeFileSync(preload, expireOnceRecorded(90 * 60_000, pids))
   // A browser that launches and then never says anything
   const browser = fakeChromium(stubs, `echo $$ >> ${pids}\nexec sleep 100`)
   const ref = checkout()
@@ -206,7 +221,8 @@ const runFirefoxPhases = (failure: "log" | "deadline") => {
   // Stand in for the Nix build and executable version probes. The first worker waits for commands over IPC.
   fs.writeFileSync(
     preload,
-    `
+    // Let the comparison expire only once a worker has taken a request
+    (failure === "deadline" ? expireOnceRecorded(90 * 60_000, pids) : "") + `
 import childProcess from "node:child_process"
 import * as fs from "node:fs"
 import { syncBuiltinESMExports } from "node:module"
@@ -218,15 +234,6 @@ if (process.send) {
   })
   process.send({ ready: true })
   await new Promise(() => {})
-}
-// Let the comparison expire only once a worker has taken a request.
-if (${failure === "deadline"}) {
-  const original = globalThis.setTimeout
-  globalThis.setTimeout = (run, ms, ...args) => {
-    if (ms !== 90 * 60_000) return original(run, ms, ...args)
-    const check = () => fs.existsSync(${JSON.stringify(pids)}) ? run() : original(check, 20)
-    return original(check, 20)
-  }
 }
 childProcess.execFileSync = (_, args) => args[0] === "build" ? "/unused" : "Chromium ${version}"
 syncBuiltinESMExports()
