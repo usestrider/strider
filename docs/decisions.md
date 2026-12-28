@@ -516,12 +516,16 @@ requested frame count. The next rendering update or another action attempt inval
 paused to draw an `overlay.actions` annotation withholds the token. The engine retains at most one such record.
 
 **Stable covers the iframes around the element.** A box read in the element's own document doesn't change when an
-iframe around it moves, so each iframe on the way is sampled the same way in the document that holds it, at the same
-time as the element. The frame reading that maps the action point then requires the iframe to be exactly where it held
-still, and a round with the stability token compares with the same samples. An action that applies in the page waits
-for the iframes before it is sent. Rejected: sampling the iframes before the element, which adds their whole wait to
-every action in a frame; and comparing only the two frame readings an action already makes, which can fall within one
-rendering update.
+iframe around it moves, so each iframe on the way is held to the same rule in the document that holds it. An action
+that maps a point through its iframes already reads each one before and after the element's checks: the first reading
+takes the box as a baseline and watches it for the same number of rendering updates, without holding up its answer,
+and the second collects the result, requiring the iframe to have held still throughout and to be there still. A watch
+that is gone counts as movement. A round with the stability token compares with the boxes the first round saw. Where
+there is no earlier reading, as for a capture, the iframes are sampled beside the element, and before it where the
+round acts or arms a guard in the page. Rejected: sampling beside the element in every round, whose answer arrives on
+the same rendering update as the element's, a second small message that stock Firefox on Linux holds back for about
+40 ms; sampling the iframes before the element, which adds their whole wait to every action in a frame; and comparing
+only the two readings, which can fall within one rendering update.
 
 - **Why.** Repeating the observation window for a target just observed to be stable adds two frames to every
   stability-checked action (`click`, `dblclick`, `tap`, `hover`, `dragTo`, `check`, `uncheck`, `scrollIntoView`, and
