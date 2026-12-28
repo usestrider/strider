@@ -2517,11 +2517,14 @@ export function engine(
     return role !== null && IMAGE_ROLES.has(role)
   }
 
-  /** Whether an element is an `svg` whose `role` attribute gives it no role but the one it has by itself. */
-  const svgWithoutRole = (element: Element): boolean => {
+  /**
+   * Whether an element is an `svg` that is a container for what it draws, as in Chromium: one its `role` attribute
+   * gives no role but the one it has by itself, or `graphics-object`.
+   */
+  const svgContainer = (element: Element): boolean => {
     if (!isSVGElement(element) || dom.localName(element) !== "svg") return false
-    const explicit = explicitRole(element)
-    return explicit === null || explicit === "none" || explicit === "presentation"
+    const role = markedRole(element)
+    return role === null || role === "none" || role === "presentation" || role === "graphics-object"
   }
 
   /** The SVG elements that draw something other than text: containers, shapes, and images. */
@@ -5055,7 +5058,7 @@ export function engine(
         // An `svg` with no role of its own is a container for what it draws, though its own role is `img`, as
         // Chromium has it
         (context.embedded === "descendant" &&
-          (role === null || NAME_FROM_CONTENT_DESCENDANT.has(role) || svgWithoutRole(element)))
+          (role === null || NAME_FROM_CONTENT_DESCENDANT.has(role) || svgContainer(element)))
       )))
     // Through a reference, and on the element being named, every title counts
     const inside = context.embedded === "descendant" || context.embedded === "native"
