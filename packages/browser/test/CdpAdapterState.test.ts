@@ -723,7 +723,7 @@ describe("CDP input into an iframe that goes away", () => {
   const click = [mouse("move", 0), mouse("down", 1), mouse("up", 0), mouse("down", 1), mouse("up", 0)]
 
   /** A page with an out-of-process iframe, whose session ends under its first command of the type `endsAt`. */
-  const setup = Effect.fnUntraced(function*(endsAt: string, goes: "removed" | "stays", pageAnswers = true) {
+  const setup = Effect.fnUntraced(function*(endsAt: string, goes: "removed" | "stays" | "crashed", pageAnswers = true) {
     const sent: Array<string> = []
     let ends: () => void = () => {}
     let flush: Effect.Effect<void> = Effect.void
@@ -773,6 +773,10 @@ describe("CDP input into an iframe that goes away", () => {
     yield* flush
     if (goes === "removed") {
       ends = () => Tree.removeFrame(state, frame, new Target.FrameDetached({}), "test")
+    } else if (goes === "crashed") {
+      const gone = Deferred.makeUnsafe<void>()
+      Deferred.doneUnsafe(gone, Effect.void)
+      ends = () => void Object.assign(child, { gone })
     }
     const identity = Matrix.translation(0, 0)
     const dispatch = (events: ReadonlyArray<Adapter.InputEvent>, guarded: boolean) =>
@@ -837,8 +841,8 @@ describe("CDP input into an iframe that goes away", () => {
   for (
     const [title, endsAt, goes, guarded] of [
       ["fails unguarded input whose press was never answered", "mousePressed", "removed", false],
-      // A crashed frame stays in its page, as every frame does while its page closes
-      ["fails as before where the frame whose session ended is still there", "mouseReleased", "stays", true]
+      // Its renderer is gone, not the frame
+      ["fails as before where the frame crashed", "mouseReleased", "crashed", true]
     ] as const
   ) {
     it.effect(title, () =>
@@ -848,6 +852,15 @@ describe("CDP input into an iframe that goes away", () => {
         assert.strictEqual(error.reason._tag, "Protocol")
       }).pipe(Effect.scoped))
   }
+
+  // A navigation detaches the session with the frame still in the model
+  it.effect("ends a gesture whose session ends with its frame still there", () =>
+    Effect.gen(function*() {
+      const { state, page, sent, dispatch } = yield* setup("mouseReleased", "stays")
+      assert.strictEqual(yield* dispatch(click, true), "FrameEnded")
+      assert.deepStrictEqual(sent, ["child mouseMoved", "child mousePressed", "child mouseReleased"])
+      assertCleared(state, page)
+    }).pipe(Effect.scoped))
 
   it.effect("fails as before where the page doesn't answer after the frame went", () =>
     Effect.gen(function*() {

@@ -744,26 +744,26 @@ const leaveSessions = Effect.fnUntraced(function*(
 })
 
 /**
- * Whether a command's failure is an out-of-process frame's session ending because the frame was removed from a page
- * that lives on. Chromium says the frame is removed, on its parent's session, before it detaches the frame's; a
- * crashed frame stays.
+ * Whether a command's failure is an out-of-process frame's session detaching from a page that lives on, as when its
+ * iframe is removed or navigates to another process. A crashed frame stays a failure, and so does a closing page,
+ * whose frames' sessions detach too.
  */
-const removedUnder = Effect.fnUntraced(function*(
+const detachedUnder = Effect.fnUntraced(function*(
   state: State,
   page: PageEntry,
   target: TargetEntry,
   error: Adapter.AdapterError
 ) {
-  if (target === page.target || target.frame === undefined) return false
+  if (target === page.target) return false
   if (error.reason._tag !== "Protocol") return false
   const reason = error.reason.error.reason
   if (reason._tag !== "SessionEnded" || reason.why !== "detached") return false
   // The reply that says the session ended can come ahead of the model's word of it
   yield* target.session.ended
   yield* Responses.waitDelivered(state, "Input.dispatchMouseEvent")
-  if (!target.frame.removed || page.ended || page.closing !== undefined) return false
-  // A closing page's renderer says its frames are removed too, ahead of the page's own end. A call into that
-  // renderer is answered only after what it was doing, so an answer says the page was still there once the frame went
+  if (rendererGone(target) || page.ended || page.closing !== undefined) return false
+  // A page can be closing before the model has word of it. A call into its renderer is answered only after what
+  // that was doing, so an answer says the page was still there once the frame's session ended
   return yield* Runtime.evaluate({ expression: "0" }).pipe(
     Protocol.on(page.target.session),
     Effect.as(true),
@@ -790,9 +790,9 @@ const isAccessKey = (state: State, { key, modifiers }: Extract<Adapter.InputEven
  the press or the start went, a release outside that frame included, as a pointer's input stays with the element
  it pressed.
  *
- * Where the out-of-process frame that pointer input goes to is removed under it, nothing more is sent, and the call
- * answers `"FrameEnded"`. Input that isn't `guarded` answers that only once Chromium has answered its press, or with
- * a button already held; otherwise it fails with the error of the command the frame's end stopped.
+ * Where the out-of-process frame that pointer input goes to detaches under it, removed or navigating, nothing more is
+ * sent, and the call answers `"FrameEnded"`. Input that isn't `guarded` answers that only once Chromium has answered
+ * its press, or with a button already held; otherwise it fails with the error of the command the frame's end stopped.
  */
 export const dispatchInput = Effect.fnUntraced(
   function*(
@@ -829,7 +829,7 @@ export const dispatchInput = Effect.fnUntraced(
           })
         )
     // The page's own session ending under a command is the page gone, for the reason the page ends with; a frame's
-    // session ending while the page lives is the protocol's error, which the frame's removal takes back below
+    // session ending while the page lives is the protocol's error, which its detaching takes back below
     const protocol = (session: ProtocolClient.Session) => <A, R>(effect: Effect.Effect<A, Protocol.ProtocolError, R>) =>
       Effect.mapError(effect, (error) =>
         error.reason._tag === "SessionEnded" && session === page.target.session
@@ -1346,9 +1346,10 @@ export const dispatchInput = Effect.fnUntraced(
     const frameEnded = yield* gesture.pipe(
       Effect.as(false),
       Effect.catch((error) =>
+        // With no guard to say what landed, only a gesture that had begun can count as sent
         Effect.flatMap(
-          removedUnder(state, page, recipient, error),
-          (removed) => removed && (guarded === true || pressed) ? Effect.succeed(true) : Effect.fail(error)
+          guarded === true || pressed ? detachedUnder(state, page, recipient, error) : Effect.succeed(false),
+          (detached) => detached ? Effect.succeed(true) : Effect.fail(error)
         )
       )
     )

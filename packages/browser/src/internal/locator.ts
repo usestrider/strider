@@ -3014,7 +3014,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
     onTargetDisarmed?: () => void,
     /** What the guards have reported as they saw it, where they do (`Adapter.guardReports`). */
     reported: ReadonlyArray<string> = [],
-    /** The target's frame was removed under the gesture, so a guard that decided nothing saw nothing land. */
+    /** The target's frame detached under the gesture, so a guard that decided nothing saw nothing land. */
     frameEnded = false
   ): Effect.Effect<Option.Option<string>> {
     return Effect.gen({ self: this }, function*() {
@@ -3053,10 +3053,10 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         return undefined
       }
       const orReported = (verdict: TargetVerdict): TargetVerdict => verdict.gone ? targetReported() ?? verdict : verdict
-      /** The answer the target's verdict gives: what stopped the gesture, or that a removed frame never got it. */
+      /** The answer the target's verdict gives: what stopped the gesture, or that a detached frame never got it. */
       const answerOf = (verdict: TargetVerdict): Option.Option<string> =>
         frameEnded && verdict.blocked === null && !verdict.decided
-          ? Option.some("a frame that was removed")
+          ? Option.some("a frame that was removed or navigated")
           : Option.fromNullishOr(verdict.blocked)
       if (started._tag === "Direct") {
         const target = yield* this.disarm(started.targetDoc, guard, id).pipe(

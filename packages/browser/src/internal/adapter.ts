@@ -1480,7 +1480,7 @@ export interface AdapterConnection {
    * the named one by default. On CDP, pointer input whose points all land in frames of one out-of-process frame
    * goes on that frame's own session, in its coordinates, which Chromium routes to it even before it has been drawn.
    * The failures it meets before writing any input, its lookups and refusals, are marked `unsent`, so there is
-   * nothing of them to release. It answers `"FrameEnded"` where the frame the input went to was removed under it and
+   * nothing of them to release. It answers `"FrameEnded"` where the frame the input went to detached under it, removed or navigating, and
    * the rest wasn't sent: with `guarded`, a guard in that frame says whether the input landed; without it, this is
    * answered only for a gesture that had begun.
    */
