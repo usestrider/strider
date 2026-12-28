@@ -2864,7 +2864,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
     document: Target.DocumentId,
     guard: string,
     id: Diagnostics.OperationId
-  ): Effect.Effect<{ readonly blocked: string | null; readonly decided: boolean }> {
+  ): Effect.Effect<{ readonly blocked: string | null; readonly decided: boolean; readonly gone: boolean }> {
     return Runtime.sendToDocument(this.owner.runtime, this.owner.page, document, { op: "disarm", guard }, id).pipe(
       Effect.option,
       // No guard reported a block: none in the document, a document that is gone, or a failed request all read as
@@ -2873,9 +2873,10 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         Option.isSome(response) && Option.isSome(response.value) && response.value.value._tag === "Guarded"
           ? {
             blocked: response.value.value.blocked,
-            decided: response.value.value.decided === true || response.value.value.blocked !== null
+            decided: response.value.value.decided === true || response.value.value.blocked !== null,
+            gone: false
           }
-          : { blocked: null, decided: false }
+          : { blocked: null, decided: false, gone: true }
       )
     )
   }
@@ -2918,7 +2919,10 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
    * Verdict precedence: if a witness saw a press, return `None`, whatever any guard stopped; else if the target guard
    * blocked, retry; else if the target guard decided (accepted the first trusted event, e.g. click 1 of `dblclick` or
    * a `tap` whose handler removed its iframe), return `None`; else retry if any stray document reported a block
-   * (without waiting on the target's disarm if `sourceFrame` has or starts a pending navigation). No decision and no
+   * (without waiting on the target's disarm if `sourceFrame` has or starts a pending navigation). A stray block is
+   * overruled in one case: no stray guard's first event was a `pointerdown`, and the target's document is gone, so its
+   * guard answers nothing. The gesture began in the target then, as a tap whose `touchstart` removes its iframe, the
+   * rest of which the parent document gets from its `mousedown` on; return `None`. No decision and no
    * block returns `None`: the guards survive `document.open()`, and the events they still don't see, on the browser's
    * own media controls or behind a page's earlier listener, may have arrived.
    */
@@ -2962,27 +2966,26 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         )
         return Option.fromNullishOr(target.blocked)
       }
-      const settledDecided = (): Effect.Effect<
-        { readonly blocked: string | null; readonly decided: boolean } | undefined
-      > =>
+      type TargetVerdict = { readonly blocked: string | null; readonly decided: boolean; readonly gone: boolean }
+      const fromEvent = (blocked: string | null): TargetVerdict => ({ blocked, decided: true, gone: false })
+      const settledDecided = (): Effect.Effect<TargetVerdict | undefined> =>
         decided !== undefined && Deferred.isDoneUnsafe(decided)
-          ? Effect.map(Deferred.await(decided), (blocked) => ({ blocked, decided: true }))
+          ? Effect.map(Deferred.await(decided), fromEvent)
           : Effect.succeed(undefined)
-      const awaitTarget: Effect.Effect<{ readonly blocked: string | null; readonly decided: boolean }> =
-        decided === undefined
-          ? Fiber.join(started.targetRemoval)
-          : Effect.gen(function*() {
-            // Chromium's GuardDecided binding is authoritative once resolved, even if target removal is
-            // inconclusive because the gesture itself removed or replaced the target frame.
-            const immediate = yield* settledDecided()
-            if (immediate !== undefined) return immediate
-            const first = yield* Effect.raceFirst(
-              Effect.map(Deferred.await(decided), (blocked) => ({ blocked, decided: true })),
-              Fiber.join(started.targetRemoval)
-            )
-            if (first.blocked !== null || first.decided) return first
-            return (yield* settledDecided()) ?? first
-          })
+      const awaitTarget: Effect.Effect<TargetVerdict> = decided === undefined
+        ? Fiber.join(started.targetRemoval)
+        : Effect.gen(function*() {
+          // Chromium's GuardDecided binding is authoritative once resolved, even if target removal is
+          // inconclusive because the gesture itself removed or replaced the target frame.
+          const immediate = yield* settledDecided()
+          if (immediate !== undefined) return immediate
+          const first = yield* Effect.raceFirst(
+            Effect.map(Deferred.await(decided), fromEvent),
+            Fiber.join(started.targetRemoval)
+          )
+          if (first.blocked !== null || first.decided) return first
+          return (yield* settledDecided()) ?? first
+        })
       if (started.strayRemovals.length === 0) {
         const target = yield* awaitTarget
         return Option.fromNullishOr(target.blocked)
@@ -3014,12 +3017,16 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         )
       )
       let strayBlocked: string | undefined
+      let strayPointerdown = false
       // A press a witness saw is one the target accepted: it isn't sent again, whatever stopped another
       let landed = false
       for (const result of strayResults) {
         if (Option.isNone(result)) continue
         if (result.value._tag === "Landed") landed = true
-        else strayBlocked ??= result.value.by
+        else {
+          strayBlocked ??= result.value.by
+          strayPointerdown ||= result.value.pointerdown
+        }
       }
       if (strayBlocked === undefined) {
         const immediate = yield* settledDecided()
@@ -3062,6 +3069,8 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       if (target === undefined) return Option.some(strayBlocked)
       if (target.blocked !== null) return Option.some(target.blocked)
       if (target.decided) return Option.none()
+      // With no `pointerdown` stopped and the target's document gone, the gesture began in the target
+      if (!strayPointerdown && target.gone) return Option.none()
       return Option.some(strayBlocked)
     })
   }

@@ -398,7 +398,7 @@ describe("multi-document pointer guard", () => {
             : document === siblingDoc
             ? Effect.succeed({
               _tag: "Value" as const,
-              value: { type: "string" as const, value: "div#cover (in another document)" }
+              value: { type: "string" as const, value: "+div#cover (in another document)" }
             })
             : undefined
         }
@@ -516,7 +516,7 @@ describe("multi-document pointer guard", () => {
           document === siblingDoc && call.functionDeclaration === Runtime.strayPointerGuardDisarm
             ? Effect.succeed({
               _tag: "Value" as const,
-              value: { type: "string" as const, value: "button#decoy (in another document)" }
+              value: { type: "string" as const, value: "+button#decoy (in another document)" }
             })
             : undefined
       })
@@ -543,7 +543,7 @@ describe("multi-document pointer guard", () => {
           request.op === "disarm" ? { _tag: "Guarded", blocked: null, decided: false } : undefined,
         onEvaluate: (_document, _realm, call): Effect.Effect<Adapter.RemoteResult> | undefined =>
           call.functionDeclaration === Runtime.strayPointerGuardDisarm && h.inputDispatches === 1
-            ? Effect.succeed({ _tag: "Value", value: { type: "string", value: "body (in another document)" } })
+            ? Effect.succeed({ _tag: "Value", value: { type: "string", value: "+body (in another document)" } })
             : undefined
       })
       yield* Effect.scoped(Effect.gen(function*() {
@@ -610,7 +610,7 @@ describe("multi-document pointer guard", () => {
             ? Effect.succeed({
               _tag: "Value" as const,
               value: attempt === 1
-                ? { type: "string" as const, value: "button#decoy (in another document)" }
+                ? { type: "string" as const, value: "+button#decoy (in another document)" }
                 : { type: "null" as const }
             })
             : undefined
@@ -666,7 +666,7 @@ describe("multi-document pointer guard", () => {
             return Effect.succeed({
               _tag: "Value" as const,
               value: attempt === 1
-                ? { type: "string" as const, value: "button#decoy (in another document)" }
+                ? { type: "string" as const, value: "+button#decoy (in another document)" }
                 : { type: "null" as const }
             })
           }
@@ -921,7 +921,7 @@ describe("multi-document pointer guard", () => {
             // Invalid forged text must be rejected defensively by validateStrayBlocked.
             return Effect.succeed({
               _tag: "Value" as const,
-              value: { type: "string" as const, value: "forged secret payload" }
+              value: { type: "string" as const, value: "+forged secret payload" }
             })
           }
           return undefined
@@ -1094,9 +1094,6 @@ describe("multi-document pointer guard", () => {
     assert.deepStrictEqual(dispatch("pointerup", true, btn), { prevented: false, stopped: false })
     assert.deepStrictEqual(dispatch("mouseup", true, btn), { prevented: false, stopped: false })
     assert.deepStrictEqual(dispatch("pointerdown", false, btn), { prevented: false, stopped: false })
-    // Nor is what follows a press that started in another document
-    assert.deepStrictEqual(dispatch("mousedown", true, btn), { prevented: false, stopped: false })
-    assert.deepStrictEqual(dispatch("touchstart", true, btn), { prevented: false, stopped: false })
     assert.isNull(disarm(scopeA, 83))
     assert.strictEqual(countListeners(), 0)
 
@@ -1106,22 +1103,30 @@ describe("multi-document pointer guard", () => {
     assert.deepStrictEqual(dispatch("mousedown", true, btn), { prevented: true, stopped: true })
     assert.deepStrictEqual(dispatch("mouseup", true, btn), { prevented: true, stopped: true })
     assert.deepStrictEqual(dispatch("click", true, btn), { prevented: true, stopped: true })
-    assert.strictEqual(disarm(scopeA, 84), "button#drop.zone.active (in another document)")
+    assert.strictEqual(disarm(scopeA, 84), "+button#drop.zone.active (in another document)")
     assert.strictEqual(countListeners(), 0)
 
     // 6. Non-Element target falls back to "another document".
     arm(scopeA, 85)
     assert.deepStrictEqual(dispatch("pointerdown", true, {}), { prevented: true, stopped: true })
-    assert.strictEqual(disarm(scopeA, 85), "another document")
+    assert.strictEqual(disarm(scopeA, 85), "+another document")
     assert.strictEqual(countListeners(), 0)
+
+    // A press whose pointerdown never gets here is stopped too, and reported as such.
+    for (const [seq, start] of [[86, "mousedown"], [87, "touchstart"]] as const) {
+      arm(scopeA, seq)
+      assert.deepStrictEqual(dispatch(start, true, btn), { prevented: true, stopped: true })
+      assert.deepStrictEqual(dispatch("click", true, btn), { prevented: true, stopped: true })
+      assert.strictEqual(disarm(scopeA, seq), "-button#drop.zone.active (in another document)")
+    }
 
     // 7. A replaced document, which `document.open()` does along with removing the window's listeners, gets the guard
     // back, and disarming stops watching it.
-    arm(scopeA, 86)
+    arm(scopeA, 88)
     listeners.clear()
     for (const changed of observers) changed()
     assert.strictEqual(countListeners(), 10)
-    assert.isNull(disarm(scopeA, 86))
+    assert.isNull(disarm(scopeA, 88))
     assert.strictEqual(countListeners(), 0)
     assert.strictEqual(observers.size, 0)
 

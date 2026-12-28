@@ -2790,10 +2790,13 @@ export const insertedLineBreak = (
  * `Symbol.for("@usestrider/browser/strayPointerGuard")` as `{ scopes: Map<string, { active, maxDisarmed }> }`,
  * keyed by per-connection/per-page `scope` with a monotonic sequence watermark `maxDisarmed` (O(1) memory per scope,
  * zero eviction) so any out-of-order or delayed `arm(scope, seq)` with `seq <= maxDisarmed` is a no-op and never
- * leaks listeners. A gesture starts with its `pointerdown`, so only a trusted one triggers `blocked`: what follows
- * in another document, as a cross-frame `dragTo` drop's `pointerup` and `mouseup`, or the `mousedown` or
- * `touchstart` of a press that began elsewhere, is not blocked. Once blocked, that event and every remaining guarded
- * event are stopped. As a `witness` it stops nothing, and only notes such a `pointerdown`.
+ * leaks listeners. A trusted gesture-start event (`pointerdown`, `mousedown`, `touchstart`) triggers `blocked`, so a
+ * cross-frame `dragTo` drop's `pointerup` and `mouseup` in the destination document are not blocked. A press is
+ * stopped where its `pointerdown` never gets here, as when a page's earlier listener stops it, or another button is
+ * held. Once blocked, that event and every remaining guarded event are stopped, and the guard notes whether it was a
+ * `pointerdown`: a tap that began in a frame its `touchstart` removed can reach the parent document from its
+ * `mousedown` on, which only the target's verdict tells apart. As a `witness` it stops nothing, and only notes such an
+ * event.
  */
 export const strayPointerGuardArm = `function(scope, seq, witness) {
   if (typeof scope !== "string" || typeof seq !== "number" || !Number.isFinite(seq)) return;
@@ -2826,6 +2829,7 @@ export const strayPointerGuardArm = `function(scope, seq, witness) {
     "touchstart",
     "touchend"
   ];
+  const STARTS = new Set(["pointerdown", "mousedown", "touchstart"]);
   const safe = (text) => String(text).replace(/[\\u0000-\\u001f\\u007f\\s]+/g, "").slice(0, 64);
   // An element is told by its node type, read through the kept Node's getter, not with instanceof, which an element
   // adopted from another window's document would fail
@@ -2879,11 +2883,12 @@ export const strayPointerGuardArm = `function(scope, seq, witness) {
     if (!event.isTrusted) return;
     // A witness, in a document the gesture is meant for, only notes that a press landed
     if (witness === true) {
-      if (event.type === "pointerdown") entry.landed = true;
+      if (STARTS.has(event.type)) entry.landed = true;
       return;
     }
     if (entry.blocked === null) {
-      if (event.type !== "pointerdown") return;
+      if (!STARTS.has(event.type)) return;
+      entry.pointerdown = event.type === "pointerdown";
       const target = typeof event.composedPath === "function" ? event.composedPath()[0] : event.target;
       entry.blocked = describe(target);
     }
@@ -2898,7 +2903,8 @@ export const strayPointerGuardArm = `function(scope, seq, witness) {
 /**
  * Lightweight stray-document pointer guard disarm script. Advances `maxDisarmed` for `scope` to at least `seq`,
  * removes capture listeners for `seq` and any active entry with `activeSeq <= maxDisarmed`, and returns `seq`'s
- * intercepted element description, `true` where it was a witness that saw a press, or `null`.
+ * intercepted element description, after `+` where the first event it stopped was a `pointerdown` and `-` where it
+ * wasn't, `true` where it was a witness that saw a press, or `null`.
  */
 export const strayPointerGuardDisarm = `function(scope, seq) {
   if (typeof scope !== "string" || typeof seq !== "number" || !Number.isFinite(seq)) return null;
@@ -2919,7 +2925,9 @@ export const strayPointerGuardDisarm = `function(scope, seq) {
     if (activeSeq <= state.maxDisarmed) {
       state.active.delete(activeSeq);
       entry.remove();
-      if (activeSeq === seq && typeof entry.blocked === "string") blocked = entry.blocked;
+      if (activeSeq === seq && typeof entry.blocked === "string") {
+        blocked = (entry.pointerdown === true ? "+" : "-") + entry.blocked;
+      }
       else if (activeSeq === seq && entry.landed === true) blocked = true;
     }
   }
@@ -3002,7 +3010,7 @@ export const armStrayPointerGuard = (
 
 /** What a stray guard saw: a press it stopped, or, as a witness, one that landed where it was meant to. */
 export type StrayVerdict =
-  | { readonly _tag: "Blocked"; readonly by: string }
+  | { readonly _tag: "Blocked"; readonly by: string; readonly pointerdown: boolean }
   | { readonly _tag: "Landed" }
 
 /**
@@ -3021,9 +3029,13 @@ export const disarmStrayPointerGuard = (
     (value): Option.Option<StrayVerdict> => {
       if (Option.isNone(value)) return Option.none()
       if (value.value.type === "boolean" && value.value.value === true) return Option.some({ _tag: "Landed" })
-      return value.value.type === "string"
-        ? Option.map(validateStrayBlocked(value.value.value), (by) => ({ _tag: "Blocked", by }))
-        : Option.none()
+      if (value.value.type !== "string") return Option.none()
+      const kind = value.value.value.slice(0, 1)
+      if (kind !== "+" && kind !== "-") return Option.none()
+      return Option.map(
+        validateStrayBlocked(value.value.value.slice(1)),
+        (by) => ({ _tag: "Blocked", by, pointerdown: kind === "+" })
+      )
     }
   )
 
