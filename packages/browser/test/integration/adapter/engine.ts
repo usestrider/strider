@@ -6573,6 +6573,60 @@ src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">`
             assert.deepStrictEqual(namesOf(yield* send(marked)), ["Chart", "Home"])
           }), timeout)
 
+        it.effect("text drawn in an svg names the element around it, unless the svg is marked as an image", () =>
+          Effect.gen(function*() {
+            const text = "<text>word</text>"
+            const button = (content: string) => `<button data-t>${content}</button>`
+            const svg = (attributes: string, content = text) => `<svg ${attributes}>${content}</svg>`
+            const rows: ReadonlyArray<readonly [html: string, name: string]> = [
+              [button(svg("")), "word"],
+              [button(`one${svg("")}two`), "one word two"],
+              [button(svg(`role="presentation"`)), "word"],
+              [button(svg(`aria-hidden="true"`)), ""],
+              [button(svg(`role="img"`)), ""],
+              [button(svg(`role="image"`)), ""],
+              [button(svg(`role="Graphics-Document"`)), ""],
+              [button(svg(`role="foo graphics-symbol"`)), ""],
+              [button(svg(`role="graphics-document"`, `<title>tip</title>${text}`)), "tip"],
+              [button(svg("", `<g role="graphics-symbol">${text}</g>`)), ""],
+              [button(`<span role="image">word</span>`), ""],
+              [button(svg("", `<title>tip</title>${text}`)), "tip"],
+              [button(svg("", `<title></title>${text}`)), "word"],
+              [button(`one${svg("", `<title> </title>${text}`)}two`), "one two"],
+              [button(svg(`title="attr"`)), "word"],
+              [button(svg("", "<text>one</text><text>two</text>")), "one two"],
+              [button(svg("", "<text><tspan>one</tspan><tspan>two</tspan></text>")), "onetwo"],
+              [
+                button(svg("", `<text>one</text><foreignObject width="9" height="9"><b>two</b></foreignObject>`)),
+                "one two"
+              ],
+              [button(svg("", `<rect width="5" height="5"><title>tip</title></rect>${text}`)), "tip word"],
+              [svg("data-t"), ""],
+              [svg(`data-t role="img"`), ""],
+              [svg("data-t", `<title>tip</title>${text}`), "tip"],
+              [svg(`data-t title="attr"`), "attr"],
+              [svg(`data-t title="attr"`, `<title> </title>${text}`), ""]
+            ]
+            const { send } = yield* open(backend, rows.map(([html]) => `<div>${html}</div>`).join(""))
+            const names = namesOf(yield* send(marked))
+            assert.deepStrictEqual(
+              rows.map(([html], index) => [html, names[index]]),
+              rows.map(([html, name]) => [html, name])
+            )
+          }), timeout)
+
+        it.effect("a snapshot keeps an svg's image and text under the button its text names", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(backend, `<button><svg><text>word</text></svg></button>`)
+            const snapshot = yield* send({ op: "snapshot", steps: null, interactivity: false, depth: null })
+            assert(snapshot._tag === "Snapshot")
+            const button = snapshot.root.children[0]!
+            assert.strictEqual(button.role, "button")
+            assert.deepStrictEqual(button.name, { _tag: "Accessible", value: "word" })
+            assert.strictEqual(button.children[0]!.role, "img")
+            assert.include(JSON.stringify(button.children[0]), `"word"`)
+          }), timeout)
+
         it.effect("names from content follow aria-owns after the children", () =>
           Effect.gen(function*() {
             const { send } = yield* open(
