@@ -4690,7 +4690,7 @@ export function engine(
       role !== "none" &&
       role !== "presentation" && elementsOf(dom.children(element)).some((child) => dom.localName(child) === "caption")
     // A native option is never named by what it renders
-    // Content an element marks as an image gives only through a reference or a label, legend, or caption
+    // An element marked as an image gives its content only through a reference, or a native label, legend, or caption
     const fromContent = !captioned && !isHTML(element, "option") && (context.embedded === "reference" ||
       context.embedded === "native" || (!markedAsImage(element) && (
         (role !== null && NAME_FROM_CONTENT.has(role)) ||
