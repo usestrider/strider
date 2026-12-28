@@ -166,7 +166,8 @@ export const NotReady = Schema.Union([
    * on the way to it may have been.
    */
   Schema.TaggedStruct("OutsideViewport", { unscrolled: Schema.optional(Schema.Boolean) }),
-  Schema.TaggedStruct("NotStable", {}),
+  // `frame` names the iframe that moved, on the way to the element's document; without it, the element did
+  Schema.TaggedStruct("NotStable", { frame: Schema.optionalKey(Schema.String) }),
   Schema.TaggedStruct("NoRenderingOpportunity", {}),
   Schema.TaggedStruct("Covered", { by: Schema.String }),
   /** The hit test skips `element`, the target or an iframe holding it, because its `pointer-events` is `none`. */
@@ -241,7 +242,8 @@ export type Action =
   | { readonly _tag: "Checked" }
   | { readonly _tag: "FileInput" }
   /** Answer the element's box in its viewport, and the document's scroll offset, from the round that passed. */
-  | { readonly _tag: "Measure" }
+  // `frame` says the element measured is an iframe on the way to another's document
+  | { readonly _tag: "Measure"; readonly frame?: true }
   | { readonly _tag: "None" }
 
 /** Whether the action can change the element in its applying round, before native input dispatch. */
@@ -639,6 +641,19 @@ export type Request =
    */
   | {
     readonly op: "frame"
+    /** The iframe's box as its samples saw it hold still: the answer says whether it is still there. */
+    readonly seen?: { readonly x: number; readonly y: number; readonly width: number; readonly height: number }
+    /**
+     * Once read, the iframe is watched under this token for this many rendering updates, without holding up the
+     * answer. Not one the reading scrolled.
+     */
+    readonly watch?: { readonly token: string; readonly frames: number }
+    /**
+     * The token of an earlier reading's watch: the answer waits for it, `cap` at most, and says the iframe moved unless
+     * it held still throughout and still does. A watch that is gone says nothing, so it counts as moved, and one that
+     * has seen too few rendering updates answers `unrendered`, and `blank` too when it has seen none.
+     */
+    readonly collect?: string
     /** Milliseconds available for native clipping observation; 1000 when omitted, as for reads that never scroll. */
     readonly cap?: number
     readonly steps: ReadonlyArray<Step>
@@ -992,6 +1007,16 @@ export const Response = Schema.Union([
     scroll: Point,
     /** Given an identity, whether the iframe found has it: the same iframe, holding the same frame. */
     held: Schema.optionalKey(Schema.Boolean),
+    /** Given `seen`, the iframe's description, when its box is no longer the one seen. */
+    moved: Schema.optionalKey(Schema.String),
+    /** Given `collect`, whether too few rendering updates have come to say the iframe held still. */
+    unrendered: Schema.optionalKey(Schema.Boolean),
+    /** Given `collect`, whether no rendering update at all has come. */
+    blank: Schema.optionalKey(Schema.Boolean),
+    /** Given `collect`, the iframe's box, for a later reading's `seen`. */
+    box: Schema.optionalKey(
+      Schema.Struct({ x: Schema.Number, y: Schema.Number, width: Schema.Number, height: Schema.Number })
+    ),
     /** How the iframe shows the document it holds, in this document alone. */
     shown: Schema.optionalKey(Schema.Literals(["visible", "rendered", "hidden", "boxless"])),
     /** Given `inert`, why this document makes the iframe inert, when it does. */
@@ -8467,7 +8492,11 @@ export function engine(
         state.box = rect
         const unchanged = evidence !== null && evidence.element === element && evidence.frames === checks.stable &&
           sameRect(evidence.rect, rect)
-        if (!unchanged && state.still < checks.stable + 1) reason = { _tag: "NotStable" }
+        if (!unchanged && state.still < checks.stable + 1) {
+          reason = action._tag === "Measure" && action.frame === true
+            ? { _tag: "NotStable", frame: describe(element) }
+            : { _tag: "NotStable" }
+        }
       }
       const points = reason === null && element !== undefined && (action._tag === "Point" || checks.receivesPointer)
         ? actionPoints(element, position, request.clip, checks.receivesPointer)
@@ -10622,10 +10651,81 @@ export function engine(
       : [one, frameIdentity(one), frameShown(one)]
   }
 
+  /** A watch on an iframe's box, as far as it has got. */
+  interface FrameWatch {
+    readonly iframe: Element
+    readonly box: Box
+    moved: boolean
+    /** The rendering updates it was to sample, and those it has yet to. */
+    readonly frames: number
+    left: number
+    /** The frame callback it waits on. */
+    pending: number
+    /** Settles once it has moved or has none left, which it never does in a document that renders none. */
+    readonly done: Promise<void>
+  }
+
+  /** The iframes being watched, by the token of the reading that started each. */
+  const frameWatches = new Map<string, FrameWatch>()
+  /** How long a watch is kept for a later reading to collect. */
+  const frameWatchLifetime = 10_000
+
+  const dropWatch = (token: string) => {
+    const watch = frameWatches.get(token)
+    if (watch !== undefined) cancelFrame(watch.pending)
+    frameWatches.delete(token)
+  }
+
+  /**
+   * Samples an iframe's box at each of `frames` rendering updates after a reading of it. It never samples on a timer:
+   * two timer samples may have no rendering update between them, and would call a moving iframe still.
+   */
+  const watchFrame = (token: string, iframe: Element, box: Box, frames: number) => {
+    let settle!: () => void
+    const watch: FrameWatch = {
+      iframe,
+      box,
+      moved: false,
+      frames,
+      left: frames,
+      pending: 0,
+      done: new Promise<void>((resolve) => settle = resolve)
+    }
+    const sample = () => {
+      // A replaced or dropped watch ends
+      if (frameWatches.get(token) !== watch) return
+      watch.left--
+      watch.moved = !sameRect(box, dom.getBoundingClientRect(iframe))
+      if (watch.moved || watch.left <= 0) settle()
+      else watch.pending = onFrame(sample)
+    }
+    dropWatch(token)
+    frameWatches.set(token, watch)
+    watch.pending = onFrame(sample)
+    setTimer(() => {
+      if (frameWatches.get(token) === watch) dropWatch(token)
+    }, frameWatchLifetime)
+  }
+
+  /** Waits for a watch to finish, `cap` at most. */
+  const collectFrame = (watch: FrameWatch, cap: number): Promise<void> =>
+    new Promise((resume) => {
+      const timer = setTimer(() => resume(), cap)
+      void watch.done.then(() => {
+        clearTimer(timer)
+        resume()
+      })
+    })
+
   /** Where an iframe places its frame, scrolled into view when asked, and what the pointer would hit at a point. */
   const frame = async (request: Extract<Request, { op: "frame" }>): Promise<Response> => {
     // The request's own reading, which the re-resolve after the clipping observation judges by too
     const shown = shownOf(request)
+    const watched = request.collect === undefined ? undefined : frameWatches.get(request.collect)
+    if (watched !== undefined && !watched.moved && watched.left > 0) {
+      await collectFrame(watched, request.cap ?? 1000)
+      clearTreeCaches()
+    }
     const found = resolve(request.steps, shown)
     if (found.length > 1) return strict(found, shown)
     const iframe = found[0]
@@ -10655,6 +10755,14 @@ export function engine(
       }
     }
     const rect = dom.getBoundingClientRect(iframe)
+    if (request.watch !== undefined && !scrolled) {
+      watchFrame(request.watch.token, iframe, rect, request.watch.frames)
+    }
+    const unmoved = (request.seen === undefined || sameRect(request.seen, rect)) &&
+      (request.collect === undefined ||
+        (watched !== undefined && !watched.moved && watched.iframe === iframe && sameRect(watched.box, rect)))
+    // Too few rendering updates to say it held still, which is not to say it moved
+    const unrendered = unmoved && watched !== undefined && watched.left > 0
     const style = getComputedStyle(iframe)
     const origin = {
       x: rect.left + parseFloat(style.borderLeftWidth) + parseFloat(style.paddingLeft),
@@ -10666,6 +10774,12 @@ export function engine(
       scroll: { x: scrollX, y: scrollY },
       shown: ownShown,
       ...(inertness === null ? {} : { inert: inertness }),
+      ...(unmoved ? {} : { moved: describe(iframe) }),
+      ...(unrendered ? { unrendered } : {}),
+      ...(unrendered && watched.left === watched.frames ? { blank: true } : {}),
+      ...(request.collect === undefined
+        ? {}
+        : { box: { x: rect.x, y: rect.y, width: rect.width, height: rect.height } }),
       ...(request.identity === undefined ? {} : { held: frameIdentity(iframe) === request.identity })
     }
     if (plane === undefined ? !translatedOnly(iframe, rect) : !onPlane(plane, rect)) {

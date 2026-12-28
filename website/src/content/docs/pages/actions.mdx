@@ -276,7 +276,7 @@ const clickFarCorner = Effect.fn("clickFarCorner")(function*(page: Page.Page) {
 
 A point already in view scrolls nothing. Otherwise the action finds the containers that move the point by scrolling each one, and puts back any that brings it no closer, so a container's `scroll` listeners can run even when it ends where it started.
 
-- "Stable": stopped moving. "In the viewport": scrolled there. "Receives the pointer": nothing outside the element that must receive the pointer covers the point.
+- "Stable": stopped moving, as has any iframe around the element. "In the viewport": scrolled there. "Receives the pointer": nothing outside the element that must receive the pointer covers the point.
   "Not inert": not under an `inert` attribute, nor outside the topmost open modal dialog, the one last in the
   document. That dialog and its content aren't inert even when an ancestor has `inert`. In a frame, an iframe on
   the way that is inert by the same rule, in the document it is in, makes the whole frame inert.

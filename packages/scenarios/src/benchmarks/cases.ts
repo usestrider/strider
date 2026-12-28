@@ -526,6 +526,24 @@ export const cases: ReadonlyArray<Case> = [
     },
     verify: equals("1")
   },
+  ...[false, true].map((cross): Case => ({
+    name: cross ? "click-in-cross-site-frame" : "click-in-frame",
+    description: `Click a button in a still ${
+      cross ? "cross-site" : "same-origin"
+    } iframe with default actionability, then read the frame's counter`,
+    fixture: cross ? "/benchmark-frame-click?cross" : "/benchmark-frame-click",
+    strider: Effect.fnUntraced(function*(page) {
+      const frame = page.frame(page.locator("#frame"))
+      yield* frame.getByRole("button", { name: "Increment" }).click()
+      return yield* frame.locator("#count").readText
+    }),
+    playwright: async (page) => {
+      const frame = page.frameLocator("#frame")
+      await frame.getByRole("button", { name: "Increment" }).click()
+      return frame.locator("#count").textContent()
+    },
+    verify: equals("1")
+  })),
   ...[false, true].map((frame): Case => ({
     name: frame ? "mouse-click-cross-site-frame" : "mouse-click",
     description: frame
