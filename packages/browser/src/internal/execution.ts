@@ -34,7 +34,9 @@ export interface Dispatch {
      * The action's attempt this round belongs to, which a new attempt replaces: a `noWaitAfter` locator handler
      * runs once an attempt. Without one, once the operation.
      */
-    attempt?: object
+    attempt?: object,
+    /** What the action's earlier rounds saw of the iframes on the way. */
+    held?: Runtime.FrameEvidence
   ) => Effect.Effect<Runtime.Answer | { readonly _tag: "Restart" } | Runtime.Navigating, Failure>
   readonly expect: (
     runtime: Runtime.Runtime,
@@ -97,7 +99,8 @@ export const annotateWith = (page: Model.PageEntry, annotate: Annotate | undefin
 }
 
 export const ordinary: Dispatch = {
-  action: (runtime, page, request, id, at, final) => Runtime.sendAction(runtime, page, request, id, at, final === true),
+  action: (runtime, page, request, id, at, final, _attempt, held) =>
+    Runtime.sendAction(runtime, page, request, id, at, final === true, held),
   expect: Runtime.send,
   handle: () => Effect.succeed(false),
   handlers: false,

@@ -527,6 +527,23 @@ paused to draw an `overlay.actions` annotation withholds the token. The engine r
   dispatch input using stale readiness. Moving the entire wait under the input permit would also block other actions
   while a target isn't ready.
 
+**Stable covers the iframes around the element.** A box read in the element's own document doesn't change when an
+iframe around it moves, so each iframe on the way is held to the same rule in the document that holds it. An action
+watches it there: a reading before the element's checks takes its box as a baseline and samples it at the same number
+of rendering updates without holding up its answer, and a later reading collects the result. That later reading is the
+one that maps a point through the iframe, or one the round makes where it maps none, and a round that acts or arms a
+guard in the page collects before it is sent when it has no earlier boxes to compare with. A watch counts rendering
+updates only: two samples taken on a timer may have none between them and would call a moving iframe still. A round
+with too few updates before its cap expires isn't ready, saying the page rendered no frame only where the element's
+own check would. A watch that is gone counts as movement, and one that expires or is replaced cancels its frame
+callback. A round with the stability token compares with the boxes the first round saw, each kept with its iframe's
+identity, so another iframe in the same place starts over. A capture samples its iframes beside the element instead,
+on the element's own rule, and carries the samples between rounds, so it leaves nothing in the page. Rejected:
+sampling beside the element in an action's round, whose two answers arrive on the same rendering update, which stock
+Firefox on Linux holds back for about 40 ms, and whose timer is wrong for input; sampling the iframes before the
+element in every round, which adds their whole wait to every action in a frame; and comparing only the two readings,
+which can fall within one rendering update.
+
 **A value means the same on every backend.** Where backends measure differently, Strider measures once itself. HAR
 timings are an example. Chromium, Firefox, and WebKit each time a response on their own base, so `wait` and `receive`
 are measured on the library's monotonic clock. Recording each backend's own timings would make one HAR mean three
@@ -1050,7 +1067,7 @@ Rejected: an unbounded resumption, which lets a page that stops answering after 
 
 ## An element capture waits for its element to be visible and still
 
-`page.screenshot({ area: { element } })` waits, within its deadline, for the element to be visible, its own box with a positive width and height (so a `display: contents` element, which has none, never passes on what its content shows), and its box to hold still across 2 animation frames, then captures the box the passing check measured, as Playwright's element screenshot does: a capture of an element just shown, or still moving, gave a different image on each browser (hidden, mid-move, refused as empty on Firefox, or transparent on WebKit). `checks: { visible, stable }` turns either wait off, and with both off the box is read once, as it is; a locator that matches nothing then fails at once with `NoMatch`, and otherwise waits, since nothing is visible yet. The capture scrolls nothing, as a clip is captured off-screen without scrolling, and a `ReadonlyPage` can capture. A document that renders no frame, as Chromium's and Firefox's out-of-view cross-site iframes and a page in the background, still runs its timers, which can move the element, so a capture waits 100 ms for each frame at most and then samples the box on a timer, each sample a full 100 ms after the last, even across rounds of checks; each round answers its samples and the capture sends them with the next, so a timer the browser throttles still adds up while the page keeps nothing between rounds; samples of another element, or from a document since replaced, are ignored; a box that keeps changing times out as not stable. Actions keep refusing a page that renders nothing, since their input needs it rendered.
+`page.screenshot({ area: { element } })` waits, within its deadline, for the element to be visible, its own box with a positive width and height (so a `display: contents` element, which has none, never passes on what its content shows), and its box, and that of each iframe around it, to hold still across 2 animation frames, then captures the box the passing check measured, as Playwright's element screenshot does: a capture of an element just shown, or still moving, gave a different image on each browser (hidden, mid-move, refused as empty on Firefox, or transparent on WebKit). `checks: { visible, stable }` turns either wait off, and with both off the box is read once, as it is; a locator that matches nothing then fails at once with `NoMatch`, and otherwise waits, since nothing is visible yet. The capture scrolls nothing, as a clip is captured off-screen without scrolling, and a `ReadonlyPage` can capture. A document that renders no frame, as Chromium's and Firefox's out-of-view cross-site iframes and a page in the background, still runs its timers, which can move the element, so a capture waits 100 ms for each frame at most and then samples the box on a timer, each sample a full 100 ms after the last, even across rounds of checks; each round answers its samples and the capture sends them with the next, the element's and each iframe's, so a timer the browser throttles still adds up while the page keeps nothing between rounds; samples of another element, or from a document since replaced, are ignored; a box that keeps changing times out as not stable. Actions keep refusing a page that renders nothing, since their input needs it rendered.
 
 Rejected: measuring now, which a capture did before, and which made visual tests flaky per browser; Playwright's wait with no way to turn it off, which leaves no way to capture an element mid-transition; scrolling each iframe on the way into view, as actions do, which moves a page the caller may only read and departs from capturing off-screen areas without scrolling; passing `stable` at once when the document renders nothing, since its timers can still move the element; and keeping the samples in the page between rounds, since they belong to the capture: the page would have to be told when each capture ends, which a capture that fails or is interrupted may be unable to do and would have to wait for on an unresponsive page, and any limit on what it keeps would drop the samples of captures still running.
 
@@ -2634,16 +2651,17 @@ the page declares with `<link rel="icon">` at another URL stays a request.
 
 When an element is named from its content, a descendant in that content contributes only if its role allows it: the
 roles always named from content, no role, and the structural roles w3c/aria#1821 lists, such as `generic`, `list`,
-`paragraph`, and `table`. Inside an `aria-labelledby` or `aria-describedby` target or a native label, legend, or caption,
-every descendant counts. A `table` with a `caption` element is the exception, as in Chromium: it gives its content only
-when the innermost of those traversals is an ARIA reference, so not through a native label inside one, unless its role
-is `none` or `presentation`. Chromium, Firefox, and Playwright compute names this way, so a nested tree item's group or a
-heading's `alert` adds nothing. Names keep U+00A0 as accname's flat string does, while name matching collapses
-whitespace on both sides and folds it into a space, as Playwright's role selector does. Snapshot names fold it too, as
-Playwright's aria snapshot does: a snapshot is text to read and diff, where a non-breaking space can't be seen.
-Rejected: recursing into every child, which gave names no browser reports, and exact matches that tell a non-breaking
-space from a space, which would make a name typed with an ordinary space miss a `&nbsp;` the page author chose for
-layout.
+`paragraph`, and `table`. An `svg` with no role of its own counts as a container, as in Chromium, though its role to a
+query is `img`, so a button labelled by text drawn in it has that name; one the page marks as an image doesn't count.
+Inside an `aria-labelledby` or `aria-describedby` target or a native label, legend, or caption, every descendant counts.
+A `table` with a `caption` element is the exception, as in Chromium: it gives its content only when the innermost of
+those traversals is an ARIA reference, so not through a native label inside one, unless its role is `none` or
+`presentation`. Chromium, Firefox, and Playwright compute names this way, so a nested tree item's group or a heading's
+`alert` adds nothing. Names keep U+00A0 as accname's flat string does, while name matching collapses whitespace on both
+sides and folds it into a space, as Playwright's role selector does. Snapshot names fold it too, as Playwright's aria
+snapshot does: a snapshot is text to read and diff, where a non-breaking space can't be seen. Rejected: recursing into
+every child, which gave names no browser reports, and exact matches that tell a non-breaking space from a space, which
+would make a name typed with an ordinary space miss a `&nbsp;` the page author chose for layout.
 
 ## Native names are the ones Chromium computes where the specifications and Playwright disagree
 
@@ -3366,22 +3384,22 @@ press didn't; a click is sent only where both the press and the release landed. 
 it and the press starts leaves the guard only the release, so a gesture whose press another document stops is sent
 again. On Chromium a resolved `GuardDecided` binding verdict takes precedence over an inconclusive target removal reply,
 so a gesture whose first event the target already accepted (such as the first click of `dblclick` or a `tap` whose
-handler removes its iframe) is never retried even if a later event lands in another document. All three events count as a start because a press can reach a document without its
-`pointerdown`: a page's earlier listener can stop it, and a press made while another button is held fires only
-`mousedown`. A stray guard reports whether the event it first stopped was a `pointerdown`. Where none did, and the
-target's guard gives no answer because its document is gone, the gesture began in the target and is delivered: Firefox
-sends the parent the rest of a tap whose `touchstart` removes its iframe, from `mousedown` on. A live target document
-whose guard decided nothing still means the gesture was stray. Rejected: counting `pointerdown` alone, which lets a
-stray press through to the wrong element. On single-document pages no stray guard calls are made; navigating sibling
-frames are skipped, and per-document failures on unrelated frames (gone, sandboxed without scripts, crashed) are
-tolerated. Each stray guard is keyed by a per-connection, per-page scope (`${runtime.guardScope}:${page.id}`) and a
-strictly monotonic sequence number allocated under `page.input`; disarming advances that scope's watermark
-(`maxDisarmed`, O(1) memory with no eviction) and removes any active guard at or below it, so any out-of-order or
-delayed arm is a no-op without colliding across independent connections. Non-navigating stray disarms settle before
-releasing `page.input`, and any stray removal still in flight on exit, failure, or interruption holds `page.input`
-closed via `page.inputGuard` (`failOnError: false`) until it settles or its document ends (except while only a
-child-frame navigation holds that child's removal, re-acquiring the hold if the child document survives), while letting
-the interrupted caller return promptly.
+handler removes its iframe) is never retried even if a later event lands in another document. All three events count as
+a start because a press can reach a document without its `pointerdown`: a page's earlier listener can stop it, and a
+press made while another button is held fires only `mousedown`. A stray guard reports whether the event it first stopped
+was a `pointerdown`. Where none did, and the target's guard gives no answer because its document is gone, the gesture
+began in the target and is delivered: Firefox sends the parent the rest of a tap whose `touchstart` removes its iframe,
+from `mousedown` on. A live target document whose guard decided nothing still means the gesture was stray. Rejected:
+counting `pointerdown` alone, which lets a stray press through to the wrong element. On single-document pages no stray
+guard calls are made; navigating sibling frames are skipped, and per-document failures on unrelated frames (gone,
+sandboxed without scripts, crashed) are tolerated. Each stray guard is keyed by a per-connection, per-page scope
+(`${runtime.guardScope}:${page.id}`) and a strictly monotonic sequence number allocated under `page.input`; disarming
+advances that scope's watermark (`maxDisarmed`, O(1) memory with no eviction) and removes any active guard at or below
+it, so any out-of-order or delayed arm is a no-op without colliding across independent connections. Non-navigating stray
+disarms settle before releasing `page.input`, and any stray removal still in flight on exit, failure, or interruption
+holds `page.input` closed via `page.inputGuard` (`failOnError: false`) until it settles or its document ends (except
+while only a child-frame navigation holds that child's removal, re-acquiring the hold if the child document survives),
+while letting the interrupted caller return promptly.
 
 The calls that put the stray guards on, and that take every guard off, go to all their documents at once, except on
 Firefox. It answers calls sent together back to back, and holds an answer written straight after another until the first

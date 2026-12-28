@@ -373,11 +373,14 @@ const activate = (page: Model.PageEntry, state: State) => {
           )
         ))
     }),
-    action: (runtime, target, request, id, at, final, attempt) =>
+    action: (runtime, target, request, id, at, final, attempt, held) =>
       dispatch(
         Runtime.sendCooperative<Execution.Failure, never>(runtime, target, request, id, at, (_route, last) =>
-          check(state, last, asTimeout, attempt === undefined ? undefined : { attempt }), { final: final === true }),
-        Runtime.sendAction(runtime, target, request, id, at, final === true)
+          check(state, last, asTimeout, attempt === undefined ? undefined : { attempt }), {
+          final: final === true,
+          held
+        }),
+        Runtime.sendAction(runtime, target, request, id, at, final === true, held)
       ),
     expect: (runtime, target, request, id, at) =>
       dispatch(

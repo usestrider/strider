@@ -3297,6 +3297,76 @@ export const engine = (backend: Backend) =>
             assert.strictEqual(response.reason._tag, "NoRenderingOpportunity")
           }), timeout)
 
+        // The iframe moves only as a rendering update arrives, and they come 250 ms apart, or never: no browser can be
+        // made to render one document that seldom, so the engine's frame callback is held back
+        const watched = Effect.fnUntraced(function*(updates: "seldom" | "never") {
+          const { send } = yield* open(
+            backend,
+            `<iframe style="position:absolute;left:0;top:0"></iframe>`,
+            updates === "never"
+              ? "() => { globalThis.requestAnimationFrame = () => 0 }"
+              : `() => {
+                let left = 0
+                globalThis.requestAnimationFrame = (callback) => setTimeout(() => {
+                  document.querySelector("iframe").style.left = (left += 10) + "px"
+                  callback(performance.now())
+                }, 250)
+              }`
+          )
+          const read: Extract<Engine.Request, { op: "frame" }> = {
+            op: "frame",
+            steps: [{ _tag: "Css", selector: "iframe" }],
+            scroll: false,
+            point: null
+          }
+          yield* send({ ...read, watch: { token: updates, frames: 2 } })
+          // No wait can end early where no update arrives
+          const response = yield* send({ ...read, collect: updates, cap: updates === "never" ? 200 : 1000 })
+          assert(response._tag === "Frame", JSON.stringify(response))
+          return response
+        })
+
+        it.effect("says an iframe moved when its rendering updates come seldom", () =>
+          Effect.gen(function*() {
+            const response = yield* watched("seldom")
+            assert.isDefined(response.moved)
+          }), timeout)
+
+        it.effect("says nothing of whether an iframe held still when no rendering update arrives", () =>
+          Effect.gen(function*() {
+            const response = yield* watched("never")
+            assert.strictEqual(response.unrendered, true)
+            assert.isUndefined(response.moved)
+          }), timeout)
+
+        it.effect("an expired iframe watch releases its pending frame callback", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(
+              backend,
+              "<iframe></iframe>",
+              `() => {
+                globalThis.pending = new Map()
+                globalThis.requestAnimationFrame = callback => { pending.set(1, callback); return 1 }
+                globalThis.cancelAnimationFrame = id => pending.delete(id)
+                const timer = globalThis.setTimeout.bind(globalThis)
+                globalThis.setTimeout = (callback, delay) => timer(callback, delay === 10000 ? 0 : delay)
+              }`
+            )
+            const read: Extract<Engine.Request, { op: "frame" }> = {
+              op: "frame",
+              steps: [{ _tag: "Css", selector: "iframe" }],
+              scroll: false,
+              point: null
+            }
+            yield* send({ ...read, watch: { token: "expired", frames: 2 } })
+            yield* call("() => new Promise(resolve => setTimeout(resolve, 20))", [])
+            const response = yield* send({ ...read, collect: "expired", cap: 10 })
+            assert(response._tag === "Frame" && response.moved !== undefined)
+            const pending = yield* call("() => pending.size", [])
+            assert(pending._tag === "Value" && pending.value.type === "number")
+            assert.strictEqual(pending.value.value, 0)
+          }), timeout)
+
         const measure = (stable: number): Extract<Engine.Request, { op: "act" }> => ({
           op: "act",
           steps: [{ _tag: "Css", selector: "#go" }],
@@ -6856,6 +6926,162 @@ src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">`
               `<svg><g data-t><title>Chart</title><circle r="1"></circle></g><a data-t href="#" xlink:title="Home"><text>x</text></a></svg>`
             )
             assert.deepStrictEqual(namesOf(yield* send(marked)), ["Chart", "Home"])
+          }), timeout)
+
+        it.effect("text drawn in an svg names the element around it, unless the svg is marked as an image", () =>
+          Effect.gen(function*() {
+            const text = "<text>word</text>"
+            const button = (content: string) =>
+              `<button data-t>${content}</button>`
+            const svg = (attributes: string, content = text) =>
+              `<svg ${attributes}>${content}</svg>`
+            const path = `<path d="M0 0h5v5z"/>`
+            const capitalized = (content: string) =>
+              `<button data-t style="text-transform: capitalize">${content}</button>`
+            const rows: ReadonlyArray<readonly [html: string, name: string]> = [
+              [button(svg("")), "word"],
+              [`<div role="listbox"><div data-t role="option">${svg("")}</div></div>`, "word"],
+              [button(`one${svg("")}two`), "one word two"],
+              [button(svg(`role="presentation"`)), "word"],
+              [button(svg(`aria-hidden="true"`)), ""],
+              [button(svg(`role="img"`)), ""],
+              [button(svg(`role="image"`)), ""],
+              [button(svg(`role="Graphics-Document"`)), ""],
+              [button(svg(`role="foo graphics-symbol"`)), ""],
+              [button(`one${svg(`role="comment image"`)}two`), "one two"],
+              [button(`one${svg(`role="graphics-object image"`)}two`), "one word two"],
+              [button(svg(`role="graphics-document"`, `<title>tip</title>${text}`)), "tip"],
+              [button(svg("", `<g role="graphics-symbol">${text}</g>`)), ""],
+              [button(`<span role="image">word</span>`), ""],
+              [button(svg("", `<title>tip</title>${text}`)), "tip"],
+              [button(svg("", `<title></title>${text}`)), "word"],
+              [button(`one${svg("", `<title> </title>${text}`)}two`), "one two"],
+              [button(svg(`title="attr"`)), "word"],
+              [button(svg(`title="attr"`, "<text></text>")), "attr"],
+              [button(svg(`title="attr"`, `<text aria-hidden="true">word</text>`)), "attr"],
+              [button(svg(`role="graphics-symbol button"`)), ""],
+              [button(`<span role="image link">word</span>`), ""],
+              [`<div data-t role="button">one<h3 role="graphics-document">word</h3>two</div>`, "one two"],
+              // A blank svg goes on to its title attribute, as an icon's markup on several lines has it
+              [button(svg(`title="attr"`, `\n  ${path}\n`)), "attr"],
+              [button(`one${svg(`title="attr"`, ` ${path} `)}two`), "one attr two"],
+              [button(svg("", `<g title="attr"><text></text></g>`)), "attr"],
+              [button(`one${svg("", `<text title="attr"> </text>`)}two`), "one two"],
+              [button(`one${svg("", `<text><tspan title="attr"></tspan></text>`)}two`), "one two"],
+              // Inside another element's name, a title attribute counts on SVG that draws something other than text, or
+              // that has a role or takes focus, and through a reference on any
+              [button(svg(`title="outer"`, `<text title="attr"></text>`)), "outer"],
+              [button(svg("", `<text>word<tspan title="attr"></tspan>more</text>`)), "wordmore"],
+              [button(`one${svg("", `<text><a title="attr"></a></text>`)}two`), "one two"],
+              [button(`one${svg("", `<text><a href="#" title="attr"></a></text>`)}two`), "one attr two"],
+              [button(`one${svg("", `<text role="img" title="attr"></text>`)}two`), "one attr two"],
+              [button(`one${svg("", `<text tabindex="0" title="attr"></text>`)}two`), "one attr two"],
+              [button(`one${svg("", `<defs title="attr"></defs>`)}two`), "one two"],
+              [
+                `<span id="r">one${svg("", `<text title="attr"></text>`)}two</span>` +
+                `<button data-t aria-labelledby="r"></button>`,
+                "one attr two"
+              ],
+              [`<label for="f">one${svg("", `<text title="attr"></text>`)}two</label><input data-t id="f">`, "one two"],
+              [
+                `<label for="xl">one${svg("", `<text><a xlink:href="#" title="attr"></a></text>`)}two</label>` +
+                `<input data-t id="xl">`,
+                "one attr two"
+              ],
+              [
+                `<label for="gs">one${svg("", `<text role="graphics-symbol" title="attr"></text>`)}two</label>` +
+                `<input data-t id="gs">`,
+                "one attr two"
+              ],
+              [
+                `<label for="fn">one${
+                  svg("", `<text onfocus="1" title="attr"></text>`)
+                }two</label><input data-t id="fn">`,
+                "one attr two"
+              ],
+              [button(`one${svg("", `<defs tabindex="-1" title="attr"></defs>`)}two`), "one two"],
+              [button(`one${svg("", `<text role="strong" title="attr"></text>`)}two`), "one two"],
+              [`<button data-t title="bt">${svg(`role="presentation" title="attr"`, "<text></text>")}</button>`, "bt"],
+              [
+                button(`one${svg("", `<g role="presentation" aria-live="polite" title="attr"></g>`)}two`),
+                "one attr two"
+              ],
+              // An image role keeps content out of the element's own name, but not out of a reference to it
+              [`<h3 data-t role="image">word</h3>`, ""],
+              [svg(`data-t role="image button"`), ""],
+              [`<span id="k" role="image">word</span><button data-t aria-labelledby="k"></button>`, "word"],
+              [button(svg("", "<text>one</text><text>two</text>")), "one two"],
+              [button(svg("", "<text><tspan>one</tspan><tspan>two</tspan></text>")), "onetwo"],
+              [
+                button(svg("", `<text>one</text><foreignObject width="9" height="9"><b>two</b></foreignObject>`)),
+                "one two"
+              ],
+              [button(svg("", `<rect width="5" height="5"><title>tip</title></rect>${text}`)), "tip word"],
+              [svg("data-t"), ""],
+              [svg(`data-t role="img"`), ""],
+              [svg("data-t", `<title>tip</title>${text}`), "tip"],
+              [svg(`data-t title="attr"`), "attr"],
+              [svg(`data-t title="attr"`, `<title> </title>${text}`), ""],
+              // A word ends at each svg text, in an SVG link too, but not between the spans of one
+              [capitalized(svg("", "<text>one</text><text>two</text>")), "One Two"],
+              [capitalized(svg("", "<a><text>one</text><text>two</text></a>")), "One Two"],
+              [capitalized(svg("", "<text><tspan>one</tspan><tspan>two</tspan></text>")), "Onetwo"],
+              [capitalized(`<span>one<div>two</div>three${svg("")}</span>`), "One Two three Word"],
+              [capitalized(`one${svg(`title="attr"`, ` ${path} `)}two`), "One attr Two"],
+              // An svg element draws no generated content, whatever its computed style says, but a foreignObject does
+              [button(svg(`class="b"`, path)), ""],
+              [button(svg(`class="b" title="attr"`, path)), "attr"],
+              [button(`one${svg(`class="b"`)}two`), "one word two"],
+              [button(svg(`role="presentation" class="b"`, path)), ""],
+              [button(svg("", `<text class="b">word</text>`)), "word"],
+              [capitalized(svg("", `<text class="b">word</text>`)), "Word"],
+              [
+                button(svg("", `<foreignObject class="b" width="50" height="50"><span>word</span></foreignObject>`)),
+                "Bword"
+              ],
+              [svg(`data-t role="button" class="b"`), "word"],
+              // Read through a hidden reference, where nothing has a box
+              [
+                `<div id="hidden" hidden>${svg("", "<text>one</text><text>two</text>")}</div>` +
+                `<button data-t aria-labelledby="hidden"></button>`,
+                "one two"
+              ]
+            ]
+            const { send } = yield* open(
+              backend,
+              `<style>.b::before { content: "B" }</style>` +
+                rows.map(([html]) =>
+                  `<div>${html}</div>`
+                ).join("")
+            )
+            const names = namesOf(yield* send(marked))
+            assert.deepStrictEqual(
+              rows.map(([html], index) => [html, names[index]]),
+              rows.map(([html, name]) => [html, name])
+            )
+          }), timeout)
+
+        it.effect("a snapshot reads no generated content of an svg element", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<style>.b::before { content: "B" }</style><button><svg class="b"><path d="M0 0h5v5z"/></svg></button>`
+            )
+            const snapshot = yield* send({ op: "snapshot", steps: null, interactivity: false, depth: null })
+            assert(snapshot._tag === "Snapshot")
+            assert.notInclude(JSON.stringify(snapshot.root), `"B"`)
+          }), timeout)
+
+        it.effect("a snapshot keeps an svg's image and text under the button its text names", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(backend, `<button><svg><text>word</text></svg></button>`)
+            const snapshot = yield* send({ op: "snapshot", steps: null, interactivity: false, depth: null })
+            assert(snapshot._tag === "Snapshot")
+            const button = snapshot.root.children[0]!
+            assert.deepStrictEqual(button.role, { _tag: "Aria", role: "button" })
+            assert.deepStrictEqual(button.name, { _tag: "Accessible", value: "word" })
+            assert.deepStrictEqual(button.children[0]!.role, { _tag: "Aria", role: "img" })
+            assert.include(JSON.stringify(button.children[0]), `"word"`)
           }), timeout)
 
         it.effect("names from content follow aria-owns after the children", () =>

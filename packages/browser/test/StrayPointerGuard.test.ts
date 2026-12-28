@@ -179,7 +179,8 @@ const makeHarness = Effect.fnUntraced(function*(options: {
                       draggable: false,
                       checked: null,
                       fill: null,
-                      selected: null
+                      selected: null,
+                      box: { rect: { x: 0, y: 0, width: 100, height: 100 }, scroll: { x: 0, y: 0 } }
                     })
                   }
                 } as const
@@ -337,7 +338,8 @@ describe.each([false, true])("multi-document pointer guard, answersInTurn: %s", 
               draggable: false,
               checked: null,
               fill: null,
-              selected: null
+              selected: null,
+              box: { rect: { x: 0, y: 0, width: 100, height: 100 }, scroll: { x: 0, y: 0 } }
             }
           },
           onEvaluate: (_document, _realm, call) =>
@@ -553,7 +555,8 @@ describe.each([false, true])("multi-document pointer guard, answersInTurn: %s", 
               draggable: false,
               checked: null,
               fill: null,
-              selected: null
+              selected: null,
+              box: { rect: { x: 0, y: 0, width: 100, height: 100 }, scroll: { x: 0, y: 0 } }
             }
             : request.op === "disarm"
             ? { _tag: "Guarded", blocked: null, decided: false }
@@ -613,7 +616,8 @@ describe.each([false, true])("multi-document pointer guard, answersInTurn: %s", 
             draggable: false,
             checked: null,
             fill: null,
-            selected: null
+            selected: null,
+            box: { rect: { x: 0, y: 0, width: 100, height: 100 }, scroll: { x: 0, y: 0 } }
           }
           : undefined,
       onEvaluate: (_document, _realm, call) => {
