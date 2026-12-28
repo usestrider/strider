@@ -510,12 +510,22 @@ export const slice = (
           }))
         }), timeout)
 
-      it.effect("reports no request for a data: document or a data: image on it", () =>
+      it.effect("reports no request for data: loads, which catch-all routes don't hold up", () =>
         Effect.gen(function*() {
           const served = yield* site
           const sentinel = `${served.origin}/json?after=data`
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* SharedContext.newPage
+            // Catch-all routes at both phases: a local load they held, or were wrongly told to, must still load
+            const routed: Array<string> = []
+            yield* page.route("**/*", ({ request }) =>
+              Effect.sync(() => routed.push(request.url)).pipe(Effect.andThen(Route.fallthrough)))
+            yield* page.route(
+              "**/*",
+              ({ request }) =>
+                Effect.sync(() => routed.push(request.url)).pipe(Effect.andThen(Route.fallthrough)),
+              { phase: "response" }
+            )
             const requests = yield* NetworkRequest.stream(page)
             const collected = yield* requests.pipe(
               Stream.map((request) => request.url),
@@ -523,12 +533,27 @@ export const slice = (
               Stream.runCollect,
               Effect.forkChild
             )
-            yield* page.goto(`data:text/html,${encodeURIComponent(`<img src="data:image/gif;base64,${gif}">`)}`, {
-              waitUntil: "load"
-            })
+            const navigation = yield* page.goto(
+              `data:text/html,${encodeURIComponent(`<img src="data:image/gif;base64,${gif}">`)}`,
+              { waitUntil: "load" }
+            )
+            assert(navigation._tag === "Committed", String(navigation))
             // A request to the site after the load marks the end of what the page reported
             yield* page.evaluateInMainWorld((url) => void fetch(url, { mode: "no-cors" }).catch(() => {}), sentinel)
             assert.deepStrictEqual(Array.from(yield* Fiber.join(collected)), [sentinel])
+            const framed = `data:text/html,${encodeURIComponent("<script>parent.postMessage('framed', '*')</script>")}`
+            const html = `<link rel="icon" href="data:image/gif;base64,${gif}">` +
+              `<script>window.framed = new Promise((resolve) => onmessage = (event) => resolve(event.data))</script>` +
+              `<iframe src="${framed}"></iframe>`
+            const host = `${served.origin}/fixture?html=${encodeURIComponent(html)}`
+            yield* page.goto(host, { waitUntil: "load" })
+            assert.strictEqual(
+              yield* page.evaluateInMainWorld(() => (globalThis as unknown as { framed: Promise<string> }).framed),
+              "framed"
+            )
+            // The browser writes the host's URL its own way, so match it by its path
+            assert.isTrue(routed.some((url) => url.startsWith(`${served.origin}/fixture?`)), String(routed))
+            assert.deepStrictEqual(routed.filter((url) => url.startsWith("data:")), [])
           }))
         }), timeout)
 

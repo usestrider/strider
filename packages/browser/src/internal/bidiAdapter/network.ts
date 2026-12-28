@@ -57,8 +57,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       let held = request === undefined ? undefined : heldBy(request)
       let claim: Pick<HeldCommand, "expected" | "from"> | undefined
       if (request === undefined && Urls.answeredLocally(data.url)) {
-        // The browser answers it itself: no request, and no route sees it, so a pause for it goes on at once
-        if (params.isBlocked) state.buffer.later(continued(state, "request", data.request))
+        // The browser answers it itself: no request, and no route sees it. Nothing is continued, at either phase:
+        // Firefox announces a `data:` load as blocked as its channel opens, and never holds it.
         return
       }
       const context = networkContextOf(state, params, request)
@@ -216,9 +216,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     .on(Network.responseStarted, (params, { state }) => {
       const request = state.requests.get(params.request.request)
       if (request === undefined) {
-        if (
-          params.isBlocked && (Urls.answeredLocally(params.request.url) || state.siteIcons.has(params.request.request))
-        ) {
+        // A site icon's response is held, unlike a local URL's (beforeRequestSent above)
+        if (params.isBlocked && state.siteIcons.has(params.request.request)) {
           state.buffer.later(continued(state, "response", params.request.request))
         }
         return

@@ -11845,6 +11845,75 @@ it.effect("retires terminal BiDi responses without evicting an active redirect s
     assert.strictEqual(state.requests.size, 1000)
   }))
 
+/**
+ * Firefox 158 says a `data:` load its parent process makes (a navigation, an iframe, the page's icon) is blocked
+ * under an intercept, at both phases, but never holds it: a continue fails with "no such request".
+ */
+describe("BiDi blocked local URLs", () => {
+  const blocked = (request: string, url: string, destination: string) => ({
+    context: "C1",
+    userContext: "default",
+    navigation: null,
+    timestamp: 1,
+    redirectCount: 0,
+    isBlocked: true,
+    request: {
+      request,
+      url,
+      method: "GET",
+      headers: [],
+      initiatorType: null,
+      destination,
+      bodySize: 0
+    },
+    response: {
+      url,
+      status: 200,
+      statusText: "OK",
+      protocol: "",
+      headers: [],
+      fromCache: false,
+      bytesReceived: 0
+    }
+  })
+  const continues = Effect.fnUntraced(function*(params: ReturnType<typeof blocked>, ...events: Array<string>) {
+    const { state, page, sent } = yield* withPage({
+      "network.continueRequest": {},
+      "network.continueResponse": {}
+    })
+    page.document!.url = "http://site.test/"
+    const handlers = Network.register(Kit.handlers<State.Event>())
+    for (const event of events) {
+      handlers.apply(event, params, { state })
+      // The fold's flush can run before the next event arrives, so nothing later in it can take the command back
+      yield* state.buffer.flush
+      yield* Effect.yieldNow
+    }
+    return sent.filter((method) => method.startsWith("network.continue"))
+  })
+
+  it.effect("sends no continueRequest for a data: request", () =>
+    Effect.gen(function*() {
+      const params = blocked("local", "data:image/png;base64,AAAA", "image")
+      assert.deepStrictEqual(yield* continues(params, "network.beforeRequestSent"), [])
+    }))
+
+  it.effect("sends no continueResponse for a data: response", () =>
+    Effect.gen(function*() {
+      const params = blocked("local", "data:image/png;base64,AAAA", "image")
+      assert.deepStrictEqual(yield* continues(params, "network.responseStarted"), [])
+    }))
+
+  it.effect("continues a blocked HTTP site icon at both phases", () =>
+    Effect.gen(function*() {
+      const params = blocked("icon", "http://site.test/favicon.ico", "image")
+      assert.deepStrictEqual(yield* continues(params, "network.beforeRequestSent", "network.responseStarted"), [
+        "network.continueRequest",
+        "network.continueResponse"
+      ])
+    }))
+})
+
 describe("BiDi site icon lifetime", () => {
   for (const ending of ["terminal redirect", "context close"] as const) {
     it.effect(`forgets a hidden icon after ${ending}`, () =>
