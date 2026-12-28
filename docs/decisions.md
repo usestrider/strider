@@ -2689,6 +2689,25 @@ the hint, which matches no browser. Rejected: the HTML-AAM draft as written, whi
 such as a table's summary and an image input's value; and Playwright's `roleUtils`, which reads no label on a submit,
 reset, or button input and names one with a blank value `Submit` or `Reset`.
 
+## Generated text counts beside what doesn't
+
+A `::before` or `::after` that holds a string or a quote mark beside a counter or an image keeps the string and the
+mark, in names and in snapshot text, as Chromium's accessibility tree does; the counter's own text and the image add
+nothing. Quote marks follow the computed `quotes` and, under `auto`, the language. Rejected: Playwright's reading,
+which drops the whole pseudo-element and so loses text the page shows; resolving counters' values, which Chromium
+itself leaves out of the names of visible content; and counting quote depth over the whole document, which would read
+two styles of every element on the page for one mark. Depth is counted from the element's ancestors, so it is
+Chromium's wherever quotes are balanced.
+
+## Skipped content doesn't count in a reference
+
+A hidden element named by `aria-labelledby`, `aria-describedby`, `aria-errormessage`, or a native label, legend, or
+caption gives its hidden text, but what the browser skips, under `content-visibility: hidden` or in a closed
+`details`, counts as absent without `includeHidden`, so the next source applies. Chromium, Firefox, and stock WebKit
+all read nothing there, and the accessible name specification, which counts a hidden target, says nothing of skipped
+content. A closed `details` or `content-visibility: hidden` that is itself inside `display: none` skips nothing.
+Reading skipped content as Playwright does was rejected: it finds an element by a name no screen reader gives it.
+
 ## A role that prohibits a name gives none
 
 An element whose role prohibits a name, such as `paragraph`, `code`, or an explicit `generic`, has none, focusable or

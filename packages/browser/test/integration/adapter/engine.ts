@@ -4244,8 +4244,110 @@ export const engine = (backend: Backend) =>
                   child.role
                 )
               ],
-              [["Fallback", "Hidden label", "Owned text"], [{ _tag: "Aria", role: "strong" }]]
+              [["Fallback", "", "Owned text"], [{ _tag: "Aria", role: "strong" }]]
             )
+          }), timeout)
+
+        it.effect("leaves skipped content out of the names that references and labels give", () =>
+          Effect.gen(function*() {
+            // Skipped content counts for nothing, unless it's inside `display: none`, where all of it does
+            const { send } = yield* open(
+              backend,
+              `<style>.generated::before { content: "gen" }</style>
+<button data-t aria-labelledby="a">fallback</button><details><summary>s</summary><span id="a">hello</span></details>
+<button data-t aria-labelledby="b">fallback</button><div style="content-visibility:hidden"><span id="b">hello</span></div>
+<button data-t aria-labelledby="c">fallback</button><div hidden="until-found"><span id="c">hello</span></div>
+<button data-t aria-labelledby="d">fallback</button><div style="content-visibility:hidden"><span id="d" class="generated"></span></div>
+<button data-t aria-labelledby="e">fallback</button><details><summary>s</summary><div style="display:none"><span id="e">hello</span></div></details>
+<button data-t aria-labelledby="f">fallback</button><div style="content-visibility:hidden"><span id="f" style="display:contents">hello</span></div>
+<button data-t aria-labelledby="g">fallback</button><select style="content-visibility:hidden"><option id="g">hello</option></select>
+<button data-t aria-labelledby="h">fallback</button><div style="display:none"><div style="content-visibility:hidden"><span id="h">hello</span></div></div>
+<button data-t aria-labelledby="i">fallback</button><div id="i" style="display:none">a <details><summary>s</summary>hello</details></div>
+<button data-t aria-labelledby="j">fallback</button><div id="j" style="visibility:hidden">a <div style="content-visibility:hidden">hello</div></div>
+<button data-t aria-labelledby="k">fallback</button><div id="k" style="visibility:hidden">a <details><summary>s</summary>hello</details></div>
+<button data-t aria-labelledby="l m">fallback</button><details><summary>s</summary><span id="l">hello</span></details><span id="m">shown</span>
+<button data-t aria-labelledby="n">fallback</button><div id="n" style="display:none" aria-owns="o">a</div><details><summary>s</summary><b id="o">hello</b></details>
+<input data-t id="p" placeholder="ph"><details><summary>s</summary><label for="p">two</label></details>
+<input data-t id="q" placeholder="ph"><label for="q">one</label><details><summary>s</summary><label for="q">two</label></details>
+<fieldset data-t title="tip" style="content-visibility:hidden"><legend>Legend</legend></fieldset>
+<button data-t aria-labelledby="r">fallback</button><table style="content-visibility:hidden"><tr><td id="r">hello</td></tr></table>
+<table data-t title="tip" style="content-visibility:hidden"><caption>Caption</caption></table>`
+            )
+            assert.deepStrictEqual(
+              namesOf(yield* send(marked)),
+              [
+                "fallback",
+                "fallback",
+                "fallback",
+                "fallback",
+                "fallback",
+                "fallback",
+                "fallback",
+                "hello",
+                "a s hello",
+                "a",
+                "a s",
+                "shown",
+                "a",
+                "ph",
+                "one",
+                "tip",
+                "hello",
+                "Caption"
+              ]
+            )
+          }), timeout)
+
+        it.effect("leaves skipped targets out of descriptions, as if they weren't referenced", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<button aria-describedby="a" aria-description="description" title="tip">one</button>
+<button aria-describedby="b" title="tip">two</button>
+<button aria-describedby="c" title="tip">three</button>
+<button aria-describedby="d" title="tip">four</button>
+<details><summary>s</summary><span id="a">hello</span><span id="b">hello</span></details>
+<div id="c" style="visibility:hidden">a <div style="content-visibility:hidden">hello</div></div>
+<span id="d"></span>
+<table style="display:block;content-visibility:hidden" aria-label="grid" title="tip"><caption>cap</caption></table>`
+            )
+            const described = (name: string, description: string) =>
+              send({
+                op: "count",
+                steps: [{ ...role("button", text(name, true)), description: text(description, true) }]
+              })
+                .pipe(Effect.map(count))
+            assert.deepStrictEqual(
+              [
+                yield* described("one", "description"),
+                yield* described("two", "tip"),
+                yield* described("three", "a"),
+                yield* described("four", "")
+              ],
+              [1, 1, 1, 1]
+            )
+            // A skipped caption leaves the title to describe a table named by aria-label.
+            assert.strictEqual(
+              count(
+                yield* send({
+                  op: "count",
+                  steps: [{ ...role("table", text("grid", true)), description: text("tip", true) }]
+                })
+              ),
+              1
+            )
+          }), timeout)
+
+        it.effect("reads skipped content in references where hidden content is asked for", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<button aria-labelledby="a">fallback</button><details><summary>s</summary><span id="a">hello</span></details>
+<button aria-labelledby="b">fallback</button><div style="content-visibility:hidden"><span id="b">hello</span></div>`
+            )
+            const matching = (includeHidden: boolean) =>
+              send({ op: "count", steps: [role("button", text("hello", true), includeHidden)] }).pipe(Effect.map(count))
+            assert.deepStrictEqual([yield* matching(true), yield* matching(false)], [2, 0])
           }), timeout)
 
         it.effect("reads the table cell and caption contents that the browser renders", () =>
@@ -4302,6 +4404,40 @@ caption, td { content-visibility: hidden }
             )
           }), timeout)
 
+        it.effect("reads what a table holds, which content-visibility doesn't skip", () =>
+          Effect.gen(function*() {
+            // A table takes no size containment, so content-visibility doesn't apply to it, unless it's displayed as
+            // something else
+            const { send } = yield* open(
+              backend,
+              `<style>.skip { content-visibility: hidden }</style>
+<div role="button" data-t><table class="skip"><tr><td>inner</td></tr></table></div>
+<div role="button" data-t><span class="skip" style="display:inline-table">inner</span></div>
+<div role="button" data-t><div class="skip" style="display:table">inner</div></div>
+<div role="button" data-t><table class="skip" style="display:block"><tr><td>inner</td></tr></table></div>
+<main><table class="skip"><tr><td>cell</td></tr></table></main>`
+            )
+            const snapshot = yield* send({
+              op: "snapshot",
+              steps: [{ _tag: "Css", selector: "main" }],
+              interactivity: false,
+              depth: null
+            })
+            assert(snapshot._tag === "Snapshot")
+            const entries = (node: typeof snapshot.root): Array<readonly [string, string]> => {
+              const children = node.children.flatMap(entries)
+              if (node.role._tag !== "Aria" || !["table", "cell", "text"].includes(node.role.role)) {
+                return children
+              }
+              return [[node.role.role, node.name._tag === "None" ? "" : node.name.value], ...children]
+            }
+            const names = namesOf(yield* send(marked))
+            assert.deepStrictEqual({ names, snapshot: entries(snapshot.root) }, {
+              names: ["inner", "inner", "inner", ""],
+              snapshot: [["table", ""], ["cell", "cell"]]
+            })
+          }), timeout)
+
         it.effect("reads skipped content by whether the box is atomic, not by its computed display alone", () =>
           Effect.gen(function*() {
             // A button is an atomic inline box even when its computed display stays inline, so its contents are
@@ -4337,7 +4473,10 @@ fieldset[data-t]::before { content: "Before " }
 <fieldset>Fieldset text</fieldset>
 <fieldset data-t><legend>Legend</legend>Named fieldset text</fieldset>`
             )
-            assert.deepStrictEqual(namesOf(yield* send(marked)), ["Legend"])
+            assert.deepStrictEqual(
+              namesOf(yield* send(marked)),
+              [adapter.info.protocol === "webkit" ? "Legend" : ""]
+            )
             const snapshot = yield* send({ op: "snapshot", steps: null, interactivity: false, depth: null })
             assert(snapshot._tag === "Snapshot")
             const texts = snapshot.root.children.map((group) =>
@@ -5097,6 +5236,34 @@ i::before {
 #none::before { content: "x"; display: none }
 #invisible::after { content: "x"; visibility: hidden }
 #block::before { content: "x"; display: block }
+#step::after { content: "step " counter(n) ": " }
+#step-end::after { content: "step " counter(n) }
+#dot::after { content: counter(n) ". " }
+#image-word::after, #image-mid::after { content: url(data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7) "word" }
+#image-between::after { content: "a" url(data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7) "b" }
+#image-spaced::after { content: "a " url(data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7) " b" }
+#counter-between::after { content: "a" counter(n) "b" }
+#marks::after { content: open-quote "word" close-quote }
+#image-counter::after { content: "a" url(data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7) counter(n) "b" }
+#own-lang::before { content: open-quote }
+#own-lang::after { content: close-quote }
+#stray::before { content: close-quote }
+#block-counter::after { content: counter(n); display: block }
+#counter-word::before { content: counter(n) "word"; display: inline-block }
+#counter-first::before { content: counter(n) "word" }
+#punctuation-counter::before { content: "(" counter(n) "word" }
+#punctuation-counter::first-letter { text-transform: uppercase }
+#image-letter::before { content: url(data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7) "word" }
+#counter-letter::before { content: counter(n) "word" }
+#image-letter::first-letter, #counter-letter::first-letter { text-transform: uppercase }
+#counter-after-letter::before { content: "a" counter(n) ")" }
+#counter-after-letter::first-letter { text-transform: uppercase }
+#counter-between-words::before { content: "ab " counter(n) "cd" }
+#after-close::before { content: open-quote "ab" close-quote "cd" }
+#alt-counter::before { content: "x" / "step " counter(n) " " }
+.boxless-counter::before { content: counter(n) ". " }
+.boxless-string::before { content: "pre " }
+.boxless-alt::before { content: "x" / "alt " }
 </style>
 <button data-t id="alt">label</button>
 <button data-t id="image">label</button>
@@ -5104,7 +5271,45 @@ i::before {
 <div data-t role="button" id="own">label</div>
 <button data-t id="none">label</button>
 <button data-t id="invisible">label</button>
-<button data-t id="block">label</button>`
+<button data-t id="block">label</button>
+<button data-t style="counter-reset:n 2;text-transform:capitalize"><span id="step"></span><span>three</span></button>
+<button data-t style="counter-reset:n 2;text-transform:capitalize"><span id="step-end"></span><span>three</span></button>
+<button data-t style="counter-reset:n 2;text-transform:capitalize"><span id="dot"></span><span>three</span></button>
+<button data-t style="counter-reset:n 2;text-transform:capitalize"><span id="image-word"></span><span>three</span></button>
+<button data-t style="counter-reset:n 2;text-transform:capitalize"><span id="image-between"></span><span>three</span></button>
+<button data-t style="counter-reset:n 2;text-transform:capitalize"><span id="image-spaced"></span><span>three</span></button>
+<button data-t style="counter-reset:n 2;text-transform:capitalize"><span id="counter-between"></span><span>three</span></button>
+<button data-t style="counter-reset:n 2;text-transform:capitalize"><span id="marks"></span><span>three</span></button>
+<button data-t style="counter-reset:n 2;text-transform:capitalize"><span id="image-counter"></span><span>three</span></button>
+<button data-t>say <q>hi</q></button>
+<button data-t>say <q>hi <q>yo</q></q></button>
+<button data-t>say <q lang="fr">hi <q>yo</q></q></button>
+<button data-t><span id="own-lang" lang="de">x</span></button>
+<button data-t style="quotes:none">say <q>hi</q></button>
+<button data-t style="quotes:&quot;&lt;&quot; &quot;&gt;&quot; &quot;(&quot; &quot;)&quot;">say <q>hi <q>yo <q>z</q></q></q></button>
+<q><button data-t><q>hi</q></button></q>
+<button data-t aria-labelledby="hidden-quote"></button><span id="hidden-quote" hidden>say <q>hi</q></span>
+<button data-t><span id="stray"></span>three</button>
+<button data-t>one<span id="block-counter"></span>two</button>
+<button data-t style="text-transform:capitalize">one<span id="image-mid"></span>two</button>
+<button data-t style="text-transform:capitalize">one<i id="counter-word"></i>two</button>
+<button data-t><span><template shadowrootmode="open"><q><slot lang="fr"></slot></q></template><q>hi</q></span></button>
+<button data-t style="counter-reset:n 2"><span id="alt-counter"></span>three</button>
+<button data-t style="text-transform:capitalize">say <q>hi</q></button>
+<button data-t lang="JA-jp">say <q>hi <q>yo</q></q></button>
+<button data-t aria-labelledby="boxless-counter"></button><span id="boxless-counter" class="boxless-counter" hidden>three</span>
+<button data-t aria-labelledby="boxless-string"></button><span id="boxless-string" class="boxless-string" hidden>three</span>
+<button data-t aria-labelledby="boxless-alt"></button><span id="boxless-alt" class="boxless-alt" hidden>three</span>
+<button data-t aria-labelledby="boxless-child"></button><span id="boxless-child" hidden>x <b class="boxless-string">three</b></span>
+<button data-t style="counter-reset:n 2;text-transform:capitalize"><span id="counter-first"></span><span>three</span></button>
+<button data-t style="counter-reset:n 2;text-transform:capitalize"><span id="counter-between-words"></span>x</button>
+<button data-t style="text-transform:capitalize"><span id="after-close"></span>x</button>
+<button data-t id="punctuation-counter" style="counter-reset:n 2;text-transform:lowercase">three</button>
+<button data-t id="image-letter" style="text-transform:lowercase">three</button>
+<button data-t id="counter-letter" style="counter-reset:n 2;text-transform:lowercase">three</button>
+<button data-t id="counter-after-letter" style="counter-reset:n 2;text-transform:lowercase">three</button>
+<button data-t><span lang="de"><template shadowrootmode="open"><slot lang="fr"></slot></template><span><template shadowrootmode="open"><slot lang="en"></slot></template><q>hi</q></span></span></button>
+<button data-t><span><template shadowrootmode="open"><i lang="fr"><slot></slot></i></template><q>hi</q></span></button>`
             )
             assert.deepStrictEqual(namesOf(yield* send(marked)), [
               "alt label",
@@ -5113,7 +5318,47 @@ i::before {
               "alt",
               "label",
               "label",
-              "x label"
+              "x label",
+              "Step : Three",
+              "Step three",
+              ". Three",
+              "Wordthree",
+              "A Bthree",
+              "A Bthree",
+              "Abthree",
+              "“Word”three",
+              "Abthree",
+              "say “hi”",
+              "say “hi ‘yo’”",
+              "say “hi «yo»”",
+              "„x“",
+              "say hi",
+              "say <hi (yo (z))>",
+              "‘hi’",
+              "say hi",
+              "three",
+              "one two",
+              "OneWordtwo",
+              "Onewordtwo",
+              "“ ‘hi’ ”",
+              // Chromium puts the counter's value in alternative text, "step 2 three"; Firefox and WebKit take no
+              // counter there, which leaves the declaration out
+              backend.name.startsWith("Chromium") ? "step three" : "three",
+              "Say “Hi”",
+              "say 「hi 『yo』」",
+              "three",
+              "three",
+              "three",
+              "x three",
+              "wordthree",
+              "Ab cdx",
+              "“Ab”cdx",
+              "(wordthree",
+              "wordthree",
+              "Wordthree",
+              "A)three",
+              "„hi“",
+              "“hi”"
             ])
           }), timeout)
 
@@ -6283,6 +6528,8 @@ cart.querySelector("x-badge").attachShadow({ mode: "open" }).innerHTML = '<butto
 #quote::after { content: "x" no-open-quote }
 #escaped-alt::after { content: counter(n\\"m) / "item" }
 #none::after { content: "x"; content: "x" counter(n, none) }
+.blk::after, .blkb::before { content: "word"; display: block }
+.cnt::after { content: counter(n); display: block }
 </style>
 <button data-t class="c">one<span style="display:contents"><span style="display:block">two</span></span>three</button>
 <button data-t class="c">one<span style="display:inline-block"><div>two</div><!--comment--></span>three</button>
@@ -6316,7 +6563,26 @@ cart.querySelector("x-badge").attachShadow({ mode: "open" }).innerHTML = '<butto
 document.getElementById("host").attachShadow({ mode: "open" }).innerHTML =
   '<slot style="text-transform:lowercase"><slot style="text-transform:uppercase">aBc</slot></slot>'
 </script>
-<button data-t class="u">i</button>`
+<button data-t class="u">i</button>
+<button data-t class="c">one<span><b style="display:block">word</b></span>two</button>
+<button data-t class="c">one<span><b style="display:block">word</b> </span>two</button>
+<button data-t class="c">one<span style="white-space:pre"><b style="display:block">word</b> </span>two</button>
+<button data-t class="c">one<span class="blkb" style="white-space:pre"> </span>two</button>
+<button data-t class="c">one<span style="display:inline-block;white-space:pre"><b style="display:block">word</b> </span>two</button>
+<button data-t class="c">one<span style="display:inline-flex;white-space:pre"><b>word</b> </span>two</button>
+<button data-t class="c"><div>one<span><div>word</div></span>two</div></button>
+<button data-t class="c"><span>one<b style="display:block">word</b>two</span></button>
+<button data-t class="c">one<span><u style="display:contents"><b style="display:block">word</b></u></span>two</button>
+<button data-t class="c">one<span class="blk"></span>two</button>
+<button data-t class="c"><span class="blkb">two</span></button>
+<button data-t class="c">one<span><u class="blk" style="display:contents"></u></span>two</button>
+<button data-t class="c">one <span class="cnt"></span>two</button>
+<button data-t class="c">one<span>word<b style="display:block"></b></span>two</button>
+<button data-t class="c">one<b style="display:block">word</b>two</button>
+<button data-t class="c"><span style="display:inline-block">one<b style="display:block">word</b>two</span></button>
+<button data-t class="c"><ruby>one<b style="display:block">word</b>two</ruby></button>
+<button data-t class="c">one<ruby>two</ruby></button>
+<button data-t class="c">one<span style="display:inline list-item">two</span></button>`
             )
             assert.deepStrictEqual(namesOf(yield* send(marked)), [
               "One Two Three",
@@ -6347,7 +6613,26 @@ document.getElementById("host").attachShadow({ mode: "open" }).innerHTML =
               "item",
               "Three",
               "ABC",
-              "İ"
+              "İ",
+              "One Word two",
+              "One Word two",
+              "One Word Two",
+              "OneWord Two",
+              "One Word Two",
+              "One Word two",
+              "One Word two",
+              "One Word two",
+              "One Word two",
+              "OneWord two",
+              "Word two",
+              "One Word two",
+              "One two",
+              "Oneword Two",
+              "One Word Two",
+              "One Word Two",
+              "One Word two",
+              "Onetwo",
+              "Onetwo"
             ])
           }), timeout)
 
@@ -6656,11 +6941,13 @@ src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">`
           Effect.gen(function*() {
             const { send } = yield* open(
               backend,
-              `<style>#p::before { content: "Hello " } #p::after { content: " world" }</style><p id="p">there</p>`
+              `<style>#p::before { content: "Hello " } #p::after { content: " world" }
+h2::before { content: counter(n) ". " }</style><p id="p">there</p><h2>The <q>best</q> one</h2>`
             )
             const snapshot = yield* send({ op: "snapshot", steps: null, interactivity: false, depth: null })
             assert(snapshot._tag === "Snapshot")
             assert.include(JSON.stringify(snapshot.root), `"Hello there world"`)
+            assert.include(JSON.stringify(snapshot.root), `". The “best” one"`)
           }), timeout)
 
         it.effect("snapshot text separates block siblings with a space, as a name does", () =>
