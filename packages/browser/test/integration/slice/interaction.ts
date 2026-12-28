@@ -1655,6 +1655,46 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
       }
 
       it.effect(
+        "reports no rendering update for a cold top-level click with a short deadline",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { origin } = yield* site
+            const page = yield* newPage
+            yield* page.goto(fixtureUrl(origin, offCentreButton), { waitUntil: "load" })
+            const button = page.locator("#go")
+            assert(button instanceof LocatorImpl)
+            const adapter = button.owner.runtime.model.adapter
+            const descriptor = Object.getOwnPropertyDescriptor(adapter, "evaluate")!
+            const original = adapter.evaluate
+            // The first click pays for installing the engine. The document renders no frames throughout.
+            yield* Effect.acquireRelease(
+              Effect.sync(() => {
+                Object.defineProperty(adapter, "evaluate", {
+                  ...descriptor,
+                  value: ((realm, call) => {
+                    const run = original(realm, call)
+                    if (call.functionDeclaration !== Engine.install) return run
+                    return Effect.andThen(
+                      original(realm, {
+                        ...call,
+                        arguments: [],
+                        functionDeclaration: "() => { globalThis.requestAnimationFrame = () => 0 }"
+                      }),
+                      run
+                    )
+                  }) as typeof adapter.evaluate
+                })
+              }),
+              () => Effect.sync(() => Object.defineProperty(adapter, "evaluate", descriptor))
+            )
+            const error = yield* button.click().pipe(Deadline.within("210 millis"), Effect.flip)
+            assert(Deadline.isTimeout(error), String(error))
+            assert.include(error.message, "rendered no frame")
+          })),
+        timeout
+      )
+
+      it.effect(
         "reports no rendering update when mapping a click through a scaled iframe",
         () =>
           Effect.scoped(Effect.gen(function*() {
