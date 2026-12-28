@@ -94,6 +94,26 @@ const refusal = <A, E>(exit: Exit.Exit<A, E>) => {
 const exits = (process: ChildProcessSpawner.ChildProcessHandle) =>
   process.exitCode.pipe(Effect.timeoutOption("10 seconds"), Effect.map(Option.isSome))
 
+/**
+ * A ledger that records the browser processes of one executable, and `pids`, those still owned, oldest first. A
+ * launch removes a process it gives up on, as stock WebKit does when the port it picked is taken.
+ */
+export const ownedProcesses = (executable: string) => {
+  const pids: Array<number> = []
+  const ledger: Ledger.Ledger = {
+    add: (item) =>
+      Effect.sync(() => {
+        if (item._tag === "Browser" && item.executable === executable) pids.push(item.pid)
+      }),
+    remove: (item) =>
+      Effect.sync(() => {
+        const index = item._tag === "Browser" ? pids.indexOf(item.pid) : -1
+        if (index !== -1) pids.splice(index, 1)
+      })
+  }
+  return { pids, ledger }
+}
+
 export const connectionState = <E>(
   name: string,
   launched: Layer.Layer<Browser.Browser, E>,
@@ -105,14 +125,7 @@ export const connectionState = <E>(
 
   describe(`connection state (${name})`, () => {
     it.live("an externally killed launch reports a crash to the browser and its held context and page", () => {
-      const pids: Array<number> = []
-      const ledger: Ledger.Ledger = {
-        add: (item) =>
-          Effect.sync(() => {
-            if (item._tag === "Browser" && item.executable === startable.executable) pids.push(item.pid)
-          }),
-        remove: () => Effect.void
-      }
+      const { ledger, pids } = ownedProcesses(startable.executable)
       return Effect.gen(function*() {
         const browser = yield* Browser.Browser
         // This context shares the browser process on every backend, including stock WebKit.

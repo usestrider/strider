@@ -33,7 +33,7 @@ import * as Random from "effect/Random"
 import * as Redacted from "effect/Redacted"
 import { execFileSync } from "node:child_process"
 import * as http from "node:http"
-import { createServer, type Server, type Socket } from "node:net"
+import { createServer, type Socket } from "node:net"
 import { pathToFileURL } from "node:url"
 import * as BrowserImpl from "../../src/internal/browser.ts"
 import * as GVariant from "../../src/internal/gvariant.ts"
@@ -43,6 +43,7 @@ import * as WebKitAutomation from "../../src/internal/webkitAutomation.ts"
 import * as InspectorSocket from "../../src/internal/webkitInspectorSocket.ts"
 import { site } from "./adapter/harness.ts"
 import { webkitgtk } from "./browsers.ts"
+import { listen, silentListener } from "./silentListener.ts"
 import { socketConnector } from "./sockets.ts"
 import { useXvfb } from "./stockWebKit.ts"
 
@@ -111,46 +112,6 @@ const webProcessThreads = Effect.fnUntraced(function*(
     Effect.orElseSucceed(() => "")
   )
   return (yield* Effect.forEach(children.match(/\d+/g) ?? [], (child) => webProcessThreads(fs, child))).flat()
-})
-
-/** Register cleanup before binding, including failed or interrupted binds. */
-const listen = Effect.fnUntraced(function*(server: Server, port: number) {
-  yield* Effect.addFinalizer(() => Effect.sync(() => server.close()))
-  yield* Effect.callback<void, Error>((resume) => {
-    server.once("error", (error) => resume(Effect.fail(error)))
-    server.listen(port, "127.0.0.1", () => resume(Effect.void))
-  })
-})
-
-/** Acquire a fixture port before launch; only an occupied candidate permits another allocation. */
-const silentListener = Effect.fnUntraced(function*(
-  onConnection: (socket: Socket) => void,
-  firstCandidate?: number
-) {
-  let first = firstCandidate
-  return yield* Effect.suspend(() =>
-    Effect.gen(function*() {
-      const port = first ?? (yield* Random.nextIntBetween(49152, 65535))
-      first = undefined
-      const sockets = new Set<Socket>()
-      const server = createServer((socket) => {
-        sockets.add(socket)
-        socket.on("close", () => sockets.delete(socket))
-        socket.on("error", () => {})
-        onConnection(socket)
-      })
-      yield* Effect.addFinalizer(() =>
-        Effect.sync(() => {
-          for (const socket of sockets) socket.destroy()
-        })
-      )
-      yield* listen(server, port)
-      return port
-    })
-  ).pipe(Effect.retry({
-    while: (error) => "code" in error && error.code === "EADDRINUSE",
-    times: 8
-  }))
 })
 
 const silentListenerCases = [
