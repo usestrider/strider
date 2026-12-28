@@ -1476,13 +1476,13 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
       )
 
       // Hold back rendering updates in the enclosing document alone, leaving timers and the button's updates running.
-      const unrenderedParent = Effect.fnUntraced(function*(replace = false) {
+      const unrenderedParent = Effect.fnUntraced(function*(replace = false, style = "") {
         const { origin } = yield* site
         const page = yield* newPage
         const child = fixtureUrl(origin, offCentreButton)
         const first = replace ? `<iframe id="first" src="${child}"></iframe>` : ""
         yield* page.goto(
-          fixtureUrl(origin, `<style>iframe{display:block}</style>${first}<iframe src="${child}"></iframe>`),
+          fixtureUrl(origin, `<style>iframe{display:block;${style}}</style>${first}<iframe src="${child}"></iframe>`),
           { waitUntil: "load" }
         )
         const button = page.frame(page.locator("iframe").first).locator("#go")
@@ -1653,6 +1653,19 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           timeout
         )
       }
+
+      it.effect(
+        "reports no rendering update when mapping a click through a scaled iframe",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            // Mapping the point reads the iframe again with its plane after the first reading waited for updates.
+            const button = yield* unrenderedParent(false, "transform:scale(.75)")
+            const error = yield* button.click().pipe(Deadline.within("1 second"), Effect.flip)
+            assert(Deadline.isTimeout(error), String(error))
+            assert.include(error.message, "rendered no frame")
+          })),
+        timeout
+      )
 
       it.effect(
         "a click needs fresh rendering updates for a replacement iframe at the same coordinates",
