@@ -20,6 +20,18 @@ export type Message = {
   }
 }
 
+/**
+ * How long a worker has to answer. The slowest samples take seconds, and the libraries' own timeouts, whose errors say
+ * more, pass within it. Some of Playwright's calls, such as `evaluate` and `close`, have none.
+ */
+const answerMinutes = 5
+
+export interface SampleRequest {
+  readonly library: string
+  readonly repetition: number
+  readonly warmup: boolean
+}
+
 /** A terminal failure rejects both pending and future reads, even if no exit follows. */
 export const workerMessages = (child: EventEmitter, role: string) => {
   const queue: Array<Message> = []
@@ -33,6 +45,8 @@ export const workerMessages = (child: EventEmitter, role: string) => {
   }
   const receive = (message: Message) => {
     if (failure) return
+    // The scenarios' workers name a case only as they get ready
+    if (message.type === "ready") caseName = message.name
     if (waiter) {
       waiter.resolve(message)
       waiter = undefined
@@ -52,10 +66,28 @@ export const workerMessages = (child: EventEmitter, role: string) => {
   })
   return {
     fail,
-    next: async (): Promise<Message> => {
+    /** The next answer: the sample `request` asked for, or without one the next case or the exit */
+    next: async (request?: SampleRequest): Promise<Message> => {
       if (failure) throw failure
       return queue.shift() ?? await new Promise<Message>((resolve, reject) => {
-        waiter = { resolve, reject }
+        const timer = setTimeout(() => {
+          const awaited = request === undefined
+            ? `: no next case or exit (last case: ${caseName || "none"})`
+            : ` to the sample of ${caseName || "its first case"} (${request.library}, ${
+              request.warmup ? "warmup " : ""
+            }repetition ${request.repetition})`
+          fail(new Error(`${role} worker gave no answer in ${answerMinutes} minutes${awaited}`))
+        }, answerMinutes * 60 * 1000)
+        waiter = {
+          resolve: (message) => {
+            clearTimeout(timer)
+            resolve(message)
+          },
+          reject: (error) => {
+            clearTimeout(timer)
+            reject(error)
+          }
+        }
       })
     }
   }

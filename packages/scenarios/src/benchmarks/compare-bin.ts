@@ -269,7 +269,7 @@ try {
       })
     ) as Record<
       "base" | "head",
-      { child: ReturnType<typeof fork>; next: () => Promise<Message>; fail: (error: Error) => void }
+      ReturnType<typeof workerMessages> & { child: ReturnType<typeof fork> }
     >
     while (true) {
       const [base, head] = await Promise.all([workers.base.next(), workers.head.next()])
@@ -282,10 +282,11 @@ try {
       for (let i = -warmups; i < runs; i++) {
         for (const role of rotation(i < 0 ? i + warmups : i)) {
           const [ref, library] = role.split(":") as ["base" | "head", "strider" | "playwright"]
-          workers[ref].child.send({ library, repetition: i + 1, warmup: i < 0 }, (error) => {
+          const request = { library, repetition: i + 1, warmup: i < 0 }
+          workers[ref].child.send(request, (error) => {
             if (error) workers[ref].fail(error)
           })
-          const sample = await workers[ref].next()
+          const sample = await workers[ref].next(request)
           if (
             sample.type !== "sample" || sample.name !== base.name || sample.library !== library ||
             !Number.isFinite(sample.ms) || sample.ms! <= 0
