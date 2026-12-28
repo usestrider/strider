@@ -352,6 +352,33 @@ export const childFrames = (name: string, backend: Layer.Layer<Browser.Browser, 
       // the page's own when the whole page closes
       if (name === "Chromium") {
         it.effect(
+          "does not release the removed iframe's button over the page after a modifier times out",
+          () =>
+            Effect.gen(function*() {
+              const page = yield* removedOn("mousedown")
+              yield* page.evaluateInMainWorld(() => {
+                document.addEventListener("mouseup", () => document.title += "mouse")
+                document.addEventListener("keyup", () => {
+                  document.title += "key"
+                  const end = performance.now() + 900
+                  while (performance.now() < end) {}
+                }, { once: true })
+              })
+              const error = yield* page.frame(page.locator("iframe")).locator("button").dblclick({
+                modifiers: ["Shift"]
+              }).pipe(
+                Deadline.within("600 millis"),
+                Effect.flip
+              )
+              assert.isTrue(Deadline.isTimeout(error))
+              assert.strictEqual(yield* page.evaluateInMainWorld(() => document.title), "key")
+              yield* page.mouse.move({ x: 350, y: 300 })
+              assert.strictEqual(yield* page.evaluateInMainWorld(() => document.title), "key")
+            }),
+          timeout
+        )
+
+        it.effect(
           "never presses both a hovered cross-site iframe's button and its replacement",
           () =>
             Effect.gen(function*() {
