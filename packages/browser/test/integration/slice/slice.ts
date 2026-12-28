@@ -23,12 +23,7 @@ import * as Schedule from "effect/Schedule"
 import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
 import { site, tlsSite } from "../adapter/harness.ts"
-import {
-  cachesFetches,
-  endsUnloadablePageNavigation,
-  fetchesSiteIcon,
-  reloadAsksFramesForFresh
-} from "./capabilities.ts"
+import { cachesFetches, fetchesSiteIcon, reloadAsksFramesForFresh } from "./capabilities.ts"
 import * as SharedContext from "./sharedContext.ts"
 
 const timeout = 60_000
@@ -241,12 +236,26 @@ export const slice = (
               })
               return yield* next
             }).pipe(Deadline.within("1 second"), Effect.flip)
-            if (endsUnloadablePageNavigation[name as keyof typeof endsUnloadablePageNavigation]) {
-              assert(failed._tag === "PageError", String(failed))
-              assert.strictEqual(failed.reason._tag, "NavigationFailed")
-            } else {
-              assert(Deadline.isTimeout(failed), String(failed))
-            }
+            assert(failed._tag === "PageError", String(failed))
+            assert.strictEqual(failed.reason._tag, "NavigationFailed")
+          }))
+        }), timeout)
+
+      it.effect("acts on the page after a link to a URL whose scheme the browser can't load", () =>
+        Effect.gen(function*() {
+          const url = yield* fixture(`<a href="nosuchscheme:x">app</a>${counter("")}`)
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.getByRole("link", { name: "app" }).click()
+            assert.strictEqual(
+              yield* page.evaluate(() =>
+                1
+              ).pipe(Deadline.within("1 second")),
+              1
+            )
+            yield* page.locator("#b").click().pipe(Deadline.within("2 seconds"))
+            yield* page.getByText("clicked 1").pipe(Expect.toBeVisible)
           }))
         }), timeout)
 
@@ -443,7 +452,9 @@ export const slice = (
             }))
             // The page's load waits for the frame's, which waits for its script
             yield* Effect.suspend(() =>
-              page.evaluateInMainWorld(() => document.readyState)
+              page.evaluateInMainWorld(() =>
+                document.readyState
+              )
             ).pipe(
               Effect.repeat({
                 until: (state) => state === "complete",

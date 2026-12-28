@@ -193,16 +193,6 @@ export const attributesDedicatedWorkerRequests: Readonly<Record<"Chromium" | "Fi
 }
 
 /**
- * Whether the browser reports the end of a navigation the page starts to a URL whose scheme it can't load: Firefox
- * reports the navigation's start and never its end, so no outcome comes for it.
- */
-export const endsUnloadablePageNavigation: Readonly<Record<"Chromium" | "Firefox" | "WebKit", boolean>> = {
-  Chromium: true,
-  Firefox: false,
-  WebKit: true
-}
-
-/**
  * Whether a recording keeps the body of a document whose load the next navigation cut off: Chromium and Firefox end
  * its request as aborted with no body, and a recording on WebKit holds that navigation until the load finishes.
  */

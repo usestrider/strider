@@ -17266,3 +17266,103 @@ describe("a route's answer to a request Firefox no longer holds", () => {
       assert.strictEqual(request.state.obligations.size, 0)
     }).pipe(Effect.scoped))
 })
+
+describe("a page's navigation to a scheme Firefox doesn't load itself", () => {
+  // Firefox sends a start and no end for a navigation the page starts to a scheme it doesn't load itself
+  const pageStarts = Effect.fnUntraced(function*() {
+    const world = yield* withPage()
+    const handlers = Navigation.register(Kit.handlers<State.Event>())
+    const start = (context: string, navigation: string, url?: string) =>
+      handlers.apply("browsingContext.navigationStarted", {
+        context,
+        navigation,
+        timestamp: 1,
+        ...(url === undefined ? {} : { url })
+      }, { state: world.state })
+    const ends = Effect.map(
+      world.state.buffer.flush,
+      () => world.facts.flatMap((fact) => fact._tag === "NavigationEnded" ? [fact] : [])
+    )
+    const child = (info: { readonly parent?: string; readonly originalOpener: string | null }) =>
+      Tree.addNavigable(world.state, {
+        context: "C2" as BrowsingContext.BrowsingContext,
+        userContext: "default",
+        url: "about:blank",
+        ...info
+      }, false)!
+    return { ...world, handlers, start, ends, child }
+  })
+
+  for (
+    const [where, info] of [
+      ["the top frame", undefined],
+      ["an iframe", { parent: "C1", originalOpener: null }],
+      ["a popup", { originalOpener: "C1" }]
+    ] as const
+  ) {
+    it.effect(`fails at once a navigation of ${where} to a scheme Firefox doesn't load itself`, () =>
+      Effect.gen(function*() {
+        const { child, ends, start } = yield* pageStarts()
+        const context = info === undefined ? "C1" : child(info).bidi
+        for (const [index, url] of ["nosuchscheme:x", "tel:123", "mailto:a@example.com"].entries()) {
+          start(context, `N${index}`, url)
+          const ended = yield* ends
+          assert.lengthOf(ended, index + 1)
+          assert.strictEqual(ended[index]!.outcome._tag, "Failed")
+        }
+      }))
+  }
+
+  it.effect("waits for the end of a navigation to a scheme Firefox loads itself, or with no URL", () =>
+    Effect.gen(function*() {
+      const { ends, start } = yield* pageStarts()
+      for (const [index, url] of ["http://example.test/", "data:text/plain,x", "about:blank", undefined].entries()) {
+        start("C1", `N${index}`, url)
+      }
+      const ended = yield* ends
+      assert.isEmpty(ended.filter((end) => end.outcome._tag === "Failed"))
+    }))
+
+  it.effect("leaves a goto waiting for its start when the page starts a navigation Firefox can't load", () =>
+    Effect.gen(function*() {
+      const { ends, facts, page, start, state } = yield* pageStarts()
+      const goto = Kit.expect(state.ids, page.expected, "http://example.test/")
+      start("C1", "page", "nosuchscheme:x")
+      const [failed, ...others] = yield* ends
+      assert.isEmpty(others)
+      assert.strictEqual(failed!.outcome._tag, "Failed")
+      assert.notStrictEqual(failed!.navigation, goto)
+      start("C1", "command", "http://example.test/")
+      assert.lengthOf(yield* ends, 1)
+      const started = facts.flatMap((fact) => fact._tag === "NavigationStarted" ? [fact.navigation] : [])
+      assert.strictEqual(started.at(-1), goto)
+    }))
+
+  it.effect("gives a goto the start of its own URL whose scheme Firefox doesn't load", () =>
+    Effect.gen(function*() {
+      // Firefox refuses the command after this start, and shows an error page under its id for an unknown scheme
+      const { ends, facts, page, start, state } = yield* pageStarts()
+      const goto = Kit.expect(state.ids, page.expected, "nosuchscheme:x")
+      start("C1", "command", "nosuchscheme:x")
+      assert.isEmpty(yield* ends)
+      assert.deepStrictEqual(
+        facts.flatMap((fact) => fact._tag === "NavigationStarted" ? [fact.navigation] : []),
+        [goto]
+      )
+    }))
+
+  it.effect("reports the page a site's handler for a scheme opens, under its own navigation", () =>
+    Effect.gen(function*() {
+      const { ends, handlers, start, state } = yield* pageStarts()
+      start("C1", "scheme", "web+x:1")
+      const handled = { context: "C1", navigation: "handler", timestamp: 2, url: "https://example.test/?u=web%2Bx%3A1" }
+      handlers.apply("browsingContext.navigationStarted", handled, { state })
+      handlers.apply("browsingContext.navigationCommitted", handled, { state })
+      handlers.apply("browsingContext.load", handled, { state })
+      const [scheme, opened, ...others] = yield* ends
+      assert.isEmpty(others)
+      assert.strictEqual(scheme!.outcome._tag, "Failed")
+      assert.strictEqual(opened!.outcome._tag, "Committed")
+      assert.notStrictEqual(opened!.navigation, scheme!.navigation)
+    }))
+})
