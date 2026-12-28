@@ -2983,15 +2983,15 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
    * non-navigating stray document's disarm settles before releasing `page.input` (and any still in flight on
    * interruption are held via `page.inputGuard`), while navigating ones finish detached in `model.scope`.
    * Verdict precedence: if a witness saw a press, return `None`, whatever any guard stopped; else if the target guard
-   * blocked, retry; else if the target guard decided (accepted the start of a press, e.g. click 1 of `dblclick` or a
-   * `tap` whose handler removed its iframe), return `None`; else retry if any stray document reported a block (without
-   * waiting on the target's disarm if `sourceFrame` has or starts a pending navigation, except where the guards report
-   * and the gesture sent two or more `presses`: a press that was stopped can then follow one the target accepted). A
-   * stray block is overruled in one more case: no stray guard's first event was a `pointerdown`, and the target's
-   * document is gone, so its guard answers nothing and reported nothing. The gesture began in the target then, as a tap
-   * whose `touchstart` removes its iframe, the rest of which the parent document gets from its `mousedown` on; return
-   * `None`. No decision and no block returns `None`: the guards survive `document.open()`, and the events they still
-   * don't see, on the browser's own media controls or behind a page's earlier listener, may have arrived.
+   * blocked, retry; else if the target guard decided (accepted the start of a press or a click, e.g. click 1 of
+   * `dblclick` or a `tap` whose handler removed its iframe), return `None`; else retry if any stray document reported a
+   * block (without waiting on the target's disarm if `sourceFrame` has or starts a pending navigation, except where the
+   * guards report and the gesture sent two or more `presses`: a press that was stopped can then follow one the target
+   * accepted). A stray block is overruled in one more case: no stray guard's first event was a `pointerdown`, and the
+   * target's document is gone, so its guard answers nothing and reported nothing. The gesture began in the target then,
+   * as a tap whose `touchstart` removes its iframe, the rest of which the parent document gets from its `mousedown` on;
+   * return `None`. No decision and no block returns `None`: the guards survive `document.open()`, and the events they
+   * still don't see, on the browser's own media controls or behind a page's earlier listener, may have arrived.
    */
   private disarmSent(
     document: Target.DocumentId,

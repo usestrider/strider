@@ -3360,26 +3360,28 @@ either aborts arming and retries before any input is sent. A stray guard trips o
 (`pointerdown`, `mousedown`, `touchstart`), so cross-frame `dragTo` releases (`pointerup`/`mouseup`) in a destination
 document are not blocked; once tripped, it cancels that event and the remaining guarded events and reports a safe
 element description (`localName`, `#id`, and up to two classes, suffixed `(in another document)`). The target guard's
-`Guarded` reply also reports whether it decided (`decided`), which it does at the first start of a press in the target
-or at an event outside it, never at a release or a click in the target alone, which can arrive where the press didn't,
-and on Chromium a resolved `GuardDecided` binding verdict takes precedence over an inconclusive target removal reply, so
-a gesture whose first event the target already accepted (such as the first click of `dblclick` or a `tap` whose handler
-removes its iframe) is never retried even if a later event lands in another document. All three events count as a start
-because a press can reach a document without its `pointerdown`: a page's earlier listener can stop it, and a press made
-while another button is held fires only `mousedown`. A stray guard reports whether the event it first stopped was a
-`pointerdown`. Where none did, and the target's guard gives no answer because its document is gone, the gesture began in
-the target and is delivered: Firefox sends the parent the rest of a tap whose `touchstart` removes its iframe, from
-`mousedown` on. A live target document whose guard decided nothing still means the gesture was stray. Rejected: counting
-`pointerdown` alone, which lets a stray press through to the wrong element. On single-document pages no stray guard
-calls are made; navigating sibling frames are skipped, and per-document failures on unrelated frames (gone, sandboxed
-without scripts, crashed) are tolerated. Each stray guard is keyed by a per-connection, per-page scope
-(`${runtime.guardScope}:${page.id}`) and a strictly monotonic sequence number allocated under `page.input`; disarming
-advances that scope's watermark (`maxDisarmed`, O(1) memory with no eviction) and removes any active guard at or below
-it, so any out-of-order or delayed arm is a no-op without colliding across independent connections. Non-navigating stray
-disarms settle before releasing `page.input`, and any stray removal still in flight on exit, failure, or interruption
-holds `page.input` closed via `page.inputGuard` (`failOnError: false`) until it settles or its document ends (except
-while only a child-frame navigation holds that child's removal, re-acquiring the hold if the child document survives),
-while letting the interrupted caller return promptly.
+`Guarded` reply also reports whether it decided (`decided`), which it does at the first start of a press, `click`, or
+`auxclick` in the target, or at an event outside it, never at a release in the target alone, which can arrive where the
+press didn't; a click is sent only where both the press and the release landed, and a page whose own earlier listener
+hides it and the press starts gets the gesture again, and on Chromium a resolved `GuardDecided` binding verdict takes
+precedence over an inconclusive target removal reply, so a gesture whose first event the target already accepted (such
+as the first click of `dblclick` or a `tap` whose handler removes its iframe) is never retried even if a later event
+lands in another document. All three events count as a start because a press can reach a document without its
+`pointerdown`: a page's earlier listener can stop it, and a press made while another button is held fires only
+`mousedown`. A stray guard reports whether the event it first stopped was a `pointerdown`. Where none did, and the
+target's guard gives no answer because its document is gone, the gesture began in the target and is delivered: Firefox
+sends the parent the rest of a tap whose `touchstart` removes its iframe, from `mousedown` on. A live target document
+whose guard decided nothing still means the gesture was stray. Rejected: counting `pointerdown` alone, which lets a
+stray press through to the wrong element. On single-document pages no stray guard calls are made; navigating sibling
+frames are skipped, and per-document failures on unrelated frames (gone, sandboxed without scripts, crashed) are
+tolerated. Each stray guard is keyed by a per-connection, per-page scope (`${runtime.guardScope}:${page.id}`) and a
+strictly monotonic sequence number allocated under `page.input`; disarming advances that scope's watermark
+(`maxDisarmed`, O(1) memory with no eviction) and removes any active guard at or below it, so any out-of-order or
+delayed arm is a no-op without colliding across independent connections. Non-navigating stray disarms settle before
+releasing `page.input`, and any stray removal still in flight on exit, failure, or interruption holds `page.input`
+closed via `page.inputGuard` (`failOnError: false`) until it settles or its document ends (except while only a
+child-frame navigation holds that child's removal, re-acquiring the hold if the child document survives), while letting
+the interrupted caller return promptly.
 
 The calls that put the stray guards on, and that take every guard off, go to all their documents at once, except on
 Firefox. It answers calls sent together back to back, and holds an answer written straight after another until the first

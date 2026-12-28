@@ -882,7 +882,7 @@ export const Response = Schema.Union([
   Schema.TaggedStruct("Final", { final: Final }),
   Schema.TaggedStruct("Guarded", {
     blocked: Schema.NullOr(Schema.String),
-    /** Whether the target guard decided: a press started in the element, or an event landed outside it. */
+    /** Whether the target guard decided: a press or click landed in the element, or an event landed outside it. */
     decided: Schema.optional(Schema.Boolean)
   }),
   Schema.TaggedStruct("Overlaid", {}),
@@ -7558,13 +7558,14 @@ export function engine(
   /**
    * Arms a guard on `element`, the pointer's recipient: the gesture's first trusted event must land in it, or the
    * gesture is stopped. Also tracks whether this guard decided (`decided`), so the host can tell an accepted gesture
-   * apart from one the guard never saw: it decides at the first start of a press in the element, or at an event
-   * outside it, and a release or a click in the element alone decides nothing. The guard survives `document.open()`. One that saw nothing
-   * doesn't fail the action: the browser's own media controls and a page's earlier listeners can hide the events. With
-   * `verdict`, the guard also sends its verdict as it decides, through the function the adapter installed in this
-   * world, which reaches the host while a reply into the frame is held. `report` hears the verdict at the document's
-   * `pagehide`, where the removal would no longer find it: a message sent as the guard decides, just before the input's
-   * answer, was observed to hold that answer back on Firefox.
+   * apart from one the guard never saw: it decides at the first start of a press or click in the element, or at an
+   * event outside it, and a release in the element alone decides nothing. So a gesture whose press starts and click a
+   * page's earlier listener hides, which looks the same, is sent again when another document stops a press. The guard
+   * survives `document.open()`. One that saw nothing doesn't fail the action: the browser's own media controls and a
+   * page's earlier listeners can hide the events. With `verdict`, the guard also sends its verdict as it decides,
+   * through the function the adapter installed in this world, which reaches the host while a reply into the frame is
+   * held. `report` hears the verdict at the document's `pagehide`, where the removal would no longer find it: a message
+   * sent as the guard decides, just before the input's answer, was observed to hold that answer back on Firefox.
    */
   const arm = (
     element: Element,
@@ -7579,9 +7580,11 @@ export function engine(
       if (!event.isTrusted || current === null) return
       const target = event.composedPath()[0]
       const inside = isElement(target) && flatContains(element, target)
-      // Only the start of a press shows that one landed in the element: a release can arrive where the press didn't
-      const start = event.type === "pointerdown" || event.type === "mousedown" || event.type === "touchstart"
-      if (!current.decided && (start || !inside)) {
+      // A press's start shows that one landed in the element, and so does a click, which a browser sends to the nearest
+      // element holding both the press and the release. A release alone can arrive where the press didn't
+      const landed = event.type === "pointerdown" || event.type === "mousedown" || event.type === "touchstart" ||
+        event.type === "click" || event.type === "auxclick"
+      if (!current.decided && (landed || !inside)) {
         current.decided = true
         if (!inside) current.blocked = isElement(target) ? describe(target) : "nothing at that point"
         if (typeof send === "function") {
