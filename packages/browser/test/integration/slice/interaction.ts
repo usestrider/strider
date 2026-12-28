@@ -1489,6 +1489,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         )
         const button = page.frame(page.locator("iframe").first).locator("#go")
         assert(button instanceof LocatorImpl)
+        let replacements = 0
         const adapter = button.owner.runtime.model.adapter
         const descriptor = Object.getOwnPropertyDescriptor(adapter, "evaluate")!
         const original = adapter.evaluate
@@ -1518,10 +1519,11 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                   arg.value.value.includes("\"op\":\"frame\"") && arg.value.value.includes("\"point\":{")
                 ) {
                   // After the first round's frame check the next iframe takes its place, at the very same coordinates.
-                  return Effect.tap(
-                    run,
-                    () => page.evaluateInMainWorld(() => document.querySelector("#first")?.remove()).pipe(Effect.orDie)
-                  )
+                  return Effect.tap(run, () => {
+                    replacements++
+                    assert.strictEqual(replacements, 1, "only the first point check should trigger a replacement")
+                    return page.evaluateInMainWorld(() => document.querySelector("#first")?.remove()).pipe(Effect.orDie)
+                  })
                 }
                 return run
               }) as typeof adapter.evaluate
