@@ -4,7 +4,7 @@
  * means, without waiting on either: the child is at the iframe's URL, and its navigation is logged once.
  */
 import { assert, describe, layer } from "@effect/vitest"
-import { type Browser, Deadline, type Page, PageNavigation, Popup } from "@usestrider/browser"
+import { type Browser, Deadline, Expect, type Page, PageNavigation, Popup } from "@usestrider/browser"
 import * as Effect from "effect/Effect"
 import type * as Layer from "effect/Layer"
 import { site } from "../adapter/harness.ts"
@@ -55,13 +55,13 @@ const show = Effect.fnUntraced(function*(body: string) {
 })
 
 /**
- * A parent page with a counting button under a cross-site iframe, which it removes as the frame's button is first
- * pressed.
+ * A parent page with a counting button under a cross-site iframe, which it removes at the first `event` on the
+ * frame's button.
  */
-const removedOnPress = Effect.gen(function*() {
+const removedOn = Effect.fnUntraced(function*(event: "mousedown" | "mouseup") {
   const { crossSite, origin } = yield* site
   const inner = "<button style='position:fixed;inset:0;width:100%;height:100%'>in</button>" +
-    "<script>addEventListener('mousedown',()=>{parent.postMessage('remove','*')})</script>"
+    `<script>addEventListener('${event}',()=>{parent.postMessage('remove','*')})</script>`
   const page = yield* SharedContext.newPage
   yield* page.goto(
     fixtureUrl(
@@ -326,7 +326,7 @@ export const childFrames = (name: string, backend: Layer.Layer<Browser.Browser, 
           "completes a double-click whose first press removes its cross-site iframe",
           () =>
             Effect.gen(function*() {
-              const page = yield* removedOnPress
+              const page = yield* removedOn("mousedown")
               yield* page.frame(page.locator("iframe")).locator("button").dblclick().pipe(Deadline.within("3 seconds"))
               assert.strictEqual(yield* page.locator("iframe").count, 0)
               yield* page.locator("#under").click()
@@ -336,14 +336,31 @@ export const childFrames = (name: string, backend: Layer.Layer<Browser.Browser, 
         )
 
         it.effect(
-          "completes two clicks of the mouse whose first press removes the cross-site iframe under it",
+          "completes three clicks of the mouse whose first release removes the cross-site iframe under it",
           () =>
             Effect.gen(function*() {
-              const page = yield* removedOnPress
-              yield* page.mouse.click({ x: 50, y: 50 }, { clickCount: 2 }).pipe(Deadline.within("3 seconds"))
+              const page = yield* removedOn("mouseup")
+              yield* page.mouse.click({ x: 50, y: 50 }, { clickCount: 3 }).pipe(Deadline.within("3 seconds"))
               assert.strictEqual(yield* page.locator("iframe").count, 0)
-              yield* page.locator("#under").click()
-              yield* assertClicks(page, 1)
+            }),
+          timeout
+        )
+
+        it.effect(
+          "completes a double-click whose first press navigates its cross-site iframe to the parent's site",
+          () =>
+            Effect.gen(function*() {
+              const { crossSite, origin } = yield* site
+              const next = fixtureUrl(origin, "<p>next</p>")
+              const inner = "<button style='position:fixed;inset:0;width:100%;height:100%'>in</button>" +
+                `<script>addEventListener('mousedown',()=>{location.href='${next}'})</script>`
+              const page = yield* SharedContext.newPage
+              yield* page.goto(fixtureUrl(origin, `<iframe src="${fixtureUrl(crossSite, inner)}"></iframe>`), {
+                waitUntil: "load"
+              })
+              const frame = page.frame(page.locator("iframe"))
+              yield* frame.locator("button").dblclick().pipe(Deadline.within("3 seconds"))
+              yield* frame.getByText("next").pipe(Expect.toBeVisible)
             }),
           timeout
         )
