@@ -2653,7 +2653,9 @@ When an element is named from its content, a descendant in that content contribu
 roles always named from content, no role, and the structural roles w3c/aria#1821 lists, such as `generic`, `list`,
 `paragraph`, and `table`. An `svg` with no role of its own counts as a container, as in Chromium, though its role to a
 query is `img`, so a button labelled by text drawn in it has that name; one the page marks as an image doesn't count.
-Inside an `aria-labelledby` or `aria-describedby` target or a native label, legend, or caption, every descendant counts.
+Inside an `aria-labelledby` or `aria-describedby` target or a native label, legend, or caption, every descendant counts,
+except that a native one leaves out a ruby annotation, an `<rt>` with no role of its own, as a name from content does, as
+in Chromium.
 A `table` with a `caption` element is the exception, as in Chromium: it gives its content only when the innermost of
 those traversals is an ARIA reference, so not through a native label inside one, unless its role is `none` or
 `presentation`. Chromium, Firefox, and Playwright compute names this way, so a nested tree item's group or a heading's
