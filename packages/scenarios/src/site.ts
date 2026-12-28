@@ -148,6 +148,15 @@ const routes: Record<
       }`
     )
   }),
+  // A still iframe holding the mouse benchmark's button: of the page's origin, or with `cross` of localhost's
+  "/benchmark-frame-click": (url) => ({
+    body: page(
+      "Frame click benchmark",
+      `<iframe id="frame" style="width:400px;height:200px;border:0"></iframe><script>document.querySelector('#frame').src = '${
+        url.searchParams.has("cross") ? "http://localhost:' + location.port + '" : ""
+      }/benchmark-mouse'</script>`
+    )
+  }),
   "/benchmark-viewport": () => ({
     body: page(
       "Viewport benchmark",
