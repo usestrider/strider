@@ -3252,7 +3252,8 @@ export function engine(
 
   /**
    * Reads each quote keyword of one `content` value, in order, as the mark it renders: none where the element isn't
-   * rendered. A `q` element takes its marks in its parent's language, and any other in its own.
+   * rendered. A `q` element takes its marks in the language of its parent in the DOM, which is the host for one at
+   * the top of a shadow tree or assigned to a slot, and any other element in its own.
    */
   const quoteReader = (
     element: Element,
@@ -3265,7 +3266,8 @@ export function engine(
         if (!laidOut(element)) read = () => ""
         else {
           const parent = flatParent(element)
-          const speaker = isHTML(element, "q") && parent !== null ? parent : element
+          // The parent in the DOM, not the slot a `q` is assigned to
+          const speaker = isHTML(element, "q") ? composedParent(element) ?? element : element
           const pairs = quotePairs((style ?? getComputedStyle(element, pseudo)).quotes, () => languageOf(speaker))
           let depth = pseudo === "::before"
             ? (parent === null ? 0 : quoteDepthInside(parent))
@@ -3315,14 +3317,16 @@ export function engine(
    * `counterEnd` of its style, and any other value that isn't a string or a quote, such as an image, as an object
    * replacement character (U+FFFC). The visible content leaves out `close-quote`'s mark, which the walk that
    * `capitalize` reads back through doesn't see. `literal` is the visible content with each counter left out. `style`
-   * is the computed style of the element or pseudo-element, when the caller has it.
+   * is the computed style of the element or pseudo-element, when the caller has it. `starts` receives, by the offset
+   * in the result where each later string or mark begins, the code unit rendered before it.
    */
   const parseCssContent = (
     element: Element,
     value: string,
     pseudo: "::before" | "::after" | undefined,
     part?: "alternative" | "visible" | "literal",
-    style?: CSSStyleDeclaration
+    style?: CSSStyleDeclaration,
+    starts?: Map<number, string>
   ): string | undefined => {
     // The value of an `other` token is what the visible content reads it as, and of a `quote` token its keyword
     type Token = { readonly kind: "string" | "attr" | "slash" | "quote" | "counter" | "other"; readonly value: string }
@@ -3391,10 +3395,13 @@ export function engine(
     let out = ""
     // Chromium puts a space where an image comes between two pieces of text, which a counter after the image undoes
     let gap = false
+    // The last code unit rendered so far, which the accessible text doesn't always hold
+    let rendered = ""
     for (const token of parts) {
       if (token.kind === "counter" || token.kind === "other") {
         if (visible) out += token.value
         else gap = token.kind === "other" && out !== ""
+        rendered = token.value.slice(-1) || rendered
         continue
       }
       const text = token.kind === "string"
@@ -3403,8 +3410,12 @@ export function engine(
         ? dom.getAttribute(element, token.value) ?? ""
         : mark(token.value)
       // Chromium capitalizes a word after `close-quote` as though the mark weren't there yet
-      if (part === "visible" && token.value === "close-quote" && token.kind === "quote") continue
-      out += gap ? ` ${text}` : text
+      const unseen = token.kind === "quote" && token.value === "close-quote"
+      if (part === "visible" && unseen) continue
+      const piece = gap ? ` ${text}` : text
+      if (piece !== "" && rendered !== "") starts?.set(out.length, rendered)
+      out += piece
+      if (!unseen) rendered = text.slice(-1) || rendered
       gap = false
     }
     return out
@@ -3424,7 +3435,8 @@ export function engine(
    * `undefined` for none (`parseCssContent`). A pseudo-element with content gives a string, empty where all of it is
    * a counter or an image. A `display: none` or `visibility: hidden` pseudo-element contributes nothing, nor does one
    * of an element with no box, as in a `display: none` subtree, which has none although `getComputedStyle` gives its
-   * `content`. One that isn't inline is separated by spaces.
+   * `content`. A rendered `display: contents` element has no box of its own and keeps its generated text (`laidOut`).
+   * One that isn't inline is separated by spaces.
    */
   const cssContent = (
     element: Element,
@@ -4241,14 +4253,16 @@ export function engine(
    * `capitalize`, read from `style`, the style of `element`, the element or pseudo-element it renders in, with
    * `before` giving the code unit rendered before it, for `capitalize`. Its first letter is read in the style
    * `firstLetter` gives, if any. Only text with a layout box is transformed: text that isn't rendered, as in a
-   * `display: none` subtree, is read as written.
+   * `display: none` subtree, is read as written. Where the text joins generated strings, each is transformed for
+   * itself: `starts` gives, by the offset where one begins, the code unit rendered before it.
    */
   const transformed = (
     text: string,
     element: Element,
     style: CSSStyleDeclaration,
     before: () => string,
-    firstLetter: () => CSSStyleDeclaration | undefined
+    firstLetter: () => CSSStyleDeclaration | undefined,
+    starts?: ReadonlyMap<number, string>
   ): string => {
     if (text === "") return text
     const transform = caseTransform(style)
@@ -4261,10 +4275,28 @@ export function engine(
       if (as === "capitalize") return capitalize(part, previous())
       return changeCase(part, as === "uppercase", languageOf(element))
     }
-    if (letter === undefined) return cased(text, transform, before)
+    // A part of the text, which begins at `from`, a string at a time
+    const casedRuns = (
+      from: number,
+      part: string,
+      as: ReturnType<typeof caseTransform>,
+      previous: () => string
+    ): string => {
+      let out = ""
+      let at = 0
+      for (let end = 1; end <= part.length; end++) {
+        if (end < part.length && !starts?.has(from + end)) continue
+        const unit = starts?.get(from + at)
+        out += cased(part.slice(at, end), as, unit === undefined ? previous : () => unit)
+        at = end
+      }
+      return out
+    }
+    if (letter === undefined) return casedRuns(0, text, transform, before)
     // The rest is a run of its own, which continues the word the first letter starts
     const head = text.slice(0, length)
-    return cased(head, caseTransform(letter), before) + cased(text.slice(length), transform, () => head[length - 1]!)
+    return casedRuns(0, head, caseTransform(letter), before) +
+      casedRuns(length, text.slice(length), transform, () => head[length - 1]!)
   }
 
   /**
@@ -4310,7 +4342,17 @@ export function engine(
       pseudo === "::before"
         ? (readThrough(boxKind(element, getComputedStyle(element))) ? characterBefore(element) : " ")
         : (pseudo === "::after" ? lastRenderedIn(element, false) : startOfContent(element)) ?? characterBefore(element)
-    return transformed(content, element, style, before, () => cachedFirstLetterStyle(element, pseudo))
+    // Where each generated string begins in the content, which `separated` may have moved by one
+    const starts = new Map<number, string>()
+    if (pseudo !== undefined) {
+      const read = parseCssContent(element, style.content, pseudo, undefined, style, starts)
+      if (content !== read) {
+        const offsets = [...starts]
+        starts.clear()
+        for (const [offset, unit] of offsets) starts.set(offset + 1, unit)
+      }
+    }
+    return transformed(content, element, style, before, () => cachedFirstLetterStyle(element, pseudo), starts)
   }
 
   /**

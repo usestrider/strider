@@ -2666,9 +2666,9 @@ A `::before` or `::after` that holds a string or a quote mark beside a counter o
 mark, in names and in snapshot text, as Chromium's accessibility tree does; the counter's own text and the image add
 nothing. Quote marks follow the computed `quotes` and, under `auto`, the language. Rejected: Playwright's reading,
 which drops the whole pseudo-element and so loses text the page shows; resolving counters' values, which Chromium
-itself leaves out of names; and counting quote depth over the whole document, which would read two styles of every
-element on the page for one mark. Depth is counted from the element's ancestors, so it is Chromium's wherever quotes
-are balanced.
+itself leaves out of the names of visible content; and counting quote depth over the whole document, which would read
+two styles of every element on the page for one mark. Depth is counted from the element's ancestors, so it is
+Chromium's wherever quotes are balanced.
 
 ## A role that prohibits a name gives none
 
