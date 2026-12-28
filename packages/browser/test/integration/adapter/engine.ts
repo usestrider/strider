@@ -7386,6 +7386,57 @@ src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">`
             assert.deepStrictEqual(namesOf(yield* send(marked)), [""])
           }), timeout)
 
+        it.effect("a copy's roles and references read what the copy draws or keeps", () =>
+          Effect.gen(function*() {
+            const path = `<path d="M0 0h5v5z"/>`
+            const option = `role="option" aria-selected="true"`
+            const rows: ReadonlyArray<readonly [symbol: string, name: string]> = [
+              // A textbox gives what the copy draws, which a title isn't
+              [`<g role="textbox"><title>tip</title>${path}</g>`, "one two"],
+              [`<g role="listbox"><switch><text>first</text><text ${option}>opt</text></switch></g>`, "one two"],
+              [`<g role="listbox" aria-owns="o"/><defs><text ${option} id="o">opt</text></defs>`, "one two"],
+              // A label reference finds what the copy keeps, drawn or not
+              [`<g aria-labelledby="m"/><metadata id="m">owned</metadata>`, "one owned two"],
+              [`<switch><metadata>m</metadata><text>a</text><text>b</text></switch>`, "one two"]
+            ]
+            const { send } = yield* open(
+              backend,
+              rows.map(([content], index) =>
+                `<svg style="display:none"><symbol id="s${index}">${content}</symbol></svg>` +
+                `<button data-t>one<svg><use href="#s${index}"/></svg>two</button>`
+              ).join("")
+            )
+            const names = namesOf(yield* send(marked))
+            assert.deepStrictEqual(
+              rows.map(([content], index) => [content, names[index]]),
+              rows.map(([content, name]) => [content, name])
+            )
+          }), timeout)
+
+        it.effect("a symbol in place follows aria-labelledby to its titles alone", () =>
+          Effect.gen(function*() {
+            const rows: ReadonlyArray<readonly [symbol: string, name: string]> = [
+              [`<g aria-labelledby="t w"/><title id="t">t</title><text id="w">w</text>`, "one t w two"],
+              [
+                `<g aria-labelledby="outside" aria-label="own"><title>tip</title><text>word</text></g>`,
+                "one word two"
+              ],
+              [`<g role="menu"><text>word</text></g>`, "one two"]
+            ]
+            const { send } = yield* open(
+              backend,
+              `<span id="outside">outside</span>` +
+                rows.map(([content]) =>
+                  `<button data-t>one<svg><symbol>${content}</symbol></svg>two</button>`
+                ).join("")
+            )
+            const names = namesOf(yield* send(marked))
+            assert.deepStrictEqual(
+              rows.map(([content], index) => [content, names[index]]),
+              rows.map(([content, name]) => [content, name])
+            )
+          }), timeout)
+
         it.effect("a hidden label with nested svg copies takes bounded work even when each level doubles", () =>
           Effect.gen(function*() {
             const levels = Array.from({ length: 12 }, (_, i) =>
