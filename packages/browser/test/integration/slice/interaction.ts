@@ -1585,6 +1585,75 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         timeout
       )
 
+      for (const handlers of [false, true]) {
+        it.effect(
+          `reports no rendering update in an element's document after waiting for its iframe${
+            handlers ? ", with a locator handler" : ""
+          }`,
+          () =>
+            Effect.scoped(Effect.gen(function*() {
+              const { origin } = yield* site
+              const page = yield* newPage
+              yield* page.goto(fixtureUrl(origin, `<iframe src="${fixtureUrl(origin, offCentreButton)}"></iframe>`), {
+                waitUntil: "load"
+              })
+              if (handlers) yield* page.addLocatorHandler(page.locator("#absent"), () => Effect.void)
+              const button = page.frame(page.locator("iframe")).locator("#go")
+              assert(button instanceof LocatorImpl)
+              const adapter = button.owner.runtime.model.adapter
+              const descriptor = Object.getOwnPropertyDescriptor(adapter, "evaluate")!
+              const original = adapter.evaluate
+              // The iframe takes two slow updates to settle. Its document renders none once the root says so.
+              yield* Effect.acquireRelease(
+                Effect.sync(() => {
+                  Object.defineProperty(adapter, "evaluate", {
+                    ...descriptor,
+                    value: ((realm, call) => {
+                      const run = original(realm, call)
+                      if (call.functionDeclaration !== Engine.install) return run
+                      return Effect.andThen(
+                        original(realm, {
+                          ...call,
+                          arguments: [],
+                          functionDeclaration: `() => {
+                            const frame = globalThis.requestAnimationFrame.bind(globalThis)
+                            globalThis.requestAnimationFrame = window === top
+                              ? callback => setTimeout(() => frame(callback), 180)
+                              : callback => document.documentElement.dataset.stopped ? 0 : frame(callback)
+                          }`
+                        }),
+                        run
+                      )
+                    }) as typeof adapter.evaluate
+                  })
+                }),
+                () => Effect.sync(() => Object.defineProperty(adapter, "evaluate", descriptor))
+              )
+              // A focus queued behind other input keeps no box of the iframe from its first round, so the round that
+              // focuses waits for it before it is sent
+              const pause = Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 600)))
+              const queued = yield* button.owner.page.input.withPermit(Effect.gen(function*() {
+                const fiber = yield* Effect.forkChild(
+                  button.focus({ checks: { stable: true, rendered: true } }).pipe(
+                    Deadline.within("1800 millis"),
+                    Effect.flip
+                  ),
+                  { startImmediately: true }
+                )
+                yield* pause
+                yield* page.evaluateInMainWorld(() => {
+                  document.querySelector("iframe")!.contentDocument!.documentElement.dataset.stopped = "true"
+                })
+                return fiber
+              }))
+              const error = yield* Fiber.join(queued)
+              assert(Deadline.isTimeout(error), String(error))
+              assert.include(error.message, "rendered no frame")
+            })),
+          timeout
+        )
+      }
+
       it.effect(
         "a click needs fresh rendering updates for a replacement iframe at the same coordinates",
         () =>
