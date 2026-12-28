@@ -2000,11 +2000,22 @@ export function engine(
     renderedChildNodes(parent).includes(child)
 
   /**
+   * Whether an element is SVG that lays out as a block of its own: a `<text>` or a `<foreignObject>`. Its computed
+   * `display` doesn't say so everywhere, as Firefox reports `inline` for both.
+   */
+  const svgBlock = (element: Element): boolean => {
+    if (!isSVGElement(element)) return false
+    const name = dom.localName(element)
+    return name === "text" || name === "foreignObject"
+  }
+
+  /**
    * Whether a node's text runs into its neighbours': text and inline elements do, and `<br>` always separates. A
    * `display: contents` element has no box, so it adds no boundary of its own and its children decide.
    */
   const runsInline = (node: Node): boolean => {
     if (!(isElement(node))) return true
+    if (svgBlock(node)) return false
     const display = getComputedStyle(node).display
     return display === "contents" || (display === "inline" && dom.localName(node) !== "br")
   }
@@ -2430,6 +2441,30 @@ export function engine(
       if (KNOWN_ROLES.has(token)) return token
     }
     return null
+  }
+
+  /** Role tokens by which a page marks an element as an image, whose content stays out of the names around it. */
+  const IMAGE_ROLES: ReadonlySet<string> = new Set(["image", "graphics-document", "graphics-symbol"])
+
+  /**
+   * Whether the first `role` token the engine or Chromium knows marks an element as an image. `img` is left to the
+   * element's role.
+   */
+  const markedAsImage = (element: Element): boolean => {
+    const value = dom.getAttribute(element, "role")
+    if (value === null) return false
+    for (const token of asciiLowercase(value).split(/[\t\n\f\r ]+/)) {
+      if (IMAGE_ROLES.has(token)) return true
+      if (KNOWN_ROLES.has(token)) return false
+    }
+    return false
+  }
+
+  /** Whether an element is an `svg` whose `role` attribute gives it no role but the one it has by itself. */
+  const svgWithoutRole = (element: Element): boolean => {
+    if (!isSVGElement(element) || dom.localName(element) !== "svg") return false
+    const explicit = explicitRole(element)
+    return explicit === null || explicit === "none" || explicit === "presentation"
   }
 
   const SECTIONING_TAGS = new Set(["article", "aside", "main", "nav", "section"])
@@ -4446,7 +4481,7 @@ export function engine(
       return (blank && hidden) || empty ? "" : separated(name)
     }
     const outOfFlow = style.float !== "none" || style.position === "absolute" || style.position === "fixed"
-    if (blockLevel(display) && !outOfFlow) {
+    if (svgBlock(element) || (blockLevel(display) && !outOfFlow)) {
       context.contribution.block = true
       return separated(name)
     }
@@ -4587,7 +4622,10 @@ export function engine(
       (role !== null && NAME_FROM_CONTENT.has(role)) ||
       // A summary without a role is named by its content too, before its title, as Chromium names it
       (role === null && dom.localName(element) === "summary") ||
-      (context.embedded === "descendant" && (role === null || NAME_FROM_CONTENT_DESCENDANT.has(role))))
+      // An `svg` with no role of its own is a container for what it draws, though its own role is `img`, as
+      // Chromium has it
+      (context.embedded === "descendant" && !markedAsImage(element) &&
+        (role === null || NAME_FROM_CONTENT_DESCENDANT.has(role) || svgWithoutRole(element))))
     if (fromContent) {
       const child: NameContext = context.embedded === "self" ? { ...context, embedded: "descendant" } : context
       const content = contentOf(element, child)
@@ -4744,8 +4782,9 @@ export function engine(
       const title = first("title")
       if (title !== undefined) {
         if (textContainsField(title)) context.contribution.fieldContent = true
-        const name = given(dom.textContent(title) ?? "")
-        if (name !== null) return name
+        // A title names the element unless it's empty, even one of whitespace, as Chromium has it
+        const name = dom.textContent(title) ?? ""
+        if (name !== "") return name
       }
       // An SVG link's xlink:title, after its title child
       return dom.localName(element) === "a" ? given(dom.getAttribute(element, "xlink:title") ?? "") : null
