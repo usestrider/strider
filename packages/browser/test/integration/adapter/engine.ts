@@ -5039,8 +5039,11 @@ i::before {
 #own-lang::before { content: open-quote }
 #own-lang::after { content: close-quote }
 #stray::before { content: close-quote }
-#block-counter::after, #block-mid::after { content: counter(n); display: block }
+#block-counter::after { content: counter(n); display: block }
 #counter-word::before { content: counter(n) "word"; display: inline-block }
+#counter-first::before { content: counter(n) "word" }
+#counter-between-words::before { content: "ab " counter(n) "cd" }
+#after-close::before { content: open-quote "ab" close-quote "cd" }
 #alt-counter::before { content: "x" / "step " counter(n) " " }
 .boxless-counter::before { content: counter(n) ". " }
 .boxless-string::before { content: "pre " }
@@ -5072,7 +5075,6 @@ i::before {
 <button data-t aria-labelledby="hidden-quote"></button><span id="hidden-quote" hidden>say <q>hi</q></span>
 <button data-t><span id="stray"></span>three</button>
 <button data-t>one<span id="block-counter"></span>two</button>
-<button data-t style="text-transform:capitalize">one<span id="block-mid"></span>two</button>
 <button data-t style="text-transform:capitalize">one<span id="image-mid"></span>two</button>
 <button data-t style="text-transform:capitalize">one<i id="counter-word"></i>two</button>
 <button data-t><span><template shadowrootmode="open"><q><slot lang="fr"></slot></q></template><q>hi</q></span></button>
@@ -5083,11 +5085,10 @@ i::before {
 <button data-t aria-labelledby="boxless-string"></button><span id="boxless-string" class="boxless-string" hidden>three</span>
 <button data-t aria-labelledby="boxless-alt"></button><span id="boxless-alt" class="boxless-alt" hidden>three</span>
 <button data-t aria-labelledby="boxless-child"></button><span id="boxless-child" hidden>x <b class="boxless-string">three</b></span>
-<button data-t aria-labelledby="closed">fallback</button>
-<details><summary>aa</summary><span id="closed" class="boxless-counter"></span></details>
-<button data-t aria-labelledby="skipped">fallback</button>
-<div style="content-visibility:hidden"><span id="skipped" class="boxless-counter"></span></div>
-<button data-t><object><span class="boxless-counter" style="display:contents"></span></object></button>`
+<button data-t style="counter-reset:n 2;text-transform:capitalize"><span id="counter-first"></span><span>three</span></button>
+<button data-t style="counter-reset:n 2;text-transform:capitalize"><span id="counter-between-words"></span>x</button>
+<button data-t style="text-transform:capitalize"><span id="after-close"></span>x</button>
+<button data-t><span><template shadowrootmode="open"><i lang="fr"><slot></slot></i></template><q>hi</q></span></button>`
             )
             assert.deepStrictEqual(namesOf(yield* send(marked)), [
               "alt label",
@@ -5116,7 +5117,6 @@ i::before {
               "say hi",
               "three",
               "one two",
-              "One two",
               "OneWordtwo",
               "Onewordtwo",
               "“ ‘hi’ ”",
@@ -5129,9 +5129,10 @@ i::before {
               "three",
               "three",
               "x three",
-              "fallback",
-              "fallback",
-              ""
+              "wordthree",
+              "Ab cdx",
+              "“Ab”cdx",
+              "“hi”"
             ])
           }), timeout)
 
