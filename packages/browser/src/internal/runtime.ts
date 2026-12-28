@@ -2908,9 +2908,6 @@ export const strayPointerGuardArm = `function(scope, seq, witness, report) {
       const target = typeof event.composedPath === "function" ? event.composedPath()[0] : event.target;
       entry.blocked = describe(target);
       send((entry.pointerdown ? "+" : "-") + entry.blocked);
-    } else if (event.type === "pointerdown") {
-      // Each further press it stops is said too, so a caller can count the presses of a gesture that were stopped
-      send("+" + entry.blocked);
     }
     event.preventDefault();
     event.stopImmediatePropagation();
@@ -3063,11 +3060,11 @@ export const reportedStrayVerdict = (saw: string): Option.Option<StrayVerdict> =
   saw === "!" ? Option.some({ _tag: "Landed" }) : blockedVerdict(saw)
 
 /**
- * The element that the target's guard reports stopped the gesture (`Adapter.guardReports`): what follows its report's
- * `=`, any text, as the removal's answer takes. `None` for another document's guard's report.
+ * What the report of the target's guard says it decided (`Adapter.guardReports`): `=`, then the element that stopped
+ * the press, if one did; any text, as the removal's answer takes. `None` for another document's guard's report.
  */
-export const reportedTargetStop = (saw: string): Option.Option<string> =>
-  saw.startsWith("=") ? Option.some(saw.slice(1)) : Option.none()
+export const reportedTargetVerdict = (saw: string): Option.Option<{ readonly blocked: string | null }> =>
+  saw.startsWith("=") ? Option.some({ blocked: saw.slice(1) || null }) : Option.none()
 
 /**
  * Removes the lightweight stray-document pointer guard `(scope, seq)` from `document` and returns what it saw, with

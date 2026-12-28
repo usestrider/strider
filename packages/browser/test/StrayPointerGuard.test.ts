@@ -1449,30 +1449,32 @@ const heldGuardCalls = Effect.fnUntraced(function*(options: {
 /** Lets every fiber that can run do so, well within the 40 ms the calls take turns for. */
 const settle = TestClock.adjust("1 millis")
 
-describe("a gesture whose target gives no answer on removal, where guards report", () => {
+describe("a target's guard that reports as its document ends", () => {
   for (
     const { target, sibling, presses, change, sent } of [
-      // `target`: whether the target's guard reports it stopped the first press. `sibling`: how many presses another
-      // document's guard reports it stopped
-      { target: "silent", sibling: 1, presses: 2, change: "ends", sent: 1 },
-      { target: "silent", sibling: 1, presses: 2, change: "navigates", sent: 1 },
-      { target: "silent", sibling: 2, presses: 2, change: "ends", sent: 2 },
-      { target: "silent", sibling: 2, presses: 2, change: "navigates", sent: 2 },
-      { target: "stopped", sibling: 1, presses: 2, change: "ends", sent: 2 },
-      { target: "stopped", sibling: 1, presses: 2, change: "navigates", sent: 2 },
-      { target: "stopped", sibling: 0, presses: 2, change: "ends", sent: 2 },
-      { target: "stopped", sibling: 0, presses: 2, change: "navigates", sent: 2 },
-      { target: "silent", sibling: 1, presses: 1, change: "ends", sent: 2 },
-      { target: "silent", sibling: 1, presses: 1, change: "navigates", sent: 2 },
+      // `sibling`: whether another document's guard stops the second press, or the only press there is
+      { target: "accepted", sibling: true, presses: 2, change: "ends", sent: 1 },
+      { target: "accepted", sibling: true, presses: 2, change: "navigates", sent: 1 },
+      { target: "accepted", sibling: true, presses: 2, change: "awaits a response", sent: 1 },
+      { target: "stopped", sibling: true, presses: 2, change: "ends", sent: 2 },
+      { target: "stopped", sibling: false, presses: 2, change: "ends", sent: 2 },
+      { target: "stopped", sibling: false, presses: 2, change: "navigates", sent: 2 },
+      { target: "silent", sibling: true, presses: 2, change: "ends", sent: 2 },
+      { target: "silent", sibling: true, presses: 2, change: "navigates", sent: 2 },
+      { target: "silent", sibling: true, presses: 1, change: "ends", sent: 2 },
       // The only document there is
       { target: "stopped", sibling: undefined, presses: 2, change: "ends", sent: 2 }
     ] as const
   ) {
     const frames = sibling !== undefined
     const gesture = presses === 1 ? "click" : "double-click"
-    const title = `sends a ${gesture} ${sent === 1 ? "once" : "again"} when the target's guard ${
-      target === "stopped" ? "reports a stop" : "reports nothing"
-    }, others stop ${sibling ?? 0} of its presses, and its document ${change} before its removal answers`
+    const title = `sends a ${gesture} ${sent === 1 ? "once" : "again"} when its target's guard ${
+      change === "awaits a response"
+        ? `answers that it ${target}`
+        : target === "silent"
+        ? "reports nothing"
+        : `reports it ${target}`
+    }${sibling ? ", another document stops a press" : ""}, and the target's document ${change}`
     it.effect(title, () =>
       Effect.gen(function*() {
         const targetFrame = Target.NavigableId.make("frame-target")
@@ -1488,18 +1490,9 @@ describe("a gesture whose target gives no answer on removal, where guards report
         const h = yield* makeHarness({
           answersInTurn: true,
           contentFrame: () => Effect.succeedSome(targetFrame),
-          onInput: (): Effect.Effect<void> =>
-            Effect.suspend(() => {
-              if (h.inputDispatches !== 1) return Effect.void
-              // What the target's guard says of a press it stops, and another document's of each one it stops
-              const stray = h.strayArms.find((arm) => arm.document === siblingDoc)
-              const reports = [
-                ...(target === "stopped" ? [`${reportAs} =div#cover`] : []),
-                ...Array.from({ length: sibling ?? 0 }, () => `${stray!.token} +div#cover (in another document)`)
-              ]
-              return Effect.forEach(reports, (report) => h.emit({ _tag: "GuardReported", report }), { discard: true })
-            }),
-          onEvaluate: (_document, _realm, call) => {
+          sees: (document) =>
+            sibling === true && document === siblingDoc ? "+div#cover (in another document)" : undefined,
+          onEvaluate: (_document, _realm, call): Effect.Effect<Adapter.RemoteResult> | undefined => {
             if (call.functionDeclaration !== Engine.run) return undefined
             const raw = call.arguments[0]
             const request = JSON.parse(
@@ -1510,9 +1503,27 @@ describe("a gesture whose target gives no answer on removal, where guards report
               channel = call.arguments[1]
             }
             if (request.op !== "disarm" || ++removals !== 1) return undefined
-            // A removal that gets no answer, as from a document that has ended
-            return Deferred.succeed(removing, undefined).pipe(
-              Effect.andThen(change === "navigates" ? Deferred.await(release) : Effect.void),
+            const held = Deferred.succeed(removing, undefined).pipe(
+              Effect.andThen(change === "ends" ? Effect.void : Deferred.await(release))
+            )
+            // A navigation still waiting for its response leaves the document to answer
+            if (change === "awaits a response") {
+              return held.pipe(Effect.as({
+                _tag: "Value" as const,
+                value: {
+                  type: "string" as const,
+                  value: JSON.stringify({ _tag: "Guarded", blocked: null, decided: true })
+                }
+              }))
+            }
+            // A document that ends reports as it goes, and its removal gets no answer
+            return held.pipe(
+              Effect.andThen(
+                target === "silent" ? Effect.void : h.emit({
+                  _tag: "GuardReported",
+                  report: `${reportAs} =${target === "stopped" ? "div#cover" : ""}`
+                })
+              ),
               Effect.as({ _tag: "Value" as const, value: { type: "undefined" as const } })
             )
           }
@@ -1529,7 +1540,7 @@ describe("a gesture whose target gives no answer on removal, where guards report
             Effect.forkScoped
           )
           yield* Deferred.await(removing)
-          if (change === "navigates") {
+          if (change !== "ends") {
             const navigation = "nav-target" as PageNavigation.Id
             const url = "https://example.com/target-2" as Url.Url
             yield* h.emit({
@@ -1540,24 +1551,37 @@ describe("a gesture whose target gives no answer on removal, where guards report
               initiatedAs: "crossDocument",
               sameDocument: false
             })
-            yield* h.emit({
-              _tag: "DocumentCommitted",
-              navigable: targetFrame,
-              document: nextDoc,
-              url,
-              origin: "https://example.com",
-              name: Option.none(),
-              createdBy: { _tag: "Navigation", navigation },
-              replaced: Option.some(targetDoc),
-              evidence: "test"
-            })
-            yield* h.emit({
-              _tag: "NavigationEnded",
-              navigation,
-              outcome: { _tag: "Committed", document: nextDoc, response: Option.none() },
-              evidence: "test"
-            })
+            if (change === "navigates") {
+              yield* h.emit({
+                _tag: "DocumentCommitted",
+                navigable: targetFrame,
+                document: nextDoc,
+                url,
+                origin: "https://example.com",
+                name: Option.none(),
+                createdBy: { _tag: "Navigation", navigation },
+                replaced: Option.some(targetDoc),
+                evidence: "test"
+              })
+              yield* h.emit({
+                _tag: "NavigationEnded",
+                navigation,
+                outcome: { _tag: "Committed", document: nextDoc, response: Option.none() },
+                evidence: "test"
+              })
+            }
+            // The wait for the removal is over by now, if a pending navigation ends it
+            yield* settle
             yield* Deferred.succeed(release, undefined)
+            // The response ends the navigation with no new document, once the removal has been answered
+            if (change === "awaits a response") {
+              yield* h.emit({
+                _tag: "NavigationEnded",
+                navigation,
+                outcome: { _tag: "NoContent", status: 204, response: Option.none() },
+                evidence: "test"
+              })
+            }
           }
           yield* Fiber.join(clicking)
           assert.deepStrictEqual(channel, { _tag: "Channel", name: "test-guard-reports" })

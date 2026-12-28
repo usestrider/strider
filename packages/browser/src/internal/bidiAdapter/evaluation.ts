@@ -136,7 +136,7 @@ export const toRemote = (
   }
 }
 
-/** The channel the pointer guards in a page's other documents report on (`Adapter.guardReports`). */
+/** The channel the pointer guards in a page's documents report on (`Adapter.guardReports`). */
 export const strayGuardChannel = "strider.strayGuard"
 
 /**

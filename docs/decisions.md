@@ -3397,13 +3397,17 @@ what the guards decide.
 A removal waiting its turn can find its document ended, and an ended document has no answer to give. So where the calls
 take turns, a guard in another document also reports what it sees as it sees it, over a BiDi channel its arming call
 passes it, which costs no command, and what it reported counts whether or not its removal is answered. A navigation or a
-dialog then ends the wait for a document's answer at once, as elsewhere. The target's guard reports the same way only
-that it stopped a gesture, since a message written just before the input's answer was observed to hold that answer back
-on Firefox, on every click. A press it accepted that ended its document is worked out instead: where the guards in other
-documents stopped fewer presses than the gesture sent, and the target's reported no stop, the rest landed in the target,
-and the gesture isn't sent again. Rejected: waiting longer for the answers, which can't bring one from an ended
-document; reporting every decision of the target's guard; and reporting it from the document's `pagehide`, which a
-navigation still waiting for its response hasn't reached.
+dialog then ends the wait for a document's answer at once, as elsewhere. The target's guard reports what it decided for
+its removal to stand in for when that gets no answer: without it, a press it accepted that ended its document looks
+undelivered beside a press another document stopped, and the gesture is sent again. It reports from its document's
+`pagehide`, so an ordinary gesture sends no message; with no report, as from a page whose own earlier listener hides
+`pagehide`, the gesture is sent again. A navigation still waiting for its response reaches no `pagehide`, but its
+document answers the removal, so a gesture of two or more presses waits for that answer. Rejected: waiting longer for
+the answers, which can't bring one from an ended document; reporting every decision as it is made, which delays the
+input's answer; counting the presses the other documents' guards stopped and taking the rest as landed, since a page's
+earlier listener can hide one, which reports success for a gesture that never landed; and taking the report as the
+target's verdict as soon as it comes, as on Chromium, which would leave the removal's answer to arrive beside the next
+command's.
 
 The documents the target shows are not other documents. Where the point a gesture starts at is over an `iframe`,
 `frame`, `object`, or `embed` that is the target or inside it, the browser delivers the press to the document that

@@ -329,54 +329,6 @@ describe("Firefox over WebDriver BiDi", () => {
         }
       }
 
-      it.effect(
-        "delivers a stray guard's report of each press of a double-click before the input's answer",
-        () =>
-          Effect.gen(function*() {
-            const { transport: launched } = yield* FirefoxLauncher.launch({ executablePath: executable })
-            // Every message, events and answers alike, in the order the browser sent them
-            const messages: Array<any> = []
-            const bidi = yield* BidiConnection.make({
-              ...launched,
-              messages: launched.messages.pipe(Stream.tap((text) => Effect.sync(() => messages.push(JSON.parse(text)))))
-            })
-            const on = Protocol.on(bidi.session)
-            yield* Session.new_({ capabilities: {} }).pipe(on)
-            yield* Session.subscribe({ events: ["script.message"] }).pipe(on)
-            const { context } = yield* BrowsingContext.create({ type: "tab" }).pipe(on)
-            yield* BrowsingContext.navigate({ context, url: "data:text/html,<body>page</body>", wait: "complete" })
-              .pipe(on)
-            const armed = yield* Script.callFunction({
-              functionDeclaration: Runtime.strayPointerGuardArm,
-              target: { context, sandbox: "strider-guard" },
-              arguments: [
-                { type: "string", value: "scope" },
-                { type: "number", value: 1 },
-                { type: "boolean", value: false },
-                { type: "channel", value: { channel: "strider.strayGuard" as Script.Channel } }
-              ],
-              awaitPromise: false
-            }).pipe(on)
-            assert.strictEqual(armed.type, "success")
-            messages.length = 0
-            const press = [{ type: "pointerDown", button: 0 }, { type: "pointerUp", button: 0 }] as const
-            yield* Input.performActions({
-              context,
-              actions: [{
-                type: "pointer",
-                id: "mouse",
-                actions: [{ type: "pointerMove", x: 20, y: 20 }, ...press, ...press]
-              }]
-            }).pipe(on)
-            const answer = messages.findIndex((message) => message.type === "success")
-            assert.deepStrictEqual(
-              messages.slice(0, answer).map((message) => message.params?.data?.value),
-              ["scope 1 +body (in another document)", "scope 1 +body (in another document)"]
-            )
-          }),
-        timeout
-      )
-
       it.effect("listens on the debugging port the caller's args set", () =>
         Effect.gen(function*() {
           const port = yield* freePort

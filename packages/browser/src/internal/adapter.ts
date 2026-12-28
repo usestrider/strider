@@ -367,8 +367,8 @@ export type Fact =
    */
   | { readonly _tag: "GuardDecided"; readonly token: string; readonly blocked: string | null }
   /**
-   * What a pointer guard says it saw, sent as it sees it: the arming's scope, its sequence number, and what was seen,
-   * separated by spaces (`Adapter.guardReports`). What the target's guard stopped starts with `=`.
+   * What a pointer guard says it saw (another document's as it sees it, the target's as its document ends): the
+   * arming's scope, its sequence number, and what was seen, separated by spaces (`Adapter.guardReports`). What the target's guard decided starts with `=`.
    */
   | { readonly _tag: "GuardReported"; readonly report: string }
   /** Associates an already observed error document with an already ended navigation; never commits it again. */
@@ -1459,10 +1459,10 @@ export interface AdapterConnection {
    */
   readonly guardVerdicts?: string | undefined
   /**
-   * The name of the channel that the pointer guards in a page's documents report on: one in another document as it
-   * sees a press, and the target's as it stops one. The adapter reports each as a `GuardReported` fact; absent where
-   * that comes only as the reply that removes the guard. A document can end before its guard is removed, the target's
-   * on the gesture's own first click, and another one's later where the removals take turns
+   * The name of the channel that the pointer guards in a page's documents report on: one in another document as it sees
+   * a press, and the target's, as its document ends, what it decided. The adapter reports each as a `GuardReported`
+   * fact; absent where that comes only as the reply that removes the guard. A document can end before its guard is
+   * removed, the target's on the gesture's own first click, and another one's later where the removals take turns
    * ({@link Adapter.answersInTurn}).
    */
   readonly guardReports?: string | undefined
