@@ -456,29 +456,30 @@ const started = (state: State, navigable: NavigableEntry, params: BrowsingContex
     (navigable.document?.committedAt !== undefined && params.timestamp < navigable.document.committedAt) ||
     pending.some((entry) => [...entry.starts.values()].some((timestamp) => params.timestamp < timestamp))
   ) return
-  // Firefox reports this start and no end: its load stops at once, and BiDi has no event for that. A command waiting
-  // for this URL keeps the start as its own, since it hears from its reply
+  // Where nothing opens such a URL, Firefox reports this start and no end: its load stops at once, and BiDi has no
+  // event for that. The load never touches the frame, so the navigation is reported whole and nothing else on the
+  // frame changes. A command waiting for this URL keeps the start as its own, since it hears from its reply
   const scheme = handedOffScheme(intended(params.url ?? ""))
   const url = Kit.normalize(intended(params.url ?? ""))
   if (
     scheme !== undefined && !navigable.commandNavigations.has(params.navigation) &&
     !navigable.expected.list.some((expected) => Kit.normalize(expected.url) === url)
   ) {
-    const navigation = startNavigation(
-      state,
-      navigable,
-      params.navigation,
-      intended(params.url!),
-      "crossDocument",
-      false,
-      null
-    )
-    endNavigation(
-      state,
-      navigation,
-      { _tag: "Failed", error: `Firefox doesn't load a ${scheme}: URL itself`, errorDocument: Option.none() },
-      "bidi:browsingContext.navigationStarted"
-    )
+    const id = state.ids.navigation()
+    state.buffer.emit({
+      _tag: "NavigationStarted",
+      navigation: id,
+      navigable: navigable.id,
+      url: Urls.reported(intended(params.url!)),
+      initiatedAs: "crossDocument",
+      sameDocument: false
+    })
+    state.buffer.emit({
+      _tag: "NavigationEnded",
+      navigation: id,
+      outcome: { _tag: "Failed", error: `Firefox doesn't load a ${scheme}: URL itself`, errorDocument: Option.none() },
+      evidence: "bidi:browsingContext.navigationStarted"
+    })
     return
   }
   // A document request this identity sent before its start is its own, so it separates it from any other

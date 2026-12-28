@@ -3354,8 +3354,9 @@ it fails with `Timeout` whose `hint` and `message` name the pending navigation's
 `Diagnostics.CurrentPreset`) and `PageNavigation.Id` (and expectations record that hint in `ExpectationFailed.history`),
 while `MayHaveBeenSent` still takes precedence once input or a call has been sent.
 
-The wait rests on every navigation ending. Firefox sends no end for one a page starts to a scheme it doesn't load
-itself, so Strider fails that one at its start, from the URL and Firefox's fixed list of schemes. Rejected: waiting a
+The wait rests on every navigation ending. Where nothing opens the URL, Firefox sends no end for a navigation a page
+starts to a scheme it doesn't load itself, so Strider fails a start at such a URL at once, from the URL and Firefox's
+fixed list of schemes, even where a site's handler then opens its page as another navigation. Rejected: waiting a
 while for an end, which is a hidden wait with no right length; and leaving it, so that one link to an app's scheme
 stops every later operation on the page.
 
