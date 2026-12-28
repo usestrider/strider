@@ -7061,6 +7061,96 @@ src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">`
             )
           }), timeout)
 
+        it.effect("an svg use names the element around it from the copy it draws of an element of its own tree", () =>
+          Effect.gen(function*() {
+            const path = `<path d="M0 0h5v5z"/>`
+            const tip = `<title>tip</title>${path}`
+            const word = "<text>word</text>"
+            const symbol = (id: string, content = tip, attributes = "") =>
+              `<symbol id="${id}" ${attributes}>${content}</symbol>`
+            const sprite = (content: string, hiding = `style="display:none"`) => `<svg ${hiding}>${content}</svg>`
+            const use = (id: string, attributes = "", content = "") =>
+              `<use href="#${id}" ${attributes}>${content}</use>`
+            const icon = (content: string, attributes = "") => `<svg ${attributes}>${content}</svg>`
+            const button = (content: string) => `<button data-t>${content}</button>`
+            const between = (content: string) => button(`one${icon(content)}two`)
+            const shadow = (content: string) => `<span><template shadowrootmode="open">${content}</template></span>`
+            const rows: ReadonlyArray<readonly [html: string, name: string]> = [
+              [sprite(symbol("a")) + button(icon(use("a"))), "tip"],
+              [button(icon(`<use xlink:href="#a"/>`)), "tip"],
+              [sprite(symbol("b", word)) + button(icon(use("b"))), "word"],
+              [button(icon(use("none", "", "<title>tip</title>"))), "tip"],
+              [sprite(symbol("c", tip + word)) + between(use("c")), "one tip two"],
+              [sprite(symbol("d", tip, `title="attr"`)) + between(use("d")), "one tip two"],
+              [sprite(symbol("e", path, `title="attr"`)) + between(use("e")), "one attr two"],
+              [sprite(symbol("f", tip, `aria-label="lab"`)) + between(use("f")), "one lab two"],
+              [
+                sprite(symbol(
+                  "g",
+                  `<title id="gt">Close</title><desc id="gd">window</desc>${path}`,
+                  `aria-labelledby="gt gd"`
+                )) + between(use("g")),
+                "one Close window two"
+              ],
+              // The use's own label comes before the copy, and its title attribute after it
+              [between(use("a", `aria-label="lab"`)), "one lab two"],
+              [between(use("b", `title="attr"`)), "one word two"],
+              [sprite(symbol("h", path)) + between(use("h", `title="attr"`)), "one attr two"],
+              // What a use draws a copy of
+              [sprite(`<defs><g id="i">${tip}</g></defs>`) + between(use("i")), "one tip two"],
+              [sprite(`<svg id="j">${word}</svg>`) + between(use("j")), "one word two"],
+              [sprite(`<clipPath id="k">${tip}</clipPath>`) + between(use("k")), "one two"],
+              [sprite(`<text><tspan id="l">word</tspan></text>`) + between(use("l")), "one two"],
+              [between(use("none")), "one two"],
+              [between(`<use href="#none" xlink:href="#a"/>`), "one two"],
+              [sprite(symbol("é")) + between(use("%C3%A9")), "one tip two"],
+              [between(`<use id="own"/>`), "one tip two"],
+              // A use of itself, of what it is in, or of a copy it is already in would never end
+              [between(use("m", `id="m"`)), "one two"],
+              [between(`<g id="n">${word}${use("n")}</g>`), "one word two"],
+              [sprite(symbol("o", use("p")) + symbol("p", word + use("o"))) + between(use("o")), "one word two"],
+              [sprite(symbol("q", use("a"))) + between(use("q")), "one tip two"],
+              [between(use("a") + use("a")), "one tip tip two"],
+              [between(`<g id="r">${word}</g>${use("r")}`), "one word word two"],
+              // What hides the sprite doesn't hide the copy, and what hides something inside it does
+              [sprite(symbol("s"), `aria-hidden="true"`) + button(icon(use("s"))), "tip"],
+              [sprite(symbol("t"), `style="visibility:hidden"`) + button(icon(use("t"))), "tip"],
+              [`<details><summary></summary>${sprite(symbol("u"), "")}</details>` + button(icon(use("u"))), "tip"],
+              [
+                sprite(symbol(
+                  "v",
+                  `<g aria-hidden="true"><text>no</text></g><g style="display:none"><text>no</text></g>` +
+                    `<g style="visibility:hidden"><text>no</text></g>${word}`
+                )) + button(icon(use("v"))),
+                "word"
+              ],
+              // Unlike Chromium, which reads the copy in a hidden svg
+              [button(`${icon(use("a"), `aria-hidden="true"`)} Save`), "Save"],
+              [button(`one${icon(use("a"), `role="img"`)}two`), "one two"],
+              // A symbol where it's written draws nothing, so only its text counts
+              [between(symbol("w")), "one two"],
+              [between(symbol("x", word)), "one word two"],
+              [between(symbol("y") + use("y")), "one tip two"],
+              // A use finds only what is in its own tree
+              [button(`one${shadow(sprite(symbol("z")) + icon(use("z")))}two`), "one tip two"],
+              [button(`one${shadow(icon(use("a")))}two`), "one two"],
+              [button(`one${shadow(sprite(symbol("a", word)) + icon(use("a")))}two`), "one word two"],
+              [`<label>${icon(use("a"))}<input data-t></label>`, "tip"],
+              [`<span id="ref" hidden>${icon(use("a"))}</span><button data-t aria-labelledby="ref"></button>`, "tip"]
+            ]
+            const { send } = yield* open(
+              backend,
+              rows.map(([html]) => `<div>${html}</div>`).join("") +
+                // The document's own address, which only the page can say
+                `<script>document.getElementById("own").setAttribute("href", location.href + "#a")</script>`
+            )
+            const names = namesOf(yield* send(marked))
+            assert.deepStrictEqual(
+              rows.map(([html], index) => [html, names[index]]),
+              rows.map(([html, name]) => [html, name])
+            )
+          }), timeout)
+
         it.effect("a snapshot reads no generated content of an svg element", () =>
           Effect.gen(function*() {
             const { send } = yield* open(
