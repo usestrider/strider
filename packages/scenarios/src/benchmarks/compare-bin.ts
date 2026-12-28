@@ -77,13 +77,14 @@ const report = {
 }
 const save = () => fs.writeFileSync(path.join(output, "comparison.json"), JSON.stringify(report, null, 2))
 const children: Array<ReturnType<typeof fork>> = []
-const inboxes: Array<ReturnType<typeof workerMessages>> = []
 const deadline = comparisonDeadline((error) => {
   report.status = "failed"
   report.error ??= String(error)
-  save()
-  for (const inbox of inboxes) inbox.fail(error)
-  killWorkers(children)
+  console.error(report.error)
+  finish()
+  // A mode that runs its browser in the driver is still waiting, so nothing else would end the run. The exit ends
+  // that browser too.
+  process.exit(1)
 })
 save()
 try {
@@ -264,7 +265,6 @@ try {
         fs.closeSync(log)
         children.push(child)
         const inbox = workerMessages(child, role)
-        inboxes.push(inbox)
         return [role, { child, ...inbox }]
       })
     ) as Record<
@@ -328,6 +328,11 @@ try {
   process.exitCode = 1
 } finally {
   deadline.close()
+  finish()
+}
+
+/** Ends the workers and writes the report and summary of whatever was measured */
+function finish() {
   killWorkers(children)
   save()
   const format = (c: ReturnType<typeof pairedInterval>) =>

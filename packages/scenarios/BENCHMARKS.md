@@ -730,8 +730,12 @@ The summary reports geometric means of paired head/base and head/Playwright rati
 intervals on log ratios (conservative degrees-of-freedom table). These describe uncertainty across repetitions,
 not systematic machine bias; cases have separate intervals with no multiple-comparison correction. Ratios below
 one favor head. A failed or incomplete run retains evidence and publishes no valid comparison in its summary;
-partial per-case estimates in JSON must not be used as a successful comparison. A worker that fails ends the run:
-the driver kills the other with `SIGKILL`, prints the error to stderr and exits with status 1. Failed scenario attempts are
+partial per-case estimates in JSON must not be used as a successful comparison. A worker that fails ends the run: the
+driver kills the other with `SIGKILL`, prints the error to stderr and exits with status 1. So does a worker that
+gives no answer for five minutes, whether a sample, its next case, or its exit, and the error names the worker and
+what it was asked for. The whole comparison has 90 minutes: past them the driver writes the report and summary and
+exits, with any browser it runs itself. The comparison with Playwright at two commits has a limit for each half
+instead. Failed scenario attempts are
 retained in `<base|head>/run/attempts.jsonl` and the worker log. They are not successful timing samples and are
 absent from the parent’s `samples.ndjson`. A scenario run with `--output` keeps more of a Strider attempt whose
 program fails, in `failures/<scenario>-<attempt>/` under that run's directory (`initial` for the untimed attempt, else
