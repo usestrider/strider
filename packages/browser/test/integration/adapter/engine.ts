@@ -6757,6 +6757,21 @@ src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">`
               [button(svg("", `<g title="attr"><text></text></g>`)), "attr"],
               [button(`one${svg("", `<text title="attr"> </text>`)}two`), "one two"],
               [button(`one${svg("", `<text><tspan title="attr"></tspan></text>`)}two`), "one two"],
+              // Inside another element's name, a title attribute counts on SVG that draws something other than text, or
+              // that has a role or takes focus, and through a reference on any
+              [button(svg(`title="outer"`, `<text title="attr"></text>`)), "outer"],
+              [button(svg("", `<text>word<tspan title="attr"></tspan>more</text>`)), "wordmore"],
+              [button(`one${svg("", `<text><a title="attr"></a></text>`)}two`), "one two"],
+              [button(`one${svg("", `<text><a href="#" title="attr"></a></text>`)}two`), "one attr two"],
+              [button(`one${svg("", `<text role="img" title="attr"></text>`)}two`), "one attr two"],
+              [button(`one${svg("", `<text tabindex="0" title="attr"></text>`)}two`), "one attr two"],
+              [button(`one${svg("", `<defs title="attr"></defs>`)}two`), "one two"],
+              [
+                `<span id="r">one${svg("", `<text title="attr"></text>`)}two</span>` +
+                `<button data-t aria-labelledby="r"></button>`,
+                "one attr two"
+              ],
+              [`<label for="f">one${svg("", `<text title="attr"></text>`)}two</label><input data-t id="f">`, "one two"],
               [`<button data-t title="bt">${svg(`role="presentation" title="attr"`, "<text></text>")}</button>`, "bt"],
               // An image role keeps content out of the element's own name, but not out of a reference to it
               [`<h3 data-t role="image">word</h3>`, ""],
