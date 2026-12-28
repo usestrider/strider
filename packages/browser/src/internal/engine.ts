@@ -4833,11 +4833,12 @@ export function engine(
    * Whether Chromium keeps an element in its tree for what it is, whatever it holds: one that isn't presentational
    * and is among `HOLDING_ELEMENTS`, or has a role, an id, a title, a language, ARIA attributes, focus, or a place in
    * the flat tree other than in the DOM, or, unless it's a `span`, a `label` parent. An inline one's ends stop the
-   * spaces inside it, and an empty inline-block one is still set apart.
+   * spaces inside it, and an empty inline-block one is still set apart. An `<rp>` with no role is never kept: Chromium
+   * drops it from its tree, whatever `id`, `title`, or `tabindex` it has.
    */
   const keptInTree = (element: Element): boolean => {
     const role = roleOf(element)
-    if (presentational(role)) return false
+    if (presentational(role) || (role === null && isHTML(element, "rp"))) return false
     if (role !== null && role !== "generic") return true
     const explicit = explicitRole(element)
     if (explicit !== null && !presentational(explicit)) return true
