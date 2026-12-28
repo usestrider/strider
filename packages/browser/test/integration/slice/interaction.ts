@@ -1440,6 +1440,23 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         timeout
       )
 
+      it.effect(
+        "clicks a button once its frame has slid into place on a page with a locator handler",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { origin } = yield* site
+            const page = yield* newPage
+            const child = fixtureUrl(origin, offCentreButton)
+            yield* page.goto(fixtureUrl(origin, slidingFrame(child, "forwards")), { waitUntil: "load" })
+            yield* page.addLocatorHandler(page.locator("#absent"), () => Effect.void)
+            const frame = page.frame(page.locator("iframe"))
+            yield* frame.locator("#go").click()
+            assert.strictEqual(yield* slidTo(page), 290)
+            assert.strictEqual(yield* frame.locator("#out").readText, "0,0")
+          })),
+        timeout
+      )
+
       it.effect("waits for a sliding frame that holds a cross-site frame", () =>
         Effect.scoped(Effect.gen(function*() {
           const { crossSite, origin } = yield* site
