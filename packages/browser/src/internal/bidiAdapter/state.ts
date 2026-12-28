@@ -27,7 +27,7 @@ import type * as UserContext from "../../UserContext.ts"
 import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Declarations from "../declarations.ts"
-import type * as ProtocolClient from "../protocolClient.ts"
+import * as ProtocolClient from "../protocolClient.ts"
 import type * as RequestSizes from "../requestSizes.ts"
 import * as Retired from "../retired.ts"
 import * as SetupWait from "../setupWait.ts"
@@ -1070,23 +1070,29 @@ export const releaseProxy = (state: State): void => {
   }
 }
 
+// The top frame of the lookup's crash, but for its line and column, which move from build to build
+const nullRealmFrame = "#getWindowRealmInfos/<@chrome://remote/content/webdriver-bidi/modules/root/script.sys.mjs:"
+
 /**
  * Whether `error` is Firefox 158's `#getWindowRealmInfos` crash on a `null` per-context broadcast result
  * (`RootTransport._broadcastCommand` mapping any unrelated dying or privileged browsing context to `null`).
  * `#getContextFromTarget` fails strictly before `_forwardToWindowGlobal`, so the target script never ran.
+ *
+ * It's recognized by where Firefox threw it, not by its message: Firefox words that as
+ * `can't access property "context", realm is null` or `can't access property "context" of null`.
  */
 export const isNullRealmLookup = (error: Protocol.ProtocolError): boolean =>
   error.reason._tag === "Rejected" &&
   error.reason.reason === "Unrecognized" &&
   error.reason.code === "unknown error" &&
-  error.reason.description === `TypeError: can't access property "context", realm is null`
+  ProtocolClient.stacktraceOf(error.reason)?.startsWith(nullRealmFrame) === true
 
 /**
  * Sends a `{ realm }`-addressed BiDi script command, retrying Firefox 158's transient `#getWindowRealmInfos`
- * `realm is null` rejection paced by Firefox's round trips (at most 8 retries) while the target realm is still
- * alive and `keepRetrying` (if given) still holds. Because `#getContextFromTarget` fails before forwarding to the
- * window, retrying cannot duplicate script side effects, and the tight cap fails promptly on permanent triggers
- * such as a privileged startup tab.
+ * crash (`isNullRealmLookup`, whichever way Firefox words it) paced by Firefox's round trips (at most 8 retries)
+ * while the target realm is still alive and `keepRetrying` (if given) still holds. Because `#getContextFromTarget`
+ * fails before forwarding to the window, retrying cannot duplicate script side effects, and the tight cap fails
+ * promptly on permanent triggers such as a privileged startup tab.
  */
 export const sendInRealm = <M extends string, P, A>(
   state: State,
