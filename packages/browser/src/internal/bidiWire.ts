@@ -85,7 +85,11 @@ const incoming = (envelope: Record<string, unknown>): Result.Result<Incoming, st
       return Result.succeed({
         _tag: "ErrorReply",
         id: envelope.id,
-        error: { code: String(envelope.error), message: String(envelope.message ?? "") }
+        error: {
+          code: String(envelope.error),
+          message: String(envelope.message ?? ""),
+          ...(typeof envelope.stacktrace === "string" ? { stacktrace: envelope.stacktrace } : {})
+        }
       })
     case "event":
       if (typeof envelope.method !== "string") return Result.fail("an event without a method")

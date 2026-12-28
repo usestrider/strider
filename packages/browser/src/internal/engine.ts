@@ -204,6 +204,11 @@ export type Action =
      * that tells the action it belongs to.
      */
     readonly verdict?: { readonly binding: string; readonly token: string } | undefined
+    /**
+     * The token the guard names itself by when it reports what it decided on the channel `run` was given, as its
+     * document ends, for a caller that then has no removal to ask.
+     */
+    readonly reportAs?: string | undefined
     /** The id the armed guard takes, which only a `disarm` naming it removes. */
     readonly guardId?: string | undefined
     readonly checked?: boolean | undefined
@@ -892,7 +897,7 @@ export const Response = Schema.Union([
   Schema.TaggedStruct("Final", { final: Final }),
   Schema.TaggedStruct("Guarded", {
     blocked: Schema.NullOr(Schema.String),
-    /** Whether the target guard observed a first trusted event (accepted or blocked). */
+    /** Whether the target guard decided: a press or click landed in the element, or an event landed outside it. */
     decided: Schema.optional(Schema.Boolean)
   }),
   Schema.TaggedStruct("Overlaid", {}),
@@ -2098,10 +2103,12 @@ export function engine(
   const SEPARATOR = "\v"
   const separated = (text: string): string => `${SEPARATOR}${text}${SEPARATOR}`
 
-  /** Whether a box of this `display` takes its own line, as a block does, and a float or an absolute box too. */
+  /**
+   * Whether a box of this `display` takes its own line, as a block does, and a float or an absolute box too. No ruby
+   * box does: Firefox gives `<rb>` a `display` of its own, `ruby-base`.
+   */
   const blockLevel = (display: string): boolean =>
-    display !== "none" && display !== "contents" && display !== "ruby" && display !== "ruby-text" &&
-    display !== "math" &&
+    display !== "none" && display !== "contents" && !display.startsWith("ruby") && display !== "math" &&
     !display.startsWith("inline")
 
   /** Inline roles whose names are set apart from the text around them. */
@@ -2122,7 +2129,10 @@ export function engine(
     "textbox"
   ])
 
-  /** Elements whose role alone keeps the spaces inside them from reaching outside, as Chromium keeps them. */
+  /**
+   * Elements that keep the spaces inside them from reaching outside for what they are, with nothing else about them,
+   * as Chromium keeps them.
+   */
   const HOLDING_ELEMENTS: ReadonlySet<string> = new Set([
     "abbr",
     "code",
@@ -2132,6 +2142,8 @@ export function engine(
     "ins",
     "label",
     "mark",
+    "rt",
+    "ruby",
     "s",
     "strong",
     "sub",
@@ -3244,8 +3256,8 @@ export function engine(
     /**
      * Where the node is: the target itself, a descendant in the target's own content, or inside the innermost
      * traversal that started elsewhere, where every descendant counts: an ARIA reference (`aria-labelledby`,
-     * `aria-describedby` or `aria-errormessage`), or a native label, legend or caption. Only inside an ARIA reference
-     * does a table with a caption give its cells.
+     * `aria-describedby` or `aria-errormessage`), or a native label, legend or caption, which alone leaves out a ruby
+     * annotation. Only inside an ARIA reference does a table with a caption give its cells.
      */
     readonly embedded: "self" | "descendant" | "reference" | "native"
     /** The element the innermost reference or label traversal started from, or `null` outside one. */
@@ -4843,9 +4855,25 @@ export function engine(
     return read(flatChildNodes(element))
   }
 
-  /** A node's part of a name. `style` is the computed style of the node's parent, when the caller has it. */
+  /**
+   * Whether an element of this role is a ruby annotation: an `<rt>` with no role of its own, which gives a reading of
+   * the text beside it. Its content is in no name around it, a native label's, legend's, or caption's included, as
+   * Chromium has it. It counts where an ARIA reference reaches it, and in the annotation's own name.
+   */
+  const rubyAnnotation = (element: Element, role: string | null): boolean => role === null && isHTML(element, "rt")
+
+  /**
+   * A node's part of a name. `style` is the computed style of the node's parent, when the caller has it. The text of
+   * an `<rp>` is the parentheses around an annotation for a browser without ruby, so like the annotation it gives
+   * nothing, even where a page displays it, except where hidden content counts.
+   */
   const nameOfNode = (node: Node, context: NameContext, style?: CSSStyleDeclaration): string => {
     if (dom.nodeType(node) === TEXT_NODE) {
+      const parent = nodeParent(node)
+      if (
+        parent !== null && isHTML(parent, "rp") && roleOf(parent) === null && !context.includeHidden &&
+        !context.hiddenReference
+      ) return ""
       const value = textForName(node as Text, style)
       if (value !== "" && inField(node)) context.contribution.fieldContent = true
       return value
@@ -4990,12 +5018,12 @@ export function engine(
     }
     const blockInside = child.contribution.block
     // A block is seen past inline elements only: a block or an inline-block is set apart for itself
-    const seenThrough = style === undefined || style.display === "inline" || style.display === "contents"
+    const seenThrough = style === undefined || laysOutInline(style.display) || style.display === "contents"
     child.contribution.block = outerBlock || (seenThrough && blockInside)
-    // An inline element Chromium keeps in its tree stops the spaces at its ends, but a block inside it still sets it
-    // apart from what follows
+    // An inline element or a ruby annotation that Chromium keeps in its tree stops the spaces at its ends, but a block
+    // inside it still sets it apart from what follows
     if (
-      style?.display !== "inline" ||
+      style === undefined || !(laysOutInline(style.display) || style.display === "ruby-text") ||
       !(before !== undefined || after !== undefined || keptInTree(element))
     ) return content
     const held = content.replace(/^\v+|\v+$/g, "")
@@ -5010,13 +5038,14 @@ export function engine(
 
   /**
    * Whether Chromium keeps an element in its tree for what it is, whatever it holds: one that isn't presentational
-   * and has a role, an id, a title, a language, ARIA attributes, focus, or a place in the flat tree other than in
-   * the DOM, or, unless it's a `span`, a `label` parent. An inline one's ends stop the spaces inside it, and an empty
-   * inline-block one is still set apart.
+   * and is among `HOLDING_ELEMENTS`, or has a role, an id, a title, a language, ARIA attributes, focus, or a place in
+   * the flat tree other than in the DOM, or, unless it's a `span`, a `label` parent. An inline one's ends stop the
+   * spaces inside it, and an empty inline-block one is still set apart. An `<rp>` with no role is never kept: Chromium
+   * drops it from its tree, whatever `id`, `title`, or `tabindex` it has.
    */
   const keptInTree = (element: Element): boolean => {
     const role = roleOf(element)
-    if (presentational(role)) return false
+    if (presentational(role) || (role === null && isHTML(element, "rp"))) return false
     if (role !== null && role !== "generic") return true
     const explicit = explicitRole(element)
     if (explicit !== null && !presentational(explicit)) return true
@@ -5319,15 +5348,18 @@ export function engine(
       role !== "presentation" && elementsOf(dom.children(element)).some((child) => dom.localName(child) === "caption")
     // A native option is never named by what it renders
     // An element marked as an image gives its content only through a reference, or a native label, legend, or caption
+    // A ruby annotation gives its content only through a reference, or to its own name
     const fromContent = !captioned && !isHTML(element, "option") && (context.embedded === "reference" ||
-      context.embedded === "native" || (!markedAsImage(element) && (
-        (role !== null && NAME_FROM_CONTENT.has(role)) ||
-        // A summary without a role is named by its content too, before its title, as Chromium names it
-        (role === null && dom.localName(element) === "summary") ||
-        // An `svg` with no role of its own is a container for what it draws, though its own role is `img`, as
-        // Chromium has it
-        (context.embedded === "descendant" &&
-          (role === null || NAME_FROM_CONTENT_DESCENDANT.has(role) || svgContainer(element)))
+      (rubyAnnotation(element, role) ? context.embedded === "self" : context.embedded === "native" || (
+        !markedAsImage(element) && (
+          (role !== null && NAME_FROM_CONTENT.has(role)) ||
+          // A summary without a role is named by its content too, before its title, as Chromium names it
+          (role === null && dom.localName(element) === "summary") ||
+          // An `svg` with no role of its own is a container for what it draws, though its own role is `img`, as
+          // Chromium has it
+          (context.embedded === "descendant" &&
+            (role === null || NAME_FROM_CONTENT_DESCENDANT.has(role) || svgContainer(element)))
+        )
       )))
     // Through a reference, and on the element being named, every title counts
     const inside = context.embedded === "descendant" || context.embedded === "native"
@@ -7948,24 +7980,36 @@ export function engine(
 
   /**
    * Arms a guard on `element`, the pointer's recipient: the gesture's first trusted event must land in it, or the
-   * gesture is stopped. Also tracks whether this guard observed a trusted event (`decided`), so the host can tell an
-   * accepted gesture apart from one the guard never saw. The guard survives `document.open()`. One that saw nothing
-   * doesn't fail the action: the browser's own media controls and a page's earlier listeners can hide the events. With
-   * `verdict`, the guard also sends its verdict as it decides, through the function the adapter installed in this
-   * world, which reaches the host while a reply into the frame is held.
+   * gesture is stopped. Also tracks whether this guard decided (`decided`), so the host can tell an accepted gesture
+   * apart from one the guard never saw: it decides at the first start of a press or click in the element, or at an
+   * event outside it, and a release in the element alone decides nothing. So a gesture whose press starts and click a
+   * page's earlier listener hides, which looks the same, is sent again when another document stops a press. The guard
+   * survives `document.open()`. One that saw nothing doesn't fail the action: the browser's own media controls and a
+   * page's earlier listeners can hide the events. With `verdict`, the guard also sends its verdict as it decides,
+   * through the function the adapter installed in this world, which reaches the host while a reply into the frame is
+   * held. `report` hears the verdict at the document's `pagehide`, where the removal would no longer find it: a message
+   * sent as the guard decides, just before the input's answer, was observed to hold that answer back on Firefox.
    */
-  const arm = (element: Element, id: string, verdict?: { readonly binding: string; readonly token: string }) => {
+  const arm = (
+    element: Element,
+    id: string,
+    verdict?: { readonly binding: string; readonly token: string },
+    report?: (blocked: string | null) => void
+  ) => {
     guard?.remove()
     guard = null
     const send = verdict === undefined ? undefined : (globalThis as any)[verdict.binding]
     const handler = (event: Event) => {
       if (!event.isTrusted || current === null) return
-      if (!current.decided) {
+      const target = event.composedPath()[0]
+      const inside = isElement(target) && flatContains(element, target)
+      // A press's start shows that one landed in the element, and so does a click, which a browser sends to the nearest
+      // element holding both the press and the release. A release alone can arrive where the press didn't
+      const landed = event.type === "pointerdown" || event.type === "mousedown" || event.type === "touchstart" ||
+        event.type === "click" || event.type === "auxclick"
+      if (!current.decided && (landed || !inside)) {
         current.decided = true
-        const target = event.composedPath()[0]
-        if (!(isElement(target)) || !flatContains(element, target)) {
-          current.blocked = isElement(target) ? describe(target) : "nothing at that point"
-        }
+        if (!inside) current.blocked = isElement(target) ? describe(target) : "nothing at that point"
         if (typeof send === "function") {
           try {
             send(JSON.stringify({ token: verdict!.token, blocked: current.blocked }))
@@ -7979,8 +8023,18 @@ export function engine(
         event.stopImmediatePropagation()
       }
     }
+    // Says what the guard decided as its document goes, when a removal could no longer ask
+    const hidden = (event: Event) => {
+      if (!event.isTrusted || current === null || !current.decided) return
+      try {
+        report?.(current.blocked)
+      } catch {
+        // The removal carries the verdict where it still reaches the document
+      }
+    }
     const listenAll = () => {
       for (const type of GUARDED) listen(type, handler, true)
+      if (report !== undefined) listen("pagehide", hidden, true)
     }
     // `document.open()` removes the window's listeners. It replaces the document's children too, so this runs before
     // the browser can deliver another event; adding a listener that is still there does nothing
@@ -7995,6 +8049,7 @@ export function engine(
       remove: () => {
         replaced.disconnect()
         for (const type of GUARDED) unlisten(type, handler, true)
+        unlisten("pagehide", hidden, true)
       },
       blocked: null,
       decided: false
@@ -9023,7 +9078,9 @@ export function engine(
         for (let current: Element | null = element; current !== null; current = composedParent(current)) {
           if (dom.getAttribute(current, "draggable") === "true") draggable = true
         }
-        if (apply && action.guard) arm(pointerRecipient(element), action.guardId ?? "", action.verdict)
+        if (apply && action.guard) {
+          arm(pointerRecipient(element), action.guardId ?? "", action.verdict, guardReporters.get(action))
+        }
         return { ...answer, point, draggable }
       }
       case "Checked":
@@ -11417,8 +11474,18 @@ export function engine(
     })
   }
 
-  const run = async (text: string): Promise<string> => {
+  /** How the guard an action's round arms reports what it decided, for a call that was given a channel. */
+  const guardReporters = new WeakMap<Action, (blocked: string | null) => void>()
+
+  const run = async (text: string, channel?: (report: string) => void): Promise<string> => {
     const request = JSON.parse(text) as Request
+    if (typeof channel === "function" && request.op === "act" && request.action._tag === "Point") {
+      const token = request.action.reportAs
+      // `=` for a verdict, then the element that stopped the press, if one did
+      if (token !== undefined) {
+        guardReporters.set(request.action, (blocked) => channel(`${token} =${blocked ?? ""}`))
+      }
+    }
     clearTreeCaches()
     return dispatch(request)
   }
@@ -11633,9 +11700,9 @@ export const install = `function(webkit, renderedTableBox, optionLabelIsBefore) 
 }`
 
 /** Runs one request: a function declaration for `evaluate`, taking the request as JSON text. */
-export const run = `function(request) {
+export const run = `function(request, report) {
   const engine = globalThis[Symbol.for(${JSON.stringify(installKey)})];
-  return engine === undefined ? "\\u0000missing" : engine.run(request);
+  return engine === undefined ? "\\u0000missing" : engine.run(request, report);
 }`
 
 /**

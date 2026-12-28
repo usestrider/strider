@@ -1,6 +1,7 @@
-import { EventEmitter } from "node:events"
+import { fork } from "node:child_process"
+import { EventEmitter, once } from "node:events"
 import { afterEach, expect, it, vi } from "vitest"
-import { comparisonDeadline, lifecycleRunners, workerMessages } from "../src/benchmarks/lifecycle.ts"
+import { comparisonDeadline, killWorkers, lifecycleRunners, workerMessages } from "../src/benchmarks/lifecycle.ts"
 
 afterEach(() => vi.useRealTimers())
 
@@ -41,6 +42,16 @@ it("clears a completed deadline and retains the first non-timeout failure", () =
   vi.advanceTimersByTime(90 * 60 * 1000)
   expect(abort).not.toHaveBeenCalled()
   expect(deadline.failure(new Error("later"))).toBe(error)
+})
+
+it("ends a worker that outlives SIGTERM", async () => {
+  const child = fork("--eval", [
+    "process.on('SIGTERM', () => {}); process.on('message', () => {}); process.send('ready')"
+  ], { execArgv: [] })
+  await once(child, "message")
+  const exited = once(child, "exit")
+  killWorkers([child])
+  expect(await exited).toEqual([null, "SIGKILL"])
 })
 
 it("records launch arguments outside timed regions for first-page and shutdown", async () => {

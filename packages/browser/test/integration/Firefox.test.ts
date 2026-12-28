@@ -11,6 +11,7 @@ import { assert, describe, layer } from "@effect/vitest"
 import { Browser as StriderBrowser } from "@usestrider/browser"
 import * as BidiBrowser from "@usestrider/browser/bidi-protocol/Browser"
 import * as BrowsingContext from "@usestrider/browser/bidi-protocol/BrowsingContext"
+import * as Input from "@usestrider/browser/bidi-protocol/Input"
 import * as Script from "@usestrider/browser/bidi-protocol/Script"
 import * as Session from "@usestrider/browser/bidi-protocol/Session"
 import * as Storage from "@usestrider/browser/bidi-protocol/Storage"
@@ -30,6 +31,7 @@ import * as BidiWire from "../../src/internal/bidiWire.ts"
 import * as BrowserImpl from "../../src/internal/browser.ts"
 import * as FirefoxLauncher from "../../src/internal/firefoxLauncher.ts"
 import * as ProtocolClient from "../../src/internal/protocolClient.ts"
+import * as Runtime from "../../src/internal/runtime.ts"
 import { assertPinned, firefox } from "./browsers.ts"
 import { freePort, heldPort, listening } from "./ports.ts"
 import { fixtures, record } from "./record.ts"
@@ -231,6 +233,101 @@ describe("Firefox over WebDriver BiDi", () => {
           }),
         timeout
       )
+
+      for (
+        const [ending, leave, endEvents] of [
+          [
+            "is removed",
+            "parent.document.querySelector('iframe').remove()",
+            ["browsingContext.contextDestroyed", "script.realmDestroyed"]
+          ],
+          [
+            "navigates",
+            "location.href = 'about:blank?next'",
+            ["browsingContext.navigationStarted", "script.realmDestroyed"]
+          ]
+        ] as const
+      ) {
+        for (const witness of [true, false]) {
+          it.effect(
+            `delivers a stray ${
+              witness ? "witness's" : "guard's"
+            } report before the events saying its iframe ${ending} on the press`,
+            () =>
+              Effect.gen(function*() {
+                const { transport: launched } = yield* FirefoxLauncher.launch({ executablePath: executable })
+                // Every event, in the order the browser sent them
+                const events: Array<{ readonly method: string; readonly params: any }> = []
+                const bidi = yield* BidiConnection.make({
+                  ...launched,
+                  messages: launched.messages.pipe(Stream.tap((text) =>
+                    Effect.sync(() => {
+                      const message = JSON.parse(text)
+                      if (message.type === "event") events.push(message)
+                    })
+                  ))
+                })
+                const on = Protocol.on(bidi.session)
+                yield* Session.new_({ capabilities: {} }).pipe(on)
+                yield* Session.subscribe({ events: ["browsingContext", "script"] }).pipe(on)
+                const { context } = yield* BrowsingContext.create({ type: "tab" }).pipe(on)
+                yield* BrowsingContext.navigate({
+                  context,
+                  url: "data:text/html,<iframe srcdoc='<body>frame</body>'></iframe>",
+                  wait: "complete"
+                }).pipe(on)
+                const tree = yield* BrowsingContext.getTree({ root: context }).pipe(on)
+                const child = tree.contexts[0]!.children![0]!.context
+                // A guard stops the press it reports, so the page's own listener must be ahead of it to run, and leaves once
+                // the press is dispatched. A witness stops nothing, so the page leaves from the press itself
+                const listen = Script.evaluate({
+                  expression: witness
+                    ? `document.addEventListener("pointerdown", () => { ${leave} })`
+                    : `window.addEventListener("pointerdown", () => { setTimeout(() => { ${leave} }) }, true)`,
+                  target: { context: child },
+                  awaitPromise: false
+                }).pipe(on)
+                if (!witness) yield* listen
+                const armed = yield* Script.callFunction({
+                  functionDeclaration: Runtime.strayPointerGuardArm,
+                  target: { context: child, sandbox: "strider-guard" },
+                  arguments: [
+                    { type: "string", value: "scope" },
+                    { type: "number", value: 1 },
+                    { type: "boolean", value: witness },
+                    { type: "channel", value: { channel: "strider.strayGuard" as Script.Channel } }
+                  ],
+                  awaitPromise: false
+                }).pipe(on)
+                assert.strictEqual(armed.type, "success")
+                if (witness) yield* listen
+                const destroyed = yield* bidi.session.subscribe(Script.realmDestroyed)
+                events.length = 0
+                // The press alone, as the document ends on it
+                yield* Input.performActions({
+                  context: child,
+                  actions: [{
+                    type: "pointer",
+                    id: "mouse",
+                    actions: [{ type: "pointerMove", x: 20, y: 20 }, { type: "pointerDown", button: 0 }]
+                  }]
+                }).pipe(on, Effect.ignore)
+                yield* Stream.runHead(destroyed)
+                const message = events.findIndex((event) => event.method === "script.message")
+                assert.isAtLeast(message, 0, JSON.stringify(events.map((event) => event.method)))
+                assert.strictEqual(
+                  events[message]!.params.data.value,
+                  witness ? "scope 1 !" : "scope 1 body (in another document)"
+                )
+                for (const method of endEvents) {
+                  const end = events.findIndex((event) => event.method === method)
+                  assert.isAbove(end, message, JSON.stringify(events.map((event) => event.method)))
+                }
+              }),
+            timeout
+          )
+        }
+      }
 
       it.effect("listens on the debugging port the caller's args set", () =>
         Effect.gen(function*() {

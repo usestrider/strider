@@ -3,11 +3,12 @@
  * arm/disarm scripts (including out-of-order disarm before arm and gesture-start filtering), zero extra work on
  * single-document pages, skipping navigating siblings, and tolerating broken/sandboxed sibling frames.
  */
-import { assert, describe, it } from "@effect/vitest"
+import { assert, beforeEach, describe, it } from "@effect/vitest"
 import { Browser, Deadline, type Dialog, Locator, type PageNavigation, Target, type Url } from "@usestrider/browser"
 import * as Clock from "effect/Clock"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
+import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as Option from "effect/Option"
 import * as TestClock from "effect/testing/TestClock"
@@ -18,6 +19,9 @@ import * as Engine from "../src/internal/engine.ts"
 import * as Fake from "../src/internal/fake.ts"
 import * as Runtime from "../src/internal/runtime.ts"
 import * as Protocol from "../src/protocol/Protocol.ts"
+
+/** What a harness's adapter says of its answers where the case doesn't. */
+let defaultAnswersInTurn = false
 
 const makeHarness = Effect.fnUntraced(function*(options: {
   readonly onEngine?: (
@@ -39,11 +43,23 @@ const makeHarness = Effect.fnUntraced(function*(options: {
   readonly contentFrame?: Adapter.AdapterConnection["contentFrame"]
   readonly releaseNodes?: Adapter.AdapterConnection["releaseNodes"]
   readonly guardVerdicts?: string
+  readonly answersInTurn?: boolean
+  /**
+   * What a document's stray guard sees of the first press, which it reports as it sees it on a backend that takes
+   * turns, as Firefox does.
+   */
+  readonly sees?: (document: Target.DocumentId) => string | undefined
 } = {}) {
   let emitFact!: (fact: Adapter.Fact) => Effect.Effect<void>
   const engineInstalls: Array<Target.DocumentId> = []
   const strayArms: Array<
-    { readonly document: Target.DocumentId; readonly guardId: string; readonly witness: boolean }
+    {
+      readonly document: Target.DocumentId
+      readonly guardId: string
+      readonly witness: boolean
+      /** The arm's scope and sequence number, as its guard reports them. */
+      readonly token: string
+    }
   > = []
   const strayDisarms: Array<{ readonly document: Target.DocumentId; readonly guardId: string }> = []
   let inputDispatches = 0
@@ -62,6 +78,8 @@ const makeHarness = Effect.fnUntraced(function*(options: {
       return {
         ...fake,
         ...(options.guardVerdicts === undefined ? {} : { guardVerdicts: options.guardVerdicts }),
+        answersInTurn: options.answersInTurn ?? defaultAnswersInTurn,
+        ...((options.answersInTurn ?? defaultAnswersInTurn) ? { guardReports: "test-guard-reports" } : {}),
         realm: (document, world) => {
           const custom = options.onRealm?.(document, world)
           if (custom !== undefined) return custom
@@ -73,7 +91,16 @@ const makeHarness = Effect.fnUntraced(function*(options: {
         releaseNodes: options.releaseNodes ?? fake.releaseNodes,
         dispatchInput: (_page, events) => {
           inputDispatches++
-          return options.onInput ? options.onInput(events) : Effect.void
+          const reports = inputDispatches === 1 && (options.answersInTurn ?? defaultAnswersInTurn)
+            ? strayArms.flatMap((arm) => {
+              const saw = options.sees?.(arm.document)
+              return saw === undefined ? [] : [`${arm.token} ${saw}`]
+            })
+            : []
+          return Effect.andThen(
+            Effect.forEach(reports, (report) => sink({ _tag: "GuardReported", report }), { discard: true }),
+            options.onInput ? options.onInput(events) : Effect.void
+          )
         },
         evaluate: Effect.fnUntraced(function*(realm, call) {
           const document = realm.slice(0, realm.lastIndexOf(":")) as Target.DocumentId
@@ -90,7 +117,15 @@ const makeHarness = Effect.fnUntraced(function*(options: {
             return `${pagePart}:${seq}`
           }
           if (call.functionDeclaration === Runtime.strayPointerGuardArm) {
-            strayArms.push({ document, guardId: readStrayGuardId(), witness: call.arguments.length === 3 })
+            const [scope, seq, witness] = call.arguments.map((argument) =>
+              argument._tag === "Value" && "value" in argument.value ? argument.value.value : undefined
+            )
+            strayArms.push({
+              document,
+              guardId: readStrayGuardId(),
+              witness: witness === true,
+              token: `${scope} ${seq}`
+            })
           }
           if (call.functionDeclaration === Runtime.strayPointerGuardDisarm) {
             strayDisarms.push({ document, guardId: readStrayGuardId() })
@@ -232,7 +267,11 @@ const makeHarness = Effect.fnUntraced(function*(options: {
   }
 })
 
-describe("multi-document pointer guard", () => {
+describe.each([false, true])("multi-document pointer guard, answersInTurn: %s", (answersInTurn) => {
+  beforeEach(() => {
+    defaultAnswersInTurn = answersInTurn
+  })
+
   it.effect("makes zero stray guard calls on single-document pages, hover, and receivesPointer: false", () =>
     Effect.gen(function*() {
       const child = Target.NavigableId.make("child-1")
@@ -370,6 +409,134 @@ describe("multi-document pointer guard", () => {
       }))
   }
 
+  for (
+    const { change, landed } of [
+      { change: "starts navigating", landed: true },
+      { change: "starts navigating", landed: false },
+      { change: "commits a navigation", landed: true },
+      { change: "commits a navigation", landed: false },
+      { change: "detaches", landed: true },
+      { change: "detaches", landed: false }
+    ]
+  ) {
+    const title = landed
+      ? `never replays a double-click when the witness ${change} during target removal`
+      : `retries a stopped click when the blocking frame ${change} during target removal`
+    it.effect(title, () =>
+      Effect.gen(function*() {
+        const frame = Target.NavigableId.make("frame-shown")
+        const shown = Target.DocumentId.make("doc-shown")
+        const sibling = Target.DocumentId.make("doc-sibling")
+        const release = Deferred.makeUnsafe<void>()
+        const other = Target.NavigableId.make("sibling")
+        let gestures = 0
+        const h = yield* makeHarness({
+          contentFrame: () => Effect.succeedSome(frame),
+          sees: (document) => document === shown ? "!" : "div#cover (in another document)",
+          onInput: () =>
+            Effect.sync(() => {
+              gestures++
+            }),
+          onEngine: (_document, request) =>
+            landed && request.op === "act"
+              ? {
+                _tag: "Ready",
+                element: "<iframe>",
+                scrolled: false,
+                point: { x: 10, y: 10 },
+                shows: true,
+                draggable: false,
+                checked: null,
+                fill: null,
+                selected: null
+              }
+              : undefined,
+          onEvaluate: (document, _realm, call) => {
+            if (gestures !== 1) return undefined
+            if (call.functionDeclaration === Engine.run) {
+              const raw = call.arguments[0]
+              if (
+                raw?._tag === "Value" && raw.value.type === "string" &&
+                (JSON.parse(raw.value.value) as Engine.Request).op === "disarm"
+              ) {
+                return Deferred.await(release).pipe(Effect.as({
+                  _tag: "Value" as const,
+                  value: {
+                    type: "string" as const,
+                    value: JSON.stringify({ _tag: "Guarded", blocked: null, decided: false })
+                  }
+                }))
+              }
+            }
+            if (call.functionDeclaration !== Runtime.strayPointerGuardDisarm) return undefined
+            // A sibling stopped the only press, or the second after the first landed in the shown frame.
+            const answer: Effect.Effect<Adapter.RemoteResult> = document === shown
+              ? Effect.succeed({ _tag: "Value" as const, value: { type: "boolean" as const, value: true } })
+              : Effect.succeed({
+                _tag: "Value" as const,
+                value: { type: "string" as const, value: "div#cover (in another document)" }
+              })
+            // Allow a round trip before the old document ends. An answer still in flight then is lost.
+            return change === "starts navigating" ? answer : Effect.delay(answer, "1 millis")
+          }
+        })
+        yield* Effect.scoped(Effect.gen(function*() {
+          const page = yield* Browser.newPage()
+          if (landed) yield* h.commitFrame(page.id, frame, shown, "https://example.com/shown")
+          yield* h.commitFrame(page.id, other, sibling, "https://example.com/other")
+          const target = page.locator("#target")
+          const clicking = yield* (landed ? target.dblclick() : target.click()).pipe(Effect.forkScoped)
+          yield* TestClock.adjust(change === "starts navigating" ? "1 millis" : "2 millis")
+          assert.strictEqual(h.inputDispatches, 1)
+          const navigable = landed ? frame : other
+          if (change === "detaches") {
+            yield* h.emit({
+              _tag: "NavigableRemoved",
+              navigable,
+              reason: new Target.FrameDetached({}),
+              evidence: "test"
+            })
+          } else {
+            const navigation = "next" as PageNavigation.Id
+            const url = "https://example.com/next" as Url.Url
+            yield* h.emit({
+              _tag: "NavigationStarted",
+              navigation,
+              navigable,
+              url,
+              initiatedAs: "crossDocument",
+              sameDocument: false
+            })
+            if (change === "commits a navigation") {
+              const document = Target.DocumentId.make("doc-next")
+              yield* h.emit({
+                _tag: "DocumentCommitted",
+                navigable,
+                document,
+                url,
+                origin: "https://example.com",
+                name: Option.none(),
+                createdBy: { _tag: "Navigation", navigation },
+                replaced: Option.some(landed ? shown : sibling),
+                evidence: "test"
+              })
+              yield* h.emit({
+                _tag: "NavigationEnded",
+                navigation,
+                outcome: { _tag: "Committed", document, response: Option.none() },
+                evidence: "test"
+              })
+            }
+          }
+          yield* TestClock.adjust("1 millis")
+          yield* Deferred.succeed(release, undefined)
+          if (change !== "starts navigating") yield* TestClock.adjust("2 millis")
+          yield* Fiber.join(clicking)
+          assert.strictEqual(h.inputDispatches, landed ? 1 : 2)
+        })).pipe(Effect.provide(h.layer), Effect.provideService(BrowserClock.CurrentClock, h.clock))
+      }))
+  }
+
   it.effect("never replays a gesture a witness in a frame nested in the target's saw land", () =>
     Effect.gen(function*() {
       const targetFrame = Target.NavigableId.make("frame-target")
@@ -401,7 +568,7 @@ describe("multi-document pointer guard", () => {
             : document === siblingDoc
             ? Effect.succeed({
               _tag: "Value" as const,
-              value: { type: "string" as const, value: "+div#cover (in another document)" }
+              value: { type: "string" as const, value: "div#cover (in another document)" }
             })
             : undefined
         }
@@ -520,7 +687,7 @@ describe("multi-document pointer guard", () => {
           document === siblingDoc && call.functionDeclaration === Runtime.strayPointerGuardDisarm
             ? Effect.succeed({
               _tag: "Value" as const,
-              value: { type: "string" as const, value: "+button#decoy (in another document)" }
+              value: { type: "string" as const, value: "button#decoy (in another document)" }
             })
             : undefined
       })
@@ -547,7 +714,7 @@ describe("multi-document pointer guard", () => {
           request.op === "disarm" ? { _tag: "Guarded", blocked: null, decided: false } : undefined,
         onEvaluate: (_document, _realm, call): Effect.Effect<Adapter.RemoteResult> | undefined =>
           call.functionDeclaration === Runtime.strayPointerGuardDisarm && h.inputDispatches === 1
-            ? Effect.succeed({ _tag: "Value", value: { type: "string", value: "+body (in another document)" } })
+            ? Effect.succeed({ _tag: "Value", value: { type: "string", value: "body (in another document)" } })
             : undefined
       })
       yield* Effect.scoped(Effect.gen(function*() {
@@ -614,7 +781,7 @@ describe("multi-document pointer guard", () => {
             ? Effect.succeed({
               _tag: "Value" as const,
               value: attempt === 1
-                ? { type: "string" as const, value: "+button#decoy (in another document)" }
+                ? { type: "string" as const, value: "button#decoy (in another document)" }
                 : { type: "null" as const }
             })
             : undefined
@@ -670,7 +837,7 @@ describe("multi-document pointer guard", () => {
             return Effect.succeed({
               _tag: "Value" as const,
               value: attempt === 1
-                ? { type: "string" as const, value: "+button#decoy (in another document)" }
+                ? { type: "string" as const, value: "button#decoy (in another document)" }
                 : { type: "null" as const }
             })
           }
@@ -925,7 +1092,7 @@ describe("multi-document pointer guard", () => {
             // Invalid forged text must be rejected defensively by validateStrayBlocked.
             return Effect.succeed({
               _tag: "Value" as const,
-              value: { type: "string" as const, value: "+forged secret payload" }
+              value: { type: "string" as const, value: "forged secret payload" }
             })
           }
           return undefined
@@ -1107,13 +1274,13 @@ describe("multi-document pointer guard", () => {
     assert.deepStrictEqual(dispatch("mousedown", true, btn), { prevented: true, stopped: true })
     assert.deepStrictEqual(dispatch("mouseup", true, btn), { prevented: true, stopped: true })
     assert.deepStrictEqual(dispatch("click", true, btn), { prevented: true, stopped: true })
-    assert.strictEqual(disarm(scopeA, 84), "+button#drop.zone.active (in another document)")
+    assert.strictEqual(disarm(scopeA, 84), "button#drop.zone.active (in another document)")
     assert.strictEqual(countListeners(), 0)
 
     // 6. Non-Element target falls back to "another document".
     arm(scopeA, 85)
     assert.deepStrictEqual(dispatch("pointerdown", true, {}), { prevented: true, stopped: true })
-    assert.strictEqual(disarm(scopeA, 85), "+another document")
+    assert.strictEqual(disarm(scopeA, 85), "another document")
     assert.strictEqual(countListeners(), 0)
 
     // A press whose pointerdown never gets here is stopped too, and reported as such.
@@ -1121,7 +1288,7 @@ describe("multi-document pointer guard", () => {
       arm(scopeA, seq)
       assert.deepStrictEqual(dispatch(start, true, btn), { prevented: true, stopped: true })
       assert.deepStrictEqual(dispatch("click", true, btn), { prevented: true, stopped: true })
-      assert.strictEqual(disarm(scopeA, seq), "-button#drop.zone.active (in another document)")
+      assert.strictEqual(disarm(scopeA, seq), "button#drop.zone.active (in another document)")
     }
 
     // 7. A replaced document, which `document.open()` does along with removing the window's listeners, gets the guard
@@ -1138,4 +1305,584 @@ describe("multi-document pointer guard", () => {
     arm(scopeA, 2)
     assert.strictEqual(countListeners(), 0, "a delayed arm must leave the document free of gesture listeners")
   })
+})
+
+/**
+ * A click in one of three child frames, so the page's other documents are its own, `first` and `second`, with the calls
+ * in `held` left unanswered until released. `sent` names the document of each call of the kind, in the order sent.
+ */
+const heldGuardCalls = Effect.fnUntraced(function*(options: {
+  readonly answersInTurn: boolean
+  readonly kind: "arm" | "disarm"
+  readonly held: ReadonlyArray<string>
+  /** Clicks an element of the page's own document that shows a frame, which is looked up until `found`. */
+  readonly shows?: boolean
+  /** A document whose arm is left unanswered for good. */
+  readonly unarmed?: string
+  /** A document whose stray guard stopped the press; the target's then decided nothing. */
+  readonly stopped?: string
+  /** Round trip for the stopped press, in milliseconds. Defaults to one. */
+  readonly stoppedMillis?: number
+}) {
+  const frames = ["target", "first", "second"].map((name) => ({
+    name,
+    frame: Target.NavigableId.make(`frame-${name}`),
+    document: Target.DocumentId.make(`doc-${name}`)
+  }))
+  const nameOf = (document: Target.DocumentId) => frames.find((entry) => entry.document === document)?.name ?? "page"
+  const sent: Array<string> = []
+  const replies = new Map(
+    ["page", "target", "first", "second"].map((name) => [name, Deferred.makeUnsafe<void>()] as const)
+  )
+  const found = Deferred.makeUnsafe<void>()
+  /** The calls of the kind that had been sent as each input was dispatched. */
+  const inputs: Array<Array<string>> = []
+  const h = yield* makeHarness({
+    answersInTurn: options.answersInTurn,
+    contentFrame: () => Effect.succeedSome(frames[0]!.frame),
+    sees: (document) => nameOf(document) === options.stopped ? "div#cover (in another document)" : undefined,
+    onInput: () =>
+      Effect.sync(() => {
+        inputs.push([...sent])
+      }),
+    onEngine: (_document, request) =>
+      options.shows === true && request.op === "act"
+        ? {
+          _tag: "Ready",
+          element: "<iframe>",
+          scrolled: false,
+          point: { x: 10, y: 10 },
+          shows: true,
+          draggable: false,
+          checked: null,
+          fill: null,
+          selected: null
+        }
+        : undefined,
+    onEvaluate: (document, _realm, call) => {
+      if (options.shows === true && call.functionDeclaration === Engine.element) {
+        // The lookup goes on to the harness's own answer once `found`
+        return Deferred.await(found).pipe(
+          Effect.as({
+            _tag: "Value" as const,
+            value: {
+              type: "array" as const,
+              value: [
+                { type: "node" as const, node: { document, binding: `node:${document}` } },
+                { type: "string" as const, value: `id:${document}` },
+                { type: "string" as const, value: "visible" }
+              ]
+            }
+          })
+        )
+      }
+      const raw = call.arguments[0]
+      const isKind = options.kind === "arm"
+        ? call.functionDeclaration === Runtime.strayPointerGuardArm
+        : call.functionDeclaration === Runtime.strayPointerGuardDisarm ||
+          (call.functionDeclaration === Engine.run && raw?._tag === "Value" && raw.value.type === "string" &&
+            (JSON.parse(raw.value.value) as Engine.Request).op === "disarm")
+      if (call.functionDeclaration === Runtime.strayPointerGuardArm && nameOf(document) === options.unarmed) {
+        return Effect.never
+      }
+      if (!isKind) return undefined
+      const name = nameOf(document)
+      sent.push(name)
+      if (name === options.stopped && inputs.length === 1) {
+        // A round trip, so that what happens as the call is sent comes before its answer
+        return Effect.sleep(options.stoppedMillis ?? 1).pipe(
+          Effect.as({
+            _tag: "Value" as const,
+            value: { type: "string" as const, value: "div#cover (in another document)" }
+          })
+        )
+      }
+      if (!options.held.includes(name)) return undefined
+      return Deferred.await(replies.get(name)!).pipe(
+        Effect.as(
+          call.functionDeclaration === Engine.run
+            ? {
+              _tag: "Value" as const,
+              value: {
+                type: "string" as const,
+                value: JSON.stringify({ _tag: "Guarded", blocked: null, decided: options.stopped === undefined })
+              }
+            }
+            : { _tag: "Value" as const, value: { type: "null" as const } }
+        )
+      )
+    }
+  })
+  const open = Effect.gen(function*() {
+    const page = yield* Browser.newPage({ dialogs: "leaveOpen" })
+    for (const entry of frames) {
+      yield* h.commitFrame(page.id, entry.frame, entry.document, `https://example.com/${entry.name}`)
+    }
+    return page
+  })
+  return {
+    h,
+    sent,
+    inputs,
+    /** Starts a navigation in the named document's frame. */
+    navigate: (name: string) =>
+      h.emit({
+        _tag: "NavigationStarted",
+        navigation: "next" as PageNavigation.Id,
+        navigable: frames.find((entry) => entry.name === name)!.frame,
+        url: "https://example.com/next" as Url.Url,
+        initiatedAs: "crossDocument",
+        sameDocument: false
+      }),
+    release: (name: string) => Deferred.succeed(replies.get(name)!, undefined),
+    found: Deferred.succeed(found, undefined),
+    frameOf: (name: string) => frames.find((entry) => entry.name === name)!.frame,
+    open,
+    /** Opens the page and starts the click. */
+    click: Effect.gen(function*() {
+      const page = yield* open
+      const target = options.shows === true
+        ? page.locator("#target")
+        : page.frame(page.locator("#target")).locator("#pay")
+      const clicking = yield* target.click().pipe(Effect.forkScoped)
+      return { page, clicking }
+    })
+  }
+})
+
+/** Lets every fiber that can run do so, well within the 40 ms the calls take turns for. */
+const settle = TestClock.adjust("1 millis")
+
+it("distinguishes target, stray and witness reports even when a target report fits the stray description pattern", () => {
+  const by = "button#cover (in another document)"
+  assert.deepStrictEqual(Runtime.reportedStrayVerdict(by), Option.some({ _tag: "Blocked", by }))
+  assert.deepStrictEqual(Runtime.reportedStrayVerdict("!"), Option.some({ _tag: "Landed" }))
+  assert.deepStrictEqual(Runtime.reportedTargetVerdict(by), Option.none())
+  assert.deepStrictEqual(Runtime.reportedTargetVerdict("!"), Option.none())
+  for (const blocked of [null, by]) {
+    const report = "=" + (blocked ?? "")
+    assert.deepStrictEqual(Runtime.reportedTargetVerdict(report), Option.some({ blocked }))
+    assert.deepStrictEqual(Runtime.reportedStrayVerdict(report), Option.none())
+  }
+})
+
+describe("a target's guard that reports as its document ends", () => {
+  for (
+    const { target, sibling, presses, change, sent } of [
+      // `sibling`: whether another document's guard stops the second press, or the only press there is
+      { target: "accepted", sibling: true, presses: 2, change: "ends", sent: 1 },
+      { target: "accepted", sibling: true, presses: 2, change: "navigates", sent: 1 },
+      { target: "accepted", sibling: true, presses: 2, change: "awaits a response", sent: 1 },
+      { target: "stopped", sibling: true, presses: 2, change: "ends", sent: 2 },
+      { target: "stopped", sibling: false, presses: 2, change: "ends", sent: 2 },
+      { target: "stopped", sibling: false, presses: 2, change: "navigates", sent: 2 },
+      { target: "silent", sibling: true, presses: 2, change: "ends", sent: 2 },
+      { target: "silent", sibling: true, presses: 2, change: "navigates", sent: 2 },
+      { target: "silent", sibling: true, presses: 1, change: "ends", sent: 2 },
+      // The only document there is
+      { target: "stopped", sibling: undefined, presses: 2, change: "ends", sent: 2 }
+    ] as const
+  ) {
+    const frames = sibling !== undefined
+    const gesture = presses === 1 ? "click" : "double-click"
+    const title = `sends a ${gesture} ${sent === 1 ? "once" : "again"} when its target's guard ${
+      change === "awaits a response"
+        ? `answers that it ${target}`
+        : target === "silent"
+        ? "reports nothing"
+        : `reports it ${target}`
+    }${sibling ? ", another document stops a press" : ""}, and the target's document ${change}`
+    it.effect(title, () =>
+      Effect.gen(function*() {
+        const targetFrame = Target.NavigableId.make("frame-target")
+        const targetDoc = Target.DocumentId.make("doc-target")
+        const nextDoc = Target.DocumentId.make("doc-target-next")
+        const siblingFrame = Target.NavigableId.make("frame-sibling")
+        const siblingDoc = Target.DocumentId.make("doc-sibling")
+        const removing = Deferred.makeUnsafe<void>()
+        const release = Deferred.makeUnsafe<void>()
+        let reportAs: string | undefined
+        let channel: Adapter.LocalValue | undefined
+        let removals = 0
+        const h = yield* makeHarness({
+          answersInTurn: true,
+          contentFrame: () => Effect.succeedSome(targetFrame),
+          sees: (document) =>
+            sibling === true && document === siblingDoc ? "div#cover (in another document)" : undefined,
+          onEvaluate: (_document, _realm, call): Effect.Effect<Adapter.RemoteResult> | undefined => {
+            if (call.functionDeclaration !== Engine.run) return undefined
+            const raw = call.arguments[0]
+            const request = JSON.parse(
+              raw?._tag === "Value" && raw.value.type === "string" ? raw.value.value : "{}"
+            ) as Engine.Request
+            if (request.op === "act" && request.action._tag === "Point" && reportAs === undefined) {
+              reportAs = request.action.reportAs
+              channel = call.arguments[1]
+            }
+            if (request.op !== "disarm" || ++removals !== 1) return undefined
+            const held = Deferred.succeed(removing, undefined).pipe(
+              Effect.andThen(change === "ends" ? Effect.void : Deferred.await(release))
+            )
+            // A navigation still waiting for its response leaves the document to answer
+            if (change === "awaits a response") {
+              return held.pipe(Effect.as({
+                _tag: "Value" as const,
+                value: {
+                  type: "string" as const,
+                  value: JSON.stringify({ _tag: "Guarded", blocked: null, decided: true })
+                }
+              }))
+            }
+            // A document that ends reports as it goes, and its removal gets no answer
+            return held.pipe(
+              Effect.andThen(
+                target === "silent" ? Effect.void : h.emit({
+                  _tag: "GuardReported",
+                  report: `${reportAs} =${target === "stopped" ? "div#cover" : ""}`
+                })
+              ),
+              Effect.as({ _tag: "Value" as const, value: { type: "undefined" as const } })
+            )
+          }
+        })
+        yield* Effect.scoped(Effect.gen(function*() {
+          const page = yield* Browser.newPage()
+          if (frames) {
+            yield* h.commitFrame(page.id, targetFrame, targetDoc, "https://example.com/target")
+            yield* h.commitFrame(page.id, siblingFrame, siblingDoc, "https://example.com/sibling")
+          }
+          const locator = frames ? page.frame(page.locator("#target")).locator("#pay") : page.locator("#pay")
+          const clicking = yield* (presses === 1 ? locator.click() : locator.dblclick()).pipe(
+            Deadline.within("5 seconds"),
+            Effect.forkScoped
+          )
+          yield* Deferred.await(removing)
+          if (change !== "ends") {
+            const navigation = "nav-target" as PageNavigation.Id
+            const url = "https://example.com/target-2" as Url.Url
+            yield* h.emit({
+              _tag: "NavigationStarted",
+              navigation,
+              navigable: targetFrame,
+              url,
+              initiatedAs: "crossDocument",
+              sameDocument: false
+            })
+            if (change === "navigates") {
+              yield* h.emit({
+                _tag: "DocumentCommitted",
+                navigable: targetFrame,
+                document: nextDoc,
+                url,
+                origin: "https://example.com",
+                name: Option.none(),
+                createdBy: { _tag: "Navigation", navigation },
+                replaced: Option.some(targetDoc),
+                evidence: "test"
+              })
+              yield* h.emit({
+                _tag: "NavigationEnded",
+                navigation,
+                outcome: { _tag: "Committed", document: nextDoc, response: Option.none() },
+                evidence: "test"
+              })
+            }
+            // The wait for the removal is over by now, if a pending navigation ends it
+            yield* settle
+            yield* Deferred.succeed(release, undefined)
+            // The response ends the navigation with no new document, once the removal has been answered
+            if (change === "awaits a response") {
+              yield* h.emit({
+                _tag: "NavigationEnded",
+                navigation,
+                outcome: { _tag: "NoContent", status: 204, response: Option.none() },
+                evidence: "test"
+              })
+            }
+          }
+          yield* Fiber.join(clicking)
+          assert.deepStrictEqual(channel, { _tag: "Channel", name: "test-guard-reports" })
+          assert.strictEqual(h.inputDispatches, sent)
+        })).pipe(Effect.provide(h.layer), Effect.provideService(BrowserClock.CurrentClock, h.clock))
+      }))
+  }
+})
+
+describe("guard calls on a backend whose answers are asked for in turn", () => {
+  const removals = ["target", "page", "first", "second"]
+  const arms = ["page", "first", "second"]
+
+  for (const [kind, order] of [["disarm", removals], ["arm", arms]] as const) {
+    it.effect(`sends each ${kind} once the one before it is answered`, () =>
+      Effect.gen(function*() {
+        const calls = yield* heldGuardCalls({ answersInTurn: true, kind, held: order })
+        yield* Effect.scoped(Effect.gen(function*() {
+          const { clicking } = yield* calls.click
+          for (const [index, name] of order.entries()) {
+            yield* settle
+            assert.deepStrictEqual(calls.sent, order.slice(0, index + 1))
+            assert.strictEqual(calls.h.inputDispatches, kind === "arm" ? 0 : 1)
+            yield* calls.release(name)
+          }
+          yield* Fiber.join(clicking)
+          assert.strictEqual(calls.h.inputDispatches, 1)
+        })).pipe(Effect.provide(calls.h.layer), Effect.provideService(BrowserClock.CurrentClock, calls.h.clock))
+      }))
+
+    it.effect(`sends every ${kind} together elsewhere`, () =>
+      Effect.gen(function*() {
+        const calls = yield* heldGuardCalls({ answersInTurn: false, kind, held: order })
+        yield* Effect.scoped(Effect.gen(function*() {
+          const { clicking } = yield* calls.click
+          yield* settle
+          assert.deepStrictEqual(calls.sent, order)
+          for (const name of order) yield* calls.release(name)
+          yield* Fiber.join(clicking)
+        })).pipe(Effect.provide(calls.h.layer), Effect.provideService(BrowserClock.CurrentClock, calls.h.clock))
+      }))
+  }
+
+  it.effect("sends each arm in turn however long the frame the target shows took to find", () =>
+    Effect.gen(function*() {
+      const order = ["target", "first", "second"]
+      const calls = yield* heldGuardCalls({ answersInTurn: true, kind: "arm", held: order, shows: true })
+      yield* Effect.scoped(Effect.gen(function*() {
+        const { clicking } = yield* calls.click
+        yield* TestClock.adjust("41 millis")
+        assert.deepStrictEqual(calls.sent, [])
+        yield* calls.found
+        for (const [index, name] of order.entries()) {
+          yield* settle
+          assert.deepStrictEqual(calls.sent, order.slice(0, index + 1))
+          yield* calls.release(name)
+        }
+        yield* Fiber.join(clicking)
+      })).pipe(Effect.provide(calls.h.layer), Effect.provideService(BrowserClock.CurrentClock, calls.h.clock))
+    }))
+
+  for (const held of ["target", "first"] as const) {
+    const before = removals.slice(0, removals.indexOf(held) + 1)
+
+    it.effect(`sends the other removals 40 ms on while the ${held} document's goes unanswered`, () =>
+      Effect.gen(function*() {
+        const calls = yield* heldGuardCalls({ answersInTurn: true, kind: "disarm", held: [held] })
+        yield* Effect.scoped(Effect.gen(function*() {
+          const { clicking } = yield* calls.click
+          yield* TestClock.adjust("39 millis")
+          assert.deepStrictEqual(calls.sent, before)
+          yield* TestClock.adjust("1 millis")
+          assert.deepStrictEqual(calls.sent, removals)
+          yield* calls.release(held)
+          yield* Fiber.join(clicking)
+        })).pipe(Effect.provide(calls.h.layer), Effect.provideService(BrowserClock.CurrentClock, calls.h.clock))
+      }))
+
+    it.effect(`sends the other removals once the ${held} document's frame starts navigating`, () =>
+      Effect.gen(function*() {
+        const calls = yield* heldGuardCalls({ answersInTurn: true, kind: "disarm", held: [held] })
+        yield* Effect.scoped(Effect.gen(function*() {
+          yield* calls.click
+          yield* settle
+          assert.deepStrictEqual(calls.sent, before)
+          yield* calls.h.emit({
+            _tag: "NavigationStarted",
+            navigation: "next" as PageNavigation.Id,
+            navigable: calls.frameOf(held),
+            url: "https://example.com/next" as Url.Url,
+            initiatedAs: "crossDocument",
+            sameDocument: false
+          })
+          yield* settle
+          assert.deepStrictEqual(calls.sent, removals)
+          yield* calls.release(held)
+        })).pipe(Effect.provide(calls.h.layer), Effect.provideService(BrowserClock.CurrentClock, calls.h.clock))
+      }))
+  }
+
+  it.effect("removes a navigating frame's guard at once while the target's removal is unanswered", () =>
+    Effect.gen(function*() {
+      const calls = yield* heldGuardCalls({ answersInTurn: true, kind: "disarm", held: ["target"] })
+      yield* Effect.scoped(Effect.gen(function*() {
+        const { clicking, page } = yield* calls.click
+        yield* settle
+        const next = yield* page.mouse.click({ x: 10, y: 10 }).pipe(Effect.forkScoped)
+        yield* calls.navigate("second")
+        yield* settle
+        assert.deepStrictEqual(calls.sent, ["target", "second"])
+        assert.lengthOf(calls.inputs, 1)
+        yield* calls.release("target")
+        yield* Fiber.join(clicking)
+        yield* Fiber.join(next)
+        assert.include(calls.inputs[1]!, "second")
+      })).pipe(Effect.provide(calls.h.layer), Effect.provideService(BrowserClock.CurrentClock, calls.h.clock))
+    }))
+
+  it.effect("remembers an out-of-turn removal's navigation after a 204 while earlier calls are pending", () =>
+    Effect.gen(function*() {
+      const calls = yield* heldGuardCalls({ answersInTurn: true, kind: "disarm", held: ["target", "page", "first"] })
+      yield* Effect.scoped(Effect.gen(function*() {
+        const { clicking } = yield* calls.click
+        yield* settle
+        yield* calls.navigate("first")
+        yield* settle
+        assert.deepStrictEqual(calls.sent, ["target", "first"])
+        yield* calls.h.emit({
+          _tag: "NavigationEnded",
+          navigation: "next" as PageNavigation.Id,
+          outcome: { _tag: "NoContent", status: 204, response: Option.none() },
+          evidence: "test"
+        })
+        yield* calls.release("target")
+        yield* settle
+        assert.deepStrictEqual(calls.sent, ["target", "first", "page"])
+        yield* calls.release("page")
+        yield* settle
+        // The first frame already started navigating, so the second needn't wait for its answer.
+        assert.deepStrictEqual(calls.sent, ["target", "first", "page", "second"])
+        yield* calls.release("first")
+        yield* Fiber.join(clicking)
+      })).pipe(Effect.provide(calls.h.layer), Effect.provideService(BrowserClock.CurrentClock, calls.h.clock))
+    }))
+
+  it.effect("a stopped click retries when source navigation ends before the blocking frame answers", () =>
+    Effect.gen(function*() {
+      const calls = yield* heldGuardCalls({
+        answersInTurn: true,
+        kind: "disarm",
+        held: ["target"],
+        stopped: "first",
+        stoppedMillis: 4
+      })
+      yield* Effect.scoped(Effect.gen(function*() {
+        const { clicking } = yield* calls.click
+        // With concurrent removals the block is known before navigation starts. With turns it arrives after the 204.
+        yield* TestClock.adjust("6 millis")
+        yield* calls.navigate("target")
+        yield* TestClock.adjust("2 millis")
+        yield* calls.h.emit({
+          _tag: "NavigationEnded",
+          navigation: "next" as PageNavigation.Id,
+          outcome: { _tag: "NoContent", status: 204, response: Option.none() },
+          evidence: "test"
+        })
+        yield* TestClock.adjust("50 millis")
+        assert.lengthOf(calls.inputs, 2)
+        yield* calls.release("target")
+        yield* Fiber.join(clicking)
+      })).pipe(Effect.provide(calls.h.layer), Effect.provideService(BrowserClock.CurrentClock, calls.h.clock))
+    }))
+
+  it.effect("removes a navigating drag destination's guard at once before trying again", () =>
+    Effect.gen(function*() {
+      const calls = yield* heldGuardCalls({
+        answersInTurn: true,
+        kind: "disarm",
+        held: ["page"],
+        unarmed: "second"
+      })
+      yield* Effect.scoped(Effect.gen(function*() {
+        const page = yield* calls.open
+        yield* page.locator("#source").dragTo(page.frame(page.locator("iframe")).locator("#drop")).pipe(
+          Effect.forkScoped
+        )
+        yield* settle
+        yield* calls.navigate("target")
+        yield* settle
+        assert.deepStrictEqual(calls.sent.slice(0, 2), ["page", "target"])
+        assert.lengthOf(calls.inputs, 0)
+        yield* calls.release("page")
+      })).pipe(Effect.provide(calls.h.layer), Effect.provideService(BrowserClock.CurrentClock, calls.h.clock))
+    }))
+
+  it.effect("removes a navigating frame's guard at once in the cleanup after an interruption", () =>
+    Effect.gen(function*() {
+      const calls = yield* heldGuardCalls({
+        answersInTurn: true,
+        kind: "disarm",
+        held: ["target"],
+        unarmed: "second"
+      })
+      yield* Effect.scoped(Effect.gen(function*() {
+        const { clicking, page } = yield* calls.click
+        yield* settle
+        yield* Fiber.interrupt(clicking)
+        const next = yield* page.mouse.click({ x: 10, y: 10 }).pipe(Effect.forkScoped)
+        yield* settle
+        assert.deepStrictEqual(calls.sent, ["target"])
+        yield* calls.navigate("first")
+        yield* settle
+        assert.deepStrictEqual(calls.sent, ["target", "first"])
+        yield* calls.release("target")
+        yield* TestClock.adjust("40 millis")
+        yield* Fiber.join(next)
+        assert.include(calls.inputs[0]!, "first")
+      })).pipe(Effect.provide(calls.h.layer), Effect.provideService(BrowserClock.CurrentClock, calls.h.clock))
+    }))
+
+  it.effect("keeps a stopped press's verdict when a dialog opens before its guard is asked", () =>
+    Effect.gen(function*() {
+      const calls = yield* heldGuardCalls({ answersInTurn: true, kind: "disarm", held: ["target"], stopped: "first" })
+      yield* Effect.scoped(Effect.gen(function*() {
+        const { clicking, page } = yield* calls.click
+        // Long enough for the removals sent with the target's to be answered, before the dialog opens
+        yield* TestClock.adjust("2 millis")
+        yield* calls.h.emit(
+          {
+            _tag: "ObligationOpened",
+            obligation: "prompt-obligation",
+            subject: {
+              _tag: "Prompt",
+              prompt: "prompt",
+              page: page.id,
+              kind: "alert",
+              message: "",
+              defaultValue: ""
+            }
+          } as unknown as Adapter.Fact
+        )
+        yield* settle
+        yield* calls.release("target")
+        yield* settle
+        // Sent again, or failed on the dialog: never done with the one press that was stopped
+        const exit = clicking.pollUnsafe()
+        assert.isFalse(
+          exit !== undefined && Exit.isSuccess(exit) && calls.h.inputDispatches === 1,
+          "a stopped press reported success"
+        )
+      })).pipe(Effect.provide(calls.h.layer), Effect.provideService(BrowserClock.CurrentClock, calls.h.clock))
+    }))
+
+  it.effect("removes every guard when the action is interrupted partway through the removals", () =>
+    Effect.gen(function*() {
+      const calls = yield* heldGuardCalls({ answersInTurn: true, kind: "disarm", held: removals })
+      yield* Effect.scoped(Effect.gen(function*() {
+        const { clicking, page } = yield* calls.click
+        yield* settle
+        yield* Fiber.interrupt(clicking).pipe(Effect.forkScoped)
+        const next = yield* page.mouse.click({ x: 10, y: 10 }).pipe(Effect.forkScoped)
+        yield* settle
+        assert.deepStrictEqual(calls.sent, ["target"])
+        for (const name of removals) {
+          yield* calls.release(name)
+          yield* settle
+        }
+        assert.deepStrictEqual(calls.sent, removals)
+        yield* Fiber.join(next)
+      })).pipe(Effect.provide(calls.h.layer), Effect.provideService(BrowserClock.CurrentClock, calls.h.clock))
+    }))
+
+  it.effect("removes every guard armed when the action is interrupted partway through arming", () =>
+    Effect.gen(function*() {
+      const calls = yield* heldGuardCalls({ answersInTurn: true, kind: "arm", held: ["first"] })
+      yield* Effect.scoped(Effect.gen(function*() {
+        const { clicking } = yield* calls.click
+        yield* settle
+        assert.deepStrictEqual(calls.sent, ["page", "first"])
+        yield* Fiber.interrupt(clicking)
+        yield* TestClock.adjust("40 millis")
+        const disarmed = calls.h.strayDisarms.map((entry) => entry.document)
+        for (const { document } of calls.h.strayArms) assert.include(disarmed, document)
+        assert.lengthOf(calls.h.strayArms, 2)
+      })).pipe(Effect.provide(calls.h.layer), Effect.provideService(BrowserClock.CurrentClock, calls.h.clock))
+    }))
 })

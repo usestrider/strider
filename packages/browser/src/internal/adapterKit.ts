@@ -1204,10 +1204,16 @@ export const argument = <A>(
     readonly value: (value: Adapter.RemoteValue) => A
     readonly handle: (handle: Adapter.HandleId) => A | undefined
     readonly node: (node: Adapter.NodeBinding) => A | undefined
+    /** Absent where the protocol has no channels. */
+    readonly channel?: ((name: string) => A) | undefined
   }
 ): Effect.Effect<A, Adapter.AdapterError> =>
   Effect.suspend(() => {
     switch (local._tag) {
+      case "Channel":
+        return options.channel === undefined
+          ? Effect.die(new Error("A channel argument where the protocol has no channels"))
+          : Effect.succeed(options.channel(local.name))
       case "Value": {
         // A handle nested in the value must be one the connection holds, as an argument's must
         const unheld = withReferences(local.value).handles.find((handle) => options.handle(handle) === undefined)

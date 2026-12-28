@@ -638,9 +638,13 @@ const callInDocument = Effect.fnUntraced(function*(
   // Whether the call runs as a user gesture, as an action's round that moves the focus does
   userActivation = false,
   // Whether the adapter should await a returned promise; false for strictly synchronous internal entry points
-  awaitPromise = true
+  awaitPromise = true,
+  // The channel passed after the request, which the guard an action's round arms reports on (`Adapter.guardReports`)
+  channel?: string
 ) {
   let sent = false
+  const passed = (encoded: string): ReadonlyArray<Adapter.LocalValue> =>
+    channel === undefined ? [string(encoded)] : [string(encoded), { _tag: "Channel", name: channel }]
   return yield* prepareRealm.pipe(
     Effect.flatMap((realm) =>
       Effect.flatMap(
@@ -655,7 +659,7 @@ const callInDocument = Effect.fnUntraced(function*(
           sent = true
           return yield* encoded === undefined
             ? call(runtime, realm, functionDeclaration, [], releaseResult, userActivation, awaitPromise)
-            : call(runtime, realm, functionDeclaration, [string(encoded)], releaseResult, userActivation, awaitPromise)
+            : call(runtime, realm, functionDeclaration, passed(encoded), releaseResult, userActivation, awaitPromise)
         })
       )
     ),
@@ -2345,7 +2349,11 @@ const sendRoutedImpl = (
             (gone) => roundGone = gone,
             // A round that applies an action checks and applies it in one call
             applying,
-            applying && Engine.focusesInRound(request.action)
+            applying && Engine.focusesInRound(request.action),
+            true,
+            request.op === "act" && request.action._tag === "Point" && request.action.reportAs !== undefined
+              ? runtime.model.adapter.guardReports
+              : undefined
           )
         const owned = token !== undefined
           ? pending.pipe(
@@ -3264,12 +3272,12 @@ export const insertedLineBreak = (
  * leaks listeners. A trusted gesture-start event (`pointerdown`, `mousedown`, `touchstart`) triggers `blocked`, so a
  * cross-frame `dragTo` drop's `pointerup` and `mouseup` in the destination document are not blocked. A press is
  * stopped where its `pointerdown` never gets here, as when a page's earlier listener stops it, or another button is
- * held. Once blocked, that event and every remaining guarded event are stopped, and the guard notes whether it was a
- * `pointerdown`: a tap that began in a frame its `touchstart` removed can reach the parent document from its
- * `mousedown` on, which only the target's verdict tells apart. As a `witness` it stops nothing, and only notes such an
- * event.
+ * held. Once blocked, that event and every remaining guarded event are stopped. As a `witness` it stops nothing, and
+ * only notes such an event. Given a `report` function, it also calls it as it first stops or notes a press, with
+ * `scope seq saw`, where
+ * `saw` is what the disarm script would return, or `!` for a witness.
  */
-export const strayPointerGuardArm = `function(scope, seq, witness) {
+export const strayPointerGuardArm = `function(scope, seq, witness, report) {
   if (typeof scope !== "string" || typeof seq !== "number" || !Number.isFinite(seq)) return;
   const key = Symbol.for("@usestrider/browser/strayPointerGuard");
   let root = globalThis[key];
@@ -3350,18 +3358,25 @@ export const strayPointerGuardArm = `function(scope, seq, witness) {
       for (const type of GUARDED) window.removeEventListener(type, handler, true);
     }
   };
+  // Says what the guard saw as it sees it, for a caller whose document may end before the guard can be removed
+  const send = (saw) => {
+    if (typeof report === "function") report(scope + " " + seq + " " + saw);
+  };
   const handler = (event) => {
     if (!event.isTrusted) return;
     // A witness, in a document the gesture is meant for, only notes that a press landed
     if (witness === true) {
-      if (STARTS.has(event.type)) entry.landed = true;
+      if (STARTS.has(event.type) && !entry.landed) {
+        entry.landed = true;
+        send("!");
+      }
       return;
     }
     if (entry.blocked === null) {
       if (!STARTS.has(event.type)) return;
-      entry.pointerdown = event.type === "pointerdown";
       const target = typeof event.composedPath === "function" ? event.composedPath()[0] : event.target;
       entry.blocked = describe(target);
+      send(entry.blocked);
     }
     event.preventDefault();
     event.stopImmediatePropagation();
@@ -3374,8 +3389,7 @@ export const strayPointerGuardArm = `function(scope, seq, witness) {
 /**
  * Lightweight stray-document pointer guard disarm script. Advances `maxDisarmed` for `scope` to at least `seq`,
  * removes capture listeners for `seq` and any active entry with `activeSeq <= maxDisarmed`, and returns `seq`'s
- * intercepted element description, after `+` where the first event it stopped was a `pointerdown` and `-` where it
- * wasn't, `true` where it was a witness that saw a press, or `null`.
+ * intercepted element description, `true` where it was a witness that saw a press, or `null`.
  */
 export const strayPointerGuardDisarm = `function(scope, seq) {
   if (typeof scope !== "string" || typeof seq !== "number" || !Number.isFinite(seq)) return null;
@@ -3396,9 +3410,7 @@ export const strayPointerGuardDisarm = `function(scope, seq) {
     if (activeSeq <= state.maxDisarmed) {
       state.active.delete(activeSeq);
       entry.remove();
-      if (activeSeq === seq && typeof entry.blocked === "string") {
-        blocked = (entry.pointerdown === true ? "+" : "-") + entry.blocked;
-      }
+      if (activeSeq === seq && typeof entry.blocked === "string") blocked = entry.blocked;
       else if (activeSeq === seq && entry.landed === true) blocked = true;
     }
   }
@@ -3430,7 +3442,9 @@ const runStrayPointerGuard = (
   scope: string,
   seq: number,
   id: Diagnostics.OperationId,
-  witness = false
+  witness = false,
+  /** The channel an arm reports on (`Adapter.guardReports`). */
+  channel?: string
 ): Effect.Effect<Option.Option<Adapter.RemoteValue>, SendFailure> =>
   Effect.suspend(() => {
     const entry = runtime.model.document(document)
@@ -3441,7 +3455,11 @@ const runStrayPointerGuard = (
       return yield* call(runtime, realm, functionDeclaration, [
         string(scope),
         number(seq),
-        ...(witness ? [boolean(true)] : [])
+        ...(channel !== undefined
+          ? [boolean(witness), { _tag: "Channel" as const, name: channel }]
+          : witness
+          ? [boolean(true)]
+          : [])
       ])
     })
     return Effect.raceFirst(
@@ -3477,12 +3495,41 @@ export const armStrayPointerGuard = (
   /** For a document the gesture is meant for: stop nothing, and note a press that lands. */
   witness = false
 ): Effect.Effect<void, SendFailure> =>
-  Effect.asVoid(runStrayPointerGuard(runtime, document, strayPointerGuardArm, scope, seq, id, witness))
+  Effect.asVoid(runStrayPointerGuard(
+    runtime,
+    document,
+    strayPointerGuardArm,
+    scope,
+    seq,
+    id,
+    witness,
+    runtime.model.adapter.guardReports
+  ))
 
 /** What a stray guard saw: a press it stopped, or, as a witness, one that landed where it was meant to. */
 export type StrayVerdict =
-  | { readonly _tag: "Blocked"; readonly by: string; readonly pointerdown: boolean }
+  | { readonly _tag: "Blocked"; readonly by: string }
   | { readonly _tag: "Landed" }
+
+/** A stopped press as a guard says it, the element's description, checked. */
+const blockedVerdict = (saw: string): Option.Option<StrayVerdict> =>
+  Option.map(validateStrayBlocked(saw), (by) => ({ _tag: "Blocked", by }))
+
+/**
+ * What a guard's report says it saw (`Adapter.guardReports`), checked as a removal's answer is. `None` for the target's
+ * guard's report, which starts with `=`, as no element's description does.
+ */
+export const reportedStrayVerdict = (saw: string): Option.Option<StrayVerdict> => {
+  if (saw === "!") return Option.some({ _tag: "Landed" })
+  return saw.startsWith("=") ? Option.none() : blockedVerdict(saw)
+}
+
+/**
+ * What the report of the target's guard says it decided (`Adapter.guardReports`): `=`, then the element that stopped
+ * the press, if one did; any text, as the removal's answer takes. `None` for another document's guard's report.
+ */
+export const reportedTargetVerdict = (saw: string): Option.Option<{ readonly blocked: string | null }> =>
+  saw.startsWith("=") ? Option.some({ blocked: saw.slice(1) || null }) : Option.none()
 
 /**
  * Removes the lightweight stray-document pointer guard `(scope, seq)` from `document` and returns what it saw, with
@@ -3501,12 +3548,7 @@ export const disarmStrayPointerGuard = (
       if (Option.isNone(value)) return Option.none()
       if (value.value.type === "boolean" && value.value.value === true) return Option.some({ _tag: "Landed" })
       if (value.value.type !== "string") return Option.none()
-      const kind = value.value.value.slice(0, 1)
-      if (kind !== "+" && kind !== "-") return Option.none()
-      return Option.map(
-        validateStrayBlocked(value.value.value.slice(1)),
-        (by) => ({ _tag: "Blocked", by, pointerdown: kind === "+" })
-      )
+      return blockedVerdict(value.value.value)
     }
   )
 
