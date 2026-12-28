@@ -1369,6 +1369,10 @@ export interface Answer {
   readonly seen?: ReadonlyArray<FrameBox> | undefined
   /** For a capture's round: what its next goes on from, by hop. */
   readonly frameSamples?: FrameSamples | undefined
+  /**
+   * The token the round's readings of the iframes watch them under, for the reading that maps the point to collect.
+   */
+  readonly watch?: string | undefined
   /** Whether the response is an iframe's, in place of the element's `Ready`. */
   readonly frameMoved?: true
 }
@@ -1475,13 +1479,16 @@ const prepareRound = Effect.fnUntraced(function*(
   request: Engine.Request | Engine.CooperativeRequest,
   route: Exclude<Route, { readonly _tag: "Answer" }>,
   id: Diagnostics.OperationId,
-  waitForNavigation = true
+  waitForNavigation = true,
+  /** The token to watch each iframe read here under (`watchToken`). */
+  token?: string
 ) {
   const routed = route.routed
   let clip: Engine.Clip | undefined
   let frameOrigin: { readonly x: number; readonly y: number } | undefined
   // A frame that is scaled or turned has no pixel grid in common with the page
   let translated = true
+  let read = false
   if (
     route._tag === "Entered" && request.op === "act" &&
     ((request.action._tag === "Point" && (request.action.position === null || request.checks.inViewport)) ||
@@ -1491,7 +1498,7 @@ const prepareRound = Effect.fnUntraced(function*(
       shown === "boxless" || (request.checks.visible && shown === "hidden")
     // Nor is an inert iframe prepared: the round refuses there, so nothing is scrolled into view for it
     if (routed.hops.some((hop) => unavailable(hop.shown)) || hopsInert(routed.hops) !== null) {
-      return { _tag: "Prepared", clip: undefined, frameOrigin: undefined } as const
+      return { _tag: "Prepared", clip: undefined, frameOrigin: undefined, watch: undefined } as const
     }
     const targetFrame = routed.hops.at(-1)?.frame ?? page.id
     // Read each ancestor in its own document: this also works across origin and process boundaries.
@@ -1515,6 +1522,7 @@ const prepareRound = Effect.fnUntraced(function*(
               point: null,
               identity: hop.identity,
               inert: request.checks.notInert,
+              ...(token === undefined ? {} : { watch: { token, frames: request.checks.stable } }),
               ...(clip === undefined ? {} : { clip }),
               ...shownAt(routed.hops, index)
             },
@@ -1569,6 +1577,7 @@ const prepareRound = Effect.fnUntraced(function*(
           }
         } as const
       }
+      read = true
       clip = answer.value.value.viewport
       translated &&= Matrix.isTranslation(matrix)
       frameOrigin = !translated
@@ -1578,7 +1587,8 @@ const prepareRound = Effect.fnUntraced(function*(
         : { x: frameOrigin.x + matrix[2], y: frameOrigin.y + matrix[5] }
     }
   }
-  return { _tag: "Prepared", clip, frameOrigin } as const
+  // Read, and watched, only where the point is mapped through the iframes: any other round samples them itself
+  return { _tag: "Prepared", clip, frameOrigin, watch: read ? token : undefined } as const
 })
 
 /**
@@ -1956,6 +1966,24 @@ const framesToSample = (
 }
 
 /**
+ * The token a round's first readings of its iframes watch them under, when those readings can carry the stability
+ * check: the reading that maps the point after the element's checks collects it, so no call of its own is made. None
+ * for a capture, a round that acts in the page or arms a guard there, or one compared with what an earlier round saw.
+ */
+const watchToken = (
+  request: Engine.Request | Engine.CooperativeRequest,
+  routed: Routed,
+  held: FrameEvidence | undefined
+): string | undefined => {
+  const frames = framesToSample(request, routed, held)
+  if (frames === undefined || frames.seen !== undefined) return undefined
+  const { action, apply } = frames.request
+  if (action._tag === "Measure") return undefined
+  if (apply && (Engine.appliesInRound(action) || (action._tag === "Point" && action.guard))) return undefined
+  return crypto.randomUUID()
+}
+
+/**
  * Runs a round's element checks with its iframes' samples. A round that acts in the page (`applying`) or arms a
  * guard there (`before`) has the iframes' evidence before it is sent. Any other samples them beside it, so an iframe
  * that isn't moving costs a call and no wait.
@@ -2032,7 +2060,8 @@ const sendRoutedImpl = (
         const routed = route.routed
         const stale = replaced(routed.document, last)
         if (route._tag === "Entered" && Option.isSome(stale)) return { response: stale.value, routed }
-        const prepared = yield* prepareRound(runtime, page, request, route, id, waitForNavigation)
+        const watch = watchToken(request, routed, held)
+        const prepared = yield* prepareRound(runtime, page, request, route, id, waitForNavigation, watch)
         if (prepared._tag === "Navigating") return prepared
         if (prepared._tag === "Again") return prepared
         if (prepared._tag === "Answer") return prepared.answer
@@ -2269,6 +2298,12 @@ const sendRoutedImpl = (
         )
         // A blocked frame's round only says why it is blocked
         const frames = blockingIndex === undefined ? framesToSample(request, routed, held) : undefined
+        if (prepared.watch !== undefined) {
+          return yield* Effect.map(
+            answered,
+            (answer) => "response" in answer ? { ...answer, watch: prepared.watch } : answer
+          )
+        }
         if (frames === undefined) return yield* answered
         const before = applying || guardedPoint !== undefined
         const sampled = withFrames(
@@ -2374,7 +2409,8 @@ export const sendCooperative = <E, R>(
         if (routed._tag === "Entered" && Option.isSome(stale)) {
           return { response: stale.value, routed: destination }
         }
-        let prepared = yield* prepareRound(runtime, page, request, routed, id, waitForNavigation)
+        const watch = watchToken(request, destination, options?.held)
+        let prepared = yield* prepareRound(runtime, page, request, routed, id, waitForNavigation, watch)
         if (prepared._tag === "Navigating") return prepared
         if (prepared._tag === "Again") return prepared
         if (prepared._tag === "Answer") return prepared.answer
@@ -2663,7 +2699,7 @@ export const sendCooperative = <E, R>(
             // A handler invalidates viewport coordinates as well as samples and resolved elements.
             if (decision === "invalidate") {
               const reprepared = yield* raceNavigation(
-                prepareRound(runtime, page, request, again.value.route, id, waitForNavigation)
+                prepareRound(runtime, page, request, again.value.route, id, waitForNavigation, watch)
               )
               if (reprepared._tag === "Navigating") {
                 navigated = true
@@ -2764,7 +2800,9 @@ export const sendCooperative = <E, R>(
         )
         const frames = framesToSample(request, destination, options?.held)
         const before = applying || guardedPoint !== undefined
-        return yield* (frames === undefined
+        return yield* (prepared.watch !== undefined
+          ? Effect.map(driven, (answer) => "response" in answer ? { ...answer, watch } : answer)
+          : frames === undefined
           ? driven
           : withFrames(runtime, page, frames, destination, id, options?.held, { applying, before }, driven)).pipe(
             Effect.raceFirst(promptBlocked(page))

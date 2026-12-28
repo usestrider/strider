@@ -643,6 +643,16 @@ export type Request =
     readonly op: "frame"
     /** The iframe's box as its samples saw it hold still: the answer says whether it is still there. */
     readonly seen?: { readonly x: number; readonly y: number; readonly width: number; readonly height: number }
+    /**
+     * Once read, the iframe is watched under this token for this many rendering updates, without holding up the
+     * answer. Not one the reading scrolled.
+     */
+    readonly watch?: { readonly token: string; readonly frames: number }
+    /**
+     * The token of an earlier reading's watch: the answer waits for it, and says the iframe moved unless it held
+     * still throughout and still does. A watch that is gone says nothing, so it counts as moved.
+     */
+    readonly collect?: string
     /** Milliseconds available for native clipping observation; 1000 when omitted, as for reads that never scroll. */
     readonly cap?: number
     readonly steps: ReadonlyArray<Step>
@@ -998,6 +1008,10 @@ export const Response = Schema.Union([
     held: Schema.optionalKey(Schema.Boolean),
     /** Given `seen`, the iframe's description, when its box is no longer the one seen. */
     moved: Schema.optionalKey(Schema.String),
+    /** Given `collect`, the iframe's box, for a later reading's `seen`. */
+    box: Schema.optionalKey(
+      Schema.Struct({ x: Schema.Number, y: Schema.Number, width: Schema.Number, height: Schema.Number })
+    ),
     /** How the iframe shows the document it holds, in this document alone. */
     shown: Schema.optionalKey(Schema.Literals(["visible", "rendered", "hidden", "boxless"])),
     /** Given `inert`, why this document makes the iframe inert, when it does. */
@@ -10176,10 +10190,39 @@ export function engine(
       : [one, frameIdentity(one), frameShown(one)]
   }
 
+  /** The iframes being watched for movement, by the token of the reading that started each. */
+  const frameWatches = new Map<string, Promise<{ iframe: Element; box: Box; moved: boolean }>>()
+  /** How long a watch's result is kept for a later reading to collect. */
+  const frameWatchLifetime = 10_000
+
+  /**
+   * Samples an iframe's box at each of `frames` rendering updates after a reading of it. A document that renders no
+   * frame still runs its timers, which can move the iframe, so a sample is taken after `measureInterval` at most.
+   */
+  const watchFrame = (token: string, iframe: Element, box: Box, frames: number) => {
+    const watching = (async () => {
+      let moved = false
+      for (let taken = 0; taken < frames && !moved; taken++) {
+        await nextFrame(measureInterval)
+        moved = !sameRect(box, dom.getBoundingClientRect(iframe))
+      }
+      return { iframe, box, moved }
+    })()
+    frameWatches.set(token, watching)
+    setTimer(() => {
+      if (frameWatches.get(token) === watching) frameWatches.delete(token)
+    }, frameWatchLifetime)
+  }
+
   /** Where an iframe places its frame, scrolled into view when asked, and what the pointer would hit at a point. */
   const frame = async (request: Extract<Request, { op: "frame" }>): Promise<Response> => {
     // The request's own reading, which the re-resolve after the clipping observation judges by too
     const shown = shownOf(request)
+    let watched: { iframe: Element; box: Box; moved: boolean } | undefined
+    if (request.collect !== undefined) {
+      watched = await frameWatches.get(request.collect)
+      clearTreeCaches()
+    }
     const found = resolve(request.steps, shown)
     if (found.length > 1) return strict(found, shown)
     const iframe = found[0]
@@ -10209,6 +10252,12 @@ export function engine(
       }
     }
     const rect = dom.getBoundingClientRect(iframe)
+    if (request.watch !== undefined && !scrolled) {
+      watchFrame(request.watch.token, iframe, rect, request.watch.frames)
+    }
+    const unmoved = (request.seen === undefined || sameRect(request.seen, rect)) &&
+      (request.collect === undefined ||
+        (watched !== undefined && !watched.moved && watched.iframe === iframe && sameRect(watched.box, rect)))
     const style = getComputedStyle(iframe)
     const origin = {
       x: rect.left + parseFloat(style.borderLeftWidth) + parseFloat(style.paddingLeft),
@@ -10220,7 +10269,10 @@ export function engine(
       scroll: { x: scrollX, y: scrollY },
       shown: ownShown,
       ...(inertness === null ? {} : { inert: inertness }),
-      ...(request.seen === undefined || sameRect(request.seen, rect) ? {} : { moved: describe(iframe) }),
+      ...(unmoved ? {} : { moved: describe(iframe) }),
+      ...(request.collect === undefined
+        ? {}
+        : { box: { x: rect.x, y: rect.y, width: rect.width, height: rect.height } }),
       ...(request.identity === undefined ? {} : { held: frameIdentity(iframe) === request.identity })
     }
     if (plane === undefined ? !translatedOnly(iframe, rect) : !onPlane(plane, rect)) {

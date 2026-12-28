@@ -3096,12 +3096,16 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
     },
     id: Diagnostics.OperationId,
     /** Each iframe's box as the round's samples saw it hold still, by hop: one that left it isn't ready. */
-    seen?: ReadonlyArray<Runtime.FrameBox>
+    seen?: ReadonlyArray<Runtime.FrameBox>,
+    /** The token the round's first readings watched the iframes under, collected here. */
+    watch?: string
   ): Effect.Effect<
     | {
       readonly _tag: "Point"
       readonly point: { x: number; y: number }
       readonly path: Adapter.InputFrame["path"]
+      /** Given `watch`, each iframe's box as it held still. */
+      readonly seen?: ReadonlyArray<Runtime.FrameBox>
     }
     | { readonly _tag: "NotReady"; readonly reason: Engine.NotReady }
     | { readonly _tag: "Navigating"; readonly frame: Target.NavigableId },
@@ -3114,6 +3118,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       let at = { ...point }
       // The map from each frame's viewport to its parent's, by hop
       const planes: Array<Matrix.Matrix> = []
+      const boxes: Array<Runtime.FrameBox> = []
       // Why the hop that missed, or is inert, isn't ready, and the outermost reason an iframe is inert. One that turned
       // inert since the round answers as inert, not as covered, and a document inside an inert iframe is hit by
       // nothing, so from there on the iframes further out are asked only whether they are the same and inert
@@ -3138,6 +3143,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                 point: missed === undefined && checks.receivesPointer ? at : null,
                 identity: hop.identity,
                 ...(seen === undefined ? {} : { seen: seen[index]! }),
+                ...(watch === undefined ? {} : { collect: watch }),
                 ...(checks.notInert ? { inert: true } : {}),
                 ...Runtime.shownAt(routed.hops, index)
               },
@@ -3176,6 +3182,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         }
         at = Matrix.project(matrix, at)
         planes[index] = matrix
+        if (frame.box !== undefined) boxes[index] = frame.box
       }
       if (missed !== undefined) return { _tag: "NotReady", reason: inert ?? missed } as const
       const path: Array<Adapter.InputFrame["path"][number]> = []
@@ -3183,7 +3190,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         const outer = path.at(-1)?.matrix ?? Matrix.translation(0, 0)
         path.push({ frame: hop.frame, matrix: Matrix.compose(outer, planes[index]!) })
       }
-      return { _tag: "Point", point: at, path } as const
+      return { _tag: "Point", point: at, path, ...(watch === undefined ? {} : { seen: boxes }) } as const
     })
   }
 
@@ -3499,11 +3506,12 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                 : [response.point]
               let covered: Engine.NotReady | undefined
               for (const point of points) {
-                const translated = yield* this.translate(answer.routed, point, checks, id, answer.seen).pipe(
-                  Effect.mapError((failure) =>
-                    failure._tag === "Deadline" ? failure : this.sendFailure(operation, failure, record)
+                const translated = yield* this.translate(answer.routed, point, checks, id, answer.seen, answer.watch)
+                  .pipe(
+                    Effect.mapError((failure) =>
+                      failure._tag === "Deadline" ? failure : this.sendFailure(operation, failure, record)
+                    )
                   )
-                )
                 if (translated._tag === "Navigating") {
                   navigatingFrame = translated.frame
                   return Option.none<Ready>()
@@ -3520,7 +3528,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                 return Option.some<Ready>({
                   response: { ...response, point: translated.point },
                   routed: answer.routed,
-                  seen: answer.seen,
+                  seen: translated.seen ?? answer.seen,
                   path: translated.path,
                   local: point
                 })
