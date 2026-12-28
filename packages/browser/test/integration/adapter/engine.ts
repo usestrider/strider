@@ -7373,9 +7373,10 @@ src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">`
               `<div hidden id="outside"></div>
               <script>document.getElementById("outside").innerHTML = "<i></i>".repeat(140000)</script>
               <svg style="display:none"><symbol id="s"><g role="listbox" aria-owns="outside"/></symbol></svg>
-              <button data-t>Save<svg><use href="#s"/></svg></button>`
+              <button data-t>Save<svg><use href="#s"/></svg></button>
+              <button data-t>Save<div role="listbox" aria-owns="outside"></div></button>`
             )
-            assert.deepStrictEqual(namesOf(yield* send(marked)), ["Save"])
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["Save", "Save"])
           }), timeout)
 
         it.effect("a copied group owning a desc gains no text from it", () =>
@@ -7390,13 +7391,28 @@ src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">`
 
         it.effect("a wide copied switch reads its first branch once", () =>
           Effect.gen(function*() {
-            const { send } = yield* open(
+            const { send, call } = yield* open(
               backend,
-              `<svg style="display:none"><symbol id="s"><switch id="branches"></switch></symbol></svg>
-              <script>document.getElementById("branches").innerHTML = "<g/>".repeat(80000)</script>
-              <button data-t>Save<svg><use href="#s"/></svg></button>`
+              `<svg style="display:none"><symbol id="s"><switch>${"<g/>".repeat(100)}</switch></symbol></svg>
+              <button data-t>Save<svg><use href="#s"/></svg></button>`,
+              `() => {
+                const children = Object.getOwnPropertyDescriptor(Element.prototype, "children")
+                globalThis.reads = 0
+                Object.defineProperty(Element.prototype, "children", {
+                  ...children,
+                  get() {
+                    if (this.localName === "switch") globalThis.reads++
+                    return children.get.call(this)
+                  }
+                })
+              }`
             )
             assert.deepStrictEqual(namesOf(yield* send(marked)), ["Save"])
+            // Count reads instead of timing the query. Choosing again for each child takes over 100.
+            const result = yield* call("() => globalThis.reads", [])
+            assert(result._tag === "Value" && result.value.type === "number")
+            assert.isAbove(Number(result.value.value), 0)
+            assert.isBelow(Number(result.value.value), 10)
           }), timeout)
 
         it.effect("a desc is the first branch of a copied switch when it precedes text", () =>
