@@ -49,6 +49,8 @@ import * as Tracing from "./tracing.ts"
 export interface WireError {
   readonly code: number | string
   readonly message: string
+  /** Where the browser says the error was thrown, where its protocol sends that. */
+  readonly stacktrace?: string | undefined
 }
 
 /** One decoded envelope. */
@@ -382,6 +384,12 @@ export const setTargetKind = (session: Protocol.ProtocolSession, kind: string): 
   targetKinds.set(session, kind)
 }
 
+// Beside the reason rather than on it: it's for the adapters alone, and is in no message or log
+const stacktraces = new WeakMap<Protocol.Rejected, string>()
+
+/** The stack the browser sent with the error reply a rejection was made from, if it sent one. */
+export const stacktraceOf = (reason: Protocol.Rejected): string | undefined => stacktraces.get(reason)
+
 /**
  * Classifies an error reply with a table. A reply that no row matches is `Rejected{Unrecognized}`, never a
  * guess.
@@ -401,14 +409,17 @@ export const classify = (
       })
     case "SessionEnded":
       return new Protocol.SessionEnded({ why: becomes.why })
-    case "Rejected":
-      return new Protocol.Rejected({
+    case "Rejected": {
+      const rejected = new Protocol.Rejected({
         method,
         reason: becomes.reason,
         code: error.code,
         description: error.message,
         ...(target === undefined ? {} : { target })
       })
+      if (error.stacktrace !== undefined) stacktraces.set(rejected, error.stacktrace)
+      return rejected
+    }
   }
 }
 
