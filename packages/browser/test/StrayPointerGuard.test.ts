@@ -1453,6 +1453,19 @@ const heldGuardCalls = Effect.fnUntraced(function*(options: {
 /** Lets every fiber that can run do so, well within the 40 ms the calls take turns for. */
 const settle = TestClock.adjust("1 millis")
 
+it("distinguishes target, stray and witness reports even when a target report fits the stray description pattern", () => {
+  const by = "button#cover (in another document)"
+  assert.deepStrictEqual(Runtime.reportedStrayVerdict(by), Option.some({ _tag: "Blocked", by }))
+  assert.deepStrictEqual(Runtime.reportedStrayVerdict("!"), Option.some({ _tag: "Landed" }))
+  assert.deepStrictEqual(Runtime.reportedTargetVerdict(by), Option.none())
+  assert.deepStrictEqual(Runtime.reportedTargetVerdict("!"), Option.none())
+  for (const blocked of [null, by]) {
+    const report = "=" + (blocked ?? "")
+    assert.deepStrictEqual(Runtime.reportedTargetVerdict(report), Option.some({ blocked }))
+    assert.deepStrictEqual(Runtime.reportedStrayVerdict(report), Option.none())
+  }
+})
+
 describe("a target's guard that reports as its document ends", () => {
   for (
     const { target, sibling, presses, change, sent } of [
