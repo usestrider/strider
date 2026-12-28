@@ -81,6 +81,8 @@ it("ends with a failed worker's error, leaving no worker behind, when the other 
   const result = spawnSync(
     process.execPath,
     [
+      // The base stand-in ends by `process.exit()`, which can deadlock Node (see `spawnBin.ts`). Workers inherit this.
+      "--single-threaded",
       "--import",
       pathToFileURL(preload).href,
       driver,
