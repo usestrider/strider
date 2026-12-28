@@ -1153,6 +1153,8 @@ const heldGuardCalls = Effect.fnUntraced(function*(options: {
   readonly answersInTurn: boolean
   readonly kind: "arm" | "disarm"
   readonly held: ReadonlyArray<string>
+  /** Clicks an element of the page's own document that shows a frame, which is looked up until `found`. */
+  readonly shows?: boolean
 }) {
   const frames = ["target", "first", "second"].map((name) => ({
     name,
@@ -1164,10 +1166,41 @@ const heldGuardCalls = Effect.fnUntraced(function*(options: {
   const replies = new Map(
     ["page", "target", "first", "second"].map((name) => [name, Deferred.makeUnsafe<void>()] as const)
   )
+  const found = Deferred.makeUnsafe<void>()
   const h = yield* makeHarness({
     answersInTurn: options.answersInTurn,
     contentFrame: () => Effect.succeedSome(frames[0]!.frame),
+    onEngine: (_document, request) =>
+      options.shows === true && request.op === "act"
+        ? {
+          _tag: "Ready",
+          element: "<iframe>",
+          scrolled: false,
+          point: { x: 10, y: 10 },
+          shows: true,
+          draggable: false,
+          checked: null,
+          fill: null,
+          selected: null
+        }
+        : undefined,
     onEvaluate: (document, _realm, call) => {
+      if (options.shows === true && call.functionDeclaration === Engine.element) {
+        // The lookup goes on to the harness's own answer once `found`
+        return Deferred.await(found).pipe(
+          Effect.as({
+            _tag: "Value" as const,
+            value: {
+              type: "array" as const,
+              value: [
+                { type: "node" as const, node: { document, binding: `node:${document}` } },
+                { type: "string" as const, value: `id:${document}` },
+                { type: "string" as const, value: "visible" }
+              ]
+            }
+          })
+        )
+      }
       const raw = call.arguments[0]
       const isKind = options.kind === "arm"
         ? call.functionDeclaration === Runtime.strayPointerGuardArm
@@ -1197,6 +1230,7 @@ const heldGuardCalls = Effect.fnUntraced(function*(options: {
     h,
     sent,
     release: (name: string) => Deferred.succeed(replies.get(name)!, undefined),
+    found: Deferred.succeed(found, undefined),
     frameOf: (name: string) => frames.find((entry) => entry.name === name)!.frame,
     /** Opens the page and starts the click. */
     click: Effect.gen(function*() {
@@ -1204,7 +1238,10 @@ const heldGuardCalls = Effect.fnUntraced(function*(options: {
       for (const entry of frames) {
         yield* h.commitFrame(page.id, entry.frame, entry.document, `https://example.com/${entry.name}`)
       }
-      const clicking = yield* page.frame(page.locator("#target")).locator("#pay").click().pipe(Effect.forkScoped)
+      const target = options.shows === true
+        ? page.locator("#target")
+        : page.frame(page.locator("#target")).locator("#pay")
+      const clicking = yield* target.click().pipe(Effect.forkScoped)
       return { page, clicking }
     })
   }
@@ -1246,6 +1283,24 @@ describe("guard calls on a backend whose answers are asked for in turn", () => {
         })).pipe(Effect.provide(calls.h.layer), Effect.provideService(BrowserClock.CurrentClock, calls.h.clock))
       }))
   }
+
+  it.effect("sends each arm in turn however long the frame the target shows took to find", () =>
+    Effect.gen(function*() {
+      const order = ["target", "first", "second"]
+      const calls = yield* heldGuardCalls({ answersInTurn: true, kind: "arm", held: order, shows: true })
+      yield* Effect.scoped(Effect.gen(function*() {
+        const { clicking } = yield* calls.click
+        yield* TestClock.adjust("41 millis")
+        assert.deepStrictEqual(calls.sent, [])
+        yield* calls.found
+        for (const [index, name] of order.entries()) {
+          yield* settle
+          assert.deepStrictEqual(calls.sent, order.slice(0, index + 1))
+          yield* calls.release(name)
+        }
+        yield* Fiber.join(clicking)
+      })).pipe(Effect.provide(calls.h.layer), Effect.provideService(BrowserClock.CurrentClock, calls.h.clock))
+    }))
 
   for (const held of ["target", "first"] as const) {
     const before = removals.slice(0, removals.indexOf(held) + 1)
