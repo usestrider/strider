@@ -457,12 +457,12 @@ const started = (state: State, navigable: NavigableEntry, params: BrowsingContex
     pending.some((entry) => [...entry.starts.values()].some((timestamp) => params.timestamp < timestamp))
   ) return
   // Firefox reports this start and no end: its load stops at once, and BiDi has no event for that. A command waiting
-  // for this URL, or a traversal, which names none, keeps the start as its own, since it hears from its reply
+  // for this URL keeps the start as its own, since it hears from its reply
   const scheme = handedOffScheme(intended(params.url ?? ""))
   const url = Kit.normalize(intended(params.url ?? ""))
   if (
     scheme !== undefined && !navigable.commandNavigations.has(params.navigation) &&
-    !navigable.expected.list.some((expected) => expected.url === "" || Kit.normalize(expected.url) === url)
+    !navigable.expected.list.some((expected) => Kit.normalize(expected.url) === url)
   ) {
     const navigation = startNavigation(
       state,

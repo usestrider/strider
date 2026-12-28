@@ -17348,6 +17348,7 @@ describe("a page's navigation to a scheme Firefox doesn't load itself", () => {
       assert.strictEqual(failed!.outcome._tag, "Failed")
       assert.notStrictEqual(failed!.navigation, back)
       start("C1", "command", "http://example.test/earlier")
+      assert.lengthOf(yield* ends, 1)
       const started = facts.flatMap((fact) => fact._tag === "NavigationStarted" ? [fact.navigation] : [])
       assert.strictEqual(started.at(-1), back)
     }))
