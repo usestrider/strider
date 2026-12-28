@@ -2861,36 +2861,55 @@ export function engine(
     return !dom.checkVisibility(element, { visibilityProperty: true })
   }
 
-  /** Whether an element or a flat-tree ancestor is `display: none`. */
-  const undisplayed = (element: Element): boolean => {
-    for (let current: Element | null = element; current !== null; current = flatParent(current)) {
-      if (getComputedStyle(current).display === "none") return true
-    }
-    return false
+  /** What an element's flat-tree ancestors and its own style say about it. */
+  interface Ancestry {
+    readonly element: Element
+    readonly style: CSSStyleDeclaration
+    /** It or a flat-tree ancestor is `display: none`. */
+    readonly undisplayed: boolean
+    /**
+     * A flat-tree ancestor has `content-visibility: hidden`, or is a closed `details` that doesn't render the child on
+     * the way, and neither it nor anything above it is `display: none`.
+     */
+    readonly skipped: boolean
   }
+  const ancestries = new Map<Element, Ancestry>()
+  const ancestryOf = (element: Element): Ancestry => {
+    // Each ancestor is walked once per call: from the nearest one already answered, or the root, down to the element
+    const path: Array<Element> = []
+    let above: Ancestry | undefined
+    for (let current: Element | null = element; current !== null; current = flatParent(current)) {
+      above = ancestries.get(current)
+      if (above !== undefined) break
+      path.push(current)
+    }
+    for (let current = path.pop(); current !== undefined; current = path.pop()) {
+      const style = getComputedStyle(current)
+      const skips = above !== undefined && !above.undisplayed &&
+        ((isHTML(above.element, "details") && !rendersChild(above.element, current)) ||
+          skipsContent(above.element, above.style))
+      above = {
+        element: current,
+        style,
+        undisplayed: above?.undisplayed === true || style.display === "none",
+        skipped: above?.skipped === true || skips
+      }
+      ancestries.set(current, above)
+    }
+    return above!
+  }
+
+  /** Whether an element or a flat-tree ancestor is `display: none`. */
+  const undisplayed = (element: Element): boolean => ancestryOf(element).undisplayed
 
   /**
    * Whether the browser skips an element: a flat-tree ancestor has `content-visibility: hidden`, or is a closed
-   * `details` that doesn't render the child on the way. Only an ancestor that is displayed skips anything, so
-   * nothing inside `display: none` is skipped.
+   * `details` that doesn't render the child on the way. Only an ancestor that is displayed skips anything, so a
+   * closed `details` or `content-visibility: hidden` that is itself inside `display: none` skips nothing.
    */
-  const inSkippedContent = (element: Element): boolean => {
+  const inSkippedContent = (element: Element): boolean =>
     // A box that renders isn't skipped, so most labels and targets need no walk
-    if (dom.checkVisibility(element)) return false
-    let skipped = false
-    let child = element
-    for (let current = flatParent(element); current !== null; child = current, current = flatParent(current)) {
-      const style = getComputedStyle(current)
-      if (style.display === "none") skipped = false
-      else if (
-        (isHTML(current, "details") && !rendersChild(current, child)) ||
-        skipsContent(current, style)
-      ) {
-        skipped = true
-      }
-    }
-    return skipped
-  }
+    !dom.checkVisibility(element) && ancestryOf(element).skipped
 
   /**
    * Whether a referenced element or a label, legend or caption is there to be read: one the browser skips counts as
@@ -4565,7 +4584,8 @@ export function engine(
   const contentOf = (element: Element, child: NameContext): string => {
     const hidden = child.includeHidden || child.hiddenReference
     const style = hidden ? undefined : getComputedStyle(element)
-    // A hidden reference reads what its element skips only inside `display: none`, where nothing is skipped
+    // A hidden reference reads what its element skips only when the element is inside `display: none`, where its
+    // skipping has no effect
     const everything = child.includeHidden || (child.hiddenReference && undisplayed(element))
     const renders = everything || !skipsContent(element, style)
     const outerBlock = child.contribution.block
@@ -9591,6 +9611,7 @@ export function engine(
     inertness = undefined
     inertAncestors.clear()
     selectsAbove.clear()
+    ancestries.clear()
     insideModal.clear()
     escaped = undefined
     namesFromContent.clear()
@@ -10890,6 +10911,7 @@ export function engine(
       inertness = undefined
       inertAncestors.clear()
       selectsAbove.clear()
+      ancestries.clear()
       insideModal.clear()
       escaped = undefined
       const name = full ? accessibleName(element, hiddenFromAccessibility(element)) : ""
