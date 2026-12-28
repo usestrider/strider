@@ -25,6 +25,58 @@ afterEach(() => {
   for (const directory of temporary.splice(0)) fs.rmSync(directory, { recursive: true, force: true })
 })
 
+// Shortens one of the driver's time limits, in the driver alone: its workers have `STRIDER_PAIRED` set
+const shorten = (limit: number, to: number) => `
+if (process.env.STRIDER_PAIRED !== "1") {
+  const original = globalThis.setTimeout
+  globalThis.setTimeout = (run, ms, ...args) => original(run, ms === ${limit} ? ${to} : ms, ...args)
+}
+`
+
+const chromiumVersion = () =>
+  JSON.parse(fs.readFileSync(path.join(repository, "packages/browser/test/integration/browsers.json"), "utf8"))
+    .chromium.version
+
+const runDriver = (preload: string, browser: string, output: string, ...args: Array<string>) =>
+  spawnSync(
+    process.execPath,
+    [
+      // A process ending by `process.exit()` can deadlock Node (see `spawnBin.ts`). Workers inherit this.
+      "--single-threaded",
+      "--import",
+      pathToFileURL(preload).href,
+      driver,
+      "--output",
+      output,
+      "--runs",
+      "4",
+      ...args
+    ],
+    {
+      encoding: "utf8",
+      env: { ...process.env, STRIDER_CHROMIUM: browser, STRIDER_ENVIRONMENT: "nix-integration" },
+      killSignal: "SIGKILL",
+      timeout: 30_000
+    }
+  )
+
+const started = (pids: string) => {
+  // Only positive integers: signaling PID 0, which an empty line parses as, reaches this whole process group
+  const found = fs.existsSync(pids) ? fs.readFileSync(pids, "utf8").split("\n").map(Number) : []
+  const valid = found.filter((pid) => Number.isSafeInteger(pid) && pid > 0)
+  workers.push(...valid)
+  return valid
+}
+
+const expectFailedRun = (output: string, error: string) => {
+  const report = JSON.parse(fs.readFileSync(path.join(output, "comparison.json"), "utf8"))
+  expect(report.status).toBe("failed")
+  expect(report.error).toContain(error)
+  const summary = fs.readFileSync(path.join(output, "summary.md"), "utf8")
+  expect(summary).toContain("Comparison status: **failed**")
+  expect(summary).toContain(error)
+}
+
 const directory = (prefix: string) => {
   const created = fs.mkdtempSync(path.join(os.tmpdir(), prefix))
   temporary.push(created)
@@ -45,9 +97,9 @@ const checkout = () => {
 }
 
 // Preloaded into the driver and, through its `execArgv`, into the workers, where it stands in for the benchmark. The
-// base worker exits on its first command. The head worker answers, and like one with a Playwright browser open,
-// outlives SIGTERM.
-const standIn = (pids: string) => `
+// base worker exits on its first command, or answers where the head worker is to say nothing. The head worker, like one
+// with a Playwright browser open, outlives SIGTERM.
+const standIn = (pids: string, head: "answers" | "is silent") => `
 import * as fs from "node:fs"
 import * as path from "node:path"
 if (process.env.STRIDER_PAIRED === "1") {
@@ -58,7 +110,8 @@ if (process.env.STRIDER_PAIRED === "1") {
     setInterval(() => {}, 1000)
   }
   process.on("message", (command) => {
-    if (role === "base") process.exit(1)
+    if (role === "base" && ${head === "answers"}) process.exit(1)
+    if (role === "head" && ${head === "is silent"}) return
     if (command.library) process.send({ type: "sample", name: "case", library: command.library, ms: 1 })
   })
   process.send({ type: "ready", name: "case" })
@@ -66,57 +119,41 @@ if (process.env.STRIDER_PAIRED === "1") {
 }
 `
 
-it("ends with a failed worker's error, leaving no worker behind, when the other outlives SIGTERM", () => {
+const fakeChromium = (stubs: string, launch = "exit 1") => {
+  const browser = path.join(stubs, "chromium")
+  fs.writeFileSync(browser, `#!/bin/sh\n[ "$1" = --version ] && exec echo Chromium ${chromiumVersion()}\n${launch}\n`, {
+    mode: 0o755
+  })
+  return browser
+}
+
+it.each([
+  {
+    name: "a failed worker's error, leaving no worker behind, when the other outlives SIGTERM",
+    head: "answers" as const,
+    error: "base worker failed (1); see worker.log"
+  },
+  {
+    name: "an error naming the wait when a worker never answers, leaving no worker behind",
+    head: "is silent" as const,
+    error: "head worker gave no answer in 5 minutes to the sample of case (strider, warmup repetition -2)"
+  }
+])("ends with $name", ({ error, head }) => {
   const stubs = directory("paired-stubs-")
   const output = directory("paired-out-")
   const pids = path.join(stubs, "pids")
   const preload = path.join(stubs, "stand-in.mjs")
-  fs.writeFileSync(preload, standIn(pids))
-  const version = JSON.parse(
-    fs.readFileSync(path.join(repository, "packages/browser/test/integration/browsers.json"), "utf8")
-  ).chromium.version
-  const browser = path.join(stubs, "chromium")
-  fs.writeFileSync(browser, `#!/bin/sh\necho Chromium ${version}\n`, { mode: 0o755 })
+  fs.writeFileSync(preload, shorten(5 * 60_000, 5_000) + standIn(pids, head))
 
-  const result = spawnSync(
-    process.execPath,
-    [
-      // The base stand-in ends by `process.exit()`, which can deadlock Node (see `spawnBin.ts`). Workers inherit this.
-      "--single-threaded",
-      "--import",
-      pathToFileURL(preload).href,
-      driver,
-      "--base",
-      checkout(),
-      "--head",
-      checkout(),
-      "--output",
-      output,
-      "--runs",
-      "4"
-    ],
-    {
-      encoding: "utf8",
-      env: { ...process.env, STRIDER_CHROMIUM: browser, STRIDER_ENVIRONMENT: "nix-integration" },
-      killSignal: "SIGKILL",
-      timeout: 30_000
-    }
-  )
-  // Only positive integers: signaling PID 0, which an empty line parses as, reaches this whole process group
-  const started = fs.existsSync(pids) ? fs.readFileSync(pids, "utf8").split("\n").map(Number) : []
-  workers.push(...started.filter((pid) => Number.isSafeInteger(pid) && pid > 0))
+  const result = runDriver(preload, fakeChromium(stubs), output, "--base", checkout(), "--head", checkout())
+  const pidsStarted = started(pids)
 
-  expect(workers, result.stderr).toHaveLength(2)
+  expect(pidsStarted, result.stderr).toHaveLength(2)
   expect(result.error, "the driver ended by itself").toBeUndefined()
   expect(result.status).toBe(1)
-  expect(workers.filter(alive)).toEqual([])
-  expect(result.stderr).toContain("base worker failed (1); see worker.log")
-  const report = JSON.parse(fs.readFileSync(path.join(output, "comparison.json"), "utf8"))
-  expect(report.status).toBe("failed")
-  expect(report.error).toContain("base worker failed (1)")
-  const summary = fs.readFileSync(path.join(output, "summary.md"), "utf8")
-  expect(summary).toContain("Comparison status: **failed**")
-  expect(summary).toContain("base worker failed (1)")
+  expect(pidsStarted.filter(alive)).toEqual([])
+  expect(result.stderr).toContain(error)
+  expectFailedRun(output, error)
 }, 60_000)
 
 it("ends the Firefox phases run if a later worker's log cannot be opened", () => {
