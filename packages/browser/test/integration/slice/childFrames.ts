@@ -87,6 +87,35 @@ export const childFrames = (name: string, backend: Layer.Layer<Browser.Browser, 
       )
 
       it.effect(
+        "retries a double-click when both presses are stopped and the target sees only the release",
+        () =>
+          Effect.gen(function*() {
+            const page = yield* show(
+              `<iframe id="target" style="position:absolute;left:0;top:0" srcdoc="${escaped(counting)}"></iframe>`
+            )
+            yield* page.evaluateInMainWorld(() => {
+              const target = document.querySelector<HTMLIFrameElement>("#target")!
+              const replacement = target.cloneNode() as HTMLIFrameElement
+              // After the last check, both presses go to the parent instead.
+              target.contentWindow!.addEventListener("mousemove", () => {
+                target.style.left = "400px"
+              }, { once: true })
+              let presses = 0
+              window.addEventListener("pointerdown", () => {
+                if (++presses === 2) target.style.left = "0px"
+              }, true)
+              // The window guard sees pointerup before this listener ends the document.
+              target.contentDocument!.addEventListener("pointerup", () => {
+                target.replaceWith(replacement)
+              }, true)
+            })
+            yield* page.frame(page.locator("#target")).locator("button").dblclick().pipe(Deadline.within("3 seconds"))
+            yield* assertClicks(page, 2)
+          }),
+        timeout
+      )
+
+      it.effect(
         "does not replay a double-click after the first click replaces its frame and the sibling navigates",
         () =>
           Effect.gen(function*() {
