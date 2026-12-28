@@ -3286,8 +3286,8 @@ export function engine(
   /**
    * Reads each quote keyword of one `content` value, in order, as the mark it renders: none where the element isn't
    * rendered. A `q` element takes its marks in the language of its parent in the DOM, which is the host for one at
-   * the top of a shadow tree or assigned to a slot, found through its DOM ancestors and shadow hosts, never a slot.
-   * Any other element takes them in its own, found through the flat tree.
+   * the top of a shadow tree or assigned to a slot, found through its DOM ancestors and shadow hosts, without
+   * following slot assignments. Any other element takes them in its own, found through the flat tree.
    */
   const quoteReader = (
     element: Element,
