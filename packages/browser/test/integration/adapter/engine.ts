@@ -6878,6 +6878,8 @@ src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">`
               [button(svg(`role="image"`)), ""],
               [button(svg(`role="Graphics-Document"`)), ""],
               [button(svg(`role="foo graphics-symbol"`)), ""],
+              [button(`one${svg(`role="comment image"`)}two`), "one two"],
+              [button(`one${svg(`role="graphics-object image"`)}two`), "one word two"],
               [button(svg(`role="graphics-document"`, `<title>tip</title>${text}`)), "tip"],
               [button(svg("", `<g role="graphics-symbol">${text}</g>`)), ""],
               [button(`<span role="image">word</span>`), ""],
