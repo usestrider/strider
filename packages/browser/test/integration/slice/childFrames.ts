@@ -59,6 +59,30 @@ export const childFrames = (name: string, backend: Layer.Layer<Browser.Browser, 
     layer(SharedContext.layer(backend), { excludeTestServices: true, timeout })((suite) => {
       const it = SharedContext.guard(suite)
       it.effect(
+        "does not replay a double-click when the target frame hides pointerdown and mousedown but receives the first click",
+        () =>
+          Effect.gen(function*() {
+            const page = yield* show(
+              `<iframe id="target" style="position:absolute;left:0;top:0" srcdoc="${escaped(counting)}"></iframe>`
+            )
+            yield* page.evaluateInMainWorld(() => {
+              const target = document.querySelector<HTMLIFrameElement>("#target")!
+              const frame = target.contentWindow!
+              // The guard still sees the trusted click, which moves the frame away from the second press.
+              for (const type of ["pointerdown", "mousedown"]) {
+                frame.addEventListener(type, (event) => event.stopImmediatePropagation(), true)
+              }
+              frame.addEventListener("click", () => {
+                target.style.left = "400px"
+              }, { once: true })
+            })
+            yield* page.frame(page.locator("#target")).locator("button").dblclick().pipe(Deadline.within("3 seconds"))
+            yield* assertClicks(page, 1)
+          }),
+        timeout
+      )
+
+      it.effect(
         "retries a double-click when a parent guard stops both clicks but an earlier listener hides the second pointerdown",
         () =>
           Effect.gen(function*() {
