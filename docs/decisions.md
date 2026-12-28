@@ -3386,11 +3386,11 @@ again. On Chromium a resolved `GuardDecided` binding verdict takes precedence ov
 so a gesture whose first event the target already accepted (such as the first click of `dblclick` or a `tap` whose
 handler removes its iframe) is never retried even if a later event lands in another document. All three events count as
 a start because a press can reach a document without its `pointerdown`: a page's earlier listener can stop it, and a
-press made while another button is held fires only `mousedown`. A stray guard reports whether the event it first stopped
-was a `pointerdown`. Where none did, and the target's guard gives no answer because its document is gone, the gesture
-began in the target and is delivered: Firefox sends the parent the rest of a tap whose `touchstart` removes its iframe,
-from `mousedown` on. A live target document whose guard decided nothing still means the gesture was stray. Rejected:
-counting `pointerdown` alone, which lets a stray press through to the wrong element. On single-document pages no stray
+press made while another button is held fires only `mousedown`. Where a stray guard stopped a start and the target's
+guard decided nothing, the gesture is sent again, also where the target's document is gone. Rejected: counting
+`pointerdown` alone, which lets a stray press through to the wrong element; and taking a gesture as begun in a gone
+target where no stray guard first stopped a `pointerdown`, which reports success for a lost gesture where the page hides
+that event or another button is held. On single-document pages no stray
 guard calls are made; navigating sibling frames are skipped, and per-document failures on unrelated frames (gone,
 sandboxed without scripts, crashed) are tolerated. Each stray guard is keyed by a per-connection, per-page scope
 (`${runtime.guardScope}:${page.id}`) and a strictly monotonic sequence number allocated under `page.input`; disarming
@@ -3422,8 +3422,7 @@ dialog then ends the wait for a document's answer at once, as elsewhere. The tar
 its removal to stand in for when that gets no answer: without it, a press it accepted that ended its document looks
 undelivered beside a press another document stopped, and the gesture is sent again. It reports from its document's
 `pagehide`, so an ordinary gesture sends no message; with no report, as from a page whose own earlier listener hides
-`pagehide`, a gesture another document stopped is sent again, save where none of those guards first stopped a
-`pointerdown`, as above. A navigation still waiting for its response reaches no `pagehide`, but its document answers the
+`pagehide`, a gesture another document stopped is sent again. A navigation still waiting for its response reaches no `pagehide`, but its document answers the
 removal, so a gesture of two or more presses waits for that answer. Rejected: waiting longer for the answers, which
 can't bring one from an ended document; reporting every decision as it is made, which delays the input's answer;
 counting the presses the other documents' guards stopped and taking the rest as landed, since a page's earlier listener
