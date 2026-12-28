@@ -6605,7 +6605,13 @@ src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">`
               [svg(`data-t role="img"`), ""],
               [svg("data-t", `<title>tip</title>${text}`), "tip"],
               [svg(`data-t title="attr"`), "attr"],
-              [svg(`data-t title="attr"`, `<title> </title>${text}`), ""]
+              [svg(`data-t title="attr"`, `<title> </title>${text}`), ""],
+              // Read through a hidden reference, where nothing has a box
+              [
+                `<div id="hidden" hidden>${svg("", "<text>one</text><text>two</text>")}</div>` +
+                `<button data-t aria-labelledby="hidden"></button>`,
+                "one two"
+              ]
             ]
             const { send } = yield* open(backend, rows.map(([html]) => `<div>${html}</div>`).join(""))
             const names = namesOf(yield* send(marked))
@@ -6621,9 +6627,9 @@ src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">`
             const snapshot = yield* send({ op: "snapshot", steps: null, interactivity: false, depth: null })
             assert(snapshot._tag === "Snapshot")
             const button = snapshot.root.children[0]!
-            assert.strictEqual(button.role, "button")
+            assert.deepStrictEqual(button.role, { _tag: "Aria", role: "button" })
             assert.deepStrictEqual(button.name, { _tag: "Accessible", value: "word" })
-            assert.strictEqual(button.children[0]!.role, "img")
+            assert.deepStrictEqual(button.children[0]!.role, { _tag: "Aria", role: "img" })
             assert.include(JSON.stringify(button.children[0]), `"word"`)
           }), timeout)
 
