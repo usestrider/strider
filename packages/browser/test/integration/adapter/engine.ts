@@ -5044,6 +5044,9 @@ i::before {
 #counter-first::before { content: counter(n) "word" }
 #punctuation-counter::before { content: "(" counter(n) "word" }
 #punctuation-counter::first-letter { text-transform: uppercase }
+#image-letter::before { content: url(data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7) "word" }
+#counter-letter::before { content: counter(n) "word" }
+#image-letter::first-letter, #counter-letter::first-letter { text-transform: uppercase }
 #counter-between-words::before { content: "ab " counter(n) "cd" }
 #after-close::before { content: open-quote "ab" close-quote "cd" }
 #alt-counter::before { content: "x" / "step " counter(n) " " }
@@ -5091,6 +5094,8 @@ i::before {
 <button data-t style="counter-reset:n 2;text-transform:capitalize"><span id="counter-between-words"></span>x</button>
 <button data-t style="text-transform:capitalize"><span id="after-close"></span>x</button>
 <button data-t id="punctuation-counter" style="counter-reset:n 2;text-transform:lowercase">three</button>
+<button data-t id="image-letter" style="text-transform:lowercase">three</button>
+<button data-t id="counter-letter" style="counter-reset:n 2;text-transform:lowercase">three</button>
 <button data-t><span lang="de"><template shadowrootmode="open"><slot lang="fr"></slot></template><span><template shadowrootmode="open"><slot lang="en"></slot></template><q>hi</q></span></span></button>
 <button data-t><span><template shadowrootmode="open"><i lang="fr"><slot></slot></i></template><q>hi</q></span></button>`
             )
@@ -5137,6 +5142,8 @@ i::before {
               "Ab cdx",
               "“Ab”cdx",
               "(wordthree",
+              "wordthree",
+              "Wordthree",
               "„hi“",
               "“hi”"
             ])
