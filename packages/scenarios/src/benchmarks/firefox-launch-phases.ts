@@ -368,7 +368,11 @@ export const firefoxLaunchPhases = async (options: {
     )
   } finally {
     process.off("exit", cleanUp)
-    cleanUp()
-    await site?.close()
+    try {
+      cleanUp()
+    } finally {
+      // An open server would keep the driver running
+      await site?.close()
+    }
   }
 }
