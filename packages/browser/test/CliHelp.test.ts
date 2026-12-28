@@ -99,7 +99,8 @@ const run = Effect.fnUntraced(function*(...args: ReadonlyArray<string>) {
 const help = Effect.fnUntraced(function*(...args: ReadonlyArray<string>) {
   const result = yield* run(...args, "--help")
   assert.isFalse(result.failed, result.text)
-  return result.text
+  assert.strictEqual(result.stderr, "", result.text)
+  return result.stdout
 })
 
 describe("strider help", () => {
@@ -113,7 +114,8 @@ describe("strider help", () => {
   it("shows root help without a session selector", () => {
     const result = invoke("--help")
     assert.strictEqual(result.code, 0, result.text)
-    const text = result.text
+    assert.strictEqual(result.stderr, "", result.text)
+    const text = result.stdout
     assert.match(text, /^\s+select\b/m)
     assert.match(text, /^\s+mcp\b/m)
     assert.match(text, /^\s+agent\b/m)
@@ -128,14 +130,15 @@ describe("strider help", () => {
     Effect.gen(function*() {
       const result = yield* run("select", "-h")
       assert.isFalse(result.failed, result.text)
-      assert.include(result.text, "role=")
+      assert.strictEqual(result.stderr, "", result.text)
+      assert.include(result.stdout, "role=")
     }))
 
   for (const args of [["select", "target", "label"], ["fill", "target", "--", "--help"]]) {
     it(`forwards ${args.join(" ")} to the selected session`, () => {
       const result = invoke("-s", "help-check", ...args)
       assert.strictEqual(result.code, 20, result.text)
-      assert.include(result.text, "No session named help-check is running")
+      assert.include(result.stderr, "No session named help-check is running", result.text)
     })
   }
 
@@ -143,7 +146,7 @@ describe("strider help", () => {
     Effect.gen(function*() {
       const result = yield* run("sessions", "--", "--help")
       assert.isTrue(result.failed)
-      assert.include(result.text, "Unexpected positional argument: \"--help\"")
+      assert.include(result.stderr, "Unexpected positional argument: \"--help\"", result.text)
     }))
 
   for (const args of [["browsers"], ["sessions"], ["select"], ["page", "new"]]) {
@@ -362,8 +365,9 @@ describe("strider agent instructions", () => {
   it("rejects unknown flags locally instead of trying to contact a session", () => {
     const result = invoke("agent", "instructions", "--unknown")
     assert.notStrictEqual(result.code, 0)
-    assert.include(result.text, "--unknown")
-    assert.notInclude(result.text, "No session")
+    assert.include(result.stderr, "--unknown", result.text)
+    assert.notInclude(result.stdout, "No session", result.text)
+    assert.notInclude(result.stderr, "No session", result.text)
     assert.deepStrictEqual(result.files, [])
   })
 })
