@@ -722,8 +722,10 @@ describe("CDP input into an iframe that goes away", () => {
   })
   const click = [mouse("move", 0), mouse("down", 1), mouse("up", 0), mouse("down", 1), mouse("up", 0)]
 
+  type FrameState = "removed" | "stays" | "crashed"
+
   /** A page with an out-of-process iframe, whose session ends under its first command of the type `endsAt`. */
-  const setup = Effect.fnUntraced(function*(endsAt: string, goes: "removed" | "stays" | "crashed", pageAnswers = true) {
+  const setup = Effect.fnUntraced(function*(endsAt: string, goes: FrameState, reply: boolean | "deadline" = true) {
     const sent: Array<string> = []
     let ends: () => void = () => {}
     let flush: Effect.Effect<void> = Effect.void
@@ -736,7 +738,14 @@ describe("CDP input into an iframe that goes away", () => {
         Effect.suspend(() => {
           // What is asked of the page once a frame has ended is no input of the gesture's
           if (command.method !== "Runtime.evaluate") sent.push(record("page", command))
-          return pageAnswers
+          if (reply === "deadline") {
+            return Effect.fail(
+              new Protocol.ProtocolError({
+                reason: new Protocol.NoReply({ method: command.method, timeout: Duration.millis(350) })
+              })
+            )
+          }
+          return reply
             ? Effect.succeed({})
             : Effect.fail(new Protocol.ProtocolError({ reason: new Protocol.SessionEnded({ why: "detached" }) }))
         })
@@ -867,6 +876,14 @@ describe("CDP input into an iframe that goes away", () => {
       const { dispatch } = yield* setup("mouseReleased", "removed", false)
       const error = yield* Effect.flip(dispatch(click, true))
       assert.strictEqual(error.reason._tag, "Protocol")
+    }).pipe(Effect.scoped))
+
+  it.effect("preserves the command deadline when the page is busy after the frame detaches", () =>
+    Effect.gen(function*() {
+      const { dispatch } = yield* setup("mouseReleased", "removed", "deadline")
+      const error = yield* Effect.flip(dispatch(click, true))
+      assert.strictEqual(error.reason._tag, "Protocol")
+      if (error.reason._tag === "Protocol") assert.strictEqual(error.reason.error.reason._tag, "NoReply")
     }).pipe(Effect.scoped))
 
   it.effect("fails as before where the page is closing", () =>
