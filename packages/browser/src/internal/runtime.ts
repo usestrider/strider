@@ -1428,7 +1428,8 @@ const readPlane = Effect.fnUntraced(
 
 /**
  * Where an iframe on the way to a frame is, as `send` asks the document that holds it. An iframe that isn't simply
- * translated answers no `matrix`: its plane is then read from the browser, and the document asked again with it.
+ * translated answers no `matrix`: its plane is then read from the browser, and the document asked again with it,
+ * unless the iframe wasn't shown to hold still over rendering updates, which no plane changes.
  * Where the backend can't map through the iframe, `unmappable` says why.
  */
 export const readFrame = Effect.fnUntraced(function*<E, R>(
@@ -1442,7 +1443,8 @@ export const readFrame = Effect.fnUntraced(function*<E, R>(
   const first = yield* send(request)
   const plain = { response: first, unmappable: undefined }
   if (
-    Option.isNone(first) || first.value._tag !== "Frame" || first.value.matrix !== null || first.value.held !== true
+    Option.isNone(first) || first.value._tag !== "Frame" || first.value.matrix !== null || first.value.held !== true ||
+    first.value.unrendered === true
   ) return plain
   const read = yield* readPlane(runtime, routed, index, id)
   if (read === undefined) return plain
@@ -2104,6 +2106,8 @@ const withFrames = <A extends Answer | { readonly _tag: "Restart" } | Navigating
   at: MonotonicInstant.MonotonicInstant,
   /** The watch the round's first readings started, if it wants one. */
   watch: { readonly token: string | undefined; readonly started: () => string | undefined },
+  /** Told that the iframes were watched and waited for before the round, which then has less time left. */
+  waited: () => void,
   /** Ends the wait for the iframes before the round is sent, as a navigation does. */
   unsent: <X>(effect: Effect.Effect<X, SendFailure>) => Effect.Effect<X | Navigating | Again, SendFailure | E2, R2>,
   round: Effect.Effect<A, E, R>
@@ -2156,7 +2160,9 @@ const withFrames = <A extends Answer | { readonly _tag: "Restart" } | Navigating
         if (unmoved instanceof Again) return unmoved
         if (unmoved._tag === "Still") return { _tag: "Still", seen } as const
       }
-      return yield* watchThrough(runtime, page, request, hops, id, at)
+      const watched = yield* watchThrough(runtime, page, request, hops, id, at)
+      waited()
+      return watched
     })
     const checked = yield* unsent(before)
     if (checked instanceof Again) return checked
@@ -2275,6 +2281,7 @@ const sendRoutedImpl = (
           ? request.action.guardId
           : undefined
         let waitCap = 0
+        let waitedForFrames = false
         sending?.(routed.document)
         const pending = directTitle
           ? callInDocument(
@@ -2297,8 +2304,10 @@ const sendRoutedImpl = (
             Engine.run,
             Effect.gen(function*() {
               // Recompute after every route and install, including a stale realm's replacement.
-              const computedCap = request.op === "expect" || request.op === "act"
+              const computedCap = request.op === "expect"
                 ? Math.min(request.cap, roundCap(yield* BrowserClock.left(at)))
+                : request.op === "act"
+                ? request.cap
                 : 0
               const blockedWait = blockingIndex !== undefined && computedCap > 0
               waitCap = blockedWait ? computedCap : 0
@@ -2311,8 +2320,8 @@ const sendRoutedImpl = (
                 }
                 : diagnosingBlockedFrame
                 ? { ...request, cap: 0, diagnoseBlockedFrame: true }
-                : request.op === "act"
-                ? { ...request, cap: computedCap }
+                : request.op === "act" && waitedForFrames
+                ? { ...request, cap: Math.min(request.cap, roundCap(yield* BrowserClock.left(at))) }
                 : request
               return JSON.stringify({
                 ...retarget(
@@ -2481,6 +2490,9 @@ const sendRoutedImpl = (
           id,
           at,
           { token: watch, started: () => prepared.watch },
+          () => {
+            waitedForFrames = true
+          },
           // Before the round is sent, a navigation in the target frame must still end the wait
           (effect) =>
             applying ? effect : Effect.raceFirst(
@@ -2726,6 +2738,7 @@ export const sendCooperative = <E, R>(
         })
         let navigated = false
         let rewatched: ReadonlyArray<FrameBox> | undefined
+        let waitedForFrames = false
         const navigationResult = (): Again | Navigating =>
           waitForNavigation
             ? new Again()
@@ -2757,8 +2770,8 @@ export const sendCooperative = <E, R>(
               last,
               routed._tag === "Missing"
             ),
-            // The iframes may have been waited for since the round's cap was worked out
-            ...(request.op === "act" ? { cap: Math.min(request.cap, roundCap(budget)) } : {}),
+            // The iframes were waited for since the round's cap was worked out
+            ...(request.op === "act" && waitedForFrames ? { cap: Math.min(request.cap, roundCap(budget)) } : {}),
             ...frameShown(destination.hops)
           } as Engine.CooperativeRequest
           started = true
@@ -2979,6 +2992,9 @@ export const sendCooperative = <E, R>(
             id,
             at,
             { token: watch, started: () => prepared._tag === "Prepared" ? prepared.watch : undefined },
+            () => {
+              waitedForFrames = true
+            },
             (effect) =>
               applying ? effect : Effect.map(
                 raceNavigation(effect),

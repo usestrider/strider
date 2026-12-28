@@ -3131,7 +3131,8 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         if (Runtime.pendingNavigation(page.state.getUnsafe(), page.id, targetFrame) !== undefined) {
           return { _tag: "Navigating", frame: targetFrame } as const
         }
-        const cap = Runtime.roundCap((yield* Operation.record).left())
+        // The cap of the request answered last: each is capped by the time left when it is sent
+        let cap = 0
         const answer = yield* Effect.raceFirst(
           Effect.map(
             Runtime.readFrame(
@@ -3143,7 +3144,6 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                 steps: hop.steps,
                 scroll: missed === undefined && checks.inViewport,
                 visible: checks.visible,
-                cap,
                 point: missed === undefined && checks.receivesPointer ? at : null,
                 identity: hop.identity,
                 ...(seen === undefined ? {} : { seen: seen[index]! }),
@@ -3152,7 +3152,11 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                 ...Runtime.shownAt(routed.hops, index)
               },
               id,
-              (request) => Runtime.sendToDocument(runtime, page, hop.document, request, id)
+              (request) =>
+                Effect.flatMap(Operation.record, (record) => {
+                  cap = Runtime.roundCap(record.left())
+                  return Runtime.sendToDocument(runtime, page, hop.document, { ...request, cap }, id)
+                })
             ),
             (value) => ({ _tag: "Answer" as const, value })
           ),

@@ -187,12 +187,12 @@ const scenario = Effect.fnUntraced(function*(options: Scenario) {
   )
 
   /** Sends the request within a deadline, and answers with what the round or the iframes' check said. */
-  const send = (
-    request: Extract<Engine.Request, { readonly op: "act" }>,
-    handlers: boolean,
-    deadline: `${number} millis`
-  ) =>
-    Effect.gen(function*() {
+  const send = Effect.fnUntraced(
+    function*(
+      request: Extract<Engine.Request, { readonly op: "act" }>,
+      handlers: boolean,
+      deadline: `${number} millis`
+    ) {
       const page = yield* Browser.newPage()
       const owner = (page.locator("#go") as LocatorImpl).owner
       const fiber = yield* Effect.gen(function*() {
@@ -210,9 +210,13 @@ const scenario = Effect.fnUntraced(function*(options: Scenario) {
       }).pipe(Operation.named("Test.frameRound"), Deadline.within(deadline), Effect.forkScoped)
       yield* TestClock.adjust(deadline)
       const answer = yield* Fiber.join(fiber)
-      assert("response" in answer, answer._tag)
+      assert("response" in answer, JSON.stringify(answer))
       return answer.response
-    }).pipe(Effect.scoped, Effect.provide(layer), Effect.provideService(BrowserClock.CurrentClock, clock))
+    },
+    Effect.scoped,
+    Effect.provide(layer),
+    Effect.provideService(BrowserClock.CurrentClock, clock)
+  )
 
   return { send, caps }
 })
