@@ -1236,12 +1236,13 @@ export interface ReadonlyLocator
  *
  * Each action documents which checks it runs. An override is recorded in the action's span. `stable` waits for
  * the element's box to stay the same for 2 animation frames, or as many as `{ frames }` says, and a timeout says
- * how many. `rendered` defaults on for pointer actions and off for the rest. With it off, checks run against
- * current layout immediately, including the check just before input; retry waits and stability samples still
- * follow rendering frames. Stability starts from the current rectangle and supplies its own rendering updates;
- * enabling `rendered` adds no frame to that observation window. Actions with `rendered` disabled do not report
- * the no-frame timeout hint. A drawn frame does not guarantee hydration: wait for application readiness before filling a server-rendered input that hydration
- * could reset, or enable `rendered` for that call when a frame is sufficient.
+ * how many. Each iframe around the element must hold still that long too, and a timeout names one that didn't.
+ * `rendered` defaults on for pointer actions and off for the rest. With it off, checks run against current layout
+ * immediately, including the check just before input; retry waits and stability samples still follow rendering
+ * frames. Stability starts from the current rectangle and supplies its own rendering updates; enabling `rendered`
+ * adds no frame to that observation window. Actions with `rendered` disabled do not report the no-frame timeout hint.
+ * A drawn frame does not guarantee hydration: wait for application readiness before filling a server-rendered input
+ * that hydration could reset, or enable `rendered` for that call when a frame is sufficient.
  *
  * An action needs its element reachable; visible means a person can see it. Actions accept `opacity: 0` on
  * the element or any ancestor. For that element, `isVisible` returns false, `Expect.toBeVisible` waits,

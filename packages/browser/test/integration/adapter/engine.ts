@@ -3297,6 +3297,76 @@ export const engine = (backend: Backend) =>
             assert.strictEqual(response.reason._tag, "NoRenderingOpportunity")
           }), timeout)
 
+        // The iframe moves only as a rendering update arrives, and they come 250 ms apart, or never: no browser can be
+        // made to render one document that seldom, so the engine's frame callback is held back
+        const watched = Effect.fnUntraced(function*(updates: "seldom" | "never") {
+          const { send } = yield* open(
+            backend,
+            `<iframe style="position:absolute;left:0;top:0"></iframe>`,
+            updates === "never"
+              ? "() => { globalThis.requestAnimationFrame = () => 0 }"
+              : `() => {
+                let left = 0
+                globalThis.requestAnimationFrame = (callback) => setTimeout(() => {
+                  document.querySelector("iframe").style.left = (left += 10) + "px"
+                  callback(performance.now())
+                }, 250)
+              }`
+          )
+          const read: Extract<Engine.Request, { op: "frame" }> = {
+            op: "frame",
+            steps: [{ _tag: "Css", selector: "iframe" }],
+            scroll: false,
+            point: null
+          }
+          yield* send({ ...read, watch: { token: updates, frames: 2 } })
+          // No wait can end early where no update arrives
+          const response = yield* send({ ...read, collect: updates, cap: updates === "never" ? 200 : 1000 })
+          assert(response._tag === "Frame", JSON.stringify(response))
+          return response
+        })
+
+        it.effect("says an iframe moved when its rendering updates come seldom", () =>
+          Effect.gen(function*() {
+            const response = yield* watched("seldom")
+            assert.isDefined(response.moved)
+          }), timeout)
+
+        it.effect("says nothing of whether an iframe held still when no rendering update arrives", () =>
+          Effect.gen(function*() {
+            const response = yield* watched("never")
+            assert.strictEqual(response.unrendered, true)
+            assert.isUndefined(response.moved)
+          }), timeout)
+
+        it.effect("an expired iframe watch releases its pending frame callback", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(
+              backend,
+              "<iframe></iframe>",
+              `() => {
+                globalThis.pending = new Map()
+                globalThis.requestAnimationFrame = callback => { pending.set(1, callback); return 1 }
+                globalThis.cancelAnimationFrame = id => pending.delete(id)
+                const timer = globalThis.setTimeout.bind(globalThis)
+                globalThis.setTimeout = (callback, delay) => timer(callback, delay === 10000 ? 0 : delay)
+              }`
+            )
+            const read: Extract<Engine.Request, { op: "frame" }> = {
+              op: "frame",
+              steps: [{ _tag: "Css", selector: "iframe" }],
+              scroll: false,
+              point: null
+            }
+            yield* send({ ...read, watch: { token: "expired", frames: 2 } })
+            yield* call("() => new Promise(resolve => setTimeout(resolve, 20))", [])
+            const response = yield* send({ ...read, collect: "expired", cap: 10 })
+            assert(response._tag === "Frame" && response.moved !== undefined)
+            const pending = yield* call("() => pending.size", [])
+            assert(pending._tag === "Value" && pending.value.type === "number")
+            assert.strictEqual(pending.value.value, 0)
+          }), timeout)
+
         const measure = (stable: number): Extract<Engine.Request, { op: "act" }> => ({
           op: "act",
           steps: [{ _tag: "Css", selector: "#go" }],
