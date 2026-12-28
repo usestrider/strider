@@ -36,6 +36,7 @@ const traceMode = values.workload === "scenarios" && values.only === "many-pages
 if (manyPagesMode || traceMode) values.only = "many-pages"
 const firefoxPhaseMode = values.workload === "bench" && values.only === "firefox-launch-phases"
 const comparisonEngine = values.workload === "scenarios" ? comparisonBrowser(values.only) : undefined
+const iframeMode = values.workload === "bench" && values.only === "iframe-diagnostic"
 const launchMode = values.workload === "bench" && values.only === "launch-diagnostic"
 const phaseMode = values.workload === "bench" && values.only === "phase-diagnostic"
 const roleMode = values.workload === "bench" && values.only === "role-engine-diagnostic"
@@ -89,7 +90,15 @@ save()
 try {
   fs.mkdirSync(path.join(output, "driver/benchmarks"), { recursive: true })
   for (
-    const file of ["compare-bin.ts", "paired.ts", "lifecycle.ts", "many-pages-phases.ts", "playwright-comparison.ts"]
+    const file of [
+      "compare-bin.ts",
+      "paired.ts",
+      "lifecycle.ts",
+      "many-pages-phases.ts",
+      "playwright-comparison.ts",
+      "iframe-diagnostic.ts",
+      "../iframe-worker.ts"
+    ]
   ) {
     fs.copyFileSync(path.join(import.meta.dirname, file), path.join(output, "driver/benchmarks", file))
   }
@@ -149,6 +158,9 @@ try {
   if (values.workload === "bench" && values.only === "navigation-diagnostic") {
     const { navigationDiagnostic } = await import("./navigation-diagnostic.ts")
     navigationDiagnostic({ roots, output, runs })
+  } else if (iframeMode) {
+    const { iframeDiagnostic } = await import("./iframe-diagnostic.ts")
+    await iframeDiagnostic({ roots, output, runs })
   } else if (firefoxPhaseMode) {
     const { firefoxLaunchPhases } = await import("./firefox-launch-phases.ts")
     await firefoxLaunchPhases({ roots, output, runs })
@@ -334,6 +346,8 @@ try {
     path.join(output, "summary.md"),
     values.only === "navigation-diagnostic" && fs.existsSync(path.join(output, "navigation-summary.md"))
       ? fs.readFileSync(path.join(output, "navigation-summary.md"), "utf8")
+      : iframeMode && fs.existsSync(path.join(output, "iframe-summary.md"))
+      ? fs.readFileSync(path.join(output, "iframe-summary.md"), "utf8")
       : firefoxPhaseMode && report.status === "complete"
       ? fs.readFileSync(path.join(output, "phases-summary.md"), "utf8")
       : comparisonEngine !== undefined && fs.existsSync(path.join(output, "comparison-summary.md"))
