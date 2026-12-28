@@ -5214,7 +5214,7 @@ export function engine(
       if (source !== "native" && source !== "content") {
         if (isHTML(element, "table")) {
           const caption = elementsOf(dom.children(element)).find((child) => dom.localName(child) === "caption")
-          if (caption !== undefined) {
+          if (caption !== undefined && readable(caption, includeHidden)) {
             return nameOfElement(caption, reference(referenceContext(caption, includeHidden), caption))
           }
         } else if (dom.localName(element) === "summary") {
