@@ -5304,6 +5304,11 @@ i::before {
                 `<svg><use href="#currency"/></svg>`,
                 "USD Price"
               ],
+              [
+                label(`<svg><symbol id="unit" role="graphics-symbol img"><text y="10">USD</text></symbol></svg> Price`) +
+                `<svg><use href="#unit"/></svg>`,
+                "USD Price"
+              ],
               // Content that counts though its role gives no name
               [label(`<address>word</address> rest`), "word rest"],
               [`<table><tr><td data-t><address>word</address> rest</td></tr></table>`, "word rest"],
