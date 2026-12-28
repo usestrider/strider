@@ -208,11 +208,11 @@ it("ends at its own time limit, with its browser, when the browser runs inside t
   expectFailedRun(output, "Comparison exceeded 90 minutes")
 }, 60_000)
 
-const runFirefoxPhases = (failure: "log" | "deadline") => {
+const runFirefoxPhases = (failure: "log" | "deadline" | "cleanup") => {
   const stubs = directory("phases-stubs-")
   const output = directory("phases-out-")
   // Opening the second log fails after the base worker and the local site have started.
-  if (failure === "log") fs.mkdirSync(path.join(output, "head.log"))
+  if (failure !== "deadline") fs.mkdirSync(path.join(output, "head.log"))
   const pids = path.join(stubs, "pids")
   const preload = path.join(stubs, "phases.mjs")
   const version = JSON.parse(
@@ -225,6 +225,7 @@ const runFirefoxPhases = (failure: "log" | "deadline") => {
     (failure === "deadline" ? expireOnceRecorded(90 * 60_000, pids) : "") + `
 import childProcess from "node:child_process"
 import * as fs from "node:fs"
+import nodeFs from "node:fs"
 import { syncBuiltinESMExports } from "node:module"
 if (process.send) {
   process.on("message", () => {
@@ -236,6 +237,14 @@ if (process.send) {
   await new Promise(() => {})
 }
 childProcess.execFileSync = (_, args) => args[0] === "build" ? "/unused" : "Chromium ${version}"
+if (${failure === "cleanup"}) {
+  // As removing a directory does when something still writes into it
+  const remove = nodeFs.rmSync
+  nodeFs.rmSync = (target, options) => {
+    if (String(target).includes("strider-launch-cache-")) throw new Error("ENOTEMPTY: the cache is still being written")
+    return remove(target, options)
+  }
+}
 syncBuiltinESMExports()
 `
   )
@@ -293,4 +302,11 @@ it("ends the active Firefox phases worker and removes its cache at the compariso
     workers: active.filter(alive),
     caches: fs.readdirSync(stubs).filter((name) => name.startsWith("strider-launch-cache-"))
   })).toEqual({ workers: [], caches: [] })
+}, 30_000)
+
+it("ends the Firefox phases run with the cleanup's error if a cache cannot be removed", () => {
+  const { output, result } = runFirefoxPhases("cleanup")
+  expect(result.error, "the driver ended by itself").toBeUndefined()
+  expect(result.status).toBe(1)
+  expectFailedRun(output, "ENOTEMPTY: the cache is still being written")
 }, 30_000)
