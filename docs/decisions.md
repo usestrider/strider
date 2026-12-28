@@ -3371,6 +3371,16 @@ still in flight on exit, failure, or interruption holds `page.input` closed via 
 false`) until it settles or its document ends (except while only a child-frame navigation holds that child's removal,
 re-acquiring the hold if the child document survives), while letting the interrupted caller return promptly.
 
+The calls that put the stray guards on, and that take every guard off, go to all their documents at once, except on
+Firefox. It answers calls sent together back to back, and holds an answer written straight after another until the first
+is acknowledged, about 40 ms on Linux, so a click on a page with iframes waited that long for nothing. There each call
+is sent once the one before it is answered, or that document's frame has or starts a navigation, the target's removal
+first; a request sent in between carries the acknowledgment. One sequence takes turns for 40 ms at most and then sends
+what is left together, so a document that never answers holds up the others no longer, nor do many iframes, and every
+removal is registered before the first is sent, so an interruption still takes every guard off. Rejected: taking turns
+on every backend, which costs Chromium and WebKit a round trip for each document; and not waiting for the other
+documents' answers, which changes what the guards decide.
+
 The documents the target shows are not other documents. Where the point a gesture starts at is over an `iframe`,
 `frame`, `object`, or `embed` that is the target or inside it, the browser delivers the press to the document that
 element holds, so no guard is armed there or in the frames nested in it. They hold a witness instead, which stops

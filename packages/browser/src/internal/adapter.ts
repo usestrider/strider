@@ -1452,6 +1452,13 @@ export interface AdapterConnection {
    */
   readonly guardVerdicts?: string | undefined
   /**
+   * Whether calls that L1 makes of several documents at once, a pointer guard's arming and removal, are better sent one
+   * after the answer to the last. Firefox's WebSocket server holds an answer written straight after another until the
+   * first is acknowledged, about 40 ms on Linux, and a request sent in between carries the acknowledgment. Absent where
+   * answers that come together cost nothing.
+   */
+  readonly answersInTurn?: boolean | undefined
+  /**
    * Sends input to a page, in its viewport's coordinates. Input aimed inside a frame names it, with the viewport
    * origin, in the page's coordinates, of it and each frame it is inside: a backend that can't deliver page
    * coordinates into a frame sends the frame's own (BiDi). `lands` names the frames the gesture's points land in,

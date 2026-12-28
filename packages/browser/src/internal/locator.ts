@@ -355,6 +355,45 @@ const readPath = (element: Element, path: ReadonlyArray<string>): unknown => {
   return value
 }
 
+/** Makes the next of an action's calls to a page's documents, one to the document of `frame`. */
+type InTurn = <A, E, R>(frame: Target.NavigableId, call: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>
+
+/** How long the calls of one sequence take turns for, before what is left of them goes together. */
+const turnsMillis = 40
+
+/**
+ * How an action's calls to several of a page's documents are sent, one sequence's in the order they are passed. Where
+ * the backend's answers are better asked for in turn (`Adapter.answersInTurn`), each call starts once the one before
+ * it has answered, or that one's frame has or starts a navigation, for {@link turnsMillis} in all, so a document that
+ * never answers holds up the others no longer; elsewhere they start together.
+ */
+const takingTurns = (runtime: Runtime.Runtime, page: Model.PageEntry): Effect.Effect<InTurn> =>
+  runtime.model.adapter.answersInTurn !== true
+    ? Effect.succeed((_frame, call) => call)
+    : Effect.map(BrowserClock.after(turnsMillis), (together) => {
+      let previous: Effect.Effect<unknown> | undefined
+      return <A, E, R>(frame: Target.NavigableId, call: Effect.Effect<A, E, R>) => {
+        const turn = previous === undefined
+          ? Effect.void
+          : Effect.raceFirst(previous, Effect.flatMap(BrowserClock.left(together), BrowserClock.sleep))
+        const sent = Deferred.makeUnsafe<void>()
+        const answered = Deferred.makeUnsafe<void>()
+        previous = Deferred.await(sent).pipe(
+          Effect.andThen(
+            Effect.raceFirst(Deferred.await(answered), Runtime.navigationPending(page, frame))
+          )
+        )
+        return turn.pipe(
+          Effect.andThen(Effect.suspend(() => {
+            Deferred.doneUnsafe(sent, Effect.void)
+            return call
+          })),
+          // An interrupted call was never answered, and the ones waiting behind it are interrupted with it
+          Effect.onExit((exit) => Exit.hasInterrupts(exit) ? Effect.void : Deferred.succeed(answered, undefined))
+        )
+      }
+    })
+
 export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
   readonly [LocatorTypeId] = LocatorTypeId as typeof LocatorTypeId
   readonly owner: Owner
@@ -2914,8 +2953,11 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
    * Removes the guard `guard` armed in the target document and any lightweight stray-document guards armed in other
    * documents of the page, once the gesture is sent: returns the element that stopped the gesture, if one did, or
    * `None`. Target disarm (with Chromium's `GuardDecided` binding authoritative once resolved) and stray disarms run
-   * in parallel; every non-navigating stray document's disarm settles before releasing `page.input` (and any still in
-   * flight on interruption are held via `page.inputGuard`), while navigating ones finish detached in `model.scope`.
+   * in parallel. Where the backend's answers are better asked for in turn ({@link takingTurns}), the removals are sent
+   * one after another instead, the target's first, all of them registered at once: Firefox answers two removals sent
+   * together back to back, and the second answer waits about 40 ms. Every non-navigating stray document's disarm
+   * settles before releasing `page.input` (and any still in flight on interruption are held via `page.inputGuard`),
+   * while navigating ones finish detached in `model.scope`.
    * Verdict precedence: if a witness saw a press, return `None`, whatever any guard stopped; else if the target guard
    * blocked, retry; else if the target guard decided (accepted the first trusted event, e.g. click 1 of `dblclick` or
    * a `tap` whose handler removed its iframe), return `None`; else retry if any stray document reported a block
@@ -2937,7 +2979,8 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       readonly others: ReadonlyArray<{ readonly frame: Target.NavigableId; readonly document: Target.DocumentId }>
     },
     startStrayDisarm: (
-      other: { readonly frame: Target.NavigableId; readonly document: Target.DocumentId }
+      other: { readonly frame: Target.NavigableId; readonly document: Target.DocumentId },
+      inTurn: InTurn
     ) => Effect.Effect<Fiber.Fiber<Option.Option<Runtime.StrayVerdict>>>,
     onTargetDisarmed?: () => void
   ): Effect.Effect<Option.Option<string>> {
@@ -2949,13 +2992,14 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           if (decided === undefined && others.length === 0) {
             return { _tag: "Direct" as const, targetDoc }
           }
-          const targetRemoval = yield* this.disarm(targetDoc, guard, id).pipe(
+          const inTurn = yield* takingTurns(this.owner.runtime, this.owner.page)
+          const targetRemoval = yield* inTurn(sourceFrame, this.disarm(targetDoc, guard, id)).pipe(
             Operation.detached,
             Effect.forkIn(this.owner.runtime.model.scope, { startImmediately: true })
           )
           const strayRemovals = yield* Effect.forEach(
             others,
-            (other) => Effect.map(startStrayDisarm(other), (removal) => ({ other, removal }))
+            (other) => Effect.map(startStrayDisarm(other, inTurn), (removal) => ({ other, removal }))
           )
           return { _tag: "Concurrent" as const, targetRemoval, strayRemovals }
         })
@@ -3697,8 +3741,13 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
               readonly other: { readonly frame: Target.NavigableId; readonly document: Target.DocumentId }
               readonly removal: Fiber.Fiber<Option.Option<Runtime.StrayVerdict>>
             }> = []
-            const disarmDetached = (document: Target.DocumentId) =>
-              Runtime.releaseInDocument(owner.runtime, document, { op: "disarm", guard: guardId }, id).pipe(
+            // The frame of the target's document while `armedDoc` holds it
+            let armedDocFrame: Target.NavigableId = owner.page.id
+            const disarmDetached = (document: Target.DocumentId, frame: Target.NavigableId, inTurn: InTurn) =>
+              inTurn(
+                frame,
+                Runtime.releaseInDocument(owner.runtime, document, { op: "disarm", guard: guardId }, id)
+              ).pipe(
                 Operation.detached,
                 Effect.ignore,
                 Effect.forkIn(owner.runtime.model.scope, { startImmediately: true })
@@ -3736,9 +3785,13 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
               )
             })
             const disarmStrayDetached = (
-              other: { readonly frame: Target.NavigableId; readonly document: Target.DocumentId }
+              other: { readonly frame: Target.NavigableId; readonly document: Target.DocumentId },
+              inTurn: InTurn
             ) =>
-              Runtime.disarmStrayPointerGuard(owner.runtime, other.document, guardScope, guardSeq, id).pipe(
+              inTurn(
+                other.frame,
+                Runtime.disarmStrayPointerGuard(owner.runtime, other.document, guardScope, guardSeq, id)
+              ).pipe(
                 Operation.detached,
                 Effect.catch(() => Effect.succeedNone),
                 Effect.forkIn(owner.runtime.model.scope, { startImmediately: true }),
@@ -3757,10 +3810,13 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                     const doc = armedDoc
                     armedDoc = undefined
                     const others = armedOthers.splice(0)
-                    const docRemoval = doc === undefined ? undefined : yield* disarmDetached(doc)
+                    const inTurn = yield* takingTurns(owner.runtime, owner.page)
+                    const docRemoval = doc === undefined
+                      ? undefined
+                      : yield* disarmDetached(doc, armedDocFrame, inTurn)
                     const otherRemovals = yield* Effect.forEach(
                       others,
-                      (other) => Effect.map(disarmStrayDetached(other), (removal) => ({ other, removal }))
+                      (other) => Effect.map(disarmStrayDetached(other, inTurn), (removal) => ({ other, removal }))
                     )
                     return { docRemoval, otherRemovals }
                   })
@@ -3858,36 +3914,40 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                       return within
                     })
                   )
+                const inTurn = yield* takingTurns(owner.runtime, owner.page)
                 const armEach = (within: ReadonlySet<Target.NavigableId>) =>
                   Effect.forEach(
                     others,
                     (other) =>
-                      Effect.suspend(() => {
-                        const required = requiredSet.has(other.frame)
-                        if (
-                          !required &&
-                          Runtime.pendingNavigation(owner.page.state.getUnsafe(), owner.page.id, other.frame) !==
-                            undefined
-                        ) {
-                          return Effect.void
-                        }
-                        armedOthers.push(other)
-                        const arm = Runtime.armStrayPointerGuard(
-                          owner.runtime,
-                          other.document,
-                          guardScope,
-                          guardSeq,
-                          id,
-                          // A frame the gesture is meant for gets a witness in place of a guard
-                          within.has(other.frame)
-                        )
-                        return required
-                          ? arm
-                          : Effect.raceFirst(
-                            arm,
-                            Runtime.navigationPending(owner.page, other.frame).pipe(Effect.asVoid)
+                      inTurn(
+                        other.frame,
+                        Effect.suspend(() => {
+                          const required = requiredSet.has(other.frame)
+                          if (
+                            !required &&
+                            Runtime.pendingNavigation(owner.page.state.getUnsafe(), owner.page.id, other.frame) !==
+                              undefined
+                          ) {
+                            return Effect.void
+                          }
+                          armedOthers.push(other)
+                          const arm = Runtime.armStrayPointerGuard(
+                            owner.runtime,
+                            other.document,
+                            guardScope,
+                            guardSeq,
+                            id,
+                            // A frame the gesture is meant for gets a witness in place of a guard
+                            within.has(other.frame)
                           )
-                      }),
+                          return required
+                            ? arm
+                            : Effect.raceFirst(
+                              arm,
+                              Runtime.navigationPending(owner.page, other.frame).pipe(Effect.asVoid)
+                            )
+                        })
+                      ),
                     { concurrency: "unbounded", discard: true }
                   )
                 const batch = meant.pipe(Effect.flatMap(armEach), Effect.as("armed" as const))
@@ -3940,6 +4000,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                       result.response._tag === "Ready"
                     ) {
                       armedDoc = result.routed.document
+                      armedDocFrame = sourceFrameOf(result.routed)
                     }
                   })
                 )
@@ -4090,8 +4151,9 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                 armedDoc = undefined
                 const others = armedOthers.splice(0)
                 yield* unwatchDetached
-                if (doc !== undefined) yield* disarmDetached(doc)
-                for (const other of others) yield* disarmStrayDetached(other)
+                const inTurn = yield* takingTurns(owner.runtime, owner.page)
+                if (doc !== undefined) yield* disarmDetached(doc, armedDocFrame, inTurn)
+                for (const other of others) yield* disarmStrayDetached(other, inTurn)
                 const pending = inFlightStrayRemovals.splice(0)
                 for (const { other, removal } of pending) {
                   yield* this.trackInputGuardCleanup(operation, other, removal, false)
