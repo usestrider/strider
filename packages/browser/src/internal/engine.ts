@@ -3480,10 +3480,17 @@ export function engine(
   ])
 
   /**
+   * Whether a box of this `display` value is an inline box, as Chromium lays it out: `inline`, and also `ruby`,
+   * `ruby-base`, and `inline list-item`.
+   */
+  const laysOutInline = (display: string): boolean =>
+    display === "inline" || display === "ruby" || display === "ruby-base" || display === "inline list-item"
+
+  /**
    * How a walk back through rendered text treats an element's box, as Chromium's walk over its layout tree does:
    * - `none`: no box, nothing to read (`display: none`);
    * - `contents`: no box of its own, so its children's boxes stand in its place (`display: contents`);
-   * - `inline`: an inline box text flows through, read through to what is before it;
+   * - `inline`: an inline box text flows through, read through to what is before it (`laysOutInline`);
    * - `outOfFlow`: an absolutely or fixed positioned box, read through as an inline is, though its content isn't
    *   part of the line around it;
    * - `atomic`: a replaced element, such as an image, a control, or a line break, which reads as a space;
@@ -3505,7 +3512,7 @@ export function engine(
     }
     if (INLINE_REPLACED.has(name)) return "atomic"
     if (style.cssFloat !== "none" && style.cssFloat !== "") return "inlineLevel"
-    if (display === "inline") return "inline"
+    if (laysOutInline(display)) return "inline"
     return display.startsWith("inline") || display.startsWith("ruby") ? "inlineLevel" : "block"
   }
 
@@ -3542,10 +3549,11 @@ export function engine(
   /**
    * How a walk back through rendered text treats a pseudo-element's box, by its own computed style, as `BoxKind`
    * treats an element's: `none` when it generates no box (no `content`, or `display: none`), `outOfFlow` when
-   * absolutely or fixed positioned, `float` when floated, `inline` for an inline box (or `display: contents`,
-   * which makes no box for `position` or `float` to apply to), `inlineLevel` for another inline-level box, such as
-   * an `inline-block`, and `block` for a block-level one, which ends a walk back only where its host's box isn't
-   * an inline one. The host's name plays no part, so a button's `::before` is not a replaced element.
+   * absolutely or fixed positioned, `float` when floated, `inline` for an inline box (`laysOutInline`, or
+   * `display: contents`, which makes no box for `position` or `float` to apply to), `inlineLevel` for another
+   * inline-level box, such as an `inline-block`, and `block` for a block-level one, which ends a walk back only where
+   * its host's box isn't an inline one. The host's name plays no part, so a button's `::before` is not a replaced
+   * element.
    */
   type GeneratedKind = "none" | "outOfFlow" | "float" | "inline" | "inlineLevel" | "block"
   const generatedKind = (style: CSSStyleDeclaration): GeneratedKind => {
@@ -3554,7 +3562,7 @@ export function engine(
     if (display === "contents") return "inline"
     if (style.position === "absolute" || style.position === "fixed") return "outOfFlow"
     if (style.cssFloat !== "none" && style.cssFloat !== "") return "float"
-    if (display === "inline") return "inline"
+    if (laysOutInline(display)) return "inline"
     return display.startsWith("inline") || display.startsWith("ruby") ? "inlineLevel" : "block"
   }
 
