@@ -156,7 +156,7 @@ it.each([
   expectFailedRun(output, error)
 }, 60_000)
 
-it("ends at its own time limit, with its browser, when the browser runs inside the driver", () => {
+it("ends at its own time limit, with its browser, when the browser runs inside the driver", async () => {
   const stubs = directory("paired-stubs-")
   const output = directory("paired-out-")
   const pids = path.join(stubs, "pids")
@@ -188,7 +188,8 @@ it("ends at its own time limit, with its browser, when the browser runs inside t
   expect(browsers, result.stderr).toHaveLength(1)
   expect(result.error, "the driver ended by itself").toBeUndefined()
   expect(result.status).toBe(1)
-  expect(browsers.filter(alive)).toEqual([])
+  // The driver kills it and exits at once, so it can still be waiting to be reaped
+  await expect.poll(() => browsers.filter(alive)).toEqual([])
   expectFailedRun(output, "Comparison exceeded 90 minutes")
 }, 60_000)
 
