@@ -6596,6 +6596,11 @@ src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">`
               [button(svg("", `<title></title>${text}`)), "word"],
               [button(`one${svg("", `<title> </title>${text}`)}two`), "one two"],
               [button(svg(`title="attr"`)), "word"],
+              [button(svg(`title="attr"`, "<text></text>")), "attr"],
+              [button(svg(`title="attr"`, `<text aria-hidden="true">word</text>`)), "attr"],
+              [button(svg(`role="graphics-symbol button"`)), ""],
+              [button(`<span role="image link">word</span>`), ""],
+              [`<div data-t role="button">one<h3 role="graphics-document">word</h3>two</div>`, "one two"],
               [button(svg("", "<text>one</text><text>two</text>")), "one two"],
               [button(svg("", "<text><tspan>one</tspan><tspan>two</tspan></text>")), "onetwo"],
               [
