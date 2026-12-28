@@ -41,6 +41,7 @@ import type * as FileInput from "../FileInput.ts"
 import type * as JSHandle from "../JSHandle.ts"
 import type * as Keyboard from "../Keyboard.ts"
 import * as Locator from "../Locator.ts"
+import type * as MonotonicInstant from "../MonotonicInstant.ts"
 import type * as Mouse from "../Mouse.ts"
 import * as Protocol from "../protocol/Protocol.ts"
 import * as Reason from "../Reason.ts"
@@ -361,11 +362,16 @@ type InTurn = <A, E, R>(frame: Target.NavigableId, call: Effect.Effect<A, E, R>)
 /** How long the calls of one sequence take turns for, before what is left of them goes together. */
 const turnsMillis = 40
 
+/** Completes once an undecided dialog is open on the page. */
+const dialogOpens = (page: Model.PageEntry): Effect.Effect<void> => Effect.ignore(Runtime.promptBlocked(page))
+
 /**
  * How an action's calls to several of a page's documents are sent, one sequence's in the order they are passed. Where
  * the backend's answers are better asked for in turn (`Adapter.answersInTurn`), each call starts once the one before
  * it has answered, or that one's frame has or starts a navigation, for {@link turnsMillis} in all, so a document that
- * never answers holds up the others no longer; elsewhere they start together.
+ * never answers holds up the others no longer; elsewhere they start together. A call whose own frame, or a frame above
+ * it, has or starts a navigation doesn't wait for its turn, since its document may answer only until that navigation
+ * commits; nor does any once an undecided dialog opens. Those behind it still wait for the ones ahead of it.
  */
 const takingTurns = (runtime: Runtime.Runtime, page: Model.PageEntry): Effect.Effect<InTurn> =>
   runtime.model.adapter.answersInTurn !== true
@@ -373,16 +379,27 @@ const takingTurns = (runtime: Runtime.Runtime, page: Model.PageEntry): Effect.Ef
     : Effect.map(BrowserClock.after(turnsMillis), (together) => {
       let previous: Effect.Effect<unknown> | undefined
       return <A, E, R>(frame: Target.NavigableId, call: Effect.Effect<A, E, R>) => {
-        const turn = previous === undefined
-          ? Effect.void
-          : Effect.raceFirst(previous, Effect.flatMap(BrowserClock.left(together), BrowserClock.sleep))
+        const before = previous
+        const turn = before === undefined ?
+          Effect.void :
+          Effect.suspend(() =>
+            Runtime.pendingNavigation(page.state.getUnsafe(), page.id, frame) !== undefined
+              ? Effect.void
+              : Effect.raceAllFirst([
+                before,
+                Effect.flatMap(BrowserClock.left(together), BrowserClock.sleep),
+                Runtime.navigationPending(page, frame),
+                dialogOpens(page)
+              ])
+          )
         const sent = Deferred.makeUnsafe<void>()
         const answered = Deferred.makeUnsafe<void>()
-        previous = Deferred.await(sent).pipe(
+        const own = Deferred.await(sent).pipe(
           Effect.andThen(
             Effect.raceFirst(Deferred.await(answered), Runtime.navigationPending(page, frame))
           )
         )
+        previous = before === undefined ? own : Effect.andThen(before, own)
         return turn.pipe(
           Effect.andThen(Effect.suspend(() => {
             Deferred.doneUnsafe(sent, Effect.void)
@@ -2992,16 +3009,48 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           if (decided === undefined && others.length === 0) {
             return { _tag: "Direct" as const, targetDoc }
           }
+          const state = this.owner.page.state.getUnsafe()
+          // Where the removals take turns, one may not have been sent when a navigation or a dialog begins, so those
+          // cut the wait for its answer short only 40 ms after it was. One under way as the removals start does at once.
+          const graced = this.owner.runtime.model.adapter.answersInTurn === true &&
+            !(state.status._tag === "Open" && Option.isSome(state.status.undecided))
+          const underWay = (frame: Target.NavigableId) =>
+            Runtime.pendingNavigation(state, this.owner.page.id, frame) !== undefined
           const inTurn = yield* takingTurns(this.owner.runtime, this.owner.page)
-          const targetRemoval = yield* inTurn(sourceFrame, this.disarm(targetDoc, guard, id)).pipe(
+          /** `inTurn`, saying until when an answer to the call is waited for once it is sent. */
+          const timed = (until: Deferred.Deferred<MonotonicInstant.MonotonicInstant>): InTurn => (frame, call) =>
+            inTurn(
+              frame,
+              graced
+                ? BrowserClock.after(turnsMillis).pipe(
+                  Effect.flatMap((at) => Deferred.succeed(until, at)),
+                  Effect.andThen(call)
+                )
+                : call
+            )
+          const targetUntil = Deferred.makeUnsafe<MonotonicInstant.MonotonicInstant>()
+          const targetRemoval = yield* timed(targetUntil)(sourceFrame, this.disarm(targetDoc, guard, id)).pipe(
             Operation.detached,
             Effect.forkIn(this.owner.runtime.model.scope, { startImmediately: true })
           )
           const strayRemovals = yield* Effect.forEach(
             others,
-            (other) => Effect.map(startStrayDisarm(other, inTurn), (removal) => ({ other, removal }))
+            (other) => {
+              const until = Deferred.makeUnsafe<MonotonicInstant.MonotonicInstant>()
+              return Effect.map(
+                startStrayDisarm(other, timed(until)),
+                (removal) => ({ other, removal, until, underWay: underWay(other.frame) })
+              )
+            }
           )
-          return { _tag: "Concurrent" as const, targetRemoval, strayRemovals }
+          return {
+            _tag: "Concurrent" as const,
+            targetRemoval,
+            targetUntil,
+            sourceUnderWay: underWay(sourceFrame),
+            strayRemovals,
+            graced
+          }
         })
       )
       if (started._tag === "Direct") {
@@ -3034,28 +3083,42 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         const target = yield* awaitTarget
         return Option.fromNullishOr(target.blocked)
       }
+      const { graced } = started
+      /** Completes when the wait for a removal's answer is over, once `cut` has: see `graced`. */
+      const cutShort = (cut: Effect.Effect<unknown>, until: Deferred.Deferred<MonotonicInstant.MonotonicInstant>) =>
+        graced
+          ? cut.pipe(
+            Effect.andThen(Deferred.await(until)),
+            Effect.flatMap(BrowserClock.left),
+            Effect.flatMap(BrowserClock.sleep)
+          )
+          : Effect.asVoid(cut)
+      /** Whether a navigation holding `frame` leaves its removal unwaited for altogether. */
+      const unwaited = (frame: Target.NavigableId, underWay: boolean) =>
+        graced
+          ? underWay
+          : Runtime.pendingNavigation(this.owner.page.state.getUnsafe(), this.owner.page.id, frame) !== undefined
       // Run target disarm wait and all stray disarms in parallel; await every non-navigating stray disarm
       // (racing navigationPending and promptBlocked) before releasing page.input.
       const targetFiber = yield* Effect.forkChild(awaitTarget, { startImmediately: true })
-      const strayResults = yield* Effect.raceFirst(
-        Effect.forEach(
-          started.strayRemovals,
-          ({ other, removal }) => {
-            if (
-              Runtime.pendingNavigation(this.owner.page.state.getUnsafe(), this.owner.page.id, other.frame) !==
-                undefined
-            ) {
-              return Effect.succeedNone
-            }
-            return Effect.raceFirst(
-              Fiber.join(removal),
-              Runtime.navigationPending(this.owner.page, other.frame).pipe(
-                Effect.as(Option.none<Runtime.StrayVerdict>())
-              )
-            )
-          },
-          { concurrency: "unbounded" }
-        ),
+      const strayAnswers = Effect.forEach(
+        started.strayRemovals,
+        ({ other, removal, underWay, until }) => {
+          if (unwaited(other.frame, underWay)) return Effect.succeedNone
+          const navigating = Runtime.navigationPending(this.owner.page, other.frame)
+          return Effect.raceFirst(
+            Fiber.join(removal),
+            cutShort(
+              graced ? Effect.raceFirst(navigating, dialogOpens(this.owner.page)) : navigating,
+              until
+            ).pipe(Effect.as(Option.none<Runtime.StrayVerdict>()))
+          )
+        },
+        { concurrency: "unbounded" }
+      )
+      // Where the wait is `graced`, each removal's own watches for a dialog
+      const strayResults = yield* graced ? strayAnswers : Effect.raceFirst(
+        strayAnswers,
         Runtime.promptBlocked(this.owner.page).pipe(
           Effect.catch(() => Effect.succeed([] as ReadonlyArray<Option.Option<Runtime.StrayVerdict>>))
         )
@@ -3094,12 +3157,13 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           target = polled.value.blocked !== null || polled.value.decided
             ? polled.value
             : (yield* settledDecided()) ?? polled.value
-        } else if (
-          Runtime.pendingNavigation(this.owner.page.state.getUnsafe(), this.owner.page.id, sourceFrame) === undefined
-        ) {
+        } else if (!unwaited(sourceFrame, started.sourceUnderWay)) {
           const settled = yield* Effect.raceFirst(
             Effect.map(Fiber.join(targetFiber), (verdict) => ({ _tag: "Target" as const, verdict })),
-            Effect.as(Runtime.navigationPending(this.owner.page, sourceFrame), { _tag: "Navigating" as const })
+            Effect.as(
+              cutShort(Runtime.navigationPending(this.owner.page, sourceFrame), started.targetUntil),
+              { _tag: "Navigating" as const }
+            )
           )
           if (settled._tag === "Target") {
             target = settled.verdict.blocked !== null || settled.verdict.decided

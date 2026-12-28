@@ -3376,8 +3376,16 @@ Firefox. It answers calls sent together back to back, and holds an answer writte
 is acknowledged, about 40 ms on Linux, so a click on a page with iframes waited that long for nothing. There each call
 is sent once the one before it is answered, or that document's frame has or starts a navigation, the target's removal
 first; a request sent in between carries the acknowledgment. One sequence takes turns for 40 ms at most and then sends
-what is left together, so a document that never answers holds up the others no longer, nor do many iframes, and every
-removal is registered before the first is sent, so an interruption still takes every guard off. Rejected: taking turns
+what is left together, so a document that never answers holds up the others no longer, nor do many iframes; arming and
+each removal are sequences of their own. The removals are all registered together, where no interruption can come
+between them, so an interruption still takes every guard off.
+
+A document that is navigating may answer only until the navigation commits, so a call whose frame, or a frame above it,
+has or starts a navigation doesn't wait for its turn, and an undecided dialog that opens sends every call still waiting.
+The wait for a removal's answer after the input follows from that: a navigation or a dialog that begins once the
+removals have started can find one not yet sent, or only just sent, so it ends the wait 40 ms after the removal was sent
+rather than at once, and a press another document stopped, or one a frame saw land, is still heard of. One already under
+way when the removals start ends it at once, as elsewhere. Rejected: taking turns
 on every backend, which costs Chromium and WebKit a round trip for each document; and not waiting for the other
 documents' answers, which changes what the guards decide.
 
