@@ -102,11 +102,13 @@ it("ends with a failed worker's error, leaving no worker behind, when the other 
       timeout: 30_000
     }
   )
-  workers.push(...fs.readFileSync(pids, "utf8").trim().split("\n").map(Number))
+  // Only positive integers: signaling PID 0, which an empty line parses as, reaches this whole process group
+  const started = fs.existsSync(pids) ? fs.readFileSync(pids, "utf8").split("\n").map(Number) : []
+  workers.push(...started.filter((pid) => Number.isSafeInteger(pid) && pid > 0))
 
+  expect(workers, result.stderr).toHaveLength(2)
   expect(result.error, "the driver ended by itself").toBeUndefined()
   expect(result.status).toBe(1)
-  expect(workers).toHaveLength(2)
   expect(workers.filter(alive)).toEqual([])
   expect(result.stderr).toContain("base worker failed (1); see worker.log")
   const report = JSON.parse(fs.readFileSync(path.join(output, "comparison.json"), "utf8"))
