@@ -204,6 +204,11 @@ export type Action =
      * that tells the action it belongs to.
      */
     readonly verdict?: { readonly binding: string; readonly token: string } | undefined
+    /**
+     * The token the guard names itself by when it reports what it decided on the channel `run` was given, as its
+     * document ends, for a caller that then has no removal to ask.
+     */
+    readonly reportAs?: string | undefined
     /** The id the armed guard takes, which only a `disarm` naming it removes. */
     readonly guardId?: string | undefined
     readonly checked?: boolean | undefined
@@ -892,7 +897,7 @@ export const Response = Schema.Union([
   Schema.TaggedStruct("Final", { final: Final }),
   Schema.TaggedStruct("Guarded", {
     blocked: Schema.NullOr(Schema.String),
-    /** Whether the target guard observed a first trusted event (accepted or blocked). */
+    /** Whether the target guard decided: a press or click landed in the element, or an event landed outside it. */
     decided: Schema.optional(Schema.Boolean)
   }),
   Schema.TaggedStruct("Overlaid", {}),
@@ -7700,24 +7705,36 @@ export function engine(
 
   /**
    * Arms a guard on `element`, the pointer's recipient: the gesture's first trusted event must land in it, or the
-   * gesture is stopped. Also tracks whether this guard observed a trusted event (`decided`), so the host can tell an
-   * accepted gesture apart from one the guard never saw. The guard survives `document.open()`. One that saw nothing
-   * doesn't fail the action: the browser's own media controls and a page's earlier listeners can hide the events. With
-   * `verdict`, the guard also sends its verdict as it decides, through the function the adapter installed in this
-   * world, which reaches the host while a reply into the frame is held.
+   * gesture is stopped. Also tracks whether this guard decided (`decided`), so the host can tell an accepted gesture
+   * apart from one the guard never saw: it decides at the first start of a press or click in the element, or at an
+   * event outside it, and a release in the element alone decides nothing. So a gesture whose press starts and click a
+   * page's earlier listener hides, which looks the same, is sent again when another document stops a press. The guard
+   * survives `document.open()`. One that saw nothing doesn't fail the action: the browser's own media controls and a
+   * page's earlier listeners can hide the events. With `verdict`, the guard also sends its verdict as it decides,
+   * through the function the adapter installed in this world, which reaches the host while a reply into the frame is
+   * held. `report` hears the verdict at the document's `pagehide`, where the removal would no longer find it: a message
+   * sent as the guard decides, just before the input's answer, was observed to hold that answer back on Firefox.
    */
-  const arm = (element: Element, id: string, verdict?: { readonly binding: string; readonly token: string }) => {
+  const arm = (
+    element: Element,
+    id: string,
+    verdict?: { readonly binding: string; readonly token: string },
+    report?: (blocked: string | null) => void
+  ) => {
     guard?.remove()
     guard = null
     const send = verdict === undefined ? undefined : (globalThis as any)[verdict.binding]
     const handler = (event: Event) => {
       if (!event.isTrusted || current === null) return
-      if (!current.decided) {
+      const target = event.composedPath()[0]
+      const inside = isElement(target) && flatContains(element, target)
+      // A press's start shows that one landed in the element, and so does a click, which a browser sends to the nearest
+      // element holding both the press and the release. A release alone can arrive where the press didn't
+      const landed = event.type === "pointerdown" || event.type === "mousedown" || event.type === "touchstart" ||
+        event.type === "click" || event.type === "auxclick"
+      if (!current.decided && (landed || !inside)) {
         current.decided = true
-        const target = event.composedPath()[0]
-        if (!(isElement(target)) || !flatContains(element, target)) {
-          current.blocked = isElement(target) ? describe(target) : "nothing at that point"
-        }
+        if (!inside) current.blocked = isElement(target) ? describe(target) : "nothing at that point"
         if (typeof send === "function") {
           try {
             send(JSON.stringify({ token: verdict!.token, blocked: current.blocked }))
@@ -7731,8 +7748,18 @@ export function engine(
         event.stopImmediatePropagation()
       }
     }
+    // Says what the guard decided as its document goes, when a removal could no longer ask
+    const hidden = (event: Event) => {
+      if (!event.isTrusted || current === null || !current.decided) return
+      try {
+        report?.(current.blocked)
+      } catch {
+        // The removal carries the verdict where it still reaches the document
+      }
+    }
     const listenAll = () => {
       for (const type of GUARDED) listen(type, handler, true)
+      if (report !== undefined) listen("pagehide", hidden, true)
     }
     // `document.open()` removes the window's listeners. It replaces the document's children too, so this runs before
     // the browser can deliver another event; adding a listener that is still there does nothing
@@ -7747,6 +7774,7 @@ export function engine(
       remove: () => {
         replaced.disconnect()
         for (const type of GUARDED) unlisten(type, handler, true)
+        unlisten("pagehide", hidden, true)
       },
       blocked: null,
       decided: false
@@ -8775,7 +8803,9 @@ export function engine(
         for (let current: Element | null = element; current !== null; current = composedParent(current)) {
           if (dom.getAttribute(current, "draggable") === "true") draggable = true
         }
-        if (apply && action.guard) arm(pointerRecipient(element), action.guardId ?? "", action.verdict)
+        if (apply && action.guard) {
+          arm(pointerRecipient(element), action.guardId ?? "", action.verdict, guardReporters.get(action))
+        }
         return { ...answer, point, draggable }
       }
       case "Checked":
@@ -11169,8 +11199,18 @@ export function engine(
     })
   }
 
-  const run = async (text: string): Promise<string> => {
+  /** How the guard an action's round arms reports what it decided, for a call that was given a channel. */
+  const guardReporters = new WeakMap<Action, (blocked: string | null) => void>()
+
+  const run = async (text: string, channel?: (report: string) => void): Promise<string> => {
     const request = JSON.parse(text) as Request
+    if (typeof channel === "function" && request.op === "act" && request.action._tag === "Point") {
+      const token = request.action.reportAs
+      // `=` for a verdict, then the element that stopped the press, if one did
+      if (token !== undefined) {
+        guardReporters.set(request.action, (blocked) => channel(`${token} =${blocked ?? ""}`))
+      }
+    }
     clearTreeCaches()
     return dispatch(request)
   }
@@ -11385,9 +11425,9 @@ export const install = `function(webkit, renderedTableBox, optionLabelIsBefore) 
 }`
 
 /** Runs one request: a function declaration for `evaluate`, taking the request as JSON text. */
-export const run = `function(request) {
+export const run = `function(request, report) {
   const engine = globalThis[Symbol.for(${JSON.stringify(installKey)})];
-  return engine === undefined ? "\\u0000missing" : engine.run(request);
+  return engine === undefined ? "\\u0000missing" : engine.run(request, report);
 }`
 
 /**

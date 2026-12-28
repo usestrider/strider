@@ -3369,34 +3369,66 @@ query match differently on each.
 
 ## Guarded pointer actions arm lightweight stray guards in other live documents
 
-When `receivesPointer` is enabled on a page with more than one live document, a guarded pointer action arms its
-target guard in the element's document and also concurrently arms a lightweight reject-only capture guard in every
-other live, non-navigating document on the page right before dispatching input, using the utility world where
-supported (and the main world on stock WebKit) without installing the full query engine into unrelated frames. Both
-the source frame and a `dragTo`'s destination frame are treated as required frames while arming, so a cross-document
-navigation starting in either aborts arming and retries before any input is sent. A stray guard trips only on trusted
-gesture-start events (`pointerdown`, `mousedown`, `touchstart`), so cross-frame `dragTo` releases
-(`pointerup`/`mouseup`) in a destination document are not blocked; once tripped, it cancels that event and the
-remaining guarded events and reports a safe element description (`localName`, `#id`, and up to two classes, suffixed
-`(in another document)`). The target guard's `Guarded` reply also reports whether it observed a first trusted event
-(`decided`), and on Chromium a resolved `GuardDecided` binding verdict takes precedence over an inconclusive target
-removal reply, so a gesture whose first event the target already accepted (such as the first click of `dblclick` or a
-`tap` whose handler removes its iframe) is never retried even if a later event lands in another document. All three
-events count as a start because a press can reach a document without its `pointerdown`: a page's earlier listener can
-stop it, and a press made while another button is held fires only `mousedown`. A stray guard reports whether the
-event it first stopped was a `pointerdown`. Where none did, and the target's guard gives no answer because its document
-is gone, the gesture began in the target and is delivered: Firefox sends the parent the rest of a tap whose
-`touchstart` removes its iframe, from `mousedown` on. A live target document whose guard decided nothing still means
-the gesture was stray. Rejected: counting `pointerdown` alone, which lets a stray press through to the wrong element.
-On single-document pages no stray guard calls are made; navigating sibling frames are skipped, and per-document failures
-on unrelated frames (gone, sandboxed without scripts, crashed) are tolerated. Each stray guard is keyed by a
-per-connection, per-page scope (`${runtime.guardScope}:${page.id}`) and a strictly monotonic sequence number
-allocated under `page.input`; disarming advances that scope's watermark (`maxDisarmed`, O(1) memory with no eviction)
-and removes any active guard at or below it, so any out-of-order or delayed arm is a no-op without colliding across
-independent connections. Non-navigating stray disarms settle before releasing `page.input`, and any stray removal
-still in flight on exit, failure, or interruption holds `page.input` closed via `page.inputGuard` (`failOnError:
-false`) until it settles or its document ends (except while only a child-frame navigation holds that child's removal,
-re-acquiring the hold if the child document survives), while letting the interrupted caller return promptly.
+When `receivesPointer` is enabled on a page with more than one live document, a guarded pointer action arms its target
+guard in the element's document and also concurrently arms a lightweight reject-only capture guard in every other live,
+non-navigating document on the page right before dispatching input, using the utility world where supported (and the
+main world on stock WebKit) without installing the full query engine into unrelated frames. Both the source frame and a
+`dragTo`'s destination frame are treated as required frames while arming, so a cross-document navigation starting in
+either aborts arming and retries before any input is sent. A stray guard trips only on trusted gesture-start events
+(`pointerdown`, `mousedown`, `touchstart`), so cross-frame `dragTo` releases (`pointerup`/`mouseup`) in a destination
+document are not blocked; once tripped, it cancels that event and the remaining guarded events and reports a safe
+element description (`localName`, `#id`, and up to two classes, suffixed `(in another document)`). The target guard's
+`Guarded` reply also reports whether it decided (`decided`), which it does at the first start of a press, `click`, or
+`auxclick` in the target, or at an event outside it, never at a release in the target alone, which can arrive where the
+press didn't; a click is sent only where both the press and the release landed. A page whose own earlier listener hides
+it and the press starts leaves the guard only the release, so a gesture whose press another document stops is sent
+again. On Chromium a resolved `GuardDecided` binding verdict takes precedence over an inconclusive target removal reply,
+so a gesture whose first event the target already accepted (such as the first click of `dblclick` or a `tap` whose
+handler removes its iframe) is never retried even if a later event lands in another document. All three events count as
+a start because a press can reach a document without its `pointerdown`: a page's earlier listener can stop it, and a
+press made while another button is held fires only `mousedown`. A stray guard reports whether the event it first stopped
+was a `pointerdown`. Where none did, and the target's guard gives no answer because its document is gone, the gesture
+began in the target and is delivered: Firefox sends the parent the rest of a tap whose `touchstart` removes its iframe,
+from `mousedown` on. A live target document whose guard decided nothing still means the gesture was stray. Rejected:
+counting `pointerdown` alone, which lets a stray press through to the wrong element. On single-document pages no stray
+guard calls are made; navigating sibling frames are skipped, and per-document failures on unrelated frames (gone,
+sandboxed without scripts, crashed) are tolerated. Each stray guard is keyed by a per-connection, per-page scope
+(`${runtime.guardScope}:${page.id}`) and a strictly monotonic sequence number allocated under `page.input`; disarming
+advances that scope's watermark (`maxDisarmed`, O(1) memory with no eviction) and removes any active guard at or below
+it, so any out-of-order or delayed arm is a no-op without colliding across independent connections. Non-navigating stray
+disarms settle before releasing `page.input`, and any stray removal still in flight on exit, failure, or interruption
+holds `page.input` closed via `page.inputGuard` (`failOnError: false`) until it settles or its document ends (except
+while only a child-frame navigation holds that child's removal, re-acquiring the hold if the child document survives),
+while letting the interrupted caller return promptly.
+
+The calls that put the stray guards on, and that take every guard off, go to all their documents at once, except on
+Firefox. It answers calls sent together back to back, and holds an answer written straight after another until the first
+is acknowledged, about 40 ms on Linux, so a click on a page with iframes waited that long for nothing. There each call
+is sent once the one before it is answered, or that document's frame has or starts a navigation, the target's removal
+first; a request sent in between carries the acknowledgment. A document that is navigating may answer only until the
+navigation commits, so a call whose frame, or a frame above it, has or starts one doesn't wait for its turn, and holds
+up none behind it. One sequence takes turns for 40 ms at most and then sends what is left together, so a document that
+never answers holds up the others no longer, nor do many iframes; arming and each removal are sequences of their own.
+The removals are all registered together, where no interruption can come between them, so an interruption still takes
+every guard off. Rejected: taking turns on every backend, which costs Chromium and WebKit a round trip for each
+document; asking all at once and then sending a small call to free the held answers, which is slower than not taking
+turns, since each extra answer adds a wait of its own; and not waiting for the other documents' answers, which changes
+what the guards decide.
+
+A removal waiting its turn can find its document ended, and an ended document has no answer to give. So where the calls
+take turns, a guard in another document also reports what it sees as it sees it, over a BiDi channel its arming call
+passes it, which costs no command, and what it reported counts whether or not its removal is answered. A navigation or a
+dialog then ends the wait for a document's answer at once, as elsewhere. The target's guard reports what it decided for
+its removal to stand in for when that gets no answer: without it, a press it accepted that ended its document looks
+undelivered beside a press another document stopped, and the gesture is sent again. It reports from its document's
+`pagehide`, so an ordinary gesture sends no message; with no report, as from a page whose own earlier listener hides
+`pagehide`, a gesture another document stopped is sent again, save where none of those guards first stopped a
+`pointerdown`, as above. A navigation still waiting for its response reaches no `pagehide`, but its document answers the
+removal, so a gesture of two or more presses waits for that answer. Rejected: waiting longer for the answers, which
+can't bring one from an ended document; reporting every decision as it is made, which delays the input's answer;
+counting the presses the other documents' guards stopped and taking the rest as landed, since a page's earlier listener
+can hide one, which reports success for a gesture that never landed; and taking the report as the target's verdict as
+soon as it comes, as on Chromium, which would leave the removal's answer to arrive beside the next command's.
 
 The documents the target shows are not other documents. Where the point a gesture starts at is over an `iframe`,
 `frame`, `object`, or `embed` that is the target or inside it, the browser delivers the press to the document that
