@@ -101,16 +101,10 @@ export const killWorkers = (children: Iterable<{ kill: (signal: "SIGKILL") => un
   for (const child of children) child.kill("SIGKILL")
 }
 
-/** Keep the original cause when shutdown generates secondary child errors. */
+/** The limit on a whole comparison, which `abort` ends */
 export const comparisonDeadline = (abort: (error: Error) => void) => {
-  let cause: unknown
-  const failure = (error: unknown) => cause ??= error
-  const timer = setTimeout(() => {
-    const error = new Error("Comparison exceeded 90 minutes")
-    failure(error)
-    abort(error)
-  }, 90 * 60 * 1000)
-  return { failure, close: () => clearTimeout(timer) }
+  const timer = setTimeout(() => abort(new Error("Comparison exceeded 90 minutes")), 90 * 60 * 1000)
+  return { close: () => clearTimeout(timer) }
 }
 
 export interface LifecycleSession<Page> {

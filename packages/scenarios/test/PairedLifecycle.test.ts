@@ -15,34 +15,23 @@ it("rejects an already pending waiter on child error without waiting for exit", 
   await expect(worker.next()).rejects.toThrow("IPC failed")
 })
 
-it("keeps timeout as the first cause when killing workers immediately emits an exit failure", async () => {
-  vi.useFakeTimers()
-  const child = new EventEmitter()
-  const worker = workerMessages(child, "head")
-  const deadline = comparisonDeadline((error) => {
-    worker.fail(error)
-    child.emit("exit", null)
-  })
-  // A wait has a shorter limit of its own, so start this one near the comparison's
-  vi.advanceTimersByTime(89 * 60 * 1000)
-  const failed = expect(worker.next()).rejects.toThrow("Comparison exceeded 90 minutes")
-  vi.advanceTimersByTime(60 * 1000)
-  await failed
-  await expect(worker.next()).rejects.toThrow("Comparison exceeded 90 minutes")
-  expect(String(deadline.failure(new Error("head worker failed (null)")))).toContain("Comparison exceeded 90 minutes")
-  deadline.close()
-})
-
-it("clears a completed deadline and retains the first non-timeout failure", () => {
+it("aborts a comparison that runs for 90 minutes", () => {
   vi.useFakeTimers()
   const abort = vi.fn()
-  const deadline = comparisonDeadline(abort)
-  const error = new Error("setup failed")
-  expect(deadline.failure(error)).toBe(error)
-  deadline.close()
+  comparisonDeadline(abort)
+  vi.advanceTimersByTime(90 * 60 * 1000 - 1)
+  expect(abort).not.toHaveBeenCalled()
+  vi.advanceTimersByTime(1)
+  expect(abort).toHaveBeenCalledExactlyOnceWith(new Error("Comparison exceeded 90 minutes"))
+})
+
+it("does not abort a comparison whose limit was closed", () => {
+  vi.useFakeTimers()
+  const abort = vi.fn()
+  comparisonDeadline(abort).close()
   vi.advanceTimersByTime(90 * 60 * 1000)
   expect(abort).not.toHaveBeenCalled()
-  expect(deadline.failure(new Error("later"))).toBe(error)
+  expect(vi.getTimerCount()).toBe(0)
 })
 
 it("fails a wait no worker answers in 5 minutes, naming what it waited for", async () => {

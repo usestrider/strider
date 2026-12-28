@@ -323,7 +323,7 @@ try {
   report.status = "complete"
 } catch (error) {
   report.status = "failed"
-  report.error ??= String(deadline.failure(error))
+  report.error ??= String(error)
   console.error(report.error)
   process.exitCode = 1
 } finally {
