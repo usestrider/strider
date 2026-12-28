@@ -2443,7 +2443,10 @@ export function engine(
     return null
   }
 
-  /** Role tokens by which a page marks an element as an image, whose content stays out of the names around it. */
+  /**
+   * Role tokens by which a page marks an element as an image, whose content stays out of its own name and the names
+   * around it.
+   */
   const IMAGE_ROLES: ReadonlySet<string> = new Set(["image", "graphics-document", "graphics-symbol"])
 
   /**
@@ -4617,21 +4620,25 @@ export function engine(
       role !== "none" &&
       role !== "presentation" && elementsOf(dom.children(element)).some((child) => dom.localName(child) === "caption")
     // A native option is never named by what it renders
+    // Content an element marks as an image gives only through a reference or a label, legend, or caption
     const fromContent = !captioned && !isHTML(element, "option") && (context.embedded === "reference" ||
-      context.embedded === "native" ||
-      (role !== null && NAME_FROM_CONTENT.has(role)) ||
-      // A summary without a role is named by its content too, before its title, as Chromium names it
-      (role === null && dom.localName(element) === "summary") ||
-      // An `svg` with no role of its own is a container for what it draws, though its own role is `img`, as
-      // Chromium has it
-      (context.embedded === "descendant" && !markedAsImage(element) &&
-        (role === null || NAME_FROM_CONTENT_DESCENDANT.has(role) || svgWithoutRole(element))))
+      context.embedded === "native" || (!markedAsImage(element) && (
+        (role !== null && NAME_FROM_CONTENT.has(role)) ||
+        // A summary without a role is named by its content too, before its title, as Chromium names it
+        (role === null && dom.localName(element) === "summary") ||
+        // An `svg` with no role of its own is a container for what it draws, though its own role is `img`, as
+        // Chromium has it
+        (context.embedded === "descendant" &&
+          (role === null || NAME_FROM_CONTENT_DESCENDANT.has(role) || svgWithoutRole(element)))
+      )))
+    const title = presentational ? "" : dom.getAttribute(element, "title") ?? ""
     if (fromContent) {
       const child: NameContext = context.embedded === "self" ? { ...context, embedded: "descendant" } : context
       const content = contentOf(element, child)
-      // Blank content leaves the target's own name, and a referenced element's, to go on to the title. Deeper down,
-      // whitespace separates its neighbours.
-      const whole = context.embedded === "self" || element === context.referent
+      // Blank content leaves the target's own name, a referenced element's, and that of an SVG element with a title
+      // attribute to go on to the title. Elsewhere deeper down, whitespace separates its neighbours.
+      const whole = context.embedded === "self" || element === context.referent ||
+        (isSVGElement(element) && title.trim() !== "")
       if (whole ? content.trim() !== "" : content !== "") {
         if (provenance && context.embedded === "self") namesFromContent.add(element)
         nameSource(context, element, "content")
@@ -4641,7 +4648,6 @@ export function engine(
       }
     }
     // 2I: the tooltip, except on a presentational element other than a native option or option group, then an image input's default, then a placeholder
-    const title = presentational ? "" : dom.getAttribute(element, "title") ?? ""
     if (title.trim() !== "") {
       nameSource(context, element, "title")
       return title
