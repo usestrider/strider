@@ -3253,7 +3253,8 @@ export function engine(
   /**
    * Reads each quote keyword of one `content` value, in order, as the mark it renders: none where the element isn't
    * rendered. A `q` element takes its marks in the language of its parent in the DOM, which is the host for one at
-   * the top of a shadow tree or assigned to a slot, and any other element in its own.
+   * the top of a shadow tree or assigned to a slot, found through its DOM ancestors and shadow hosts, never a slot.
+   * Any other element takes them in its own, found through the flat tree.
    */
   const quoteReader = (
     element: Element,
@@ -3266,9 +3267,11 @@ export function engine(
         if (!rendersPseudos(element)) read = () => ""
         else {
           const parent = flatParent(element)
-          // The parent in the DOM, not the slot a `q` is assigned to
-          const speaker = isHTML(element, "q") ? composedParent(element) ?? element : element
-          const pairs = quotePairs((style ?? getComputedStyle(element, pseudo)).quotes, () => languageOf(speaker))
+          const language = () =>
+            isHTML(element, "q")
+              ? languageOf(composedParent(element) ?? element, composedParent)
+              : languageOf(element)
+          const pairs = quotePairs((style ?? getComputedStyle(element, pseudo)).quotes, language)
           let depth = pseudo === "::before"
             ? (parent === null ? 0 : quoteDepthInside(parent))
             : quoteDepthInside(element)
@@ -3500,11 +3503,11 @@ export function engine(
   const XML_NAMESPACE = "http://www.w3.org/XML/1998/namespace"
 
   /**
-   * The language of an element's text: the `xml:lang`, else the `lang`, of the element or of its nearest flat-tree
-   * ancestor with either, else the document's language.
+   * The language of an element's text: the `xml:lang`, else the `lang`, of the element or of its nearest ancestor
+   * with either, else the document's language. `parentOf` gives the ancestors, those of the flat tree by default.
    */
-  const languageOf = (element: Element): string => {
-    for (let current: Element | null = element; current !== null; current = flatParent(current)) {
+  const languageOf = (element: Element, parentOf = flatParent): string => {
+    for (let current: Element | null = element; current !== null; current = parentOf(current)) {
       const lang = dom.getAttributeNS(current, XML_NAMESPACE, "lang") ?? dom.getAttribute(current, "lang")
       if (lang !== null) return lang
     }
@@ -4268,7 +4271,8 @@ export function engine(
    * `firstLetter` gives, if any. Only text with a layout box is transformed: text that isn't rendered, as in a
    * `display: none` subtree, is read as written. Where the text joins generated strings, each is transformed for
    * itself: `runs` gives, by the offset where one begins, the code unit rendered before it, and is read only where
-   * some part of the text is transformed.
+   * some part of the text has a first letter or is transformed. There is no first letter where what renders inside it
+   * isn't in the text, as a counter or an image after punctuation, or where an image comes ahead of it.
    */
   const transformed = (
     text: string,
@@ -4282,14 +4286,22 @@ export function engine(
     const transform = caseTransform(style)
     // A newline kept ahead of the letter ends the first line, which leaves the block without a first letter
     const length = preservesNewlines(style) && firstLetterSpaces(text).includes("\n") ? 0 : firstLetterLength(text)
-    const letter = length === 0 ? undefined : firstLetter()
+    let letter = length === 0 ? undefined : firstLetter()
     if ((transform === undefined && letter === undefined) || !laidOut(element)) return text
     const cased = (part: string, as: ReturnType<typeof caseTransform>, previous: () => string): string => {
       if (part === "" || as === undefined) return part
       if (as === "capitalize") return capitalize(part, previous())
       return changeCase(part, as === "uppercase", languageOf(element))
     }
-    let starts: ReadonlyMap<number, string> | undefined
+    let read: ReadonlyMap<number, string> | undefined
+    const starts = (): ReadonlyMap<number, string> | undefined => read ??= runs?.()
+    if (letter !== undefined) {
+      // Only white space, which a first letter passes over, is ahead of it up to here
+      const spaces = firstLetterSpaces(text).length
+      for (const [at, unit] of starts() ?? []) {
+        if (at < length && (at <= spaces ? unit === "\ufffc" : unit !== text[at - 1])) letter = undefined
+      }
+    }
     // A part of the text, which begins at `from`, a string at a time
     const casedRuns = (
       from: number,
@@ -4298,12 +4310,11 @@ export function engine(
       previous: () => string
     ): string => {
       if (as === undefined) return part
-      starts ??= runs?.()
       let out = ""
       let at = 0
       for (let end = 1; end <= part.length; end++) {
-        if (end < part.length && !starts?.has(from + end)) continue
-        const unit = starts?.get(from + at)
+        if (end < part.length && !starts()?.has(from + end)) continue
+        const unit = starts()?.get(from + at)
         out += cased(part.slice(at, end), as, unit === undefined ? previous : () => unit)
         at = end
       }
