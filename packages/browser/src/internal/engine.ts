@@ -5378,7 +5378,11 @@ export function engine(
     // Elsewhere, a descendant in another element's content, a native label, legend, caption, or figcaption included,
     // gives its content only if its role allows it, and one marked as an image gives none
     // A ruby annotation gives its content only through a reference, or to its own name
-    const fromContent = !captioned && !isHTML(element, "option") && (context.embedded === "reference" ||
+    // In a label, what a `<symbol>` holds where it's written gives its text whatever its role, an image's included, but
+    // for a `text`
+    const inSymbol = context.undrawn && context.embedded === "native" && isSVGElement(element) &&
+      dom.localName(element) !== "text"
+    const fromContent = !captioned && !isHTML(element, "option") && (context.embedded === "reference" || inSymbol ||
       (rubyAnnotation(element, role) ? context.embedded === "self" : (
         !markedAsImage(element) && (
           (role !== null && NAME_FROM_CONTENT.has(role)) ||
@@ -5388,10 +5392,7 @@ export function engine(
           // Chromium has it
           ((context.embedded === "descendant" || context.embedded === "native") && (
             role === null || NAME_FROM_CONTENT_DESCENDANT.has(role) || svgContainer(element) ||
-            countsDespiteRole(element, role) ||
-            // In a label, what a `<symbol>` holds where it's written gives its text whatever its role, but for a `text`
-            (context.undrawn && context.embedded === "native" && isSVGElement(element) &&
-              dom.localName(element) !== "text")
+            countsDespiteRole(element, role)
           ))
         )
       )))

@@ -2652,26 +2652,26 @@ the page declares with `<link rel="icon">` at another URL stays a request.
 When an element is named from its content, a descendant in that content contributes only if its role allows it: the
 roles always named from content, no role, and the structural roles w3c/aria#1821 lists, such as `generic`, `list`,
 `paragraph`, and `table`. An `svg` with no role of its own counts as a container, as in Chromium, though its role to a
-query is `img`, so a button labelled by text drawn in it has that name; one the page marks as an image gives none of its content.
-A native label, legend, caption, or figcaption follows the same rule, so an icon marked `role=img` adds none of its
-content to a field's name, though its label or title still counts, and neither rule takes a ruby annotation, an `<rt>` with no role of its own. An `address`, a `details`
-with no role of its own, an SVG group, `role=math` but not MathML's `math`, the role lists Chromium reads as
-`graphics-object`, `doc-subtitle`, or a DPub link role, and, in a label, what a `<symbol>` holds where it's written count
-though the list leaves them out, as in Chromium. Inside an `aria-labelledby` or `aria-describedby` target, every descendant
-counts. Chromium never names a figure from its `figcaption`; Strider does, as HTML-AAM, Playwright, and Firefox do.
-A `table` with a `caption` element is the exception, as in Chromium: it gives its content only when the innermost of
-those traversals is an ARIA reference, so not through a native label inside one, unless its role is `none` or
-`presentation`. Chromium, Firefox, and Playwright compute names from content by this rule. In Chromium and Playwright, a
-nested tree item's group or a heading's `alert` adds nothing; Firefox counts a group or an alert, in a label, a button,
-and a heading alike. Names keep U+00A0 as accname's flat string does, while name matching collapses whitespace on both
-sides and folds it into a space, as Playwright's role selector does. Snapshot names fold it too, as Playwright's aria
-snapshot does: a snapshot is text to read and diff, where a non-breaking space can't be seen. Rejected: recursing into
-every child, which gave names no browser reports, counting every descendant of a label, legend, or caption, which the
-accessible name computation and Playwright do but neither browser does, so an icon font's ligature text became part of
-a field's name, and exact matches that tell a non-breaking space from a space, which
-would make a name typed with an ordinary space miss a `&nbsp;` the page author chose for layout. An icon drawn
-with an SVG `<use>` counts as the copy the browser draws, except where the page hides the `<use>` or the `<svg>` around
-it with `aria-hidden`. Chromium reads the copy's title even then, naming
+query is `img`, so a button labelled by text drawn in it has that name; one the page marks as an image gives none of its
+content. A native label, legend, caption, or figcaption follows the same rule, so an icon marked `role=img` adds none of
+its content to a field's name, though its label or title still counts, and neither rule takes a ruby annotation, an
+`<rt>` with no role of its own. An `address`, a `details` with no role of its own, an SVG group, `role=math` but not
+MathML's `math`, the role lists Chromium reads as `graphics-object`, `doc-subtitle`, or a DPub link role, and, in a
+label, what a `<symbol>` holds where it's written count though the list leaves them out, as in Chromium. Inside an
+`aria-labelledby` or `aria-describedby` target, every descendant counts. Chromium never names a figure from its
+`figcaption`; Strider does, as HTML-AAM, Playwright, and Firefox do. A `table` with a `caption` element is the
+exception, as in Chromium: it gives its content only when the innermost of those traversals is an ARIA reference, so not
+through a native label inside one, unless its role is `none` or `presentation`. Chromium, Firefox, and Playwright
+compute names from content by this rule. In Chromium and Playwright, a nested tree item's group or a heading's `alert`
+adds nothing; Firefox counts a group or an alert, in a label, a button, and a heading alike. Names keep U+00A0 as
+accname's flat string does, while name matching collapses whitespace on both sides and folds it into a space, as
+Playwright's role selector does. Snapshot names fold it too, as Playwright's aria snapshot does: a snapshot is text to
+read and diff, where a non-breaking space can't be seen. Rejected: recursing into every child, which gave names no
+browser reports, counting every descendant of a label, legend, or caption, which the accessible name computation and
+Playwright do but neither browser does, so an icon font's ligature text became part of a field's name, and exact matches
+that tell a non-breaking space from a space, which would make a name typed with an ordinary space miss a `&nbsp;` the
+page author chose for layout. An icon drawn with an SVG `<use>` counts as the copy the browser draws, except where the
+page hides the `<use>` or the `<svg>` around it with `aria-hidden`. Chromium reads the copy's title even then, naming
 `<button><svg aria-hidden="true"><use href="#save"/></svg> Save</button>` `tip Save`; Strider names it `Save`, since
 ARIA leaves hidden content out, the page asked for that, and this is a common way to write an icon.
 

@@ -5305,7 +5305,9 @@ i::before {
                 "USD Price"
               ],
               [
-                label(`<svg><symbol id="unit" role="graphics-symbol img"><text y="10">USD</text></symbol></svg> Price`) +
+                label(
+                  `<svg><symbol id="unit" role="graphics-symbol img"><text y="10">USD</text></symbol></svg> Price`
+                ) +
                 `<svg><use href="#unit"/></svg>`,
                 "USD Price"
               ],
