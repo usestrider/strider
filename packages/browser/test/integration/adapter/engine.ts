@@ -4345,7 +4345,9 @@ caption, td { content-visibility: hidden }
             assert(snapshot._tag === "Snapshot")
             const entries = (node: typeof snapshot.root): Array<readonly [string, string]> => {
               const children = node.children.flatMap(entries)
-              if (node.role._tag !== "Aria" || !["table", "cell", "text"].includes(node.role.role)) return children
+              if (node.role._tag !== "Aria" || !["table", "cell", "text"].includes(node.role.role)) {
+                return children
+              }
               return [[node.role.role, node.name._tag === "None" ? "" : node.name.value], ...children]
             }
             const names = namesOf(yield* send(marked))

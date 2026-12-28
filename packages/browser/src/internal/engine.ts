@@ -2716,17 +2716,18 @@ export function engine(
   }
 
   /**
-   * Whether accessibility skips an element's contents. Content-visibility needs layout containment. For table cells
-   * and captions, use the browser's rendering behavior, including when all the content is text or pseudo-elements.
+   * Whether accessibility skips an element's contents. Content-visibility applies to what can take size containment,
+   * which a table can't. For table cells and captions, use the browser's rendering behavior, including when all the
+   * content is text or pseudo-elements.
    */
   const skipsContent = (element: Element, style = getComputedStyle(element)): boolean => {
     if (style.contentVisibility !== "hidden") return false
     const display = style.display
     if (display === "inline" || display === "inline list-item") return atomicInline(element, style)
-    return !NO_LAYOUT_CONTAINMENT.has(display)
+    return !NO_SIZE_CONTAINMENT.has(display)
   }
 
-  const NO_LAYOUT_CONTAINMENT = new Set([
+  const NO_SIZE_CONTAINMENT = new Set([
     "none",
     "contents",
     "ruby",
@@ -2735,6 +2736,8 @@ export function engine(
     "ruby-text",
     "ruby-base-container",
     "ruby-text-container",
+    "table",
+    "inline-table",
     "table-row",
     "table-row-group",
     "table-header-group",
@@ -2869,10 +2872,11 @@ export function engine(
   /**
    * Whether the browser skips an element: a flat-tree ancestor has `content-visibility: hidden`, or is a closed
    * `details` that doesn't render the child on the way. Only an ancestor that is displayed skips anything, so
-   * nothing inside `display: none` is skipped. A table takes no layout containment from `content-visibility`, so it
-   * skips nothing inside it.
+   * nothing inside `display: none` is skipped.
    */
   const inSkippedContent = (element: Element): boolean => {
+    // A box that renders isn't skipped, so most labels and targets need no walk
+    if (dom.checkVisibility(element)) return false
     let skipped = false
     let child = element
     for (let current = flatParent(element); current !== null; child = current, current = flatParent(current)) {
@@ -2880,7 +2884,7 @@ export function engine(
       if (style.display === "none") skipped = false
       else if (
         (isHTML(current, "details") && !rendersChild(current, child)) ||
-        (style.display !== "table" && style.display !== "inline-table" && skipsContent(current, style))
+        skipsContent(current, style)
       ) {
         skipped = true
       }
