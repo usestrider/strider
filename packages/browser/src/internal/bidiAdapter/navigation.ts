@@ -21,7 +21,7 @@ import * as Urls from "../urls.ts"
 import * as WorldNames from "../worldNames.ts"
 import * as Cleanup from "./cleanup.ts"
 import { applyCache } from "./declare.ts"
-import { errorPage, errorText, intended, originOf } from "./mapping.ts"
+import { errorPage, errorText, handedOffScheme, intended, originOf } from "./mapping.ts"
 import {
   type CacheHold,
   type DocumentEntry,
@@ -456,13 +456,37 @@ const started = (state: State, navigable: NavigableEntry, params: BrowsingContex
     (navigable.document?.committedAt !== undefined && params.timestamp < navigable.document.committedAt) ||
     pending.some((entry) => [...entry.starts.values()].some((timestamp) => params.timestamp < timestamp))
   ) return
+  // Firefox reports this start and no end: its load stops at once, and BiDi has no event for that. A command waiting
+  // for this URL, or a traversal, which names none, keeps the start as its own, since it hears from its reply
+  const scheme = handedOffScheme(intended(params.url ?? ""))
+  const url = Kit.normalize(intended(params.url ?? ""))
+  if (
+    scheme !== undefined && !navigable.commandNavigations.has(params.navigation) &&
+    !navigable.expected.list.some((expected) => expected.url === "" || Kit.normalize(expected.url) === url)
+  ) {
+    const navigation = startNavigation(
+      state,
+      navigable,
+      params.navigation,
+      intended(params.url!),
+      "crossDocument",
+      false,
+      null
+    )
+    endNavigation(
+      state,
+      navigation,
+      { _tag: "Failed", error: `Firefox doesn't load a ${scheme}: URL itself`, errorDocument: Option.none() },
+      "bidi:browsingContext.navigationStarted"
+    )
+    return
+  }
   // A document request this identity sent before its start is its own, so it separates it from any other
   // pending navigation to the same URL, which would otherwise take this start as its restart
   const early = navigable.earlyDocumentRequests.get(params.navigation)
   navigable.earlyDocumentRequests.delete(params.navigation)
   // An interrupted navigation whose URL starts again, after the one that interrupted it was interrupted too, is
   // that navigation restarted, unless its request was dropped or a document request of this identity says it is another
-  const url = Kit.normalize(intended(params.url ?? ""))
   const restarted = pending.find((entry) =>
     entry.interrupted?.by?.interrupted !== undefined && !entry.interrupted.by.ended && !entry.interrupted.lost &&
     entry.documentDropped === undefined && Kit.normalize(entry.url) === url

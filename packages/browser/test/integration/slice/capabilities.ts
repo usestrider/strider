@@ -193,6 +193,16 @@ export const attributesDedicatedWorkerRequests: Readonly<Record<"Chromium" | "Fi
 }
 
 /**
+ * Whether a link to a URL whose scheme the browser can't load leaves the document it is in: stock WebKit shows its
+ * error page in that document's place.
+ */
+export const keepsDocumentOnUnloadableNavigation: Readonly<Record<"Chromium" | "Firefox" | "WebKit", boolean>> = {
+  Chromium: true,
+  Firefox: true,
+  WebKit: false
+}
+
+/**
  * Whether a recording keeps the body of a document whose load the next navigation cut off: Chromium and Firefox end
  * its request as aborted with no body, and a recording on WebKit holds that navigation until the load finishes.
  */

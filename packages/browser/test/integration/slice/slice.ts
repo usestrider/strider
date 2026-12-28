@@ -23,7 +23,12 @@ import * as Schedule from "effect/Schedule"
 import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
 import { site, tlsSite } from "../adapter/harness.ts"
-import { cachesFetches, fetchesSiteIcon, reloadAsksFramesForFresh } from "./capabilities.ts"
+import {
+  cachesFetches,
+  fetchesSiteIcon,
+  keepsDocumentOnUnloadableNavigation,
+  reloadAsksFramesForFresh
+} from "./capabilities.ts"
 import * as SharedContext from "./sharedContext.ts"
 
 const timeout = 60_000
@@ -249,13 +254,15 @@ export const slice = (
             yield* page.goto(url, { waitUntil: "load" })
             yield* page.getByRole("link", { name: "app" }).click()
             assert.strictEqual(
-              yield* page.evaluate(() =>
+              yield* page.evaluateInMainWorld(() =>
                 1
               ).pipe(Deadline.within("1 second")),
               1
             )
-            yield* page.locator("#b").click().pipe(Deadline.within("2 seconds"))
-            yield* page.getByText("clicked 1").pipe(Expect.toBeVisible)
+            if (keepsDocumentOnUnloadableNavigation[name as keyof typeof keepsDocumentOnUnloadableNavigation]) {
+              yield* page.locator("#b").click().pipe(Deadline.within("2 seconds"))
+              yield* page.getByText("clicked 1").pipe(Expect.toBeVisible)
+            }
           }))
         }), timeout)
 
