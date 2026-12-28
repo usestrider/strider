@@ -3551,9 +3551,9 @@ export function engine(
    * treats an element's: `none` when it generates no box (no `content`, or `display: none`), `outOfFlow` when
    * absolutely or fixed positioned, `float` when floated, `inline` for an inline box (`laysOutInline`, or
    * `display: contents`, which makes no box for `position` or `float` to apply to), `inlineLevel` for another
-   * inline-level box, such as an `inline-block`, and `block` for a block-level one, which ends a walk back only where the
-   * nearest box around it, its host's or else an ancestor's, isn't an inline one. The host's name plays no part, so a button's `::before` is not a replaced
-   * element.
+   * inline-level box, such as an `inline-block`, and `block` for a block-level one, which ends a walk back only where
+   * the nearest box around it, its host's or else an ancestor's, isn't an inline one. The host's name plays no part,
+   * so a button's `::before` is not a replaced element.
    */
   type GeneratedKind = "none" | "outOfFlow" | "float" | "inline" | "inlineLevel" | "block"
   const generatedKind = (style: CSSStyleDeclaration): GeneratedKind => {
