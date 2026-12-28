@@ -5027,6 +5027,34 @@ i::before {
 #none::before { content: "x"; display: none }
 #invisible::after { content: "x"; visibility: hidden }
 #block::before { content: "x"; display: block }
+#step::after { content: "step " counter(n) ": " }
+#step-end::after { content: "step " counter(n) }
+#dot::after { content: counter(n) ". " }
+#image-word::after, #image-mid::after { content: url(data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7) "word" }
+#image-between::after { content: "a" url(data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7) "b" }
+#image-spaced::after { content: "a " url(data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7) " b" }
+#counter-between::after { content: "a" counter(n) "b" }
+#marks::after { content: open-quote "word" close-quote }
+#image-counter::after { content: "a" url(data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7) counter(n) "b" }
+#own-lang::before { content: open-quote }
+#own-lang::after { content: close-quote }
+#stray::before { content: close-quote }
+#block-counter::after { content: counter(n); display: block }
+#counter-word::before { content: counter(n) "word"; display: inline-block }
+#counter-first::before { content: counter(n) "word" }
+#punctuation-counter::before { content: "(" counter(n) "word" }
+#punctuation-counter::first-letter { text-transform: uppercase }
+#image-letter::before { content: url(data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7) "word" }
+#counter-letter::before { content: counter(n) "word" }
+#image-letter::first-letter, #counter-letter::first-letter { text-transform: uppercase }
+#counter-after-letter::before { content: "a" counter(n) ")" }
+#counter-after-letter::first-letter { text-transform: uppercase }
+#counter-between-words::before { content: "ab " counter(n) "cd" }
+#after-close::before { content: open-quote "ab" close-quote "cd" }
+#alt-counter::before { content: "x" / "step " counter(n) " " }
+.boxless-counter::before { content: counter(n) ". " }
+.boxless-string::before { content: "pre " }
+.boxless-alt::before { content: "x" / "alt " }
 </style>
 <button data-t id="alt">label</button>
 <button data-t id="image">label</button>
@@ -5034,7 +5062,45 @@ i::before {
 <div data-t role="button" id="own">label</div>
 <button data-t id="none">label</button>
 <button data-t id="invisible">label</button>
-<button data-t id="block">label</button>`
+<button data-t id="block">label</button>
+<button data-t style="counter-reset:n 2;text-transform:capitalize"><span id="step"></span><span>three</span></button>
+<button data-t style="counter-reset:n 2;text-transform:capitalize"><span id="step-end"></span><span>three</span></button>
+<button data-t style="counter-reset:n 2;text-transform:capitalize"><span id="dot"></span><span>three</span></button>
+<button data-t style="counter-reset:n 2;text-transform:capitalize"><span id="image-word"></span><span>three</span></button>
+<button data-t style="counter-reset:n 2;text-transform:capitalize"><span id="image-between"></span><span>three</span></button>
+<button data-t style="counter-reset:n 2;text-transform:capitalize"><span id="image-spaced"></span><span>three</span></button>
+<button data-t style="counter-reset:n 2;text-transform:capitalize"><span id="counter-between"></span><span>three</span></button>
+<button data-t style="counter-reset:n 2;text-transform:capitalize"><span id="marks"></span><span>three</span></button>
+<button data-t style="counter-reset:n 2;text-transform:capitalize"><span id="image-counter"></span><span>three</span></button>
+<button data-t>say <q>hi</q></button>
+<button data-t>say <q>hi <q>yo</q></q></button>
+<button data-t>say <q lang="fr">hi <q>yo</q></q></button>
+<button data-t><span id="own-lang" lang="de">x</span></button>
+<button data-t style="quotes:none">say <q>hi</q></button>
+<button data-t style="quotes:&quot;&lt;&quot; &quot;&gt;&quot; &quot;(&quot; &quot;)&quot;">say <q>hi <q>yo <q>z</q></q></q></button>
+<q><button data-t><q>hi</q></button></q>
+<button data-t aria-labelledby="hidden-quote"></button><span id="hidden-quote" hidden>say <q>hi</q></span>
+<button data-t><span id="stray"></span>three</button>
+<button data-t>one<span id="block-counter"></span>two</button>
+<button data-t style="text-transform:capitalize">one<span id="image-mid"></span>two</button>
+<button data-t style="text-transform:capitalize">one<i id="counter-word"></i>two</button>
+<button data-t><span><template shadowrootmode="open"><q><slot lang="fr"></slot></q></template><q>hi</q></span></button>
+<button data-t style="counter-reset:n 2"><span id="alt-counter"></span>three</button>
+<button data-t style="text-transform:capitalize">say <q>hi</q></button>
+<button data-t lang="JA-jp">say <q>hi <q>yo</q></q></button>
+<button data-t aria-labelledby="boxless-counter"></button><span id="boxless-counter" class="boxless-counter" hidden>three</span>
+<button data-t aria-labelledby="boxless-string"></button><span id="boxless-string" class="boxless-string" hidden>three</span>
+<button data-t aria-labelledby="boxless-alt"></button><span id="boxless-alt" class="boxless-alt" hidden>three</span>
+<button data-t aria-labelledby="boxless-child"></button><span id="boxless-child" hidden>x <b class="boxless-string">three</b></span>
+<button data-t style="counter-reset:n 2;text-transform:capitalize"><span id="counter-first"></span><span>three</span></button>
+<button data-t style="counter-reset:n 2;text-transform:capitalize"><span id="counter-between-words"></span>x</button>
+<button data-t style="text-transform:capitalize"><span id="after-close"></span>x</button>
+<button data-t id="punctuation-counter" style="counter-reset:n 2;text-transform:lowercase">three</button>
+<button data-t id="image-letter" style="text-transform:lowercase">three</button>
+<button data-t id="counter-letter" style="counter-reset:n 2;text-transform:lowercase">three</button>
+<button data-t id="counter-after-letter" style="counter-reset:n 2;text-transform:lowercase">three</button>
+<button data-t><span lang="de"><template shadowrootmode="open"><slot lang="fr"></slot></template><span><template shadowrootmode="open"><slot lang="en"></slot></template><q>hi</q></span></span></button>
+<button data-t><span><template shadowrootmode="open"><i lang="fr"><slot></slot></i></template><q>hi</q></span></button>`
             )
             assert.deepStrictEqual(namesOf(yield* send(marked)), [
               "alt label",
@@ -5043,7 +5109,47 @@ i::before {
               "alt",
               "label",
               "label",
-              "x label"
+              "x label",
+              "Step : Three",
+              "Step three",
+              ". Three",
+              "Wordthree",
+              "A Bthree",
+              "A Bthree",
+              "Abthree",
+              "“Word”three",
+              "Abthree",
+              "say “hi”",
+              "say “hi ‘yo’”",
+              "say “hi «yo»”",
+              "„x“",
+              "say hi",
+              "say <hi (yo (z))>",
+              "‘hi’",
+              "say hi",
+              "three",
+              "one two",
+              "OneWordtwo",
+              "Onewordtwo",
+              "“ ‘hi’ ”",
+              // Chromium puts the counter's value in alternative text, "step 2 three"; Firefox and WebKit take no
+              // counter there, which leaves the declaration out
+              backend.name.startsWith("Chromium") ? "step three" : "three",
+              "Say “Hi”",
+              "say 「hi 『yo』」",
+              "three",
+              "three",
+              "three",
+              "x three",
+              "wordthree",
+              "Ab cdx",
+              "“Ab”cdx",
+              "(wordthree",
+              "wordthree",
+              "Wordthree",
+              "A)three",
+              "„hi“",
+              "“hi”"
             ])
           }), timeout)
 
@@ -6626,11 +6732,13 @@ src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">`
           Effect.gen(function*() {
             const { send } = yield* open(
               backend,
-              `<style>#p::before { content: "Hello " } #p::after { content: " world" }</style><p id="p">there</p>`
+              `<style>#p::before { content: "Hello " } #p::after { content: " world" }
+h2::before { content: counter(n) ". " }</style><p id="p">there</p><h2>The <q>best</q> one</h2>`
             )
             const snapshot = yield* send({ op: "snapshot", steps: null, interactivity: false, depth: null })
             assert(snapshot._tag === "Snapshot")
             assert.include(JSON.stringify(snapshot.root), `"Hello there world"`)
+            assert.include(JSON.stringify(snapshot.root), `". The “best” one"`)
           }), timeout)
 
         it.effect("snapshot text separates block siblings with a space, as a name does", () =>
