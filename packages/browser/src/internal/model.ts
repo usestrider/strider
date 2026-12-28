@@ -849,6 +849,11 @@ export interface Model {
   readonly guardVerdict: (token: string) => Effect.Effect<Deferred.Deferred<string | null>>
   /** Forgets a guard's verdict once its action no longer waits for it. */
   readonly forgetGuard: (token: string) => Effect.Effect<void>
+  /**
+   * What the guards of one arming have reported (`Adapter.guardReports`), from this call on, until `forgetGuard`
+   * forgets the token: the guard's scope and sequence number, separated by a space.
+   */
+  readonly guardReports: (token: string) => Effect.Effect<ReadonlyArray<string>>
   /** Adds a `Dialog.handle` registration to a page for the scope: the latest decides. */
   readonly handlePrompts: (page: PageEntry, handler: Handler<PromptEvent>) => Effect.Effect<void, never, Scope.Scope>
   /** Adds a `FileChooser.handle` registration to a page for the scope: the latest decides. */
@@ -1008,6 +1013,7 @@ export const make = Effect.fnUntraced(function*() {
         forget: fold.forget,
         guardVerdict: fold.guardVerdict,
         forgetGuard: fold.forgetGuard,
+        guardReports: fold.guardReports,
         handlePrompts: (page, handler) => fold.register(page, "promptHandlers", handler),
         handleChoosers: (page, handler) => fold.register(page, "chooserHandlers", handler),
         route: fold.route,

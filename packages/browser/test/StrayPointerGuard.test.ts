@@ -44,11 +44,22 @@ const makeHarness = Effect.fnUntraced(function*(options: {
   readonly releaseNodes?: Adapter.AdapterConnection["releaseNodes"]
   readonly guardVerdicts?: string
   readonly answersInTurn?: boolean
+  /**
+   * What a document's stray guard sees of the first press, which it reports as it sees it on a backend that takes
+   * turns, as Firefox does.
+   */
+  readonly sees?: (document: Target.DocumentId) => string | undefined
 } = {}) {
   let emitFact!: (fact: Adapter.Fact) => Effect.Effect<void>
   const engineInstalls: Array<Target.DocumentId> = []
   const strayArms: Array<
-    { readonly document: Target.DocumentId; readonly guardId: string; readonly witness: boolean }
+    {
+      readonly document: Target.DocumentId
+      readonly guardId: string
+      readonly witness: boolean
+      /** The arm's scope and sequence number, as its guard reports them. */
+      readonly token: string
+    }
   > = []
   const strayDisarms: Array<{ readonly document: Target.DocumentId; readonly guardId: string }> = []
   let inputDispatches = 0
@@ -68,6 +79,7 @@ const makeHarness = Effect.fnUntraced(function*(options: {
         ...fake,
         ...(options.guardVerdicts === undefined ? {} : { guardVerdicts: options.guardVerdicts }),
         answersInTurn: options.answersInTurn ?? defaultAnswersInTurn,
+        ...((options.answersInTurn ?? defaultAnswersInTurn) ? { guardReports: "test-guard-reports" } : {}),
         realm: (document, world) => {
           const custom = options.onRealm?.(document, world)
           if (custom !== undefined) return custom
@@ -79,7 +91,16 @@ const makeHarness = Effect.fnUntraced(function*(options: {
         releaseNodes: options.releaseNodes ?? fake.releaseNodes,
         dispatchInput: (_page, events) => {
           inputDispatches++
-          return options.onInput ? options.onInput(events) : Effect.void
+          const reports = inputDispatches === 1 && (options.answersInTurn ?? defaultAnswersInTurn)
+            ? strayArms.flatMap((arm) => {
+              const saw = options.sees?.(arm.document)
+              return saw === undefined ? [] : [`${arm.token} ${saw}`]
+            })
+            : []
+          return Effect.andThen(
+            Effect.forEach(reports, (report) => sink({ _tag: "GuardReported", report }), { discard: true }),
+            options.onInput ? options.onInput(events) : Effect.void
+          )
         },
         evaluate: Effect.fnUntraced(function*(realm, call) {
           const document = realm.slice(0, realm.lastIndexOf(":")) as Target.DocumentId
@@ -96,7 +117,15 @@ const makeHarness = Effect.fnUntraced(function*(options: {
             return `${pagePart}:${seq}`
           }
           if (call.functionDeclaration === Runtime.strayPointerGuardArm) {
-            strayArms.push({ document, guardId: readStrayGuardId(), witness: call.arguments.length === 3 })
+            const [scope, seq, witness] = call.arguments.map((argument) =>
+              argument._tag === "Value" && "value" in argument.value ? argument.value.value : undefined
+            )
+            strayArms.push({
+              document,
+              guardId: readStrayGuardId(),
+              witness: witness === true,
+              token: `${scope} ${seq}`
+            })
           }
           if (call.functionDeclaration === Runtime.strayPointerGuardDisarm) {
             strayDisarms.push({ document, guardId: readStrayGuardId() })
@@ -401,6 +430,7 @@ describe.each([false, true])("multi-document pointer guard, answersInTurn: %s", 
         let gestures = 0
         const h = yield* makeHarness({
           contentFrame: () => Effect.succeedSome(frame),
+          sees: (document) => document === shown ? "!" : "+div#cover (in another document)",
           onInput: () =>
             Effect.sync(() => {
               gestures++
@@ -1306,6 +1336,7 @@ const heldGuardCalls = Effect.fnUntraced(function*(options: {
   const h = yield* makeHarness({
     answersInTurn: options.answersInTurn,
     contentFrame: () => Effect.succeedSome(frames[0]!.frame),
+    sees: (document) => nameOf(document) === options.stopped ? "+div#cover (in another document)" : undefined,
     onInput: () =>
       Effect.sync(() => {
         inputs.push([...sent])
@@ -1659,25 +1690,6 @@ describe("guard calls on a backend whose answers are asked for in turn", () => {
           exit !== undefined && Exit.isSuccess(exit) && calls.h.inputDispatches === 1,
           "a stopped press reported success"
         )
-      })).pipe(Effect.provide(calls.h.layer), Effect.provideService(BrowserClock.CurrentClock, calls.h.clock))
-    }))
-
-  it.effect("waits 40 ms after its removal is sent for a navigating document that never answers", () =>
-    Effect.gen(function*() {
-      const calls = yield* heldGuardCalls({ answersInTurn: true, kind: "disarm", held: ["target", "first"] })
-      yield* Effect.scoped(Effect.gen(function*() {
-        const { clicking } = yield* calls.click
-        yield* TestClock.adjust("5 millis")
-        yield* calls.navigate("first")
-        yield* settle
-        assert.include(calls.sent, "first")
-        yield* calls.release("target")
-        // Sent 4 to 5 ms into the removals, so waited for until 44 to 45 ms
-        yield* TestClock.adjust("37 millis")
-        assert.isUndefined(clicking.pollUnsafe())
-        yield* TestClock.adjust("2 millis")
-        assert.isDefined(clicking.pollUnsafe())
-        yield* calls.release("first")
       })).pipe(Effect.provide(calls.h.layer), Effect.provideService(BrowserClock.CurrentClock, calls.h.clock))
     }))
 

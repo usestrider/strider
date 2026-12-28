@@ -136,6 +136,9 @@ export const toRemote = (
   }
 }
 
+/** The channel the pointer guards in a page's other documents report on (`Adapter.guardReports`). */
+export const strayGuardChannel = "strider.strayGuard"
+
 /**
  * A value as an argument, as `script.callFunction` takes one. A remote value nested in it that carries a handle is
  * that handle's reference, as `reference` gives it.
@@ -431,6 +434,12 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         HostBridge.flush(state, realm)
       })
     })
+    .on(Script.message, (params, { state }) => {
+      // Host bridges read their own channels (`hostBridge.ts`)
+      if (params.channel === strayGuardChannel && params.data.type === "string") {
+        state.buffer.emit({ _tag: "GuardReported", report: params.data.value })
+      }
+    })
     .on(Script.realmDestroyed, (params, { state }) => {
       const realm = state.realms.get(params.realm)
       // One created and destroyed before its document committed never reached the model. Firefox destroys a closing
@@ -644,7 +653,8 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
       value: (value) => localValue(value, (handle) => reference(handle) ?? { type: "undefined" }),
       handle: reference,
       // A shared id names a node in every realm of its document
-      node: (node) => ({ sharedId: node.binding as Script.SharedId })
+      node: (node) => ({ sharedId: node.binding as Script.SharedId }),
+      channel: (name) => ({ type: "channel", value: { channel: name as Script.Channel } })
     }))
   const disown = (handles: Array<Script.Handle>, target: Script.Realm) =>
     state.buffer.start(

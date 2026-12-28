@@ -366,6 +366,11 @@ export type Fact =
    * (`Adapter.guardVerdicts`).
    */
   | { readonly _tag: "GuardDecided"; readonly token: string; readonly blocked: string | null }
+  /**
+   * What a pointer guard in one of the page's other documents says it saw, sent as it sees it: the guard's scope, its
+   * sequence number, and the press, separated by spaces (`Adapter.guardReports`).
+   */
+  | { readonly _tag: "GuardReported"; readonly report: string }
   /** Associates an already observed error document with an already ended navigation; never commits it again. */
   | {
     readonly _tag: "ErrorDocumentAttributed"
@@ -612,6 +617,8 @@ export type LocalValue =
   | { readonly _tag: "Value"; readonly value: RemoteValue }
   | { readonly _tag: "Handle"; readonly handle: HandleId }
   | { readonly _tag: "Node"; readonly node: NodeBinding }
+  /** A function that sends its argument to the adapter on the named channel, where the protocol has channels. */
+  | { readonly _tag: "Channel"; readonly name: string }
 
 /** A function to call in a realm. */
 export interface EvaluationCall {
@@ -1451,6 +1458,13 @@ export interface AdapterConnection {
    * on a gesture that starts one comes this way; a fill that works needs no reply.
    */
   readonly guardVerdicts?: string | undefined
+  /**
+   * The name of the channel that a pointer guard in one of a page's other documents reports on as it sees a press,
+   * which the adapter reports as a `GuardReported` fact; absent where that comes only as the reply that removes the
+   * guard. Such a document can end before its guard is removed, and where the removals take turns
+   * ({@link Adapter.answersInTurn}) that is later.
+   */
+  readonly guardReports?: string | undefined
   /**
    * Whether calls that L1 makes of several documents at once, a pointer guard's arming and removal, are better sent one
    * after the answer to the last. Firefox's WebSocket server holds an answer written straight after another until the

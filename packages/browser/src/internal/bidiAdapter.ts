@@ -702,6 +702,7 @@ export const connect = Effect.fnUntraced(
       releaseHandles: (list) => Evaluation.releaseHandles(state, list),
       textInsertion: "beforeInputAndEditingCommand",
       answersInTurn: true,
+      guardReports: Evaluation.strayGuardChannel,
       dispatchInput: (page, events, frame, lands) => Input.dispatchInput(state, page, events, frame, lands),
       contentFrame: (node) => Input.contentFrame(state, node),
       releaseNodes: () => Effect.void,

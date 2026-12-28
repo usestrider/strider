@@ -150,6 +150,7 @@ export interface Fold {
     decided: "route" | "default"
   ) => void
   readonly guardVerdict: (token: string) => Effect.Effect<Deferred.Deferred<string | null>>
+  readonly guardReports: (token: string) => Effect.Effect<ReadonlyArray<string>>
   readonly forgetGuard: (token: string) => Effect.Effect<void>
   readonly register: <K extends "promptHandlers" | "chooserHandlers">(
     page: Model.PageEntry,
@@ -691,6 +692,7 @@ export const make = Effect.fnUntraced(function*(options: {
 
   // The pointer guards whose verdict an action waits for, by token, until it has it
   const guards = new Map<string, Deferred.Deferred<string | null>>()
+  const reports = new Map<string, Array<string>>()
 
   // ── Ending things ──
 
@@ -1543,6 +1545,12 @@ export const make = Effect.fnUntraced(function*(options: {
           }
           return
         }
+        case "GuardReported": {
+          // `scope seq saw`; a report nothing waits for is dropped
+          const seqEnd = fact.report.indexOf(" ", fact.report.indexOf(" ") + 1)
+          reports.get(fact.report.slice(0, seqEnd))?.push(fact.report.slice(seqEnd + 1))
+          return
+        }
         case "ErrorDocumentAttributed": {
           // The document tree is left as it is: the original observation already changed it, and late attribution
           // of an ended document must not revive it or reset the current page's readiness. The navigation's
@@ -2140,7 +2148,17 @@ export const make = Effect.fnUntraced(function*(options: {
         guards.set(token, verdict)
         return verdict
       })),
-    forgetGuard: (token) => apply(Effect.sync(() => void guards.delete(token))),
+    forgetGuard: (token) =>
+      apply(Effect.sync(() => {
+        guards.delete(token)
+        reports.delete(token)
+      })),
+    guardReports: (token) =>
+      apply(Effect.sync(() => {
+        const seen: Array<string> = []
+        reports.set(token, seen)
+        return seen
+      })),
     register: (page, key, handler) =>
       scoped(
         update(page.state, (state) => ({ ...state, [key]: [...state[key], handler] })),

@@ -2968,7 +2968,9 @@ const runStrayPointerGuard = (
   scope: string,
   seq: number,
   id: Diagnostics.OperationId,
-  witness = false
+  witness = false,
+  /** The channel an arm reports on (`Adapter.guardReports`). */
+  channel?: string
 ): Effect.Effect<Option.Option<Adapter.RemoteValue>, SendFailure> =>
   Effect.suspend(() => {
     const entry = runtime.model.document(document)
@@ -2979,7 +2981,11 @@ const runStrayPointerGuard = (
       return yield* call(runtime, realm, functionDeclaration, [
         string(scope),
         number(seq),
-        ...(witness ? [boolean(true)] : [])
+        ...(channel !== undefined
+          ? [boolean(witness), { _tag: "Channel" as const, name: channel }]
+          : witness
+          ? [boolean(true)]
+          : [])
       ])
     })
     return Effect.raceFirst(
@@ -3015,12 +3021,35 @@ export const armStrayPointerGuard = (
   /** For a document the gesture is meant for: stop nothing, and note a press that lands. */
   witness = false
 ): Effect.Effect<void, SendFailure> =>
-  Effect.asVoid(runStrayPointerGuard(runtime, document, strayPointerGuardArm, scope, seq, id, witness))
+  Effect.asVoid(runStrayPointerGuard(
+    runtime,
+    document,
+    strayPointerGuardArm,
+    scope,
+    seq,
+    id,
+    witness,
+    runtime.model.adapter.guardReports
+  ))
 
 /** What a stray guard saw: a press it stopped, or, as a witness, one that landed where it was meant to. */
 export type StrayVerdict =
   | { readonly _tag: "Blocked"; readonly by: string; readonly pointerdown: boolean }
   | { readonly _tag: "Landed" }
+
+/** A stopped press as a guard says it, `+` or `-` then the element's description, checked. */
+const blockedVerdict = (saw: string): Option.Option<StrayVerdict> => {
+  const kind = saw.slice(0, 1)
+  if (kind !== "+" && kind !== "-") return Option.none()
+  return Option.map(
+    validateStrayBlocked(saw.slice(1)),
+    (by) => ({ _tag: "Blocked", by, pointerdown: kind === "+" })
+  )
+}
+
+/** What a guard's report says it saw (`Adapter.guardReports`), checked as a removal's answer is. */
+export const reportedStrayVerdict = (saw: string): Option.Option<StrayVerdict> =>
+  saw === "!" ? Option.some({ _tag: "Landed" }) : blockedVerdict(saw)
 
 /**
  * Removes the lightweight stray-document pointer guard `(scope, seq)` from `document` and returns what it saw, with
@@ -3039,12 +3068,7 @@ export const disarmStrayPointerGuard = (
       if (Option.isNone(value)) return Option.none()
       if (value.value.type === "boolean" && value.value.value === true) return Option.some({ _tag: "Landed" })
       if (value.value.type !== "string") return Option.none()
-      const kind = value.value.value.slice(0, 1)
-      if (kind !== "+" && kind !== "-") return Option.none()
-      return Option.map(
-        validateStrayBlocked(value.value.value.slice(1)),
-        (by) => ({ _tag: "Blocked", by, pointerdown: kind === "+" })
-      )
+      return blockedVerdict(value.value.value)
     }
   )
 

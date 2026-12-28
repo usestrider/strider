@@ -3375,19 +3375,21 @@ The calls that put the stray guards on, and that take every guard off, go to all
 Firefox. It answers calls sent together back to back, and holds an answer written straight after another until the first
 is acknowledged, about 40 ms on Linux, so a click on a page with iframes waited that long for nothing. There each call
 is sent once the one before it is answered, or that document's frame has or starts a navigation, the target's removal
-first; a request sent in between carries the acknowledgment. One sequence takes turns for 40 ms at most and then sends
-what is left together, so a document that never answers holds up the others no longer, nor do many iframes; arming and
-each removal are sequences of their own. The removals are all registered together, where no interruption can come
-between them, so an interruption still takes every guard off.
+first; a request sent in between carries the acknowledgment. A document that is navigating may answer only until the
+navigation commits, so a call whose frame, or a frame above it, has or starts one doesn't wait for its turn, and holds
+up none behind it. One sequence takes turns for 40 ms at most and then sends what is left together, so a document that
+never answers holds up the others no longer, nor do many iframes; arming and each removal are sequences of their own.
+The removals are all registered together, where no interruption can come between them, so an interruption still takes
+every guard off. Rejected: taking turns on every backend, which costs Chromium and WebKit a round trip for each
+document; asking all at once and then sending a small call to free the held answers, which is slower than not taking
+turns, since each extra answer adds a wait of its own; and not waiting for the other documents' answers, which changes
+what the guards decide.
 
-A document that is navigating may answer only until the navigation commits, so a call whose frame, or a frame above it,
-has or starts a navigation doesn't wait for its turn, and an undecided dialog that opens sends every call still waiting.
-The wait for another document's answer after the input follows from that: a navigation or a dialog that begins once the
-removals have started can find its removal not yet sent, or only just sent, so it ends the wait 40 ms after that removal
-was sent rather than at once, and a press another document stopped, or one a frame saw land, is still heard of. One
-already under way when the removals start ends it at once, as elsewhere. The target's removal goes first and waits for
-no turn, so its wait ends as on any other backend. Rejected: taking turns on every backend, which costs Chromium and WebKit a round trip for each document; and not waiting for the other
-documents' answers, which changes what the guards decide.
+A removal waiting its turn can find its document ended, and an ended document has no answer to give. So where the calls
+take turns, a guard in another document also reports what it sees as it sees it, over a BiDi channel its arming call
+passes it, which costs no command, and what it reported counts whether or not its removal is answered. A navigation or
+a dialog then ends the wait for a document's answer at once, as elsewhere. Rejected: waiting longer for the answers,
+which can't bring one from an ended document.
 
 The documents the target shows are not other documents. Where the point a gesture starts at is over an `iframe`,
 `frame`, `object`, or `embed` that is the target or inside it, the browser delivers the press to the document that
