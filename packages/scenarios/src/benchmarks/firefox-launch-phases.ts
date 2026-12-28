@@ -263,48 +263,55 @@ export const firefoxLaunchPhases = async (options: {
   }
 
   const caches = fs.mkdtempSync(path.join(os.tmpdir(), "strider-launch-cache-"))
-  // Once per checkout, before any worker starts: two arms share head's, and a rewrite under a starting one empties it
-  for (const root of [roots.base, roots.head]) {
-    const file = path.join(root, "packages/scenarios/src/benchmarks", workerFile)
-    // Read first: a checkout may be the driver itself
-    fs.writeFileSync(file, fs.readFileSync(path.join(import.meta.dirname, workerFile)))
-  }
-  const site = await start()
-  const worker = (arm: Arm) => {
-    const root = arm === "playwright" ? roots.driver : roots[arm === "cached" ? "head" : arm]
-    const file = path.join(root, "packages/scenarios/src/benchmarks", workerFile)
-    const log = fs.openSync(path.join(output, `${arm}.log`), "w")
-    const library = arm === "playwright" ? "playwright" : "strider"
-    const child = fork(file, [library, site.origin, executables[arm]], {
-      cwd: root,
-      stdio: ["ignore", log, log, "ipc"]
-    })
-    fs.closeSync(log)
-    // One request is outstanding at a time, so the next message answers it
-    const reply = () =>
-      new Promise<any>((resolve, reject) => {
-        const settle = (finish: () => void) => {
-          clearTimeout(timer)
-          child.off("message", received)
-          child.off("exit", exited)
-          finish()
-        }
-        const received = (message: any) =>
-          settle(() => message.error === undefined ? resolve(message) : reject(new Error(`${arm}: ${message.error}`)))
-        const exited = (code: number | null) => settle(() => reject(new Error(`${arm} worker exited with ${code}`)))
-        const timer = setTimeout(() => settle(() => reject(new Error(`${arm} worker did not answer`))), 120_000)
-        child.on("message", received)
-        child.on("exit", exited)
-      })
-    return { child, reply, ready: reply() }
-  }
-  const workers = {
-    base: worker("base"),
-    head: worker("head"),
-    cached: worker("cached"),
-    playwright: worker("playwright")
-  }
+  const children: Array<ReturnType<typeof fork>> = []
+  let site: Awaited<ReturnType<typeof start>> | undefined
   try {
+    // Once per checkout, before any worker starts: two arms share head's, and a rewrite under a starting one empties it
+    for (const root of [roots.base, roots.head]) {
+      const file = path.join(root, "packages/scenarios/src/benchmarks", workerFile)
+      // Read first: a checkout may be the driver itself
+      fs.writeFileSync(file, fs.readFileSync(path.join(import.meta.dirname, workerFile)))
+    }
+    site = await start()
+    const { origin } = site
+    const worker = (arm: Arm) => {
+      const root = arm === "playwright" ? roots.driver : roots[arm === "cached" ? "head" : arm]
+      const file = path.join(root, "packages/scenarios/src/benchmarks", workerFile)
+      const log = fs.openSync(path.join(output, `${arm}.log`), "w")
+      const library = arm === "playwright" ? "playwright" : "strider"
+      const child = fork(file, [library, origin, executables[arm]], {
+        cwd: root,
+        stdio: ["ignore", log, log, "ipc"]
+      })
+      children.push(child)
+      fs.closeSync(log)
+      // One request is outstanding at a time, so the next message answers it
+      const reply = () =>
+        new Promise<any>((resolve, reject) => {
+          const settle = (finish: () => void) => {
+            clearTimeout(timer)
+            child.off("message", received)
+            child.off("exit", exited)
+            finish()
+          }
+          const received = (message: any) =>
+            settle(() => message.error === undefined ? resolve(message) : reject(new Error(`${arm}: ${message.error}`)))
+          const exited = (code: number | null) => settle(() => reject(new Error(`${arm} worker exited with ${code}`)))
+          const timer = setTimeout(() => settle(() => reject(new Error(`${arm} worker did not answer`))), 120_000)
+          child.on("message", received)
+          child.on("exit", exited)
+        })
+      const ready = reply()
+      // A later worker can fail to start before anything awaits this one, which its kill then rejects
+      ready.catch(() => {})
+      return { child, reply, ready }
+    }
+    const workers = {
+      base: worker("base"),
+      head: worker("head"),
+      cached: worker("cached"),
+      playwright: worker("playwright")
+    }
     await Promise.all(Object.values(workers).map((each) => each.ready))
     const attempt = async (arm: Arm, log: boolean, cache = arm === "cached" ? `${caches}/filled` : undefined) => {
       const answer = workers[arm].reply()
@@ -353,8 +360,8 @@ export const firefoxLaunchPhases = async (options: {
       `${summarize(samples)}\n${fillSummary(fills)}\n${stallSummary(logged)}`
     )
   } finally {
-    killWorkers(Object.values(workers).map(({ child }) => child))
-    await site.close()
+    killWorkers(children)
+    await site?.close()
     fs.rmSync(caches, { recursive: true, force: true })
   }
 }
