@@ -755,6 +755,17 @@ describe("CDP input into an iframe that goes away", () => {
       key: "child",
       // Done once what the browser said before the end has reached the model
       ended: Effect.suspend(() => flush),
+      // A command is written before its reply says anything, the session's end included
+      sendOrdered(
+        this: ProtocolClient.Session,
+        commands: ReadonlyArray<Protocol.Command<string, unknown, void>>,
+        onWritten?: (() => void) | undefined
+      ) {
+        return Effect.suspend(() => {
+          onWritten?.()
+          return Effect.forEach(commands, (command) => this.send(command), { discard: true })
+        })
+      },
       send: (command: Protocol.Command<string, unknown, unknown>) =>
         Effect.suspend(() => {
           const name = record("child", command)
@@ -809,15 +820,47 @@ describe("CDP input into an iframe that goes away", () => {
   it.effect("ends a guarded gesture whose press the session ended under, and leaves the answer to the guard", () =>
     Effect.gen(function*() {
       const { state, page, sent, dispatch } = yield* setup("mousePressed", "removed")
-      assert.strictEqual(yield* dispatch(click, true), "FrameEnded")
+      assert.deepStrictEqual(yield* dispatch(click, true), { presses: 1 })
       assert.deepStrictEqual(sent, ["child mouseMoved", "child mousePressed"])
       assertCleared(state, page)
     }).pipe(Effect.scoped))
 
-  it.effect("sends nothing more where the session ends between a press and its release", () =>
+  it.effect("says no press was written where the session ends before one", () =>
+    Effect.gen(function*() {
+      const { sent, dispatch } = yield* setup("mouseMoved", "removed")
+      assert.deepStrictEqual(yield* dispatch(click, true), { presses: 0 })
+      assert.deepStrictEqual(sent, ["child mouseMoved"])
+    }).pipe(Effect.scoped))
+
+  it.effect("sends the keys after the pointer input to the page once the frame has ended", () =>
+    Effect.gen(function*() {
+      const { sent, dispatch } = yield* setup("mousePressed", "removed")
+      const key = (type: "down" | "up", name: string): Adapter.InputEvent => ({
+        _tag: "Key",
+        type,
+        key: name,
+        code: `${name}Left`,
+        text: Option.none(),
+        autoRepeat: false,
+        modifiers
+      })
+      // A gesture that names Shift with Control held lifts Control around it
+      const events = [key("up", "Control"), key("down", "Shift"), ...click, key("up", "Shift"), key("down", "Control")]
+      assert.deepStrictEqual(yield* dispatch(events, true), { presses: 1 })
+      assert.deepStrictEqual(sent, [
+        "page keyUp",
+        "page rawKeyDown",
+        "child mouseMoved",
+        "child mousePressed",
+        "page keyUp",
+        "page rawKeyDown"
+      ])
+    }).pipe(Effect.scoped))
+
+  it.effect("sends no more pointer input where the session ends between a press and its release", () =>
     Effect.gen(function*() {
       const { state, page, sent, dispatch } = yield* setup("mouseReleased", "removed")
-      assert.strictEqual(yield* dispatch(click, false), "FrameEnded")
+      assert.deepStrictEqual(yield* dispatch(click, false), { presses: 1 })
       assert.deepStrictEqual(sent, ["child mouseMoved", "child mousePressed", "child mouseReleased"])
       assertCleared(state, page)
     }).pipe(Effect.scoped))
@@ -827,7 +870,7 @@ describe("CDP input into an iframe that goes away", () => {
       const { state, page, sent, child, dispatch } = yield* setup("mouseMoved", "removed")
       state.heldButtons.set(page.id, 1)
       state.pressedOn.set(page.id, { target: child, x: 0, y: 0 })
-      assert.strictEqual(yield* dispatch([mouse("move", 1), mouse("up", 0)], false), "FrameEnded")
+      assert.deepStrictEqual(yield* dispatch([mouse("move", 1), mouse("up", 0)], false), { presses: 0 })
       assert.deepStrictEqual(sent.filter((each) => !each.startsWith("page Input.setInterceptDrags")), [
         "child mouseMoved"
       ])
@@ -842,7 +885,7 @@ describe("CDP input into an iframe that goes away", () => {
         { _tag: "Touch", type: "end", points: [], modifiers },
         { _tag: "Touch", type: "start", points: [{ id: 1, x: 10, y: 10 }], modifiers }
       ]
-      assert.strictEqual(yield* dispatch(events, false), "FrameEnded")
+      assert.deepStrictEqual(yield* dispatch(events, false), { presses: 1 })
       assert.deepStrictEqual(sent, ["child touchStart", "child touchEnd"])
       assert.isFalse(state.touchCapture.has(page.id))
     }).pipe(Effect.scoped))
@@ -866,7 +909,7 @@ describe("CDP input into an iframe that goes away", () => {
   it.effect("ends a gesture whose session ends with its frame still there", () =>
     Effect.gen(function*() {
       const { state, page, sent, dispatch } = yield* setup("mouseReleased", "stays")
-      assert.strictEqual(yield* dispatch(click, true), "FrameEnded")
+      assert.deepStrictEqual(yield* dispatch(click, true), { presses: 1 })
       assert.deepStrictEqual(sent, ["child mouseMoved", "child mousePressed", "child mouseReleased"])
       assertCleared(state, page)
     }).pipe(Effect.scoped))

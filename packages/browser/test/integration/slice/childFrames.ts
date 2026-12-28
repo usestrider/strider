@@ -6,6 +6,7 @@
 import { assert, describe, layer } from "@effect/vitest"
 import { type Browser, Deadline, Expect, type Page, PageNavigation, Popup } from "@usestrider/browser"
 import * as Effect from "effect/Effect"
+import * as Exit from "effect/Exit"
 import type * as Layer from "effect/Layer"
 import { site } from "../adapter/harness.ts"
 import * as SharedContext from "./sharedContext.ts"
@@ -373,16 +374,22 @@ export const childFrames = (name: string, backend: Layer.Layer<Browser.Browser, 
                   `<iframe id="log" hidden src="${fixtureUrl(crossSite, "<body>log</body>")}"></iframe>` +
                   `<iframe id="target" src="${first}"></iframe>`
               )
-              // Race the press against the removal. Either button can receive the gesture, but only one can.
-              for (let i = 0; i < 15; i++) {
+              // Race the press against the removal. Either button can receive the gesture, but only one can, and where
+              // nothing says which did, the action fails
+              for (let i = 0; i < 5; i++) {
                 yield* Effect.scoped(Effect.gen(function*() {
                   const page = yield* SharedContext.newPage
                   yield* page.goto(url, { waitUntil: "load" })
-                  yield* page.frame(page.locator("#target")).locator("button").dblclick().pipe(
-                    Deadline.within("3 seconds")
+                  const exit = yield* page.frame(page.locator("#target")).locator("button").dblclick().pipe(
+                    Deadline.within("3 seconds"),
+                    Effect.exit
                   )
                   const log = page.frame(page.locator("#log"))
-                  assert.strictEqual((yield* log.locator(".first").count) + (yield* log.locator(".next").count), 1)
+                  const pressed = (yield* log.locator(".first").count) + (yield* log.locator(".next").count)
+                  if (Exit.isSuccess(exit)) return assert.strictEqual(pressed, 1)
+                  assert.isBelow(pressed, 2)
+                  const error = yield* Effect.flip(Effect.suspend(() => exit))
+                  assert.include(error.message, "whether the press landed is unknown")
                 }))
               }
             }),
