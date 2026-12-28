@@ -17280,7 +17280,8 @@ describe("a route's answer to a request Firefox no longer holds", () => {
 })
 
 describe("a page's navigation to a scheme Firefox doesn't load itself", () => {
-  // Firefox sends a start and no end for a navigation the page starts to a scheme it doesn't load itself
+  // Where nothing opens the URL, Firefox sends a start and no end for a navigation the page starts to a scheme it
+  // doesn't load itself
   const pageStarts = Effect.fnUntraced(function*(replies: Readonly<Record<string, unknown>> = {}) {
     const world = yield* withPage(replies)
     const handlers = Navigation.register(Kit.handlers<State.Event>())
@@ -17384,6 +17385,60 @@ describe("a page's navigation to a scheme Firefox doesn't load itself", () => {
         facts.flatMap((fact) => fact._tag === "NavigationStarted" ? [fact.navigation] : []),
         [goto]
       )
+    }))
+
+  // With a site's handler for the scheme, Firefox can fail the first navigation before it starts the handler's
+  it.effect("reports one outcome when Firefox fails a navigation to a scheme after its start", () =>
+    Effect.gen(function*() {
+      const { ends, handlers, start, state } = yield* pageStarts()
+      start("C1", "scheme", "mailto:a@example.com")
+      handlers.apply("browsingContext.navigationFailed", {
+        context: "C1",
+        navigation: "scheme",
+        timestamp: 2,
+        url: "mailto:a@example.com"
+      }, { state })
+      const [ended, ...others] = yield* ends
+      assert.isEmpty(others)
+      assert.strictEqual(ended!.outcome._tag, "Failed")
+    }))
+
+  it.effect("leaves a goto its own navigation when Firefox fails a navigation to a scheme after its start", () =>
+    Effect.gen(function*() {
+      const url = "http://example.test/"
+      const entered = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      const { ends, facts, handlers, page, start, state } = yield* pageStarts({
+        "browsingContext.navigate": Effect.andThen(
+          Deferred.succeed(entered, undefined),
+          Effect.as(Deferred.await(release), { navigation: "command", url })
+        )
+      })
+      const goto = yield* Effect.forkChild(
+        Navigation.navigate(state, page.id, url, { referrer: Option.none(), referrerPolicy: Option.none() })
+      )
+      yield* Deferred.await(entered)
+      const id = page.expected.list[0]!.id
+      start("C1", "scheme", "mailto:a@example.com")
+      handlers.apply("browsingContext.navigationFailed", {
+        context: "C1",
+        navigation: "scheme",
+        timestamp: 2,
+        url: "mailto:a@example.com"
+      }, { state })
+      const command = { context: "C1", navigation: "command", timestamp: 3, url }
+      handlers.apply("browsingContext.navigationStarted", command, { state })
+      handlers.apply("browsingContext.navigationCommitted", command, { state })
+      handlers.apply("browsingContext.load", command, { state })
+      yield* Deferred.succeed(release, undefined)
+      assert.strictEqual(yield* Fiber.join(goto), id)
+      const [failed, committed, ...others] = yield* ends
+      assert.isEmpty(others)
+      assert.strictEqual(failed!.outcome._tag, "Failed")
+      assert.notStrictEqual(failed!.navigation, id)
+      assert.strictEqual(committed!.navigation, id)
+      assert.strictEqual(committed!.outcome._tag, "Committed")
+      assert.lengthOf(facts.filter((fact) => fact._tag === "NavigationStarted"), 2)
     }))
 
   it.effect("reports the page a site's handler for a scheme opens, under its own navigation", () =>
