@@ -341,7 +341,7 @@ export interface Queries<L> {
    * non-empty `aria-placeholder`, which is named by its `aria-labelledby`, `aria-label`, or `<label>`, or else by
    * the hint. Their descendants and referenced labels can still contribute to another element's name; an explicit
    * nameable role overrides the implicit role. A plain element whose `generic` role is implicit, such as a `div`,
-   * a `span`, or an `a` without `href`, takes its `aria-label`, `aria-labelledby`, or `title`.
+   * a `span`, or an `a` that isn't a link, takes its `aria-label`, `aria-labelledby`, or `title`.
    *
    * **Example** (Clicking Save, not Save draft)
    *
