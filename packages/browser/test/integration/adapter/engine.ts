@@ -6250,6 +6250,9 @@ document.getElementById("host").attachShadow({ mode: "open" }).innerHTML =
 </script>
 <button data-t class="u">i</button>
 <button data-t class="c">one<span><b style="display:block">word</b></span>two</button>
+<button data-t class="c">one<span><b style="display:block">word</b> </span>two</button>
+<button data-t class="c">one<span style="white-space:pre"><b style="display:block">word</b> </span>two</button>
+<button data-t class="c">one<span class="blkb" style="white-space:pre"> </span>two</button>
 <button data-t class="c"><div>one<span><div>word</div></span>two</div></button>
 <button data-t class="c"><span>one<b style="display:block">word</b>two</span></button>
 <button data-t class="c">one<span><u style="display:contents"><b style="display:block">word</b></u></span>two</button>
@@ -6295,6 +6298,9 @@ document.getElementById("host").attachShadow({ mode: "open" }).innerHTML =
               "ABC",
               "İ",
               "One Word two",
+              "One Word two",
+              "One Word Two",
+              "OneWord Two",
               "One Word two",
               "One Word two",
               "One Word two",
