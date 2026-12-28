@@ -8,17 +8,22 @@ import { Browser, BrowserWorker, Ledger } from "@usestrider/browser"
 import { WebKit } from "@usestrider/browser/webkit"
 import * as Effect from "effect/Effect"
 import * as Layer from "effect/Layer"
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner"
+import * as Random from "effect/Random"
+import * as Redacted from "effect/Redacted"
 import { site } from "../adapter/harness.ts"
 import { webkitgtk } from "../browsers.ts"
+import { silentListener } from "../silentListener.ts"
 import { socketConnector } from "../sockets.ts"
 import { startMiniBrowser, useXvfb } from "../stockWebKit.ts"
 import { connectionState } from "./connectionState.ts"
 
 const display = Layer.effectDiscard(useXvfb()).pipe(Layer.provide(NodeServices.layer))
 
-const launched = WebKit.layer({ executablePath: webkitgtk.executable }).pipe(
-  Layer.provide(Layer.mergeAll(NodeServices.layer, socketConnector, display))
-)
+const webkit = WebKit.layer({ executablePath: webkitgtk.executable })
+const platform = Layer.mergeAll(NodeServices.layer, socketConnector, display)
+
+const launched = webkit.pipe(Layer.provide(platform))
 
 connectionState(
   "WebKit",
@@ -43,24 +48,66 @@ it.live("an externally killed MiniBrowser ends only its independent context and 
     remove: () => Effect.void
   }
   return Effect.gen(function*() {
-    const browser = yield* Browser.Browser
-    const fixture = yield* site
-    const main = yield* browser.defaultContext.control
-    const mainPage = yield* main.newPage
-    const independent = yield* browser.newContext()
-    const page = yield* independent.newPage
-    const nextWorker = yield* BrowserWorker.next(page)
-    yield* page.goto(`${fixture.origin}/worker`)
-    const worker = yield* nextWorker
-    assert.lengthOf(pids, 2, "the default and independent contexts have separate processes")
-    yield* Effect.sync(() => process.kill(pids[1]!, "SIGKILL"))
-    const reasons = yield* Effect.all([independent.closed, page.closed, worker.closed], {
-      concurrency: "unbounded"
-    }).pipe(Effect.timeout("5 seconds"))
-    assert.deepStrictEqual(reasons.map((reason) => reason._tag), ["BrowserCrashed", "BrowserCrashed", "BrowserCrashed"])
-    assert.isTrue(yield* browser.isConnected)
-    assert.deepStrictEqual((yield* browser.contexts).map((context) => context.id), [main.id])
-    yield* mainPage.goto(`${fixture.origin}/hello`)
-    assert.strictEqual((yield* mainPage.status)._tag, "Open")
-  }).pipe(Effect.scoped, Effect.provide(launched.pipe(Layer.provide(Layer.succeed(Ledger.CurrentLedger, ledger)))))
+    const taken = yield* silentListener(() => {})
+    const spawner = yield* ChildProcessSpawner.ChildProcessSpawner
+    const random = yield* Random.Random
+    // Armed before each launch, so that its first draw is the taken port
+    let takeNext = true
+    const scripted: typeof random = {
+      nextIntUnsafe: () => random.nextIntUnsafe(),
+      nextDoubleUnsafe: () => {
+        if (!takeNext) return random.nextDoubleUnsafe()
+        takeNext = false
+        // nextIntBetween includes both ends of 49152–65535.
+        return (taken - 49152 + 0.5) / 16384
+      }
+    }
+    const ports: Array<number> = []
+    const observing = ChildProcessSpawner.make(Effect.fnUntraced(function*(command) {
+      if (command._tag === "StandardCommand") {
+        const endpoint = command.options.env?.["WEBKIT_INSPECTOR_SERVER"]
+        if (endpoint !== undefined) {
+          const value = Redacted.isRedacted(endpoint) ? Redacted.value(endpoint) : endpoint
+          ports.push(Number(value.split(":")[1]))
+        }
+      }
+      return yield* spawner.spawn(command)
+    }))
+    const colliding = webkit.pipe(
+      Layer.provide(Layer.mergeAll(
+        Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, observing),
+        Layer.succeed(Random.Random, scripted),
+        Layer.succeed(Ledger.CurrentLedger, ledger)
+      )),
+      Layer.provide(platform)
+    )
+    yield* Effect.gen(function*() {
+      const browser = yield* Browser.Browser
+      const fixture = yield* site
+      const main = yield* browser.defaultContext.control
+      const mainPage = yield* main.newPage
+      takeNext = true
+      const independent = yield* browser.newContext()
+      const page = yield* independent.newPage
+      const nextWorker = yield* BrowserWorker.next(page)
+      yield* page.goto(`${fixture.origin}/worker`)
+      const worker = yield* nextWorker
+      // Each launch's first MiniBrowser was given the taken port, and another followed it on another port
+      assert.deepStrictEqual(ports.map((port) => port === taken), [true, false, true, false])
+      assert.lengthOf(pids, 2, "the default and independent contexts have separate processes")
+      yield* Effect.sync(() => process.kill(pids[1]!, "SIGKILL"))
+      const reasons = yield* Effect.all([independent.closed, page.closed, worker.closed], {
+        concurrency: "unbounded"
+      }).pipe(Effect.timeout("5 seconds"))
+      assert.deepStrictEqual(reasons.map((reason) => reason._tag), [
+        "BrowserCrashed",
+        "BrowserCrashed",
+        "BrowserCrashed"
+      ])
+      assert.isTrue(yield* browser.isConnected)
+      assert.deepStrictEqual((yield* browser.contexts).map((context) => context.id), [main.id])
+      yield* mainPage.goto(`${fixture.origin}/hello`)
+      assert.strictEqual((yield* mainPage.status)._tag, "Open")
+    }).pipe(Effect.provide(colliding))
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 }, 60_000)
