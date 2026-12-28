@@ -2796,9 +2796,10 @@ export const insertedLineBreak = (
  * held. Once blocked, that event and every remaining guarded event are stopped, and the guard notes whether it was a
  * `pointerdown`: a tap that began in a frame its `touchstart` removed can reach the parent document from its
  * `mousedown` on, which only the target's verdict tells apart. As a `witness` it stops nothing, and only notes such an
- * event.
+ * event. Given a `report` function, it also calls it as it first stops or notes a press, with `scope seq saw`, where
+ * `saw` is what the disarm script would return, or `!` for a witness.
  */
-export const strayPointerGuardArm = `function(scope, seq, witness) {
+export const strayPointerGuardArm = `function(scope, seq, witness, report) {
   if (typeof scope !== "string" || typeof seq !== "number" || !Number.isFinite(seq)) return;
   const key = Symbol.for("@usestrider/browser/strayPointerGuard");
   let root = globalThis[key];
@@ -2879,11 +2880,18 @@ export const strayPointerGuardArm = `function(scope, seq, witness) {
       for (const type of GUARDED) window.removeEventListener(type, handler, true);
     }
   };
+  // Says what the guard saw as it sees it, for a caller whose document may end before the guard can be removed
+  const send = (saw) => {
+    if (typeof report === "function") report(scope + " " + seq + " " + saw);
+  };
   const handler = (event) => {
     if (!event.isTrusted) return;
     // A witness, in a document the gesture is meant for, only notes that a press landed
     if (witness === true) {
-      if (STARTS.has(event.type)) entry.landed = true;
+      if (STARTS.has(event.type) && !entry.landed) {
+        entry.landed = true;
+        send("!");
+      }
       return;
     }
     if (entry.blocked === null) {
@@ -2891,6 +2899,7 @@ export const strayPointerGuardArm = `function(scope, seq, witness) {
       entry.pointerdown = event.type === "pointerdown";
       const target = typeof event.composedPath === "function" ? event.composedPath()[0] : event.target;
       entry.blocked = describe(target);
+      send((entry.pointerdown ? "+" : "-") + entry.blocked);
     }
     event.preventDefault();
     event.stopImmediatePropagation();
