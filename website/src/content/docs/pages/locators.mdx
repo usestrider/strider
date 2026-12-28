@@ -490,6 +490,7 @@ frames rather than reconstructing original corners or measuring painted pixels.
 
 Chromium and WebKit use native frame point conversion. Firefox composes the 2D transforms and CSS zoom on a frame
 and its ancestors. A frame that perspective or preserved 3D depth takes out of its plane, or that is on a motion path
-with an automatic angle over a shape other than `path()`, fails with descriptive typed `Unsupported` on Firefox, and an action on an element in it waits until its deadline.
+with an automatic angle over a shape other than `path()`, at a corner of one, or at a distance other than a length, a
+percentage, or `calc()` of one of each, fails with descriptive typed `Unsupported` on Firefox, and an action on an element in it waits until its deadline.
 These frame limits do not prevent reading a top-level target's own browser rect. Browser defaults stay unchanged; no
 launch profile or preference is required.

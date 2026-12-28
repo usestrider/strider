@@ -109,7 +109,7 @@ export const capabilities = (
         "requires a freshly launched browser; one credential pair per proxy endpoint for the connection lifetime"
       ]),
       entry("boundingBox.frameTransforms", "partial", [
-        "A frame that perspective or preserved 3D depth takes out of its plane, or on a motion path with an automatic angle over a shape other than path(), has Unsupported boxes; actions on elements in it time out, and page.mouse input into it is Unsupported where it is cross-site"
+        "A frame that perspective or preserved 3D depth takes out of its plane, or on a motion path with an automatic angle over a shape other than path(), at a corner of one, or at a distance other than a length, a percentage, or calc() of one of each, has Unsupported boxes; actions on elements in it time out, and page.mouse input into it is Unsupported where it is cross-site"
       ]),
       entry("isolatedWorlds", "supported"),
       entry("pauseOnStart.frames", "supported", [

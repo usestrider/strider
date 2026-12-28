@@ -476,7 +476,8 @@ frames, rather than reconstructing layout or original corners. Native frame conv
 reliable. Stock Firefox has none, so it composes the 2D linear part of the transforms and zoom on a frame and its
 ancestors and takes the translation from the browser's own bounding rect. It refuses, with a descriptive typed
 Unsupported, only what that can't give: perspective or preserved 3D depth that takes the frame out of its plane, a motion
-path with an automatic angle over a shape other than `path()`, and a composed size that the rect doesn't have. This isn't a layout solver: it reads each
+path with an automatic angle over a shape other than `path()`, at a corner of one, or at a distance other than a length, a percentage, or `calc()` of one of each,
+and a composed size that the rect doesn't have. This isn't a layout solver: it reads each
 element's computed transforms, never positions or sizes it would have to lay out, and checks the result against
 the rect. Target camera clipping and motion paths retain the browser rect. Stock defaults remain unchanged, without
 a launch-profile prerequisite. Rejected: refusing every turned frame, layout solvers, handwritten CSS grouping and

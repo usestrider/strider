@@ -261,10 +261,10 @@ const originOf = (navigable: NavigableEntry): string | undefined => {
 
 /**
  * Whether a context holds, at any depth, a frame whose origin isn't its parent's: where the search for the frame
- * under a point looks further. Firefox divides input by site (`crossesSite`), and origin is narrower, so this also
- * holds for a frame of the same site and another origin, which costs a call it didn't need. It is kept so, as are the
- * pointer's moves between frames (`ownOrigin`), since that is how untransformed frames get their input. Whether a
- * frame needs its plane read is by site, as a plane that isn't needed may be one that can't be read.
+ * under a point looks further. Input goes to the outermost context of the frame's site (`delivered`), and origin is
+ * narrower than site, so this also holds for a frame of the same site and another origin, which costs a call. Only the
+ * pointer's moves between frames go by origin (`ownOrigin`). Whether a frame needs its plane read is by site
+ * (`crossesSite`), as a plane that isn't needed may be one that can't be read.
  */
 const crossesOrigin = (navigable: NavigableEntry): boolean =>
   [...navigable.children].some((child) => originOf(child) !== originOf(navigable) || crossesOrigin(child))

@@ -284,19 +284,21 @@ Firefox's own.
 
 **HTML drag and drop needs [`html: "synthetic"`](/docs/pages/actions#dragging):** Firefox starts a native drag but never drops it.
 
-**Input into a cross-site frame goes to the frame's document,** since Firefox doesn't route page coordinates into
-it. Strider also moves the pointer of each document above the frame onto its `iframe` as it enters, and moves the
-frame's to its right edge as it leaves, so every document it crosses, frames nested in frames included, fires its
-`mouseover`, `mouseout`, `mouseenter`, and `mouseleave`. A drag between documents goes to the first one alone: while a button pressed in a cross-site frame is held, a
-[`page.mouse`](/docs/pages/actions#the-keyboard-and-the-mouse) move outside the frame isn't sent, and the release is sent at the
-pointer's last point inside it.
+**Input into a cross-site frame goes to the frame's document,** since Firefox doesn't route page coordinates into it.
+Strider also moves the pointer of each document above the frame onto its `iframe` as it enters, and moves the frame's to
+its right edge as it leaves, so every document it crosses, frames nested in frames included, fires its `mouseover`,
+`mouseout`, `mouseenter`, and `mouseleave`. A drag between a cross-site frame and another document stays in the one it
+started in. While a button pressed in a cross-site frame is held, a
+[`page.mouse`](/docs/pages/actions#the-keyboard-and-the-mouse) move outside the frame isn't sent, and the release is
+sent at the pointer's last point inside it.
 
-**A frame turned in 3D may be out of reach.** Firefox gives Strider no way to map a point into a frame that
-perspective or preserved 3D depth takes out of its plane, or that is on a motion path with an automatic angle over a shape other than `path()`. An action on an element in one
-times out, saying so, and [`boundingBox`](/docs/pages/locators#reading-a-position) fails with `Unsupported`, as does
-[`page.mouse`](/docs/pages/actions#the-keyboard-and-the-mouse) input into a cross-site one, or into a
-cross-site frame inside one, with nothing sent. A frame that is scaled, rotated,
-skewed, or zoomed in the page's plane works.
+**A frame turned in 3D may be out of reach.** Firefox gives Strider no way to map a point into a frame that perspective
+or preserved 3D depth takes out of its plane, or that is on a motion path with an automatic angle over a shape other
+than `path()`, at a corner of one, or at a distance other than a length, a percentage, or `calc()` of one of each. An
+action on an element in one times out, saying so, and [`boundingBox`](/docs/pages/locators#reading-a-position) fails
+with `Unsupported`, as does [`page.mouse`](/docs/pages/actions#the-keyboard-and-the-mouse) input into a cross-site one,
+or into a cross-site frame inside one, with nothing sent. A frame that is scaled, rotated, skewed, or zoomed in the
+page's plane works.
 
 **A consumed user gesture isn't granted again on the next evaluation.** On Firefox, once the page uses up a user
 gesture, as by opening a file picker or a popup, the next evaluation with

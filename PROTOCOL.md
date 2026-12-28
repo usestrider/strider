@@ -122,7 +122,9 @@ interface ErrorMatcher {
   site, so this looks further than it needs to for one of the same site and another origin): it reads that context's frame boxes once in an operation, in a sandbox, sends a point outside them on the
   context, and hit-tests a point inside one with one `script.callFunction` a level, through open shadow roots, sending
   pointer input to the outermost context of the frame's site, at the point mapped into it: Firefox takes a point sent
-  to a frame's context below that one as if CSS had moved no frame between them. Firefox divides this by site, so a
+  to a frame's context below that one as if CSS had moved no frame between them. So a frame gets input of its own only
+  where it is cross-site to its parent; a frame of its parent's site gets its input through the outermost context of
+  that site, and only the pointer's moves between frames, below, go by origin. Firefox divides input by site, so a
   frame's plane is read only where the frame, or one it holds, is cross-site. BiDi refuses a point outside the viewport
   of the context it is sent to, so a move outside a cross-site frame while a button is held there is left out, and the
   release is sent at the pointer's last point in the frame. Neither
