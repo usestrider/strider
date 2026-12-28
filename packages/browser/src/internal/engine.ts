@@ -4590,8 +4590,7 @@ export function engine(
       return label
     }
     // 2D: the host language's label, `label` elements first
-    // A native option is named as any other whatever its role, as Chromium names it
-    const presentational = !isHTML(element, "option") && (role === "none" || role === "presentation")
+    const presentational = !namedWhateverRole(element) && (role === "none" || role === "presentation")
     const labelled = presentational ? null : labelElementsName(element, context)
     if (labelled !== null) {
       nameSource(context, element, "native")
@@ -4636,7 +4635,7 @@ export function engine(
         return content
       }
     }
-    // 2I: the tooltip, except on a presentational element other than a native option, then an image input's default, then a placeholder
+    // 2I: the tooltip, except on a presentational element other than a native option or option group, then an image input's default, then a placeholder
     const title = presentational ? "" : dom.getAttribute(element, "title") ?? ""
     if (title.trim() !== "") {
       nameSource(context, element, "title")
@@ -4693,6 +4692,15 @@ export function engine(
     return name.trim() === "" ? null : name
   }
 
+  /** A native option or option group is named as any other element whatever its role, as Chromium names it. */
+  const namedWhateverRole = (element: Element): boolean => isHTML(element, "option") || isHTML(element, "optgroup")
+
+  /**
+   * Whether an option group's `label` attribute says nothing: it holds only white space. Chromium reads a non-breaking
+   * space, a narrow one, a paragraph separator, and a byte order mark as text.
+   */
+  const blankGroupLabel = (label: string): boolean => /^[^\S\u00a0\u2029\u202f\ufeff]*$/.test(label)
+
   /**
    * The host language's name from a source other than `label` elements, as Chromium computes it: the text of the
    * first one that gives it, else `null`, which leaves the computation to go on to content and the title. A
@@ -4735,6 +4743,21 @@ export function engine(
       return name
     }
     const first = (selector: string) => elementsOf(dom.children(element)).find((child) => dom.matches(child, selector))
+    if (isHTML(element, "optgroup")) {
+      // Returned as written: the whole name is flattened at the end, which keeps the non-breaking spaces inside it
+      const label = dom.getAttribute(element, "label") ?? ""
+      if (!blankGroupLabel(label)) {
+        if (inField(element)) context.contribution.fieldContent = true
+        return label
+      }
+      // Without a label, Chromium takes the text of a `legend` child, as written, even when it's only white space
+      const legend = first("legend")
+      if (legend === undefined) return null
+      const name = textOfNode(legend)
+      if (name === "") return null
+      if (textContainsField(legend)) context.contribution.fieldContent = true
+      return name
+    }
     if (isHTML(element, "fieldset")) {
       const legend = first("legend")
       return legend === undefined ? null : given(nameOfElement(legend, reference(context, legend)))
@@ -4777,8 +4800,8 @@ export function engine(
    */
   const prohibitsName = (element: Element, role: string | null): boolean =>
     role !== null && NAME_PROHIBITED.has(role) && (role !== "generic" || explicitRole(element) === "generic") &&
-    // A presentational native option keeps its name, as Chromium has it
-    !(isHTML(element, "option") && presentational(role))
+    // A presentational native option or option group keeps its name, as Chromium has it
+    !(namedWhateverRole(element) && presentational(role))
 
   /** An element's accessible name, as a flat string. With `includeHidden`, hidden descendants count too. */
   const accessibleName = (element: Element, includeHidden: boolean): string => {
@@ -9375,24 +9398,37 @@ export function engine(
       contents(node, shown)
       reader.text?.(separator, node)
     }
-    const contents = (parent: Node, shown = true): void => {
+    // `named` says the parent's `label` attribute names its node, so the label isn't text within it
+    const contents = (parent: Node, shown = true, named = false): void => {
       if (!(isElement(parent))) {
         for (const child of renderedChildNodes(parent)) visit(child, shown)
         return
       }
       if (!skipsContent(parent)) {
         if (shown) {
-          reader.text?.(cssContent(parent, "::before") ?? "", parent)
+          const before = cssContent(parent, "::before") ?? ""
+          // Firefox draws an option group's label as its `::before`, after a zero-width space. An author's own says
+          // something else.
+          const drawnLabel = named && optionLabelIsBefore &&
+            flatString(before) === flatString(dom.getAttribute(parent, "label") ?? "")
+          reader.text?.(drawnLabel ? "" : before, parent)
           reader.text?.(generatedObjectChildren(parent), parent)
         }
-        // A native option with a label shows that in place of its child nodes, in stock WebKit only inside a
-        // `select`. Where the browser draws the label as the option's own `::before`, it has been read, or an
-        // author's `::before` shows instead of it.
-        const label = isHTML(parent, "option") && (!webkit || selectOf(parent) !== null)
+        // A native option with a label shows that in place of its child nodes, and an option group shows its label
+        // before them, in stock WebKit only inside a `select`. Where the browser draws the label as the element's
+        // own `::before`, it has been read, or an author's `::before` shows instead of it.
+        const option = isHTML(parent, "option")
+        const label = (option || isHTML(parent, "optgroup")) && (!webkit || selectOf(parent) !== null)
           ? dom.getAttribute(parent, "label") ?? ""
           : ""
-        if (label === "") { for (const child of renderedChildNodes(parent)) visit(child, shown) }
-        else if (shown && !optionLabelIsBefore) reader.text?.(label, parent)
+        // An option group's label isn't listed where it names the group's node, or where Chromium doesn't draw it:
+        // beside a `legend` child
+        const unlisted = !option && (named ||
+          (!webkit && elementsOf(dom.children(parent)).some((child) => isHTML(child, "legend"))))
+        if (label !== "" && shown && !optionLabelIsBefore && !unlisted) {
+          reader.text?.(option ? label : ` ${label} `, parent)
+        }
+        if (label === "" || !option) { for (const child of renderedChildNodes(parent)) visit(child, shown) }
         if (shown) reader.text?.(cssContent(parent, "::after") ?? "", parent)
       }
       // Owned elements follow the parent's contents and are judged where they render.
@@ -9449,7 +9485,7 @@ export function engine(
   }
 
   /** The nodes under `parent`: text runs merged, elements without a role giving theirs to the parent. */
-  const childrenOf = (parent: Node, level: number, walk: Walk): Array<SnapNode> => {
+  const childrenOf = (parent: Node, level: number, walk: Walk, named = false): Array<SnapNode> => {
     const out: Array<SnapNode> = []
     let pending = ""
     const flush = () => {
@@ -9475,7 +9511,7 @@ export function engine(
         return true
       },
       owns: (owner) => walk.owns.get(owner) ?? []
-    }).contents(parent)
+    }).contents(parent, true, named)
     flush()
     return out
   }
@@ -9587,9 +9623,9 @@ export function engine(
    * The nodes under a node at `level`. At the depth limit they are dropped, unless they are a single text run, which
    * reads as the node's own text; past it they aren't walked.
    */
-  const childrenWithin = (parent: Node, level: number, walk: Walk): Array<SnapNode> => {
+  const childrenWithin = (parent: Node, level: number, walk: Walk, named = false): Array<SnapNode> => {
     if (walk.boxless || (walk.depth !== null && level > walk.depth)) return []
-    const children = childrenOf(parent, level + 1, walk)
+    const children = childrenOf(parent, level + 1, walk, named)
     if (walk.depth === null || level < walk.depth) return children
     return children.length === 1 && children[0]!.role._tag === "Aria" && children[0]!.role.role === "text"
       ? children
@@ -9645,12 +9681,14 @@ export function engine(
       }
     // Only a role that takes a level has one, so an h2 with role="tab" has none
     const level_ = role._tag === "Aria" && LEVEL_ROLES.has(role.role) ? levelOf(element) : 0
-    let children = frame ? [] : childrenWithin(element, level, walk)
+    const source = nameSources.get(element)
+    const labelNamed = source === "native" && isHTML(element, "optgroup") &&
+      !blankGroupLabel(dom.getAttribute(element, "label") ?? "")
+    let children = frame ? [] : childrenWithin(element, level, walk, labelNamed)
     // Text that only repeats the node's name isn't a node of its own. A name from content, or from an option's
     // text, spaces its parts differently from text, so white space doesn't count between those two. A `label`
     // attribute is taken as written, so its white space does.
     const unspaced = (text: string): string => text.replace(/\s+/g, "")
-    const source = nameSources.get(element)
     const compared =
       source === "content" || (source === "native" && isHTML(element, "option") && !dom.getAttribute(element, "label"))
         ? unspaced
