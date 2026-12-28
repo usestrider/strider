@@ -193,11 +193,12 @@ it("ends at its own time limit, with its browser, when the browser runs inside t
   expectFailedRun(output, "Comparison exceeded 90 minutes")
 }, 60_000)
 
-it("ends the Firefox phases run if a later worker's log cannot be opened", () => {
+const runFirefoxPhases = (failure: "log" | "deadline") => {
   const stubs = directory("phases-stubs-")
   const output = directory("phases-out-")
   // Opening the second log fails after the base worker and the local site have started.
-  fs.mkdirSync(path.join(output, "head.log"))
+  if (failure === "log") fs.mkdirSync(path.join(output, "head.log"))
+  const pids = path.join(stubs, "pids")
   const preload = path.join(stubs, "phases.mjs")
   const version = JSON.parse(
     fs.readFileSync(path.join(repository, "packages/browser/test/integration/browsers.json"), "utf8")
@@ -207,11 +208,25 @@ it("ends the Firefox phases run if a later worker's log cannot be opened", () =>
     preload,
     `
 import childProcess from "node:child_process"
+import * as fs from "node:fs"
 import { syncBuiltinESMExports } from "node:module"
 if (process.send) {
-  process.on("message", () => {})
+  process.on("message", () => {
+    // A pending browser operation keeps the worker alive even after IPC disconnects.
+    setInterval(() => {}, 1000)
+    fs.appendFileSync(${JSON.stringify(pids)}, String(process.pid))
+  })
   process.send({ ready: true })
   await new Promise(() => {})
+}
+// Let the comparison expire only once a worker has taken a request.
+if (${failure === "deadline"}) {
+  const original = globalThis.setTimeout
+  globalThis.setTimeout = (run, ms, ...args) => {
+    if (ms !== 90 * 60_000) return original(run, ms, ...args)
+    const check = () => fs.existsSync(${JSON.stringify(pids)}) ? run() : original(check, 20)
+    return original(check, 20)
+  }
 }
 childProcess.execFileSync = (_, args) => args[0] === "build" ? "/unused" : "Chromium ${version}"
 syncBuiltinESMExports()
@@ -250,8 +265,25 @@ syncBuiltinESMExports()
       timeout: 15_000
     }
   )
+  return { result, output, stubs, active: started(pids) }
+}
+
+it("ends the Firefox phases run if a later worker's log cannot be opened", () => {
+  const { output, result } = runFirefoxPhases("log")
   expect(fs.existsSync(path.join(output, "base.log"))).toBe(true)
   expect(result.stderr).toContain("head.log")
   expect(result.error, "the driver ended by itself").toBeUndefined()
   expect(result.status).toBe(1)
+}, 30_000)
+
+it("ends the active Firefox phases worker and removes its cache at the comparison deadline", async () => {
+  const { active, output, result, stubs } = runFirefoxPhases("deadline")
+  expect(active, result.stderr).toHaveLength(1)
+  expect(result.error).toBeUndefined()
+  expect(result.status).toBe(1)
+  expectFailedRun(output, "Comparison exceeded 90 minutes")
+  await expect.poll(() => ({
+    workers: active.filter(alive),
+    caches: fs.readdirSync(stubs).filter((name) => name.startsWith("strider-launch-cache-"))
+  })).toEqual({ workers: [], caches: [] })
 }, 30_000)
