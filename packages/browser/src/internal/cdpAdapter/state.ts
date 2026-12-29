@@ -157,6 +157,8 @@ export interface TargetEntry {
   origin?: string | undefined
   /** Override kinds this target's session has switched on that Chromium keeps per renderer (`declare.ts`). */
   switchedOn?: Set<Adapter.Override["_tag"]> | undefined
+  /** The isolate of the renderer a page or frame runs in, read once a setting that renderers share applies to it. */
+  renderer?: string | undefined
   /** Override kinds added, updated, or released while this target's renderer was gone. */
   missedOverrides?: Set<Adapter.Override["_tag"]> | undefined
   /** Whether init scripts were added or released while this target's renderer was gone. */

@@ -43,11 +43,11 @@ import {
   carryIntercepts,
   configureDedicatedWorker,
   configureTarget,
-  heldElsewhere,
   configureWorker,
+  heldElsewhere,
   mirrorForServiceWorker,
   reconcileTarget,
-  resendSwitches,
+  restoreSettings,
   type Setup
 } from "./declare.ts"
 import * as HostBridge from "./hostBridge.ts"
@@ -679,7 +679,7 @@ const endTarget = (state: State, target: TargetEntry, reason: Protocol.SessionEn
   const { surviving } = dropTargetState(state, target, `cdp: the ${target.kind}'s session ended (${reason.why})`)
   for (const held of surviving) state.buffer.later(carryIntercepts(state, held).pipe(Effect.ignore))
   state.targets.delete(session)
-  state.buffer.later(resendSwitches(state, target, ["FocusEmulation"]))
+  state.buffer.later(restoreSettings(state, target))
   if (state.targetsById.get(target.targetId) === target) state.targetsById.delete(target.targetId)
   if (target.kind === "worker") settleWithoutWorkers(state, target)
   // A service worker Strider let go of runs until Chromium ends it, which `Target.targetDestroyed` reports

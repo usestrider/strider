@@ -317,58 +317,169 @@ const emulateFocus = (target: TargetEntry, enabled: boolean, on: Send) =>
     return Emulation.setFocusEmulationEnabled({ enabled }).pipe(on)
   })
 
+type Kind = Adapter.Override["_tag"]
+
+/** The settings Chromium keeps for a page's part in one renderer, which every session attached there writes. */
+const pageKinds: ReadonlyArray<Kind> = ["JavaScriptEnabled", "Touch", "Media", "FocusEmulation"]
+
+/** The settings Chromium keeps for a whole renderer process, whichever pages it holds. */
+const processKinds: ReadonlyArray<Kind> = ["Locale", "TimeZone", "CpuThrottling", "Offline", "NetworkConditions"]
+
+/** The settings Chromium resets as any session closes, even one that never set them. */
+const anySessionKinds: ReadonlyArray<Kind> = ["Media", "Offline", "NetworkConditions"]
+
 /**
- * Chromium turns a per-renderer switch off as a session that turned it on closes, though others of the page in that
- * renderer still have it: it is sent again to the page's other frames that do. Which of them shared the ended one's
- * renderer isn't known, so all of them get it. A frame that another frame's session attached may have taken it into
- * the main-frame renderer, so the page's session sends it again too, whatever became of the frame's own commands.
+ * Whether restoring a target's settings can depend on knowing its renderer. Focus emulation alone doesn't ask: with
+ * the renderer unknown it is sent to every frame that had it.
  */
-export const resendSwitches = (
+const tracksRenderer = (kind: Kind) =>
+  kind !== "FocusEmulation" && (pageKinds.includes(kind) || processKinds.includes(kind))
+
+/** Network emulation is one pair of commands, whichever of its two kinds asks for it. */
+const restorable = (kinds: ReadonlyArray<Kind>) =>
+  kinds.includes("Offline") ? kinds.filter((kind) => kind !== "NetworkConditions") : kinds
+
+const restoreTargets = (state: State, page: PageEntry) =>
+  [...state.targets.values()].filter((target) =>
+    (target.kind === "page" || target.kind === "iframe") && !target.ended &&
+    !rendererGone(target) && target.page !== undefined && target.page.context === page.context &&
+    !target.page.ended && target.page.closing === undefined
+  )
+
+/** Sends a target the settings in force for its page, of the kinds given. */
+const sendAgain = (state: State, target: TargetEntry, kinds: ReadonlyArray<Kind>) =>
+  withOverrides(
+    target,
+    Effect.suspend(() => {
+      const overrides = state.registry.overrides(placement(target.page!))
+      return Effect.forEach(
+        restorable(kinds.filter((kind) => overrides.has(kind) || kind === "FocusEmulation")),
+        (kind) => {
+          if (kind === "FocusEmulation" && !target.switchedOn?.has(kind)) return Effect.void
+          if (kind !== "JavaScriptEnabled") return applyOverride(state, target, kind, overrides)
+          // Chromium ignores a session disabling scripts that has them disabled, so it is told they're on first.
+          // Both are written before either reply.
+          const override = overrides.get(kind)
+          if (override?._tag !== "JavaScriptEnabled" || override.enabled) return Effect.void
+          const on = liveRenderer(target)
+          return Effect.all([
+            on(Emulation.setScriptExecutionDisabled({ value: false })),
+            on(Emulation.setScriptExecutionDisabled({ value: true }))
+          ], { concurrency: "unbounded", discard: true })
+        },
+        { discard: true }
+      )
+    })
+  ).pipe(Effect.ignore)
+
+/**
+ * Chromium resets what a closing session had set for everything that shares its renderer, so the settings in force
+ * are sent again there: what a page keeps for its part of the renderer to one target of the page, and what the
+ * process keeps to one target in it. A target whose renderer isn't known counts as sharing it, except that scripts
+ * are only toggled in a renderer known to be the reset one: elsewhere, the toggle would let them run.
+ *
+ * `ended` is the target whose session closed, or left the renderer. `kinds` narrows what was reset, and `except` is a
+ * target that needs nothing, having moved.
+ */
+export const restoreSettings = (
   state: State,
   ended: TargetEntry,
-  kinds: ReadonlyArray<Adapter.Override["_tag"]>
+  kinds: ReadonlyArray<Kind> = [...pageKinds, ...processKinds],
+  except?: TargetEntry
 ) => {
   const page = ended.page
-  // Read now, before the caller changes what the session has switched on
-  const lost = kinds.filter((kind) => ended.switchedOn?.has(kind))
-  if (ended.kind !== "iframe" || page === undefined || lost.length === 0) return Effect.void
+  if (page === undefined || (ended.kind !== "page" && ended.kind !== "iframe")) return Effect.void
+  // Read now, before the caller changes what the session has switched on or where it is
+  const renderer = ended.renderer
+  const focused = ended.switchedOn?.has("FocusEmulation") === true
+  // Attached by the page's own session, a frame is in another renderer than the main frame
+  const apart = ended.kind === "iframe" && ended.attachedBy?.kind === "page"
   return Effect.suspend(() => {
-    if (page.ended || page.closing !== undefined) return Effect.void
-    const others = [...state.targets.values()].filter((target) =>
-      target !== ended && target.kind === "iframe" && target.page === page && !target.ended && !rendererGone(target)
-    )
-    if (ended.attachedBy?.kind !== "page") others.push(page.target)
-    return Effect.forEach(
-      others,
-      (target) =>
-        withOverrides(
-          target,
-          Effect.suspend(() => {
-            const overrides = state.registry.overrides(placement(page))
-            return Effect.forEach(
-              lost.filter((kind) => target.switchedOn?.has(kind)),
-              (kind) => applyOverride(state, target, kind, overrides),
-              { discard: true }
-            )
-          })
-        ).pipe(Effect.ignore),
-      { concurrency: "unbounded", discard: true }
-    )
+    const plan = new Map<TargetEntry, Array<Kind>>()
+    const live = restoreTargets(state, page).filter((target) => target !== except)
+      // The page's session first: a frame in the main frame's renderer leaves focus emulation to it
+      .sort((a, b) => Number(b.kind === "page") - Number(a.kind === "page"))
+    for (const kind of kinds) {
+      if (kind === "FocusEmulation" && !focused) continue
+      const perPage = pageKinds.includes(kind)
+      const candidates = live.filter((target) => {
+        if (perPage && target.page !== page) return false
+        if (kind === "JavaScriptEnabled" && (renderer === undefined || target.renderer !== renderer)) return false
+        if (kind === "FocusEmulation") {
+          if (!target.switchedOn?.has(kind)) return false
+          if (renderer === undefined || target.renderer === undefined) return !(apart && target === page.target)
+        } else if (!state.registry.overrides(placement(target.page!)).has(kind)) return false
+        return renderer === undefined || target.renderer === undefined || target.renderer === renderer
+      })
+      const known = renderer === undefined ? undefined : candidates.find((target) => target.renderer === renderer)
+      for (const target of candidates) {
+        if (renderer !== undefined && target.renderer === renderer && target !== known) continue
+        const planned = plan.get(target)
+        if (planned === undefined) plan.set(target, [kind])
+        else planned.push(kind)
+      }
+    }
+    return Effect.forEach(plan, ([target, lost]) => sendAgain(state, target, lost), {
+      concurrency: "unbounded",
+      discard: true
+    })
   })
 }
 
 /**
- * An out-of-process frame's session committed a document that may run in another renderer, the session staying.
- * Chromium switches off what the session had set in the renderer the frame left, and restores it in the one the frame
- * entered. A frame that moved into the main-frame renderer switches it off there, before closing its session can, and
- * then the page's session and the page's other frames send it again. One that moved out of that renderer, never sent
- * it, gets it now.
+ * A page that releases or changes a setting its renderer process holds takes it from the other pages there, so each
+ * of them is sent its own again.
  */
-export const frameMoved = (state: State, target: TargetEntry, kinds: ReadonlyArray<Adapter.Override["_tag"]>) => {
+const restoreOtherPages = (state: State, declaration: Adapter.Declaration, scope: Adapter.DeclarationScope) =>
+  Effect.suspend(() => {
+    if (declaration._tag !== "Override" || !processKinds.includes(declaration.override._tag)) return Effect.void
+    const kind = declaration.override._tag
+    // The two network kinds are one state
+    const same: ReadonlyArray<Kind> = kind === "Offline" || kind === "NetworkConditions"
+      ? ["Offline", "NetworkConditions"]
+      : [kind]
+    const sends = new Set<TargetEntry>()
+    for (const changed of targetsInScope(state, scope)) {
+      if (changed.renderer === undefined || changed.page === undefined) continue
+      const other = restoreTargets(state, changed.page).find((target) =>
+        target.page !== changed.page && target.renderer === changed.renderer &&
+        same.some((kind) => state.registry.overrides(placement(target.page!)).has(kind))
+      )
+      if (other !== undefined) sends.add(other)
+    }
+    for (const target of sends) state.buffer.later(sendAgain(state, target, same))
+    return Effect.void
+  })
+
+/** Reads which renderer a target runs in. */
+const readRenderer = (target: TargetEntry) =>
+  Effect.suspend(() =>
+    crashedIframe(target)
+      ? Effect.fail(crashedError)
+      : Runtime.getIsolateId().pipe(
+        Protocol.on(target.session),
+        Effect.map(({ id }) => {
+          target.renderer = id
+        })
+      )
+  )
+
+/**
+ * A page's or out-of-process frame's session committed a document that may run in another renderer, the session
+ * staying. Chromium switches off what the session had set in the renderer it left, and restores what it held in the
+ * one it entered. A frame that moved into the main-frame renderer switches focus emulation off there, before closing
+ * its session can, and then the page's session and the page's other frames send it again. One that moved out of that
+ * renderer, never sent it, gets it now. A locale or time zone the session was refused is sent where it arrived.
+ */
+export const frameMoved = (state: State, target: TargetEntry) => {
   const page = target.page
   if (page === undefined) return Effect.void
-  const resend = resendSwitches(state, target, kinds)
-  const follow = withOverrides(
+  const left = target.renderer
+  // A page's session leaving a renderer resets it for the frames there; a frame's is followed by the steps below
+  const resend = target.kind === "iframe"
+    ? restoreSettings(state, target, ["FocusEmulation"], target)
+    : Effect.void
+  const follow = target.kind !== "iframe" ? Effect.void : withOverrides(
     target,
     Effect.suspend(() => {
       const overrides = state.registry.overrides(placement(page))
@@ -385,10 +496,29 @@ export const frameMoved = (state: State, target: TargetEntry, kinds: ReadonlyArr
           : Effect.void)
     })
   ).pipe(Effect.ignore)
-  return Effect.andThen(follow, resend)
+  const focus = Effect.andThen(follow, resend)
+  if (left === undefined) return focus
+  // What was reset is read from the target as it was, so this is planned before the new renderer is known
+  const reset = restoreSettings(
+    state,
+    { ...target, renderer: left },
+    [...pageKinds, ...processKinds].filter((kind) => target.kind === "page" || kind !== "FocusEmulation"),
+    target
+  )
+  // Unknown until answered
+  target.renderer = undefined
+  return Effect.andThen(
+    readRenderer(target).pipe(Effect.ignore),
+    Effect.suspend(() =>
+      target.renderer === left ? focus : Effect.all(
+        [focus, reset, sendAgain(state, target, ["Locale", "TimeZone"])],
+        { discard: true }
+      )
+    )
+  )
 }
 
-const applyOverride = (
+const sendOverride = (
   state: State,
   target: TargetEntry,
   kind: Adapter.Override["_tag"],
@@ -498,6 +628,23 @@ const applyOverride = (
     case "ServiceWorkersBypassed":
       return Network.setBypassServiceWorker({ bypass: override.bypassed }).pipe(on)
   }
+}
+
+/** Applies an override, reading first which renderer takes it where restoring it will need to know. */
+const applyOverride = (
+  state: State,
+  target: TargetEntry,
+  kind: Kind,
+  effective: ReadonlyMap<Kind, Adapter.Override>,
+  on?: Send
+): Effect.Effect<void, Protocol.ProtocolError> => {
+  const send = Effect.suspend(() => sendOverride(state, target, kind, effective, on))
+  // A setup reads it itself, and a worker has no Emulation
+  return on === undefined && target.renderer === undefined && effective.has(kind) && tracksRenderer(kind) &&
+      (target.kind === "page" || target.kind === "iframe")
+    // A target that can't answer fails the setting's own command
+    ? readRenderer(target).pipe(Effect.ignore, Effect.andThen(send))
+    : send
 }
 
 /**
@@ -740,10 +887,11 @@ const attachSide = Effect.fnUntraced(function*(state: State, target: TargetEntry
   return state.control.received(attached.sessionId as string as Protocol.SessionKey)
 })
 
-const detachSide = (state: State, side: ProtocolClient.Session) =>
+const detachSide = (state: State, target: TargetEntry, side: ProtocolClient.Session) =>
   Target.detachFromTarget({ sessionId: side.key as string as Target.SessionID }).pipe(
     Protocol.on(state.root()),
-    Effect.ignore
+    Effect.ignore,
+    Effect.tap(() => Effect.sync(() => state.buffer.later(restoreSettings(state, target, anySessionKinds))))
   )
 
 /** A failure of a second session to a target, whose end says nothing of the target's own. */
@@ -793,7 +941,7 @@ const roundTripPastNavigation = (state: State, target: TargetEntry) =>
     const detach = Effect.suspend(() => {
       if (side === undefined || detached) return Effect.void
       detached = true
-      return detachSide(state, side).pipe(
+      return detachSide(state, target, side).pipe(
         Operation.detached,
         Effect.interruptible,
         Effect.forkIn(state.cleanupScope, { startImmediately: true })
@@ -1192,7 +1340,7 @@ const writeBodyMirror = Effect.fnUntraced(function*(state: State, target: Target
     target.mirrorAttach = undefined
     target.bodyMirror = undefined
     if (mirror?.key === undefined) return
-    yield* detachSide(state, mirror)
+    yield* detachSide(state, target, mirror)
     return
   }
   if (!mirrored(target)) return
@@ -1508,8 +1656,15 @@ export const configureTarget = Effect.fnUntraced(
         Effect.gen(function*() {
           yield* (target.overrideLock ??= Semaphore.makeUnsafe(1)).takeScoped(1)
           const overrides = state.registry.overrides(placement(page))
+          const kinds = kindsFor(state, page, overrides)
+          // Written ahead of the settings, so it is answered before a session holding one can end
+          if ((target.kind === "page" || target.kind === "iframe") && kinds.some(tracksRenderer)) {
+            yield* setup.read(Runtime.getIsolateId(), (reply) => {
+              target.renderer = reply?.id
+            })
+          }
           yield* Effect.forEach(
-            kindsFor(state, page, overrides),
+            kinds,
             (kind) => kind === "Viewport" ? Effect.void : applyOverride(state, target, kind, overrides, setup.send),
             {
               discard: true
@@ -1627,6 +1782,8 @@ const applyWhileCrashed = (state: State, declaration: Adapter.Declaration, targe
  * Each missed marker is cleared only after its write succeeds so a second crash mid-reload preserves what remains.
  */
 export const reconcileTarget = Effect.fnUntraced(function*(state: State, target: TargetEntry, page: PageEntry) {
+  // A reload can bring another renderer
+  target.renderer = undefined
   if (!target.configured) {
     const extra = new Set(target.missedOverrides ?? [])
     yield* configureTarget(state, target, page)
@@ -1906,7 +2063,8 @@ const applyDeclaration = (state: State, declaration: Adapter.Declaration, scope:
       discard: true
     }).pipe(
       // What was skipped may have been the page or context the declaration names
-      Effect.andThen(Effect.suspend(() => skipped ? Effect.asVoid(liveScope(state, scope)) : Effect.void))
+      Effect.andThen(Effect.suspend(() => skipped ? Effect.asVoid(liveScope(state, scope)) : Effect.void)),
+      Effect.tap(() => restoreOtherPages(state, declaration, scope))
     )
   })
 
@@ -1938,7 +2096,9 @@ const releaseDeclaration = (state: State, declaration: Adapter.Declaration, scop
       )
       : applied).pipe(releaseErrors)
     return releaseOn(state, target, release)
-  }, { concurrency: "unbounded", discard: true })
+  }, { concurrency: "unbounded", discard: true }).pipe(
+    Effect.tap(() => restoreOtherPages(state, declaration, scope))
+  )
 
 /** A context's download behavior, as the declarations in force say. */
 export const applyDownloads = (state: State, context: ContextEntry) =>
