@@ -725,8 +725,21 @@ describe("CDP input into an iframe that goes away", () => {
   type FrameState = "removed" | "stays" | "crashed"
 
   /** A page with an out-of-process iframe, whose session ends under its first command of the type `endsAt`. */
-  const setup = Effect.fnUntraced(function*(endsAt: string, goes: FrameState, reply: boolean | "deadline" = true) {
+  const setup = Effect.fnUntraced(function*(
+    endsAt: string,
+    goes: FrameState,
+    reply: boolean | "deadline" | "never" = true,
+    // A key the page takes once the frame has ended and never answers, or doesn't answer in time
+    unanswered?: { readonly key: string; readonly how: "deadline" | "never" }
+  ) {
     const sent: Array<string> = []
+    const waiting = Deferred.makeUnsafe<void>()
+    let ended = false
+    const stall = Deferred.succeed(waiting, undefined).pipe(Effect.andThen(Effect.never))
+    const noReply = (method: string) =>
+      Effect.fail(
+        new Protocol.ProtocolError({ reason: new Protocol.NoReply({ method, timeout: Duration.millis(350) }) })
+      )
     let ends: () => void = () => {}
     let flush: Effect.Effect<void> = Effect.void
     const record = (on: string, command: Protocol.Command<string, unknown, unknown>) =>
@@ -737,17 +750,20 @@ describe("CDP input into an iframe that goes away", () => {
       send: (command: Protocol.Command<string, unknown, unknown>) =>
         Effect.suspend(() => {
           // What is asked of the page once a frame has ended is no input of the gesture's
-          if (command.method !== "Runtime.evaluate") sent.push(record("page", command))
-          if (reply === "deadline") {
-            return Effect.fail(
-              new Protocol.ProtocolError({
-                reason: new Protocol.NoReply({ method: command.method, timeout: Duration.millis(350) })
-              })
-            )
+          if (command.method === "Runtime.evaluate") {
+            if (reply === "never") return stall
+            if (reply === "deadline") return noReply(command.method)
+            return reply
+              ? Effect.succeed({})
+              : Effect.fail(new Protocol.ProtocolError({ reason: new Protocol.SessionEnded({ why: "detached" }) }))
           }
-          return reply
-            ? Effect.succeed({})
-            : Effect.fail(new Protocol.ProtocolError({ reason: new Protocol.SessionEnded({ why: "detached" }) }))
+          const name = record("page", command)
+          sent.push(name)
+          const key = (command.params as { readonly key?: string } | undefined)?.key
+          if (ended && unanswered !== undefined && `${name.slice(5)} ${key}` === unanswered.key) {
+            return unanswered.how === "never" ? stall : noReply(command.method)
+          }
+          return Effect.succeed({})
         })
     } as unknown as ProtocolClient.Session
     const childSession = {
@@ -771,6 +787,7 @@ describe("CDP input into an iframe that goes away", () => {
           const name = record("child", command)
           sent.push(name)
           if (name !== `child ${endsAt}`) return Effect.succeed({})
+          ended = true
           ends()
           return Effect.fail(new Protocol.ProtocolError({ reason: new Protocol.SessionEnded({ why: "detached" }) }))
         })
@@ -808,7 +825,7 @@ describe("CDP input into an iframe that goes away", () => {
         [frame.id],
         guarded
       )
-    return { state, page, sent, child, dispatch }
+    return { state, page, sent, child, frame, dispatch, waiting }
   })
 
   const assertCleared = (state: State.State, page: State.PageEntry) => {
@@ -904,6 +921,109 @@ describe("CDP input into an iframe that goes away", () => {
         assert.strictEqual(error.reason._tag, "Protocol")
       }).pipe(Effect.scoped))
   }
+
+  // Shift pressed for a double-click, and the held Control lifted around it
+  const modified = () => {
+    const input = Input.make()
+    input.keys.push({ key: "Control", code: "ControlLeft", text: undefined })
+    return { input, events: Input.click(input, { x: 10, y: 10 }, "left", 2, ["Shift"]) }
+  }
+  const releaseShift = { _tag: "Key", type: "up", key: "Shift", code: "ShiftLeft" } as const
+  const pressControl = { _tag: "Key", type: "down", key: "Control", code: "ControlLeft" } as const
+
+  /** What the next gesture sends first, recorded as a caller does when the dispatch fails or is cut short. */
+  const owedAfter = (input: Input.State, events: ReadonlyArray<Adapter.InputEvent>) => {
+    Input.uncertain(input, "the gesture didn't finish", events)
+    return Option.match(input.broken, { onNone: () => [], onSome: (broken) => broken.release })
+  }
+
+  it.effect("owes nothing after a gesture whose frame ended completes", () =>
+    Effect.gen(function*() {
+      const { dispatch } = yield* setup("mousePressed", "removed")
+      const { events, input } = modified()
+      assert.deepStrictEqual(yield* dispatch(events, true), { presses: 1 })
+      assert.deepStrictEqual(owedAfter(input, events), [])
+    }).pipe(Effect.scoped))
+
+  for (
+    const [title, endsAt, guarded, reply] of [
+      ["the page is gone at the check", "mouseReleased", true, false],
+      ["the page doesn't answer the check in time", "mouseReleased", true, "deadline"],
+      ["an unguarded press was never answered", "mousePressed", false, true]
+    ] as const
+  ) {
+    it.effect(`owes only the keys where ${title}`, () =>
+      Effect.gen(function*() {
+        const { dispatch, page, state } = yield* setup(endsAt, "removed", reply)
+        const { events, input } = modified()
+        yield* Effect.flip(dispatch(events, guarded))
+        assert.deepStrictEqual(owedAfter(input, events), [releaseShift, pressControl])
+        assertCleared(state, page)
+      }).pipe(Effect.scoped))
+  }
+
+  for (
+    const [title, unanswered, owed] of [
+      ["the pressed modifier's release", "keyUp Shift", [releaseShift, pressControl]],
+      ["the lifted modifier's press", "rawKeyDown Control", [pressControl]]
+    ] as const
+  ) {
+    it.effect(`owes what is outstanding where ${title} isn't answered in time`, () =>
+      Effect.gen(function*() {
+        const { dispatch } = yield* setup("mousePressed", "removed", true, { key: unanswered, how: "deadline" })
+        const { events, input } = modified()
+        yield* Effect.flip(dispatch(events, true))
+        assert.deepStrictEqual(owedAfter(input, events), owed)
+      }).pipe(Effect.scoped))
+  }
+
+  for (
+    const [title, reply, unanswered, owed] of [
+      ["the page check", "never", undefined, [releaseShift, pressControl]],
+      ["the pressed modifier's release", true, "keyUp Shift", [releaseShift, pressControl]],
+      ["the lifted modifier's press", true, "rawKeyDown Control", [pressControl]]
+    ] as const
+  ) {
+    it.effect(`owes what is outstanding where the gesture is interrupted at ${title}`, () =>
+      Effect.gen(function*() {
+        const { dispatch, waiting } = yield* setup(
+          "mousePressed",
+          "removed",
+          reply,
+          unanswered === undefined ? undefined : { key: unanswered, how: "never" }
+        )
+        const { events, input } = modified()
+        const running = yield* Effect.forkChild(dispatch(events, true))
+        yield* Deferred.await(waiting)
+        yield* Fiber.interrupt(running)
+        assert.deepStrictEqual(owedAfter(input, events), owed)
+      }).pipe(Effect.scoped))
+  }
+
+  it.effect("still owes the button where the frame crashed", () =>
+    Effect.gen(function*() {
+      const { dispatch } = yield* setup("mouseReleased", "crashed")
+      const { events, input } = modified()
+      yield* Effect.flip(dispatch(events, true))
+      assert.isTrue(owedAfter(input, events).some((each) => each._tag === "Mouse" && each.type === "up"))
+    }).pipe(Effect.scoped))
+
+  // The gesture's frames have sessions of their own, so the press goes on the page's, and lands in the iframe
+  it.effect("counts a press sent on the page's session where the iframe then ends", () =>
+    Effect.gen(function*() {
+      const { sent, state, page, frame } = yield* setup("mouseReleased", "removed")
+      const identity = Matrix.translation(0, 0)
+      const outcome = yield* CdpInput.dispatchInput(
+        state,
+        page.id,
+        click,
+        { frame: frame.id, matrix: identity, path: [{ frame: frame.id, matrix: identity }] },
+        [frame.id, state.frames.get("T1")!.id],
+        true
+      )
+      assert.deepStrictEqual(sent, ["page mouseMoved", "page mousePressed", "child mouseReleased"])
+      assert.deepStrictEqual(outcome, { presses: 1 })
+    }).pipe(Effect.scoped))
 
   // A navigation detaches the session with the frame still in the model
   it.effect("ends a gesture whose session ends with its frame still there", () =>
@@ -7885,9 +8005,10 @@ describe("CDP click cleanup", () => {
         // The child's session ends before the release is written
         session: {
           ...session,
+          ended: Effect.void,
           send: () => Effect.fail(ended),
           sendOrdered: () => Effect.fail(ended)
-        } as ProtocolClient.Session
+        } as unknown as ProtocolClient.Session
       }
       state.targets.set(child.session, child)
       state.pressedOn.set(page.id, { target: child, x: 0, y: 0 })
