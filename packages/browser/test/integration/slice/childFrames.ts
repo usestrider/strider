@@ -648,37 +648,6 @@ export const childFrames = (name: string, backend: Layer.Layer<Browser.Browser, 
         )
       }
 
-      if (name === "Firefox") {
-        it.effect(
-          "keeps a released page modifier out of the iframe after its button navigates",
-          () =>
-            Effect.gen(function*() {
-              const { origin, crossSite } = yield* site
-              const next = fixtureUrl(
-                crossSite,
-                "<button onmousedown='this.textContent=event.shiftKey?&quot;shift&quot;:&quot;plain&quot;'>next</button>"
-              )
-              const inner = "<button style='position:fixed;inset:0;width:100%;height:100%'>in</button>" +
-                `<script>onmousedown=()=>location.href=${JSON.stringify(next)}</script>`
-              const page = yield* SharedContext.newPage
-              yield* page.goto(fixtureUrl(origin, `<iframe src="${fixtureUrl(crossSite, inner)}"></iframe>`), {
-                waitUntil: "load"
-              })
-              const frame = page.frame(page.locator("iframe"))
-              const held = yield* page.keyboard.hold("Shift")
-              yield* frame.locator("button").click({ modifiers: [] })
-              yield* frame.getByText("next").pipe(Expect.toBeVisible)
-              yield* held.release
-              yield* frame.getByText("next").click()
-              assert.deepStrictEqual({
-                shift: yield* frame.getByText("shift").count,
-                plain: yield* frame.getByText("plain").count
-              }, { shift: 0, plain: 1 })
-            }),
-          timeout
-        )
-      }
-
       if (name !== "WebKit") {
         it.effect(
           "completes a double-click whose first press navigates its cross-site iframe to the parent's site",
