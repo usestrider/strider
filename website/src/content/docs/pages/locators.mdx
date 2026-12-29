@@ -65,11 +65,8 @@ under `content-visibility: hidden`. Set on a caption or a cell itself, the prope
 renders a caption's contents, and Firefox and stock WebKit a cell's. Those rendered contents still contribute to
 accessible names.
 
-An `aria-labelledby` inside a button or other content doesn't repeat text the name already has, so
-`<b id="save">Save</b><span aria-labelledby="save">draft</span>` in a button is named `Savedraft`. A hidden element
-it points at counts each time, which is how a hidden label names the icon after it.
-
-A hidden element that `aria-labelledby` points at, or a hidden `<label>`, still gives its text. One that the browser
+A hidden element that `aria-labelledby` points at, or a hidden `<label>`, still gives its text, so a hidden label can
+name the icon after it. One that the browser
 skips, in a closed `<details>` or under `content-visibility: hidden`, doesn't: as in the browsers, the element it would
 name takes its next source, such as its own text. `includeHidden` reads it. A closed `<details>` or
 `content-visibility: hidden` that is itself inside `display: none` skips nothing.

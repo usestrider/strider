@@ -3285,11 +3285,11 @@ export function engine(
     readonly visited: Set<Element>
     /** The elements whose own text, not what their `aria-labelledby` names, is in the name. */
     readonly given: Set<Element>
-    /** How many elements an ARIA reference has read again, at most `READ_AGAIN`. */
-    readonly again: { count: number }
+    /** What reading again has cost so far, against `REPEAT_LIMIT`. */
+    readonly repeated: { cost: number }
   }
 
-  const nameReads = (): NameReads => ({ visited: new Set(), given: new Set(), again: { count: 0 } })
+  const nameReads = (): NameReads => ({ visited: new Set(), given: new Set(), repeated: { cost: 0 } })
 
   interface NameContext extends NameReads {
     /** The elements the innermost ARIA reference has read, so it reads each once. */
@@ -3425,8 +3425,12 @@ export function engine(
    * traversal of a page, but each symbol that uses another adds its own depth, until the traversal overflows the stack.
    */
   const COPY_DEPTH = 256
-  /** How many elements one name's ARIA references read again, so no page's references make a name take unbounded time. */
-  const READ_AGAIN = 1000
+  /**
+   * How much one name's ARIA references read again, so no page's references make a name take unbounded time. Each
+   * element met again costs one, whether it's read or passed over, and each UTF-16 code unit a repeated reference
+   * gives costs one.
+   */
+  const REPEAT_LIMIT = 10_000
 
   /** A URL's fragment, percent-decoded, or as written where its escapes aren't UTF-8. */
   const decodedFragment = (fragment: string): string => {
@@ -4973,6 +4977,14 @@ export function engine(
     if (source !== "label" || !sources.has(element)) sources.set(element, source)
   }
 
+  /** A reference's text. Where its target was read before, the text counts against `REPEAT_LIMIT`. */
+  const referencedName = (target: Element, context: NameContext): string => {
+    const again = context.visited.has(target)
+    const name = nameOfElement(target, context)
+    if (again) context.repeated.cost += name.length
+    return name
+  }
+
   /** Whether the traversal leaves an element out as hidden. */
   const skippedAsHidden = (element: Element, context: NameContext): boolean => {
     if (context.copies.length === 0) {
@@ -5328,6 +5340,11 @@ export function engine(
   }
 
   const nameOfElementValue = (element: Element, context: NameContext): string => {
+    // An ARIA reference meeting an element again costs, ahead of anything that takes work, and past the limit it gives
+    // nothing. A first read is never limited.
+    if (
+      context.embedded === "reference" && context.visited.has(element) && ++context.repeated.cost > REPEAT_LIMIT
+    ) return ""
     // 2A: hidden, unless asked for. A traversal from a hidden reference reads hidden content, but not what the browser
     // skips. Ahead of the visited check, so a second visit still reports the element as unseen
     if (!context.includeHidden && skippedAsHidden(element, context)) {
@@ -5340,7 +5357,6 @@ export function engine(
     if (context.embedded === "reference") {
       if (context.traversed.has(element)) return ""
       if (context.given.has(element) && (!context.rereads || element === nameRoot)) return ""
-      if (context.visited.has(element) && ++context.again.count > READ_AGAIN) return ""
     } else if (context.visited.has(element)) return ""
     // Marked before its aria-labelledby and aria-owns are followed, so neither brings content back to it
     context.visited.add(element)
@@ -5372,7 +5388,7 @@ export function engine(
         (copied === undefined || inCopy(target, copied, heldInCopy)) && (!undrawn || isTitleOrDesc(target))
       )
       const parts = targets.map((target) =>
-        nameOfElement(target, {
+        referencedName(target, {
           ...context,
           labelledBy: true,
           traversed: new Set(),
@@ -5741,7 +5757,7 @@ export function engine(
     if (targets.length === 0) return null
     // A description reads a native label once across its references, as Chromium does
     const shared = attribute === "aria-describedby" ? nameReads() : undefined
-    return targets.map((target) => nameOfElement(target, referenceContext(target, includeHidden, shared))).join(" ")
+    return targets.map((target) => referencedName(target, referenceContext(target, includeHidden, shared))).join(" ")
   }
 
   /**

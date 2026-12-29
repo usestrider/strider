@@ -2681,8 +2681,8 @@ A name reads an element once from content and native labels. An `aria-labelledby
 each time, and each target of the named element's own list, or of `aria-describedby`, afresh, though the named element
 only once. Inside content, or a native label, legend, or caption, it gives nothing for shown text the name already
 has, as accname 1.2, Firefox, and Playwright have it. An element that gave nothing, such as a hidden label passed
-before the icon that points at it, doesn't count as read. One name reads at most 1,000 elements again, so branching
-references stay bounded. Rejected: repeating shown text as Chromium does, which lengthens the names of headings with a
+before the icon that points at it, doesn't count as read. One name's repeated reads are limited to 10,000, counting each
+element met again and each character repeated, so references stay bounded in work, not only in number. Rejected: repeating shown text as Chromium does, which lengthens the names of headings with a
 self-referring link and of options whose checkbox is labelled by their text, breaking exact matches against one
 browser's behavior; and reading each element once whatever refers to it, which left an icon after its hidden label
 unnamed.
