@@ -38,7 +38,7 @@ import type * as UserContext from "../UserContext.ts"
  */
 export interface LaunchOptions extends Browser.LaunchOptions {
   /**
-   * Firefox preferences to set at launch, by name, as `about:config` lists them: a string, a number, or a boolean
+   * Firefox preferences to set at launch, by name, as `about:config` lists them: a string, an integer, or a boolean
    * each.
    *
    * **Details**
@@ -47,7 +47,15 @@ export interface LaunchOptions extends Browser.LaunchOptions {
    * where they name the same preference, this value is the one Firefox uses. The launch's span records every
    * preference it wrote, these included.
    *
+   * A number is a whole one from -2147483648 to 2147483647, which is what Firefox holds; it keeps a decimal
+   * preference as a string, such as `"1.5"`. The launch fails with `InvalidInput`, before Firefox starts, for any
+   * other number, and for a name or string with a NUL character or half of a surrogate pair, since Firefox would drop
+   * the preference. A custom launch profile's preferences are checked the same way, unless these override them.
+   *
    * **Gotchas**
+   *
+   * Firefox ignores a value of another type than the preference's own, and the launch can't tell:
+   * `layout.css.devPixelsPerPx` is a string, so give it `"2"`, not `2`.
    *
    * Overriding a preference Strider sets turns off what it gives: `dom.testing.testutils.enabled: false` makes
    * `Page.collectGarbage` fail, `network.proxy.allow_hijacking_localhost: false` keeps loopback traffic off a

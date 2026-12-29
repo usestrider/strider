@@ -21,11 +21,20 @@ const devicePixelRatio = Effect.scoped(Effect.gen(function*() {
 describe("Firefox launch preferences", () => {
   layer(Layer.mergeAll(NodeServices.layer, NodeSocket.layerWebSocketConstructor), { excludeTestServices: true })(
     (it) => {
-      it.effect("sets the caller's preferences in a temporary profile", () =>
-        devicePixelRatio.pipe(
-          Effect.provide(Firefox.layer({ executablePath: firefox.executable, prefs })),
-          Effect.map((ratio) => assert.strictEqual(ratio, 1.5))
-        ), timeout)
+      it.effect("sets the caller's preferences in a temporary profile", () => {
+        // A tab and backslashes, which user.js has to escape as Firefox reads them
+        const userAgent = "Strider\ttab C:\\temp"
+        return Effect.scoped(Effect.gen(function*() {
+          const page = yield* Browser.newPage()
+          return yield* page.evaluateInMainWorld(() => [globalThis.devicePixelRatio, navigator.userAgent] as const)
+        })).pipe(
+          Effect.provide(Firefox.layer({
+            executablePath: firefox.executable,
+            prefs: { ...prefs, "general.useragent.override": userAgent }
+          })),
+          Effect.map((seen) => assert.deepStrictEqual(seen, [1.5, userAgent]))
+        )
+      }, timeout)
 
       it.effect("keeps a retained homepage's default startup mode", () =>
         Effect.gen(function*() {
