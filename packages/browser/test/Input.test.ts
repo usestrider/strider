@@ -205,6 +205,17 @@ describe("Input.uncertain", () => {
     assert.strictEqual(second?._tag, "Key")
   })
 
+  it("moves to exactly the point it releases at, whatever the arithmetic on the way rounds to", () => {
+    const from = { x: 978.4470745167855, y: 978.4470745167855 }
+    const to = { x: 52.29107001384348, y: 52.29107001384348 }
+    for (const steps of [1, 3]) {
+      const moves = Input.drag(Input.make(), from, to, steps).filter((event) => event._tag === "Mouse")
+      const [last, up] = moves.slice(-2)
+      assert.deepStrictEqual({ x: last!.x, y: last!.y }, to)
+      assert.deepStrictEqual({ x: up!.x, y: up!.y }, to)
+    }
+  })
+
   it("releases a pressed key, and not a button or key that was already held", () => {
     const state = Input.make()
     state.buttons.add("left")

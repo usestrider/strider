@@ -4,11 +4,22 @@
  * means, without waiting on either: the child is at the iframe's URL, and its navigation is logged once.
  */
 import { assert, describe, layer } from "@effect/vitest"
-import { type Browser, ConsoleMessage, Deadline, Expect, type Page, PageNavigation, Popup } from "@usestrider/browser"
+import {
+  type Browser,
+  ConsoleMessage,
+  Deadline,
+  Dialog,
+  Expect,
+  type Page,
+  PageNavigation,
+  Popup
+} from "@usestrider/browser"
+import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import type * as Layer from "effect/Layer"
+import * as Option from "effect/Option"
 import { site } from "../adapter/harness.ts"
 import * as SharedContext from "./sharedContext.ts"
 
@@ -358,7 +369,7 @@ export const childFrames = (name: string, backend: Layer.Layer<Browser.Browser, 
               // A console message leaves the frame at once, while its handler goes on holding the press unanswered
               const inner = "<button style='position:fixed;inset:0;width:100%;height:100%'>in</button>" +
                 "<script>onmousedown=()=>{console.log('pressed');" +
-                "const end=performance.now()+1500;while(performance.now()<end){}}</script>"
+                "const end=performance.now()+1000;while(performance.now()<end){}}</script>"
               const page = yield* SharedContext.newPage
               yield* page.goto(
                 fixtureUrl(
@@ -458,6 +469,96 @@ export const childFrames = (name: string, backend: Layer.Layer<Browser.Browser, 
             }),
           timeout
         )
+
+        it.effect(
+          "releases a button held over a cross-site iframe while a dialog is open",
+          () =>
+            Effect.scoped(Effect.gen(function*() {
+              const { origin, crossSite } = yield* site
+              const page = yield* SharedContext.newPage
+              const shown = yield* Deferred.make<void>()
+              const decide = yield* Deferred.make<void>()
+              yield* page.goto(
+                fixtureUrl(
+                  origin,
+                  "<aside>source</aside>" +
+                    `<iframe id="target" src="${fixtureUrl(crossSite, "<p>in</p>")}"></iframe>`
+                ),
+                { waitUntil: "load" }
+              )
+              yield* Dialog.handle(page, (dialog) =>
+                Deferred.succeed(shown, undefined).pipe(
+                  Effect.andThen(Deferred.await(decide)),
+                  Effect.andThen(Dialog.dismissAll(dialog))
+                ))
+              const from = Option.getOrThrow(yield* page.locator("aside").boundingBox)
+              const to = Option.getOrThrow(yield* page.locator("#target").boundingBox)
+              yield* page.mouse.move({ x: from.x + 5, y: from.y + 5 })
+              const button = yield* page.mouse.hold("left")
+              yield* page.mouse.move({ x: to.x + 50, y: to.y + 50 })
+              // Opened only now: a dialog open during the move would block it
+              yield* page.evaluateInMainWorld(() => {
+                setTimeout(() => alert("hi"))
+              })
+              yield* Deferred.await(shown)
+              // The dialog is decided only after the release, so a release that waits for the page takes its deadline
+              const released = performance.now()
+              yield* button.release
+              assert.isBelow(performance.now() - released, 5000)
+              yield* Deferred.succeed(decide, undefined)
+            })),
+          timeout
+        )
+
+        // The iframe has the page replace it from its handler of the event, over a port whose message leaves at once,
+        // and then keeps that handler busy, so it goes before Chromium has its acknowledgment of the event
+        for (
+          const [through, event] of [["dragTo", "pointerup"], ["page.mouse", "pointermove"]] as const
+        ) {
+          it.effect(
+            `goes on past an iframe replaced before it answers the ${event} of a ${through} drag`,
+            () =>
+              Effect.gen(function*() {
+                const { origin, crossSite } = yield* site
+                const inner = (script: string) =>
+                  fixtureUrl(
+                    crossSite,
+                    "<button style='position:fixed;inset:0;width:100%;height:100%'>in</button>" +
+                      `<script>${script}</script>`
+                  )
+                const old = "const c=new MessageChannel();parent.postMessage('port','*',[c.port1]);let done=false;" +
+                  `addEventListener('${event}',()=>{if(done)return;done=true;c.port2.postMessage('go');` +
+                  "const end=performance.now()+300;while(performance.now()<end);})"
+                const page = yield* SharedContext.newPage
+                yield* page.goto(
+                  fixtureUrl(
+                    origin,
+                    "<script>onmessage=(m)=>{m.ports[0].onmessage=()=>{const f=document.querySelector('#target');" +
+                      `const n=f.cloneNode();n.src=${JSON.stringify(inner(""))};f.replaceWith(n)};` +
+                      "document.title='ready'};" +
+                      "for(const t of ['mouseup','click'])addEventListener(t,()=>document.title+=' '+t)</script>" +
+                      `<aside>source</aside><iframe id="target" src="${inner(old)}"></iframe>`
+                  ),
+                  { waitUntil: "load" }
+                )
+                const source = page.locator("aside")
+                const target = page.frame(page.locator("#target")).locator("button")
+                const drag = through === "dragTo" ? source.dragTo(target) : Effect.scoped(Effect.gen(function*() {
+                  const from = Option.getOrThrow(yield* source.boundingBox)
+                  const to = Option.getOrThrow(yield* page.locator("#target").boundingBox)
+                  yield* page.mouse.move({ x: from.x + 5, y: from.y + 5 })
+                  const button = yield* page.mouse.hold("left")
+                  yield* page.mouse.move({ x: to.x + 50, y: to.y + 50 })
+                  yield* button.release
+                }))
+                yield* drag.pipe(Deadline.within("5 seconds"))
+                yield* source.click()
+                // The page got no release or click of the drag's, only the click that follows it
+                assert.strictEqual(yield* page.title, "ready mouseup click")
+              }),
+            timeout
+          )
+        }
 
         it.effect(
           "drags from a hovered cross-site iframe that is replaced only where its button was pressed",
