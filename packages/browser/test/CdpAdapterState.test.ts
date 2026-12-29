@@ -1659,6 +1659,31 @@ describe("CDP input into an iframe that goes away", () => {
 
   const single = [mouse("move", 0), mouse("down", 1), mouse("up", 0)]
 
+  it.effect("does not resend a release answered before recovery was interrupted on Shift", () =>
+    Effect.gen(function*() {
+      const input = Input.make()
+      const click = Input.click(input, { x: 10, y: 10 }, "left", 1, ["Shift"])
+      const { page, recover, sent } = yield* cutShort("page mousePressed", click, input, false)
+      const keyUp = Deferred.makeUnsafe<void>()
+      const session = page.target.session
+      const original = session.send
+      Object.assign(session, {
+        send: (command: Protocol.Command<string, unknown, unknown>) =>
+          original(command).pipe(Effect.andThen((reply) => {
+            const params = command.params as { readonly type?: string }
+            return params.type === "keyUp"
+              ? Deferred.succeed(keyUp, undefined).pipe(Effect.andThen(Effect.never))
+              : Effect.succeed(reply)
+          }))
+      })
+      const running = yield* Effect.forkChild(recover)
+      yield* Deferred.await(keyUp)
+      yield* Fiber.interrupt(running)
+      assert.deepStrictEqual(sent.slice(-2), ["page mouseReleased", "page keyUp"])
+      Object.assign(session, { send: original })
+      assert.deepStrictEqual(yield* recover, ["page keyUp"])
+    }).pipe(Effect.scoped))
+
   it.effect("does not send a mouse release at the source after an intercepted drop was interrupted", () =>
     Effect.gen(function*() {
       const { page, sent, state, waiting } = yield* setup("never", "stays", true, undefined, "page drop")
