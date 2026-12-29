@@ -5403,7 +5403,8 @@ i::before {
 <h2 data-t>Every <input placeholder="5"> days</h2>
 <h2 data-t>Add <textarea placeholder="a note"></textarea> here</h2>
 <h2 data-t>Wait <input type="number" aria-valuenow="3" placeholder="9"> days</h2>
-<h2 data-t>Pick <input role="combobox" placeholder="any"> colour</h2>
+<h2 data-t>Pick <input role="combobox" placeholder="any" aria-owns="colours"> colour</h2>
+<div role="listbox" id="colours"><div role="option" aria-selected="true">Red</div></div>
 <h2 data-t>Your <input type="password" role="textbox" value="hunter2" aria-label="secret"> key</h2>
 <span id="kind">Kind</span> <textarea id="cleared">draft</textarea>
 <button data-t aria-labelledby="kind cleared"></button>
