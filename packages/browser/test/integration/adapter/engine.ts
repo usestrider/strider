@@ -7340,6 +7340,13 @@ src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">`
                 "button",
                 "one a b two"
               ],
+              // A progress inside display: none gives what it holds
+              [
+                `<button data-t aria-labelledby="bar"></button>` +
+                `<div id="bar" hidden>one<progress role="button" value="0.5">p</progress>two</div>`,
+                "button",
+                "one p two"
+              ],
               // A role query passes these roles over
               [`<a href="#x" data-t role="doc-noteref">1</a>`, "link", "1"],
               [`<svg data-t role="comment"><text>word</text></svg>`, "img", ""]
