@@ -737,7 +737,12 @@ const leaveSessions = Effect.fnUntraced(function*(
     if (state.targets.get(left.session) !== left || rendererGone(left)) continue
     yield* Kit.protocol(
       Input.dispatchMouseEvent({ type: "mouseMoved", x: -1, y: -1, button: "none", buttons: 0, modifiers }).pipe(
-        Protocol.on(left.session)
+        Protocol.on(left.session),
+        // One that goes as the pointer leaves it took that state too
+        Effect.catchIf(
+          ({ reason }) => reason._tag === "SessionEnded" && (reason.why === "detached" || reason.why === "crashed"),
+          () => Effect.void
+        )
       )
     )
   }
@@ -987,8 +992,13 @@ export const dispatchInput = Effect.fnUntraced(
     let written = false
     // Chromium answered a press, or a button was held before this call: the gesture began
     let pressed = false
-    // The target the last pointer command went to
-    let recipient = sent.target
+    // The target whose pointer command failed; a command that only prepares or follows one says nothing of the gesture
+    let failedOn: TargetEntry | undefined
+    const pointerOn = (target: TargetEntry) => <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+      Effect.tapError(effect, () =>
+        Effect.sync(() => {
+          failedOn = target
+        }))
     // The presses written, answered or not
     let presses = 0
     const pressWritten = () => presses++
@@ -1059,8 +1069,7 @@ export const dispatchInput = Effect.fnUntraced(
             const drag = state.drags.get(page.id)
             if (drag !== undefined && event.type !== "down") {
               // An intercepted HTML drag: moves are drag events, and the release drops it
-              recipient = sent.target
-              yield* dragEvents(state, page, drag, event, sent)
+              yield* dragEvents(state, page, drag, event, sent).pipe(pointerOn(sent.target))
               break
             }
             // A move with a button held may start an HTML drag, which an interception lets Strider finish. Chromium
@@ -1074,14 +1083,13 @@ export const dispatchInput = Effect.fnUntraced(
             if (!held) {
               if (event.type === "up" && event.buttons === 0) releasePress(state, page)
               const to = event.type === "down" ? sent : captured
-              recipient = to.target
               yield* leaveSessions(state, page, to.target, modifierBits(event.modifiers))
               yield* write(
                 [mouseCommand(event, to)],
                 to.target.session,
                 last,
                 event.type === "down" ? pressWritten : undefined
-              )
+              ).pipe(pointerOn(to.target))
               pressed ||= event.type === "down"
               break
             }
@@ -1127,8 +1135,7 @@ export const dispatchInput = Effect.fnUntraced(
                 !target.target.ended &&
                 !rendererGone(target.target)
               ) {
-                recipient = target.target
-                yield* dragEvents(state, page, arrived, event, target)
+                yield* dragEvents(state, page, arrived, event, target).pipe(pointerOn(target.target))
               }
               break
             }
@@ -1153,7 +1160,6 @@ export const dispatchInput = Effect.fnUntraced(
               if (priorPending !== undefined && heldAnnouncements !== undefined) {
                 priorPending.holding = heldAnnouncements
               }
-              recipient = captured.target
               yield* protocol(captured.target.session)(
                 mouseCommand(event, captured).pipe(
                   onCaptured,
@@ -1168,7 +1174,7 @@ export const dispatchInput = Effect.fnUntraced(
                       : Effect.void
                   )
                 )
-              )
+              ).pipe(pointerOn(captured.target))
               written = true
               return yield* Effect.forEach(
                 candidates,
@@ -1212,8 +1218,7 @@ export const dispatchInput = Effect.fnUntraced(
               }
               if (target.target.ended || rendererGone(target.target)) break
               // The move that started the drag is its first drag event, at the move's own point
-              recipient = target.target
-              yield* dragEvents(state, page, owed, event, target)
+              yield* dragEvents(state, page, owed, event, target).pipe(pointerOn(target.target))
               break
             }
             const closedShadow = started.find((outcome) => outcome._tag === "ClosedShadow")
@@ -1250,7 +1255,7 @@ export const dispatchInput = Effect.fnUntraced(
                 break
               }
               if (target.target.ended || rendererGone(target.target)) break
-              yield* dragEvents(state, page, current, event, target)
+              yield* dragEvents(state, page, current, event, target).pipe(pointerOn(target.target))
               break
             }
             const crashedTarget = (priorPending !== undefined &&
@@ -1282,7 +1287,7 @@ export const dispatchInput = Effect.fnUntraced(
               })],
               sent.target.session,
               last
-            )
+            ).pipe(pointerOn(sent.target))
             break
           case "Key": {
             const drag = state.drags.get(page.id)
@@ -1374,7 +1379,6 @@ export const dispatchInput = Effect.fnUntraced(
             }
             // A touch that moves or ends was started by a call before this one, or by an event of this one
             pressed ||= event.type !== "start"
-            recipient = sent.target
             yield* write(
               [Input.dispatchTouchEvent({
                 type: event.type === "start"
@@ -1390,7 +1394,7 @@ export const dispatchInput = Effect.fnUntraced(
               sent.target.session,
               last,
               event.type === "start" ? pressWritten : undefined
-            )
+            ).pipe(pointerOn(sent.target))
             pressed ||= event.type === "start"
             break
         }
@@ -1399,7 +1403,8 @@ export const dispatchInput = Effect.fnUntraced(
     const frameEnded = yield* gesture(0).pipe(
       Effect.as(false),
       Effect.catch(Effect.fnUntraced(function*(error) {
-        const detached = yield* frameDetached(state, page, recipient, error, events, keys)
+        const detached = failedOn !== undefined &&
+          (yield* frameDetached(state, page, failedOn, error, events, keys))
         // With no guard to say what landed, only a gesture that had begun can count as sent
         if (detached && (guarded === true || pressed) && (yield* pageAnswers(page))) return true
         return yield* Effect.fail(error)
