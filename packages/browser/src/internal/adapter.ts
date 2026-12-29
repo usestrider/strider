@@ -1275,6 +1275,14 @@ export interface ClosePage {
 /** What a grant or a denial sets a permission to. */
 export type PermissionSetting = "granted" | "denied"
 
+/** The frame pointer input went to detached under it. */
+export interface FrameEnded {
+  /**
+   * The presses the gesture wrote, a touch's start being one, whether or not the browser answered them.
+   */
+  readonly presses: number
+}
+
 /**
  * The model's wait for a release that `pages` answer (`ownership.ts`, `whileAnswering`): `None` where the wait ended
  * before the release did, which it does only where those pages are closing.
@@ -1480,14 +1488,17 @@ export interface AdapterConnection {
    * the named one by default. On CDP, pointer input whose points all land in frames of one out-of-process frame
    * goes on that frame's own session, in its coordinates, which Chromium routes to it even before it has been drawn.
    * The failures it meets before writing any input, its lookups and refusals, are marked `unsent`, so there is
-   * nothing of them to release.
+   * nothing of them to release. It answers {@link FrameEnded} where the frame the input went to detached under it,
+   * removed or navigating: the pointer input after that isn't sent, and the keys are. With `guarded`, a guard in that
+   * frame says whether the input landed; without it, this is answered only for a gesture that had begun.
    */
   readonly dispatchInput: (
     page: Target.NavigableId,
     events: ReadonlyArray<InputEvent>,
     frame?: InputFrame,
-    lands?: ReadonlyArray<Target.NavigableId>
-  ) => Effect.Effect<void, AdapterError>
+    lands?: ReadonlyArray<Target.NavigableId>,
+    guarded?: boolean
+  ) => Effect.Effect<void | FrameEnded, AdapterError>
   /**
    * The frame an element that shows a document holds, such as an iframe, an object, or an embed, by the element's
    * binding; `None` while it holds none. Fails as `Unsupported` where the backend can't tell whether it holds one.

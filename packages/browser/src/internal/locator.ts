@@ -74,6 +74,9 @@ import * as Tags from "./tags.ts"
 
 // ── Locators ──────────────────────────────────────────────────────────────────────────────────────────────
 
+/** The answer of a gesture's guards where a press was written to a frame that detached and nothing says where it went. */
+const pressUnknown = Symbol("pressUnknown")
+
 // Each armed guard's token, unique in the process, which its verdict names
 let guardTokens = 0
 
@@ -1719,16 +1722,18 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       const resolve = (locator: LocatorImpl) =>
         Runtime.elementOrNavigating(owner.runtime, owner.page, locator.steps, id, budget.at).pipe(
           Effect.mapError((failure) =>
-            failure._tag === "Deadline" ? failure : this.sendFailure(operation, failure, record)
+            failure._tag === "Deadline" ? failure : locator.sendFailure(operation, failure, record)
           ),
           Effect.flatMap((found) =>
             found._tag === "Found" || found._tag === "Navigating"
               ? Effect.succeed(found)
-              : Effect.fail(this.error(
+              : found.response._tag !== "NoMatch"
+              ? locator.unmatched(operation, found.response, id)
+              : Effect.fail(locator.error(
                 operation,
                 Redaction.presetReason((preset) =>
                   new Locator.NoMatch({
-                    hint: `${locator.diagnosticDescription[preset]} matched no one element as the drag began`
+                    hint: `${locator.diagnosticDescription[preset]} matched no element as the drag began`
                   })
                 ),
                 id
@@ -2135,7 +2140,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         } as const
       }
       if (response._tag !== "Ready" || response.point === null) {
-        return { _tag: "NotReady", reasons: [{ _tag: "NoMatch" }] } as const
+        return yield* this.unmatched("Locator.dragTo", response, id)
       }
       if (answer.routed.hops.length === 0) {
         return { _tag: "Point", point: response.point, local: response.point } as const
@@ -2314,12 +2319,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           return { navigating: io.sourceFrame } as const
         }
         const resolved = yield* Effect.raceFirst(
-          checkTarget(io.attempt).pipe(Effect.catch((failure) =>
-            failure._tag === "Deadline" || Deadline.isTimeout(failure) || Target.isTargetGone(failure) ||
-              Locator.isLocatorError(failure) && failure.reason._tag === "LocatorHandlerFailed" ?
-              Effect.fail(failure) :
-              Effect.succeed({ _tag: "NotReady", reasons: [{ _tag: "NoMatch" }] } as const)
-          )),
+          checkTarget(io.attempt),
           Effect.as(
             Runtime.navigationPending(owner.page, io.sourceFrame),
             { _tag: "Navigating" as const, frame: io.sourceFrame }
@@ -3013,8 +3013,10 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
     ) => Effect.Effect<Fiber.Fiber<Option.Option<Runtime.StrayVerdict>>>,
     onTargetDisarmed?: () => void,
     /** What the guards have reported as they saw it, where they do (`Adapter.guardReports`). */
-    reported: ReadonlyArray<string> = []
-  ): Effect.Effect<Option.Option<string>> {
+    reported: ReadonlyArray<string> = [],
+    /** The target's frame detached under the gesture, so a guard that decided nothing may still have been pressed. */
+    frameEnded?: Adapter.FrameEnded | undefined
+  ): Effect.Effect<Option.Option<string | typeof pressUnknown>> {
     return Effect.gen({ self: this }, function*() {
       const started = yield* Effect.uninterruptible(
         Effect.gen({ self: this }, function*() {
@@ -3051,11 +3053,20 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         return undefined
       }
       const orReported = (verdict: TargetVerdict): TargetVerdict => verdict.gone ? targetReported() ?? verdict : verdict
+      /**
+       * The answer the target's verdict gives where no other document stopped a press: what stopped the gesture, or,
+       * where the target's frame detached before its guard decided, that nothing was pressed there or that whether
+       * anything was is unknown.
+       */
+      const answerOf = (verdict: TargetVerdict): Option.Option<string | typeof pressUnknown> =>
+        frameEnded === undefined || verdict.blocked !== null || verdict.decided
+          ? Option.fromNullishOr(verdict.blocked)
+          : Option.some(frameEnded.presses === 0 ? "a frame that was removed or navigated" : pressUnknown)
       if (started._tag === "Direct") {
         const target = yield* this.disarm(started.targetDoc, guard, id).pipe(
           Effect.tap(() => Effect.sync(() => onTargetDisarmed?.()))
         )
-        return Option.fromNullishOr(orReported(target).blocked)
+        return answerOf(orReported(target))
       }
       const fromEvent = (blocked: string | null): TargetVerdict => ({ blocked, decided: true, gone: false })
       const settledDecided = (): Effect.Effect<TargetVerdict | undefined> =>
@@ -3078,7 +3089,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         })
       if (started.strayRemovals.length === 0) {
         const target = yield* awaitTarget
-        return Option.fromNullishOr(target.blocked)
+        return answerOf(target)
       }
       // Run target disarm wait and all stray disarms in parallel; await every non-navigating stray disarm
       // (racing navigationPending and promptBlocked) before releasing page.input.
@@ -3125,7 +3136,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         const target = joined.blocked !== null || joined.decided
           ? joined
           : (yield* settledDecided()) ?? joined
-        return landed ? Option.none() : Option.fromNullishOr(target.blocked)
+        return landed ? Option.none() : answerOf(target)
       }
       // A stray document stopped a gesture start. Still check the target verdict when available (so an accepted
       // tap whose handler removed its iframe, or click 1 of dblclick, never retries), unless sourceFrame has or
@@ -3157,10 +3168,10 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       }
       if (targetFiber.pollUnsafe() === undefined) yield* Fiber.interrupt(targetFiber)
       if (landed) return Option.none()
-      if (target === undefined) return Option.some(strayBlocked)
-      if (target.blocked !== null) return Option.some(target.blocked)
-      if (target.decided) return Option.none()
-      return Option.some(strayBlocked)
+      if (target !== undefined && target.blocked !== null) return Option.some(target.blocked)
+      if (target !== undefined && target.decided) return Option.none()
+      // A stopped press accounts for one the detached frame was written, and no more
+      return Option.some(frameEnded !== undefined && frameEnded.presses > 1 ? pressUnknown : strayBlocked)
     })
   }
 
@@ -3407,7 +3418,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
          * taking the guard's verdict event if it arrives before the removal's reply. Takes how many presses the gesture
          * sent.
          */
-        readonly disarmSent: (presses: number) => Effect.Effect<Option.Option<string>>
+        readonly disarmSent: (presses: number) => Effect.Effect<Option.Option<string>, Locator.LocatorError>
         /**
          * Says what the input `perform` sends from here may have done, the hint of the action's timeout while it may
          * have reached the page, and returns that timeout, for `perform`'s own waits at the deadline to fail with.
@@ -3656,6 +3667,8 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
               return yield* this.unmatched(operation, response, id)
           }
         })
+      // Where the last input sent lost the frame it went to, which left the rest of its pointer input unsent
+      let frameEnded: Adapter.FrameEnded | undefined
       // Input reaches the page from here: a dialog it opens may block it, and a dialog nothing will decide fails it
       const send = (ready: Ready) =>
       (
@@ -3735,8 +3748,14 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                       matrix: ready.path.at(-1)?.matrix ?? Matrix.translation(0, 0),
                       path: ready.path
                     },
-                  pointer ? frames : undefined
+                  pointer ? frames : undefined,
+                  action._tag === "Point" && action.guard
                 ).pipe(
+                  Effect.tap((outcome) =>
+                    Effect.sync(() => {
+                      frameEnded = outcome ?? undefined
+                    })
+                  ),
                   Effect.tapError((error) =>
                     Effect.sync(() => {
                       // A page that is gone took its input with it, and input refused before any of it was written
@@ -4216,7 +4235,25 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                     () => {
                       armedDoc = undefined
                     },
-                    reported
+                    reported,
+                    frameEnded
+                  ).pipe(
+                    Effect.flatMap((answer) =>
+                      Option.isSome(answer) && answer.value === pressUnknown
+                        ? Effect.fail(this.error(
+                          operation,
+                          new Reason.BackendFailure({
+                            kind: "Rejected",
+                            method: "input",
+                            hint:
+                              "The iframe was removed or navigated as it was pressed, so whether the press landed " +
+                              "is unknown"
+                          }),
+                          id,
+                          { _tag: "MayHaveBeenSent" }
+                        ))
+                        : Effect.succeed(answer as Option.Option<string>)
+                    )
                   ),
                 attempt,
                 unconfirmed: (said) => {

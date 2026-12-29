@@ -2854,6 +2854,72 @@ user_pref("browser.startup.homepage", "https://example.com/");
           assert.strictEqual(written(once), once)
           assert.strictEqual(FirefoxLauncher.profileUserJs(once, {}), mine)
         }))
+
+      it.effect("ends what the caller's user.js leaves unfinished before the launch profile's preferences", () =>
+        Effect.sync(() => {
+          const prefs = { "a.launch": 1 }
+          const clean = FirefoxLauncher.profileUserJs("", prefs)
+          const [marker, ...rest] = clean.split("\n")
+          const cases: ReadonlyArray<readonly [mine: string, closing: string | undefined]> = [
+            [`user_pref("x", 1)`, ":;"],
+            [`user_pref("x", 1`, ":;"],
+            [`/* note`, "// */"],
+            [`user_pref("x", 1)\n/* note`, "// */:;"],
+            [`user_pref("x", "y`, `// ":;`],
+            // The apostrophe in the block's first line closes the string
+            [`user_pref('x', 'y`, ":;"],
+            [`user_pref("x", 1);`, undefined],
+            [`;`, undefined],
+            [`; // note`, undefined],
+            [`user_pref("x", "/*;"); /* note */ # ;`, undefined]
+          ]
+          for (const [mine, closing] of cases) {
+            const block = closing === undefined ? clean : [marker, closing, ...rest].join("\n")
+            const once = FirefoxLauncher.profileUserJs(`${mine}\n`, prefs)
+            assert.strictEqual(once, `${mine}\n${block}`, mine)
+            // A second launch replaces the block, and closing takes the line out with it
+            assert.strictEqual(FirefoxLauncher.profileUserJs(once, prefs), once, mine)
+            assert.strictEqual(FirefoxLauncher.ownUserJs(once), `${mine}\n`, mine)
+          }
+        }))
+
+      it.effect("puts launch preferences where Firefox reads them in a NUL-terminated user.js", () =>
+        Effect.sync(() => {
+          const mine = `user_pref("browser.warnOnQuit", true);\0`
+          const prefs = { "ui.primaryPointerCapabilities": 6 }
+          const written = FirefoxLauncher.profileUserJs(mine, prefs)
+          // Firefox's preference parser treats the first NUL byte as end of file.
+          assert.include(written.split("\0")[0]!, FirefoxLauncher.userJs(prefs))
+          assert.deepStrictEqual(
+            FirefoxLauncher.statements(mine + FirefoxLauncher.userJs(prefs)).map(({ name }) => name),
+            [
+              "browser.warnOnQuit"
+            ]
+          )
+          // What Firefox doesn't read is kept, and a second launch gives the same text
+          const rest = `${mine.slice(0, -1)}\n\0user_pref("a.after", 1);\n`
+          const once = FirefoxLauncher.profileUserJs(rest, prefs)
+          assert.strictEqual(FirefoxLauncher.profileUserJs(once, prefs), once)
+          assert.strictEqual(FirefoxLauncher.ownUserJs(once), rest)
+        }))
+
+      it.effect("takes a user.js line that Firefox drops as not set", () =>
+        Effect.sync(() => {
+          const tagged = `user_pref("${pref}", true)`
+          const homepage = `user_pref("browser.startup.homepage", "https://example.com/")`
+          for (const mine of [tagged, `bad\n${tagged};`, `${String.fromCharCode(0xa0)}${tagged};`]) {
+            const overrides = FirefoxLauncher.overridesOf("", mine, {}, { [pref]: false })
+            assert.deepStrictEqual([...overrides.written], [[pref, false]], mine)
+          }
+          for (const mine of [homepage, `/; ${homepage}\n${homepage};`]) {
+            assert.deepStrictEqual(FirefoxLauncher.startupPrefsFor("", mine), FirefoxLauncher.startupPagePrefs, mine)
+            assert.deepStrictEqual(FirefoxLauncher.startupPrefsFor(mine, ""), FirefoxLauncher.startupPagePrefs, mine)
+          }
+          // A line of prefs.js that Firefox drops isn't put back with a semicolon
+          assert.deepStrictEqual([...FirefoxLauncher.overridesOf(tagged, "", { [pref]: false }, {}).before], [])
+          // The next semicolon ends what's unfinished
+          assert.deepStrictEqual(FirefoxLauncher.startupPrefsFor("", `bad;\n${homepage};`), {})
+        }))
     }
   )
 })
@@ -2938,15 +3004,12 @@ describe("Firefox's launch in a profile directory the caller keeps", () => {
             ["single", `it's // "text"`],
             ["spaced", -5],
             ["same.line", true],
-            ["escaped", "Aé\n\\"],
-            ["last", false]
+            ["escaped", "Aé\n\\"]
           ])
           const long = `it's \\\\ ${"a".repeat(16 * 1024 * 1024)}`
           const [first, ...rest] = FirefoxLauncher.statements(`user_pref("long", "${long}");\nuser_pref("next", 1);`)
           assert.isTrue(first!.value === long.replace("\\\\", "\\"))
           assert.deepStrictEqual(rest.map(({ name }) => name), ["next"])
-          // Put back among others, a statement needs its semicolon
-          assert.strictEqual(FirefoxLauncher.statements(text).at(-1)!.text, `user_pref("last", false);`)
         }))
 
       it.effect("doesn't take back a default that a line of the caller's user.js sets", () =>
@@ -2960,6 +3023,55 @@ describe("Firefox's launch in a profile directory the caller keeps", () => {
           )
           assert.strictEqual(FirefoxLauncher.restoredPrefsJs(saved, left!), mine)
           assert.isUndefined(FirefoxLauncher.leftOverrides(mine))
+        }))
+
+      it.effect("leaves a prefs.js line that Firefox drops as it was when a launch fails before Firefox saves", () =>
+        Effect.sync(() => {
+          for (const saved of [`user_pref("a", 1)`, `user_pref("a", 1)\nuser_pref("b", 2);\n`]) {
+            const overrides = FirefoxLauncher.overridesOf(saved, "", { a: 1, b: 2 }, {})
+            assert.strictEqual(FirefoxLauncher.restoredPrefsJs(saved, overrides), saved, saved)
+          }
+        }))
+
+      it.effect("keeps repeated prefs.js lines when Firefox exits before saving", () =>
+        Effect.gen(function*() {
+          const profile = yield* profileOf
+          const saved = `user_pref("a", 1);\nuser_pref("a", 2);\nuser_pref("b", 3)`
+          yield* write(`${profile}/prefs.js`, saved)
+          yield* session(profile, { prefs: { a: 2 } }, {})
+          assert.strictEqual(yield* read(`${profile}/prefs.js`), saved)
+        }).pipe(Effect.scoped))
+
+      it.effect("restores a saved integer with whitespace after its sign", () =>
+        Effect.sync(() => {
+          const saved = "user_pref(\"browser.sessionhistory.max_total_viewers\", - 1);\n"
+          const prefs = { "browser.sessionhistory.max_total_viewers": 2 }
+          const overrides = FirefoxLauncher.overridesOf(saved, "", prefs, {})
+          assert.strictEqual(FirefoxLauncher.restoredPrefsJs(FirefoxLauncher.userJs(prefs), overrides), saved)
+        }))
+
+      it.effect("ignores invalid startup preference literals in either profile file", () =>
+        Effect.sync(() => {
+          const lines = [
+            "user_pref(\"browser.startup.page\", 1.0);",
+            "user_pref(\"browser.startup.page\", 2147483648);",
+            "user_pref(\"browser.startup.homepage\", \"file:///C:\\Users\\me\");"
+          ]
+          for (const line of lines) {
+            assert.deepStrictEqual(FirefoxLauncher.startupPrefsFor("", line), FirefoxLauncher.startupPagePrefs, line)
+            assert.deepStrictEqual(FirefoxLauncher.startupPrefsFor(line, ""), FirefoxLauncher.startupPagePrefs, line)
+          }
+        }))
+
+      it.effect("takes back a killed launch whose block ends what the caller's user.js left unfinished", () =>
+        Effect.sync(() => {
+          for (const mine of [`user_pref("a.mine", 1)`, `/* note`, `user_pref("a.mine", "y`]) {
+            const before = new Map([["a.profile", `user_pref("a.profile", 1);`]])
+            const userJs = FirefoxLauncher.profileUserJs(`${mine}\n`, { "a.profile": 2 }, { "a.default": 3 }, before)
+            const left = FirefoxLauncher.leftOverrides(userJs)!
+            assert.deepStrictEqual([...left.written], [["a.default", 3], ["a.profile", 2]], mine)
+            assert.deepStrictEqual([...left.before], [...before], mine)
+          }
         }))
 
       it.effect("keeps the recorded values when a second launch in the folder fails while the first runs", () =>
