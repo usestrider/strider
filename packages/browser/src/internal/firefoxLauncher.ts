@@ -189,6 +189,8 @@ interface Statement {
   readonly value: Prefs[string]
   /** As written, with the final semicolon if it has none. */
   readonly text: string
+  /** Whether it was written with its semicolon. */
+  readonly ended: boolean
   readonly start: number
   readonly end: number
 }
@@ -277,6 +279,7 @@ const statementAt = (text: string, start: number, at: number): Statement | undef
     name: unquoted(text.slice(nameStart, nameEnd)),
     value,
     text: `${text.slice(start, end)}${ended ? "" : ";"}`,
+    ended,
     start,
     end
   }
@@ -541,11 +544,21 @@ const profileUnavailable = (path: string, action: string, step: string) => (erro
 /**
  * Whether Firefox will block a page from sending its own tab to most `data:` URLs, as it does by default: what the
  * preferences the launch writes say, else the last line of the profile's own `user.js` that sets it, else of its
- * `prefs.js`. It is only read, never written.
+ * `prefs.js`. It is only read, never written. A file's statement that lacks its semicolon doesn't count, nor does the
+ * next one: Firefox drops the first and skips to the next semicolon.
  */
 export const blocksDataNavigation = (prefs: Prefs, userJs: string, prefsJs: string): boolean => {
   const name = "security.data_uri.block_toplevel_data_uri_navigations"
-  const inFile = (text: string) => statements(text).findLast((statement) => statement.name === name)?.value
+  const inFile = (text: string) => {
+    let value: Prefs[string] | undefined
+    let skipping = false
+    for (const statement of statements(text)) {
+      if (!statement.ended) skipping = true
+      else if (skipping) skipping = false
+      else if (statement.name === name) value = statement.value
+    }
+    return value
+  }
   return (prefs[name] ?? inFile(userJs) ?? inFile(prefsJs)) !== false
 }
 
