@@ -1659,6 +1659,39 @@ describe("CDP input into an iframe that goes away", () => {
 
   const single = [mouse("move", 0), mouse("down", 1), mouse("up", 0)]
 
+  it.effect("does not send a mouse release at the source after an intercepted drop was interrupted", () =>
+    Effect.gen(function*() {
+      const { page, sent, state, waiting } = yield* setup("never", "stays", true, undefined, "page drop")
+      const input = Input.make()
+      const send = (events: ReadonlyArray<Adapter.InputEvent>) => CdpInput.dispatchInput(state, page.id, events)
+      const handlers = CdpInput.register(Kit.handlers<State.Event>())
+      const session = page.target.session
+      const original = session.send
+      // Chromium takes the pointer away from the source as the first held move starts the HTML drag.
+      Object.assign(session, {
+        send: (command: Protocol.Command<string, unknown, unknown>) =>
+          original(command).pipe(Effect.tap(() =>
+            Effect.sync(() => {
+              const params = command.params as { readonly type?: string; readonly buttons?: number }
+              if (params.type !== "mouseMoved" || params.buttons !== 1) return
+              handlers.apply("Input.dragIntercepted", { data: { items: [], dragOperationsMask: 1 } }, {
+                state,
+                target: page.target,
+                received: 1
+              })
+            })
+          ))
+      })
+      const drag = Input.drag(input, { x: 10, y: 10 }, { x: 50, y: 10 }, 2)
+      const running = yield* Effect.forkChild(send(drag))
+      yield* Deferred.await(waiting)
+      yield* Fiber.interrupt(running)
+      assert.deepStrictEqual(sent.slice(-2), ["page dragEnter", "page drop"])
+      Input.uncertain(input, "drop interrupted", drag)
+      yield* Input.recover(input, send)
+      assert.notInclude(sent, "page mouseReleased")
+    }).pipe(Effect.scoped))
+
   it.effect("sends both events of the next Escape after a drag cancellation was interrupted", () =>
     Effect.gen(function*() {
       const { page, sent, state, waiting } = yield* setup("never", "stays", true, undefined, "page dragCancel")
