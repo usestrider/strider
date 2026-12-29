@@ -352,7 +352,7 @@ export const layerConfig = (
  *   either.
  * - A plain `page.reload()` refetches the main document without `If-Modified-Since` or `If-None-Match`. WebKit can
  *   reuse eligible subresources from its memory cache or revalidate them with those conditional headers.
- * - After a failed load, the failed navigation's document is the browser's error page, at `about:blank`.
+ * - After a failed load, when the browser shows an error page, at `about:blank`, it is the failed navigation's document.
  * - `screenshot` writes PNG, and JPEG or WebP re-encoded from it in the page by WebKit's own encoder.
  * - An `alert` the page opens stops its scripts, unreported, until a person dismisses it.
  * - Safari's inspector, and proxies to it such as ios-webkit-debug-proxy, list their pages in a format Strider

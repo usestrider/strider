@@ -65,10 +65,10 @@ under `content-visibility: hidden`. Set on a caption or a cell itself, the prope
 renders a caption's contents, and Firefox and stock WebKit a cell's. Those rendered contents still contribute to
 accessible names.
 
-A hidden element that `aria-labelledby` points at, or a hidden `<label>`, still gives its text. One that the browser
-skips, in a closed `<details>` or under `content-visibility: hidden`, doesn't: as in the browsers, the element it would
-name takes its next source, such as its own text. `includeHidden` reads it. A closed `<details>` or
-`content-visibility: hidden` that is itself inside `display: none` skips nothing.
+A hidden element that `aria-labelledby` points at, or a hidden `<label>`, still gives its text, so a hidden label can
+name the icon after it. One that the browser skips, in a closed `<details>` or under `content-visibility: hidden`,
+doesn't: as in the browsers, the element it would name takes its next source, such as its own text. `includeHidden`
+reads it. A closed `<details>` or `content-visibility: hidden` that is itself inside `display: none` skips nothing.
 
 An `object` contributes fallback children when its layout shows them. When layout cannot establish that the
 children render, Strider reads only eligible `::before` and `::after` text for accessible names and snapshots.

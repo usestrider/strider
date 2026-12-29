@@ -3331,8 +3331,29 @@ export function engine(
   const nameSources = new Map<Element, NameSource>()
   const hiddenNameSources = new Map<Element, NameSource>()
 
-  interface NameContext {
+  /** What a name has read so far. */
+  interface NameReads {
+    /** The elements read, or left out as hidden. Content and native labels read none of them again. */
     readonly visited: Set<Element>
+    /** The elements whose own text, not what their `aria-labelledby` names, is in the name. */
+    readonly given: Set<Element>
+    /** What ARIA references have met again so far, against `REPEAT_LIMIT`. */
+    readonly repeated: { cost: number }
+  }
+
+  const nameReads = (): NameReads => ({ visited: new Set(), given: new Set(), repeated: { cost: 0 } })
+
+  interface NameContext extends NameReads {
+    /** The elements the innermost ARIA reference has read, so it reads each once. */
+    readonly traversed: Set<Element>
+    /**
+     * Whether an ARIA reference reads elements whose text the name already has: the named element's own references and
+     * a description's do, and so does a reference to a hidden element, but not one to shown text from content or from
+     * a native label, legend, or caption.
+     */
+    readonly rereads: boolean
+    /** Inside an element whose text counts against `REPEAT_LIMIT` as a whole, so nothing under it counts its own. */
+    readonly charging: boolean
     /** Inside an `aria-labelledby` traversal, so `aria-labelledby` isn't followed again. */
     readonly labelledBy: boolean
     /**
@@ -3458,6 +3479,13 @@ export function engine(
    * traversal of a page, but each symbol that uses another adds its own depth, until the traversal overflows the stack.
    */
   const COPY_DEPTH = 256
+  /**
+   * How much one name's ARIA references meet again before they give nothing more. Each element met again costs one,
+   * whether it's read or passed over, and so does each UTF-16 code unit of the text it gives, counted once where
+   * elements met again are nested. First reads cost nothing, and comments aren't counted. A description's references
+   * share one total, and each `aria-errormessage` target has its own.
+   */
+  const REPEAT_LIMIT = 10_000
 
   /** A URL's fragment, percent-decoded, or as written where its escapes aren't UTF-8. */
   const decodedFragment = (fragment: string): string => {
@@ -3592,9 +3620,6 @@ export function engine(
 
   /** What an embedded control contributes to another element's name (accname 2E). */
   const embeddedValue = (element: Element, role: string | null, context: NameContext): string => {
-    if (isHTML(element, "input") && element.type === "password") return ""
-    // A native text field gives the text in it whatever its role, as Chromium has it
-    if (typed(element) && element.value !== "") return element.value
     if (role !== null && RANGE_ROLES.has(role)) {
       return dom.getAttribute(element, "aria-valuetext") ?? dom.getAttribute(element, "aria-valuenow") ??
         (isHTML(element, "input") ? element.value : dom.getAttribute(element, "value") ?? "")
@@ -4978,11 +5003,18 @@ export function engine(
 
   // Propagate only the chosen, nonempty name. Failed naming alternatives must not taint a public label.
   const nameOfElement = (element: Element, context: NameContext): string => {
-    if (!provenance) return nameOfElementValue(element, context)
+    const had = context.given.has(element)
+    // An element a reference meets again counts the whole text it gives, the copies and new wrappers inside included
+    const again = context.embedded === "reference" && !context.charging && context.visited.has(element)
     const previous = context.contribution.fieldContent
-    context.contribution.fieldContent = false
-    const value = nameOfElementValue(element, context)
-    context.contribution.fieldContent = previous || (context.contribution.fieldContent && value.trim() !== "")
+    if (provenance) context.contribution.fieldContent = false
+    const value = nameOfElementValue(element, again ? { ...context, charging: true } : context)
+    if (again) context.repeated.cost += value.length
+    if (provenance) {
+      context.contribution.fieldContent = previous || (context.contribution.fieldContent && value.trim() !== "")
+    }
+    // An element that gave nothing, such as one whose role keeps its content out, hasn't given its text
+    if (!had && value.trim() === "") context.given.delete(element)
     return value
   }
 
@@ -5028,7 +5060,8 @@ export function engine(
       if (target === null) return []
       if (nested) context.copied.nested++
       // Each copy is read afresh, so one element can be in the name once for each
-      return [[target, { ...context, visited: new Set(), copies: [...context.copies, target], undrawn: false }]]
+      const reads = { visited: new Set<Element>(), given: new Set<Element>(), traversed: new Set<Element>() }
+      return [[target, { ...context, ...reads, copies: [...context.copies, target], undrawn: false }]]
     }
     const copied = context.copies.length > 0
     const inSwitch = copied && isSVGElement(element) && dom.localName(element) === "switch"
@@ -5356,6 +5389,11 @@ export function engine(
   }
 
   const nameOfElementValue = (element: Element, context: NameContext): string => {
+    // An ARIA reference meeting an element again costs, ahead of anything that takes work, and past the limit it gives
+    // nothing. A first read is never limited.
+    if (
+      context.embedded === "reference" && context.visited.has(element) && ++context.repeated.cost > REPEAT_LIMIT
+    ) return ""
     // 2A: hidden, unless asked for. A traversal from a hidden reference reads hidden content, but not what the browser
     // skips. Ahead of the visited check, so a second visit still reports the element as unseen
     if (!context.includeHidden && skippedAsHidden(element, context)) {
@@ -5363,7 +5401,15 @@ export function engine(
       context.contribution.unseen = element
       return ""
     }
-    if (context.visited.has(element)) return ""
+    // Content and native labels read an element once. An ARIA reference can read it again, once for each reference,
+    // unless the name has its text already and the reference doesn't repeat it. The named element is never repeated.
+    if (context.embedded === "reference") {
+      if (context.traversed.has(element)) return ""
+      if (context.given.has(element) && (!context.rereads || element === nameRoot)) return ""
+    } else if (context.visited.has(element)) return ""
+    // Marked before its aria-labelledby and aria-owns are followed, so neither brings content back to it
+    context.visited.add(element)
+    context.traversed.add(element)
     // A `<symbol>` where it's written draws nothing, so in an element's own content it gives its text, and the titles
     // and descriptions its elements refer to, and no other name of theirs. A label or a reference reads its titles and
     // labels as it does any others.
@@ -5375,7 +5421,7 @@ export function engine(
     // it gives all its text, as innerText does. Only the element whose name is being computed is exempt, even when
     // its aria-labelledby names itself.
     if (!undrawn && element !== nameRoot && hintNamesFirst(element, markedRole(element))) {
-      context.visited.add(element)
+      context.given.add(element)
       const value = context.copies.length > 0
         ? copiedEditorText(element, context)
         : isHTMLElement(element)
@@ -5383,6 +5429,22 @@ export function engine(
         : editorText(element)
       if (value.trim() !== "") context.contribution.fieldContent = true
       return value
+    }
+    // 2E for a native text field inside another element's name, reached as a descendant or through a reference: one
+    // with text to give contributes it, whatever its role, ahead of its aria-labelledby, aria-label and label, as in
+    // Chromium. An empty one, or a password field, which gives no text, is named as any other element is. Only the
+    // element whose name is being computed is exempt, even when its aria-labelledby names itself.
+    const role = element === nameRoot ? roleOf(element) : roleInContent(element)
+    // Chromium reads a disabled field with a presentation role as content, not as a control, and inside a hidden
+    // reference that reading doesn't reach the text of a search or number field, unless the reference names the field.
+    const presentational = !namedWhateverRole(element) && (role === "none" || role === "presentation")
+    const unread = presentational && context.hiddenReference && element !== context.referent &&
+      isHTML(element, "input") && (element.type === "search" || element.type === "number")
+    const filled = typed(element) && element.type !== "password" && element.value !== "" && !unread
+    if (element !== nameRoot && filled) {
+      context.given.add(element)
+      if (element.value.trim() !== "") context.contribution.fieldContent = true
+      return element.value
     }
     // 2B: aria-labelledby, not followed twice
     if (!context.labelledBy) {
@@ -5394,6 +5456,8 @@ export function engine(
         nameOfElement(target, {
           ...context,
           labelledBy: true,
+          traversed: new Set(),
+          rereads: context.embedded === "self" || (!context.includeHidden && hiddenFromAccessibility(target)),
           hiddenReference: hiddenFromAccessibility(target),
           embedded: "reference",
           referent: target
@@ -5405,25 +5469,16 @@ export function engine(
         return joined
       }
     }
-    // Marked only now, so an element whose aria-labelledby names itself still reaches its own aria-label
-    context.visited.add(element)
-    const role = element === nameRoot ? roleOf(element) : roleInContent(element)
+    // Its own text counts as given only from here, so an element whose aria-labelledby names itself still reaches its
+    // aria-label
+    context.given.add(element)
     if (undrawn && role !== "menu") {
       const content = contentOf(element, context)
       context.contribution.contentNamed = element
       return content
     }
-    // 2E: an embedded control inside another element's name, reached as a descendant or through a reference,
-    // contributes its value, and so does a native text field with text in it, whatever its role, but for a password
-    // field, which gives no text and so keeps its label. Only the element whose name is being computed is exempt, even
-    // when its aria-labelledby names itself.
-    // Chromium reads a disabled field with a presentation role as content, not as a control, and inside a hidden
-    // reference that reading doesn't reach the text of a search or number field, unless the reference names the field.
-    const presentational = !namedWhateverRole(element) && (role === "none" || role === "presentation")
-    const unread = presentational && context.hiddenReference && element !== context.referent &&
-      isHTML(element, "input") && (element.type === "search" || element.type === "number")
-    const filled = typed(element) && element.type !== "password" && element.value !== "" && !unread
-    if (element !== nameRoot && (embeddedControlRole(role) || filled)) {
+    // 2E for any other embedded control inside another element's name: it contributes its value
+    if (element !== nameRoot && !typed(element) && embeddedControlRole(role)) {
       const value = embeddedValue(element, role, context)
       if (value.trim() !== "") context.contribution.fieldContent = true
       return value
@@ -5470,7 +5525,7 @@ export function engine(
     // through a reference. As in Chromium, a progress inside `display: none` does give it, and so does a disabled
     // `<select>` with a presentation role, unless the reference names that one itself.
     const closed = element !== nameRoot &&
-      (isHTML(element, "meter") || (isHTML(element, "progress") && !undisplayed(element)) ||
+      (typed(element) || isHTML(element, "meter") || (isHTML(element, "progress") && !undisplayed(element)) ||
         (isHTML(element, "select") && (!presentational || element === context.referent)))
     const fromContent = !captioned && !closed && !isHTML(element, "option") &&
       (context.embedded === "reference" || inSymbol ||
@@ -5709,7 +5764,10 @@ export function engine(
         ((dom.getAttribute(element, "aria-placeholder") ?? "") === "" || !hintNamesFirst(element))
       name = prohibited ? "" : flatString(
         nameOfElement(element, {
-          visited: new Set(),
+          ...nameReads(),
+          traversed: new Set(),
+          rereads: true,
+          charging: false,
           labelledBy: false,
           hiddenReference: false,
           embedded: "self",
@@ -5730,8 +5788,11 @@ export function engine(
     return name
   }
 
-  const referenceContext = (target: Element, includeHidden: boolean): NameContext => ({
-    visited: new Set(),
+  const referenceContext = (target: Element, includeHidden: boolean, reads = nameReads()): NameContext => ({
+    ...reads,
+    traversed: new Set(),
+    rereads: true,
+    charging: false,
     labelledBy: true,
     hiddenReference: hiddenFromAccessibility(target),
     embedded: "reference",
@@ -5764,9 +5825,10 @@ export function engine(
     includeHidden: boolean
   ): string | null => {
     const targets = referencedElements(element, attribute).filter((target) => readable(target, includeHidden))
-    return targets.length === 0
-      ? null
-      : targets.map((target) => nameOfElement(target, referenceContext(target, includeHidden))).join(" ")
+    if (targets.length === 0) return null
+    // A description reads a native label once across its references, as Chromium does
+    const shared = attribute === "aria-describedby" ? nameReads() : undefined
+    return targets.map((target) => nameOfElement(target, referenceContext(target, includeHidden, shared))).join(" ")
   }
 
   /**
@@ -5800,7 +5862,10 @@ export function engine(
         } else if (dom.localName(element) === "summary") {
           if (source === "label") {
             const context = referenceContext(element, includeHidden)
+            // Its content is being read, so a reference inside it doesn't repeat it
             context.visited.add(element)
+            context.traversed.add(element)
+            context.given.add(element)
             return contentOf(element, context)
           }
         } else if (buttonLikeInput(element) && dom.hasAttribute(element, "value")) {

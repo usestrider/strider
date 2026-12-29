@@ -675,9 +675,20 @@ describe.each([false, true])("multi-document pointer guard, answersInTurn: %s", 
   // frame, its guard's answer, and what another document's guard or witness saw
   const silent = { blocked: null, decided: false }
   const stopped = "+button#decoy (in another document)"
+  const accepted = { blocked: null, decided: true }
   for (
-    const [title, presses, target, stray, outcome] of [
+    const [title, presses, target, stray, outcome, gesture] of [
       ["counts as sent where the target's guard accepted it", 1, { blocked: null, decided: true }, undefined, "sent"],
+      ["completes a drag whose source's guard accepted it", 1, accepted, undefined, "sent", "dragTo"],
+      ["checks a drag again where no press was written", 0, silent, undefined, "again", "dragTo"],
+      [
+        "fails a drag whose press was written and nothing says where it went",
+        1,
+        silent,
+        undefined,
+        "unknown",
+        "dragTo"
+      ],
       ["counts as sent where a witness saw it land", 1, silent, true, "sent"],
       ["is sent again where the target's guard stopped it", 1, { blocked: "div", decided: true }, undefined, "again"],
       ["is sent again where no press was written", 0, silent, undefined, "again"],
@@ -717,7 +728,10 @@ describe.each([false, true])("multi-document pointer guard, answersInTurn: %s", 
           const page = yield* Browser.newPage()
           yield* h.commitFrame(page.id, frame, doc, "https://example.com/child")
           yield* h.commitFrame(page.id, siblingFrame, siblingDoc, "https://example.com/sibling")
-          const exit = yield* page.frame(page.locator("#target")).locator("#go").dblclick().pipe(Effect.exit)
+          const source = page.frame(page.locator("#target")).locator("#go")
+          const exit = yield* (gesture === "dragTo" ? source.dragTo(page.locator("#drop")) : source.dblclick()).pipe(
+            Effect.exit
+          )
           assert.strictEqual(h.inputDispatches, outcome === "again" ? 2 : 1)
           if (outcome !== "unknown") return assert.isTrue(Exit.isSuccess(exit))
           const error = yield* Effect.flip(Effect.suspend(() => exit))

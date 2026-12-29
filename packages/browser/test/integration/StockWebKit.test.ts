@@ -213,7 +213,7 @@ describe("Stock WebKit, attached through its remote inspector", () => {
           const refused = reasonOf(yield* Effect.exit(tab.goto(`http://127.0.0.1:${yield* closedPort}/`)))
           assert.strictEqual(refused?.reason?._tag, "NavigationFailed")
           assert.include(refused?.reason?.netError, "Connection refused")
-          // The browser shows its error page, a navigation of its own (Q199), before it's asked to go on
+          // The browser shows its error page, the failed navigation's document (Q199), before it's asked to go on
           yield* tab.status.waitFor((status) => status._tag === "Open" && status.url === "about:blank")
           // A port it blocks is refused before any request: the error page is all there is
           const blocked = reasonOf(yield* Effect.exit(tab.goto("http://127.0.0.1:1/")))

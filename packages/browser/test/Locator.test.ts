@@ -3,11 +3,13 @@ import { assert, describe, it } from "@effect/vitest"
 import {
   Browser,
   Deadline,
+  type Dialog,
   FileInput,
   type FilePath,
   Locator,
   type Page,
   type PageNavigation,
+  Reason,
   Target,
   type Url,
   UserContext
@@ -2381,13 +2383,20 @@ describe("a call inside an action's attempt that is unanswered at the deadline",
   const guarded = string({ _tag: "FillGuard", blocked: null, unsafe: false, accepted: true })
 
   /**
-   * Runs `action` with 300 ms against a page whose calls `answer` answers, `"hold"` for the call that never is, and
-   * gives the action's `Timeout`. A lookup finds an element unless answered otherwise, and an engine round finds it
-   * ready.
+   * Runs `action` with 300 ms against a page whose calls `answer` answers, `"hold"` for the call that never is and an
+   * `AdapterError` for one the adapter fails, and gives the action's error. A lookup finds an element unless answered
+   * otherwise, and an engine round finds it ready.
    */
-  const timedOut = Effect.fnUntraced(function*<E>(
+  const failed = Effect.fnUntraced(function*<E>(
     options: {
-      readonly answer: (call: Call) => Adapter.RemoteResult | "hold" | undefined
+      readonly answer: (call: Call) => Adapter.RemoteResult | Adapter.AdapterError | "hold" | undefined
+      /** The page's context leaves its dialogs for the caller to decide, so one nothing decides blocks it. */
+      readonly leaveDialogs?: boolean
+      /** Runs once a call is held, before the clock moves past the deadline. */
+      readonly onHeld?: (
+        emit: (fact: Adapter.Fact) => Effect.Effect<void>,
+        page: Page.Page
+      ) => Effect.Effect<void>
       readonly textInsertion?: Adapter.AdapterConnection["textInsertion"]
       /** The action sleeps before the held call: the clock moves past the sleep once the first lookup answered. */
       readonly sleeps?: boolean
@@ -2438,6 +2447,7 @@ describe("a call inside an action's attempt that is unanswered at the deadline",
             return yield* Effect.never
           }
           if (op === "element") yield* Deferred.succeed(looked, undefined)
+          if (answered instanceof Adapter.AdapterError) return yield* Effect.fail(answered)
           if (answered !== undefined) return answered
           if (op === "element") {
             const node = { type: "node", node: { document: realm as string as Target.DocumentId, binding: "found" } }
@@ -2460,7 +2470,9 @@ describe("a call inside an action's attempt that is unanswered at the deadline",
       })))
     )
     return yield* Effect.scoped(Effect.gen(function*() {
-      const page = yield* Browser.newPage()
+      const page = options.leaveDialogs === true
+        ? yield* (yield* Browser.newContext({ dialogs: "leaveOpen" })).newPage
+        : yield* Browser.newPage()
       const child = Target.NavigableId.make("child")
       yield* emit({ _tag: "FrameAdded", frame: child, parent: page.id, page: page.id })
       yield* emit({
@@ -2483,13 +2495,27 @@ describe("a call inside an action's attempt that is unanswered at the deadline",
         yield* Deferred.await(looked)
         yield* TestClock.adjust("50 millis")
       }
-      yield* Deferred.await(held)
-      yield* TestClock.adjust("300 millis")
-      const error = yield* Fiber.join(pending)
-      assert(Deadline.isTimeout(error), String(error))
-      return error
+      // An action that fails on an answer holds no call
+      yield* Effect.raceFirst(
+        Deferred.await(held).pipe(
+          Effect.andThen(options.onHeld?.(emit, page) ?? Effect.void),
+          Effect.andThen(TestClock.adjust("300 millis"))
+        ),
+        Fiber.await(pending)
+      )
+      return yield* Fiber.join(pending)
     })).pipe(Effect.provide(layer), Effect.provideService(BrowserClock.CurrentClock, clock))
   }, Effect.scoped)
+
+  /** `failed`, for an action that fails with its `Timeout`. */
+  const timedOut = Effect.fnUntraced(function*<E>(
+    options: Parameters<typeof failed>[0],
+    action: (page: Page.Page) => Effect.Effect<unknown, E>
+  ) {
+    const error = yield* failed(options, action)
+    assert(Deadline.isTimeout(error), String(error))
+    return error
+  })
 
   /** The action's first check finds the element outside the viewport, and the next finds it ready. */
   const seen = (
@@ -2549,6 +2575,87 @@ describe("a call inside an action's attempt that is unanswered at the deadline",
     expectHint(unanswered, "NotSent", {
       answer: (call) => call.op === "act" && call.text.includes("#off") ? "hold" : undefined
     }, dragTo))
+
+  /** What the drag's target check, or the lookup of its target, gets in place of an element. */
+  const several = string({
+    _tag: "Strict",
+    count: 2,
+    visible: 2,
+    candidates: [{ description: "<div>", visible: true }, { description: "<div>", visible: true }]
+  })
+
+  const expectTargetError = Effect.fnUntraced(function*<E>(
+    reason: Locator.LocatorErrorReason["_tag"],
+    dispatch: "NotSent" | "MayHaveBeenSent",
+    options: Parameters<typeof failed>[0],
+    action: (page: Page.Page) => Effect.Effect<unknown, E>
+  ) {
+    const error = yield* failed(options, action)
+    assert(Locator.isLocatorError(error), String(error))
+    assert.strictEqual(error.operation, "Locator.dragTo")
+    assert.strictEqual(error.reason._tag, reason, error.message)
+    assert.strictEqual(error.diagnostics.dispatch._tag, dispatch)
+    return error
+  })
+
+  const onTarget = (call: Call) => call.op === "act" && call.text.includes("#off")
+
+  it.effect("a drag whose target is a stale ref fails at once, naming the target", () =>
+    Effect.gen(function*() {
+      const error = yield* expectTargetError("StaleRef", "NotSent", {
+        answer: (call) => onTarget(call) ? string({ _tag: "StaleRef", why: "Replaced" }) : undefined
+      }, dragTo)
+      assert.include(error.locator, "#off")
+    }))
+
+  it.effect("a drag whose target check the adapter fails raises that failure", () =>
+    expectTargetError("BackendFailure", "NotSent", {
+      answer: (call) =>
+        onTarget(call)
+          ? new Adapter.AdapterError({
+            reason: new Reason.BackendFailure({ kind: "Rejected", method: "evaluate", hint: "refused" })
+          })
+          : undefined
+    }, dragTo))
+
+  it.effect("a drag whose target check a dialog blocks fails with PromptBlocking", () =>
+    expectTargetError("PromptBlocking", "NotSent", {
+      answer: (call) => onTarget(call) ? "hold" : undefined,
+      leaveDialogs: true,
+      onHeld: (emit, page) =>
+        emit({
+          _tag: "ObligationOpened",
+          obligation: "dialog" as Adapter.ObligationId,
+          subject: {
+            _tag: "Prompt",
+            prompt: "prompt" as Dialog.PromptId,
+            page: Handles.page(page).entry.id,
+            kind: "alert",
+            message: "blocking",
+            defaultValue: ""
+          }
+        })
+    }, dragTo))
+
+  it.effect("a synthetic drag whose target matches several elements as the drag begins fails with StrictViolation", () =>
+    Effect.gen(function*() {
+      const error = yield* expectTargetError("StrictViolation", "NotSent", {
+        answer: (call) =>
+          call.op === "element" && call.text.includes("#off") ? several : seen(call, { draggable: true })
+      }, syntheticDragTo)
+      assert.include(error.locator, "#off")
+    }))
+
+  it.effect("a synthetic drag whose target matches nothing as the drag begins names the target", () =>
+    Effect.gen(function*() {
+      const error = yield* expectTargetError("NoMatch", "NotSent", {
+        answer: (call) =>
+          call.op === "element" && call.text.includes("#off")
+            ? string({ _tag: "NoMatch" })
+            : seen(call, { draggable: true })
+      }, syntheticDragTo)
+      assert.strictEqual(error.locator, `page.locator("#off")`)
+    }))
 
   for (
     const [name, action] of [

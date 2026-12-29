@@ -360,6 +360,23 @@ export type Fact =
     readonly evidence: string
   }
   /**
+   * A load failed and the browser may show an error page next, which is no navigation of its own: the navigable
+   * stays pending, as for `navigation`, until `ErrorPageSettled`, even once `NavigationEnded` has reported the
+   * failure. Sent before that end where the load hadn't committed, so the navigable is never briefly idle; a load
+   * that failed after it committed had ended already, and is pending again.
+   */
+  | {
+    readonly _tag: "ErrorPageExpected"
+    readonly navigation: PageNavigation.Id
+    readonly navigable: Target.NavigableId
+    readonly url: Url.Url
+  }
+  /**
+   * Nothing more waits for `navigation`'s error page: it committed (sent after its `DocumentCommitted`), its load
+   * failed, the browser shows none, or another navigation replaced it.
+   */
+  | { readonly _tag: "ErrorPageSettled"; readonly navigation: PageNavigation.Id }
+  /**
    * A pointer guard's verdict, sent by the page as its guard decides it: the element that
    * stopped the gesture, or `null` when nothing did. A native fill's watch sends it too, with `null`, once it knows
    * the text wasn't lost: at the insertion's `input`, or after a `beforeinput` without one, as a canceled one
@@ -1278,8 +1295,7 @@ export type PermissionSetting = "granted" | "denied"
 /** The frame pointer input went to detached under it. */
 export interface FrameEnded {
   /**
-   * The presses the gesture wrote, a touch's start being one, whether or not the browser answered them. All of them
-   * count, those sent on the page's session too, which can have landed in the frame.
+   * The presses the gesture wrote, a touch's start being one, whether or not the browser answered them.
    */
   readonly presses: number
 }
