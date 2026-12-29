@@ -5393,6 +5393,46 @@ i::before {
             assert.deepStrictEqual(namesOf(yield* send(marked)), ["Size Medium", "Colour Blue"])
           }), timeout)
 
+        it.effect("an empty text field inside another element's name is named as any element is", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<label><input data-t type="checkbox"> Repeat every <input placeholder="5"> days</label>
+<label><input data-t type="checkbox"> Repeat every <input title="count"> days</label>
+<label><input data-t type="checkbox"> Repeat every <input aria-label="count"> days</label>
+<h2 data-t>Every <input placeholder="5"> days</h2>
+<h2 data-t>Add <textarea placeholder="a note"></textarea> here</h2>
+<h2 data-t>Wait <input type="number" aria-valuenow="3" placeholder="9"> days</h2>
+<h2 data-t>Pick <input role="combobox" placeholder="any" aria-owns="colours"> colour</h2>
+<div role="listbox" id="colours"><div role="option" aria-selected="true">Red</div></div>
+<h2 data-t>Your <input type="password" role="textbox" value="hunter2" aria-label="secret"> key</h2>
+<span id="kind">Kind</span> <textarea id="cleared">draft</textarea>
+<button data-t aria-labelledby="kind cleared"></button>
+<label><input data-t type="checkbox"> Repeat every <input value="3" placeholder="5"> days</label>
+<span id="units">count</span>
+<h2 data-t>Every <input aria-labelledby="units" placeholder="5"> days</h2>
+<h2 data-t>Every <input data-t aria-labelledby="units" value="3" placeholder="5"> days</h2>
+<input data-t aria-label="count" placeholder="5">
+<script>document.getElementById("cleared").value = ""</script>`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), [
+              "Repeat every 5 days",
+              "Repeat every count days",
+              "Repeat every count days",
+              "Every 5 days",
+              "Add a note here",
+              "Wait 9 days",
+              "Pick any colour",
+              "Your secret key",
+              "Kind",
+              "Repeat every 3 days",
+              "Every count days",
+              "Every 3 days",
+              "count",
+              "count"
+            ])
+          }), timeout)
+
         it.effect("names with hidden elements included keep the hidden descendants", () =>
           Effect.gen(function*() {
             // Hidden by its style, and inert: both count with hidden elements included
