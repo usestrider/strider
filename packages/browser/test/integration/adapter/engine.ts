@@ -7293,6 +7293,35 @@ src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">`
               // A native text field gives its value whatever its role
               [button(`<input role="comment" value="val">`), "button", "one val two"],
               [button(span("comment textbox")), "button", "onetwo"],
+              [button(`<input role="comment button" value="val">`), "button", "one val two"],
+              [button(`<textarea role="comment slider">val</textarea>`), "button", "one val two"],
+              [button(span("suggestion", `tabindex="0" title="tip"`)), "button", "one tip two"],
+              [button(`<svg role="comment none"><text>word</text></svg>`), "button", "one two"],
+              [button(`<canvas role="comment none"></canvas>`), "button", "one two"],
+              [button(`<br role="comment none">`), "button", "one two"],
+              [
+                button(`<select role="doc-noteref"><option>a</option><option selected>b</option></select>`),
+                "button",
+                "one two"
+              ],
+              [
+                `<button data-t aria-labelledby="ref"></button>` +
+                `<div id="ref">one<select role="comment slider"><option>red</option></select>two</div>`,
+                "button",
+                "one two"
+              ],
+              [
+                `<button data-t aria-labelledby="box"></button>` +
+                `<div id="box">one<span role="comment none" style="display:inline-block"></span>two</div>`,
+                "button",
+                "one two"
+              ],
+              [
+                `<button data-t aria-labelledby="wrap"></button>` +
+                `<div id="wrap">one<span role="comment none"><b aria-label="tag">word</b></span>two</div>`,
+                "button",
+                "onetagtwo"
+              ],
               // A role query passes these roles over
               [`<a href="#x" data-t role="doc-noteref">1</a>`, "link", "1"],
               [`<svg data-t role="comment"><text>word</text></svg>`, "img", ""]
