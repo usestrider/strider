@@ -46,6 +46,7 @@ import {
   configureWorker,
   mirrorForServiceWorker,
   reconcileTarget,
+  resendSwitches,
   type Setup
 } from "./declare.ts"
 import * as HostBridge from "./hostBridge.ts"
@@ -679,6 +680,7 @@ const endTarget = (state: State, target: TargetEntry, reason: Protocol.SessionEn
   const { surviving } = dropTargetState(state, target, `cdp: the ${target.kind}'s session ended (${reason.why})`)
   for (const held of surviving) state.buffer.later(carryIntercepts(state, held).pipe(Effect.ignore))
   state.targets.delete(session)
+  state.buffer.later(resendSwitches(state, target, ["FocusEmulation"]))
   if (state.targetsById.get(target.targetId) === target) state.targetsById.delete(target.targetId)
   if (target.kind === "worker") settleWithoutWorkers(state, target)
   // A service worker Strider let go of runs until Chromium ends it, which `Target.targetDestroyed` reports
@@ -1096,6 +1098,8 @@ const snapshot = Effect.fnUntraced(function*(
         (target.kind === "page" && page?.ended)
       ) return state.buffer.flush
       installTree(state, target, result.frameTree, adopted, received)
+      // A frame held before its first document shows none that the session committed
+      if (!paused && target.kind === "iframe") target.origin = result.frameTree.frame.securityOrigin
       if (page !== undefined && target.kind === "page") {
         if (failure._tag === "Some") {
           state.buffer.emit({ _tag: "PageInitializationFailed", page: page.id, description: failure.value.message })

@@ -87,7 +87,14 @@ visible, render every frame, and keep their timers unthrottled, headless and hea
 rendering and a suite runs many pages at once. Tabs are also cheaper than windows: the twenty-page scenario (one
 context, twenty pages created, navigated and clicked, then closed) takes about 0.85 times Playwright's time on
 Chromium's default, against 1.22 times with a window per page. The context holds focus emulation for its whole life, which is what keeps a tab
-behind another rendering, and a page-level setting can't turn it off there. Popups follow Chromium's own placement.
+behind another rendering, and a page-level setting can't turn it off there. Chromium keeps that emulation once per
+page in each renderer and turns it off as any session that turned it on closes, crashing the renderer where that
+session's frame document is already destroyed (fixed in Chromium by commit fa7ae2505fff, which leaves the loss of
+focus). So an out-of-process frame that shares the main frame's renderer is left to the page's session, and the other
+frames get it again as a frame's session ends or moves to another origin, as does the page's session for a frame
+inside another frame. A crash remains before that Chromium fix: Strider hears of a frame that navigates into the page's
+renderer only after the new document commits, so one removed before the emulation is switched off there can still crash
+the page. Popups follow Chromium's own placement.
 Firefox's pages are windows, since a background tab there renders about once a second and reports itself hidden, and
 building a window is the heaviest work its main process does while a new page's first commands wait on it. So a
 closed page's window is kept for the next page in any user context, which opens as a tab in front of a blank tab the
@@ -2674,7 +2681,9 @@ the first `role` token Chromium knows, even one a role query passes over ([Share
 text field with text in it gives that text, ahead of its own `aria-labelledby`, `aria-label`, and label, and an empty
 one, or a password field, which gives none, is named as any other element is, by the first of its `aria-labelledby`,
 `aria-label`, label, title, or placeholder that gives a name, as in Chromium (a disabled search or number field with a
-presentation role inside a hidden reference counts as empty, unless the reference names it), and a `<select>`,
+presentation role inside a hidden reference counts as empty, unless the reference names it). A combobox, listbox,
+menu, or range role follows the same rule: one with a value gives it ahead of its `aria-labelledby`, and one with none
+is named as any other element is. A `<select>`,
 `<meter>`, or `<progress>` whose role isn't a control's gives none of what it holds, though a `<progress>` inside
 `display: none` does, and so does a disabled `<select>` with a presentation role unless a reference names it itself. A
 `suggestion`'s title counts only when it can take focus, and the spaces a `<br>` or a box adds go by the same first

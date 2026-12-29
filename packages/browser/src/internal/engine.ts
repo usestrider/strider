@@ -3276,6 +3276,12 @@ export function engine(
     readonly rereads: boolean
     /** Inside an element whose text counts against `REPEAT_LIMIT` as a whole, so nothing under it counts its own. */
     readonly charging: boolean
+    /**
+     * Inside a combobox's content that an ARIA reference reads: the descendant role rule applies there, and elements
+     * are read once, again, and against `REPEAT_LIMIT` as the reference's own are. A native label, legend, or caption
+     * in that content doesn't take it: its traversal reads each element once.
+     */
+    readonly referencedContent: boolean
     /** Inside an `aria-labelledby` traversal, so `aria-labelledby` isn't followed again. */
     readonly labelledBy: boolean
     /**
@@ -3508,9 +3514,9 @@ export function engine(
   }
 
   const RANGE_ROLES = new Set(["meter", "progressbar", "scrollbar", "slider", "spinbutton"])
-  const embeddedControlRole = (role: string | null): boolean =>
-    role === "textbox" || role === "searchbox" || role === "combobox" || role === "listbox" || role === "menu" ||
-    (role !== null && RANGE_ROLES.has(role))
+  /** Whether a role's value is read ahead of the control's own `aria-labelledby`. */
+  const valueFirstRole = (role: string | null): boolean =>
+    role === "combobox" || role === "listbox" || role === "menu" || (role !== null && RANGE_ROLES.has(role))
 
   /** The elements an element contains, inside a `<use>`'s copy only those the copy draws. */
   const drawnDescendants = (element: Element, context: NameContext): Array<Element> => {
@@ -3540,18 +3546,43 @@ export function engine(
     return label !== "" ? label : flatString(textOfNode(option))
   }
 
-  /** What an embedded control contributes to another element's name (accname 2E). */
-  const embeddedValue = (element: Element, role: string | null, context: NameContext): string => {
+  /**
+   * The value of a combobox with nothing selected: an `<input>`'s value, or else its content, as for a button. Any
+   * other element has one only if it can take focus or is a `<button>`.
+   */
+  const comboboxValue = (element: Element, context: NameContext): string | null => {
+    if (isHTML(element, "input")) return element.value
+    if (!isHTML(element, "button") && !focusable(element)) return null
+    // Read as the control's own content is, not as a reference's: what's hidden in it stays out
+    const content = contentOf(element, {
+      ...context,
+      embedded: "descendant",
+      referencedContent: readByReference(context),
+      hiddenReference: false
+    })
+    context.contribution.contentNamed = element
+    return content
+  }
+
+  /**
+   * What an embedded control contributes to another element's name (accname 2E), or `null` when it has no value, so
+   * it's named as any other element is.
+   */
+  const embeddedValue = (element: Element, role: string | null, context: NameContext): string | null => {
     if (role !== null && RANGE_ROLES.has(role)) {
-      return dom.getAttribute(element, "aria-valuetext") ?? dom.getAttribute(element, "aria-valuenow") ??
-        (isHTML(element, "input") ? element.value : dom.getAttribute(element, "value") ?? "")
+      const stated = dom.getAttribute(element, "aria-valuetext") ?? dom.getAttribute(element, "aria-valuenow")
+      if (stated !== null) return stated
+      if (isHTML(element, "input")) return element.value
+      if (isHTML(element, "meter")) return dom.getAttribute(element, "value") ?? String(element.value)
+      return isHTML(element, "progress") ? dom.getAttribute(element, "value") : null
     }
-    if (role === "menu") return ""
+    if (role === "menu") return null
     if (role === "combobox" || role === "listbox") {
       if (isHTML(element, "select")) {
-        // A native select gives its chosen options' labels, or its first option's: its own, not a name of theirs
-        let chosen = elementsOf(dom.selectedOptions(element))
-        if (chosen.length === 0) chosen = elementsOf(dom.options(element)).slice(0, 1)
+        // A native select gives its chosen options' labels: its own, not a name of theirs. With none chosen, a
+        // dropdown shows an empty value, and a list box has no value
+        const chosen = elementsOf(dom.selectedOptions(element))
+        if (chosen.length === 0 && (element.multiple || element.size > 1)) return null
         return chosen.map(optionLabel).join(" ")
       }
       const listbox = role === "combobox"
@@ -3562,7 +3593,7 @@ export function engine(
         ownedDescendants(listbox, context).filter((each) =>
           roleOf(each) === "option" && (dom.getAttribute(each, "aria-selected") ?? "").toLowerCase() === "true"
         )
-      if (selected.length === 0 && isHTML(element, "input")) return element.value
+      if (selected.length === 0) return role === "combobox" ? comboboxValue(element, context) : null
       // An embedded control is never the target itself, so its options keep the traversal they're in: a
       // reference's every descendant counts, and the target's own content keeps the descendant role rule
       return selected.map((option) => nameOfElement(option, context)).join(" ")
@@ -4923,11 +4954,15 @@ export function engine(
     return nameOfElement(node, context)
   }
 
+  /** Whether an element is read for an ARIA reference, which can read it again, against `REPEAT_LIMIT`. */
+  const readByReference = (context: NameContext): boolean =>
+    context.embedded === "reference" || context.referencedContent
+
   // Propagate only the chosen, nonempty name. Failed naming alternatives must not taint a public label.
   const nameOfElement = (element: Element, context: NameContext): string => {
     const had = context.given.has(element)
     // An element a reference meets again counts the whole text it gives, the copies and new wrappers inside included
-    const again = context.embedded === "reference" && !context.charging && context.visited.has(element)
+    const again = readByReference(context) && !context.charging && context.visited.has(element)
     const previous = context.contribution.fieldContent
     if (provenance) context.contribution.fieldContent = false
     const value = nameOfElementValue(element, again ? { ...context, charging: true } : context)
@@ -5314,7 +5349,7 @@ export function engine(
     // An ARIA reference meeting an element again costs, ahead of anything that takes work, and past the limit it gives
     // nothing. A first read is never limited.
     if (
-      context.embedded === "reference" && context.visited.has(element) && ++context.repeated.cost > REPEAT_LIMIT
+      readByReference(context) && context.visited.has(element) && ++context.repeated.cost > REPEAT_LIMIT
     ) return ""
     // 2A: hidden, unless asked for. A traversal from a hidden reference reads hidden content, but not what the browser
     // skips. Ahead of the visited check, so a second visit still reports the element as unseen
@@ -5325,7 +5360,7 @@ export function engine(
     }
     // Content and native labels read an element once. An ARIA reference can read it again, once for each reference,
     // unless the name has its text already and the reference doesn't repeat it. The named element is never repeated.
-    if (context.embedded === "reference") {
+    if (readByReference(context)) {
       if (context.traversed.has(element)) return ""
       if (context.given.has(element) && (!context.rereads || element === nameRoot)) return ""
     } else if (context.visited.has(element)) return ""
@@ -5368,6 +5403,21 @@ export function engine(
       if (element.value.trim() !== "") context.contribution.fieldContent = true
       return element.value
     }
+    /** 2E: the value of a control inside another element's name, when it has one. */
+    const controlValue = (): string | null => {
+      const value = embeddedValue(element, role, context)
+      if (value === null) return null
+      context.given.add(element)
+      if (value.trim() !== "") context.contribution.fieldContent = true
+      return value
+    }
+    // A combobox, list box, menu, or range with a value gives it ahead of its aria-labelledby, as in Chromium. A
+    // `<symbol>`'s content where it's written is read as content instead
+    const valueFirst = element !== nameRoot && !typed(element) && valueFirstRole(role)
+    if (valueFirst && !undrawn) {
+      const value = controlValue()
+      if (value !== null) return value
+    }
     // 2B: aria-labelledby, not followed twice
     if (!context.labelledBy) {
       const copied = context.copies[context.copies.length - 1]
@@ -5399,11 +5449,10 @@ export function engine(
       context.contribution.contentNamed = element
       return content
     }
-    // 2E for any other embedded control inside another element's name: it contributes its value
-    if (element !== nameRoot && !typed(element) && embeddedControlRole(role)) {
-      const value = embeddedValue(element, role, context)
-      if (value.trim() !== "") context.contribution.fieldContent = true
-      return value
+    // 2E for a text box that isn't a native text field, after aria-labelledby
+    if (element !== nameRoot && !typed(element) && (role === "textbox" || role === "searchbox")) {
+      const value = controlValue()
+      if (value !== null) return value
     }
     // 2C: aria-label
     const label = dom.getAttribute(element, "aria-label") ?? ""
@@ -5439,8 +5488,8 @@ export function engine(
     // Elsewhere, a descendant in another element's content, a native label, legend, caption, or figcaption included,
     // gives its content only if its role allows it, and one marked as an image gives none
     // A ruby annotation gives its content only through a reference, or to its own name
-    // In a label, what a `<symbol>` holds where it's written gives its text whatever its role, an image's included, but
-    // for a `text`
+    // In a label, what a `<symbol>` holds where it's written gives its text whatever its role, an image's included. A
+    // `text` and a menu are the exceptions: they give only what their role does anywhere else
     const inSymbol = context.undrawn && context.embedded === "native" && isSVGElement(element) &&
       dom.localName(element) !== "text"
     // Inside another element's name, a native control that doesn't render its content as written gives none of it, even
@@ -5450,7 +5499,7 @@ export function engine(
       (typed(element) || isHTML(element, "meter") || (isHTML(element, "progress") && !undisplayed(element)) ||
         (isHTML(element, "select") && (!presentational || element === context.referent)))
     const fromContent = !captioned && !closed && !isHTML(element, "option") &&
-      (context.embedded === "reference" || inSymbol ||
+      (context.embedded === "reference" || (inSymbol && role !== "menu") ||
         (rubyAnnotation(element, role) ? context.embedded === "self" : (
           !markedAsImage(element) && (
             (role !== null && NAME_FROM_CONTENT.has(role)) ||
@@ -5530,6 +5579,7 @@ export function engine(
     ...context,
     hiddenReference: context.hiddenReference || hiddenFromAccessibility(element),
     embedded: "native",
+    referencedContent: false,
     referent: element
   })
 
@@ -5690,6 +5740,7 @@ export function engine(
           traversed: new Set(),
           rereads: true,
           charging: false,
+          referencedContent: false,
           labelledBy: false,
           hiddenReference: false,
           embedded: "self",
@@ -5715,6 +5766,7 @@ export function engine(
     traversed: new Set(),
     rereads: true,
     charging: false,
+    referencedContent: false,
     labelledBy: true,
     hiddenReference: hiddenFromAccessibility(target),
     embedded: "reference",

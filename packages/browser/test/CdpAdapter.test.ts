@@ -12587,3 +12587,92 @@ describe("Chromium certificate capability notes", () => {
     }
   })
 })
+
+describe("CDP focus emulation", () => {
+  // Chromium 162 reports `://` as the security origin of every sandboxed document
+  it.effect("is sent to a frame's siblings again where it commits one opaque origin after another", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const browser = yield* makeBrowser
+        const commands: Array<Sent> = []
+        yield* Effect.gen(function*() {
+          while (true) {
+            const command = yield* browser.next
+            commands.push(command)
+            const frameId = command.sessionId === "S1" ? "T1" : command.sessionId === "S2" ? "F1" : "F2"
+            const result = command.method === "Browser.getVersion"
+              ? {
+                protocolVersion: "1.3",
+                product: "Chrome/155.0.8059.79",
+                revision: "test",
+                userAgent: "HeadlessChrome",
+                jsVersion: "test"
+              }
+              : command.method === "Target.getBrowserContexts"
+              ? { browserContextIds: [] }
+              : command.method === "Page.getFrameTree"
+              ? {
+                frameTree: {
+                  frame: { id: frameId, loaderId: frameId, url: "", securityOrigin: "://", mimeType: "text/html" }
+                }
+              }
+              : {}
+            yield* browser.receive({ id: command.id, sessionId: command.sessionId, result })
+          }
+        }).pipe(Effect.forkScoped)
+        const adapter = yield* CdpAdapter.connect(browser.transport, {
+          ownership: "attached",
+          sink: () => Effect.void
+        })
+        yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
+          _tag: "Override",
+          override: { _tag: "FocusEmulation", enabled: true }
+        }).pipe(Effect.provideService(Scope.Scope, yield* Effect.scope))
+        const attach = (session: string, sessionId: string, targetId: string, type: string) =>
+          browser.receive({
+            ...(session === "" ? {} : { sessionId: session }),
+            method: "Target.attachedToTarget",
+            params: {
+              sessionId,
+              targetInfo: {
+                targetId,
+                type,
+                title: "",
+                url: "",
+                attached: true,
+                ...(type === "iframe" ? { parentFrameId: "T1" } : {})
+              },
+              waitingForDebugger: type === "iframe"
+            }
+          }).pipe(Effect.andThen(browser.delivered), Effect.andThen(drain))
+        yield* attach("", "S1", "T1", "page")
+        yield* attach("S1", "S2", "F1", "iframe")
+        yield* attach("S1", "S3", "F2", "iframe")
+        const commit = (loaderId: string) =>
+          browser.receive({
+            sessionId: "S2",
+            method: "Page.frameNavigated",
+            params: {
+              frame: {
+                id: "F1",
+                parentId: "T1",
+                loaderId,
+                url: `https://example.test/${loaderId}`,
+                securityOrigin: "://",
+                mimeType: "text/html"
+              },
+              type: "Navigation"
+            }
+          }).pipe(Effect.andThen(browser.delivered), Effect.andThen(drain))
+        yield* commit("first")
+        const sent = () =>
+          commands.filter((command) =>
+            command.sessionId === "S3" && command.method === "Emulation.setFocusEmulationEnabled"
+          ).length
+        const before = sent()
+        assert.isAbove(before, 0)
+        yield* commit("second")
+        assert.strictEqual(sent(), before + 1)
+      })
+    ))
+})
