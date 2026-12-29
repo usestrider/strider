@@ -1,13 +1,17 @@
 /**
  * What only the BiDi adapter does, against the pinned Firefox: what names a page, realm or handle of its own that
- * ended, what a profile directory keeps when the layer closes, and canceling a download through the privileged
- * channel a launch with system access opens.
+ * ended, what a profile directory keeps when the layer closes, canceling a download through the privileged
+ * channel a launch with system access opens, and the schemes Firefox loads itself, which Strider keeps a list of.
  */
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import * as NodeSocket from "@effect/platform-node/NodeSocket"
 import { assert, describe, layer } from "@effect/vitest"
 import { Browser, Har, NetworkRequest, NetworkResponse, Trace } from "@usestrider/browser"
+import * as BrowsingContext from "@usestrider/browser/bidi-protocol/BrowsingContext"
+import * as Script from "@usestrider/browser/bidi-protocol/Script"
+import * as Session from "@usestrider/browser/bidi-protocol/Session"
 import { Firefox } from "@usestrider/browser/firefox"
+import { BidiConnection, Protocol } from "@usestrider/browser/protocol"
 import * as Effect from "effect/Effect"
 import * as FileSystem from "effect/FileSystem"
 import * as Layer from "effect/Layer"
@@ -17,10 +21,13 @@ import * as SubscriptionRef from "effect/SubscriptionRef"
 import { afterAll } from "vitest"
 import type * as Adapter from "../../../src/internal/adapter.ts"
 import * as BidiAdapter from "../../../src/internal/bidiAdapter.ts"
+import * as Mapping from "../../../src/internal/bidiAdapter/mapping.ts"
+import * as BidiWire from "../../../src/internal/bidiWire.ts"
 import * as FirefoxLauncher from "../../../src/internal/firefoxLauncher.ts"
 import * as Target from "../../../src/Target.ts"
 import { assertPinned, firefox } from "../browsers.ts"
 import * as FirefoxCrashReports from "../firefoxCrashReports.ts"
+import { fixtures, record } from "../record.ts"
 import { cancelsDownload, launched } from "./conformance.ts"
 import { type Backend, makeRecorder, site } from "./harness.ts"
 
@@ -185,6 +192,28 @@ describe("Firefox adapter, BiDi only", () => {
           }),
         timeout
       )
+
+      // Strider fails a navigation the page starts to any other scheme, so a release that adds or drops one of
+      // Firefox's own must change its list. It is here because Linux and macOS both run this directory, and their builds
+      // could register different schemes
+      it.effect("knows every scheme the pinned Firefox loads itself", () =>
+        Effect.gen(function*() {
+          const { transport } = yield* FirefoxLauncher.launch({ executablePath: executable, allowSystemAccess: true })
+          const bidi = yield* BidiConnection.make(record(transport, BidiWire.wire, fixtures.bidi))
+          const on = Protocol.on(bidi.session)
+          yield* Session.new_({ capabilities: {} }).pipe(on)
+          const { contexts } = yield* BrowsingContext.getTree({ "moz:scope": "chrome", maxDepth: 0 }).pipe(on)
+          const listed = yield* Script.evaluate({
+            expression: `JSON.stringify(Object.keys(Cc)
+              .filter((id) => id.startsWith("@mozilla.org/network/protocol;1?name="))
+              .map((id) => id.slice(id.indexOf("=") + 1))
+              .filter((scheme) => !(Services.io.getProtocolHandler(scheme) instanceof Ci.nsIExternalProtocolHandler)))`,
+            target: { context: contexts.find(({ url }) => url.startsWith("chrome://browser/"))!.context },
+            awaitPromise: false
+          }).pipe(on)
+          assert(listed.type === "success" && listed.result.type === "string", JSON.stringify(listed))
+          assert.sameMembers([...Mapping.ownSchemes], JSON.parse(listed.result.value))
+        }), timeout)
     }
   )
 })

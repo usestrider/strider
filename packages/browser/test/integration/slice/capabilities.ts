@@ -193,13 +193,13 @@ export const attributesDedicatedWorkerRequests: Readonly<Record<"Chromium" | "Fi
 }
 
 /**
- * Whether the browser reports the end of a navigation the page starts to a URL whose scheme it can't load: Firefox
- * reports the navigation's start and never its end, so no outcome comes for it.
+ * Whether a link to a URL whose scheme the browser can't load leaves the document it is in: stock WebKit shows its
+ * error page in that document's place.
  */
-export const endsUnloadablePageNavigation: Readonly<Record<"Chromium" | "Firefox" | "WebKit", boolean>> = {
+export const keepsDocumentOnUnloadableNavigation: Readonly<Record<"Chromium" | "Firefox" | "WebKit", boolean>> = {
   Chromium: true,
-  Firefox: false,
-  WebKit: true
+  Firefox: true,
+  WebKit: false
 }
 
 /**

@@ -155,6 +155,14 @@ const mainRealm = Effect.fnUntraced(function*(world: World, navigable: Target.Na
   return found.realm
 })
 
+/** Focuses an input two closed shadow roots deep. */
+const focusNestedField = `() => {
+  const host = document.body.appendChild(document.createElement("div"))
+  const outer = host.attachShadow({ mode: "closed" })
+  const inner = outer.appendChild(document.createElement("div")).attachShadow({ mode: "closed" })
+  inner.appendChild(document.createElement("input")).focus()
+}`
+
 /** Evaluates a function in a page's main world and returns its result as JSON. */
 const evaluate = Effect.fnUntraced(function*(
   world: World,
@@ -1150,6 +1158,36 @@ export const conformance = (backend: Backend) =>
             yield* clicked.pipe(Effect.retry({ times: 30, schedule: Schedule.spaced("100 millis") }))
           }), timeout)
 
+        it.effect("names the focused element through closed shadow roots, or says it can't", () =>
+          Effect.gen(function*() {
+            const world = yield* shared(backend)
+            const { page } = yield* world.newPage
+            yield* goto(world, page, `${world.site.origin}/fixture?html=${encodeURIComponent("<body></body>")}`)
+            const realm = yield* mainRealm(world, page)
+            yield* world.adapter.evaluate(realm, {
+              functionDeclaration: focusNestedField,
+              arguments: [],
+              awaitPromise: false,
+              result: "value",
+              userActivation: false
+            })
+            const committed = world.facts.all("DocumentCommitted").findLast((fact) =>
+              fact.navigable === page
+            )
+            assert.isDefined(committed)
+            const focused = world.adapter.focusedElement(committed.document, {
+              _tag: "Isolated",
+              name: "__strider_utility__"
+            })
+            if (world.adapter.textInsertion === "editingCommand") {
+              assert.deepInclude((yield* Effect.flip(focused)).reason, { _tag: "Unsupported" })
+              return
+            }
+            const found = yield* focused
+            assert(Option.isSome(found))
+            assert.strictEqual(found.value.localName, "input")
+          }), timeout)
+
         it.effect("names the frame an object or embed element holds", () =>
           Effect.gen(function*() {
             const world = yield* shared(backend)
@@ -1191,7 +1229,8 @@ export const conformance = (backend: Backend) =>
               Effect.filterOrFail(
                 (result) =>
                   result._tag === "Value" && json(result.value) === true,
-                () => "a child document did not load"
+                () =>
+                  "a child document did not load"
               ),
               Effect.retry({ times: 50, schedule: Schedule.spaced("100 millis") })
             )
@@ -1200,7 +1239,9 @@ export const conformance = (backend: Backend) =>
               assert(element._tag === "Value" && element.value.type === "node" && element.value.node !== undefined)
               return yield* world.adapter.contentFrame(element.value.node)
             })
-            if (!(yield* supports(world, "frames.contentFrame"))) return
+            if (!(yield* supports(world, "frames.contentFrame"))) {
+              return
+            }
             const capability = (yield* SubscriptionRef.get(world.adapter.capabilities)).entries.find((entry) =>
               entry.name === "frames.contentFrame"
             )?.status
@@ -1235,7 +1276,8 @@ export const conformance = (backend: Backend) =>
           Effect.gen(function*() {
             const world = yield* shared(backend)
             const { page } = yield* world.newPage
-            const fixture = (origin: string, html: string) => `${origin}/fixture?html=${encodeURIComponent(html)}`
+            const fixture = (origin: string, html: string) =>
+              `${origin}/fixture?html=${encodeURIComponent(html)}`
             const child = (name: string) =>
               `<!doctype html><body style="margin:0" data-name="${name}"><button style="position:absolute;left:0;top:0;width:100%;height:100%" onmouseenter="parent.postMessage('${name}:enter', '*')" onmouseleave="parent.postMessage('${name}:leave', '*')">${name}</button><script>parent.postMessage('${name}:loaded', '*')</script></body>`
             const iframe = (id: string, left: number, name: string) =>
@@ -1254,8 +1296,10 @@ export const conformance = (backend: Backend) =>
             )
             const frameOf = Effect.fnUntraced(function*(name: string) {
               const marker = encodeURIComponent(`data-name="${name}"`)
-              const committed = yield* world.facts.when("DocumentCommitted", (fact) =>
-                fact.navigable !== page && fact.url.includes(marker))
+              const committed = yield* world.facts.when(
+                "DocumentCommitted",
+                (fact) => fact.navigable !== page && fact.url.includes(marker)
+              )
               return committed.navigable
             })
             const a = yield* frameOf("A")
