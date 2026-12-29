@@ -665,7 +665,11 @@ export type Request =
      * has seen too few rendering updates answers `unrendered`, and `blank` too when it has seen none.
      */
     readonly collect?: string
-    /** Milliseconds available for native clipping observation; 1000 when omitted, as for reads that never scroll. */
+    /**
+     * Milliseconds available for each wait, on an earlier reading's watch and on the native clipping observation a
+     * scroll may need; 1000 when omitted, as for reads that never scroll. An observation that isn't answered in them
+     * answers `unrendered`, and `blank` too when no rendering update came while it waited.
+     */
     readonly cap?: number
     readonly steps: ReadonlyArray<Step>
     readonly scroll: boolean
@@ -1027,9 +1031,12 @@ export const Response = Schema.Union([
     held: Schema.optionalKey(Schema.Boolean),
     /** Given `seen`, the iframe's description, when its box is no longer the one seen. */
     moved: Schema.optionalKey(Schema.String),
-    /** Given `collect`, whether too few rendering updates have come to say the iframe held still. */
+    /**
+     * Whether the browser rendered too little to judge: given `collect`, to say the iframe held still; given `scroll`,
+     * to say whether a scroller hides it, in which case there is no `matrix`.
+     */
     unrendered: Schema.optionalKey(Schema.Boolean),
-    /** Given `collect`, whether no rendering update at all has come. */
+    /** With `unrendered`, whether no rendering update at all came. */
     blank: Schema.optionalKey(Schema.Boolean),
     /** Given `collect`, the iframe's box, for a later reading's `seen`. */
     box: Schema.optionalKey(
@@ -11149,11 +11156,37 @@ export function engine(
       if (!outside) {
         const observation = clippedByScroller(iframe, request.cap ?? 1000, request.clip)
         if (observation !== null) {
+          // The observation is answered only as the document renders: this says whether it did meanwhile
+          let updated = false
+          const pending = onFrame(() => {
+            updated = true
+          })
           const result = await observation
+          cancelFrame(pending)
           clearTreeCaches()
           const current = resolve(request.steps, shown)
-          if (result === null || current.length !== 1 || current[0] !== iframe) return { _tag: "NoMatch" }
-          ownShown = frameShown(iframe)
+          if (current.length > 1) return strict(current, shown)
+          if (current[0] === undefined) return { _tag: "NoMatch" }
+          ownShown = frameShown(current[0])
+          // No answer says nothing of where the iframe is, and another iframe's was not asked
+          if (current[0] !== iframe || result === null) {
+            return {
+              _tag: "Frame",
+              matrix: null,
+              viewport: { left: 0, top: 0, right: 0, bottom: 0 },
+              covered: null,
+              scrolled: false,
+              scroll: { x: scrollX, y: scrollY },
+              shown: ownShown,
+              ...(current[0] !== iframe
+                ? { held: false }
+                : {
+                  unrendered: true,
+                  ...(updated ? {} : { blank: true }),
+                  ...(request.identity === undefined ? {} : { held: frameIdentity(iframe) === request.identity })
+                })
+            }
+          }
           outside = result
         }
       }

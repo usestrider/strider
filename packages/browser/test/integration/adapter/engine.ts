@@ -3339,6 +3339,52 @@ export const engine = (backend: Backend) =>
             assert.isUndefined(response.moved)
           }), timeout)
 
+        it.effect("answers for the iframe it finds after a clipping observation that nothing answers", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(
+              backend,
+              `<div style="height:60px;overflow:auto"><iframe style="display:block;margin-top:120px"></iframe>
+<div style="height:300px"></div></div>`,
+              `() => {
+                globalThis.observed = () => {}
+                IntersectionObserver.prototype.observe = () => globalThis.observed()
+              }`
+            )
+            const read: Extract<Engine.Request, { op: "frame" }> = {
+              op: "frame",
+              steps: [{ _tag: "Css", selector: "iframe" }],
+              scroll: true,
+              point: null,
+              cap: 500
+            }
+            const same = yield* send(read)
+            assert(same._tag === "Frame", JSON.stringify(same))
+            assert.deepInclude(same, { matrix: null, scrolled: false, unrendered: true })
+            // The document kept rendering, and nothing says the iframe moved
+            assert.isUndefined(same.blank)
+            assert.isUndefined(same.moved)
+            yield* call(
+              `() => {
+                globalThis.observed = () => document.querySelector("iframe")
+                  .replaceWith(document.querySelector("iframe").cloneNode())
+              }`,
+              []
+            )
+            const replaced = yield* send(read)
+            assert(replaced._tag === "Frame", JSON.stringify(replaced))
+            assert.strictEqual(replaced.held, false)
+            assert.isUndefined(replaced.unrendered)
+            yield* call(
+              `() => {
+                globalThis.observed = () => document.querySelector("iframe")
+                  .after(document.querySelector("iframe").cloneNode())
+              }`,
+              []
+            )
+            const several = yield* send(read)
+            assert.strictEqual(several._tag, "Strict", JSON.stringify(several))
+          }), timeout)
+
         it.effect("an expired iframe watch releases its pending frame callback", () =>
           Effect.gen(function*() {
             const { call, send } = yield* open(

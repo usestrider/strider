@@ -25,6 +25,13 @@ interface Scenario {
   readonly collect?: ReadonlyArray<number>
   /** The document that renders no frame, counted from the page's: it answers once the cap it was given has passed. */
   readonly unrendered?: number
+  /**
+   * The answer to whether a scroller hides an iframe never comes: its document answers once the cap it was given has
+   * passed, having rendered no update (`blank`) or some (`rendered`), or finding a different set of matches.
+   */
+  readonly unanswered?: "blank" | "rendered" | "replaced" | "several" | "removed"
+  /** Whether a second iframe appears as a point is first mapped through the one the route entered. */
+  readonly ambiguous?: boolean
   /** Whether the iframes are scaled, so their documents map through them only given the browser's plane. */
   readonly scaled?: boolean
 }
@@ -68,6 +75,12 @@ const scenario = Effect.fnUntraced(function*(options: Scenario) {
   // How far a document is from the page's own, which is none of the frames'
   const depthOf = (document: Target.DocumentId) => frames.findIndex((frame) => frame.document === document) + 1
 
+  let joined = false
+  const several = () => {
+    const candidate = { description: "<iframe>", visible: true }
+    return { _tag: "Strict", count: 2, visible: 2, candidates: [candidate, candidate] } as const
+  }
+
   const round = (document: Target.DocumentId, cap: number): Effect.Effect<Engine.Response> => {
     caps.push(cap)
     if (options.unrendered !== depthOf(document)) {
@@ -75,7 +88,7 @@ const scenario = Effect.fnUntraced(function*(options: Scenario) {
         _tag: "Ready",
         element: "<button>",
         scrolled: false,
-        point: null,
+        point: options.ambiguous === true ? { x: 10, y: 10 } : null,
         draggable: false,
         checked: null,
         fill: null,
@@ -107,7 +120,19 @@ const scenario = Effect.fnUntraced(function*(options: Scenario) {
       held: true,
       shown: "visible"
     } satisfies Engine.Response
+    // Only a mapping of the point asks what is hit there
+    if (options.ambiguous === true && request.point !== null) {
+      joined = true
+      return several()
+    }
     const mapped = options.scaled === true && request.plane === undefined ? { ...answer, matrix: null } : answer
+    if (request.scroll && options.unanswered !== undefined) {
+      yield* Effect.sleep(request.cap!)
+      if (options.unanswered === "removed") return { _tag: "NoMatch" } as const
+      if (options.unanswered === "replaced") return { ...answer, matrix: null, held: false }
+      if (options.unanswered === "several") return several()
+      return { ...answer, matrix: null, unrendered: true, ...(options.unanswered === "blank" ? { blank: true } : {}) }
+    }
     if (request.collect === undefined) return mapped
     collects.push(request.cap!)
     if (options.unrendered === depth) {
@@ -184,6 +209,7 @@ const scenario = Effect.fnUntraced(function*(options: Scenario) {
           const asked = call.arguments[0]
           assert(asked?._tag === "Value" && asked.value.type === "string")
           if (JSON.parse(asked.value.value).identify !== true) return { _tag: "Value", value: node } as const
+          if (joined) return text(several())
           return {
             _tag: "Value",
             value: {
@@ -243,7 +269,7 @@ const scenario = Effect.fnUntraced(function*(options: Scenario) {
     Effect.provideService(BrowserClock.CurrentClock, clock)
   )
 
-  /** Maps a point through the iframes, collecting a watch, as the round that found it does. */
+  /** Maps a point through the iframes, collecting a watch or checking clipping without one. */
   const translate = Effect.fnUntraced(
     function*(deadline: `${number} millis`, rendered?: boolean) {
       const page = yield* Browser.newPage()
@@ -261,10 +287,10 @@ const scenario = Effect.fnUntraced(function*(options: Scenario) {
         return yield* locator.translate(
           answer.routed,
           { x: 10, y: 10 },
-          request.checks,
+          options.unanswered === undefined ? request.checks : { ...request.checks, inViewport: true },
           record.id,
           undefined,
-          "watch"
+          options.unanswered === undefined ? "watch" : undefined
         )
       }).pipe(Operation.named("Test.translate"), Deadline.within(deadline), Effect.forkScoped)
       yield* TestClock.adjust(deadline)
@@ -275,7 +301,24 @@ const scenario = Effect.fnUntraced(function*(options: Scenario) {
     Effect.provideService(BrowserClock.CurrentClock, clock)
   )
 
-  return { send, translate, caps, collects }
+  /** Clicks the element within a deadline, and answers with the click's failure. */
+  const click = Effect.fnUntraced(
+    function*(deadline: `${number} millis`) {
+      const page = yield* Browser.newPage()
+      const fiber = yield* page.frame(page.locator("iframe")).locator("#go").click().pipe(
+        Deadline.within(deadline),
+        Effect.flip,
+        Effect.forkScoped
+      )
+      yield* TestClock.adjust(deadline)
+      return yield* Fiber.join(fiber)
+    },
+    Effect.scoped,
+    Effect.provide(layer),
+    Effect.provideService(BrowserClock.CurrentClock, clock)
+  )
+
+  return { send, translate, click, caps, collects }
 })
 
 const reasonOf = (response: Engine.Response) => response._tag === "NotReady" ? response.reason._tag : response._tag
@@ -314,6 +357,70 @@ describe("rounds through iframes", () => {
         assert.deepStrictEqual(caps, [400])
       }))
   }
+
+  for (
+    const [unanswered, rendered, hinted] of [
+      ["blank", true, true],
+      ["rendered", true, false],
+      ["blank", false, false]
+    ] as const
+  ) {
+    it.effect(
+      `${hinted ? "says no frame was rendered" : "records nothing"} for an unanswered clipping in a ${unanswered} ` +
+        `document with rendered ${rendered ? "on" : "off"}`,
+      () =>
+        Effect.gen(function*() {
+          const { send, caps } = yield* scenario({ depth: 1, unanswered })
+          const request = act(1, { rendered })
+          const response = yield* send(
+            { ...request, checks: { ...request.checks, stable: 0, inViewport: true, receivesPointer: true } },
+            false,
+            "600 millis"
+          )
+          assert(response._tag === "NotReady", JSON.stringify(response))
+          assert.deepStrictEqual(
+            { history: response.history.map((reason) => reason._tag), checked: response.checked, rounds: caps },
+            { history: hinted ? ["NoRenderingOpportunity"] : [], checked: hinted, rounds: [] }
+          )
+        })
+    )
+  }
+
+  it.effect("reports no frame when clipping goes unanswered while mapping a point without a watch", () =>
+    Effect.gen(function*() {
+      const { translate } = yield* scenario({ depth: 1, unanswered: "blank" })
+      assert.deepStrictEqual(yield* translate("600 millis"), {
+        _tag: "NotReady",
+        reason: { _tag: "NoRenderingOpportunity" }
+      })
+    }))
+
+  it.effect("starts over when the iframe is replaced while mapping a point through a scroller", () =>
+    Effect.gen(function*() {
+      const { translate } = yield* scenario({ depth: 1, unanswered: "replaced" })
+      assert.deepStrictEqual(yield* translate("600 millis"), { _tag: "Unsettled" })
+    }))
+
+  it.effect("does not report two matching iframes as missing while mapping a point through a scroller", () =>
+    Effect.gen(function*() {
+      const { translate } = yield* scenario({ depth: 1, unanswered: "several" })
+      const result = yield* translate("600 millis")
+      assert.include(["Strict", "Unsettled"], result._tag, JSON.stringify(result))
+    }))
+
+  it.effect("reports an iframe removed while mapping a point through a scroller as missing", () =>
+    Effect.gen(function*() {
+      const { translate } = yield* scenario({ depth: 1, unanswered: "removed" })
+      assert.deepStrictEqual(yield* translate("600 millis"), { _tag: "NotReady", reason: { _tag: "NoMatch" } })
+    }))
+
+  it.effect("fails a click as ambiguous when a second iframe appears while its point is mapped", () =>
+    Effect.gen(function*() {
+      const { click } = yield* scenario({ depth: 1, ambiguous: true })
+      const error = yield* click("600 millis")
+      assert(error._tag === "LocatorError", String(error))
+      assert.strictEqual(error.reason._tag, "StrictViolation")
+    }))
 
   it.effect("waits once for a scaled iframe that renders no frame", () =>
     Effect.gen(function*() {
