@@ -2675,6 +2675,18 @@ page hides the `<use>` or the `<svg>` around it with `aria-hidden`. Chromium rea
 `<button><svg aria-hidden="true"><use href="#save"/></svg> Save</button>` `tip Save`; Strider names it `Save`, since
 ARIA leaves hidden content out, the page asked for that, and this is a common way to write an icon.
 
+## `aria-labelledby` doesn't repeat shown text
+
+A name reads an element once from content and native labels. An `aria-labelledby` can read one again: a hidden target
+each time, and each target of the named element's own list, or of `aria-describedby`, afresh, though the named element
+only once. Inside content, or a native label, legend, or caption, it gives nothing for shown text the name already
+has, as accname 1.2, Firefox, and Playwright have it. An element that gave nothing, such as a hidden label passed
+before the icon that points at it, doesn't count as read. One name reads at most 1,000 elements again, so branching
+references stay bounded. Rejected: repeating shown text as Chromium does, which lengthens the names of headings with a
+self-referring link and of options whose checkbox is labelled by their text, breaking exact matches against one
+browser's behavior; and reading each element once whatever refers to it, which left an icon after its hidden label
+unnamed.
+
 ## Native names are the ones Chromium computes where the specifications and Playwright disagree
 
 An element's name from its host language, such as an input's label or value or a table's caption, follows HTML-AAM and

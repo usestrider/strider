@@ -5267,7 +5267,9 @@ i::before {
               [
                 Array.from({ length: 1000 }, () =>
                   "r").join(" "),
-                `<button data-t><i id=s hidden>r</i>${icon("s").repeat(1500)}</button>`
+                // Too long for the fixture's URL, so the page adds the icons
+                `<button data-t id=t><i id=s hidden>r</i></button>
+<script>t.insertAdjacentHTML("beforeend", '${icon("s")}'.repeat(1500))</script>`
               ]
             ]
             const { send } = yield* open(

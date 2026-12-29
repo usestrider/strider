@@ -334,7 +334,9 @@ export interface Queries<L> {
    * A name from content takes only the descendants whose role gives their text, as Chromium and Firefox do: text,
    * generic and structural elements such as lists and paragraphs, and roles named from content. A nested tree
    * item's group, or an `alert` inside a heading, adds nothing. An embedded combobox or listbox adds its selected
-   * options. Soft hyphens and zero-width spaces are dropped from a name, and non-breaking spaces are kept.
+   * options. Soft hyphens and zero-width spaces are dropped from a name, and non-breaking spaces are kept. An
+   * `aria-labelledby` inside content or a native label doesn't repeat text the name already has, but reads a hidden
+   * element it names each time, as for icons that share a hidden label.
    *
    * Roles that prohibit naming, such as paragraph, code, and an explicit `role="generic"`, have an empty name even
    * with an author label, except an element made editable by its own `contenteditable` attribute that has a
