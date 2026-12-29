@@ -736,8 +736,12 @@ describe("CDP input into an iframe that goes away", () => {
     unanswered?: { readonly key: string; readonly how: "deadline" | "never" }
   ) {
     const sent: Array<string> = []
+    // Where each mouse command put the pointer, in the coordinates of the session it went on
+    const points: Array<string> = []
     const waiting = Deferred.makeUnsafe<void>()
     let ended = false
+    // The frame's target, once its session has detached and the model has folded that
+    let detach: () => void = () => {}
     const stall = Deferred.succeed(waiting, undefined).pipe(Effect.andThen(Effect.never))
     const noReply = (method: string) =>
       Effect.fail(
@@ -745,8 +749,12 @@ describe("CDP input into an iframe that goes away", () => {
       )
     let ends: () => void = () => {}
     let flush: Effect.Effect<void> = Effect.void
-    const record = (on: string, command: Protocol.Command<string, unknown, unknown>) =>
-      `${on} ${(command.params as { readonly type?: string } | undefined)?.type ?? command.method}`
+    const record = (on: string, command: Protocol.Command<string, unknown, unknown>) => {
+      const params = command.params as { readonly type?: string; readonly x?: number } | undefined
+      const name = `${on} ${params?.type ?? command.method}`
+      if (params?.type?.startsWith("mouse") === true) points.push(`${name} ${params.x}`)
+      return name
+    }
     const main = {
       ...session,
       key: "main",
@@ -774,6 +782,8 @@ describe("CDP input into an iframe that goes away", () => {
           }
           const name = record("page", command)
           sent.push(name)
+          // The page can answer the interception command after the source renderer has crashed.
+          if (name === "page Input.setInterceptDrags" && endsAt === "interception") detach()
           const key = (command.params as { readonly key?: string } | undefined)?.key
           if (ended && unanswered !== undefined && `${name.slice(5)} ${key}` === unanswered.key) {
             return unanswered.how === "never" ? stall : noReply(command.method)
@@ -801,7 +811,16 @@ describe("CDP input into an iframe that goes away", () => {
         Effect.suspend(() => {
           const name = record("child", command)
           sent.push(name)
+          const detached = Effect.fail(
+            new Protocol.ProtocolError({ reason: new Protocol.SessionEnded({ why: "detached" }) })
+          )
+          if (child.ended) return detached
           const leave = name === "child mouseMoved" && (command.params as { readonly x: number }).x === -1
+          // The session detaches, or the renderer crashes, once the command has its reply
+          if (name === `child ${endsAt.replace(/^after /, "")}` && endsAt.startsWith("after ")) {
+            detach()
+            return Effect.succeed({})
+          }
           if (name !== `child ${endsAt}` && !(endsAt === "leave" && leave)) return Effect.succeed({})
           ended = true
           ends()
@@ -837,6 +856,13 @@ describe("CDP input into an iframe that goes away", () => {
       Deferred.doneUnsafe(gone, Effect.void)
       ends = () => void Object.assign(child, { gone })
     }
+    detach = () => {
+      ends()
+      // A crash leaves the session open
+      if (goes === "crashes") return
+      child.ended = true
+      state.targets.delete(childSession)
+    }
     const identity = Matrix.translation(0, 0)
     const dispatch = (events: ReadonlyArray<Adapter.InputEvent>, guarded: boolean) =>
       CdpInput.dispatchInput(
@@ -847,7 +873,7 @@ describe("CDP input into an iframe that goes away", () => {
         [frame.id],
         guarded
       )
-    return { state, page, sent, child, frame, dispatch, waiting }
+    return { state, page, sent, points, child, frame, dispatch, waiting }
   })
 
   const assertCleared = (state: State.State, page: State.PageEntry) => {
@@ -1219,22 +1245,171 @@ describe("CDP input into an iframe that goes away", () => {
       })
     ).pipe(Effect.scoped))
 
-  // The gesture's frames have sessions of their own, so the press goes on the page's, and lands in the iframe
-  it.effect("counts a press sent on the page's session where the iframe then ends", () =>
-    Effect.gen(function*() {
-      const { sent, state, page, frame } = yield* setup("mouseReleased", "removed")
-      const identity = Matrix.translation(0, 0)
-      const outcome = yield* CdpInput.dispatchInput(
-        state,
-        page.id,
-        click,
-        { frame: frame.id, matrix: identity, path: [{ frame: frame.id, matrix: identity }] },
-        [frame.id, state.frames.get("T1")!.id],
-        true
-      )
-      assert.deepStrictEqual(sent, ["page mouseMoved", "page mousePressed", "child mouseReleased"])
-      assert.deepStrictEqual(outcome, { presses: 1 })
-    }).pipe(Effect.scoped))
+  for (
+    const [input, first, second] of [
+      ["a wheel", "mouseMoved", { _tag: "Wheel", x: 10, y: 10, deltaX: 0, deltaY: 10, modifiers }],
+      ["a touch end", "touchStart", { _tag: "Touch", type: "end", points: [], modifiers }]
+    ] as const
+  ) {
+    it.effect(`writes ${input} to no frame that has crashed`, () =>
+      Effect.gen(function*() {
+        const { dispatch, sent, state, page } = yield* setup(`after ${first}`, "crashes")
+        const start: Adapter.InputEvent = first === "mouseMoved"
+          ? mouse("move", 0)
+          : { _tag: "Touch", type: "start", points: [{ id: 1, x: 10, y: 10 }], modifiers }
+        const error = yield* Effect.flip(dispatch([start, second], true))
+        assert.strictEqual(error.reason._tag, "Protocol")
+        assert.deepStrictEqual(sent, [`child ${first}`])
+        assert.isFalse(state.touchCapture.has(page.id))
+      }).pipe(Effect.scoped))
+  }
+
+  // A drag from a cross-site iframe, to an element of the page or of a second cross-site iframe
+  for (const to of ["the page", "a second cross-site iframe"] as const) {
+    const drag = Effect.fnUntraced(function*(endsAt: string, goes: FrameState = "removed") {
+      const harness = yield* setup(endsAt, goes)
+      const { state, page, frame } = harness
+      const parent = state.frames.get("T1")!.owner
+      let destination = state.frames.get("T1")!
+      if (to !== "the page") {
+        const nextSession = {
+          ...parent.session,
+          key: "next",
+          sendOrdered(
+            this: ProtocolClient.Session,
+            commands: ReadonlyArray<Protocol.Command<string, unknown, void>>,
+            onWritten?: (() => void) | undefined
+          ) {
+            return Effect.suspend(() => {
+              onWritten?.()
+              return Effect.forEach(commands, (command) => this.send(command), { discard: true })
+            })
+          },
+          send: (command: Protocol.Command<string, unknown, unknown>) =>
+            Effect.sync(() => {
+              harness.sent.push(`next ${(command.params as { readonly type?: string }).type ?? command.method}`)
+              return {}
+            })
+        } as unknown as ProtocolClient.Session
+        destination = Tree.addFrame(state, "next", state.frames.get("T1")!, parent)
+        destination.owner = {
+          ...parent,
+          kind: "iframe",
+          targetId: "next",
+          session: nextSession,
+          frame: destination,
+          page
+        }
+        state.targets.set(nextSession, destination.owner)
+        yield* state.buffer.flush
+      }
+      const matrix = Matrix.translation(4, 0)
+      const at = (type: "move" | "down" | "up", x: number, buttons: number): Adapter.InputEvent => ({
+        _tag: "Mouse",
+        type,
+        x,
+        y: 10,
+        button: type === "move" ? "none" : "left",
+        buttons,
+        clickCount: type === "move" ? 0 : 1,
+        modifiers
+      })
+      const send = (events: ReadonlyArray<Adapter.InputEvent>) =>
+        CdpInput.dispatchInput(
+          state,
+          page.id,
+          events,
+          { frame: frame.id, matrix, path: [{ frame: frame.id, matrix }] },
+          [frame.id, destination.id],
+          true
+        )
+      const dispatch = send([at("move", 10, 0), at("down", 10, 1), at("move", 200, 1), at("up", 200, 0)])
+      const pointer = () => harness.sent.filter((each) => !each.endsWith("Input.setInterceptDrags"))
+      return { ...harness, dispatch, send, pointer }
+    })
+
+    describe(`a drag from a cross-site iframe to ${to}`, () => {
+      it.effect("hovers, presses, holds, and releases on the source's session, in its coordinates", () =>
+        Effect.gen(function*() {
+          const { dispatch, points, pointer } = yield* drag("nothing")
+          assert.isUndefined(yield* dispatch)
+          assert.deepStrictEqual(pointer(), [
+            "child mouseMoved",
+            "child mousePressed",
+            "child mouseMoved",
+            "child mouseReleased"
+          ])
+          assert.deepStrictEqual(points, [
+            "child mouseMoved 6",
+            "child mousePressed 6",
+            "child mouseMoved 196",
+            "child mouseReleased 196"
+          ])
+        }).pipe(Effect.scoped))
+
+      it.effect("writes no press where the iframe ends on the hover", () =>
+        Effect.gen(function*() {
+          const { dispatch, pointer, state, page } = yield* drag("mouseMoved")
+          assert.deepStrictEqual(yield* dispatch, { presses: 0 })
+          assert.deepStrictEqual(pointer(), ["child mouseMoved"])
+          assertCleared(state, page)
+        }).pipe(Effect.scoped))
+
+      it.effect("counts the press the iframe ends under", () =>
+        Effect.gen(function*() {
+          const { dispatch, pointer, state, page } = yield* drag("mousePressed")
+          assert.deepStrictEqual(yield* dispatch, { presses: 1 })
+          assert.deepStrictEqual(pointer(), ["child mouseMoved", "child mousePressed"])
+          assertCleared(state, page)
+        }).pipe(Effect.scoped))
+
+      it.effect("sends the page nothing and owes no release where the iframe ends after the press", () =>
+        Effect.gen(function*() {
+          const { dispatch, pointer, state, page } = yield* drag("after mousePressed")
+          assert.deepStrictEqual(yield* dispatch, { presses: 1 })
+          // The held move fails on the ended session, unwritten
+          assert.deepStrictEqual(pointer(), ["child mouseMoved", "child mousePressed", "child mouseMoved"])
+          assertCleared(state, page)
+        }).pipe(Effect.scoped))
+
+      it.effect("does not press a source that crashed after answering the hover", () =>
+        Effect.gen(function*() {
+          const { dispatch, pointer, state, page } = yield* drag("after mouseMoved", "crashes")
+          const exit = yield* Effect.exit(dispatch)
+          assert.deepStrictEqual(pointer(), ["child mouseMoved"])
+          assert.isTrue(Exit.isFailure(exit))
+          assertCleared(state, page)
+        }).pipe(Effect.scoped))
+
+      it.effect("does not send a held move to a source that crashed while enabling drag interception", () =>
+        Effect.gen(function*() {
+          const { dispatch, pointer, state, page } = yield* drag("interception", "crashes")
+          const exit = yield* Effect.exit(dispatch)
+          assert.deepStrictEqual(pointer(), ["child mouseMoved", "child mousePressed"])
+          assert.isTrue(Exit.isFailure(exit))
+          assertCleared(state, page)
+        }).pipe(Effect.scoped))
+
+      it.effect("fails with nothing more sent where the iframe crashes after the press, owing only the keys", () =>
+        Effect.gen(function*() {
+          const { send, pointer, state, page } = yield* drag("after mousePressed", "crashes")
+          const input = Input.make()
+          input.keys.push({ key: "Control", code: "ControlLeft", text: undefined })
+          const events = Input.drag(input, { x: 10, y: 10 }, { x: 200, y: 10 }, 1, ["Shift"])
+          const error = yield* Effect.flip(send(events))
+          assert.strictEqual(error.reason._tag, "Protocol")
+          if (error.reason._tag === "Protocol") {
+            const reason = error.reason.error.reason
+            assert.strictEqual(reason._tag === "SessionEnded" && reason.why, "crashed")
+          }
+          assert.deepStrictEqual(pointer(), ["page keyUp", "page rawKeyDown", "child mouseMoved", "child mousePressed"])
+          // The drag the held move could have started is dropped, should Chromium announce it late
+          assert.strictEqual(state.pendingDrag.get(page.id)?.dead, true)
+          assert.deepStrictEqual(owedAfter(input, events), [releaseShift, pressControl])
+          assertCleared(state, page)
+        }).pipe(Effect.scoped))
+    })
+  }
 
   // A navigation detaches the session with the frame still in the model
   it.effect("ends a gesture whose session ends with its frame still there", () =>

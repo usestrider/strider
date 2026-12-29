@@ -332,10 +332,14 @@ export interface Queries<L> {
    * order, open shadow roots included, which isn't always the one opened last.
    *
    * A name from content takes only the descendants whose role gives their text, as Chromium and Firefox do: text,
-   * generic and structural elements such as lists and paragraphs, and roles named from content. A nested tree
-   * item's group, or an `alert` inside a heading, adds nothing. An embedded combobox or listbox adds its selected
-   * options, but a native text field with text in it, an `<input role="combobox">` included, adds that text instead,
-   * unless it is a password field. Soft hyphens and zero-width spaces are dropped from a name, and non-breaking spaces are kept.
+   * generic and structural elements such as lists and paragraphs, and roles named from content. A nested tree item's
+   * group, or an `alert` inside a heading, adds nothing. An embedded combobox or listbox adds its selected options, but
+   * a native text field, an `<input role="combobox">` included, adds the text in it instead, ahead of its own
+   * `aria-labelledby` and `aria-label`. An empty one, or a password field, adds what the first of its
+   * `aria-labelledby`, `aria-label`, label, `title`, or placeholder gives. Soft hyphens and zero-width spaces are
+   * dropped from a name, and non-breaking spaces are kept. An `aria-labelledby` inside content or a native label
+   * doesn't repeat text the name already has, but reads a hidden element it names each time, as for icons that share a
+   * hidden label, unless `includeHidden` is set, when hidden text counts as shown.
    *
    * Roles that prohibit naming, such as paragraph, code, and an explicit `role="generic"`, have an empty name even
    * with an author label, except an element made editable by its own `contenteditable` attribute that has a
@@ -2457,6 +2461,8 @@ export interface Locator extends ReadonlyLocator {
    *
    * - The drag is a press at the element's action point, `steps` moves with the button held, and a release at the
    *   target's, which drives pages that drag with pointer events.
+   * - A target that matches several elements, or whose selector is invalid, fails the drag at once, naming the
+   *   target. A target that matches nothing yet is waited for.
    * - An HTML drag (`draggable="true"` on the element or an ancestor) needs `input.dragAndDrop`, which Chromium
    *   has; elsewhere it fails with `Unsupported` before anything is sent.
    * - On Chromium, a native HTML drag fires `dragenter` at the target on the first move that reaches it,

@@ -476,7 +476,8 @@ const dragStarted = Effect.fnUntraced(function*(
  * from hit-test data that includes an out-of-process frame only once the frame has been drawn; until then, input aimed
  * into it reaches the parent's iframe element. Input sent on the out-of-process frame's own session is hit-tested from
  * that frame, and goes to it while the data doesn't include it yet. So input whose points all land in frames of one
- * out-of-process session goes on that session, in the coordinates of its outermost frame; any other goes on the page's.
+ * out-of-process session goes on that session, in the coordinates of its outermost frame; any other goes on the page's,
+ * except that input that names its frame hovers and presses on that frame's session wherever its other points land.
  * Nothing hit-tests the parent documents for the frame's own session: the caller checks that the element receives the
  * pointer there first.
  */
@@ -826,20 +827,23 @@ const isAccessKey = (state: State, { key, modifiers }: Extract<Adapter.InputEven
   [...key].length === 1 && modifiers.alt && modifiers.control === state.macOS && !modifiers.meta
 
 /**
- * Input in the page's coordinates goes on the page's session; pages with child frames keep sequential
- * acknowledgments. Pointer input aimed into frames of one out-of-process session goes on that session, in its own
- * coordinates (`pointerSession`). Pointer input that names no frame goes on the session under each event's point
- (`framelessSession`); from a press until every button is up, or from a touch's start until its end, it goes where
- the press or the start went, a release outside that frame included, as a pointer's input stays with the element
- it pressed.
+ * Input in the page's coordinates goes on the page's session; pages with child frames keep sequential acknowledgments.
+ * Pointer input aimed into frames of one out-of-process session goes on that session, in its own coordinates
+ * (`pointerSession`). Input that names its frame moves to its press, and presses, on the session of that frame,
+ * wherever its other points land, so a drag from an out-of-process frame is held there. Pointer input that names no
+ * frame goes on the session under each event's point (`framelessSession`); from a press until every button is up, or
+ * from a touch's start until its end, it goes where the press or the start went, a release outside that frame included,
+ * as a pointer's input stays with the element it pressed.
  *
- * Where the out-of-process frame that pointer input goes to detaches under it, removed or navigating, no more pointer
- * input is sent, the gesture's remaining keys are, and the call answers how many presses it wrote, those on the
- * page's session included, as one sent there can have landed in that frame.
- * Input that isn't `guarded` answers that only once Chromium has answered its press, or with a button already held;
- * otherwise it fails with the error of the command the frame's end stopped. That is for the frame that got the press,
- * or where no press is held: where the page or another frame holds it, as under a drag that started there, the call
- * fails with that error, and the press and the drag go on.
+ * Where the out-of-process frame that pointer input goes to detaches under it, removed or navigating, between an
+ * answered press and what follows it included, no more pointer input is sent, the gesture's remaining keys are, and the
+ * call answers how many presses it wrote. Input that isn't `guarded` answers that only once Chromium has answered its
+ * press, or with a button already held; otherwise it fails with the error of the command the frame's end stopped. That
+ * is for the frame that got the press, or where no press is held: where the page or another frame holds it, as under a
+ * drag that started there, the call fails with that error, and the press and the drag go on.
+ *
+ * A mouse, wheel, or touch command for a frame whose renderer has crashed isn't written: the call fails as where a
+ * command waiting on the crash does, and owes no release of what that frame held.
  */
 export const dispatchInput = Effect.fnUntraced(
   function*(
@@ -860,6 +864,10 @@ export const dispatchInput = Effect.fnUntraced(
       (each) => frameById(state, each).pipe(Effect.mapError(Adapter.unsent))
     )
     let sent = yield* pointerSession(page, frame, landed)
+    // The session of the frame the input names, where its hover and its press go: a drag's points can land in another
+    // frame's session, and only the source's own says that the source has gone
+    const namedFrame = frame === undefined ? undefined : landed.find((each) => each.id === frame.frame)
+    const source = namedFrame === undefined ? undefined : yield* pointerSession(page, frame, [namedFrame])
     // Input that names neither a frame nor where its points land, as the page's devices send it; a locator names
     // both, having checked what its points hit
     const frameless = frame === undefined && lands === undefined
@@ -1010,6 +1018,17 @@ export const dispatchInput = Effect.fnUntraced(
         Effect.sync(() => {
           failedOn = target
         }))
+    // Every pointer command of the gesture is written through this. A frame's crash leaves its session open and fails
+    // only the commands then waiting, and Chromium may never answer a later one, so that one fails here unwritten.
+    // Nothing is awaited between the check and the write
+    const pointerCommand = (target: TargetEntry) => <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+      Effect.suspend((): Effect.Effect<A, E | Adapter.AdapterError, R> =>
+        target !== page.target && rendererGone(target)
+          ? Effect.fail(Kit.protocolError(
+            new Protocol.ProtocolError({ reason: new Protocol.SessionEnded({ why: "crashed" }) })
+          ))
+          : effect
+      ).pipe(pointerOn(target))
     // The presses written, answered or not
     let presses = 0
     const pressWritten = () => presses++
@@ -1066,16 +1085,19 @@ export const dispatchInput = Effect.fnUntraced(
                 state.pressedOn.set(page.id, sent)
               }
             } else if (event.type === "down") {
-              const pressedFrame = frame === undefined ? undefined : landed.find((each) => each.id === frame.frame)
               // The frame the press itself went to, not the gesture's destination
-              state.pressedIn.set(page.id, pressedFrame === undefined ? landed : [pressedFrame])
+              state.pressedIn.set(page.id, namedFrame === undefined ? landed : [namedFrame])
               // A real mouse is captured by the frame its press went to, until every button is released; Chromium
               // routes input sent on the page's session by its point alone, so a held move or a release out of an
               // out-of-process frame that got the press goes on that frame's session, in its coordinates
-              const into = frame === undefined ? undefined : landed.find((each) => each.id === frame.frame)
-              state.pressedOn.set(page.id, into === undefined ? sent : yield* pointerSession(page, frame, [into]))
+              state.pressedOn.set(page.id, source ?? sent)
             }
-            const captured = pressTarget(state, page.id) ?? sent
+            // A press whose frame's session has since detached, or whose renderer has crashed, holds the pointer no
+            // longer, but what follows it goes nowhere else
+            const lostPress = presses > 0 && source !== undefined && source.target !== page.target &&
+              (source.target.ended || rendererGone(source.target))
+            // Sent on a detached session, it fails unwritten, and the gesture ends as one whose frame went away
+            const captured = pressTarget(state, page.id) ?? (lostPress ? source : sent)
             const onCaptured = Protocol.on(captured.target.session)
             const drag = state.drags.get(page.id)
             if (drag !== undefined && event.type !== "down") {
@@ -1093,14 +1115,17 @@ export const dispatchInput = Effect.fnUntraced(
             }
             if (!held) {
               if (event.type === "up" && event.buttons === 0) releasePress(state, page)
-              const to = event.type === "down" ? sent : captured
+              // The moves before a press, and the press, go to the frame the input names
+              const to = event.type === "down" || event.buttons === 0 && event.type === "move"
+                ? source ?? captured
+                : captured
               yield* leaveSessions(state, page, to.target, modifierBits(event.modifiers))
               yield* write(
                 [mouseCommand(event, to)],
                 to.target.session,
                 last,
                 event.type === "down" ? pressWritten : undefined
-              ).pipe(pointerOn(to.target))
+              ).pipe(pointerCommand(to.target))
               pressed ||= event.type === "down"
               break
             }
@@ -1171,21 +1196,21 @@ export const dispatchInput = Effect.fnUntraced(
               if (priorPending !== undefined && heldAnnouncements !== undefined) {
                 priorPending.holding = heldAnnouncements
               }
-              yield* protocol(captured.target.session)(
-                mouseCommand(event, captured).pipe(
-                  onCaptured,
-                  Effect.tapError((error) =>
-                    (error.reason._tag === "SessionEnded" || captured.target.ended ||
-                        rendererGone(captured.target)) &&
-                      (!isLivePending(priorPending) || captured.target === priorPending.source)
-                      ? Effect.sync(() => {
-                        settleHeld(false)
-                        dropOrphanedDrag(state, page, captured.target)
-                      })
-                      : Effect.void
-                  )
+              yield* protocol(captured.target.session)(mouseCommand(event, captured).pipe(onCaptured)).pipe(
+                pointerCommand(captured.target),
+                // A page's session ending is the page gone, and a frame's is the protocol's error
+                Effect.tapError((error) =>
+                  (error.reason._tag === "Gone" ||
+                      (error.reason._tag === "Protocol" && error.reason.error.reason._tag === "SessionEnded") ||
+                      captured.target.ended || rendererGone(captured.target)) &&
+                    (!isLivePending(priorPending) || captured.target === priorPending.source)
+                    ? Effect.sync(() => {
+                      settleHeld(false)
+                      dropOrphanedDrag(state, page, captured.target)
+                    })
+                    : Effect.void
                 )
-              ).pipe(pointerOn(captured.target))
+              )
               written = true
               return yield* Effect.forEach(
                 candidates,
@@ -1298,7 +1323,7 @@ export const dispatchInput = Effect.fnUntraced(
               })],
               sent.target.session,
               last
-            ).pipe(pointerOn(sent.target))
+            ).pipe(pointerCommand(sent.target))
             break
           case "Key": {
             const drag = state.drags.get(page.id)
@@ -1405,7 +1430,7 @@ export const dispatchInput = Effect.fnUntraced(
               sent.target.session,
               last,
               event.type === "start" ? pressWritten : undefined
-            ).pipe(pointerOn(sent.target))
+            ).pipe(pointerCommand(sent.target))
             pressed ||= event.type === "start"
             break
         }

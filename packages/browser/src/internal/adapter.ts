@@ -1295,8 +1295,7 @@ export type PermissionSetting = "granted" | "denied"
 /** The frame pointer input went to detached under it. */
 export interface FrameEnded {
   /**
-   * The presses the gesture wrote, a touch's start being one, whether or not the browser answered them. All of them
-   * count, those sent on the page's session too, which can have landed in the frame.
+   * The presses the gesture wrote, a touch's start being one, whether or not the browser answered them.
    */
   readonly presses: number
 }
