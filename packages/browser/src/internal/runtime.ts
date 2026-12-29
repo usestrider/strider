@@ -2618,6 +2618,8 @@ export const sendCooperative = <E, R>(
         const session = `cooperative-${++cooperativeSessions}-${Math.random().toString(36).slice(2)}`
         let started = false
         let completed = false
+        // The answer the page gave and kept a copy of, held while it is asked to drop the copy
+        let received: Answer | undefined
         type Payload<T> = T extends unknown ? Omit<T, "document" | "operation" | "session"> : never
         // What the latest round's own command heard was gone, never a cleanup's
         let commandGone: ReportedGone | undefined
@@ -2683,11 +2685,12 @@ export const sendCooperative = <E, R>(
             }
           )
         }
-        // Evidence collection/acknowledgement is bounded cleanup, never another readiness check.
+        // Evidence collection/acknowledgement is bounded cleanup, never another readiness check. It often starts
+        // after the deadline, so each command is an operation of its own, whose 250 ms bound both its wait for the
+        // engine's realm and its wait for the page's answer.
         const cleanupCommand = (value: Payload<Engine.CooperativeCommand>) =>
           command(value).pipe(
-            Operation.detached,
-            Deadline.within("250 millis"),
+            Operation.apart("cooperative.cleanup", Duration.millis(250)),
             Effect.catch(() => Effect.succeed(Option.none<Engine.CooperativeResponse>()))
           )
         const timedOut = Effect.fnUntraced(function*(): Effect.fn.Return<Answer, SendFailure> {
@@ -2810,6 +2813,7 @@ export const sendCooperative = <E, R>(
             const response = reply.value
             if (response._tag === "Done") {
               if (response.retained === true) {
+                received = answered(response.response)
                 if (!waitForNavigation) {
                   const cancel = yield* Effect.ignore(cleanupCommand({ command: "cancel" })).pipe(
                     Effect.forkIn(runtime.model.scope, { startImmediately: true })
@@ -2977,6 +2981,11 @@ export const sendCooperative = <E, R>(
         const driven = drive.pipe(
           BrowserClock.until(at),
           Effect.flatMap((answer) => {
+            // The deadline cut short only the wait for the page to drop its copy, which `finish` would find gone
+            if (Option.isNone(answer) && received !== undefined) {
+              completed = true
+              return Effect.succeed(received)
+            }
             if (Option.isNone(answer)) return timedOut()
             return answer.value === "Expired" ? timedOut() : Effect.succeed(answer.value)
           }),
