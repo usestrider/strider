@@ -7332,6 +7332,14 @@ src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">`
                 "button",
                 "one two"
               ],
+              // Strider puts no password in a name, so the field keeps its label
+              [button(`<input type="password" aria-label="L" value="v">`), "button", "one L two"],
+              // A disabled select with a presentation role gives its options
+              [
+                button(`<select role="none" disabled><option>a</option><option selected>b</option></select>`),
+                "button",
+                "one a b two"
+              ],
               // A role query passes these roles over
               [`<a href="#x" data-t role="doc-noteref">1</a>`, "link", "1"],
               [`<svg data-t role="comment"><text>word</text></svg>`, "img", ""]

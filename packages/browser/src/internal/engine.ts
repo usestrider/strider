@@ -2618,14 +2618,12 @@ export function engine(
   }
 
   /**
-   * The role that decides what an element gives the name around it: its first known `role` token when a role query
-   * passes that one over, and `roleOf`'s otherwise. A native text field keeps `roleOf`'s, so it gives its value.
+   * The role that decides what an element gives the name around it, and the spaces its box adds there: its first known
+   * `role` token when a role query passes that one over, and `roleOf`'s otherwise.
    */
   const roleInContent = (element: Element): string | null => {
     const marked = markedRole(element)
-    return marked !== null && UNQUERIED_ROLES.has(marked) && !isHTML(element, "input") && !isHTML(element, "textarea")
-      ? marked
-      : roleOf(element)
+    return marked !== null && UNQUERIED_ROLES.has(marked) ? marked : roleOf(element)
   }
 
   /** Whether an element's role marks it as an image. `img` is left to the element's role. */
@@ -3575,6 +3573,8 @@ export function engine(
   /** What an embedded control contributes to another element's name (accname 2E). */
   const embeddedValue = (element: Element, role: string | null, context: NameContext): string => {
     if (isHTML(element, "input") && element.type === "password") return ""
+    // A native text field gives the text in it whatever its role, as Chromium has it
+    if (typed(element) && element.value !== "") return element.value
     if (role !== null && RANGE_ROLES.has(role)) {
       return dom.getAttribute(element, "aria-valuetext") ?? dom.getAttribute(element, "aria-valuenow") ??
         (isHTML(element, "input") ? element.value : dom.getAttribute(element, "value") ?? "")
@@ -5118,11 +5118,11 @@ export function engine(
    * drops it from its tree, whatever `id`, `title`, or `tabindex` it has.
    */
   const keptInTree = (element: Element): boolean => {
-    const role = roleOf(element)
+    const role = roleInContent(element)
     if (presentational(role) || (role === null && isHTML(element, "rp"))) return false
     if (role !== null && role !== "generic") return true
-    const marked = markedRole(element)
-    if (marked !== null && !presentational(marked)) return true
+    const explicit = explicitRole(element)
+    if (explicit !== null && !presentational(explicit)) return true
     const name = dom.localName(element)
     const parent = nodeParent(element)
     return HOLDING_ELEMENTS.has(name) || linked(element) ||
@@ -5140,7 +5140,7 @@ export function engine(
    */
   const keptForSiblings = (element: Element): boolean =>
     !isSVGElement(element) && !["canvas", "embed", "object"].includes(dom.localName(element)) &&
-    !presentational(roleOf(element)) &&
+    !presentational(roleInContent(element)) &&
     (dom.previousElementSibling(element) !== null || dom.nextElementSibling(element) !== null)
 
   /** Whether an inline element's descendants include a block in the flow, outside any `svg`. */
@@ -5235,7 +5235,7 @@ export function engine(
     context.contribution.inTree = !unseen
     // A `<br>` is a line break in the text, which stays at an element's ends, unlike the space a box adds
     if (tag === "br") {
-      if (unseen || presentational(roleOf(element))) return ""
+      if (unseen || presentational(roleInContent(element))) return ""
       return display === "contents" ? separated("") : "\n"
     }
     // `inert` and a presentation role leave a `<wbr>` in Chromium's tree
@@ -5262,7 +5262,7 @@ export function engine(
     }
     if (blockLevel(display)) return separated(name)
     context.contribution.inTree = !dropped
-    if (tag === "img" || hasOwnBox(element)) return presentational(roleOf(element)) ? name : separated(name)
+    if (tag === "img" || hasOwnBox(element)) return presentational(roleInContent(element)) ? name : separated(name)
     if (display.startsWith("inline-")) {
       // An inline-block with nothing in it isn't in Chromium's tree, unless it's kept for what it is, or for having
       // element siblings
@@ -5394,9 +5394,11 @@ export function engine(
       return content
     }
     // 2E: an embedded control inside another element's name, reached as a descendant or through a reference,
-    // contributes its value. Only the element whose name is being computed is exempt, even when its
-    // aria-labelledby names itself.
-    if (element !== nameRoot && embeddedControlRole(role)) {
+    // contributes its value, and so does a native text field with text in it, whatever its role, but for a password
+    // field, which gives no text and so keeps its label. Only the element whose name is being computed is exempt, even
+    // when its aria-labelledby names itself.
+    const filled = typed(element) && element.type !== "password" && element.value !== ""
+    if (element !== nameRoot && (embeddedControlRole(role) || filled)) {
       const value = embeddedValue(element, role, context)
       if (value.trim() !== "") context.contribution.fieldContent = true
       return value
@@ -5440,24 +5442,31 @@ export function engine(
     // for a `text`
     const inSymbol = context.undrawn && context.embedded === "native" && isSVGElement(element) &&
       dom.localName(element) !== "text"
-    const fromContent = !captioned && !isHTML(element, "option") && (context.embedded === "reference" || inSymbol ||
-      (rubyAnnotation(element, role) ? context.embedded === "self" : (
-        !markedAsImage(element) && (
-          (role !== null && NAME_FROM_CONTENT.has(role)) ||
-          // A summary without a role is named by its content too, before its title, as Chromium names it
-          (role === null && dom.localName(element) === "summary") ||
-          // An `svg` with no role of its own is a container for what it draws, though its own role is `img`, as
-          // Chromium has it
-          ((context.embedded === "descendant" || context.embedded === "native") && (
-            role === null || NAME_FROM_CONTENT_DESCENDANT.has(role) || svgContainer(element) ||
-            countsDespiteRole(element, role)
-          ))
-        )
-      )))
+    // Inside another element's name, a native control that doesn't render its content as written gives none of it, even
+    // through a reference. A disabled `<select>` with a presentation role is the exception, as in Chromium, unless the
+    // reference names it itself.
+    const closed = element !== nameRoot &&
+      (isHTML(element, "meter") || isHTML(element, "progress") ||
+        (isHTML(element, "select") && (!presentational || element === context.referent)))
+    const fromContent = !captioned && !closed && !isHTML(element, "option") &&
+      (context.embedded === "reference" || inSymbol ||
+        (rubyAnnotation(element, role) ? context.embedded === "self" : (
+          !markedAsImage(element) && (
+            (role !== null && NAME_FROM_CONTENT.has(role)) ||
+            // A summary without a role is named by its content too, before its title, as Chromium names it
+            (role === null && dom.localName(element) === "summary") ||
+            // An `svg` with no role of its own is a container for what it draws, though its own role is `img`, as
+            // Chromium has it
+            ((context.embedded === "descendant" || context.embedded === "native") && (
+              role === null || NAME_FROM_CONTENT_DESCENDANT.has(role) || svgContainer(element) ||
+              countsDespiteRole(element, role)
+            ))
+          )
+        )))
     // Through a reference, and on the element being named, every title counts
     const inside = context.embedded === "descendant" || context.embedded === "native"
-    // Chromium also leaves out a suggestion's title there
-    const untitled = presentational || (inside && role === "suggestion") ||
+    // Chromium also leaves out a suggestion's title there, unless it can take focus
+    const untitled = presentational || (inside && role === "suggestion" && !focusable(element)) ||
       (inside && isSVGElement(element) && !svgTitleCounts(element) &&
         element !== context.copies[context.copies.length - 1])
     const title = untitled ? "" : dom.getAttribute(element, "title") ?? ""
