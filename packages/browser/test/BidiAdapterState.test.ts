@@ -17535,6 +17535,19 @@ describe("a page's navigation to a data: URL", () => {
       assert.deepStrictEqual((yield* answered).map((end) => end.outcome._tag), ["Committed"])
     }))
 
+  it.effect("asks nothing for a type Firefox opens that names its charset", () =>
+    Effect.gen(function*() {
+      const { answered, asked, commit, respond, start } = yield* pageLoads()
+      const url = "data:application/json;charset=utf-8,{}"
+      start("A", url)
+      // Firefox keeps the charset in the response's type
+      respond("A", url, "application/json;charset=utf-8")
+      assert.strictEqual(yield* asked, 0)
+      assert.isEmpty(yield* answered)
+      commit("A", url)
+      assert.deepStrictEqual((yield* answered).map((end) => end.outcome._tag), ["Committed"])
+    }))
+
   it.effect("waits for the commit of a reload of, and a step back to, a data: page the tab showed", () =>
     Effect.gen(function*() {
       const { answered, asked, commit, respond, start } = yield* pageLoads()

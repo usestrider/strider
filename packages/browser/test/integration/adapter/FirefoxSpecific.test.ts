@@ -126,10 +126,12 @@ describe("Firefox adapter, BiDi only", () => {
                 ["data:IMAGE/PNG,x", true],
                 ["data: image/png,x", true],
                 ["data:application/json,1", true],
+                ["data:application/json;charset=utf-8,1", true],
                 ["data:text/json,1", true],
                 ["data:application/pdf,x", true],
                 ["data:text/html,x", false],
                 ["data:image/svg+xml,x", false],
+                ["data:image/svg+xml;charset=utf-8,x", false],
                 ["data:text/plain,x", false],
                 ["data:,x", false]
               ] as const
