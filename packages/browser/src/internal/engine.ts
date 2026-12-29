@@ -4086,15 +4086,16 @@ export function engine(
 
   /**
    * The languages whose case mappings differ from the language-neutral ones, which Chromium applies: Turkish and
-   * Azerbaijani dotted and dotless `i`, Lithuanian's retained dot, and Greek's accents, which uppercase drops.
+   * Azerbaijani dotted and dotless `i`, Lithuanian's retained dot, and Greek's accents, which uppercase drops, but for the tonos of a lone
+   * accented eta.
    */
   const CASED_LANGUAGES = new Set(["tr", "az", "lt", "el"])
 
   /**
    * Text upper- or lowercased in a language, as Chromium maps it: by the language's own mapping when its tag's
    * primary subtag, in any case and ended by `-`, `_`, `@` or the tag's end, names one of `CASED_LANGUAGES`, so
-   * `tr_TR` and `TR` are Turkish, else by the language-neutral mapping. The browser's scripts give each language's
-   * own but Greek's uppercase, which only some do, so `upperGreek` gives that one.
+   * `tr_TR` and `TR` are Turkish, else by the language-neutral mapping. Firefox's `toLocaleUpperCase` keeps Greek
+   * accents, so every browser uses `upperGreek` for Greek uppercase.
    */
   const changeCase = (text: string, upper: boolean, lang: string): string => {
     const primary = /^([A-Za-z]+)(?:[-_@]|$)/.exec(lang)?.[1]?.toLowerCase()
@@ -4754,6 +4755,8 @@ export function engine(
    * `text-transform` other than the block's own, or `undefined` for none. Computed style can't tell a block with no
    * `::first-letter` rule from one whose rule leaves `text-transform` as the block's, so an inner block that styles
    * only, say, its first letter's color doesn't stop an outer block's transform, where it does in Chromium.
+   * Uppercase Greek is then mapped across that letter too, the block's own or an outer one, where Chromium maps the
+   * letter and the rest separately.
    */
   const firstLetterStyle = (
     node: Node,
