@@ -2887,7 +2887,7 @@ user_pref("browser.startup.homepage", "https://example.com/");
         Effect.sync(() => {
           const tagged = `user_pref("${pref}", true)`
           const homepage = `user_pref("browser.startup.homepage", "https://example.com/")`
-          for (const mine of [tagged, `bad\n${tagged};`, ` ${tagged};`]) {
+          for (const mine of [tagged, `bad\n${tagged};`, `${String.fromCharCode(0xa0)}${tagged};`]) {
             const overrides = FirefoxLauncher.overridesOf("", mine, {}, { [pref]: false })
             assert.deepStrictEqual([...overrides.written], [[pref, false]], mine)
           }
@@ -2897,8 +2897,7 @@ user_pref("browser.startup.homepage", "https://example.com/");
           }
           // A line of prefs.js that Firefox drops isn't put back with a semicolon
           assert.deepStrictEqual([...FirefoxLauncher.overridesOf(tagged, "", { [pref]: false }, {}).before], [])
-          // Firefox skips a byte order mark, and the next semicolon ends what's unfinished
-          assert.deepStrictEqual(FirefoxLauncher.startupPrefsFor("", `﻿${homepage};`), {})
+          // The next semicolon ends what's unfinished
           assert.deepStrictEqual(FirefoxLauncher.startupPrefsFor("", `bad;\n${homepage};`), {})
         }))
     }
@@ -2985,15 +2984,12 @@ describe("Firefox's launch in a profile directory the caller keeps", () => {
             ["single", `it's // "text"`],
             ["spaced", -5],
             ["same.line", true],
-            ["escaped", "Aé\n\\"],
-            ["last", false]
+            ["escaped", "Aé\n\\"]
           ])
           const long = `it's \\\\ ${"a".repeat(16 * 1024 * 1024)}`
           const [first, ...rest] = FirefoxLauncher.statements(`user_pref("long", "${long}");\nuser_pref("next", 1);`)
           assert.isTrue(first!.value === long.replace("\\\\", "\\"))
           assert.deepStrictEqual(rest.map(({ name }) => name), ["next"])
-          // Put back among others, a statement needs its semicolon
-          assert.strictEqual(FirefoxLauncher.statements(text).at(-1)!.text, `user_pref("last", false);`)
         }))
 
       it.effect("doesn't take back a default that a line of the caller's user.js sets", () =>

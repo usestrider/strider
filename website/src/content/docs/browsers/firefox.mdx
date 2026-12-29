@@ -67,9 +67,9 @@ const AdasFirefox = Firefox.layer({
   without an opener appears one round trip later once checked against Firefox's tab list, and a tab that takes a
   preloaded browser appears as an adopted page once Firefox preloads the next browser, once the tab navigates to a URL
   other than `about:blank` or `about:newtab`, or at a later tab-list check or resync.
-- A `userDataDir` of your own is never deleted. Its `user.js` keeps its own preferences; Strider's go in a block
-  after them, and its defaults, such as `accessibility.tagged_pdf_output.enabled`, in a block before them, so a line
-  of yours sets them otherwise. Firefox ignores a line it can't finish reading, such as one with no semicolon, so that line sets
+- A `userDataDir` of your own is never deleted. Its `user.js` keeps its own preferences; Strider's go in a block after
+  them, and its defaults, such as `accessibility.tagged_pdf_output.enabled`, in a block before them, so a line of yours
+  sets them otherwise. Firefox ignores a line it can't finish reading, such as one with no semicolon, so that line sets
   nothing; Strider's preferences still apply.
 - Closing the browser takes back every preference the launch wrote to a `userDataDir`, the startup page's, the headless
   pointer's, and your `prefs` included: both blocks leave `user.js`, and each preference Firefox saved into `prefs.js`
