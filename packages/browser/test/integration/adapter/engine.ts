@@ -5314,6 +5314,41 @@ i::before {
             )
           }), timeout)
 
+        it.effect("references to new wrappers count the text they read again toward the limit", () =>
+          Effect.gen(function*() {
+            const word = "a".repeat(10_000)
+            const { send } = yield* open(
+              backend,
+              `<span id=outer><span id=middle><span id=inner>${word}</span></span></span>
+<button data-t aria-labelledby="inner middle outer tail"></button><span id=tail>end</span>`
+            )
+            // Reading inner through middle uses up the limit. The first read of tail still counts.
+            const [name] = namesOf(yield* send(marked))
+            assert.deepStrictEqual(
+              name?.split(" ").map((part) =>
+                part === word ? "word" : part
+              ),
+              ["word", "word", "end"]
+            )
+          }), timeout)
+
+        it.effect("a summary's description leaves out its own label through an ownership cycle", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<details><summary role=button id=s aria-label=one>hi<span aria-owns=s></span></summary></details>`
+            )
+            assert.strictEqual(
+              count(
+                yield* send({
+                  op: "count",
+                  steps: [{ ...role("button", text("one", true)), description: text("hi", true) }]
+                })
+              ),
+              1
+            )
+          }), timeout)
+
         it.effect("descriptions read a label once, though its control is referenced too", () =>
           Effect.gen(function*() {
             const { send } = yield* open(
