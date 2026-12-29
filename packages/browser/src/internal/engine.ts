@@ -1114,6 +1114,73 @@ export function renderText(root: SnapNode): string {
 }
 
 /**
+ * Text uppercased as Greek, as Chromium's scripts and CSS map it. Accents and breathings are dropped, an iota
+ * subscript becomes a capital iota, and an iota or upsilon after a vowel that loses an accent takes a dialytika, so
+ * that the two aren't read as a diphthong. An eta with an accent that is a word of its own, "or", keeps a tonos.
+ * ECMA-402 doesn't require this mapping, and Firefox's `toLocaleUpperCase("el")` keeps the accents. Self-contained,
+ * so the engine takes its source too.
+ */
+export function upperGreek(text: string): string {
+  // The diacritics a Greek letter takes with it: accents, macron and breve, dialytika, breathings, and iota subscript.
+  const diacritics = "\u0300\u0301\u0302\u0303\u0304\u0306\u0308\u0311\u0313\u0314\u0342\u0343\u0344\u0345"
+  const accents = "\u0300\u0301\u0302\u0303\u0311\u0342\u0344"
+  // Whether a cased letter is next at an index, after any case-ignorable characters: a word goes on there.
+  const casedNext = /\p{Case_Ignorable}*(?!\p{Case_Ignorable})\p{Cased}/uy
+  let upper = ""
+  let afterCased = false
+  // How the vowel just before lost an accent: one it was written with, or a combining mark.
+  let accented: "none" | "precomposed" | "combining" = "none"
+  let index = 0
+  while (index < text.length) {
+    const character = String.fromCodePoint(text.codePointAt(index)!)
+    index += character.length
+    const parts = character.normalize("NFD")
+    const base = parts.charAt(0)
+    // A letter of the Greek blocks, not Coptic's, which they share, or the ohm sign, which decomposes to an omega.
+    if (!/(?![\u03e2-\u03ef])[\u0370-\u03ff]/.test(base) || !/\p{L}/u.test(base)) {
+      upper += character.toUpperCase()
+      if (!/\p{Case_Ignorable}/u.test(character)) afterCased = /\p{Cased}/u.test(character)
+      accented = "none"
+      continue
+    }
+    let letter = base.toUpperCase()
+    const own = parts.slice(1)
+    let marks = own
+    while (index < text.length && diacritics.includes(text.charAt(index))) marks += text.charAt(index++)
+    const ownAccent = [...own].some((mark) => accents.includes(mark))
+    const accent = [...marks].some((mark) => accents.includes(mark))
+    let dialytika = own.includes("\u0308") ? "precomposed" : /[\u0308\u0344]/.test(marks) ? "combining" : "none"
+    if ((letter === "\u0399" || letter === "\u03a5") && accented !== "none" && dialytika !== "precomposed") {
+      dialytika = accented
+    }
+    // A letter with a precomposed dialytika, its own or one it was given, gives none to the next.
+    accented = !"\u0391\u0395\u0397\u0399\u039f\u03a5\u03a9".includes(letter) || dialytika === "precomposed"
+      ? "none"
+      : ownAccent
+      ? "precomposed"
+      : accent
+      ? "combining"
+      : "none"
+    const subscripts = marks.split("\u0345").length - 1
+    let tonos = ""
+    casedNext.lastIndex = index
+    if (letter === "\u0397" && accent && subscripts === 0 && !afterCased && !casedNext.test(text)) {
+      if (ownAccent) letter = "\u0389"
+      else tonos = "\u0301"
+    }
+    let diaeresis = dialytika === "none" ? "" : "\u0308"
+    if (dialytika === "precomposed" && (letter === "\u0399" || letter === "\u03a5")) {
+      letter = letter === "\u0399" ? "\u03aa" : "\u03ab"
+      diaeresis = ""
+    }
+    upper += letter + diaeresis + tonos + "\u0399".repeat(subscripts)
+    // The iota subscript written on its own, U+037A, is cased but case-ignorable.
+    if (!/\p{Case_Ignorable}/u.test(character)) afterCased = true
+  }
+  return upper
+}
+
+/**
  * Every constructor the engine and its cooperative part call with `new`, and every DOM interface whose prototype's
  * members the engine takes as it loads.
  */
@@ -1202,11 +1269,12 @@ export const keepWindow = (early: boolean): string =>
 type RenderedTableBox = "table-cell" | "table-caption" | null
 
 /**
- * The engine. Self-contained: its source is evaluated in the page, with `renderText`'s, so what it takes from another
- * module, such as the roles it knows, it is given.
+ * The engine. Self-contained: its source is evaluated in the page, with `renderText`'s and `upperGreek`'s, so what it
+ * takes from another module, such as the roles it knows, it is given.
  */
 export function engine(
   render: (root: SnapNode) => string,
+  uppercaseGreek: (text: string) => string,
   webkit: boolean,
   renderedTableBox: RenderedTableBox,
   optionLabelIsBefore: boolean,
@@ -4018,18 +4086,21 @@ export function engine(
 
   /**
    * The languages whose case mappings differ from the language-neutral ones, which Chromium applies: Turkish and
-   * Azerbaijani dotted and dotless `i`, Lithuanian's retained dot, and Greek's accents, which uppercase drops.
+   * Azerbaijani dotted and dotless `i`, Lithuanian's retained dot, and Greek's accents, which uppercase drops, but for
+   * the tonos of a lone accented eta.
    */
   const CASED_LANGUAGES = new Set(["tr", "az", "lt", "el"])
 
   /**
    * Text upper- or lowercased in a language, as Chromium maps it: by the language's own mapping when its tag's
    * primary subtag, in any case and ended by `-`, `_`, `@` or the tag's end, names one of `CASED_LANGUAGES`, so
-   * `tr_TR` and `TR` are Turkish, else by the language-neutral mapping.
+   * `tr_TR` and `TR` are Turkish, else by the language-neutral mapping. Firefox's `toLocaleUpperCase` keeps Greek
+   * accents, so every browser uses `upperGreek` for Greek uppercase.
    */
   const changeCase = (text: string, upper: boolean, lang: string): string => {
     const primary = /^([A-Za-z]+)(?:[-_@]|$)/.exec(lang)?.[1]?.toLowerCase()
     if (primary !== undefined && CASED_LANGUAGES.has(primary)) {
+      if (upper && primary === "el") return uppercaseGreek(text)
       return upper ? text.toLocaleUpperCase(primary) : text.toLocaleLowerCase(primary)
     }
     return upper ? text.toUpperCase() : text.toLowerCase()
@@ -4684,6 +4755,8 @@ export function engine(
    * `text-transform` other than the block's own, or `undefined` for none. Computed style can't tell a block with no
    * `::first-letter` rule from one whose rule leaves `text-transform` as the block's, so an inner block that styles
    * only, say, its first letter's color doesn't stop an outer block's transform, where it does in Chromium.
+   * Uppercase Greek is then mapped across that letter too, the block's own or an outer one, where Chromium maps the
+   * letter and the rest separately.
    */
   const firstLetterStyle = (
     node: Node,
@@ -11944,7 +12017,9 @@ export const install = `function(webkit, renderedTableBox, optionLabelIsBefore) 
   if (globalThis[key] === undefined) {
     Object.defineProperty(globalThis, key, { value: (${compact(engine.toString())})(${
   compact(renderText.toString())
-}, webkit, renderedTableBox, optionLabelIsBefore, ${JSON.stringify([...AriaRole.all])}), enumerable: false });
+}, ${compact(upperGreek.toString())}, webkit, renderedTableBox, optionLabelIsBefore, ${
+  JSON.stringify([...AriaRole.all])
+}), enumerable: false });
   }
   return "installed";
 }`
