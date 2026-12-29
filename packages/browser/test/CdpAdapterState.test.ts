@@ -722,7 +722,9 @@ describe("CDP input into an iframe that goes away", () => {
   })
   const click = [mouse("move", 0), mouse("down", 1), mouse("up", 0), mouse("down", 1), mouse("up", 0)]
 
-  type FrameState = "removed" | "stays" | "crashed"
+  // "crashed" has the session detach once the renderer is gone, "crashes" has the crash itself fail the command, with the
+  // session left open, and "unmodelled" ends a live frame's session because the model can't follow it
+  type FrameState = "removed" | "stays" | "crashed" | "crashes" | "unmodelled"
 
   /** A page with an out-of-process iframe, whose session ends under its first command of the type `endsAt`. */
   const setup = Effect.fnUntraced(function*(
@@ -770,7 +772,7 @@ describe("CDP input into an iframe that goes away", () => {
       ...session,
       key: "child",
       // Done once what the browser said before the end has reached the model
-      ended: Effect.suspend(() => flush),
+      ended: Effect.suspend(() => goes === "crashes" ? Effect.never : flush),
       // A command is written before its reply says anything, the session's end included
       sendOrdered(
         this: ProtocolClient.Session,
@@ -789,7 +791,8 @@ describe("CDP input into an iframe that goes away", () => {
           if (name !== `child ${endsAt}`) return Effect.succeed({})
           ended = true
           ends()
-          return Effect.fail(new Protocol.ProtocolError({ reason: new Protocol.SessionEnded({ why: "detached" }) }))
+          const why = goes === "crashes" ? "crashed" : goes === "unmodelled" ? "modelUnavailable" : "detached"
+          return Effect.fail(new Protocol.ProtocolError({ reason: new Protocol.SessionEnded({ why }) }))
         })
     } as unknown as ProtocolClient.Session
     const { state, page, target: parent } = yield* withPage(main)
@@ -810,7 +813,7 @@ describe("CDP input into an iframe that goes away", () => {
     yield* flush
     if (goes === "removed") {
       ends = () => Tree.removeFrame(state, frame, new Target.FrameDetached({}), "test")
-    } else if (goes === "crashed") {
+    } else if (goes === "crashed" || goes === "crashes") {
       const gone = Deferred.makeUnsafe<void>()
       Deferred.doneUnsafe(gone, Effect.void)
       ends = () => void Object.assign(child, { gone })
@@ -1000,15 +1003,30 @@ describe("CDP input into an iframe that goes away", () => {
       }).pipe(Effect.scoped))
   }
 
-  it.effect("still owes the button where the frame crashed", () =>
+  for (
+    const [title, goes] of [
+      ["a crashed frame's session detaches", "crashed"],
+      ["the frame's crash fails the command", "crashes"]
+    ] as const
+  ) {
+    it.effect(`owes only the keys where ${title}`, () =>
+      Effect.gen(function*() {
+        const { dispatch } = yield* setup("mouseReleased", goes)
+        const { events, input } = modified()
+        yield* Effect.flip(dispatch(events, true))
+        assert.deepStrictEqual(owedAfter(input, events), [releaseShift, pressControl])
+      }).pipe(Effect.scoped))
+  }
+
+  it.effect("still owes the button where a live frame's session ends for want of its model", () =>
     Effect.gen(function*() {
-      const { dispatch } = yield* setup("mouseReleased", "crashed")
+      const { dispatch } = yield* setup("mouseReleased", "unmodelled")
       const { events, input } = modified()
       yield* Effect.flip(dispatch(events, true))
       assert.isTrue(owedAfter(input, events).some((each) => each._tag === "Mouse" && each.type === "up"))
     }).pipe(Effect.scoped))
 
-  it.effect("still owes the crashed frame's button when interrupted waiting for model delivery", () =>
+  it.effect("owes only the keys where a crashed frame's gesture is interrupted waiting for model delivery", () =>
     withProtocolScheduler((drain) =>
       Effect.gen(function*() {
         const { child, dispatch, state } = yield* setup("mouseReleased", "crashed")
@@ -1021,7 +1039,7 @@ describe("CDP input into an iframe that goes away", () => {
         yield* Fiber.interrupt(running)
         release(() => {})
         yield* state.buffer.flush
-        assert.isTrue(owedAfter(input, events).some((each) => each._tag === "Mouse" && each.type === "up"))
+        assert.deepStrictEqual(owedAfter(input, events), [releaseShift, pressControl])
       })
     ).pipe(Effect.scoped))
 
