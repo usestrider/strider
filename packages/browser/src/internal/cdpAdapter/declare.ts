@@ -397,6 +397,9 @@ const applyOverride = (
 ): Effect.Effect<void, Protocol.ProtocolError> => {
   const session = target.session
   const override = effective.get(kind)
+  // Chromium keeps the position for the whole tab, so the page's session alone holds it: an iframe's end would
+  // otherwise clear it
+  if (kind === "Geolocation" && target.kind !== "page") return Effect.void
   if (kind === "Offline" || kind === "NetworkConditions") {
     const offline = effective.get("Offline")
     const conditions = effective.get("NetworkConditions")
