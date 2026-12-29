@@ -2,11 +2,17 @@
 import { assert, describe, it } from "@effect/vitest"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
+import * as Exit from "effect/Exit"
+import * as Fiber from "effect/Fiber"
 import * as Option from "effect/Option"
 import * as Queue from "effect/Queue"
 import type * as Scope from "effect/Scope"
+import * as Deadline from "../src/Deadline.ts"
 import type * as Adapter from "../src/internal/adapter.ts"
 import * as Kit from "../src/internal/adapterKit.ts"
+import * as Browser from "../src/internal/browser.ts"
+import * as BrowserClock from "../src/internal/browserClock.ts"
+import * as Model from "../src/internal/model.ts"
 import * as ProtocolClient from "../src/internal/protocolClient.ts"
 import * as WebKitAdapter from "../src/internal/webkitAdapter.ts"
 import * as Navigation from "../src/internal/webkitAdapter/navigation.ts"
@@ -1524,4 +1530,345 @@ describe("WebKit provisional target load transfer", () => {
       assert.strictEqual(state.navigations.size, 0)
       assert.isFalse(facts.some((fact) => fact._tag === "RequestFailed" || fact._tag === "NavigationEnded"))
     }))
+})
+
+/**
+ * A page on a fake stock WebKit, through the public layer. The commands that ask whether an error page follows a
+ * failed load are held until the test answers them.
+ */
+const makeFailingPage = Effect.fnUntraced(function*() {
+  const browser = yield* makeBrowser
+  const fromTarget = (message: object, targetId = "t1") =>
+    browser.receive({
+      pageProxyId: "5",
+      method: "Target.dispatchMessageFromTarget",
+      params: { targetId, message: JSON.stringify(message) }
+    })
+  const context = (id: number, frameId: string) =>
+    fromTarget({
+      method: "Runtime.executionContextCreated",
+      params: { context: { id, type: "normal", name: "", frameId } }
+    })
+  const probes: Array<Effect.Effect<void>> = []
+  /** The context each evaluation ran in. */
+  const evaluated: Array<number> = []
+  const frame = (id: string, url: string, loaderId: string) => ({
+    id,
+    loaderId,
+    url,
+    securityOrigin: "http://site",
+    mimeType: "text/html"
+  })
+  let current = 1
+  const answer = (sent: Sent, reply: (message: object) => Effect.Effect<void>): Effect.Effect<void> => {
+    switch (sent.method) {
+      case "Page.getResourceTree":
+        return reply({
+          id: sent.id,
+          result: {
+            frameTree: {
+              frame: frame("0.1", "http://site/", "0.1"),
+              childFrames: [{
+                frame: { ...frame("0.2", "http://site/child", "0.2"), parentId: "0.1" },
+                resources: []
+              }],
+              resources: []
+            }
+          }
+        })
+      case "Runtime.enable":
+        return reply({ id: sent.id, result: {} }).pipe(Effect.andThen(context(1, "0.1")))
+      case "Runtime.evaluate": {
+        const expression = sent.params!.expression as string
+        if (expression === "0") {
+          probes.push(reply({ id: sent.id, result: { result: { type: "number", value: 0 } } }))
+          return Effect.void
+        }
+        if (expression.includes("document.readyState")) {
+          return reply({ id: sent.id, result: { result: { type: "string", value: "complete" } } })
+        }
+        if (expression.startsWith("location.href")) {
+          return reply({ id: sent.id, result: { result: { type: "number", value: 0 } } })
+        }
+        return reply({
+          id: sent.id,
+          result: { result: { type: "object", objectId: `helper:${sent.params!.contextId ?? current}` } }
+        })
+      }
+      case "Runtime.callFunctionOn": {
+        evaluated.push(Number((sent.params!.objectId as string).split(":")[1]))
+        return reply({
+          id: sent.id,
+          result: {
+            result: {
+              type: "string",
+              value: JSON.stringify({ batch: 0, value: { type: "string", value: "ran" } })
+            }
+          }
+        })
+      }
+      case "Console.getLoggingChannels":
+        return reply({ id: sent.id, result: { channels: [] } })
+      default:
+        return reply({ id: sent.id, result: {} })
+    }
+  }
+  yield* browser.next.pipe(
+    Effect.flatMap((sent) =>
+      sent.method === "Target.sendMessageToTarget"
+        ? answer(
+          JSON.parse(sent.params!.message as string) as Sent,
+          (message) => fromTarget(message, sent.params!.targetId as string)
+        )
+        : browser.receive(
+          "pageProxyId" in sent ? { pageProxyId: sent.pageProxyId, id: sent.id, result: {} } : {
+            id: sent.id,
+            result: {}
+          }
+        )
+    ),
+    Effect.forever,
+    Effect.forkScoped
+  )
+
+  const model = yield* Model.make()
+  const facts: Array<Adapter.Fact> = []
+  const connection = yield* WebKitAdapter.connect(browser.transport, {
+    ownership: "attached",
+    sink: (fact) => Effect.sync(() => void facts.push(fact)).pipe(Effect.andThen(model.sink(fact)))
+  })
+  yield* browser.receive({
+    method: "Envelope.pageProxyCreated",
+    params: { browserContextId: "default", pageProxyId: "5" }
+  })
+  yield* browser.receive({
+    pageProxyId: "5",
+    method: "Target.targetCreated",
+    params: { targetInfo: { targetId: "t1", type: "page" } }
+  })
+  const api = yield* Browser.make(yield* model.attach(connection))
+  const userContext = yield* api.defaultContext.control
+  const settle = BrowserClock.live.sleep(50)
+  yield* settle
+  const [page] = yield* userContext.pages
+
+  const request = (requestId: string, loaderId: string, url: string, frameId = "0.1") =>
+    fromTarget({
+      method: "Network.requestWillBeSent",
+      params: {
+        requestId,
+        frameId,
+        loaderId,
+        documentURL: url,
+        request: { url, method: "GET", headers: {} },
+        timestamp: 1,
+        walltime: 1,
+        initiator: { type: "other" },
+        type: "Document"
+      }
+    })
+  const failed = (requestId: string, canceled = false) =>
+    fromTarget({
+      method: "Network.loadingFailed",
+      params: { requestId, timestamp: 2, errorText: "The URL can't be shown", canceled }
+    })
+  const committed = (loaderId: string, url: string, contextId: number) =>
+    fromTarget({ method: "Page.frameNavigated", params: { frame: frame("0.1", url, loaderId) } }).pipe(
+      Effect.andThen(Effect.sync(() => void (current = contextId))),
+      Effect.andThen(context(contextId, "0.1"))
+    )
+  const evaluate = page!.evaluateInMainWorld(() => "ran").pipe(
+    Deadline.within("5 seconds"),
+    Effect.exit,
+    Effect.forkScoped
+  )
+  /** Answers the commands held, and those they lead to. */
+  const answerProbes = Effect.gen(function*() {
+    yield* settle
+    while (probes.length > 0) {
+      yield* probes.shift()!
+      yield* settle
+    }
+  })
+  return {
+    page: page!,
+    probes,
+    evaluated,
+    facts,
+    settle,
+    answerProbes,
+    request,
+    failed,
+    committed,
+    evaluate,
+    fromTarget,
+    browser
+  }
+})
+
+const assertRan = Effect.fnUntraced(function*(
+  evaluation: Fiber.Fiber<Exit.Exit<unknown, unknown>>,
+  evaluated: ReadonlyArray<number>,
+  contextId: number
+) {
+  const exit = yield* Fiber.join(evaluation)
+  assert.deepStrictEqual(exit, Exit.succeed("ran"))
+  assert.deepStrictEqual(evaluated, [contextId])
+})
+
+describe("WebKit's error page after a failed load", () => {
+  /** A link's navigation whose load fails, up to the failure. */
+  const failing = Effect.gen(function*() {
+    const h = yield* makeFailingPage()
+    yield* h.request("0.23", "0.4", "nosuchscheme:x")
+    yield* h.settle
+    const evaluation = yield* h.evaluate
+    yield* h.settle
+    assert.deepStrictEqual(h.evaluated, [], "the evaluation ran during the navigation")
+    yield* h.failed("0.23")
+    return { ...h, evaluation }
+  })
+
+  it.live("runs an evaluation waiting on the navigation in the error page", () =>
+    Effect.gen(function*() {
+      const h = yield* failing
+      // The order stock WebKit reports: the error page's request, the answers, and then its commit
+      yield* h.request("0.25", "0.5", "about:blank")
+      yield* h.answerProbes
+      assert.deepStrictEqual(h.evaluated, [], "the evaluation was sent before the error page committed")
+      yield* h.committed("0.5", "about:blank", 2)
+      yield* assertRan(h.evaluation, h.evaluated, 2)
+    }).pipe(Effect.scoped))
+
+  it.live("keeps waiting from the failure until the error page's request", () =>
+    Effect.gen(function*() {
+      const h = yield* failing
+      yield* h.settle
+      assert.deepStrictEqual(h.evaluated, [], "the evaluation was sent before the error page's request")
+      yield* h.request("0.25", "0.5", "about:blank")
+      yield* h.committed("0.5", "about:blank", 2)
+      yield* assertRan(h.evaluation, h.evaluated, 2)
+    }).pipe(Effect.scoped))
+
+  it.live("runs in the document it has once no error page follows", () =>
+    Effect.gen(function*() {
+      const h = yield* failing
+      yield* h.settle
+      assert.deepStrictEqual(h.evaluated, [], "the evaluation didn't wait for WebKit's answers")
+      yield* h.answerProbes
+      yield* assertRan(h.evaluation, h.evaluated, 1)
+      // A later about:blank isn't taken for the error page
+      yield* h.request("0.26", "0.6", "about:blank")
+      yield* h.committed("0.6", "about:blank", 3)
+      yield* h.settle
+      const commit = h.facts.findLast((fact) => fact._tag === "DocumentCommitted")
+      assert(commit?._tag === "DocumentCommitted")
+      assert.strictEqual(commit.createdBy._tag, "Navigation")
+    }).pipe(Effect.scoped))
+
+  it.live("stops waiting when the error page's load fails", () =>
+    Effect.gen(function*() {
+      const h = yield* failing
+      yield* h.request("0.25", "0.5", "about:blank")
+      yield* h.answerProbes
+      assert.deepStrictEqual(h.evaluated, [])
+      yield* h.failed("0.25", true)
+      yield* assertRan(h.evaluation, h.evaluated, 1)
+    }).pipe(Effect.scoped))
+
+  it.live("waits for a navigation started meanwhile instead", () =>
+    Effect.gen(function*() {
+      const h = yield* failing
+      yield* h.request("0.27", "0.7", "http://site/next")
+      yield* h.answerProbes
+      assert.deepStrictEqual(h.evaluated, [], "the evaluation didn't wait for the new navigation")
+      yield* h.committed("0.7", "http://site/next", 3)
+      yield* assertRan(h.evaluation, h.evaluated, 3)
+    }).pipe(Effect.scoped))
+
+  it.live("fails a waiting evaluation when the page closes while WebKit is asked", () =>
+    Effect.gen(function*() {
+      const h = yield* failing
+      yield* h.settle
+      yield* h.browser.receive({ method: "Envelope.pageProxyDestroyed", params: { pageProxyId: "5" } })
+      const exit = yield* Fiber.join(h.evaluation)
+      assert(Exit.isFailure(exit))
+      assert.include(String(exit.cause), "TargetGone")
+      yield* h.answerProbes
+      assert.deepStrictEqual(h.evaluated, [])
+    }).pipe(Effect.scoped))
+
+  it.live("waits for no error page after a canceled load", () =>
+    Effect.gen(function*() {
+      const h = yield* makeFailingPage()
+      yield* h.request("0.23", "0.4", "http://site/slow")
+      yield* h.settle
+      yield* h.failed("0.23", true)
+      yield* h.settle
+      const evaluation = yield* h.evaluate
+      yield* assertRan(evaluation, h.evaluated, 1)
+      assert.strictEqual(h.probes.length, 0)
+    }).pipe(Effect.scoped))
+
+  it.live("waits for no error page after a child frame's load fails", () =>
+    Effect.gen(function*() {
+      const h = yield* makeFailingPage()
+      yield* h.request("0.28", "0.8", "nosuchscheme:x", "0.2")
+      yield* h.settle
+      yield* h.failed("0.28")
+      yield* h.settle
+      assert.strictEqual(h.probes.length, 0)
+      // Its next about:blank is a navigation of its own
+      yield* h.request("0.29", "0.9", "about:blank", "0.2")
+      yield* h.fromTarget({
+        method: "Page.frameNavigated",
+        params: {
+          frame: {
+            id: "0.2",
+            parentId: "0.1",
+            loaderId: "0.9",
+            url: "about:blank",
+            securityOrigin: "http://site",
+            mimeType: "text/html"
+          }
+        }
+      })
+      yield* h.settle
+      const commit = h.facts.findLast((fact) => fact._tag === "DocumentCommitted")
+      assert(commit?._tag === "DocumentCommitted")
+      assert.strictEqual(commit.createdBy._tag, "Navigation")
+    }).pipe(Effect.scoped))
+
+  it.live("waits for the error page of a load that failed after it committed", () =>
+    Effect.gen(function*() {
+      const h = yield* makeFailingPage()
+      yield* h.request("0.21", "0.4", "http://site/cut")
+      yield* h.committed("0.4", "http://site/cut", 2)
+      yield* h.settle
+      yield* h.failed("0.21")
+      yield* h.settle
+      const evaluation = yield* h.evaluate
+      yield* h.settle
+      assert.deepStrictEqual(h.evaluated, [], "the evaluation was sent before the error page")
+      yield* h.request("0.26", "0.5", "about:blank")
+      yield* h.answerProbes
+      yield* h.committed("0.5", "about:blank", 3)
+      yield* assertRan(evaluation, h.evaluated, 3)
+    }).pipe(Effect.scoped))
+
+  it.live("keeps waiting for the error page of a load refused before any request", () =>
+    Effect.gen(function*() {
+      const h = yield* makeFailingPage()
+      const goto = yield* h.page.goto("http://site:1/").pipe(Effect.exit, Effect.forkScoped)
+      yield* h.settle
+      yield* h.request("0.25", "0.5", "about:blank")
+      const exit = yield* Fiber.join(goto)
+      assert(Exit.isFailure(exit))
+      assert.include(String(exit.cause), "showed its error page instead")
+      const evaluation = yield* h.evaluate
+      yield* h.settle
+      assert.deepStrictEqual(h.evaluated, [], "the evaluation was sent before the error page committed")
+      yield* h.committed("0.5", "about:blank", 2)
+      yield* assertRan(evaluation, h.evaluated, 2)
+    }).pipe(Effect.scoped))
 })
