@@ -69,6 +69,7 @@ import {
   type Event,
   forgetWorker,
   type FrameEntry,
+  loseButton,
   markRequestEventGap,
   type PageEntry,
   pageless,
@@ -442,6 +443,7 @@ const dropTargetState = (
   target.prefetchRedirects?.clear()
   target.proxyAuth?.clear()
   target.unroutedAuthPauses?.clear()
+  loseButton(state, target)
   // Drop input capture, drag, and hover state before returning frame ownership to the parent so `each.owner === target` matches
   if (target.page !== undefined) {
     const pageId = target.page.id

@@ -723,6 +723,10 @@ const frameLost = (error: Adapter.AdapterError): "detached" | "crashed" | undefi
   return reason.why === "detached" || reason.why === "crashed" ? reason.why : undefined
 }
 
+/** What says whether a button sent to an out-of-process iframe's target is still there to release. */
+const buttonHolder = (target: TargetEntry): Gestures.Holder =>
+  target.ended || rendererGone(target) ? { gone: true } : target.holder ??= { gone: false }
+
 /**
  * Tells each out-of-process session the pointer leaves, as a page's mouse input moves on to another session, that
  * it has left, and records the session the input goes on. Chromium hands `Input.dispatchMouseEvent` to the widget
@@ -856,7 +860,9 @@ export const dispatchInput = Effect.fnUntraced(
   ) {
     // Whatever fails before the first command is written sent nothing
     const page = yield* pageOf(state, id).pipe(Effect.mapError(Adapter.unsent))
-    Gestures.forgetFrame(events)
+    Gestures.forgetDispatch(events)
+    // Nothing is sent yet, and only a press or a key counts as sent from here on
+    Gestures.reached(events, 0)
     // Keys and text go to the focused element, with no hit testing
     const pointer = events.some((event) => event._tag !== "Key" && event._tag !== "InsertText")
     const landed = !pointer ? [] : yield* Effect.forEach(
@@ -964,6 +970,8 @@ export const dispatchInput = Effect.fnUntraced(
               index === 0 ? [mouseCommand(click.move, sent), mouseCommand(down, sent)] : [mouseCommand(down, sent)],
               () => {
                 openRelease = up
+                // The move, the presses, and the releases up to this pair's press
+                Gestures.reached(events, 2 * index + 2)
               }
             )
           )
@@ -1031,7 +1039,10 @@ export const dispatchInput = Effect.fnUntraced(
       ).pipe(pointerOn(target))
     // The presses written, answered or not
     let presses = 0
-    const pressWritten = () => presses++
+    const pressWritten = () => {
+      presses++
+      Gestures.reached(events, current + 1)
+    }
     // The key events the browser accepted
     const keys: Array<Adapter.InputEvent> = []
     // The event under way
@@ -1119,6 +1130,9 @@ export const dispatchInput = Effect.fnUntraced(
               const to = event.type === "down" || event.buttons === 0 && event.type === "move"
                 ? source ?? captured
                 : captured
+              if (event.type !== "move" && to.target !== page.target) {
+                Gestures.heldBy(events, buttonHolder(to.target))
+              }
               yield* leaveSessions(state, page, to.target, modifierBits(event.modifiers))
               yield* write(
                 [mouseCommand(event, to)],
@@ -1382,6 +1396,7 @@ export const dispatchInput = Effect.fnUntraced(
             // `isSystemKey` keeps it from typing or firing `keypress` where no element matches. Written with the key
             // down, so nothing comes between them
             const accessKey = event.type === "down" && text === undefined && isAccessKey(state, event)
+            Gestures.reached(events, current + 1)
             yield* write(
               accessKey
                 ? [

@@ -1336,9 +1336,29 @@ describe("CDP input into an iframe that goes away", () => {
         gone[goes]()
         yield* state.buffer.flush
         assert.deepStrictEqual(yield* recover, [])
-        assert.isFalse(state.heldButtons.has(page.id))
+        assert.strictEqual(state.heldButtons.get(page.id) ?? 0, 0)
       }).pipe(Effect.scoped))
   }
+
+  it.effect("sends no release to the document an iframe that keeps its session has loaded since", () =>
+    Effect.gen(function*() {
+      const { frame, page, recover, state } = yield* cutShort("child mousePressed", single)
+      const load = (loaderId: string) =>
+        Tree.commit(
+          state,
+          frame,
+          { loaderId, url: "https://child.test/", origin: "https://child.test" },
+          () => ({ _tag: "Adopted" }),
+          undefined,
+          "test"
+        )
+      // The document the press went to, as far as the model has one, and the one that replaces it
+      load("pressed")
+      load("next")
+      yield* state.buffer.flush
+      assert.deepStrictEqual(yield* recover, [])
+      assert.strictEqual(state.heldButtons.get(page.id) ?? 0, 0)
+    }).pipe(Effect.scoped))
 
   it.effect("owes no release for a press that was never sent", () =>
     Effect.gen(function*() {
@@ -1380,9 +1400,10 @@ describe("CDP input into an iframe that goes away", () => {
     Effect.gen(function*() {
       const { gone, page, recover, send, sent, state } = yield* cutShort("child mousePressed", single)
       gone.removed()
+      gone.detached()
       yield* state.buffer.flush
       yield* recover
-      assert.isFalse(state.heldButtons.has(page.id))
+      assert.strictEqual(state.heldButtons.get(page.id) ?? 0, 0)
       const before = sent.length
       yield* send(single)
       assert.deepStrictEqual(sent.slice(before), ["page mouseMoved", "page mousePressed", "page mouseReleased"])

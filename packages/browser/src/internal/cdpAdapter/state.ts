@@ -26,6 +26,7 @@ import type * as UserContext from "../../UserContext.ts"
 import type * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Declarations from "../declarations.ts"
+import type * as Gestures from "../input.ts"
 import type * as Matrix from "../matrix.ts"
 import * as Groups from "../objectGroups.ts"
 import type * as ProtocolClient from "../protocolClient.ts"
@@ -101,6 +102,8 @@ export type TargetKind = "page" | "iframe" | "worker" | "service_worker" | "shar
 
 export interface TargetEntry {
   event: DispatchContext
+  /** An out-of-process iframe's, once a button event has gone to it: what {@link loseButton} marks gone. */
+  holder?: Gestures.Holder | undefined
   /**
    * The receive sequence number of the last `Network.policyUpdated` on the target's session: the browser process
    * sends it as it takes in a document a frame of the target committed.
@@ -1855,3 +1858,16 @@ export const autoAttachLock = (target: TargetEntry) => target.autoAttachLock ??=
 /** Whether the browser has reported a page or frame target's renderer gone, and not yet back. */
 export const rendererGone = (target: TargetEntry): boolean =>
   target.gone !== undefined && Deferred.isDoneUnsafe(target.gone)
+
+/**
+ * The document or renderer an out-of-process iframe's target had is gone, and any button pressed in it with it: its
+ * release is owed no longer, and the page's next gesture doesn't find it held.
+ */
+export const loseButton = (state: State, target: TargetEntry) => {
+  if (target.holder === undefined) return
+  target.holder.gone = true
+  target.holder = undefined
+  if (target.page !== undefined && state.pressedOn.get(target.page.id)?.target === target) {
+    state.heldButtons.delete(target.page.id)
+  }
+}
