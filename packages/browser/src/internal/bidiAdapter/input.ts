@@ -17,16 +17,20 @@ import * as Keys from "../keys.ts"
 import * as Matrix from "../matrix.ts"
 import * as Operation from "../operation.ts"
 import * as WorldNames from "../worldNames.ts"
+import * as Evaluation from "./evaluation.ts"
 import * as Geometry from "./geometry.ts"
 import { buttons, keyValue } from "./mapping.ts"
 import {
+  closingOf,
   closingReason,
   type DocumentEntry,
   documentOf,
   navigableById,
   type NavigableEntry,
   navigableOf,
+  realmOf,
   reportingGone,
+  sendInRealm,
   type State
 } from "./state.ts"
 
@@ -759,4 +763,59 @@ const containedFrame = Effect.fnUntraced(function*(
     return yield* Effect.fail(Kit.gone({ _tag: "Document", id: node.document }, new L1Target.DocumentReplaced({})))
   }
   return Option.none<L1Target.NavigableId>()
+})
+
+// The focused element of the document, or of the shadow root given, through open shadow roots. It takes the getters
+// from the prototypes, since a page's named elements can shadow the properties.
+const openFocus = "(within) => {" +
+  "const get = (type, name) => Object.getOwnPropertyDescriptor(type.prototype, name).get;" +
+  "const shadow = get(Element, 'shadowRoot');" +
+  "const inShadow = get(ShadowRoot, 'activeElement');" +
+  "let active = within === undefined ? get(Document, 'activeElement').call(document) : inShadow.call(within);" +
+  "for (let root; active !== null && (root = shadow.call(active)) !== null && inShadow.call(root) !== null;)" +
+  " active = inShadow.call(root);" +
+  "return active }"
+
+/**
+ * The deepest focused element of a document. A page script can't see into a closed shadow root, but the browser
+ * serializes an element with its shadow root whether it is open or closed, and the script continues in that root. A
+ * root in which nothing is focused leaves the focus on its host.
+ */
+export const focusedElement = Effect.fnUntraced(function*(
+  state: State,
+  id: L1Target.DocumentId,
+  world: Adapter.World
+) {
+  const realm = yield* Evaluation.realm(state, id, world).pipe(Effect.flatMap((realm) => realmOf(state, realm)))
+  const { navigable } = yield* documentOf(state, id)
+  const walk = Effect.gen(function*() {
+    let root: Script.SharedId | undefined
+    let focused: { readonly localName: string; readonly binding: string } | undefined
+    while (true) {
+      const reply = yield* sendInRealm(
+        state,
+        realm,
+        Script.callFunction({
+          functionDeclaration: openFocus,
+          target: { realm: realm.bidi },
+          awaitPromise: false,
+          resultOwnership: "none",
+          arguments: root === undefined ? [] : [{ sharedId: root }],
+          serializationOptions: { maxDomDepth: 0 },
+          userActivation: false
+        })
+      ).pipe(Effect.mapError(Kit.realmFailure(realm, closingOf(state, realm))))
+      const node = reply.type === "success" && reply.result.type === "node" ? reply.result : undefined
+      if (node?.sharedId === undefined || node.value?.localName === undefined) return focused
+      focused = { localName: node.value.localName, binding: node.sharedId }
+      const shadow = node.value.shadowRoot?.sharedId
+      // An open root was walked by the script already
+      if (shadow === undefined || shadow === root) return focused
+      root = shadow
+    }
+  })
+  const focused = yield* walk.pipe(reportingGone(state, navigable.page, navigable === navigable.page, id))
+  return focused === undefined
+    ? Option.none()
+    : Option.some({ localName: focused.localName, node: { document: id, binding: focused.binding } })
 })

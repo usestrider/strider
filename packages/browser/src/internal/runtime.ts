@@ -3117,6 +3117,16 @@ export const insertText = (
     const follow = followDocuments(runtime, page, at)
     let again = follow()
     let current: Target.NavigableId = page.id
+    // Set once the focus, which the script couldn't see, was found to be in `document`
+    let here = false
+    const restart = Effect.fnUntraced(function*(gone: ReportedGone | undefined) {
+      yield* Effect.yieldNow
+      yield* again(gone)
+      again = follow()
+      document = (yield* openState(page, id)).document.id
+      current = page.id
+      here = false
+    })
     // Each round goes one frame deeper; a document that ends before its request is sent starts the walk again
     // from the top, until the operation's deadline
     while (true) {
@@ -3131,6 +3141,8 @@ export const insertText = (
           op: "insert",
           text,
           beforeInput,
+          ...(page.state.getUnsafe().frames.some((frame) => frame.parent === current) ? { frames: true } : {}),
+          ...(here ? { here } : {}),
           ...(fill === true ? { fill } : {})
         },
         id,
@@ -3138,16 +3150,26 @@ export const insertText = (
         (reported) => gone = reported
       )
       if (Option.isNone(answer)) {
-        yield* Effect.yieldNow
-        yield* again(gone)
-        again = follow()
-        document = (yield* openState(page, id)).document.id
-        current = page.id
+        yield* restart(gone)
         continue
       }
       const response = answer.value
       if (response._tag === "Inserted") {
         return response.inserted ? "inserted" : response.declined ? "declined" : "nothing"
+      }
+      if (response._tag === "FocusHidden") {
+        const led = yield* hiddenFocus(runtime, page, document, current, response.kept, id)
+        if (led._tag === "Nothing") return "nothing"
+        // Nothing has been inserted, so the walk starts again as for a document that ended before its request
+        if (led._tag === "Moved") yield* restart(led.gone)
+        else if (led._tag === "Here") here = true
+        else {
+          const next = yield* runtime.model.documentOf(led.frame)
+          if (Option.isNone(next)) return "nothing"
+          document = next.value
+          current = led.frame
+        }
+        continue
       }
       if (response._tag !== "InFrame") return "nothing"
       const found = yield* elementIn(
@@ -3177,6 +3199,55 @@ export const insertText = (
       current = frame.value
     }
   })
+
+/** Where the focus of a document is, for one whose script can't see it: see `hiddenFocus`. */
+type HiddenFocus =
+  | { readonly _tag: "Here" }
+  | { readonly _tag: "Frame"; readonly frame: Target.NavigableId }
+  | { readonly _tag: "Nothing" }
+  | { readonly _tag: "Moved"; readonly gone: ReportedGone }
+
+/**
+ * Where the focus is in `document`, the frame `current`'s, when the page script can't see past a shadow host: asked of
+ * the browser, which sees into closed shadow roots, or, where it can't say which element has the focus, of the child
+ * frames. Where none of those has it, an element the script sees that takes text, or the body (`kept`), is where it is.
+ */
+const hiddenFocus = (
+  runtime: Runtime,
+  page: Model.PageEntry,
+  document: Target.DocumentId,
+  current: Target.NavigableId,
+  kept: boolean,
+  id: Diagnostics.OperationId
+): Effect.Effect<HiddenFocus, SendFailure> => {
+  const here: HiddenFocus = { _tag: "Here" }
+  const nothing: HiddenFocus = { _tag: "Nothing" }
+  const into = (frame: Target.NavigableId): HiddenFocus => ({ _tag: "Frame", frame })
+  const asked = Effect.gen(function*() {
+    const focused = yield* runtime.model.adapter.focusedElement(document, utilityWorld)
+    if (Option.isNone(focused) || !framingElements.includes(focused.value.localName)) return here
+    const frame = yield* runtime.model.adapter.contentFrame(focused.value.node)
+    return Option.match(frame, { onNone: () => nothing, onSome: into })
+  })
+  const answered = asked.pipe(
+    Effect.catch((error): Effect.Effect<HiddenFocus, SendFailure> => {
+      if (Deadline.isTimeout(error)) return Effect.fail(fromAdapter(error, id, runtime.backend))
+      if (error.reason._tag === "Gone" && isMoved(error)) {
+        return Effect.succeed({ _tag: "Moved", gone: { document, target: error.reason.target } })
+      }
+      if (error.reason._tag !== "Unsupported") return Effect.fail(fromAdapter(error, id, runtime.backend))
+      return focusedChild(runtime, page, current, id).pipe(
+        Effect.map(into),
+        Effect.catch((failure) =>
+          kept && failure._tag === "Reason" && failure.reason._tag === "Unsupported"
+            ? Effect.succeed(here)
+            : Effect.fail(failure)
+        )
+      )
+    })
+  )
+  return Effect.raceFirst(answered, promptBlocked(page))
+}
 
 /**
  * The child frame of `parent` whose document has the focus, for a focused element whose frame the backend can't name.

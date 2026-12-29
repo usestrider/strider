@@ -283,6 +283,10 @@ export interface Keyboard {
    *
    * - Firefox's editing command fires no `beforeinput`, so on Firefox Strider dispatches it itself, and it is
    *   untrusted: its `isTrusted` is `false`.
+   * - Stock WebKit can't say either which element has the focus inside a closed shadow root. Where the focus may be in
+   *   a frame in one and no child frame says it has it, the call fails with `Reason.Unsupported`
+   *   (`frames.contentFrame`), unless the element holding the root takes text itself or is the body, which then gets
+   *   the text.
    * - On Chromium, `"\n"` alone is also inserted as `"\r\n"` where Strider can't tell what has the focus, as while a
    *   navigation is pending.
    * - Stock WebKit can't say which frame an `embed` holds when it shows another site's document, or which an `object`
