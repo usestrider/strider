@@ -153,6 +153,8 @@ export interface TargetEntry {
   configured?: boolean | undefined
   /** Whether `folderWatchScript` has been installed on this target's session. */
   folderWatchInstalled?: boolean | undefined
+  /** For an out-of-process frame: the origin of the document its session last committed. */
+  origin?: string | undefined
   /** Override kinds this target's session has switched on that Chromium keeps per renderer (`declare.ts`). */
   switchedOn?: Set<Adapter.Override["_tag"]> | undefined
   /** Override kinds added, updated, or released while this target's renderer was gone. */

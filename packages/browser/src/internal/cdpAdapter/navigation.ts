@@ -18,6 +18,7 @@ import * as L1Target from "../../Target.ts"
 import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Urls from "../urls.ts"
+import { frameMoved } from "./declare.ts"
 import { frameDocument, isSameDocument, navigationKind, type ReloadKind } from "./mapping.ts"
 import { emptyErrorStatus, endLeftDocument } from "./network.ts"
 import { reportReadiness } from "./responses.ts"
@@ -133,6 +134,13 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     .on(Page.frameNavigated, (params, { state, target, received }) => {
       if (target === undefined) return
       const f = params.frame
+      if (target.kind === "iframe" && target.frame?.frameId === f.id) {
+        const left = target.origin
+        target.origin = f.securityOrigin
+        if (left !== undefined && left !== f.securityOrigin) {
+          state.buffer.later(frameMoved(state, target, ["FocusEmulation"]))
+        }
+      }
       const snapshot = frameDocument(f)
       let frame = state.frames.get(f.id)
       if (frame === undefined) {

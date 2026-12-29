@@ -270,7 +270,7 @@ const userAgentFields = (userAgent: Adapter.Override | undefined) =>
  * the order sent where one renderer runs both targets, so a main frame's answer that isn't in by the frame's comes
  * from another renderer, and a main frame that's busy or shows a dialog holds nothing up.
  */
-const sharesMainRenderer = (target: TargetEntry): Effect.Effect<boolean, Protocol.ProtocolError> =>
+export const sharesMainRenderer = (target: TargetEntry): Effect.Effect<boolean, Protocol.ProtocolError> =>
   Effect.suspend(() => {
     const main = target.page?.target
     if (target.kind !== "iframe" || main === undefined || target.attachedBy?.kind === "page") {
@@ -325,7 +325,7 @@ export const resendToFrames = (
       ? Effect.void
       : Effect.forEach(
         [...state.targets.values()].filter((target) =>
-          target.kind === "iframe" && target.page === page && !target.ended && !rendererGone(target)
+          target !== ended && target.kind === "iframe" && target.page === page && !target.ended && !rendererGone(target)
         ),
         (target) =>
           withOverrides(
@@ -342,6 +342,38 @@ export const resendToFrames = (
         { concurrency: "unbounded", discard: true }
       )
   )
+}
+
+/**
+ * An out-of-process frame's session committed a document of another origin, which may run in another renderer, the
+ * session staying. Chromium switches off what the session had set in the renderer the frame left, so the page's other
+ * frames get it again, and it restores it in the one the frame entered. A frame that moved into the main-frame
+ * renderer switches it off there, before closing its session can, and the page's session sets it again. One that
+ * moved out of that renderer, never sent it, gets it now.
+ */
+export const frameMoved = (state: State, target: TargetEntry, kinds: ReadonlyArray<Adapter.Override["_tag"]>) => {
+  const page = target.page
+  if (page === undefined) return Effect.void
+  // What the session has switched on is read here, before it's changed below
+  const resend = resendToFrames(state, target, kinds)
+  const follow = withOverrides(
+    target,
+    Effect.suspend(() => {
+      const overrides = state.registry.overrides(placement(page))
+      if (target.ended || !kindsFor(state, page, overrides).includes("FocusEmulation")) return Effect.void
+      if (!target.switchedOn?.has("FocusEmulation")) {
+        return applyOverride(state, target, "FocusEmulation", overrides)
+      }
+      return Effect.flatMap(sharesMainRenderer(target), (shared) => {
+        if (!shared) return Effect.void
+        target.switchedOn?.delete("FocusEmulation")
+        return liveRenderer(target)(Emulation.setFocusEmulationEnabled({ enabled: false })).pipe(
+          Effect.andThen(withOverrides(page.target, applyOverride(state, page.target, "FocusEmulation", overrides)))
+        )
+      })
+    })
+  ).pipe(Effect.ignore)
+  return Effect.andThen(follow, resend)
 }
 
 const applyOverride = (

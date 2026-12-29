@@ -1096,6 +1096,8 @@ const snapshot = Effect.fnUntraced(function*(
         (target.kind === "page" && page?.ended)
       ) return state.buffer.flush
       installTree(state, target, result.frameTree, adopted, received)
+      // A frame held before its first document shows none that the session committed
+      if (!paused && target.kind === "iframe") target.origin = result.frameTree.frame.securityOrigin
       if (page !== undefined && target.kind === "page") {
         if (failure._tag === "Some") {
           state.buffer.emit({ _tag: "PageInitializationFailed", page: page.id, description: failure.value.message })
