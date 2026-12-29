@@ -5472,7 +5472,11 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
 
       // Focuses the field a frame element shows: a gesture, since stock WebKit gives a cross-site frame's script no
       // focus, or on Firefox, which delivers no click into a cross-site frame, its document's own `focus()`
-      const focusShown = Effect.fnUntraced(function*(page: Page.Page, documentName: string, locator: Locator.Locator) {
+      const focusShown = Effect.fnUntraced(function*<E, R>(
+        page: Page.Page,
+        documentName: string,
+        click: Effect.Effect<unknown, E, R>
+      ) {
         // The document says it has loaded, after which it can be posted to
         yield* whenShown(page, documentName, () => true)
         if (name === "Firefox") {
@@ -5482,12 +5486,134 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             documentName
           )
         } else {
-          yield* locator.click()
+          yield* click
         }
         yield* whenShown(page, documentName, (field) => field.focused)
       })
 
-      for (const tree of ["document", "open shadow root"] as const) {
+      // No locator reaches into a closed shadow root, so what is in one is clicked at its middle, found through the
+      // root the page keeps
+      const clickIn = (page: Page.Page, root: string, id: string) =>
+        page.evaluateInMainWorld(
+          ([root, id]) => {
+            const element = (window as unknown as Record<string, ShadowRoot>)[root!]!.getElementById(id!)!
+            element.scrollIntoView({ block: "nearest" })
+            const box = element.getBoundingClientRect()
+            return { x: box.x + box.width / 2, y: box.y + box.height / 2 }
+          },
+          [root, id] as const
+        ).pipe(Effect.flatMap((point) => page.mouse.click(point)))
+
+      it.effect(
+        "releases a detached shadow host after insertText follows focus into its frame",
+        (context) =>
+          Effect.scoped(Effect.gen(function*() {
+            if (name === "Chromium") context.skip("Native insertion does not ask the page script to follow focus")
+            const { origin } = yield* site
+            const page = yield* newPage
+            yield* page.goto(
+              fixtureUrl(
+                origin,
+                `<input><div id="host"></div><script>
+                  window.root = document.getElementById("host").attachShadow({ mode: "closed" })
+                  window.root.innerHTML = '<iframe srcdoc="<input>"></iframe>'
+                  window.root.querySelector("iframe").onload = function() {
+                    this.contentDocument.querySelector("input").focus()
+                  }
+                </script>`
+              ),
+              { waitUntil: "load" }
+            )
+            assert.strictEqual(yield* page.evaluateInMainWorld(() => document.activeElement?.id), "host")
+            yield* page.keyboard.insertText("x")
+            const value = yield* page.evaluateInMainWorld(() => {
+              document.querySelector("input")!.focus()
+              const host = document.getElementById("host")!
+              const state = window as unknown as { root?: ShadowRoot; weak?: WeakRef<Element> }
+              const value = state.root!.querySelector("iframe")!.contentDocument!.querySelector("input")!.value
+              state.root!.replaceChildren()
+              delete state.root
+              state.weak = new WeakRef(host)
+              host.remove()
+              return value
+            })
+            assert.strictEqual(value, "x")
+            yield* page.collectGarbage
+            assert.isTrue(
+              yield* page.evaluateInMainWorld(() =>
+                (window as unknown as { weak: WeakRef<Element> }).weak.deref() === undefined
+              )
+            )
+          })),
+        timeout
+      )
+
+      for (const direction of ["leaves", "enters"] as const) {
+        it.effect(
+          `does not edit the old selection when focus ${direction} a closed-root frame during insertText`,
+          () =>
+            Effect.scoped(Effect.gen(function*() {
+              const entering = direction === "enters"
+              const asksChildren = !(yield* fullySupports("frames.contentFrame"))
+              if (entering && !asksChildren) return
+              const { origin } = yield* site
+              const page = yield* newPage
+              const child = fixtureUrl(
+                origin,
+                `<div contenteditable id="editor" style="height:80px">old</div>
+              <script>
+                // Return the real answer, then move focus before the next round on stock WebKit.
+                const hasFocus = Document.prototype.hasFocus
+                Document.prototype.hasFocus = function() {
+                  const focused = hasFocus.call(this)
+                  if (${entering} && !focused) queueMicrotask(() => document.getElementById("editor").focus())
+                  if (!${entering} && focused) queueMicrotask(() => parent.document.querySelector("input").focus())
+                  return focused
+                }
+              </script>`
+              )
+              yield* page.goto(
+                fixtureUrl(
+                  origin,
+                  `<input><div contenteditable id="old">old</div><div id="host"></div><script>
+                  window.inner = document.getElementById("host").attachShadow({ mode: "closed" })
+                  window.inner.innerHTML = ${JSON.stringify(shown("iframe", "frame", child))}
+                </script>`
+                ),
+                { waitUntil: "load" }
+              )
+              const active = page.evaluateInMainWorld(() => document.activeElement?.localName)
+              if (entering) {
+                yield* page.locator("#old").click()
+                yield* page.evaluateInMainWorld(() => document.getElementById("old")!.blur())
+                assert.strictEqual(yield* active, "body")
+                yield* page.keyboard.insertText("x")
+                assert.strictEqual(yield* page.evaluateInMainWorld(() => document.activeElement?.id), "host")
+                assert.strictEqual(
+                  yield* page.evaluateInMainWorld(() => document.getElementById("old")!.textContent),
+                  "old"
+                )
+                return
+              }
+              yield* clickIn(page, "inner", "frame")
+              assert.strictEqual(yield* active, "div")
+              yield* page.keyboard.insertText("x")
+              const value = yield* page.evaluateInMainWorld(() => {
+                const root = (window as unknown as { inner: ShadowRoot }).inner
+                return root.querySelector("iframe")!.contentDocument!.getElementById("editor")!.textContent
+              })
+              if (!asksChildren) {
+                assert.include(value!, "x")
+              } else {
+                assert.strictEqual(yield* active, "input")
+                assert.strictEqual(value, "old")
+              }
+            })),
+          timeout
+        )
+      }
+
+      for (const tree of ["document", "open shadow root", "closed shadow root"] as const) {
         it.effect(
           `inserts text into a field in an object or embed document in the ${tree}, as in an iframe's`,
           () =>
@@ -5507,17 +5633,37 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               ).join("")
               const content = tree === "document"
                 ? html
-                : `<div id="host"></div><script>document.getElementById("host").attachShadow({ mode: "open" }).innerHTML = ${
+                : tree === "open shadow root"
+                ? `<div id="host"></div><script>document.getElementById("host").attachShadow({ mode: "open" }).innerHTML = ${
                   JSON.stringify(html)
                 }</script>`
+                // The editor was in use before a frame took the focus, and must see none of the text
+                : `<div id="editor" contenteditable>old</div><div id="host"></div><script>
+                  window.inner = document.getElementById("host").attachShadow({ mode: "closed" })
+                  window.inner.innerHTML = ${JSON.stringify(html)}
+                  window.edits = []
+                  for (const type of ["beforeinput", "input"]) {
+                    document.getElementById("editor").addEventListener(type, () => window.edits.push(type))
+                  }
+                </script>`
               yield* page.goto(fixtureUrl(origin, report + content), { waitUntil: "load" })
               const inserted: Record<string, string> = {}
               const replaced: Record<string, string> = {}
               for (const [, documentName] of cases) {
-                yield* focusShown(page, documentName, page.locator(`#${documentName}`))
+                const closed = tree === "closed shadow root"
+                if (closed) yield* page.locator("#editor").click()
+                yield* focusShown(
+                  page,
+                  documentName,
+                  Effect.gen(function*() {
+                    if (closed) yield* clickIn(page, "inner", documentName)
+                    else yield* page.locator(`#${documentName}`).click()
+                  })
+                )
                 assert.strictEqual(
                   yield* page.evaluateInMainWorld(() =>
-                    (document.getElementById("host")?.shadowRoot ?? document).activeElement?.id
+                    ((window as unknown as { inner?: ShadowRoot }).inner ??
+                      document.getElementById("host")?.shadowRoot ?? document).activeElement?.id
                   ),
                   documentName
                 )
@@ -5542,10 +5688,83 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                 replaced,
                 Object.fromEntries(cases.map(([, documentName]) => [documentName, replaced.iframe]))
               )
+              if (tree === "closed shadow root") {
+                assert.deepStrictEqual(
+                  yield* page.evaluateInMainWorld(() => [
+                    document.getElementById("editor")!.textContent,
+                    (window as unknown as { edits: Array<string> }).edits
+                  ]),
+                  ["old", []]
+                )
+              }
             })),
           timeout
         )
       }
+
+      it.effect(
+        "inserts text where the focus is through closed shadow roots, in a page behind another too",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { origin, crossSite } = yield* site
+            const page = yield* newPage
+            // A document whose `hasFocus` says false stands in for a focused frame that no child admits to
+            const mute = fixtureUrl(
+              origin,
+              `<script>Document.prototype.hasFocus = () => false</script>${shownField("input", "mute")}`
+            )
+            const deep = shown("iframe", "deep", fixtureUrl(crossSite, shownField("input", "deep")))
+            yield* page.goto(
+              fixtureUrl(
+                origin,
+                `${report}<div id="m"></div><script>
+                  window.outer = document.getElementById("m").attachShadow({ mode: "closed" })
+                  window.outer.innerHTML = ${JSON.stringify(shown("iframe", "mute", mute))}
+                  // The body hosts a root with a field of its own and a root inside it that holds a frame
+                  window.hostBody = () => {
+                    window.first = document.body.attachShadow({ mode: "closed" })
+                    window.first.innerHTML = '<input id="direct"><div id="nested"></div>'
+                    window.second = window.first.getElementById("nested").attachShadow({ mode: "closed" })
+                    window.second.innerHTML = ${JSON.stringify(deep)}
+                  }
+                </script>`
+              ),
+              { waitUntil: "load" }
+            )
+            yield* newPage
+
+            yield* focusShown(page, "mute", clickIn(page, "outer", "mute"))
+            const exit = yield* Effect.result(page.keyboard.insertText("x"))
+            if (yield* fullySupports("frames.contentFrame")) {
+              assert(Result.isSuccess(exit), Result.isFailure(exit) ? String(exit.failure) : "")
+              yield* whenShown(page, "mute", (field) => field.value === "x")
+            } else {
+              assert(Result.isFailure(exit))
+              assert.include(String(exit.failure), "may be in a frame inside a closed shadow root")
+              assert.strictEqual(yield* whenShown(page, "mute", () => true), "")
+            }
+
+            // With nothing focused, the body has the focus as far as a script sees, and no frame says otherwise
+            yield* page.mouse.click({ x: 300, y: 300 })
+            assert.strictEqual(yield* page.evaluateInMainWorld(() => document.activeElement?.localName), "body")
+            yield* page.keyboard.insertText("w")
+
+            yield* page.evaluateInMainWorld(() => (window as unknown as { hostBody: () => void }).hostBody())
+            yield* focusShown(page, "deep", clickIn(page, "second", "deep"))
+            yield* page.keyboard.insertText("y")
+            yield* whenShown(page, "deep", (field) => field.value === "y")
+
+            yield* clickIn(page, "first", "direct")
+            yield* page.keyboard.insertText("z")
+            assert.strictEqual(
+              yield* page.evaluateInMainWorld(() =>
+                ((window as unknown as { first: ShadowRoot }).first.getElementById("direct") as HTMLInputElement).value
+              ),
+              "z"
+            )
+          })),
+        timeout
+      )
 
       it.effect(
         "inserts text into a field in an object document inside an iframe",
@@ -5560,7 +5779,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             yield* page.goto(fixtureUrl(origin, `${report}<iframe id="outer" src="${child}"></iframe>`), {
               waitUntil: "load"
             })
-            yield* focusShown(page, "nested", page.frame(page.locator("#outer")).locator("#nested"))
+            yield* focusShown(page, "nested", page.frame(page.locator("#outer")).locator("#nested").click())
             assert.strictEqual(yield* page.evaluateInMainWorld(() => document.activeElement?.id), "outer")
             yield* page.keyboard.insertText("x")
             assert.strictEqual(yield* whenShown(page, "nested", (field) => field.value !== ""), "x")

@@ -587,6 +587,12 @@ export type Request =
     readonly op: "insert"
     readonly text: string
     readonly beforeInput: boolean
+    /** The document has child frames: answer `FocusHidden` where the focus may be in one the script can't see. */
+    readonly frames?: boolean
+    /** The focus was found to be in this document, so insert here without asking where it is. */
+    readonly here?: boolean
+    /** This document said it has the focus: answer `FocusLeft` where it no longer does. */
+    readonly claimed?: boolean
     /** For a fill: answer that nothing was inserted when the element is unchanged and can't take text. */
     readonly fill?: boolean
   }
@@ -920,6 +926,13 @@ export const Response = Schema.Union([
   Schema.TaggedStruct("Insertion", { nothing: Schema.Boolean }),
   /** The focused element shows a document: the `index`th element, from 0, that a `selector` query finds. */
   Schema.TaggedStruct("InFrame", { selector: Schema.String, index: Schema.Number }),
+  /**
+   * The focus may be in a frame inside a closed shadow root, so nothing was inserted. `kept` when the element that
+   * has the focus, as far as the script sees, takes text itself or is only the body.
+   */
+  Schema.TaggedStruct("FocusHidden", { kept: Schema.Boolean }),
+  /** The document no longer has the focus it said it had, so nothing was inserted. */
+  Schema.TaggedStruct("FocusLeft", {}),
   Schema.TaggedStruct("HasFocus", { focused: Schema.Boolean }),
   Schema.TaggedStruct("FillGuard", {
     blocked: Schema.NullOr(Schema.String),
@@ -8594,6 +8607,41 @@ export function engine(
     return { _tag: "Insertion", nothing }
   }
 
+  /** The elements a page can give a shadow root, besides custom elements. */
+  const SHADOW_HOSTS = [
+    "article",
+    "aside",
+    "blockquote",
+    "body",
+    "div",
+    "footer",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "header",
+    "main",
+    "nav",
+    "p",
+    "section",
+    "span"
+  ]
+
+  /**
+   * Whether the focus may be further in than `active`, where a script can't look. An element that holds the focus in
+   * its own closed shadow root matches `:focus`, but not one whose root holds a frame that has it.
+   */
+  const mayHideFocus = (active: Element): active is HTMLElement => {
+    if (!isHTMLElement(active) || dom.shadowRoot(active) !== null) return false
+    const name = dom.localName(active)
+    return (SHADOW_HOSTS.includes(name) || name.includes("-")) && !dom.matches(active, ":focus")
+  }
+
+  // The active element the last insertion answered `FocusHidden` for, held weakly, since no other insertion may follow
+  let hiddenAt: WeakRef<Element> | null = null
+
   /**
    * Inserts text where the focus is, with the document's editing command, which sends no key events: the
    * engine's own `execCommand`, taken from `Document.prototype` at install, so a page's replacement isn't called.
@@ -8601,8 +8649,17 @@ export function engine(
    * other browsers do, and a page that cancels it gets nothing inserted, though the text reached it. An armed fill
    * guard checks the target here, before anything is dispatched.
    */
-  const insert = (text: string, beforeInput: boolean, fill: boolean): Response => {
+  const insert = (
+    text: string,
+    beforeInput: boolean,
+    fill: boolean,
+    { claimed, frames, here }: { readonly claimed: boolean; readonly frames: boolean; readonly here: boolean }
+  ): Response => {
     const active = deepActive()
+    // `here` holds only for the element the focus was asked about. One gap stays: where the focus moves into a frame
+    // without changing the active element, as under a body that hosts the closed root itself, a script can't see it
+    const askFocus = frames && !(here && active !== null && active === hiddenAt?.deref())
+    hiddenAt = null
     const guard = fillGuard
     // An armed guard, in an ancestor document too, decides before anything goes further or is dispatched
     const blocked = (): boolean => {
@@ -8611,10 +8668,17 @@ export function engine(
       return guard.blocked !== null
     }
     if (blocked()) return { _tag: "Inserted", inserted: false, declined: true }
+    // Checked before anything is dispatched, so going back for the focus can't insert twice
+    if (claimed && !dom.hasFocus(document)) return { _tag: "FocusLeft" }
     // An `object` or `embed` can show a document too, which takes the text as an iframe's does
     const selector = "iframe, frame, object, embed"
     if (isHTML(active, "iframe") || isHTML(active, "frame") || isHTML(active, "object") || isHTML(active, "embed")) {
       return { _tag: "InFrame", selector, index: resolve([{ _tag: "Css", selector }], undefined).indexOf(active) }
+    }
+    // An armed guard has already found where the focus is
+    if (askFocus && guard === null && active !== null && mayHideFocus(active)) {
+      hiddenAt = new WeakRef(active)
+      return { _tag: "FocusHidden", kept: dom.isContentEditable(active) || active === dom.body(document) }
     }
     if (beforeInput && active !== null) {
       const event = new InputEvent("beforeinput", {
@@ -11576,7 +11640,14 @@ export function engine(
         case "fillWatch":
           return JSON.stringify(await watchFill() satisfies Response)
         case "insert":
-          return JSON.stringify(insert(request.text, request.beforeInput, request.fill === true) satisfies Response)
+          return JSON.stringify(
+            insert(
+              request.text,
+              request.beforeInput,
+              request.fill === true,
+              { claimed: request.claimed === true, frames: request.frames === true, here: request.here === true }
+            ) satisfies Response
+          )
         case "insertionRead":
           return JSON.stringify(insertionRead(request.watch) satisfies Response)
         case "hasFocus":
