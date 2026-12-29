@@ -25,8 +25,10 @@ import * as Stream from "effect/Stream"
 import { site, tlsSite } from "../adapter/harness.ts"
 import {
   cachesFetches,
+  endsBlockedDataNavigation,
   fetchesSiteIcon,
   keepsDocumentOnUnloadableNavigation,
+  opensDataPageInTab,
   reloadAsksFramesForFresh
 } from "./capabilities.ts"
 import * as SharedContext from "./sharedContext.ts"
@@ -266,6 +268,49 @@ export const slice = (
           }))
         }), timeout)
 
+      it.effect("acts on the page after a link to a data: URL the browser won't open in the tab", () =>
+        Effect.gen(function*() {
+          const url = yield* fixture(`<a href="data:text/html,x">data</a>${counter("")}`)
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            const shown = yield* page.evaluateInMainWorld(() =>
+              location.href
+            )
+            yield* page.getByRole("link", { name: "data" }).click()
+            const answered = page.evaluateInMainWorld(() =>
+              location.href
+            ).pipe(Deadline.within("1 second"))
+            if (!endsBlockedDataNavigation[name as keyof typeof endsBlockedDataNavigation]) {
+              const failed = yield* Effect.flip(answered)
+              assert(Deadline.isTimeout(failed), String(failed))
+              return
+            }
+            assert.strictEqual(yield* answered, shown)
+            yield* page.locator("#b").click().pipe(Deadline.within("2 seconds"))
+            yield* page.getByText("clicked 1").pipe(Expect.toBeVisible)
+          }))
+        }), timeout)
+
+      it.effect("commits a data: URL the page opens in an iframe, or in the tab where the browser allows it", () =>
+        Effect.gen(function*() {
+          const data = "data:application/json,1"
+          const url = yield* fixture(`<iframe name="frame"></iframe><a href="${data}">data</a>`)
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.evaluateInMainWorld(() => {
+              document.querySelector("iframe")!.src = "data:text/html,<p>framed</p>"
+            })
+            yield* page.frame(page.locator("iframe")).getByText("framed").pipe(Expect.toBeVisible)
+            if (!opensDataPageInTab[name as keyof typeof opensDataPageInTab]) {
+              return
+            }
+            yield* page.getByRole("link", { name: "data" }).click()
+            yield* page.pipe(Expect.toHaveURL(data))
+          }))
+        }), timeout)
+
       it.effect("commits about:blank as the command's navigation", () =>
         Effect.gen(function*() {
           const url = yield* fixture("<p>site</p>")
@@ -464,7 +509,8 @@ export const slice = (
               )
             ).pipe(
               Effect.repeat({
-                until: (state) => state === "complete",
+                until: (state) =>
+                  state === "complete",
                 schedule: Schedule.spaced("10 millis")
               })
             )
@@ -481,7 +527,9 @@ export const slice = (
           const url = `${served.origin}/fixture?html=${encodeURIComponent("<p>interrupted reload</p>")}`
           const doc = new URL(url).pathname + new URL(url).search
           const sent = () =>
-            served.served.filter((request) => request.path === doc)
+            served.served.filter((request) =>
+              request.path === doc
+            )
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* SharedContext.newPage
             yield* page.goto(url, { waitUntil: "load" })
@@ -489,7 +537,9 @@ export const slice = (
             yield* Effect.scoped(Effect.gen(function*() {
               const release = yield* served.hold(doc)
               const reload = yield* Effect.forkChild(page.reload({ bypassCache: true, waitUntil: "load" }))
-              yield* Effect.suspend(() => sent().length < 2 ? Effect.fail("not yet") : Effect.void).pipe(
+              yield* Effect.suspend(() =>
+                sent().length < 2 ? Effect.fail("not yet") : Effect.void
+              ).pipe(
                 Effect.retry(Schedule.spaced("10 millis"))
               )
               yield* Fiber.interrupt(reload)
@@ -536,12 +586,13 @@ export const slice = (
             const page = yield* SharedContext.newPage
             // Catch-all routes at both phases: a local load they held, or were wrongly told to, must still load
             const routed: Array<string> = []
-            yield* page.route("**/*", ({ request }) =>
-              Effect.sync(() => routed.push(request.url)).pipe(Effect.andThen(Route.fallthrough)))
             yield* page.route(
               "**/*",
-              ({ request }) =>
-                Effect.sync(() => routed.push(request.url)).pipe(Effect.andThen(Route.fallthrough)),
+              ({ request }) => Effect.sync(() => routed.push(request.url)).pipe(Effect.andThen(Route.fallthrough))
+            )
+            yield* page.route(
+              "**/*",
+              ({ request }) => Effect.sync(() => routed.push(request.url)).pipe(Effect.andThen(Route.fallthrough)),
               { phase: "response" }
             )
             const requests = yield* NetworkRequest.stream(page)
@@ -607,15 +658,14 @@ export const slice = (
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* SharedContext.newPage
             const routed: Array<string> = []
-            yield* page.route("**/favicon.ico", ({ request }) =>
-              Effect.sync(() =>
-                routed.push(request.url)
-              ).pipe(Effect.andThen(Route.fallthrough)))
+            yield* page.route(
+              "**/favicon.ico",
+              ({ request }) =>
+                Effect.sync(() => routed.push(request.url)).pipe(Effect.andThen(Route.fallthrough))
+            )
             const requests = yield* NetworkRequest.stream(page)
             const collected = yield* requests.pipe(
-              Stream.map((request) =>
-                request.url
-              ),
+              Stream.map((request) => request.url),
               Stream.takeUntil((url) => url === sentinel),
               Stream.runCollect,
               Effect.forkChild

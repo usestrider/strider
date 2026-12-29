@@ -203,6 +203,23 @@ export const keepsDocumentOnUnloadableNavigation: Readonly<Record<"Chromium" | "
 }
 
 /**
+ * Whether the page stays usable after a link to a `data:` URL the browser won't open in the tab: on stock WebKit the
+ * next evaluation times out.
+ */
+export const endsBlockedDataNavigation: Readonly<Record<"Chromium" | "Firefox" | "WebKit", boolean>> = {
+  Chromium: true,
+  Firefox: true,
+  WebKit: false
+}
+
+/** Whether a page can send its own tab to a JSON `data:` URL: of these browsers, only Firefox opens it. */
+export const opensDataPageInTab: Readonly<Record<"Chromium" | "Firefox" | "WebKit", boolean>> = {
+  Chromium: false,
+  Firefox: true,
+  WebKit: false
+}
+
+/**
  * Whether a recording keeps the body of a document whose load the next navigation cut off: Chromium and Firefox end
  * its request as aborted with no body, and a recording on WebKit holds that navigation until the load finishes.
  */
