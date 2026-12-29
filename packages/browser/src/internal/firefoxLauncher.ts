@@ -189,6 +189,8 @@ interface Statement {
   readonly value: Prefs[string]
   /** As written, with the final semicolon if it has none. */
   readonly text: string
+  /** Whether it was written with its semicolon. */
+  readonly ended: boolean
   readonly start: number
   readonly end: number
 }
@@ -277,6 +279,7 @@ const statementAt = (text: string, start: number, at: number): Statement | undef
     name: unquoted(text.slice(nameStart, nameEnd)),
     value,
     text: `${text.slice(start, end)}${ended ? "" : ";"}`,
+    ended,
     start,
     end
   }
@@ -497,6 +500,8 @@ interface Kept {
   readonly defaults: Prefs
   readonly userJs: string
   readonly overrides: Overrides
+  /** What `blocksDataNavigation` says of the profile and this launch. */
+  readonly blocksDataNavigation: boolean
 }
 
 /**
@@ -537,6 +542,27 @@ const profileUnavailable = (path: string, action: string, step: string) => (erro
   )
 
 /**
+ * Whether Firefox will block a page from sending its own tab to most `data:` URLs, as it does by default: what the
+ * preferences the launch writes say, else the last line of the profile's own `user.js` that sets it, else of its
+ * `prefs.js`. It is only read, never written. A file's statement that lacks its semicolon doesn't count, nor does the
+ * next one: Firefox drops the first and skips to the next semicolon.
+ */
+export const blocksDataNavigation = (prefs: Prefs, userJs: string, prefsJs: string): boolean => {
+  const name = "security.data_uri.block_toplevel_data_uri_navigations"
+  const inFile = (text: string) => {
+    let value: Prefs[string] | undefined
+    let skipping = false
+    for (const statement of statements(text)) {
+      if (!statement.ended) skipping = true
+      else if (skipping) skipping = false
+      else if (statement.name === name) value = statement.value
+    }
+    return value
+  }
+  return (prefs[name] ?? inFile(userJs) ?? inFile(prefsJs)) !== false
+}
+
+/**
  * Reads a profile directory the caller keeps, after taking back from its `prefs.js` what an earlier launch left
  * there, as one whose program was killed does. This launch's blocks replace the earlier ones in `user.js`.
  */
@@ -566,7 +592,8 @@ const readKept = Effect.fnUntraced(function*(profile: string, prefs: Prefs, defa
     left: earlier === undefined ? undefined : existing,
     defaults: launchDefaults,
     overrides,
-    userJs: profileUserJs(text, prefs, launchDefaults, overrides.before)
+    userJs: profileUserJs(text, prefs, launchDefaults, overrides.before),
+    blocksDataNavigation: blocksDataNavigation(prefs, text, before)
   } satisfies Kept
 })
 
@@ -604,6 +631,8 @@ export const launch = Effect.fnUntraced(function*(options: Options) {
   yield* Effect.annotateCurrentSpan("browser.launch.args", args)
   let ready = false
   const userJsPath = `${profile}/user.js`
+  // A temporary profile has no preferences of its own
+  let blocksData = blocksDataNavigation(prefs, "", "")
   if (options.userDataDir === undefined) {
     const launchDefaults: Prefs = { ...untaggedPdfPrefs, ...startupPagePrefs }
     yield* Effect.annotateCurrentSpan("browser.launch.prefs", JSON.stringify({ ...launchDefaults, ...prefs }))
@@ -612,6 +641,7 @@ export const launch = Effect.fnUntraced(function*(options: Options) {
     )
   } else {
     const kept = yield* readKept(profile, prefs, untaggedPdfPrefs)
+    blocksData = kept.blocksDataNavigation
     yield* Effect.annotateCurrentSpan("browser.launch.prefs", JSON.stringify({ ...kept.defaults, ...prefs }))
     // Before the browser starts, so it runs after the process release, once Firefox has exited and saved its profile.
     // Closing never fails for it, not even by a defect: what it couldn't take back is left to the next launch
@@ -666,5 +696,5 @@ export const launch = Effect.fnUntraced(function*(options: Options) {
   yield* Launch.waiting("Firefox to start its WebDriver BiDi session")
   // A profile whose cache is to be saved is closed as one that's kept: Firefox writes it as it quits
   const temporaryProfile = options.userDataDir === undefined && filling === undefined
-  return { launched, transport, temporaryProfile }
+  return { launched, transport, temporaryProfile, blocksDataNavigation: blocksData }
 }, (effect, options) => Launch.span("Firefox.launch", options)(effect))

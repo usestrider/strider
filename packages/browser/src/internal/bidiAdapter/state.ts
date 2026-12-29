@@ -330,6 +330,8 @@ export interface NavigationEntry extends Kit.NavigationNode {
   /** A move through history, which may restore a document from the back/forward cache. */
   readonly traversal: boolean
   documentHop: NetworkRequest.HopId | undefined
+  /** A navigate, reload, or traversal command of Strider's started it. */
+  readonly fromCommand: boolean
   /** Where it has gone, normalized: its URL and each hop of its document request, redirects included. */
   readonly destinations: Set<string>
   status: number | undefined
@@ -348,13 +350,16 @@ export interface NavigationEntry extends Kit.NavigationNode {
   /** Its identity committed the error page of an earlier navigation, whose document it is. */
   committedOthersErrorPage?: boolean | undefined
   /**
-   * Firefox failed it without a cause, as it does just before naming the navigation that interrupted it, or dropped
-   * its document request, so it stays open: until the page answers with none started, or, once one has (`by`), until it is seen which of the
-   * two goes on.
+   * Firefox failed it without a cause, as it does just before naming the navigation that interrupted it, dropped
+   * its document request, or completed the response of a `data:` document it may block, so it stays open: until the
+   * page answers with none started, or, once one has (`by`), until it is seen which of the two goes on.
    */
   interrupted?: {
     by: NavigationEntry | undefined
-    /** What it fails with if nothing replaces it, when a dropped request or its command gave an error. */
+    /**
+     * What it fails with if nothing replaces it, when a dropped request or its command gave an error, or a completed
+     * `data:` response is of a type Firefox blocks.
+     */
     error?: string | undefined
     /** `by` restarted, so this one goes when that one ends. */
     lost?: boolean | undefined
@@ -685,6 +690,11 @@ export interface State extends Kit.Ending {
   adopting: boolean
   /** Who waits for new pages, which their setup waits for. */
   readonly setupWait: SetupWait.SetupWait
+  /**
+   * Whether Firefox blocks a page from sending its own tab to most `data:` URLs, as it does by default: a launch
+   * reads its preferences, and a running Firefox is taken to.
+   */
+  blocksDataNavigation: boolean
   /** Firefox's privileged channel, found at connect when the launch named `allowSystemAccess`. */
   systemAccess: SystemAccess.Status
   /** Firefox's privileged channel for canceling downloads, checked apart from the scripts switch's. */
@@ -720,6 +730,7 @@ export const make = (options: {
   readonly control: ProtocolClient.FoldControl
   readonly root: () => ProtocolClient.Session
   readonly fileSystem?: FileSystem.FileSystem | undefined
+  readonly blocksDataNavigation?: boolean | undefined
 }): State => {
   const requests = new Map<string, RequestEntry>()
   const hops = new Map<NetworkRequest.HopId, RequestEntry>()
@@ -793,6 +804,7 @@ export const make = (options: {
     unconfirmedPreloads: [],
     adopting: true,
     setupWait: SetupWait.make(),
+    blocksDataNavigation: options.blocksDataNavigation ?? true,
     systemAccess: SystemAccess.notAllowed,
     downloadAccess: SystemAccess.notAllowed,
     cache: { bypass: false, pages: new Map(), reloads: new Map(), ended: 0, restored: 0, lock: Semaphore.makeUnsafe(1) }

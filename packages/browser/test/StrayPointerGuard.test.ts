@@ -39,7 +39,7 @@ const makeHarness = Effect.fnUntraced(function*(options: {
   ) => Effect.Effect<Adapter.RemoteResult, Adapter.AdapterError> | undefined
   readonly onInput?: (
     events: ReadonlyArray<Adapter.InputEvent>
-  ) => Effect.Effect<void, Adapter.AdapterError>
+  ) => Effect.Effect<void | Adapter.FrameEnded, Adapter.AdapterError>
   readonly contentFrame?: Adapter.AdapterConnection["contentFrame"]
   readonly releaseNodes?: Adapter.AdapterConnection["releaseNodes"]
   readonly guardVerdicts?: string
@@ -670,6 +670,64 @@ describe.each([false, true])("multi-document pointer guard, answersInTurn: %s", 
       assert.strictEqual(h.inputDispatches, 1)
       assert.deepStrictEqual(h.strayArms.map((entry) => entry.witness), [true])
     }))
+
+  // What a gesture whose target's frame detached under it does, by what is known of it: the presses written to that
+  // frame, its guard's answer, and what another document's guard or witness saw
+  const silent = { blocked: null, decided: false }
+  const stopped = "+button#decoy (in another document)"
+  for (
+    const [title, presses, target, stray, outcome] of [
+      ["counts as sent where the target's guard accepted it", 1, { blocked: null, decided: true }, undefined, "sent"],
+      ["counts as sent where a witness saw it land", 1, silent, true, "sent"],
+      ["is sent again where the target's guard stopped it", 1, { blocked: "div", decided: true }, undefined, "again"],
+      ["is sent again where no press was written", 0, silent, undefined, "again"],
+      ["is sent again where its one press was stopped in another document", 1, silent, stopped, "again"],
+      ["fails where its press was written and nothing says where it went", 1, silent, undefined, "unknown"],
+      ["fails where one of two presses was stopped and nothing says of the other", 2, silent, stopped, "unknown"]
+    ] as const
+  ) {
+    it.effect(`a gesture whose frame detached ${title}`, () =>
+      Effect.gen(function*() {
+        const frame = Target.NavigableId.make("gone-frame")
+        const doc = Target.DocumentId.make("gone-document")
+        const siblingFrame = Target.NavigableId.make("sibling-frame")
+        const siblingDoc = Target.DocumentId.make("sibling-document")
+        let gestures = 0
+        const h = yield* makeHarness({
+          contentFrame: () => Effect.succeedSome(frame),
+          // The frame detaches under the first gesture alone
+          onInput: () => Effect.sync(() => ++gestures === 1 ? { presses } : undefined),
+          onEngine: (document, request) =>
+            document === doc && request.op === "disarm" && gestures === 1
+              ? { _tag: "Guarded", ...target }
+              : undefined,
+          onEvaluate: (document, _realm, call) =>
+            document === siblingDoc && call.functionDeclaration === Runtime.strayPointerGuardDisarm &&
+              gestures === 1 && stray !== undefined
+              ? Effect.succeed({
+                _tag: "Value" as const,
+                // A witness answers `true`; a guard that stopped a press, what it landed on
+                value: stray === true
+                  ? { type: "boolean" as const, value: stray }
+                  : { type: "string" as const, value: stray }
+              })
+              : undefined
+        })
+        yield* Effect.scoped(Effect.gen(function*() {
+          const page = yield* Browser.newPage()
+          yield* h.commitFrame(page.id, frame, doc, "https://example.com/child")
+          yield* h.commitFrame(page.id, siblingFrame, siblingDoc, "https://example.com/sibling")
+          const exit = yield* page.frame(page.locator("#target")).locator("#go").dblclick().pipe(Effect.exit)
+          assert.strictEqual(h.inputDispatches, outcome === "again" ? 2 : 1)
+          if (outcome !== "unknown") return assert.isTrue(Exit.isSuccess(exit))
+          const error = yield* Effect.flip(Effect.suspend(() => exit))
+          assert.instanceOf(error, Locator.LocatorError)
+          assert.strictEqual(error.reason._tag, "BackendFailure")
+          assert.include(error.message, "whether the press landed is unknown")
+          assert.strictEqual(error.diagnostics.dispatch._tag, "MayHaveBeenSent")
+        })).pipe(Effect.provide(h.layer), Effect.provideService(BrowserClock.CurrentClock, h.clock))
+      }))
+  }
 
   it.effect("never retries dblclick once the target guard already decided (accepted click 1)", () =>
     Effect.gen(function*() {
