@@ -2777,7 +2777,9 @@ host, which doesn't match `:focus`, and the editing command would run in the out
 selected. So before inserting there, in a document with child frames, Firefox is asked for the focused element, which
 it gives through closed roots, and stock WebKit's child frames for which has the focus. Where none does on WebKit and
 the element the script sees neither takes text nor is the body, the call fails with `Unsupported` (`frames.contentFrame`).
-Rejected: asking the frames on Firefox too, since a page behind another says it has the focus in none; and inserting
+The focus can move between being asked and the insertion, so the page script checks in the same step as the edit, and
+the walk starts again where a child frame no longer has the focus it said it had, or the active element changed. A move
+that leaves the active element as it was goes unseen. Rejected: asking the frames on Firefox too, since a page behind another says it has the focus in none; and inserting
 in the outer document anyway, which succeeds having written nothing, or into another field.
 
 CDP's `Input.insertText` takes text that is exactly `"\n"` as pressing Enter, which submits an input's form and leaves
