@@ -8,12 +8,29 @@ const range = (first: number, last: number): Array<string> =>
   Array.from({ length: last - first + 1 }, (_, index) => String.fromCodePoint(first + index))
 
 /** Every code point of the two Greek blocks, and the ohm sign, which is mapped as an omega. */
-const greek = [...range(0x370, 0x3ff), ...range(0x1f00, 0x1fff), "Ω"]
+const greek = [...range(0x370, 0x3ff), ...range(0x1f00, 0x1fff), "\u2126"]
 
 /** The marks a letter's accents, breathings, length, dialytika, and iota subscript are written with, and others. */
 const marks = [
-  ...["̀", "́", "̂", "̃", "̄", "̆", "̇", "̈", "̑", "̓"],
-  ...["̔", "̣", "̀", "́", "͂", "̓", "̈́", "ͅ", "ͺ"]
+  "\u0300",
+  "\u0301",
+  "\u0302",
+  "\u0303",
+  "\u0304",
+  "\u0306",
+  "\u0307",
+  "\u0308",
+  "\u0311",
+  "\u0313",
+  "\u0314",
+  "\u0323",
+  "\u0340",
+  "\u0341",
+  "\u0342",
+  "\u0343",
+  "\u0344",
+  "\u0345",
+  "\u037a"
 ]
 
 const mismatches = (texts: Iterable<string>) => {
@@ -51,13 +68,13 @@ describe("uppercasing Greek", () => {
         for (const letter of greek) {
           for (const mark of ["", ...marks]) {
             for (const next of ["α", "ι", "υ", "ί", "ϊ", "ἰ", "Ι"]) yield letter + mark + next
-            for (const before of ["α", "ά", "ά", "ι", "ΐ", "ί̈", "β́", "ᾴ"]) {
+            for (const before of ["α", "ά", "α\u0301", "ι", "ΐ", "ί\u0308", "β\u0301", "ᾴ"]) {
               yield before + letter + mark
               yield before + letter + mark + "ι"
             }
           }
         }
-        for (const separator of [" ", ".", "'", "-", "­", "‍", "̣", "1", "a"]) {
+        for (const separator of [" ", ".", "'", "-", "\u00ad", "\u200d", "\u0323", "1", "a"]) {
           yield `ά${separator}ι`
         }
       }()),
@@ -67,12 +84,62 @@ describe("uppercasing Greek", () => {
 
   it("keeps the accent of an eta that is a word of its own", () => {
     const etas = [
-      ...["η", "ή", "Ή", "ἠ", "ἤ", "ὴ", "ῆ", "ή", "ὴ", "ῆ", "ή", "ἤ"],
-      ...["ή̈", "ή̈", "ῄ", "ῄ", "ή̄", "ή̣", "ή̇"]
+      "η",
+      "ή",
+      "Ή",
+      "ἠ",
+      "ἤ",
+      "ὴ",
+      "ῆ",
+      "η\u0301",
+      "η\u0300",
+      "η\u0342",
+      "η\u0341",
+      "ἠ\u0301",
+      "ή\u0308",
+      "η\u0301\u0308",
+      "ή\u0345",
+      "ῄ",
+      "ή\u0304",
+      "ή\u0323",
+      "ή\u0307"
     ]
     const edges = [
-      ...["", " ", ".", ",", "(", ")", "-", "_", "1", "α", "Α", "a", "é", "ß", "ǅ", "ʰ", "'", "ʼ", "·", ":"],
-      ...["­", "‍", "́", "ͅ", "α'", "'α", "α.", ".α", "1'", "'1", "ή ", " ή", "𝐀", "😀"]
+      "",
+      " ",
+      ".",
+      ",",
+      "(",
+      ")",
+      "-",
+      "_",
+      "1",
+      "α",
+      "Α",
+      "a",
+      "é",
+      "ß",
+      "ǅ",
+      "ʰ",
+      "'",
+      "ʼ",
+      "·",
+      ":",
+      "\u00ad",
+      "\u200d",
+      "\u0301",
+      "\u0345",
+      "\u037a",
+      "α'",
+      "'α",
+      "α.",
+      ".α",
+      "1'",
+      "'1",
+      "ή ",
+      " ή",
+      "𝐀",
+      "😀"
     ]
     assert.deepStrictEqual(
       mismatches(function*() {
