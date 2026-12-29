@@ -814,7 +814,7 @@ describe("CDP input into an iframe that goes away", () => {
           )
           if (child.ended) return detached
           const leave = name === "child mouseMoved" && (command.params as { readonly x: number }).x === -1
-          // The session detaches once the command has its reply
+          // The session detaches, or the renderer crashes, once the command has its reply
           if (name === `child ${endsAt.replace(/^after /, "")}` && endsAt.startsWith("after ")) {
             detach()
             return Effect.succeed({})
@@ -856,6 +856,8 @@ describe("CDP input into an iframe that goes away", () => {
     }
     detach = () => {
       ends()
+      // A crash leaves the session open
+      if (goes === "crashes") return
       child.ended = true
       state.targets.delete(childSession)
     }
@@ -1243,8 +1245,8 @@ describe("CDP input into an iframe that goes away", () => {
 
   // A drag from a cross-site iframe, to an element of the page or of a second cross-site iframe
   for (const to of ["the page", "a second cross-site iframe"] as const) {
-    const drag = Effect.fnUntraced(function*(endsAt: string) {
-      const harness = yield* setup(endsAt, "removed")
+    const drag = Effect.fnUntraced(function*(endsAt: string, goes: FrameState = "removed") {
+      const harness = yield* setup(endsAt, goes)
       const { state, page, frame } = harness
       const parent = state.frames.get("T1")!.owner
       let destination = state.frames.get("T1")!
@@ -1291,16 +1293,18 @@ describe("CDP input into an iframe that goes away", () => {
         clickCount: type === "move" ? 0 : 1,
         modifiers
       })
-      const dispatch = CdpInput.dispatchInput(
-        state,
-        page.id,
-        [at("move", 10, 0), at("down", 10, 1), at("move", 200, 1), at("up", 200, 0)],
-        { frame: frame.id, matrix, path: [{ frame: frame.id, matrix }] },
-        [frame.id, destination.id],
-        true
-      )
+      const send = (events: ReadonlyArray<Adapter.InputEvent>) =>
+        CdpInput.dispatchInput(
+          state,
+          page.id,
+          events,
+          { frame: frame.id, matrix, path: [{ frame: frame.id, matrix }] },
+          [frame.id, destination.id],
+          true
+        )
+      const dispatch = send([at("move", 10, 0), at("down", 10, 1), at("move", 200, 1), at("up", 200, 0)])
       const pointer = () => harness.sent.filter((each) => !each.endsWith("Input.setInterceptDrags"))
-      return { ...harness, dispatch, pointer }
+      return { ...harness, dispatch, send, pointer }
     })
 
     describe(`a drag from a cross-site iframe to ${to}`, () => {
@@ -1344,6 +1348,23 @@ describe("CDP input into an iframe that goes away", () => {
           assert.deepStrictEqual(yield* dispatch, { presses: 1 })
           // The held move fails on the ended session, unwritten
           assert.deepStrictEqual(pointer(), ["child mouseMoved", "child mousePressed", "child mouseMoved"])
+          assertCleared(state, page)
+        }).pipe(Effect.scoped))
+
+      it.effect("fails with nothing more sent where the iframe crashes after the press, owing only the keys", () =>
+        Effect.gen(function*() {
+          const { send, pointer, state, page } = yield* drag("after mousePressed", "crashes")
+          const input = Input.make()
+          input.keys.push({ key: "Control", code: "ControlLeft", text: undefined })
+          const events = Input.drag(input, { x: 10, y: 10 }, { x: 200, y: 10 }, 1, ["Shift"])
+          const error = yield* Effect.flip(send(events))
+          assert.strictEqual(error.reason._tag, "Protocol")
+          if (error.reason._tag === "Protocol") {
+            const reason = error.reason.error.reason
+            assert.strictEqual(reason._tag === "SessionEnded" && reason.why, "crashed")
+          }
+          assert.deepStrictEqual(pointer(), ["page keyUp", "page rawKeyDown", "child mouseMoved", "child mousePressed"])
+          assert.deepStrictEqual(owedAfter(input, events), [releaseShift, pressControl])
           assertCleared(state, page)
         }).pipe(Effect.scoped))
     })
