@@ -264,6 +264,86 @@ const userAgentFields = (userAgent: Adapter.Override | undefined) =>
     ...(Option.isSome(userAgent.clientHints) ? { userAgentMetadata: userAgent.clientHints.value } : {})
   }
 
+/**
+ * Whether an out-of-process frame runs in its page's main-frame renderer, as a frame of the page's own site inside a
+ * cross-site frame does. Only a frame that another frame's session attached can. Chromium answers both queries in
+ * the order sent where one renderer runs both targets, so a main frame's answer that isn't in by the frame's comes
+ * from another renderer, and a main frame that's busy or shows a dialog holds nothing up.
+ */
+const sharesMainRenderer = (target: TargetEntry): Effect.Effect<boolean, Protocol.ProtocolError> =>
+  Effect.suspend(() => {
+    const main = target.page?.target
+    if (target.kind !== "iframe" || main === undefined || target.attachedBy?.kind === "page") {
+      return Effect.succeed(false)
+    }
+    return Effect.gen(function*() {
+      const scope = yield* Effect.scope
+      let answered = false
+      const mainReply = yield* main.session.start(Runtime.getIsolateId(), scope).pipe(
+        Effect.provideService(ProtocolClient.ReplyReceived, () => {
+          answered = true
+        }),
+        Effect.option
+      )
+      const own = yield* target.session.sendSequenced(Runtime.getIsolateId())
+      if (!answered || Option.isNone(mainReply)) return false
+      const reply = yield* Effect.option(mainReply.value)
+      return Option.isSome(reply) && reply.value.result.id === own.result.id
+    }).pipe(Effect.scoped)
+  })
+
+/**
+ * Turns focus emulation on or off for a target. Chromium keeps one switch per page in each renderer, which every
+ * session attached there writes, and turns it off as any session that turned it on closes. So a frame in the
+ * main-frame renderer is left to the page's session: closing its own, which Chromium does after destroying the
+ * frame's document, can crash the renderer (fixed in Chromium by commit fa7ae2505fff).
+ */
+const emulateFocus = (target: TargetEntry, enabled: boolean, on: Send) =>
+  Effect.flatMap(sharesMainRenderer(target), (shared) => {
+    if (shared) return Effect.void
+    const switchedOn = target.switchedOn ??= new Set()
+    if (enabled) switchedOn.add("FocusEmulation")
+    else switchedOn.delete("FocusEmulation")
+    return Emulation.setFocusEmulationEnabled({ enabled }).pipe(on)
+  })
+
+/**
+ * Chromium turns a per-renderer switch off as a session that turned it on closes, though other frames of the page in
+ * that renderer still have it: it is sent again to the page's other frames that do. Which of them shared the ended
+ * one's renderer isn't known, so all of them get it.
+ */
+export const resendToFrames = (
+  state: State,
+  ended: TargetEntry,
+  kinds: ReadonlyArray<Adapter.Override["_tag"]>
+) => {
+  const page = ended.page
+  const lost = kinds.filter((kind) => ended.switchedOn?.has(kind))
+  if (ended.kind !== "iframe" || page === undefined || lost.length === 0) return Effect.void
+  return Effect.suspend(() =>
+    page.ended || page.closing !== undefined
+      ? Effect.void
+      : Effect.forEach(
+        [...state.targets.values()].filter((target) =>
+          target.kind === "iframe" && target.page === page && !target.ended && !rendererGone(target)
+        ),
+        (target) =>
+          withOverrides(
+            target,
+            Effect.suspend(() => {
+              const overrides = state.registry.overrides(placement(page))
+              return Effect.forEach(
+                lost.filter((kind) => target.switchedOn?.has(kind)),
+                (kind) => applyOverride(state, target, kind, overrides),
+                { discard: true }
+              )
+            })
+          ).pipe(Effect.ignore),
+        { concurrency: "unbounded", discard: true }
+      )
+  )
+}
+
 const applyOverride = (
   state: State,
   target: TargetEntry,
@@ -318,7 +398,7 @@ const applyOverride = (
         return Emulation.setTouchEmulationEnabled({ enabled: false }).pipe(on)
       case "FocusEmulation":
         // A tab in a context that emulates focus for its life renders only with it
-        return Emulation.setFocusEmulationEnabled({ enabled: target.page?.context.focusEmulated === true }).pipe(on)
+        return emulateFocus(target, target.page?.context.focusEmulated === true, on)
       case "CacheDisabled":
         return sendCache(target, cacheDisabled(state, target, effective), on)
       case "ServiceWorkersBypassed":
@@ -362,9 +442,7 @@ const applyOverride = (
         maxTouchPoints: override.maxTouchPoints
       }).pipe(on)
     case "FocusEmulation":
-      return Emulation.setFocusEmulationEnabled({
-        enabled: override.enabled || target.page?.context.focusEmulated === true
-      }).pipe(on)
+      return emulateFocus(target, override.enabled || target.page?.context.focusEmulated === true, on)
     case "CacheDisabled":
       return sendCache(target, cacheDisabled(state, target, effective), on)
     case "ServiceWorkersBypassed":
