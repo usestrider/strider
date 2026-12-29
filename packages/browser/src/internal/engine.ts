@@ -3,8 +3,9 @@
  * world, the same on every backend, so a locator means the same thing in every browser.
  *
  * `engine` is self-contained: it refers to nothing outside its own body but the page's globals, because its
- * source crosses into the page as text (`source`), where it is installed once per realm, out of the page's
- * reach. L1 sends it requests as JSON and reads JSON back (`Request`, `Response`).
+ * source crosses into the page as text (`install`), which also writes into it what it is given from outside, such as
+ * the roles it knows (`AriaRole.all`). It is installed once per realm, out of the page's reach. L1 sends it requests
+ * as JSON and reads JSON back (`Request`, `Response`).
  *
  * It reads the DOM members of anything that can be any element, or the document, through the prototypes' own
  * getters and methods, taken once as it loads (`dom`, and each labelable element's `labels`), never through the
@@ -60,6 +61,7 @@
  */
 
 import * as Schema from "effect/Schema"
+import * as AriaRole from "../AriaRole.ts"
 import type * as Browser from "../Browser.ts"
 import type * as Adapter from "./adapter.ts"
 
@@ -1199,12 +1201,16 @@ export const keepWindow = (early: boolean): string =>
 
 type RenderedTableBox = "table-cell" | "table-caption" | null
 
-/** The engine. Self-contained: its source is evaluated in the page, with `renderText`'s. */
+/**
+ * The engine. Self-contained: its source is evaluated in the page, with `renderText`'s, so what it takes from another
+ * module, such as the roles it knows, it is given.
+ */
 export function engine(
   render: (root: SnapNode) => string,
   webkit: boolean,
   renderedTableBox: RenderedTableBox,
-  optionLabelIsBefore: boolean
+  optionLabelIsBefore: boolean,
+  roles: ReadonlyArray<string>
 ) {
   // Constructors
   // Each one the engine calls with `new`, taken once as the engine loads and shadowing the global of its name, so a
@@ -2229,91 +2235,7 @@ export function engine(
   }
 
   // Roles
-  const KNOWN_ROLES = new Set([
-    "alert",
-    "alertdialog",
-    "application",
-    "article",
-    "banner",
-    "blockquote",
-    "button",
-    "caption",
-    "cell",
-    "checkbox",
-    "code",
-    "columnheader",
-    "combobox",
-    "complementary",
-    "contentinfo",
-    "definition",
-    "deletion",
-    "dialog",
-    "directory",
-    "document",
-    "emphasis",
-    "feed",
-    "figure",
-    "form",
-    "generic",
-    "grid",
-    "gridcell",
-    "group",
-    "heading",
-    "img",
-    "insertion",
-    "link",
-    "list",
-    "listbox",
-    "listitem",
-    "log",
-    "main",
-    "mark",
-    "marquee",
-    "math",
-    "menu",
-    "menubar",
-    "menuitem",
-    "menuitemcheckbox",
-    "menuitemradio",
-    "meter",
-    "navigation",
-    "none",
-    "note",
-    "option",
-    "paragraph",
-    "presentation",
-    "progressbar",
-    "radio",
-    "radiogroup",
-    "region",
-    "row",
-    "rowgroup",
-    "rowheader",
-    "scrollbar",
-    "search",
-    "searchbox",
-    "separator",
-    "slider",
-    "spinbutton",
-    "status",
-    "strong",
-    "subscript",
-    "superscript",
-    "switch",
-    "tab",
-    "table",
-    "tablist",
-    "tabpanel",
-    "term",
-    "textbox",
-    "time",
-    "timer",
-    "toolbar",
-    "tooltip",
-    "tree",
-    "treegrid",
-    "treeitem"
-  ])
+  const KNOWN_ROLES: ReadonlySet<string> = new Set(roles)
 
   /** Roles that prohibit a name for the element itself (accname 1.2, step 1). */
   const NAME_PROHIBITED = new Set([
@@ -11901,14 +11823,14 @@ export const installArguments = (info: Browser.Info): ReadonlyArray<Adapter.Loca
 
 /**
  * Installs the engine once. Its declaration takes the stock WebKit flag, the table box that renders its contents, and
- * whether an option's label is its `::before`.
+ * whether an option's label is its `::before`. The roles the engine knows, `AriaRole.all`, are written into it.
  */
 export const install = `function(webkit, renderedTableBox, optionLabelIsBefore) {
   const key = Symbol.for(${JSON.stringify(installKey)});
   if (globalThis[key] === undefined) {
     Object.defineProperty(globalThis, key, { value: (${compact(engine.toString())})(${
   compact(renderText.toString())
-}, webkit, renderedTableBox, optionLabelIsBefore), enumerable: false });
+}, webkit, renderedTableBox, optionLabelIsBefore, ${JSON.stringify([...AriaRole.all])}), enumerable: false });
   }
   return "installed";
 }`
