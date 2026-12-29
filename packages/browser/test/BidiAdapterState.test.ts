@@ -17513,6 +17513,18 @@ describe("a page's navigation to a data: URL", () => {
       assert.match(ended!.outcome.error, /data: URL of type text\/html/)
     }))
 
+  it.effect("asks nothing where Firefox is set to block no data: navigation", () =>
+    Effect.gen(function*() {
+      const { answered, asked, commit, respond, start, state } = yield* pageLoads()
+      state.blocksDataNavigation = false
+      start("A", html)
+      respond("A", html, "text/html")
+      assert.strictEqual(yield* asked, 0)
+      assert.isEmpty(yield* answered)
+      commit("A", html)
+      assert.deepStrictEqual((yield* answered).map((end) => end.outcome._tag), ["Committed"])
+    }))
+
   it.effect("ends a download as one, announced before the page answers", () =>
     Effect.gen(function*() {
       const { answered, event, info, respond, start } = yield* pageLoads()

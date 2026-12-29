@@ -2693,6 +2693,23 @@ user_pref("browser.startup.homepage", "https://example.com/");
           assert.include(FirefoxLauncher.argsFor({ allowSystemAccess: true }, "/p"), "--remote-allow-system-access")
         }))
 
+      it.effect("reads whether Firefox will block data: navigations, from the launch's prefs and then the profile", () =>
+        Effect.sync(() => {
+          const name = "security.data_uri.block_toplevel_data_uri_navigations"
+          const line = (value: boolean) => `user_pref("${name}", ${value});\n`
+          const blocks = FirefoxLauncher.blocksDataNavigation
+          assert.isTrue(blocks({}, "", ""))
+          assert.isFalse(blocks({ [name]: false }, line(true), line(true)))
+          assert.isTrue(blocks({ [name]: true }, line(false), line(false)))
+          assert.isFalse(blocks({}, line(false), line(true)))
+          assert.isTrue(blocks({}, line(true), line(false)))
+          assert.isFalse(blocks({}, "", line(false)))
+          // The last statement for a name counts, and one in a comment sets nothing
+          assert.isFalse(blocks({}, line(true) + line(false), ""))
+          assert.isTrue(blocks({}, `// ${line(false)}`, `/* ${line(false)} */`))
+          assert.isFalse(blocks({}, `// ${line(true)}`, line(false)))
+        }))
+
       it.effect("states a fine pointer with hover when headless, unless the profile sets it, and not when headed", () =>
         Effect.sync(() => {
           for (const profile of ["automation", "concurrent", "stock"] as const) {
