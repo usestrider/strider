@@ -7347,6 +7347,14 @@ src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">`
                 "button",
                 "one p two"
               ],
+              // A hidden reference skips disabled number and search fields with presentation roles
+              [
+                `<button data-t aria-labelledby="fields"></button>` +
+                `<div id="fields" hidden>Order <input type="number" disabled role="none" value="12"> ` +
+                `<input type="search" disabled role="presentation" value="tea"> now</div>`,
+                "button",
+                "Order now"
+              ],
               // A role query passes these roles over
               [`<a href="#x" data-t role="doc-noteref">1</a>`, "link", "1"],
               [`<svg data-t role="comment"><text>word</text></svg>`, "img", ""]
