@@ -3065,6 +3065,24 @@ describe("Firefox's launch in a profile directory the caller keeps", () => {
 
   layer(Layer.mergeAll(NodeServices.layer, NodeSocket.layerWebSocketConstructor), { excludeTestServices: true })(
     (it) => {
+      it.effect("writes the same preference values it checked before creating the profile", () =>
+        Effect.gen(function*() {
+          const profile = yield* profileOf
+          let reads = 0
+          const prefs = {
+            get "a.number"() {
+              return ++reads === 1 ? 1 : 1.5
+            }
+          }
+          let written: string | undefined
+          yield* session(profile, { prefs }, {
+            running: Effect.map(read(`${profile}/user.js`), (text) => {
+              written = text
+            })
+          })
+          assert.include(written, `user_pref("a.number", 1);`)
+        }).pipe(Effect.scoped))
+
       it.effect("reads the preferences a prefs.js sets, as Firefox does", () =>
         Effect.sync(() => {
           const text = [
