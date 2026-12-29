@@ -821,7 +821,9 @@ const isAccessKey = (state: State, { key, modifiers }: Extract<Adapter.InputEven
  * input is sent, the gesture's remaining keys are, and the call answers how many presses it wrote, those on the
  * page's session included, as one sent there can have landed in that frame.
  * Input that isn't `guarded` answers that only once Chromium has answered its press, or with a button already held;
- * otherwise it fails with the error of the command the frame's end stopped.
+ * otherwise it fails with the error of the command the frame's end stopped. That is for the frame that got the press,
+ * or where no press is held: where the page or another frame holds it, as under a drag that started there, the call
+ * fails with that error, and the press and the drag go on.
  */
 export const dispatchInput = Effect.fnUntraced(
   function*(
