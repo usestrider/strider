@@ -579,6 +579,27 @@ describe("BiDi input that navigates the document it goes to", () => {
       assert.deepStrictEqual(sent.slice(-2).map((each) => each.actions), [["pointerUp"], ["keyUp"]])
     }))
 
+  it.effect("reports the page gone if it closes during a rejected release after navigation", () =>
+    Effect.gen(function*() {
+      const { exit } = yield* dispatching("page", click, (performed, event) =>
+        Effect.gen(function*() {
+          if (pressing(performed)) {
+            yield* event("browsingContext.navigationStarted", navigationStarted("page"))
+          } else {
+            yield* event("browsingContext.contextDestroyed", {
+              context: "page",
+              url: "http://127.0.0.1/next",
+              userContext: "default",
+              originalOpener: null,
+              parent: null,
+              children: []
+            })
+          }
+          return failure
+        }))
+      assert.strictEqual(Option.getOrUndefined(Exit.findErrorOption(exit))?.reason._tag, "Gone")
+    }))
+
   it.effect("fails where a release is refused for another reason", () =>
     Effect.gen(function*() {
       const { exit } = yield* dispatching("page", click, (performed, event) =>
