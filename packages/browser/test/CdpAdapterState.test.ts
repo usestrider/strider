@@ -990,10 +990,10 @@ describe("CDP input into an iframe that goes away", () => {
       state.heldButtons.set(page.id, 1)
       const holder = source === "the page" ? parent : sibling.target
       state.pressedOn.set(page.id, { target: holder, x: 0, y: 0 })
-      const event = (type: "move" | "up"): Adapter.InputEvent => ({
+      const event = (type: "move" | "up", x = 50): Adapter.InputEvent => ({
         _tag: "Mouse",
         type,
-        x: 50,
+        x,
         y: 50,
         button: type === "move" ? "none" : "left",
         buttons: type === "move" ? 1 : 0,
@@ -1004,7 +1004,7 @@ describe("CDP input into an iframe that goes away", () => {
         state,
         page.id,
         input === "names the sibling at the last step"
-          ? [event("move"), { ...event("move"), x: 150 }, { ...event("up"), x: 150 }]
+          ? [event("move"), event("move", 150), event("up", 150)]
           : stalls === "mouseMoved"
           ? [event("move"), event("up")]
           : [event("up")],

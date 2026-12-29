@@ -152,6 +152,33 @@ const timedOut = Effect.fnUntraced(function*(page: Page.Page, url: string) {
 export const stalledNavigation = <E>(name: string, backend: Layer.Layer<Browser.Browser, E>) =>
   describe(`${name} stalled navigation`, () => {
     layer(backend, { excludeTestServices: true, timeout })((it) => {
+      if (name === "Chromium") {
+        it.effect(
+          "releases over a cross-site iframe while the parent navigation is pending",
+          () =>
+            Effect.scoped(Effect.gen(function*() {
+              const served = yield* stallingServer
+              const page = yield* Browser.newPage()
+              const sub = served.fixture("<p>child</p>").replace("127.0.0.1", "localhost")
+              yield* page.goto(served.fixture(`<aside>source</aside><iframe src="${sub}"></iframe>`), {
+                waitUntil: "load"
+              })
+              yield* page.mouse.move({ x: 15, y: 15 })
+              const button = yield* page.mouse.hold("left")
+              yield* page.mouse.move({ x: 60, y: 70 })
+              yield* page.evaluateInMainWorld(() => {
+                location.href = "/never"
+              })
+              yield* served.requested("/never")
+              yield* Effect.forkChild(Effect.sleep("3500 millis").pipe(Effect.andThen(served.respond("/never", 204))))
+              const { elapsed, exit } = yield* timed(button.release)
+              assert(Exit.isSuccess(exit))
+              assert.isBelow(elapsed, 2000)
+              yield* page.close()
+            })),
+          timeout
+        )
+      }
       it.effect(
         "keeps a replacement route when the previous route's release outlives its caller",
         () =>
