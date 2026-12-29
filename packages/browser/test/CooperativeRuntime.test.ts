@@ -1,6 +1,7 @@
 /** Cooperative dispatch owns its request lifetime, while ordinary dispatch never enters that protocol. */
 import { assert, describe, it } from "@effect/vitest"
 import { Browser, Deadline, Expect, Target } from "@usestrider/browser"
+import * as Cache from "effect/Cache"
 import * as Clock from "effect/Clock"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
@@ -26,9 +27,13 @@ const request: Engine.CooperativeRequest = {
   cap: 1000
 }
 
+type Step = "realm" | "install" | Engine.CooperativeCommand["command"]
+
 const scenario = (
   resumes: ReadonlyArray<Engine.CooperativeResponse> = [],
-  afterResume: () => Effect.Effect<void> = () => Effect.void
+  afterResume: () => Effect.Effect<void> = () => Effect.void,
+  // Awaited before the page answers a step, so a test can leave one unanswered
+  answering: (step: Step) => Effect.Effect<void> = () => Effect.void
 ) => {
   let resumed = 0
   const commands: Array<Engine.CooperativeCommand> = []
@@ -39,7 +44,7 @@ const scenario = (
       capabilities: new Browser.CapabilitySet({ entries: Fake.capabilities })
     })(sink).pipe(Effect.map((adapter): Adapter.AdapterConnection => ({
       ...adapter,
-      realm: () => Effect.succeed(Target.RealmId.make("cooperative-realm")),
+      realm: () => Effect.as(answering("realm"), Target.RealmId.make("cooperative-realm")),
       evaluate: (_realm, call) =>
         Effect.sync(() => {
           if (call.functionDeclaration === Engine.install) {
@@ -67,10 +72,12 @@ const scenario = (
               : { _tag: "Done", response: ordinary })
           return { _tag: "Value", value: { type: "string", value: JSON.stringify(response) } } as const
         }).pipe(Effect.tap(() => {
+          if (call.functionDeclaration === Engine.install) return answering("install")
           if (call.functionDeclaration !== Engine.cooperate) return Effect.void
           const arg = call.arguments[0]
           assert(arg?._tag === "Value" && arg.value.type === "string")
-          return JSON.parse(arg.value.value).command === "resume" ? afterResume() : Effect.void
+          const { command } = JSON.parse(arg.value.value) as Engine.CooperativeCommand
+          return Effect.andThen(command === "resume" ? afterResume() : Effect.void, answering(command))
         }))
     })))
   )
@@ -200,6 +207,85 @@ describe("cooperative runtime", () => {
         assert.strictEqual(error._tag, "Deadline")
         assert.deepStrictEqual(commands.map((command) => command.command), ["start", "finish", "cancel"])
       }).pipe(Effect.scoped, Effect.provide(layer), Effect.provideService(BrowserClock.CurrentClock, clock))
+    }))
+
+  /**
+   * Runs a round whose page stops answering `stalled`, ended by the handler's own failure or by a 100 ms deadline,
+   * and asserts that it ends `after` milliseconds from its start and not one sooner.
+   */
+  const stalledCleanup = (
+    stalled: ReadonlyArray<Step>,
+    end: "handler failure" | "deadline",
+    after: number
+  ) =>
+    Effect.gen(function*() {
+      const clock = BrowserClock.fromClock(yield* Effect.service(Clock.Clock))
+      const release = yield* Deferred.make<void>()
+      const entered = yield* Deferred.make<void>()
+      let stalling = false
+      const { layer, commands } = scenario(
+        [],
+        () => Effect.void,
+        (step) => stalling && stalled.includes(step) ? Deferred.await(release) : Effect.void
+      )
+      const sentinel = { _tag: "CallbackFailure" } as const
+      yield* Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        const owner = (page.locator("#ready") as LocatorImpl).owner
+        const hook = Effect.fnUntraced(function*(routed: Runtime.Routed) {
+          // Forgotten, so that the cleanup asks for the engine's realm and installs the engine again
+          if (stalled.includes("realm") || stalled.includes("install")) {
+            yield* Cache.invalidate(owner.runtime.engineRealms, routed.document)
+          }
+          stalling = true
+          yield* Deferred.succeed(entered, undefined)
+          return yield* end === "deadline" ? Effect.never : Effect.fail(sentinel)
+        })
+        const pending = yield* run(owner, hook).pipe(Deadline.within("100 millis"), Effect.flip, Effect.forkChild)
+        yield* Deferred.await(entered)
+        yield* TestClock.adjust(after - 1)
+        assert.isUndefined(pending.pollUnsafe(), `ended before ${after} ms`)
+        yield* TestClock.adjust(1)
+        assert.isDefined(pending.pollUnsafe(), `still pending after ${after} ms`)
+        const error = yield* Fiber.join(pending)
+        if (end === "deadline") assert.strictEqual(error._tag, "Deadline")
+        else assert.strictEqual(error, sentinel)
+      }).pipe(
+        // Answers what was left unanswered, so a failed assertion doesn't leave the cleanup waiting
+        Effect.ensuring(Deferred.succeed(release, undefined)),
+        Effect.scoped,
+        Effect.provide(layer),
+        Effect.provideService(BrowserClock.CurrentClock, clock)
+      )
+      return commands.map((command) => command.command)
+    })
+
+  it.effect("gives an unanswered finish 250 ms past the deadline", () =>
+    Effect.gen(function*() {
+      const commands = yield* stalledCleanup(["finish"], "deadline", 350)
+      assert.deepStrictEqual(commands, ["start", "finish", "cancel"])
+    }))
+
+  it.effect("gives an unanswered cancel 250 ms and keeps the handler's error", () =>
+    Effect.gen(function*() {
+      const commands = yield* stalledCleanup(["cancel"], "handler failure", 250)
+      assert.deepStrictEqual(commands, ["start", "cancel"])
+    }))
+
+  it.effect("gives finish and cancel 250 ms each when neither is answered", () =>
+    Effect.gen(function*() {
+      const commands = yield* stalledCleanup(["finish", "cancel"], "deadline", 600)
+      assert.deepStrictEqual(commands, ["start", "finish", "cancel"])
+    }))
+
+  it.effect("bounds the wait for the engine's realm during cleanup", () =>
+    Effect.gen(function*() {
+      yield* stalledCleanup(["realm"], "handler failure", 250)
+    }))
+
+  it.effect("bounds the wait for the engine's installation during cleanup", () =>
+    Effect.gen(function*() {
+      yield* stalledCleanup(["install"], "handler failure", 250)
     }))
 
   it.effect("returns round-expiry observations even when the hook requests restart", () =>
