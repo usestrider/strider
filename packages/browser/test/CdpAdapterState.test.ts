@@ -800,7 +800,8 @@ describe("CDP input into an iframe that goes away", () => {
         Effect.suspend(() => {
           const name = record("child", command)
           sent.push(name)
-          if (name !== `child ${endsAt}`) return Effect.succeed({})
+          const leave = name === "child mouseMoved" && (command.params as { readonly x: number }).x === -1
+          if (name !== `child ${endsAt}` && !(endsAt === "leave" && leave)) return Effect.succeed({})
           ended = true
           ends()
           const why = goes === "crashes" ? "crashed" : goes === "unmodelled" ? "modelUnavailable" : "detached"
@@ -1033,6 +1034,27 @@ describe("CDP input into an iframe that goes away", () => {
         assert.deepStrictEqual(owedAfter(input, events), [releaseShift, pressControl])
       }).pipe(Effect.scoped))
   }
+
+  it.effect("does not wait for a live sibling when the iframe the mouse leaves detaches", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const { dispatch, frame, page, sent, state } = yield* setup("leave", "removed")
+        // Hover the first iframe. The move outside its viewport removes it.
+        yield* dispatch([mouse("move", 0)], false)
+        const sibling = Tree.addFrame(state, "next", state.frames.get("T1")!, page.target)
+        const next = { ...session, key: "next", ended: Effect.never } as unknown as ProtocolClient.Session
+        sibling.owner = { ...page.target, kind: "iframe", targetId: "next", session: next, frame: sibling, page }
+        state.targets.set(next, sibling.owner)
+        state.targetsById.set("next", sibling.owner)
+        yield* state.buffer.flush
+        const move = yield* Effect.forkChild(CdpInput.dispatchInput(state, page.id, [mouse("move", 0)]))
+        yield* drain
+        assert.deepStrictEqual(sent, ["child mouseMoved", "child mouseMoved"])
+        assert.isTrue(frame.removed)
+        assert.isFalse(sibling.removed)
+        assert.isDefined(move.pollUnsafe(), "the sibling's session is still open")
+      })
+    ).pipe(Effect.scoped))
 
   for (const prior of ["fresh page", "crash", "interrupted detach"] as const) {
     it.effect(`rejects an unwritten mouse hold without an earlier held button (${prior})`, () =>
