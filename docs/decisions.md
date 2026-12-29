@@ -3409,6 +3409,14 @@ fixed list of schemes, even where a site's handler then opens its page as anothe
 while for an end, which is a hidden wait with no right length; and leaving it, so that one link to an app's scheme
 stops every later operation on the page.
 
+On stock WebKit a failed load's end isn't the last word: an error page loads next and replaces the document, so the
+frame stays pending until that page commits, while the navigation itself fails at once. Some failures show none, such
+as a TLS certificate failure in MiniBrowser, or any an app handles itself, so Strider asks: once WebKit has answered a
+command on the target whose load failed, and then one on the page's target, an error page that is coming has sent its
+request. Rejected: waiting from the error page's request, which comes after the failure has already released what was
+waiting; and expecting an error page after every failure, which would leave a page without one stuck until the next
+navigation.
+
 By default Firefox blocks a page from sending its tab to most `data:` URLs, and also sends no end for that, though it
 loads others, so the URL's scheme can't tell. Strider asks the page once the response is in, and fails the navigation
 on an answer with no commit, download, or new start, only where Firefox blocks: a top frame, a navigation no command

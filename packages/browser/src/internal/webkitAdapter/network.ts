@@ -13,6 +13,7 @@ import * as NetworkRequest from "../../NetworkRequest.ts"
 import * as NetworkResponse from "../../NetworkResponse.ts"
 import * as Protocol from "../../protocol/Protocol.ts"
 import * as Network from "../../webkit-stock-protocol/Network.ts"
+import * as Runtime from "../../webkit-stock-protocol/Runtime.ts"
 import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as HeaderFields from "../headerFields.ts"
@@ -21,9 +22,11 @@ import * as Sizes from "../requestSizes.ts"
 import * as Timing from "../requestTiming.ts"
 import * as Urls from "../urls.ts"
 import { wireFrames } from "./console.ts"
-import { flushFrameDiscovery } from "./frameDiscovery.ts"
+import { flushFrameDiscovery, waitFrameDiscovery } from "./frameDiscovery.ts"
 import {
+  type AwaitedErrorPage,
   type Event,
+  type FrameEntry,
   frameKey,
   loaderKey,
   type NavigationEntry,
@@ -36,7 +39,41 @@ import {
   type TargetEntry,
   type TransferredLoad
 } from "./state.ts"
-import { discardTransferred, endNavigation, errorPage, failLoad, startNavigation, withoutFragment } from "./tree.ts"
+import {
+  discardTransferred,
+  endNavigation,
+  errorPage,
+  expectErrorPage,
+  failLoad,
+  settleErrorPage,
+  startNavigation,
+  withoutFragment
+} from "./tree.ts"
+
+/**
+ * Asks whether an error page follows a failed load. WebKit starts one at once, so its request is in by the time it
+ * answers a command sent to the target whose load failed, then one sent to the page's target. A target that ends has
+ * answered. Nothing else says there is none: MiniBrowser shows no error page for a TLS certificate failure, and an app
+ * may handle any failure itself.
+ */
+const askErrorPage = Effect.fnUntraced(function*(
+  state: State,
+  frame: FrameEntry,
+  awaited: AwaitedErrorPage,
+  session: ProtocolClient.Session
+) {
+  const ask = Runtime.evaluate({ expression: "0", doNotPauseOnExceptionsAndMuteConsole: true })
+  yield* ask.pipe(Protocol.on(session), Effect.ignore)
+  const target = frame.page.target
+  if (target !== undefined) {
+    yield* ask.pipe(Protocol.on(target.session), Effect.ignore)
+    // Its request may be among the events frame discovery holds
+    yield* waitFrameDiscovery(state, target)
+  }
+  yield* state.buffer.run(() => {
+    if (state.errorPageFor.get(frame) === awaited && awaited.loaderId === undefined) settleErrorPage(state, frame)
+  })
+})
 
 // ── Mapping ───────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -412,6 +449,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           ) {
             navigation = startNavigation(state, frame, loader, params.request.url, "crossDocument", false)
           }
+          const awaited = state.errorPageFor.get(frame)
+          if (awaited?.loaderId === loader) awaited.request = key
         }
         if (unadopted !== undefined && !unadopted.navigation.ended) {
           failLoad(state, unadopted.navigation, unadopted.errorText, "webkit:Network.requestWillBeSent")
@@ -607,7 +646,13 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     .on(Network.loadingFailed, (params, { state, session, target }) => {
       const key = requestKey(session, params.requestId)
       const request = state.requests.get(key)
-      if (request === undefined) return
+      if (request === undefined) {
+        // An error page's own load has no request entry, as for any about: URL
+        for (const [frame, awaited] of state.errorPageFor) {
+          if (awaited.request === key) return settleErrorPage(state, frame)
+        }
+        return
+      }
       const navigation = request.navigation
       // WebKit cancels the old load before the request that starts its replacement: a navigate command waiting
       // to start, whose expectations are in the order they were sent
@@ -679,12 +724,12 @@ export const register = (handlers: Kit.Handlers<Event>) =>
             "webkit:Network.loadingFailed"
           )
         } else {
-          failLoad(state, navigation, params.errorText, "webkit:Network.loadingFailed")
-          // Failed initial child loads emit no about:blank error page on WebKit; only a main frame or a child frame
-          // with an existing document can receive one
-          if (!params.canceled && (navigation.frame.parent === undefined || navigation.frame.document !== undefined)) {
-            state.errorPageFor.set(navigation.frame, navigation.id)
+          // Only a main frame gets an error page, and not for a canceled load. Whether one comes is asked
+          if (!params.canceled && navigation.frame.parent === undefined) {
+            const awaited = expectErrorPage(state, navigation.frame, navigation)
+            state.buffer.later(askErrorPage(state, navigation.frame, awaited, session))
           }
+          failLoad(state, navigation, params.errorText, "webkit:Network.loadingFailed")
         }
       }
     })
