@@ -1077,6 +1077,26 @@ describe("CDP input into an iframe that goes away", () => {
       ).pipe(Effect.scoped))
   }
 
+  it.effect("fails a move back to the page when the page closes during the iframe leave", () =>
+    Effect.gen(function*() {
+      const { dispatch, page, sent, state } = yield* setup("leave", "removed", false)
+      yield* dispatch([mouse("move", 0)], false)
+      // Chromium detaches the iframe first. The client writes the move, then the page detaches before
+      // Chromium rejects the move with "Session with given id not found", so the client sees SessionEnded.
+      Object.assign(page.target.session, {
+        sendOrdered: (_commands: ReadonlyArray<unknown>, onWritten?: () => void) =>
+          Effect.suspend(() => {
+            onWritten?.()
+            const reason = new Protocol.SessionEnded({ why: "detached" })
+            Targets.ended(state, page.target.session, reason)
+            return Effect.fail(new Protocol.ProtocolError({ reason }))
+          })
+      })
+      const result = yield* Effect.exit(CdpInput.dispatchInput(state, page.id, [mouse("move", 0)]))
+      assert.deepStrictEqual(sent, ["child mouseMoved", "child mouseMoved"])
+      assert.isTrue(Exit.isFailure(result))
+    }).pipe(Effect.scoped))
+
   it.effect("fails the move where the iframe the mouse leaves doesn't answer in time", () =>
     Effect.gen(function*() {
       const { dispatch, page, sent, state } = yield* setup("leave", "unanswered")
