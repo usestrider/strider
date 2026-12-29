@@ -751,9 +751,14 @@ describe("CDP input into an iframe that goes away", () => {
       key: "main",
       send: (command: Protocol.Command<string, unknown, unknown>) =>
         Effect.suspend(() => {
-          // A subsequent frameless press hits the next iframe
-          if (command.method === "DOM.getNodeForLocation") return Effect.succeed({ backendNodeId: 77 })
-          if (command.method === "DOM.describeNode") return Effect.succeed({ node: { frameId: "next" } })
+          // A frameless point from x = 100 on hits the iframe, and one short of it the next iframe, where there is one
+          if (command.method === "DOM.getNodeForLocation") {
+            return Effect.succeed({ backendNodeId: (command.params as { readonly x: number }).x >= 100 ? 99 : 77 })
+          }
+          if (command.method === "DOM.describeNode") {
+            const { backendNodeId } = command.params as { readonly backendNodeId: number }
+            return Effect.succeed({ node: { frameId: backendNodeId === 99 ? "child" : "next" } })
+          }
           if (command.method === "DOM.getBoxModel") {
             const box = [0, 0, 100, 0, 100, 100, 0, 100]
             return Effect.succeed({ model: { content: box, border: box, width: 100, height: 100 } })
@@ -1077,6 +1082,42 @@ describe("CDP input into an iframe that goes away", () => {
           assert.isTrue(Exit.isFailure(hold))
         })
       ).pipe(Effect.scoped))
+  }
+
+  for (
+    const [title, goes] of [
+      ["detaches", "removed"],
+      ["crashes", "crashes"]
+    ] as const
+  ) {
+    it.effect(`keeps the page's press and drag where the iframe under the move ${title}`, () =>
+      Effect.gen(function*() {
+        const { page, sent, state } = yield* setup("dragEnter", goes)
+        const at = (type: "down" | "move", x: number): Adapter.InputEvent => ({
+          _tag: "Mouse",
+          type,
+          x,
+          y: 10,
+          button: "left",
+          buttons: 1,
+          clickCount: 1,
+          modifiers
+        })
+        const events = [at("down", 10), at("move", 200)]
+        state.drags.set(page.id, {
+          data: { items: [], dragOperationsMask: 1 },
+          entered: false,
+          at: undefined,
+          stale: false
+        })
+        const input = Input.make()
+        const error = yield* Effect.flip(CdpInput.dispatchInput(state, page.id, events))
+        assert.strictEqual(error.reason._tag, "Protocol")
+        assert.deepStrictEqual(sent.slice(-2), ["page mousePressed", "child dragEnter"])
+        assert.isTrue(state.drags.has(page.id))
+        assert.strictEqual(state.heldButtons.get(page.id), 1)
+        assert.isTrue(owedAfter(input, events).some((each) => each._tag === "Mouse" && each.type === "up"))
+      }).pipe(Effect.scoped))
   }
 
   it.effect("still owes the button where a live frame's session ends for want of its model", () =>
