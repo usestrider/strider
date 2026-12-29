@@ -723,8 +723,9 @@ describe("CDP input into an iframe that goes away", () => {
   const click = [mouse("move", 0), mouse("down", 1), mouse("up", 0), mouse("down", 1), mouse("up", 0)]
 
   // "crashed" has the session detach once the renderer is gone, "crashes" has the crash itself fail the command, with the
-  // session left open, and "unmodelled" ends a live frame's session because the model can't follow it
-  type FrameState = "removed" | "stays" | "crashed" | "crashes" | "unmodelled"
+  // session left open, "unmodelled" ends a live frame's session because the model can't follow it, and "unanswered"
+  // leaves the command without a reply in time
+  type FrameState = "removed" | "stays" | "crashed" | "crashes" | "unmodelled" | "unanswered"
 
   /** A page with an out-of-process iframe, whose session ends under its first command of the type `endsAt`. */
   const setup = Effect.fnUntraced(function*(
@@ -804,6 +805,7 @@ describe("CDP input into an iframe that goes away", () => {
           if (name !== `child ${endsAt}` && !(endsAt === "leave" && leave)) return Effect.succeed({})
           ended = true
           ends()
+          if (goes === "unanswered") return noReply(command.method)
           const why = goes === "crashes" ? "crashed" : goes === "unmodelled" ? "modelUnavailable" : "detached"
           return Effect.fail(new Protocol.ProtocolError({ reason: new Protocol.SessionEnded({ why }) }))
         })
@@ -1035,26 +1037,55 @@ describe("CDP input into an iframe that goes away", () => {
       }).pipe(Effect.scoped))
   }
 
-  it.effect("does not wait for a live sibling when the iframe the mouse leaves detaches", () =>
-    withProtocolScheduler((drain) =>
-      Effect.gen(function*() {
-        const { dispatch, frame, page, sent, state } = yield* setup("leave", "removed")
-        // Hover the first iframe. The move outside its viewport removes it.
-        yield* dispatch([mouse("move", 0)], false)
-        const sibling = Tree.addFrame(state, "next", state.frames.get("T1")!, page.target)
-        const next = { ...session, key: "next", ended: Effect.never } as unknown as ProtocolClient.Session
-        sibling.owner = { ...page.target, kind: "iframe", targetId: "next", session: next, frame: sibling, page }
-        state.targets.set(next, sibling.owner)
-        state.targetsById.set("next", sibling.owner)
-        yield* state.buffer.flush
-        const move = yield* Effect.forkChild(CdpInput.dispatchInput(state, page.id, [mouse("move", 0)]))
-        yield* drain
-        assert.deepStrictEqual(sent, ["child mouseMoved", "child mouseMoved"])
-        assert.isTrue(frame.removed)
-        assert.isFalse(sibling.removed)
-        assert.isDefined(move.pollUnsafe(), "the sibling's session is still open")
-      })
-    ).pipe(Effect.scoped))
+  for (
+    const [title, goes] of [
+      ["detaches", "removed"],
+      ["crashes", "crashes"]
+    ] as const
+  ) {
+    it.effect(`moves on to a live sibling where the iframe the mouse leaves ${title}`, () =>
+      withProtocolScheduler((drain) =>
+        Effect.gen(function*() {
+          const { dispatch, frame, page, sent, state } = yield* setup("leave", goes)
+          // Hover the first iframe, which goes as it answers the move outside its viewport
+          yield* dispatch([mouse("move", 0)], false)
+          const sibling = Tree.addFrame(state, "next", state.frames.get("T1")!, page.target)
+          const moved: Array<string> = []
+          const next = {
+            ...session,
+            key: "next",
+            ended: Effect.never,
+            sendOrdered: (commands: ReadonlyArray<Protocol.Command<string, unknown, void>>, onWritten?: () => void) =>
+              Effect.sync(() => {
+                onWritten?.()
+                for (const command of commands) moved.push((command.params as { readonly type: string }).type)
+              })
+          } as unknown as ProtocolClient.Session
+          sibling.owner = { ...page.target, kind: "iframe", targetId: "next", session: next, frame: sibling, page }
+          state.targets.set(next, sibling.owner)
+          state.targetsById.set("next", sibling.owner)
+          yield* state.buffer.flush
+          const move = yield* Effect.forkChild(CdpInput.dispatchInput(state, page.id, [mouse("move", 0)]))
+          yield* drain
+          assert.deepStrictEqual(sent, ["child mouseMoved", "child mouseMoved"])
+          assert.strictEqual(frame.removed, goes === "removed")
+          assert.isFalse(sibling.removed)
+          assert.deepStrictEqual(moved, ["mouseMoved"])
+          yield* state.buffer.flush
+          yield* Fiber.join(move)
+        })
+      ).pipe(Effect.scoped))
+  }
+
+  it.effect("fails the move where the iframe the mouse leaves doesn't answer in time", () =>
+    Effect.gen(function*() {
+      const { dispatch, page, sent, state } = yield* setup("leave", "unanswered")
+      yield* dispatch([mouse("move", 0)], false)
+      const error = yield* Effect.flip(CdpInput.dispatchInput(state, page.id, [mouse("move", 0)]))
+      assert.strictEqual(error.reason._tag === "Protocol" && error.reason.error.reason._tag, "NoReply")
+      // Nothing is sent on once the leave has failed
+      assert.deepStrictEqual(sent, ["child mouseMoved", "child mouseMoved"])
+    }).pipe(Effect.scoped))
 
   for (const prior of ["fresh page", "crash", "interrupted detach"] as const) {
     it.effect(`rejects an unwritten mouse hold without an earlier held button (${prior})`, () =>
