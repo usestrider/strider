@@ -5263,13 +5263,28 @@ i::before {
                 "onetwo twoone",
                 `<button data-t aria-labelledby="r1 r2"></button><span id=r1 aria-owns=r2>one</span><span id=r2 aria-owns=r1>two</span>`
               ],
-              // One name reads at most 1,000 elements again
+              // One name's repeated reads stop at 10,000, which counts the elements met again, those passed over as hidden
+              // among them, and the text repeated
               [
-                Array.from({ length: 1000 }, () =>
-                  "r").join(" "),
+                Array.from({ length: 1667 }, () =>
+                  "Close").join(" "),
                 // Too long for the fixture's URL, so the page adds the icons
-                `<button data-t id=t><i id=s hidden>r</i></button>
-<script>t.insertAdjacentHTML("beforeend", '${icon("s")}'.repeat(1500))</script>`
+                `<button data-t id=t><i id=s hidden>Close</i></button>
+<script>t.insertAdjacentHTML("beforeend", '${icon("s")}'.repeat(2000))</script>`
+              ],
+              [
+                Array.from({ length: 101 }, () =>
+                  "a").join(" "),
+                `<span id=u>a${"<b hidden></b>".repeat(99)}</span><button data-t aria-labelledby="${
+                  "u ".repeat(200)
+                }"></button>`
+              ],
+              [
+                Array.from({ length: 101 }, () =>
+                  "a".repeat(100)).join(" "),
+                `<span id=v>${"a<!---->".repeat(100)}</span><button data-t aria-labelledby="${
+                  "v ".repeat(200)
+                }"></button>`
               ]
             ]
             const { send } = yield* open(
