@@ -440,6 +440,44 @@ describe("cooperative runtime", () => {
       }).pipe(Effect.scoped, Effect.provide(layer))
     }))
 
+  it.effect("keeps the terminal answer when its acknowledgement stalls past the deadline", () =>
+    Effect.gen(function*() {
+      const clock = BrowserClock.fromClock(yield* Clock.Clock)
+      const terminal = { _tag: "Expected", passed: false, observed: "actual", changed: true } as const
+      const entered = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      const { layer } = scenario(
+        // The page consumes the retained answer on cancel, but the reply stalls. A later finish finds nothing.
+        [{ _tag: "Done", response: terminal, retained: true }, { _tag: "Disposed" }],
+        () => Effect.void,
+        (step) =>
+          step === "cancel"
+            ? Effect.andThen(Deferred.succeed(entered, undefined), Deferred.await(release))
+            : Effect.void
+      )
+      yield* Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        const owner = (page.locator("#ready") as LocatorImpl).owner
+        const pending = yield* run(owner, () => Effect.succeed("continue" as const)).pipe(
+          Deadline.within("100 millis"),
+          Effect.result,
+          Effect.forkChild
+        )
+        yield* Deferred.await(entered)
+        yield* TestClock.adjust(350)
+        assert.isDefined(pending.pollUnsafe(), "still pending 250 ms past the deadline")
+        const result = yield* Fiber.join(pending)
+        assert(result._tag === "Success", "lost the page's answer while acknowledging it")
+        assert(!("_tag" in result.success))
+        assert.deepStrictEqual(result.success.response, terminal)
+      }).pipe(
+        Effect.ensuring(Deferred.succeed(release, undefined)),
+        Effect.scoped,
+        Effect.provide(layer),
+        Effect.provideService(BrowserClock.CurrentClock, clock)
+      )
+    }))
+
   it.effect("does no cooperative browser work on ordinary requests", () =>
     Effect.gen(function*() {
       const { layer, commands, evaluations } = scenario()
