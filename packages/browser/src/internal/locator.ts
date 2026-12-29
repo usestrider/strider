@@ -1719,14 +1719,14 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       const resolve = (locator: LocatorImpl) =>
         Runtime.elementOrNavigating(owner.runtime, owner.page, locator.steps, id, budget.at).pipe(
           Effect.mapError((failure) =>
-            failure._tag === "Deadline" ? failure : this.sendFailure(operation, failure, record)
+            failure._tag === "Deadline" ? failure : locator.sendFailure(operation, failure, record)
           ),
           Effect.flatMap((found) =>
             found._tag === "Found" || found._tag === "Navigating"
               ? Effect.succeed(found)
               : found.response._tag !== "NoMatch"
               ? locator.unmatched(operation, found.response, id)
-              : Effect.fail(this.error(
+              : Effect.fail(locator.error(
                 operation,
                 Redaction.presetReason((preset) =>
                   new Locator.NoMatch({
@@ -2135,10 +2135,6 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           _tag: "NotReady",
           reasons: response.checked ? [...response.history, response.reason] : response.history
         } as const
-      }
-      // A missing target is waited for; any other answer fails the drag, as `click`'s does
-      if (response._tag === "NoMatch" || response._tag === "Ready" && response.point === null) {
-        return { _tag: "NotReady", reasons: [{ _tag: "NoMatch" }] } as const
       }
       if (response._tag !== "Ready" || response.point === null) {
         return yield* this.unmatched("Locator.dragTo", response, id)
