@@ -1179,8 +1179,9 @@ export interface State extends Kit.Ending {
   readonly touchCapture: Map<L1Target.NavigableId, PointerTarget>
   /**
    * The session each page's held press went to, with the origin of its viewport in the page's, until the release
-   * of every button is answered, that session ends or its renderer crashes, or that frame detaches or loads another
-   * document: the frame the press reached keeps the mouse, as a real mouse's frame does.
+   * of every button is answered
+   * or counted as sent, that session ends or its renderer crashes, or that frame detaches or loads another document:
+   * the frame the press reached keeps the mouse, as a real mouse's frame does.
    */
   readonly pressedOn: Map<
     L1Target.NavigableId,
