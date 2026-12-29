@@ -1245,6 +1245,25 @@ describe("CDP input into an iframe that goes away", () => {
       })
     ).pipe(Effect.scoped))
 
+  for (
+    const [input, first, second] of [
+      ["a wheel", "mouseMoved", { _tag: "Wheel", x: 10, y: 10, deltaX: 0, deltaY: 10, modifiers }],
+      ["a touch end", "touchStart", { _tag: "Touch", type: "end", points: [], modifiers }]
+    ] as const
+  ) {
+    it.effect(`writes ${input} to no frame that has crashed`, () =>
+      Effect.gen(function*() {
+        const { dispatch, sent, state, page } = yield* setup(`after ${first}`, "crashes")
+        const start: Adapter.InputEvent = first === "mouseMoved"
+          ? mouse("move", 0)
+          : { _tag: "Touch", type: "start", points: [{ id: 1, x: 10, y: 10 }], modifiers }
+        const error = yield* Effect.flip(dispatch([start, second], true))
+        assert.strictEqual(error.reason._tag, "Protocol")
+        assert.deepStrictEqual(sent, [`child ${first}`])
+        assert.isFalse(state.touchCapture.has(page.id))
+      }).pipe(Effect.scoped))
+  }
+
   // A drag from a cross-site iframe, to an element of the page or of a second cross-site iframe
   for (const to of ["the page", "a second cross-site iframe"] as const) {
     const drag = Effect.fnUntraced(function*(endsAt: string, goes: FrameState = "removed") {
@@ -1384,6 +1403,8 @@ describe("CDP input into an iframe that goes away", () => {
             assert.strictEqual(reason._tag === "SessionEnded" && reason.why, "crashed")
           }
           assert.deepStrictEqual(pointer(), ["page keyUp", "page rawKeyDown", "child mouseMoved", "child mousePressed"])
+          // The drag the held move could have started is dropped, should Chromium announce it late
+          assert.strictEqual(state.pendingDrag.get(page.id)?.dead, true)
           assert.deepStrictEqual(owedAfter(input, events), [releaseShift, pressControl])
           assertCleared(state, page)
         }).pipe(Effect.scoped))
