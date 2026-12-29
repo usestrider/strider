@@ -177,7 +177,165 @@ const errorNavigation = (
   return undefined
 }
 
+/**
+ * A page Firefox restores from its back/forward cache, as far as the read of its frames: Firefox 158 announces the
+ * restore and the restored realms, but creates no context for the frames, which only `browsingContext.getTree` lists.
+ */
+const restoring = Effect.fnUntraced(function*() {
+  const asked = yield* Deferred.make<void>()
+  const tree = yield* Deferred.make<{ result: unknown; received: number }, Protocol.ProtocolError>()
+  const realmOf = (context: string) => ({
+    realm: `realm-of-${context}`,
+    context,
+    type: "window",
+    origin: "http://past.example"
+  })
+  const root = {
+    key: undefined,
+    send: (command: { method: string; params: { expression?: string } }) =>
+      Effect.succeed(
+        command.method === "script.evaluate"
+          ? {
+            type: "success",
+            realm: "R2",
+            result: {
+              type: "string",
+              value: command.params.expression === "location.href" ? "http://past.example/" : "loading"
+            }
+          }
+          : {}
+      ),
+    sendSequenced: (command: { method: string; params: { context?: string } }) =>
+      command.method === "browsingContext.getTree"
+        ? Effect.andThen(Deferred.succeed(asked, undefined), Deferred.await(tree))
+        : Effect.succeed({ result: { realms: [realmOf(command.params.context!)] }, received: 100 }),
+    drainObserved: Effect.void
+  } as unknown as ProtocolClient.Session
+  const world = yield* withPage({}, {}, root)
+  const { facts, page, realm, state } = world
+  page.past.set("http://past.example/", page.document!.id)
+  const handlers = Kit.handlers<State.Event>()
+  Contexts.register(handlers)
+  Navigation.register(handlers)
+  Evaluation.register(handlers)
+  const event = (method: string, params: unknown, received: number) =>
+    Effect.suspend(() => {
+      handlers.apply(method, params, { state, received })
+      return state.buffer.flush
+    })
+  const info = (context: string, parent: string, children: ReadonlyArray<unknown> = []) => ({
+    context,
+    parent,
+    url: `http://past.example/${context}`,
+    userContext: "default",
+    originalOpener: null,
+    clientWindow: "window",
+    children
+  })
+  const fiber = yield* Effect.forkChild(Navigation.traverse(state, page.id, -1))
+  yield* Effect.yieldNow
+  yield* event("browsingContext.navigationStarted", {
+    context: page.bidi,
+    navigation: "restore",
+    url: "http://past.example/",
+    timestamp: 1
+  }, 1)
+  yield* event("script.realmDestroyed", { realm: realm.bidi }, 2)
+  yield* event("script.realmCreated", { ...realmOf(page.bidi), realm: "R2" }, 3)
+  yield* event("script.realmCreated", realmOf("F1"), 4)
+  return {
+    ...world,
+    event,
+    info,
+    /** Waits until the restore has asked for the page's tree. */
+    asked: Deferred.await(asked),
+    /** Answers the tree, read at receive sequence 10, with the frames given. */
+    answer: (frames: ReadonlyArray<unknown>) =>
+      Deferred.succeed(tree, {
+        result: { contexts: [{ ...info(page.bidi, "", frames), parent: null }] },
+        received: 10
+      }),
+    fail: Deferred.fail(
+      tree,
+      new Protocol.ProtocolError({
+        reason: new Protocol.Rejected({
+          method: "browsingContext.getTree",
+          reason: "Unrecognized",
+          code: "unknown error",
+          description: "no"
+        })
+      })
+    ),
+    /** Joins the traversal, which must have committed the restore. */
+    restored: Effect.gen(function*() {
+      const navigation = yield* Fiber.join(fiber)
+      assert(Option.isSome(navigation))
+      yield* state.buffer.flush
+      const ended = facts.findIndex((fact) =>
+        fact._tag === "NavigationEnded" && fact.navigation === navigation.value
+      )
+      assert(ended !== -1, "the restore did not end its navigation")
+      const outcome = facts[ended]!
+      assert(outcome._tag === "NavigationEnded")
+      assert.strictEqual(outcome.outcome._tag, "Restored")
+      return ended
+    }),
+    frames: () => Array.from(state.navigables.values()).filter((each) => each !== page).map((each) => each.bidi),
+    realmsArrive: (context: string) =>
+      state.buffer.waitFor(() => state.realms.has(`realm-of-${context}` as Script.Realm) ? true : undefined)
+  }
+})
+
 describe("BidiAdapter state", () => {
+  it.effect("adds a restored page's frames, nested ones too, and their realms as the restore commits", () =>
+    Effect.gen(function*() {
+      const restore = yield* restoring()
+      yield* restore.asked
+      yield* restore.answer([restore.info("F1", "C1", [restore.info("F2", "F1")])])
+      const ended = yield* restore.restored
+      assert.deepStrictEqual(restore.frames(), ["F1", "F2"])
+      const added = restore.facts.flatMap((fact, at) => fact._tag === "FrameAdded" ? [at] : [])
+      assert.lengthOf(added, 2)
+      assert(added.every((at) => at < ended), "the frames are listed by the time the navigation ends")
+      yield* restore.realmsArrive("F1")
+      yield* restore.realmsArrive("F2")
+    }))
+
+  it.effect("drops a frame the restored page removed after its tree was read", () =>
+    Effect.gen(function*() {
+      const restore = yield* restoring()
+      yield* restore.asked
+      yield* restore.event("browsingContext.contextDestroyed", restore.info("F1", "C1"), 11)
+      yield* restore.answer([restore.info("F1", "C1"), restore.info("F2", "C1")])
+      yield* restore.restored
+      assert.deepStrictEqual(restore.frames(), ["F2"])
+    }))
+
+  it.effect("keeps a frame the restored page added after its tree was read", () =>
+    Effect.gen(function*() {
+      const restore = yield* restoring()
+      yield* restore.asked
+      // One added before the tree was read is in it, and is listed once
+      yield* restore.event("browsingContext.contextCreated", restore.info("F1", "C1"), 9)
+      yield* restore.event("browsingContext.contextCreated", restore.info("F2", "C1"), 11)
+      yield* restore.event("browsingContext.contextCreated", restore.info("F3", "F2"), 12)
+      yield* restore.answer([restore.info("F1", "C1")])
+      yield* restore.restored
+      assert.deepStrictEqual(restore.frames(), ["F1", "F2", "F3"])
+      yield* restore.realmsArrive("F1")
+      yield* restore.realmsArrive("F2")
+      yield* restore.realmsArrive("F3")
+    }))
+
+  it.effect("commits a restore whose frames can't be read", () =>
+    Effect.gen(function*() {
+      const restore = yield* restoring()
+      yield* restore.asked
+      yield* restore.fail
+      yield* restore.restored
+      assert.deepStrictEqual(restore.frames(), [])
+    }))
+
   it.effect("keeps a stopped recording when the connection ends during the file read", () =>
     Effect.gen(function*() {
       const reading = yield* Deferred.make<void>()
