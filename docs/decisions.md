@@ -2666,8 +2666,13 @@ its content to a field's name, though its label or title still counts, and neith
 MathML's `math`, the role lists Chromium reads as `graphics-object`, `doc-subtitle`, or a DPub link role, and, in a
 label, what a `<symbol>` holds where it's written count though the list leaves them out, as in Chromium. The role is
 the first `role` token Chromium knows, even one a role query passes over ([Shared DOM roles](#shared-dom-roles)), so a
-`comment` or a `doc-chapter` contributes none of its content; a native text field still gives its value. Inside an
-`aria-labelledby` or `aria-describedby` target, every descendant counts. Chromium never names a figure from its
+`comment` or a `doc-chapter` contributes none of its content. The element decides some of this, not its role: a native
+text field with text in it gives that text (a password field gives none), an empty one whose role is neither a text
+box's nor another control's goes on to its title or placeholder, and a `<select>`, `<meter>`, or `<progress>` whose role
+isn't a control's gives none of what it holds, though a `<progress>` inside `display: none` does, and so does a disabled
+`<select>` with a presentation role unless a reference names it itself. A `suggestion`'s title counts only when it can
+take focus, and the spaces a `<br>` or a box adds go by the same first token as the content. Inside an
+`aria-labelledby` or `aria-describedby` target, every other descendant counts. Chromium never names a figure from its
 `figcaption`; Strider does, as HTML-AAM, Playwright, and Firefox do. A `table` with a `caption` element is the
 exception, as in Chromium: it gives its content only when the innermost of those traversals is an ARIA reference, so not
 through a native label inside one, unless its role is `none` or `presentation`. Chromium, Firefox, and Playwright

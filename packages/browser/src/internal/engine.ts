@@ -5443,10 +5443,10 @@ export function engine(
     const inSymbol = context.undrawn && context.embedded === "native" && isSVGElement(element) &&
       dom.localName(element) !== "text"
     // Inside another element's name, a native control that doesn't render its content as written gives none of it, even
-    // through a reference. A disabled `<select>` with a presentation role is the exception, as in Chromium, unless the
-    // reference names it itself.
+    // through a reference. As in Chromium, a progress inside `display: none` does give it, and so does a disabled
+    // `<select>` with a presentation role, unless the reference names that one itself.
     const closed = element !== nameRoot &&
-      (isHTML(element, "meter") || isHTML(element, "progress") ||
+      (isHTML(element, "meter") || (isHTML(element, "progress") && !undisplayed(element)) ||
         (isHTML(element, "select") && (!presentational || element === context.referent)))
     const fromContent = !captioned && !closed && !isHTML(element, "option") &&
       (context.embedded === "reference" || inSymbol ||
