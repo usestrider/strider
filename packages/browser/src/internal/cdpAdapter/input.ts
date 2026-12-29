@@ -123,7 +123,8 @@ const dragEvents = Effect.fnUntraced(function*(
   page: PageEntry,
   drag: DragEntry,
   event: Extract<Adapter.InputEvent, { _tag: "Mouse" }>,
-  sent: PointerTarget
+  sent: PointerTarget,
+  dropping?: () => void
 ) {
   const dragEvent = (type: "dragEnter" | "dragOver" | "drop") =>
     Kit.protocol(
@@ -144,6 +145,8 @@ const dragEvents = Effect.fnUntraced(function*(
     yield* dragEvent("dragEnter")
     if (event.type !== "up") return
   }
+  // Once the drop is sent, the drag has used up the release, whether or not the drop is answered
+  if (event.type === "up") dropping?.()
   yield* dragEvent(event.type === "up" ? "drop" : "dragOver")
 })
 
@@ -1187,7 +1190,9 @@ export const dispatchInput = Effect.fnUntraced(
             const drag = state.drags.get(page.id)
             if (drag !== undefined && event.type !== "down") {
               // An intercepted HTML drag: moves are drag events, and the release drops it
-              yield* dragEvents(state, page, drag, event, sent).pipe(pointerOn(sent.target))
+              yield* dragEvents(state, page, drag, event, sent, () => Gestures.answered(events, current + 1)).pipe(
+                pointerOn(sent.target)
+              )
               break
             }
             // A move with a button held may start an HTML drag, which an interception lets Strider finish. Chromium
@@ -1429,6 +1434,8 @@ export const dispatchInput = Effect.fnUntraced(
             ).pipe(pointerCommand(sent.target))
             break
           case "Key": {
+            // A cancel holds back the keyup of its own press of Escape alone, which may never have been sent
+            if (event.key === "Escape" && event.type === "down") state.escapeCanceled.delete(page.id)
             const drag = state.drags.get(page.id)
             if (event.key === "Escape" && event.type === "down" && drag !== undefined) {
               const live = (target: TargetEntry) =>

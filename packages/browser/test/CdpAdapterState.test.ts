@@ -1684,6 +1684,36 @@ describe("CDP input into an iframe that goes away", () => {
       assert.deepStrictEqual(yield* recover, ["page keyUp"])
     }).pipe(Effect.scoped))
 
+  it.effect("does not resend a release answered before restoring a lifted modifier failed", () =>
+    Effect.gen(function*() {
+      const input = Input.make()
+      input.keys.push({ key: "Shift", code: "ShiftLeft", text: undefined })
+      const click = Input.click(input, { x: 10, y: 10 }, "left", 1, [])
+      const { page, recover, send, sent } = yield* cutShort("page mousePressed", click, input, false)
+      const before = sent.length
+      const keyDown = Deferred.makeUnsafe<void>()
+      const session = page.target.session
+      const original = session.send
+      // Shift's press is written again, and its reply never comes
+      Object.assign(session, {
+        send: (command: Protocol.Command<string, unknown, unknown>) =>
+          original(command).pipe(Effect.andThen((reply) => {
+            const params = command.params as { readonly type?: string }
+            return params.type === "rawKeyDown"
+              ? Deferred.succeed(keyDown, undefined).pipe(Effect.andThen(Effect.never))
+              : Effect.succeed(reply)
+          }))
+      })
+      yield* Input.restore(input, click, (events) =>
+        send(events).pipe(
+          Effect.raceFirst(Deferred.await(keyDown).pipe(Effect.andThen(Effect.fail("cut short"))))
+        ))
+      yield* Input.settle(input)
+      assert.deepStrictEqual(sent.slice(before), ["page mouseReleased", "page rawKeyDown"])
+      Object.assign(session, { send: original })
+      assert.deepStrictEqual(yield* recover, ["page rawKeyDown"])
+    }).pipe(Effect.scoped))
+
   it.effect("does not send a mouse release at the source after an intercepted drop was interrupted", () =>
     Effect.gen(function*() {
       const { page, sent, state, waiting } = yield* setup("never", "stays", true, undefined, "page drop")

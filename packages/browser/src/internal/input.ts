@@ -164,6 +164,13 @@ const clearOwed = (state: State, owed: ReadonlyArray<Owed>): void => {
   state.broken = rest.length === 0 ? Option.none() : Option.some({ ...state.broken.value, release: rest })
 }
 
+/**
+ * Removes from what is owed what the adapter says a failed dispatch of `sent`, built from `owed` one event for each
+ * entry in order, had answered.
+ */
+const clearAnswered = (state: State, owed: ReadonlyArray<Owed>, sent: ReadonlyArray<Adapter.InputEvent>): void =>
+  clearOwed(state, owed.slice(0, eventsAnswered.get(sent) ?? 0))
+
 /** Drops the releases whose iframe is gone from what the page is owed, and answers the rest of `owed`. */
 const stillOwed = (state: State, owed: ReadonlyArray<Owed>): ReadonlyArray<Owed> => {
   const gone = owed.filter((each) => each._tag === "Mouse" && each.holder?.gone === true)
@@ -194,6 +201,7 @@ export const recover = <E>(
           Effect.sync(() => {
             const accepted = Exit.isSuccess(exit) || isAcknowledged(sent)
             if (accepted) clearOwed(state, owed)
+            else clearAnswered(state, owed, sent)
             if (Option.isSome(current)) {
               current.value.noteCleanup(
                 accepted
@@ -254,7 +262,7 @@ export const restore = <E>(
             if (Exit.isSuccess(exit) || isAcknowledged(sent)) {
               handover.settled = true
               clearOwed(state, owed)
-            }
+            } else clearAnswered(state, live, sent)
           })
         )
       )
