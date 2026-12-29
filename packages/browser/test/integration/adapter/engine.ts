@@ -5609,6 +5609,7 @@ i::before {
 <h2 data-t>Every <select size="3" aria-label="Unit"><option>a</option></select> days</h2>
 <h2 data-t>Every <select aria-labelledby="other"><option>a</option><option selected>b</option></select> days</h2>
 <span id="other">ref</span>
+<label for="symbol">Every <svg width="9" height="9"><symbol><g role="menu" title="Unit"><text>a</text></g></symbol></svg> days</label> <input data-t id="symbol">
 <script>document.querySelector(".unchosen").selectedIndex = -1</script>`
             )
             assert.deepStrictEqual(namesOf(yield* send(marked)), [
@@ -5629,7 +5630,8 @@ i::before {
               "Every days",
               "Every Unit days",
               "Every Unit days",
-              "Every b days"
+              "Every b days",
+              "Every Unit days"
             ])
           }), timeout)
 
@@ -5678,11 +5680,16 @@ i::before {
             // Hidden by its style, and inert: both count with hidden elements included
             const { send } = yield* open(
               backend,
-              `<button><span style="display:none">Save</span></button><button><span inert>Save</span></button>`
+              `<button><span style="display:none">Save</span></button><button><span inert>Save</span></button>
+<h2>Every <button role="combobox"><span style="display:none">other</span></button></h2>`
             )
             assert.strictEqual(
               count(yield* send({ op: "count", steps: [role("button", text("Save", true), true)] })),
               2
+            )
+            assert.strictEqual(
+              count(yield* send({ op: "count", steps: [role("heading", text("Every other", true), true)] })),
+              1
             )
           }), timeout)
 

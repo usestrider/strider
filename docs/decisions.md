@@ -2670,7 +2670,9 @@ the first `role` token Chromium knows, even one a role query passes over ([Share
 text field with text in it gives that text, ahead of its own `aria-labelledby`, `aria-label`, and label, and an empty
 one, or a password field, which gives none, is named as any other element is, by the first of its `aria-labelledby`,
 `aria-label`, label, title, or placeholder that gives a name, as in Chromium (a disabled search or number field with a
-presentation role inside a hidden reference counts as empty, unless the reference names it), and a `<select>`,
+presentation role inside a hidden reference counts as empty, unless the reference names it). A combobox, listbox,
+menu, or range role follows the same rule: one with a value gives it ahead of its `aria-labelledby`, and one with none
+is named as any other element is. A `<select>`,
 `<meter>`, or `<progress>` whose role isn't a control's gives none of what it holds, though a `<progress>` inside
 `display: none` does, and so does a disabled `<select>` with a presentation role unless a reference names it itself. A
 `suggestion`'s title counts only when it can take focus, and the spaces a `<br>` or a box adds go by the same first
