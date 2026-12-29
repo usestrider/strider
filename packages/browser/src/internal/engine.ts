@@ -4086,8 +4086,8 @@ export function engine(
 
   /**
    * The languages whose case mappings differ from the language-neutral ones, which Chromium applies: Turkish and
-   * Azerbaijani dotted and dotless `i`, Lithuanian's retained dot, and Greek's accents, which uppercase drops, but for the tonos of a lone
-   * accented eta.
+   * Azerbaijani dotted and dotless `i`, Lithuanian's retained dot, and Greek's accents, which uppercase drops, but for
+   * the tonos of a lone accented eta.
    */
   const CASED_LANGUAGES = new Set(["tr", "az", "lt", "el"])
 
