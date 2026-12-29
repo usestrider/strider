@@ -3337,7 +3337,7 @@ export function engine(
     readonly visited: Set<Element>
     /** The elements whose own text, not what their `aria-labelledby` names, is in the name. */
     readonly given: Set<Element>
-    /** What reading again has cost so far, against `REPEAT_LIMIT`. */
+    /** What ARIA references have met again so far, against `REPEAT_LIMIT`. */
     readonly repeated: { cost: number }
   }
 
@@ -3352,6 +3352,8 @@ export function engine(
      * a native label, legend, or caption.
      */
     readonly rereads: boolean
+    /** Inside an element whose text counts against `REPEAT_LIMIT` as a whole, so nothing under it counts its own. */
+    readonly charging: boolean
     /** Inside an `aria-labelledby` traversal, so `aria-labelledby` isn't followed again. */
     readonly labelledBy: boolean
     /**
@@ -3478,9 +3480,10 @@ export function engine(
    */
   const COPY_DEPTH = 256
   /**
-   * How much one name's ARIA references read again, so no page's references make a name take unbounded time. Each
-   * element met again costs one, whether it's read or passed over, and each UTF-16 code unit a repeated reference
-   * gives costs one.
+   * How much one name's ARIA references meet again before they give nothing more. Each element met again costs one,
+   * whether it's read or passed over, and so does each UTF-16 code unit of the text it gives, counted once where
+   * elements met again are nested. First reads cost nothing, and comments aren't counted. A description's references
+   * share one total, and each `aria-errormessage` target has its own.
    */
   const REPEAT_LIMIT = 10_000
 
@@ -5004,9 +5007,12 @@ export function engine(
   // Propagate only the chosen, nonempty name. Failed naming alternatives must not taint a public label.
   const nameOfElement = (element: Element, context: NameContext): string => {
     const had = context.given.has(element)
+    // An element a reference meets again counts the whole text it gives, the copies and new wrappers inside included
+    const again = context.embedded === "reference" && !context.charging && context.visited.has(element)
     const previous = context.contribution.fieldContent
     if (provenance) context.contribution.fieldContent = false
-    const value = nameOfElementValue(element, context)
+    const value = nameOfElementValue(element, again ? { ...context, charging: true } : context)
+    if (again) context.repeated.cost += value.length
     if (provenance) {
       context.contribution.fieldContent = previous || (context.contribution.fieldContent && value.trim() !== "")
     }
@@ -5029,14 +5035,6 @@ export function engine(
     if (element !== nameRoot) return
     const sources = context.includeHidden ? hiddenNameSources : nameSources
     if (source !== "label" || !sources.has(element)) sources.set(element, source)
-  }
-
-  /** A reference's text. Where its target was read before, the text counts against `REPEAT_LIMIT`. */
-  const referencedName = (target: Element, context: NameContext): string => {
-    const again = context.visited.has(target)
-    const name = nameOfElement(target, context)
-    if (again) context.repeated.cost += name.length
-    return name
   }
 
   /** Whether the traversal leaves an element out as hidden. */
@@ -5442,7 +5440,7 @@ export function engine(
         (copied === undefined || inCopy(target, copied, heldInCopy)) && (!undrawn || isTitleOrDesc(target))
       )
       const parts = targets.map((target) =>
-        referencedName(target, {
+        nameOfElement(target, {
           ...context,
           labelledBy: true,
           traversed: new Set(),
@@ -5766,6 +5764,7 @@ export function engine(
           ...nameReads(),
           traversed: new Set(),
           rereads: true,
+          charging: false,
           labelledBy: false,
           hiddenReference: false,
           embedded: "self",
@@ -5790,6 +5789,7 @@ export function engine(
     ...reads,
     traversed: new Set(),
     rereads: true,
+    charging: false,
     labelledBy: true,
     hiddenReference: hiddenFromAccessibility(target),
     embedded: "reference",
@@ -5825,7 +5825,7 @@ export function engine(
     if (targets.length === 0) return null
     // A description reads a native label once across its references, as Chromium does
     const shared = attribute === "aria-describedby" ? nameReads() : undefined
-    return targets.map((target) => referencedName(target, referenceContext(target, includeHidden, shared))).join(" ")
+    return targets.map((target) => nameOfElement(target, referenceContext(target, includeHidden, shared))).join(" ")
   }
 
   /**
@@ -5861,6 +5861,7 @@ export function engine(
             const context = referenceContext(element, includeHidden)
             // Its content is being read, so a reference inside it doesn't repeat it
             context.visited.add(element)
+            context.traversed.add(element)
             context.given.add(element)
             return contentOf(element, context)
           }

@@ -5288,6 +5288,23 @@ i::before {
                 `<span id=v>${"a<!---->".repeat(100)}</span><button data-t aria-labelledby="${
                   "v ".repeat(200)
                 }"></button>`
+              ],
+              // Elements that own the same one count its text each time after the first, and so do copies a `<use>` draws
+              [
+                Array.from({ length: 11 }, () =>
+                  "b".repeat(1000)).join(" "),
+                `${
+                  Array.from({ length: 20 }, (_, i) => `<span id=w${i} aria-owns=ww></span>`).join("")
+                }<span id=ww>${"b".repeat(1000)}</span><button data-t aria-labelledby="${
+                  Array.from({ length: 20 }, (_, i) =>
+                    `w${i}`).join(" ")
+                }"></button>`
+              ],
+              [
+                Array.from({ length: 11 }, () =>
+                  "c".repeat(1000)).join(" "),
+                `<svg width=0 height=0><symbol id=sy><text>${"c".repeat(1000)}</text></symbol></svg>
+<svg id=us><use href="#sy"/></svg><button data-t aria-labelledby="${"us ".repeat(20)}"></button>`
               ]
             ]
             const { send } = yield* open(

@@ -2693,14 +2693,16 @@ ARIA leaves hidden content out, the page asked for that, and this is a common wa
 ## `aria-labelledby` doesn't repeat shown text
 
 A name reads an element once from content and native labels. An `aria-labelledby` can read one again: a hidden target
-each time, and each target of the named element's own list, or of `aria-describedby`, afresh, though the named element
-only once. Inside content, or a native label, legend, or caption, it gives nothing for shown text the name already has,
-as accname 1.2, Firefox, and Playwright have it. An element that gave nothing, such as a hidden label passed before the
-icon that points at it, doesn't count as read. One name's repeated reads are limited to 10,000, counting each element
-met again and each character repeated, so references stay bounded in work, not only in number. Rejected: repeating shown
-text as Chromium does, which lengthens the names of headings with a self-referring link and of options whose checkbox is
-labelled by their text, breaking exact matches against one browser's behavior; and reading each element once whatever
-refers to it, which left an icon after its hidden label unnamed.
+each time (unless hidden elements are included, when its text counts as shown), and each target of the named element's
+own list, or of `aria-describedby`, afresh, though the named element only once. Inside content, or a native label,
+legend, or caption, it gives nothing for shown text the name already has, as accname 1.2, Firefox, and Playwright have
+it. An element that gave nothing, such as a hidden label passed before the icon that points at it, doesn't count as
+read. What one name's references meet again is limited to 10,000, counting each element, and each UTF-16 code unit of
+the text it gives, once where they nest. First reads and comments aren't counted, so the limit stops text and elements
+multiplying, without bounding a name's time on every page. Rejected: repeating shown text as Chromium does, which
+lengthens the names of headings with a self-referring link and of options whose checkbox is labelled by their text,
+breaking exact matches against one browser's behavior; and reading each element once whatever refers to it, which left
+an icon after its hidden label unnamed.
 
 ## Native names are the ones Chromium computes where the specifications and Playwright disagree
 
