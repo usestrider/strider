@@ -217,7 +217,7 @@ export const handedOffScheme = (url: string) => {
 
 /**
  * Whether Firefox lets a page send its own tab to a `data:` URL of this media type, whatever its parameters, such as a
- * charset. It blocks the others there, though not in an iframe.
+ * charset. By default it blocks the others there, though not in an iframe; a preference turns that off.
  */
 export const opensDataType = (type: string) => {
   const essence = type.split(";", 1)[0]!.trim().toLowerCase()

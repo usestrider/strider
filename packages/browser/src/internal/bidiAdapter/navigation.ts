@@ -392,12 +392,14 @@ const shown = (navigable: NavigableEntry, url: string) => {
 
 /**
  * Settles a `data:` document whose response completed, when it may be one Firefox blocks: a page sending its own tab to
- * a type it doesn't open there. Firefox reports nothing after that response, so the page is asked, and an answer with
+ * a type it doesn't open there. It blocks that by default, and a launch whose preferences turn the block off asks
+ * nothing. Firefox reports nothing after that response, so the page is asked, and an answer with
  * no commit, download, or new start fails the navigation. Its answer can overtake the commit of a large document, so
  * it isn't asked where Firefox may go on to commit: for a command's navigation, a type it opens, or a URL the tab has
  * shown, as on a reload or a step back.
  */
 export const settleDataResponse = (state: State, params: Network.ResponseCompletedParameters) => {
+  if (!state.blocksDataNavigation) return
   const navigation = params.navigation === null ? undefined : state.navigations.get(params.navigation)
   if (navigation === undefined || navigation.ended || navigation.interrupted !== undefined) return
   const { navigable } = navigation
