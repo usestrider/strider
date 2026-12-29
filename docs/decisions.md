@@ -2363,6 +2363,13 @@ backend; `FileInput.remote` paths therefore can't be dropped.
 
 Role assertions, role locators, and snapshots use one DOM role computation, retaining HTML-AAM `generic` roles for plain elements such as `div`. This keeps existing locator and snapshot meaning consistent even where Playwright omits generic roles. An implicit `generic` is only HTML-AAM's fallback for an element with no role of its own, such as a bare `a`, a `span`, or an element whose role token is unknown, so it takes the name its author gives it with `aria-label`, `aria-labelledby`, or `title`, as in the browsers and Playwright; only an explicit `role="generic"` prohibits a name (an editor with a non-empty `aria-placeholder` is still named, as under any role that prohibits a name), and a presentation conflict on an element whose implicit role is `generic` is resolved as for an element with no role. Presentation conflicts and required-child inheritance are resolved in that shared computation, including inherited-role exceptions on the child and cancellation on its parent. Tabindex focusability uses HTML integer parsing: skip ASCII whitespace, accept an optional sign and leading ASCII digits, and ignore trailing text. This agrees with native focus behavior for `0.5` and `2abc`; copying Playwright’s JavaScript number conversion would reject `2abc` and accept non-ASCII leading whitespace. Focusable, for that conflict, means what takes focus: an element that isn't disabled and is one of these: an element with an integer `tabindex`; a button, select, textarea, or input other than `hidden`; an `a` or `area` with `href`, or an SVG `a` with `xlink:href`, outside an editor; and an editing host or the body of an editable page. Inheriting editability, having its own `contenteditable` inside another editor, being a link (HTML or SVG) there, or being a `details` doesn't by itself make an element focusable. So unlike Playwright's, a link in an editor and a `details` element with no `tabindex` or global ARIA attribute keep `role="none"`, as in Chromium. Rejected: a matcher-specific role model that changes the meaning of the same element between querying, asserting, and inspecting it; copying upstream inheritance where it conflicts with ARIA's focusability or global-property exceptions; dropping the implicit `generic` role to match Playwright, which would change what role locators and snapshots find; and prohibiting a name on an implicit `generic`, which drops labels the browsers and Playwright keep.
 
+The role computation knows the roles Playwright knows, and passes over the others Chromium knows: ARIA 1.3's newer
+ones, such as `comment` and `suggestion`, and those of the graphics and digital publishing modules. Markdown renderers
+and document converters write footnote links as `<a href role="doc-noteref">`, and they stay links to a query and a
+snapshot, as in Playwright; only [names from content](#names-from-content-follow-the-descendant-rule-of-w3caria1821) go
+by these roles. Rejected: giving them as Chromium does, so that `getByRole("link")` would no longer find those links
+and a snapshot would no longer call them links.
+
 ## Retrying CSS assertion cardinality
 
 CSS expectations retry missing and multiple matches until exactly one element matches, even under negation.
@@ -2657,8 +2664,16 @@ content. A native label, legend, caption, or figcaption follows the same rule, s
 its content to a field's name, though its label or title still counts, and neither rule takes a ruby annotation, an
 `<rt>` with no role of its own. An `address`, a `details` with no role of its own, an SVG group, `role=math` but not
 MathML's `math`, the role lists Chromium reads as `graphics-object`, `doc-subtitle`, or a DPub link role, and, in a
-label, what a `<symbol>` holds where it's written count though the list leaves them out, as in Chromium. Inside an
-`aria-labelledby` or `aria-describedby` target, every descendant counts. Chromium never names a figure from its
+label, what a `<symbol>` holds where it's written count though the list leaves them out, as in Chromium. The role is
+the first `role` token Chromium knows, even one a role query passes over ([Shared DOM roles](#shared-dom-roles)), so a
+`comment` or a `doc-chapter` contributes none of its content. The element decides some of this, not its role: a native
+text field with text in it gives that text (a password field gives none, nor does a disabled search or number field with a
+presentation role inside a hidden reference, unless the reference names it), an empty one whose role is neither a text
+box's nor another control's goes on to its title or placeholder, and a `<select>`, `<meter>`, or `<progress>` whose role
+isn't a control's gives none of what it holds, though a `<progress>` inside `display: none` does, and so does a disabled
+`<select>` with a presentation role unless a reference names it itself. A `suggestion`'s title counts only when it can
+take focus, and the spaces a `<br>` or a box adds go by the same first token as the content. Inside an
+`aria-labelledby` or `aria-describedby` target, every other descendant counts. Chromium never names a figure from its
 `figcaption`; Strider does, as HTML-AAM, Playwright, and Firefox do. A `table` with a `caption` element is the
 exception, as in Chromium: it gives its content only when the innermost of those traversals is an ARIA reference, so not
 through a native label inside one, unless its role is `none` or `presentation`. Chromium, Firefox, and Playwright
@@ -2679,13 +2694,13 @@ ARIA leaves hidden content out, the page asked for that, and this is a common wa
 
 A name reads an element once from content and native labels. An `aria-labelledby` can read one again: a hidden target
 each time, and each target of the named element's own list, or of `aria-describedby`, afresh, though the named element
-only once. Inside content, or a native label, legend, or caption, it gives nothing for shown text the name already
-has, as accname 1.2, Firefox, and Playwright have it. An element that gave nothing, such as a hidden label passed
-before the icon that points at it, doesn't count as read. One name's repeated reads are limited to 10,000, counting each
-element met again and each character repeated, so references stay bounded in work, not only in number. Rejected: repeating shown text as Chromium does, which lengthens the names of headings with a
-self-referring link and of options whose checkbox is labelled by their text, breaking exact matches against one
-browser's behavior; and reading each element once whatever refers to it, which left an icon after its hidden label
-unnamed.
+only once. Inside content, or a native label, legend, or caption, it gives nothing for shown text the name already has,
+as accname 1.2, Firefox, and Playwright have it. An element that gave nothing, such as a hidden label passed before the
+icon that points at it, doesn't count as read. One name's repeated reads are limited to 10,000, counting each element
+met again and each character repeated, so references stay bounded in work, not only in number. Rejected: repeating shown
+text as Chromium does, which lengthens the names of headings with a self-referring link and of options whose checkbox is
+labelled by their text, breaking exact matches against one browser's behavior; and reading each element once whatever
+refers to it, which left an icon after its hidden label unnamed.
 
 ## Native names are the ones Chromium computes where the specifications and Playwright disagree
 
