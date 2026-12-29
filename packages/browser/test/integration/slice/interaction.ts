@@ -12332,6 +12332,8 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               const page = yield* newPage
               yield* page.goto(url)
               const greeting = page.locator("#greeting")
+              // Keeps the engine's install out of the timed expectations
+              yield* greeting.pipe(Expect.toHaveText("Hello secret World"))
               const fails = <E>(effect: Effect.Effect<void, E>) =>
                 effect.pipe(
                   Deadline.within("200 millis"),
