@@ -2700,6 +2700,11 @@ user_pref("browser.startup.homepage", "https://example.com/");
           const blocks = FirefoxLauncher.blocksDataNavigation
           assert.isFalse(blocks({}, `user_pref("${name}", true)\n`, `user_pref("${name}", false);\n`))
           assert.isTrue(blocks({}, `user_pref("${name}", false)\n`, ""))
+          // It drops the statement after an incomplete one too, and after two, the one after the second
+          const other = `user_pref("app.other", true)\n`
+          assert.isTrue(blocks({}, `${other}user_pref("${name}", false);\n`, ""))
+          assert.isTrue(blocks({}, `${other}${other}user_pref("${name}", false);\n`, ""))
+          assert.isFalse(blocks({}, `${other}user_pref("app.next", 1);\nuser_pref("${name}", false);\n`, ""))
         }))
 
       it.effect("reads whether Firefox will block data: navigations, from the launch's prefs and then the profile", () =>
