@@ -35,7 +35,6 @@ import * as WorldNames from "../worldNames.ts"
 import * as Carry from "./carry.ts"
 import type * as Input from "./input.ts"
 import * as SystemAccess from "./systemAccess.ts"
-import type { FrameChange } from "./tree.ts"
 
 // ── Entries ───────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -313,6 +312,13 @@ export const heldBy = (request: RequestEntry): HeldCommand | undefined => {
     if (held.request === request) return held
   }
   return undefined
+}
+
+/** A frame's context that Firefox announced as created or destroyed, and when the announcement was received. */
+export interface FrameChange {
+  readonly created: boolean
+  readonly info: BrowsingContext.Info
+  readonly received: number | undefined
 }
 
 /**

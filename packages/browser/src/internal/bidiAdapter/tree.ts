@@ -31,6 +31,7 @@ import {
   type DisplacedRealm,
   type DocumentEntry,
   type EmittedLogEntry,
+  type FrameChange,
   type HeldCommand,
   type NavigableEntry,
   type NavigationEntry,
@@ -1086,13 +1087,6 @@ export const addTree = (
   const navigable = addNavigable(state, withParent, adopted)
   for (const child of withParent.children ?? []) addTree(state, child, adopted, withParent.context)
   return navigable
-}
-
-/** A frame's context that Firefox announced as created or destroyed, and when the announcement was received. */
-export interface FrameChange {
-  readonly created: boolean
-  readonly info: BrowsingContext.Info
-  readonly received: number | undefined
 }
 
 /** Records a frame's change for each read of a restored page's frames under way. */
