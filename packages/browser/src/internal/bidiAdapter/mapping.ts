@@ -214,3 +214,13 @@ export const handedOffScheme = (url: string) => {
   const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(url)?.[1]?.toLowerCase()
   return scheme === undefined || ownSchemes.has(scheme) ? undefined : scheme
 }
+
+/**
+ * Whether Firefox lets a page send its own tab to a `data:` URL of this media type, whatever its parameters, such as a
+ * charset. By default it blocks the others there, though not in an iframe; a preference turns that off.
+ */
+export const opensDataType = (type: string) => {
+  const essence = type.split(";", 1)[0]!.trim().toLowerCase()
+  return (essence.startsWith("image/") && essence !== "image/svg+xml") ||
+    essence === "application/json" || essence === "text/json" || essence === "application/pdf"
+}

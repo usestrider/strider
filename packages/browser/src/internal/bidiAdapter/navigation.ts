@@ -10,6 +10,7 @@ import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Option from "effect/Option"
 import * as BrowsingContext from "../../bidi-protocol/BrowsingContext.ts"
+import type * as Network from "../../bidi-protocol/Network.ts"
 import * as Script from "../../bidi-protocol/Script.ts"
 import type * as PageNavigation from "../../PageNavigation.ts"
 import type * as Protocol from "../../protocol/Protocol.ts"
@@ -21,7 +22,7 @@ import * as Urls from "../urls.ts"
 import * as WorldNames from "../worldNames.ts"
 import * as Cleanup from "./cleanup.ts"
 import { applyCache } from "./declare.ts"
-import { errorPage, errorText, handedOffScheme, intended, originOf } from "./mapping.ts"
+import { errorPage, errorText, handedOffScheme, intended, opensDataType, originOf } from "./mapping.ts"
 import {
   type CacheHold,
   type DocumentEntry,
@@ -331,12 +332,13 @@ const askReplaced = (
   state: State,
   navigable: NavigableEntry,
   navigation: NavigationEntry,
-  interrupted: NonNullable<NavigationEntry["interrupted"]>
+  interrupted: NonNullable<NavigationEntry["interrupted"]>,
+  evidence = "bidi:browsingContext.navigationFailed"
 ) =>
   askPage(state, navigable).pipe(
     Effect.andThen(state.buffer.run(() => {
       if (navigable.removed || navigation.interrupted !== interrupted || interrupted.by !== undefined) return
-      endInterrupted(state, navigation, "bidi:browsingContext.navigationFailed")
+      endInterrupted(state, navigation, evidence)
     }))
   )
 
@@ -379,6 +381,40 @@ export const settleDropped = (state: State, navigation: NavigationEntry) => {
   }
   navigation.interrupted = { by: undefined, error }
   state.buffer.later(askReplaced(state, navigable, navigation, navigation.interrupted))
+}
+
+/** Whether a tab has had a document at this URL, fragments aside. */
+const shown = (navigable: NavigableEntry, url: string) => {
+  const bare = (url: string) => url.split("#", 1)[0]
+  const target = bare(url)
+  return [navigable.document?.url ?? "", ...navigable.past.keys()].some((known) => bare(known) === target)
+}
+
+/**
+ * Settles a `data:` document whose response completed, when it may be one Firefox blocks: a page sending its own tab to
+ * a type it doesn't open there. It blocks that by default, and a launch whose preferences turn the block off asks
+ * nothing. Firefox reports nothing after that response, so the page is asked, and an answer with
+ * no commit, download, or new start fails the navigation. Its answer can overtake the commit of a large document, so
+ * it isn't asked where Firefox may go on to commit: for a command's navigation, a type it opens, or a URL the tab has
+ * shown, as on a reload or a step back.
+ */
+export const settleDataResponse = (state: State, params: Network.ResponseCompletedParameters) => {
+  if (!state.blocksDataNavigation) return
+  const navigation = params.navigation === null ? undefined : state.navigations.get(params.navigation)
+  if (navigation === undefined || navigation.ended || navigation.interrupted !== undefined) return
+  const { navigable } = navigation
+  const { mimeType, url } = params.response
+  if (
+    navigable.parent !== undefined || navigation.fromCommand || navigable.navigationCommands.has(navigation.id) ||
+    opensDataType(mimeType) || shown(navigable, url)
+  ) return
+  navigation.interrupted = {
+    by: undefined,
+    error: `Firefox doesn't let a page send its tab to a data: URL of type ${mimeType}`
+  }
+  state.buffer.later(
+    askReplaced(state, navigable, navigation, navigation.interrupted, "bidi:network.responseCompleted")
+  )
 }
 
 /** A later command replaces the navigations still waiting to start for commands that have failed. */

@@ -17456,3 +17456,173 @@ describe("a page's navigation to a scheme Firefox doesn't load itself", () => {
       assert.notStrictEqual(opened!.navigation, scheme!.navigation)
     }))
 })
+
+describe("a page's navigation to a data: URL", () => {
+  // Firefox sends nothing after the response of a `data:` document it blocks in a top frame: no commit and no
+  // failure. The page's answer, held here until the case's events are applied, shows that none is coming.
+  const pageLoads = Effect.fnUntraced(function*() {
+    const answer = yield* Deferred.make<void>()
+    const { facts, page, sent, state } = yield* withPage({
+      "script.evaluate": Effect.as(Deferred.await(answer), {
+        type: "success",
+        realm: "R",
+        result: { type: "number", value: 0 }
+      })
+    })
+    const handlers = Contexts.register(Network.register(Navigation.register(Kit.handlers<State.Event>())))
+    const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+    const info = (navigation: string, url: string, context = "C1") => ({ context, navigation, url, timestamp: 1 })
+    const start = (navigation: string, url: string, context?: string) =>
+      event("browsingContext.navigationStarted", info(navigation, url, context))
+    const respond = (navigation: string, url: string, mimeType: string, context = "C1") =>
+      event("network.responseCompleted", {
+        ...info(navigation, url, context),
+        redirectCount: 0,
+        isBlocked: false,
+        request: { request: `request-${navigation}`, url, method: "GET", headers: [], destination: "document" },
+        response: { url, mimeType, status: 200, statusText: "OK", protocol: "data", headers: [], fromCache: false }
+      })
+    const commit = (navigation: string, url: string) =>
+      event("browsingContext.navigationCommitted", info(navigation, url))
+    const settle = Effect.gen(function*() {
+      for (let turn = 0; turn < 10; turn++) yield* Effect.yieldNow
+      yield* state.buffer.flush
+    })
+    /** Answers the page's evaluation, then returns how each navigation ended. */
+    const answered = Effect.gen(function*() {
+      yield* Deferred.succeed(answer, undefined)
+      yield* settle
+      return facts.flatMap((fact) => fact._tag === "NavigationEnded" ? [fact] : [])
+    })
+    const asked = Effect.as(settle, Effect.sync(() => sent.filter((method) => method === "script.evaluate").length))
+    return { answered, asked: Effect.flatten(asked), commit, event, info, page, respond, start, state }
+  })
+
+  const html = "data:text/html,x"
+
+  it.effect("fails a navigation Firefox blocks once the page answers with nothing committed", () =>
+    Effect.gen(function*() {
+      const { answered, respond, start, state } = yield* pageLoads()
+      start("A", html)
+      const id = state.navigations.get("A")!.id
+      respond("A", html, "text/html")
+      const [ended, ...others] = yield* answered
+      assert.isEmpty(others)
+      assert.strictEqual(ended!.navigation, id)
+      assert(ended!.outcome._tag === "Failed", ended!.outcome._tag)
+      assert.match(ended!.outcome.error, /data: URL of type text\/html/)
+    }))
+
+  it.effect("asks nothing where Firefox is set to block no data: navigation", () =>
+    Effect.gen(function*() {
+      const { answered, asked, commit, respond, start, state } = yield* pageLoads()
+      state.blocksDataNavigation = false
+      start("A", html)
+      respond("A", html, "text/html")
+      assert.strictEqual(yield* asked, 0)
+      assert.isEmpty(yield* answered)
+      commit("A", html)
+      assert.deepStrictEqual((yield* answered).map((end) => end.outcome._tag), ["Committed"])
+    }))
+
+  it.effect("ends a download as one, announced before the page answers", () =>
+    Effect.gen(function*() {
+      const { answered, event, info, respond, start } = yield* pageLoads()
+      const url = "data:application/zip,x"
+      start("A", url)
+      respond("A", url, "application/zip")
+      event("browsingContext.downloadWillBegin", { ...info("A", url), download: "D", suggestedFilename: "x.zip" })
+      assert.deepStrictEqual((yield* answered).map((end) => end.outcome._tag), ["Download"])
+    }))
+
+  it.effect("asks nothing for a type Firefox opens, whose commit can follow the answer", () =>
+    Effect.gen(function*() {
+      const { answered, asked, commit, respond, start } = yield* pageLoads()
+      const url = "data:application/json,{}"
+      start("A", url)
+      respond("A", url, "application/json")
+      assert.strictEqual(yield* asked, 0)
+      assert.isEmpty(yield* answered)
+      commit("A", url)
+      assert.deepStrictEqual((yield* answered).map((end) => end.outcome._tag), ["Committed"])
+    }))
+
+  it.effect("asks nothing for a type Firefox opens that names its charset", () =>
+    Effect.gen(function*() {
+      const { answered, asked, commit, respond, start } = yield* pageLoads()
+      const url = "data:application/json;charset=utf-8,{}"
+      start("A", url)
+      // Firefox keeps the charset in the response's type
+      respond("A", url, "application/json;charset=utf-8")
+      assert.strictEqual(yield* asked, 0)
+      assert.isEmpty(yield* answered)
+      commit("A", url)
+      assert.deepStrictEqual((yield* answered).map((end) => end.outcome._tag), ["Committed"])
+    }))
+
+  it.effect("waits for the commit of a reload of, and a step back to, a data: page the tab showed", () =>
+    Effect.gen(function*() {
+      const { answered, asked, commit, respond, start } = yield* pageLoads()
+      const other = "http://example.test/"
+      start("A", html)
+      commit("A", html)
+      // A reload, then a step back after another document
+      start("B", html)
+      respond("B", html, "text/html")
+      assert.strictEqual(yield* asked, 0)
+      commit("B", html)
+      start("C", other)
+      commit("C", other)
+      start("D", html)
+      respond("D", html, "text/html")
+      assert.strictEqual(yield* asked, 0)
+      commit("D", html)
+      assert.deepStrictEqual(
+        (yield* answered).map((end) => end.outcome._tag),
+        ["Committed", "Committed", "Committed", "Committed"]
+      )
+    }))
+
+  it.effect("supersedes a blocked navigation with one that starts before the page answers", () =>
+    Effect.gen(function*() {
+      const { answered, respond, start, state } = yield* pageLoads()
+      start("A", html)
+      const first = state.navigations.get("A")!.id
+      respond("A", html, "text/html")
+      start("B", "http://example.test/")
+      const by = state.navigations.get("B")!.id
+      const ended = yield* answered
+      assert.deepStrictEqual(ended.map((end) => [end.navigation, end.outcome]), [[first, { _tag: "Superseded", by }]])
+    }))
+
+  it.effect("leaves a goto to a data: URL, which Firefox opens, to its commit", () =>
+    Effect.gen(function*() {
+      const { answered, asked, commit, page, respond, start, state } = yield* pageLoads()
+      const goto = Kit.expect(state.ids, page.expected, html)
+      start("A", html)
+      respond("A", html, "text/html")
+      assert.strictEqual(yield* asked, 0)
+      commit("A", html)
+      const [ended, ...others] = yield* answered
+      assert.isEmpty(others)
+      assert.strictEqual(ended!.navigation, goto)
+      assert.strictEqual(ended!.outcome._tag, "Committed")
+    }))
+
+  it.effect("leaves an iframe's data: document to its commit", () =>
+    Effect.gen(function*() {
+      const { asked, respond, start, state } = yield* pageLoads()
+      Tree.addNavigable(state, {
+        context: "C2" as BrowsingContext.BrowsingContext,
+        userContext: "default",
+        parent: "C1",
+        originalOpener: null,
+        url: "about:blank"
+      }, false)
+      // The frame asks its own readiness as it's added
+      const before = yield* asked
+      start("A", html, "C2")
+      respond("A", html, "text/html", "C2")
+      assert.strictEqual(yield* asked, before)
+    }))
+})

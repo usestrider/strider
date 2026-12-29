@@ -843,6 +843,7 @@ export const startNavigation = (
     sameDocument,
     traversal: initiatedAs === "traversal",
     documentHop: undefined,
+    fromCommand: expected !== undefined && expected !== null,
     destinations: new Set([Kit.normalize(url)]),
     status: undefined,
     ended: false
