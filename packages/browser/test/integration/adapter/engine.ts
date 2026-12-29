@@ -7273,6 +7273,44 @@ src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">`
             )
           }), timeout)
 
+        it.effect("a name from content goes by a role that role queries pass over", () =>
+          Effect.gen(function*() {
+            const button = (content: string) =>
+              `<button data-t>one${content}two</button>`
+            const span = (role: string, attributes = "") =>
+              `<span role="${role}" ${attributes}>word</span>`
+            const rows: ReadonlyArray<readonly [html: string, role: string, name: string]> = [
+              [button(span("comment")), "button", "onetwo"],
+              [`<label for="f">one${span("doc-chapter")}two</label><input data-t id="f">`, "textbox", "onetwo"],
+              [button(span("comment button")), "button", "onetwo"],
+              [button(span("doc-noteref button")), "button", "onewordtwo"],
+              // No browser knows doc-foo, so the next token decides
+              [button(span("doc-foo button")), "button", "one word two"],
+              [button(span("comment", `title="tip"`)), "button", "one tip two"],
+              [button(span("suggestion", `title="tip"`)), "button", "onetwo"],
+              [button(`<svg><g role="comment"><text>word</text></g></svg>`), "button", "one two"],
+              [button(`<svg role="graphics-symbol"></svg>`), "button", "one two"],
+              // A native text field gives its value whatever its role
+              [button(`<input role="comment" value="val">`), "button", "one val two"],
+              [button(span("comment textbox")), "button", "onetwo"],
+              // A role query passes these roles over
+              [`<a href="#x" data-t role="doc-noteref">1</a>`, "link", "1"],
+              [`<svg data-t role="comment"><text>word</text></svg>`, "img", ""]
+            ]
+            const { send } = yield* open(
+              backend,
+              rows.map(([html]) =>
+                `<div>${html}</div>`
+              ).join("")
+            )
+            const response = yield* send(marked)
+            assert(response._tag === "Roles", JSON.stringify(response))
+            assert.deepStrictEqual(
+              rows.map(([html], index) => [html, response.roles[index]?.role, response.roles[index]?.name]),
+              rows.map((row) => [...row])
+            )
+          }), timeout)
+
         it.effect("an svg use names the element around it from the copy it draws of an element of its own tree", () =>
           Effect.gen(function*() {
             const path = `<path d="M0 0h5v5z"/>`
