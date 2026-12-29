@@ -734,15 +734,13 @@ describe("CDP input into an iframe that goes away", () => {
     reply: boolean | "deadline" | "never" = true,
     // A key the page takes once the frame has ended and never answers, or doesn't answer in time
     unanswered?: { readonly key: string; readonly how: "deadline" | "never" },
-    // The mouse command, by its session and type, that is written and not answered the first time
-    stallAt?: string
+    // The command, by its session and type, that is written and not answered, once
+    stallAt?: string,
+    // How many of them are answered first
+    answeredFirst = 0
   ) {
-    let stalled = false
-    const stalls = (name: string) => {
-      if (stalled || name !== stallAt) return false
-      stalled = true
-      return true
-    }
+    let matching = 0
+    const stalls = (name: string) => name === stallAt && matching++ === answeredFirst
     const sent: Array<string> = []
     // Where each mouse command put the pointer, in the coordinates of the session it went on
     const points: Array<string> = []
@@ -1628,9 +1626,10 @@ describe("CDP input into an iframe that goes away", () => {
     stallAt: string,
     events: ReadonlyArray<Adapter.InputEvent>,
     input: Input.State = Input.make(),
-    framed = true
+    framed = true,
+    answeredFirst = 0
   ) {
-    const harness = yield* setup("never", "stays", true, undefined, stallAt)
+    const harness = yield* setup("never", "stays", true, undefined, stallAt, answeredFirst)
     const { child, frame, page, state } = harness
     const send = (each: ReadonlyArray<Adapter.InputEvent>) => CdpInput.dispatchInput(state, page.id, each)
     const running = yield* Effect.forkChild(framed ? harness.dispatch(events, true) : send(events))
@@ -1788,6 +1787,41 @@ describe("CDP input into an iframe that goes away", () => {
       assert.deepStrictEqual(yield* recover, ["child mouseReleased"])
       assert.deepStrictEqual(yield* recover, [])
     }).pipe(Effect.scoped))
+
+  const owedBy = (input: Input.State) =>
+    Option.match(input.broken, { onNone: () => [], onSome: (each) => each.release })
+
+  it.effect("owes only the key whose press is unanswered of those typed before it", () =>
+    Effect.gen(function*() {
+      const input = Input.make()
+      const events = ["a", "b", "c"].flatMap((typed) => Input.type(input, typed, "us")!)
+      yield* cutShort("page keyDown", events, input, false, 2)
+      assert.deepStrictEqual(owedBy(input), [{ _tag: "Key", type: "up", key: "c", code: "KeyC" }])
+    }).pipe(Effect.scoped))
+
+  it.effect("owes the second click's release alone where its press is unanswered", () =>
+    Effect.gen(function*() {
+      const input = Input.make()
+      const events = Input.click(input, { x: 10, y: 10 }, "left", 2)
+      yield* cutShort("child mousePressed", events, input, true, 1)
+      assert.deepStrictEqual(owedBy(input).map((each) => each._tag === "Mouse" && each.clickCount), [2])
+    }).pipe(Effect.scoped))
+
+  for (
+    const [title, stallAt] of [
+      ["lift is", "page keyUp"],
+      ["press again is", "page rawKeyDown"]
+    ] as const
+  ) {
+    it.effect(`presses a modifier again, and releases nothing, where its ${title} unanswered`, () =>
+      Effect.gen(function*() {
+        const input = Input.make()
+        input.keys.push({ key: "Control", code: "ControlLeft", text: undefined })
+        const events = Input.click(input, { x: 10, y: 10 }, "left", 1, [])
+        yield* cutShort(stallAt, events, input)
+        assert.deepStrictEqual(owedBy(input), [{ _tag: "Key", type: "down", key: "Control", code: "ControlLeft" }])
+      }).pipe(Effect.scoped))
+  }
 
   it.effect("releases a press on the page itself after an iframe was removed", () =>
     Effect.gen(function*() {
@@ -8910,7 +8944,8 @@ describe("CDP operations during held fact delivery", () => {
             }
             assert.isFalse(Input.isAcknowledged(press))
             Input.uncertain(input, "rejected release", press)
-            assert.isTrue(Option.isSome(input.broken))
+            // Every event was answered, so none of what it pressed is owed
+            assert.isTrue(Option.isNone(input.broken))
           })
         ).pipe(Effect.scoped)
     )
