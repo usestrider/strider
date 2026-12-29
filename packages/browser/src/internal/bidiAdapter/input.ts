@@ -570,13 +570,19 @@ export const dispatchInput = Effect.fnUntraced(
     const removedBefore = new Set(sources.map((source) => source.navigable).filter((each) => each.removed))
     // Firefox also rejects a command whose input navigates the document it is going to, or one above it, with an
     // error that says neither. What tells such a rejection from another is a cross-document navigation started,
-    // since the input began, in the context the input went to or in one above it
+    // since the input began, in the context the input went to or in one above it, and not known to have left the
+    // document in place, as a download does
     const startsBefore = new Map(
       sources.flatMap((source) => contextsAbove(source.navigable)).map((each) => [each, each.crossDocumentStarts])
     )
     const navigatedAway = (error: Protocol.ProtocolError, to: NavigableEntry) =>
       error.reason._tag === "Rejected" && error.reason.reason === "Unrecognized" &&
-      contextsAbove(to).some((each) => each.crossDocumentStarts !== startsBefore.get(each))
+      contextsAbove(to).some((each) => {
+        for (let start = startsBefore.get(each)! + 1; start <= each.crossDocumentStarts; start++) {
+          if (!each.keptStarts.has(start)) return true
+        }
+        return false
+      })
     // Set once a navigation cuts the input short: no more pointer or wheel input is sent, only what releases it,
     // and the keys
     let cut = false
@@ -654,15 +660,21 @@ export const dispatchInput = Effect.fnUntraced(
         })
       )
       if (!rejected) continue
-      if (navigable.page.removed || closingReason(state, navigable.page) !== undefined) {
-        return yield* Effect.fail(pageGone(state, navigable.page))
-      }
+      yield* stillOpen(state, navigable.page)
       cut = true
       yield* settleSource(source, true)
     }
-    if (cut) return { presses }
+    if (cut) {
+      // A page that closed during the releases took the input with it, whatever they answered
+      yield* stillOpen(state, navigable.page)
+      return { presses }
+    }
   }
 )
+
+/** Fails where the page is closing or gone. */
+const stillOpen = (state: State, page: NavigableEntry) =>
+  page.removed || closingReason(state, page) !== undefined ? Effect.fail(pageGone(state, page)) : Effect.void
 
 /** A page that closed under its input, as gone: for the reason it ended or is closing, and by script where none is known. */
 const pageGone = (state: State, page: NavigableEntry) =>

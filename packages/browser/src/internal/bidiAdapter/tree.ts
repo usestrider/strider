@@ -316,6 +316,7 @@ export const endNavigation = (
     navigation.starts.clear()
     if (outcome._tag === "Download" || outcome._tag === "NoContent" || outcome._tag === "SameDocument") {
       navigation.keptDocument = true
+      if (navigation.start !== undefined) navigation.navigable.keptStarts.add(navigation.start)
       // The window's new realm after an earlier download can have come while this one was in flight
       regainWindow(state, navigation.navigable)
     }
@@ -894,7 +895,7 @@ export const startNavigation = (
     navigation.overlaps = held.from
     held.from.overlaps = navigation
   }
-  if (!sameDocument) navigable.crossDocumentStarts++
+  if (!sameDocument) navigation.start = ++navigable.crossDocumentStarts
   navigable.navigations.set(bidi, navigation)
   state.navigations.set(bidi, navigation)
   state.buffer.emit({
@@ -976,6 +977,7 @@ export const addNavigable = (state: State, info: {
     heldCommands: new Map(),
     earlyDocumentRequests: new Map(),
     crossDocumentStarts: 0,
+    keptStarts: new Set(),
     removed: false
   }
   state.navigables.set(info.context, navigable)

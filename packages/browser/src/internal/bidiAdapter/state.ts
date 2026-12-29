@@ -155,6 +155,8 @@ export interface NavigableEntry extends Kit.NavigableNode<NavigableEntry> {
   readonly earlyDocumentRequests: Map<string, { readonly request: RequestEntry; readonly urls: Set<string> }>
   /** Cross-document navigations started on it, counted, so an answer asked before one knows it may be stale. */
   crossDocumentStarts: number
+  /** Which of those, by their count, ended leaving its document in place. */
+  readonly keptStarts: Set<number>
   /** The documents it had, by URL: what a restore from the back/forward cache restores. */
   readonly past: Map<string, L1Target.DocumentId>
   /**
@@ -347,6 +349,8 @@ export interface NavigationEntry extends Kit.NavigationNode {
   commandError?: string | undefined
   /** It ended as a download, with no content, or in the same document, which leaves the page's document in place. */
   keptDocument?: boolean | undefined
+  /** A cross-document start's number among its navigable's (`crossDocumentStarts`). */
+  start?: number | undefined
   /** Its identity committed the error page of an earlier navigation, whose document it is. */
   committedOthersErrorPage?: boolean | undefined
   /**

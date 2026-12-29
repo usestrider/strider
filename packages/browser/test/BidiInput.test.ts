@@ -596,6 +596,24 @@ describe("BiDi input that navigates the document it goes to", () => {
       assert.strictEqual(Option.getOrUndefined(Exit.findErrorOption(exit))?.reason._tag, "Protocol")
     }))
 
+  it.effect("is cut short by a navigation that follows one that became a download", () =>
+    Effect.gen(function*() {
+      const { exit } = yield* dispatching("page", click, (performed, event) =>
+        Effect.gen(function*() {
+          if (!pressing(performed)) return
+          const download = navigationStarted("page")
+          yield* event("browsingContext.navigationStarted", download)
+          yield* event("browsingContext.downloadWillBegin", {
+            ...download,
+            download: "file",
+            suggestedFilename: "file.pdf"
+          })
+          yield* event("browsingContext.navigationStarted", navigationStarted("page", "second"))
+          return failure
+        }))
+      assert.deepStrictEqual(exit, Exit.succeed({ presses: 1 }))
+    }))
+
   it.effect("reports the page gone if it closes during a rejected release after navigation", () =>
     Effect.gen(function*() {
       const { exit } = yield* dispatching("page", click, (performed, event) =>
