@@ -6,7 +6,16 @@
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import * as NodeSocket from "@effect/platform-node/NodeSocket"
 import { assert, describe, layer } from "@effect/vitest"
-import { Browser, Deadline, Har, NetworkRequest, NetworkResponse, PageNavigation, Trace } from "@usestrider/browser"
+import {
+  Browser,
+  Deadline,
+  Expect,
+  Har,
+  NetworkRequest,
+  NetworkResponse,
+  PageNavigation,
+  Trace
+} from "@usestrider/browser"
 import * as BrowsingContext from "@usestrider/browser/bidi-protocol/BrowsingContext"
 import * as Script from "@usestrider/browser/bidi-protocol/Script"
 import * as Session from "@usestrider/browser/bidi-protocol/Session"
@@ -155,6 +164,32 @@ describe("Firefox adapter, BiDi only", () => {
               })).pipe(Deadline.within("5 seconds"))
             }
           }).pipe(Effect.scoped, Effect.provide(Firefox.layer({ executablePath: executable }))),
+        timeout
+      )
+
+      it.effect(
+        "reports a commit when Firefox is configured to allow top-level data URLs",
+        () =>
+          Effect.gen(function*() {
+            const served = yield* site
+            const context = yield* Browser.newContext()
+            const page = yield* context.newPage
+            yield* page.goto(`${served.origin}/hello`, { waitUntil: "load" })
+            const next = yield* PageNavigation.next(page)
+            // With a large document an evaluation can finish before Firefox commits.
+            yield* page.evaluateInMainWorld(() => {
+              location.href = "data:text/html,<title>landed</title>" + "x".repeat(2_000_000)
+            })
+            const ended = yield* Effect.result(next)
+            yield* page.pipe(Expect.toHaveTitle("landed"))
+            assert.strictEqual(ended._tag, "Success")
+          }).pipe(
+            Effect.scoped,
+            Effect.provide(Firefox.layer({
+              executablePath: executable,
+              prefs: { "security.data_uri.block_toplevel_data_uri_navigations": false }
+            }))
+          ),
         timeout
       )
 
