@@ -5504,6 +5504,53 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           [root, id] as const
         ).pipe(Effect.flatMap((point) => page.mouse.click(point)))
 
+      it.effect(
+        "does not edit a frame after focus leaves it during insertText",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { origin } = yield* site
+            const page = yield* newPage
+            const child = fixtureUrl(
+              origin,
+              `<div contenteditable id="editor" style="height:80px">old</div>
+              <script>
+                // Return the real answer, then move focus before the next round on stock WebKit.
+                const hasFocus = Document.prototype.hasFocus
+                Document.prototype.hasFocus = function() {
+                  const focused = hasFocus.call(this)
+                  if (focused) queueMicrotask(() => parent.document.querySelector("input").focus())
+                  return focused
+                }
+              </script>`
+            )
+            yield* page.goto(
+              fixtureUrl(
+                origin,
+                `<input><div id="host"></div><script>
+                  window.inner = document.getElementById("host").attachShadow({ mode: "closed" })
+                  window.inner.innerHTML = ${JSON.stringify(shown("iframe", "frame", child))}
+                </script>`
+              ),
+              { waitUntil: "load" }
+            )
+            yield* clickIn(page, "inner", "frame")
+            const active = page.evaluateInMainWorld(() => document.activeElement?.localName)
+            assert.strictEqual(yield* active, "div")
+            yield* page.keyboard.insertText("x")
+            const value = yield* page.evaluateInMainWorld(() => {
+              const root = (window as unknown as { inner: ShadowRoot }).inner
+              return root.querySelector("iframe")!.contentDocument!.getElementById("editor")!.textContent
+            })
+            if (yield* fullySupports("frames.contentFrame")) {
+              assert.include(value!, "x")
+            } else {
+              assert.strictEqual(yield* active, "input")
+              assert.strictEqual(value, "old")
+            }
+          })),
+        timeout
+      )
+
       for (const tree of ["document", "open shadow root", "closed shadow root"] as const) {
         it.effect(
           `inserts text into a field in an object or embed document in the ${tree}, as in an iframe's`,
