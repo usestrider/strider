@@ -3279,9 +3279,9 @@ const hiddenFocus = (
 }
 
 /**
- * The child frame of `parent` whose document has the focus, and that document, for a focused element whose frame the backend can't name.
- * The children are asked at once and the first to say so wins, so one that is navigating or can't answer counts as
- * not having it. Fails as unsupported when none has it, as when the page's window has no system focus.
+ * The child frame of `parent` whose document has the focus, and that document, for a focused element whose frame the
+ * backend can't name. The children are asked at once and the first to say so wins, so one that is navigating or can't
+ * answer counts as not having it. Fails as unsupported when none has it, as when the page's window has no system focus.
  */
 const focusedChild = (
   runtime: Runtime,

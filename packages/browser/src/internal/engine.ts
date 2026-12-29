@@ -8635,8 +8635,8 @@ export function engine(
     return (SHADOW_HOSTS.includes(name) || name.includes("-")) && !dom.matches(active, ":focus")
   }
 
-  // The active element the last insertion answered `FocusHidden` for
-  let hiddenAt: Element | null = null
+  // The active element the last insertion answered `FocusHidden` for, held weakly, since no other insertion may follow
+  let hiddenAt: WeakRef<Element> | null = null
 
   /**
    * Inserts text where the focus is, with the document's editing command, which sends no key events: the
@@ -8654,7 +8654,7 @@ export function engine(
     const active = deepActive()
     // `here` holds only for the element the focus was asked about. One gap stays: where the focus moves into a frame
     // without changing the active element, as under a body that hosts the closed root itself, a script can't see it
-    const askFocus = frames && !(here && active === hiddenAt)
+    const askFocus = frames && !(here && active !== null && active === hiddenAt?.deref())
     hiddenAt = null
     const guard = fillGuard
     // An armed guard, in an ancestor document too, decides before anything goes further or is dispatched
@@ -8673,7 +8673,7 @@ export function engine(
     }
     // An armed guard has already found where the focus is
     if (askFocus && guard === null && active !== null && mayHideFocus(active)) {
-      hiddenAt = active
+      hiddenAt = new WeakRef(active)
       return { _tag: "FocusHidden", kept: dom.isContentEditable(active) || active === dom.body(document) }
     }
     if (beforeInput && active !== null) {
