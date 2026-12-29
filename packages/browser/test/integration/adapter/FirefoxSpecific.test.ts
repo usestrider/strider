@@ -6,7 +6,16 @@
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import * as NodeSocket from "@effect/platform-node/NodeSocket"
 import { assert, describe, layer } from "@effect/vitest"
-import { Browser, Har, NetworkRequest, NetworkResponse, Trace } from "@usestrider/browser"
+import {
+  Browser,
+  Deadline,
+  Expect,
+  Har,
+  NetworkRequest,
+  NetworkResponse,
+  PageNavigation,
+  Trace
+} from "@usestrider/browser"
 import * as BrowsingContext from "@usestrider/browser/bidi-protocol/BrowsingContext"
 import * as Script from "@usestrider/browser/bidi-protocol/Script"
 import * as Session from "@usestrider/browser/bidi-protocol/Session"
@@ -109,6 +118,78 @@ describe("Firefox adapter, BiDi only", () => {
               ["PageClosed", "PageClosed", "PageClosed", "PageClosed"]
             )
           })).pipe(Effect.provide(Firefox.layer({ executablePath: executable }))),
+        timeout
+      )
+
+      // Strider fails a navigation the page starts to a `data:` URL of a type Firefox blocks in a tab, so a release
+      // that changes what it lets through must change the list
+      it.effect(
+        "lets a page open in its tab the data: types Strider expects it to",
+        () =>
+          Effect.gen(function*() {
+            const served = yield* site
+            const context = yield* Browser.newContext()
+            for (
+              const [url, opens] of [
+                ["data:image/png,x", true],
+                ["data:IMAGE/PNG,x", true],
+                ["data: image/png,x", true],
+                ["data:application/json,1", true],
+                ["data:application/json;charset=utf-8,1", true],
+                ["data:text/json,1", true],
+                ["data:application/pdf,x", true],
+                ["data:text/html,x", false],
+                ["data:image/svg+xml,x", false],
+                ["data:image/svg+xml;charset=utf-8,x", false],
+                ["data:text/plain,x", false],
+                ["data:,x", false]
+              ] as const
+            ) {
+              // `data:`, then spaces, then the type up to its parameters or data
+              const type = /^data: *([^;,]*)/.exec(url)![1]!
+              assert.strictEqual(Mapping.opensDataType(type || "text/plain"), opens, url)
+              yield* Effect.scoped(Effect.gen(function*() {
+                const page = yield* context.newPage
+                yield* page.goto(`${served.origin}/hello`, { waitUntil: "load" })
+                const next = yield* PageNavigation.next(page)
+                yield* page.evaluateInMainWorld((target) => {
+                  location.href = target
+                }, url)
+                const ended = yield* Effect.result(next)
+                assert.strictEqual(ended._tag === "Success", opens, `${url}: ${String(ended)}`)
+                if (ended._tag === "Failure") {
+                  assert(ended.failure._tag === "PageError", `${url}: ${String(ended.failure)}`)
+                  assert.strictEqual(ended.failure.reason._tag, "NavigationFailed", url)
+                }
+              })).pipe(Deadline.within("5 seconds"))
+            }
+          }).pipe(Effect.scoped, Effect.provide(Firefox.layer({ executablePath: executable }))),
+        timeout
+      )
+
+      it.effect(
+        "reports a commit when Firefox is configured to allow top-level data URLs",
+        () =>
+          Effect.gen(function*() {
+            const served = yield* site
+            const context = yield* Browser.newContext()
+            const page = yield* context.newPage
+            yield* page.goto(`${served.origin}/hello`, { waitUntil: "load" })
+            const next = yield* PageNavigation.next(page)
+            // With a large document an evaluation can finish before Firefox commits.
+            yield* page.evaluateInMainWorld(() => {
+              location.href = "data:text/html,<title>landed</title>" + "x".repeat(2_000_000)
+            })
+            const ended = yield* Effect.result(next)
+            yield* page.pipe(Expect.toHaveTitle("landed"))
+            assert.strictEqual(ended._tag, "Success")
+          }).pipe(
+            Effect.scoped,
+            Effect.provide(Firefox.layer({
+              executablePath: executable,
+              prefs: { "security.data_uri.block_toplevel_data_uri_navigations": false }
+            }))
+          ),
         timeout
       )
 

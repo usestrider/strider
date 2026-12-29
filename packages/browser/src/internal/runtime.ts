@@ -1576,6 +1576,14 @@ const prepareRound = Effect.fnUntraced(function*(
       // Steps that find another iframe than the route's would read another frame's geometry: route again
       if (answer.value.value.held !== true) return new Again()
       if (unavailable(answer.value.value.shown) || answer.value.value.inert !== undefined) return new Again()
+      // Whether a scroller hides the iframe went unanswered: there is no geometry to read, and it didn't move
+      if (answer.value.value.unrendered === true) {
+        const hinted = rendersNone(request.checks.rendered, answer.value.value.blank, request.cap)
+        return {
+          _tag: "Answer",
+          answer: { routed, response: frameNotReady(hinted ? { _tag: "NoRenderingOpportunity" } : undefined) }
+        } as const
+      }
       const { matrix, scrolled } = answer.value.value
       if (scrolled || matrix === null) {
         // Without a plane, the iframe moved while it was read, or can't be mapped yet
@@ -1965,7 +1973,10 @@ const readFrames = Effect.fnUntraced(function*(
   return { _tag: "Still", seen }
 })
 
-/** Whether an iframe's watch says the page rendered no frame, by the rule an element's own check follows. */
+/**
+ * Whether a wait on an iframe, for its watch or for whether a scroller hides it, says the page rendered no frame, by the
+ * rule an element's own check follows.
+ */
 export const rendersNone = (rendered: boolean, blank: boolean | undefined, cap: number): boolean =>
   rendered && blank === true && cap >= 100
 
@@ -3113,44 +3124,83 @@ export const insertText = (
 ): Effect.Effect<"inserted" | "declined" | "nothing", SendFailure> =>
   Effect.gen(function*() {
     const { at } = yield* Operation.budget
-    let document = (yield* openState(page, id)).document.id
+    let document: Target.DocumentId = (yield* openState(page, id)).document.id
     const follow = followDocuments(runtime, page, at)
     let again = follow()
     let current: Target.NavigableId = page.id
+    // Set once the focus, which the script couldn't see, was found to be in `document`
+    let here = false
+    // Set where `document` said it has the focus, rather than the browser naming its frame, so the insertion asks again
+    let claimed = false
+    const restart = Effect.fnUntraced(function*(gone: ReportedGone | undefined) {
+      yield* Effect.yieldNow
+      yield* again(gone)
+      again = follow()
+      document = (yield* openState(page, id)).document.id
+      current = page.id
+      here = false
+      claimed = false
+    })
     // Each round goes one frame deeper; a document that ends before its request is sent starts the walk again
     // from the top, until the operation's deadline
     while (true) {
       if ((yield* BrowserClock.left(at)) <= 0) return yield* Effect.fail<SendFailure>({ _tag: "Deadline" })
       // Never sent again: once sent, the page may have handled the input, so a realm lost after that fails
       let gone: ReportedGone | undefined
-      const answer = yield* sendToDocument(
+      const request: Engine.Request = {
+        op: "insert",
+        text,
+        beforeInput,
+        ...(page.state.getUnsafe().frames.some((frame) => frame.parent === current) ? { frames: true } : {}),
+        ...(here ? { here } : {}),
+        ...(claimed ? { claimed } : {}),
+        ...(fill === true ? { fill } : {})
+      }
+      const answer: Option.Option<Engine.Response> = yield* sendToDocument(
         runtime,
         page,
         document,
-        {
-          op: "insert",
-          text,
-          beforeInput,
-          ...(fill === true ? { fill } : {})
-        },
+        request,
         id,
         false,
         (reported) => gone = reported
       )
       if (Option.isNone(answer)) {
-        yield* Effect.yieldNow
-        yield* again(gone)
-        again = follow()
-        document = (yield* openState(page, id)).document.id
-        current = page.id
+        yield* restart(gone)
         continue
       }
-      const response = answer.value
+      const response: Engine.Response = answer.value
       if (response._tag === "Inserted") {
         return response.inserted ? "inserted" : response.declined ? "declined" : "nothing"
       }
+      // The focus left a child frame after it said it had it
+      if (response._tag === "FocusLeft") {
+        yield* restart(undefined)
+        continue
+      }
+      if (response._tag === "FocusHidden") {
+        const led: HiddenFocus = yield* hiddenFocus(runtime, page, document, current, response.kept, id)
+        if (led._tag === "Nothing") return "nothing"
+        // Nothing has been inserted, so the walk starts again as for a document that ended before its request
+        if (led._tag === "Moved") yield* restart(led.gone)
+        else if (led._tag === "Here") here = true
+        else if (led._tag === "Child") {
+          document = led.document
+          current = led.frame
+          here = false
+          claimed = true
+        } else {
+          const next = yield* runtime.model.documentOf(led.frame)
+          if (Option.isNone(next)) return "nothing"
+          document = next.value
+          current = led.frame
+          here = false
+          claimed = false
+        }
+        continue
+      }
       if (response._tag !== "InFrame") return "nothing"
-      const found = yield* elementIn(
+      const found: Option.Option<Element> = yield* elementIn(
         runtime,
         document,
         [
@@ -3163,32 +3213,95 @@ export const insertText = (
         undefined
       )
       if (Option.isNone(found) || found.value._tag !== "Found") return "nothing"
-      const frame = yield* runtime.model.adapter.contentFrame(found.value.node).pipe(
+      const held: Option.Option<
+        { readonly frame: Target.NavigableId; readonly document: Option.Option<Target.DocumentId> }
+      > = yield* runtime.model.adapter.contentFrame(found.value.node).pipe(
+        Effect.map(Option.map((frame) => ({ frame, document: Option.none<Target.DocumentId>() }))),
         Effect.catch((error) =>
           !Deadline.isTimeout(error) && error.reason._tag === "Unsupported"
-            ? Effect.asSome(focusedChild(runtime, page, current, id))
+            ? focusedChild(runtime, page, current, id).pipe(
+              Effect.map((child) => Option.some({ frame: child.frame, document: Option.some(child.document) }))
+            )
             : Effect.fail(fromAdapter(error, id, runtime.backend))
         )
       )
-      if (Option.isNone(frame)) return "nothing"
-      const next = yield* runtime.model.documentOf(frame.value)
+      if (Option.isNone(held)) return "nothing"
+      // A child that said it has the focus is sent the text in the document that said so
+      const next: Option.Option<Target.DocumentId> = Option.isSome(held.value.document)
+        ? held.value.document
+        : yield* runtime.model.documentOf(held.value.frame)
       if (Option.isNone(next)) return "nothing"
+      claimed = Option.isSome(held.value.document)
       document = next.value
-      current = frame.value
+      current = held.value.frame
+      here = false
     }
   })
 
+/** Where the focus of a document is, for one whose script can't see it: see `hiddenFocus`. */
+type HiddenFocus =
+  | { readonly _tag: "Here" }
+  | { readonly _tag: "Frame"; readonly frame: Target.NavigableId }
+  /** A child frame whose `document` said it has the focus, which may have left it since. */
+  | { readonly _tag: "Child"; readonly frame: Target.NavigableId; readonly document: Target.DocumentId }
+  | { readonly _tag: "Nothing" }
+  | { readonly _tag: "Moved"; readonly gone: ReportedGone }
+
 /**
- * The child frame of `parent` whose document has the focus, for a focused element whose frame the backend can't name.
- * The children are asked at once and the first to say so wins, so one that is navigating or can't answer counts as
- * not having it. Fails as unsupported when none has it, as when the page's window has no system focus.
+ * Where the focus is in `document`, the frame `current`'s, when the page script can't see past a shadow host: asked of
+ * the browser, which sees into closed shadow roots, or, where it can't say which element has the focus, of the child
+ * frames. Where none of those has it, an element the script sees that takes text, or the body (`kept`), is where it is.
+ */
+const hiddenFocus = (
+  runtime: Runtime,
+  page: Model.PageEntry,
+  document: Target.DocumentId,
+  current: Target.NavigableId,
+  kept: boolean,
+  id: Diagnostics.OperationId
+): Effect.Effect<HiddenFocus, SendFailure> => {
+  const here: HiddenFocus = { _tag: "Here" }
+  const nothing: HiddenFocus = { _tag: "Nothing" }
+  const into = (frame: Target.NavigableId): HiddenFocus => ({ _tag: "Frame", frame })
+  const asked = Effect.gen(function*() {
+    const focused = yield* runtime.model.adapter.focusedElement(document, utilityWorld)
+    if (Option.isNone(focused) || !framingElements.includes(focused.value.localName)) return here
+    const frame = yield* runtime.model.adapter.contentFrame(focused.value.node)
+    return Option.match(frame, { onNone: () => nothing, onSome: into })
+  })
+  const answered = asked.pipe(
+    Effect.catch((error): Effect.Effect<HiddenFocus, SendFailure> => {
+      if (Deadline.isTimeout(error)) return Effect.fail(fromAdapter(error, id, runtime.backend))
+      if (error.reason._tag === "Gone" && isMoved(error)) {
+        return Effect.succeed({ _tag: "Moved", gone: { document, target: error.reason.target } })
+      }
+      if (error.reason._tag !== "Unsupported") return Effect.fail(fromAdapter(error, id, runtime.backend))
+      return focusedChild(runtime, page, current, id, "may be in a frame inside a closed shadow root").pipe(
+        Effect.map((child): HiddenFocus => ({ _tag: "Child", ...child })),
+        Effect.catch((failure) =>
+          kept && failure._tag === "Reason" && failure.reason._tag === "Unsupported"
+            ? Effect.succeed(here)
+            : Effect.fail(failure)
+        )
+      )
+    })
+  )
+  return Effect.raceFirst(answered, promptBlocked(page))
+}
+
+/**
+ * The child frame of `parent` whose document has the focus, and that document, for a focused element whose frame the
+ * backend can't name. The children are asked at once and the first to say so wins, so one that is navigating or can't
+ * answer counts as not having it. Fails as unsupported when none has it, as when the page's window has no system focus.
  */
 const focusedChild = (
   runtime: Runtime,
   page: Model.PageEntry,
   parent: Target.NavigableId,
-  id: Diagnostics.OperationId
-): Effect.Effect<Target.NavigableId, SendFailure> =>
+  id: Diagnostics.OperationId,
+  /** Why the children are asked, as the failure says it. */
+  where = "is in an element whose frame this browser can't name"
+): Effect.Effect<{ readonly frame: Target.NavigableId; readonly document: Target.DocumentId }, SendFailure> =>
   Effect.suspend(() => {
     const state = page.state.getUnsafe()
     const unfocused: SendFailure = {
@@ -3196,7 +3309,7 @@ const focusedChild = (
       reason: new Reason.Unsupported({
         capability: "frames.contentFrame",
         backend: runtime.backend,
-        hint: "the focus is in an element whose frame this browser can't name, and no child frame says it has the focus"
+        hint: `the focus ${where}, and no child frame says it has the focus`
       })
     }
     const asked = state.frames
@@ -3210,7 +3323,7 @@ const focusedChild = (
             navigationPending<Engine.Response>(page, frame.id)
           )
           return Option.isSome(answer) && answer.value._tag === "HasFocus" && answer.value.focused
-            ? frame.id
+            ? { frame: frame.id, document: document.value }
             : yield* Effect.fail(unfocused)
         })
       )

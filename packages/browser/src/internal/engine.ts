@@ -587,6 +587,12 @@ export type Request =
     readonly op: "insert"
     readonly text: string
     readonly beforeInput: boolean
+    /** The document has child frames: answer `FocusHidden` where the focus may be in one the script can't see. */
+    readonly frames?: boolean
+    /** The focus was found to be in this document, so insert here without asking where it is. */
+    readonly here?: boolean
+    /** This document said it has the focus: answer `FocusLeft` where it no longer does. */
+    readonly claimed?: boolean
     /** For a fill: answer that nothing was inserted when the element is unchanged and can't take text. */
     readonly fill?: boolean
   }
@@ -659,7 +665,11 @@ export type Request =
      * has seen too few rendering updates answers `unrendered`, and `blank` too when it has seen none.
      */
     readonly collect?: string
-    /** Milliseconds available for native clipping observation; 1000 when omitted, as for reads that never scroll. */
+    /**
+     * Milliseconds available for each wait, on an earlier reading's watch and on the native clipping observation a
+     * scroll may need; 1000 when omitted, as for reads that never scroll. An observation that isn't answered in them
+     * answers `unrendered`, and `blank` too when no rendering update came while it waited.
+     */
     readonly cap?: number
     readonly steps: ReadonlyArray<Step>
     readonly scroll: boolean
@@ -920,6 +930,13 @@ export const Response = Schema.Union([
   Schema.TaggedStruct("Insertion", { nothing: Schema.Boolean }),
   /** The focused element shows a document: the `index`th element, from 0, that a `selector` query finds. */
   Schema.TaggedStruct("InFrame", { selector: Schema.String, index: Schema.Number }),
+  /**
+   * The focus may be in a frame inside a closed shadow root, so nothing was inserted. `kept` when the element that
+   * has the focus, as far as the script sees, takes text itself or is only the body.
+   */
+  Schema.TaggedStruct("FocusHidden", { kept: Schema.Boolean }),
+  /** The document no longer has the focus it said it had, so nothing was inserted. */
+  Schema.TaggedStruct("FocusLeft", {}),
   Schema.TaggedStruct("HasFocus", { focused: Schema.Boolean }),
   Schema.TaggedStruct("FillGuard", {
     blocked: Schema.NullOr(Schema.String),
@@ -1014,9 +1031,12 @@ export const Response = Schema.Union([
     held: Schema.optionalKey(Schema.Boolean),
     /** Given `seen`, the iframe's description, when its box is no longer the one seen. */
     moved: Schema.optionalKey(Schema.String),
-    /** Given `collect`, whether too few rendering updates have come to say the iframe held still. */
+    /**
+     * Whether the browser rendered too little to judge: given `collect`, to say the iframe held still; given `scroll`,
+     * to say whether a scroller hides it, in which case there is no `matrix`.
+     */
     unrendered: Schema.optionalKey(Schema.Boolean),
-    /** Given `collect`, whether no rendering update at all has come. */
+    /** With `unrendered`, whether no rendering update at all came. */
     blank: Schema.optionalKey(Schema.Boolean),
     /** Given `collect`, the iframe's box, for a later reading's `seen`. */
     box: Schema.optionalKey(
@@ -8662,6 +8682,41 @@ export function engine(
     return { _tag: "Insertion", nothing }
   }
 
+  /** The elements a page can give a shadow root, besides custom elements. */
+  const SHADOW_HOSTS = [
+    "article",
+    "aside",
+    "blockquote",
+    "body",
+    "div",
+    "footer",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "header",
+    "main",
+    "nav",
+    "p",
+    "section",
+    "span"
+  ]
+
+  /**
+   * Whether the focus may be further in than `active`, where a script can't look. An element that holds the focus in
+   * its own closed shadow root matches `:focus`, but not one whose root holds a frame that has it.
+   */
+  const mayHideFocus = (active: Element): active is HTMLElement => {
+    if (!isHTMLElement(active) || dom.shadowRoot(active) !== null) return false
+    const name = dom.localName(active)
+    return (SHADOW_HOSTS.includes(name) || name.includes("-")) && !dom.matches(active, ":focus")
+  }
+
+  // The active element the last insertion answered `FocusHidden` for, held weakly, since no other insertion may follow
+  let hiddenAt: WeakRef<Element> | null = null
+
   /**
    * Inserts text where the focus is, with the document's editing command, which sends no key events: the
    * engine's own `execCommand`, taken from `Document.prototype` at install, so a page's replacement isn't called.
@@ -8669,8 +8724,17 @@ export function engine(
    * other browsers do, and a page that cancels it gets nothing inserted, though the text reached it. An armed fill
    * guard checks the target here, before anything is dispatched.
    */
-  const insert = (text: string, beforeInput: boolean, fill: boolean): Response => {
+  const insert = (
+    text: string,
+    beforeInput: boolean,
+    fill: boolean,
+    { claimed, frames, here }: { readonly claimed: boolean; readonly frames: boolean; readonly here: boolean }
+  ): Response => {
     const active = deepActive()
+    // `here` holds only for the element the focus was asked about. One gap stays: where the focus moves into a frame
+    // without changing the active element, as under a body that hosts the closed root itself, a script can't see it
+    const askFocus = frames && !(here && active !== null && active === hiddenAt?.deref())
+    hiddenAt = null
     const guard = fillGuard
     // An armed guard, in an ancestor document too, decides before anything goes further or is dispatched
     const blocked = (): boolean => {
@@ -8679,10 +8743,17 @@ export function engine(
       return guard.blocked !== null
     }
     if (blocked()) return { _tag: "Inserted", inserted: false, declined: true }
+    // Checked before anything is dispatched, so going back for the focus can't insert twice
+    if (claimed && !dom.hasFocus(document)) return { _tag: "FocusLeft" }
     // An `object` or `embed` can show a document too, which takes the text as an iframe's does
     const selector = "iframe, frame, object, embed"
     if (isHTML(active, "iframe") || isHTML(active, "frame") || isHTML(active, "object") || isHTML(active, "embed")) {
       return { _tag: "InFrame", selector, index: resolve([{ _tag: "Css", selector }], undefined).indexOf(active) }
+    }
+    // An armed guard has already found where the focus is
+    if (askFocus && guard === null && active !== null && mayHideFocus(active)) {
+      hiddenAt = new WeakRef(active)
+      return { _tag: "FocusHidden", kept: dom.isContentEditable(active) || active === dom.body(document) }
     }
     if (beforeInput && active !== null) {
       const event = new InputEvent("beforeinput", {
@@ -11153,11 +11224,37 @@ export function engine(
       if (!outside) {
         const observation = clippedByScroller(iframe, request.cap ?? 1000, request.clip)
         if (observation !== null) {
+          // The observation is answered only as the document renders: this says whether it did meanwhile
+          let updated = false
+          const pending = onFrame(() => {
+            updated = true
+          })
           const result = await observation
+          cancelFrame(pending)
           clearTreeCaches()
           const current = resolve(request.steps, shown)
-          if (result === null || current.length !== 1 || current[0] !== iframe) return { _tag: "NoMatch" }
-          ownShown = frameShown(iframe)
+          if (current.length > 1) return strict(current, shown)
+          if (current[0] === undefined) return { _tag: "NoMatch" }
+          ownShown = frameShown(current[0])
+          // No answer says nothing of where the iframe is, and another iframe's was not asked
+          if (current[0] !== iframe || result === null) {
+            return {
+              _tag: "Frame",
+              matrix: null,
+              viewport: { left: 0, top: 0, right: 0, bottom: 0 },
+              covered: null,
+              scrolled: false,
+              scroll: { x: scrollX, y: scrollY },
+              shown: ownShown,
+              ...(current[0] !== iframe
+                ? { held: false }
+                : {
+                  unrendered: true,
+                  ...(updated ? {} : { blank: true }),
+                  ...(request.identity === undefined ? {} : { held: frameIdentity(iframe) === request.identity })
+                })
+            }
+          }
           outside = result
         }
       }
@@ -11644,7 +11741,14 @@ export function engine(
         case "fillWatch":
           return JSON.stringify(await watchFill() satisfies Response)
         case "insert":
-          return JSON.stringify(insert(request.text, request.beforeInput, request.fill === true) satisfies Response)
+          return JSON.stringify(
+            insert(
+              request.text,
+              request.beforeInput,
+              request.fill === true,
+              { claimed: request.claimed === true, frames: request.frames === true, here: request.here === true }
+            ) satisfies Response
+          )
         case "insertionRead":
           return JSON.stringify(insertionRead(request.watch) satisfies Response)
         case "hasFocus":

@@ -2693,6 +2693,37 @@ user_pref("browser.startup.homepage", "https://example.com/");
           assert.include(FirefoxLauncher.argsFor({ allowSystemAccess: true }, "/p"), "--remote-allow-system-access")
         }))
 
+      it.effect("ignores a user.js data: preference missing its semicolon before the launch profile", () =>
+        Effect.sync(() => {
+          const name = "security.data_uri.block_toplevel_data_uri_navigations"
+          // Firefox ignores the incomplete statement and keeps the value from prefs.js, or its default.
+          const blocks = FirefoxLauncher.blocksDataNavigation
+          assert.isFalse(blocks({}, `user_pref("${name}", true)\n`, `user_pref("${name}", false);\n`))
+          assert.isTrue(blocks({}, `user_pref("${name}", false)\n`, ""))
+          // It drops the statement after an incomplete one too, and after two, the one after the second
+          const other = `user_pref("app.other", true)\n`
+          assert.isTrue(blocks({}, `${other}user_pref("${name}", false);\n`, ""))
+          assert.isTrue(blocks({}, `${other}${other}user_pref("${name}", false);\n`, ""))
+          assert.isFalse(blocks({}, `${other}user_pref("app.next", 1);\nuser_pref("${name}", false);\n`, ""))
+        }))
+
+      it.effect("reads whether Firefox will block data: navigations, from the launch's prefs and then the profile", () =>
+        Effect.sync(() => {
+          const name = "security.data_uri.block_toplevel_data_uri_navigations"
+          const line = (value: boolean) => `user_pref("${name}", ${value});\n`
+          const blocks = FirefoxLauncher.blocksDataNavigation
+          assert.isTrue(blocks({}, "", ""))
+          assert.isFalse(blocks({ [name]: false }, line(true), line(true)))
+          assert.isTrue(blocks({ [name]: true }, line(false), line(false)))
+          assert.isFalse(blocks({}, line(false), line(true)))
+          assert.isTrue(blocks({}, line(true), line(false)))
+          assert.isFalse(blocks({}, "", line(false)))
+          // The last statement for a name counts, and one in a comment sets nothing
+          assert.isFalse(blocks({}, line(true) + line(false), ""))
+          assert.isTrue(blocks({}, `// ${line(false)}`, `/* ${line(false)} */`))
+          assert.isFalse(blocks({}, `// ${line(true)}`, line(false)))
+        }))
+
       it.effect("states a fine pointer with hover when headless, unless the profile sets it, and not when headed", () =>
         Effect.sync(() => {
           for (const profile of ["automation", "concurrent", "stock"] as const) {

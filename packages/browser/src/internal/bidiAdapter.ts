@@ -415,6 +415,13 @@ export interface ConnectOptions extends Adapter.ConnectOptions {
    */
   readonly allowSystemAccess?: boolean | undefined
   /**
+   * Whether the launched Firefox blocks a page from sending its own tab to most `data:` URLs, as its preferences say.
+   * Set it `false` only where they turn that off. A connection to a running Firefox can't read them.
+   *
+   * @default true
+   */
+  readonly blocksDataNavigation?: boolean | undefined
+  /**
    * What the launched browser's files are read through: a recording's file is checked for a frame before it is
    * handed back. Without it, a launched browser's connection refuses to record video.
    */
@@ -521,7 +528,8 @@ export const connect = Effect.fnUntraced(
           buffer,
           control,
           root: () => root,
-          fileSystem: options.fileSystem
+          fileSystem: options.fileSystem,
+          blocksDataNavigation: options.blocksDataNavigation
         })
         return fold(state)
       }
@@ -721,8 +729,7 @@ export const connect = Effect.fnUntraced(
       screenshot: (page, options) => Capture.screenshot(state, page, options),
       pdf: (page, options) => Capture.pdf(state, page, options),
       pdfStream: (page, options) => Capture.pdfStream(state, page, options),
-      focusedElement: () =>
-        Effect.fail(Kit.unsupported("input.insertText", "Only native text insertion asks which element has the focus")),
+      focusedElement: (document, world) => Input.focusedElement(state, document, world),
       accessibilityTree: () =>
         Effect.fail(Kit.unsupported("capability.axTree", "WebDriver BiDi has no accessibility tree")),
       screencast: () =>
