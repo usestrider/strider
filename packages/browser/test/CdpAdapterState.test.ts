@@ -1443,6 +1443,25 @@ describe("CDP input into an iframe that goes away", () => {
       assert.deepStrictEqual(sent, ["child mouseMoved", "child mouseMoved"])
     }).pipe(Effect.scoped))
 
+  it.effect("does not capture the mouse for a hold cut short while leaving an iframe", () =>
+    Effect.gen(function*() {
+      const { dispatch, page, sent, state } = yield* setup("leave", "unanswered")
+      // The iframe no longer takes pointer events, so a hold at the same point would press on the page.
+      yield* dispatch([mouse("move", 0)], false)
+      const input = Input.make()
+      input.position = { x: 10, y: 10 }
+      const hold = [Input.buttonDown(input, "left")]
+      const send = (events: ReadonlyArray<Adapter.InputEvent>) => CdpInput.dispatchInput(state, page.id, events)
+      const error = yield* Effect.flip(send(hold))
+      assert.strictEqual(error.reason._tag === "Protocol" && error.reason.error.reason._tag, "NoReply")
+      Input.uncertain(input, "the leave timed out", hold)
+      yield* Input.recover(input, send)
+      // Only the move and the leave were sent. No press reached the page to capture the next move.
+      assert.deepStrictEqual(sent, ["child mouseMoved", "child mouseMoved"])
+      yield* send(Input.click(input, { x: 100, y: 10 }, "left", 1))
+      assert.deepStrictEqual(sent.slice(2), ["child mouseMoved", "child mousePressed", "child mouseReleased"])
+    }).pipe(Effect.scoped))
+
   for (const prior of ["fresh page", "crash", "interrupted detach"] as const) {
     it.effect(`rejects an unwritten mouse hold without an earlier held button (${prior})`, () =>
       withProtocolScheduler((drain) =>
