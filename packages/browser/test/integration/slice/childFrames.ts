@@ -424,6 +424,41 @@ export const childFrames = (name: string, backend: Layer.Layer<Browser.Browser, 
         )
 
         it.effect(
+          "drags from a hovered cross-site iframe that is replaced only where its button was pressed",
+          () =>
+            Effect.gen(function*() {
+              const { origin, crossSite } = yield* site
+              // Each press is written to a sibling on the button's site, which outlives the iframe
+              const button = (hover: string) =>
+                fixtureUrl(
+                  crossSite,
+                  "<button style='position:fixed;inset:0;width:100%;height:100%'>in</button>" +
+                    "<script>const log=top[0];onpointerdown=()=>log.document.body.append(document.createElement('i'));" +
+                    `${hover}</script>`
+                )
+              const first = button("onmousemove=()=>parent.postMessage('replace','*')")
+              const url = fixtureUrl(
+                origin,
+                "<script>onmessage=()=>{const f=document.querySelector('#target');const n=f.cloneNode();" +
+                  `n.src=${JSON.stringify(button(""))};f.replaceWith(n)}</script>` +
+                  `<iframe id="log" hidden src="${fixtureUrl(crossSite, "<body>log</body>")}"></iframe>` +
+                  `<iframe id="target" src="${first}"></iframe><aside>dest</aside>`
+              )
+              const page = yield* SharedContext.newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              // The press races the removal: the drag presses once, or fails where nothing says whether it did
+              const exit = yield* page.frame(page.locator("#target")).locator("button").dragTo(page.locator("aside"))
+                .pipe(Deadline.within("7 seconds"), Effect.exit)
+              const pressed = yield* page.frame(page.locator("#log")).locator("i").count
+              if (Exit.isSuccess(exit)) return assert.strictEqual(pressed, 1)
+              assert.isBelow(pressed, 2)
+              const error = yield* Effect.flip(Effect.suspend(() => exit))
+              assert.include(error.message, "whether the press landed is unknown")
+            }),
+          timeout
+        )
+
+        it.effect(
           "releases Shift on the page after a double-click removes its cross-site iframe",
           () =>
             Effect.gen(function*() {
