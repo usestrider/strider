@@ -348,6 +348,38 @@ export const childFrames = (name: string, backend: Layer.Layer<Browser.Browser, 
         )
       }
 
+      if (name !== "WebKit") {
+        it.effect(
+          "sends the page no mouseup for a timed-out press whose cross-site iframe is then removed",
+          () =>
+            Effect.gen(function*() {
+              const { crossSite, origin } = yield* site
+              const inner = "<button style='position:fixed;inset:0;width:100%;height:100%'>in</button>" +
+                "<script>onmousedown=()=>{parent.postMessage('pressed','*');" +
+                "const end=performance.now()+900;while(performance.now()<end){}}</script>"
+              const page = yield* SharedContext.newPage
+              yield* page.goto(
+                fixtureUrl(
+                  origin,
+                  "<script>onmessage=()=>setTimeout(()=>document.querySelector('iframe').remove(),700);" +
+                    "addEventListener('mouseup',()=>document.title='mouseup')</script>" +
+                    `<iframe src="${fixtureUrl(crossSite, inner)}"></iframe>`
+                ),
+                { waitUntil: "load" }
+              )
+              const error = yield* page.frame(page.locator("iframe")).locator("button").click().pipe(
+                Deadline.within("500 millis"),
+                Effect.flip
+              )
+              assert.isTrue(Deadline.isTimeout(error))
+              yield* page.locator("iframe").count.pipe(Effect.repeat({ until: (count) => count === 0 }))
+              yield* page.mouse.move({ x: 350, y: 300 })
+              assert.strictEqual(yield* page.title, "")
+            }),
+          timeout
+        )
+      }
+
       // Firefox's input can fail while the frame it goes to navigates, and only Chromium ends a frame's session before
       // the page's own when the whole page closes
       if (name === "Chromium") {
