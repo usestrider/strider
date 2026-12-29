@@ -169,10 +169,56 @@ export const startupPrefsFor = (saved: string, userLines: string): Prefs => {
   return Object.keys(startupPagePrefs).some((name) => set.has(name)) ? {} : startupPagePrefs
 }
 
+/** The escapes `JSON.stringify` writes that Firefox's parser lacks, as the ones it has. */
+const unicodeEscapes: Readonly<Record<string, string>> = { b: "\\u0008", t: "\\u0009", f: "\\u000c" }
+
+/** A name or value as Firefox's parser reads it. Each escape is matched whole, so `\\t`'s `t` stays a letter. */
+const literal = (value: Prefs[string]): string =>
+  JSON.stringify(value).replace(/\\([\s\S])/g, (escape, character: string) => unicodeEscapes[character] ?? escape)
+
 /** A `user.js` that sets preferences. */
 export const userJs = (prefs: Prefs): string =>
-  Object.entries(prefs).map(([name, value]) => `user_pref(${JSON.stringify(name)}, ${JSON.stringify(value)});\n`)
-    .join("")
+  Object.entries(prefs).map(([name, value]) => `user_pref(${literal(name)}, ${literal(value)});\n`).join("")
+
+/** What no escape can write: Firefox drops a string with a NUL character or half of a surrogate pair. */
+const unwritable = /[\0\p{Surrogate}]/u
+
+/**
+ * What a launch can't write of the preferences it would, if anything: Firefox drops the line, and says nothing. A
+ * string's value is left out of the error, since it can be a credential.
+ */
+const refusedPref = (prefs: Prefs, theirs: Prefs | undefined) => {
+  for (const [name, value] of Object.entries<unknown>(prefs)) {
+    const input = theirs !== undefined && Object.hasOwn(theirs, name) ? "prefs" : "profile"
+    const named = JSON.stringify(name)
+    const dropped = "Firefox drops a preference with a NUL character or half of a surrogate pair"
+    if (unwritable.test(name)) {
+      return { input, expected: `a preference name Firefox can read, not ${named}`, hint: dropped }
+    }
+    if (typeof value === "string") {
+      if (unwritable.test(value)) {
+        return { input, expected: `a string Firefox can read for ${named}`, hint: dropped }
+      }
+    } else if (typeof value === "number") {
+      if (!Number.isInteger(value) || value < -0x80000000 || value > 0x7fffffff) {
+        return {
+          input,
+          expected: `a whole number from -2147483648 to 2147483647 for ${named}`,
+          hint: Number.isFinite(value) && !Number.isInteger(value)
+            ? `Firefox drops ${value}; it keeps a decimal preference as a string, so give it as "${value}"`
+            : `Firefox drops ${value}; its numbers are 32-bit integers`
+        }
+      }
+    } else if (typeof value !== "boolean") {
+      return {
+        input,
+        expected: `a boolean, a string, or an integer for ${named}`,
+        hint: `it was ${value === null ? "null" : typeof value}`
+      }
+    }
+  }
+  return undefined
+}
 
 const defaultsBlock = {
   start: "// Strider's launch defaults, written at each launch: a line below sets them otherwise",
@@ -693,8 +739,10 @@ export const launch = Effect.fnUntraced(function*(options: Options) {
         "startupCacheDirectory is for temporary profiles, and a userDataDir keeps a cache of its own; set one of them"
     }, "check the profile")
   }
-  const profile = yield* Launch.profileDirectory(options, "strider-firefox-")
   const prefs = prefsFor(options)
+  const refused = refusedPref(prefs, options.prefs)
+  if (refused !== undefined) return yield* Launch.invalidInput(refused, "check the preferences")
+  const profile = yield* Launch.profileDirectory(options, "strider-firefox-")
   const args = argsFor(options, profile)
   yield* Effect.annotateCurrentSpan("browser.launch.args", args)
   let ready = false

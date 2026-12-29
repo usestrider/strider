@@ -1730,7 +1730,10 @@ alone, in `Firefox.LaunchOptions`, so Chromium and WebKit can't be handed prefer
 `Browser.LaunchOptions` was rejected for that reason; so was leaving preferences to a custom `LaunchProfile`, which
 replaces the whole profile and can't override what a launch writes after it. Strider's own preferences, such as
 `dom.testing.testutils.enabled`, give way rather than refuse the launch: overriding one turns off what it gives, which
-the option's documentation names.
+the option's documentation names. A preference Firefox can't read, such as a decimal number, fails the launch rather
+than being dropped without a word. Writing `1.5` as `"1.5"` was rejected: `2` for the same preference would still be
+ignored, so whether the option worked would depend on the number. Firefox ignores a value of another type than the
+preference's own, so `layout.css.devPixelsPerPx` takes `"2"`, not `2`.
 
 ## Firefox's startup cache is kept only in a directory the caller names
 

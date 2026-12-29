@@ -2796,6 +2796,82 @@ user_pref("browser.startup.homepage", "https://example.com/");
           )
         }))
 
+      it.effect("writes a tab, backspace, or form feed as Firefox reads it, in a name or a value", () =>
+        Effect.sync(() => {
+          const prefs = {
+            "a\tname": "a\ttab",
+            "a\bname": "a\bbackspace",
+            "a\fname": "a\fform feed",
+            "C:\\temp\\bin\\fonts": "C:\\temp\\bin\\fonts",
+            "a.backslash": "\\\ttab"
+          }
+          const written = FirefoxLauncher.userJs(prefs)
+          assert.include(written, String.raw`user_pref("a\u0009name", "a\u0009tab");`)
+          assert.include(written, String.raw`user_pref("a\u0008name", "a\u0008backspace");`)
+          assert.include(written, String.raw`user_pref("a\u000cname", "a\u000cform feed");`)
+          assert.include(written, String.raw`user_pref("a.backslash", "\\\u0009tab");`)
+          assert.deepStrictEqual(
+            FirefoxLauncher.statements(written).map(({ name, value }) => [name, value]),
+            Object.entries(prefs)
+          )
+        }))
+
+      it.effect("fails a launch for a preference Firefox can't read, before making a profile", () =>
+        Effect.gen(function*() {
+          const fs = yield* FileSystem.FileSystem
+          const userDataDir = `${yield* fs.makeTempDirectoryScoped({ prefix: "strider-test-refusal-" })}/profile`
+          const refusal = Effect.fnUntraced(function*(settings: FirefoxLauncher.Settings) {
+            const error = yield* FirefoxLauncher.launch({ executablePath: process.execPath, userDataDir, ...settings })
+              .pipe(flipLaunch)
+            assert(error.reason._tag === "InvalidInput", String(error))
+            assert.isFalse(yield* fs.exists(userDataDir))
+            return error.reason
+          })
+          for (const value of [1.5, 2147483648, -2147483649, 1e21, Number.NaN, Number.POSITIVE_INFINITY]) {
+            const reason = yield* refusal({ prefs: { "a.number": value } })
+            assert.strictEqual(reason.input, "prefs")
+            assert.include(reason.message, `"a.number"`)
+          }
+          assert.include((yield* refusal({ prefs: { "a.number": 1.5 } })).hint, `"1.5"`)
+          for (const value of ["secret\0", "secret\ud800", "\udc00secret"]) {
+            const reason = yield* refusal({ prefs: { "a.password": value } })
+            assert.strictEqual(reason.input, "prefs")
+            assert.include(reason.message, `"a.password"`)
+            assert.notInclude(reason.message, "secret")
+          }
+          for (const name of ["a\0name", "a\ud800name"]) {
+            const reason = yield* refusal({ prefs: { [name]: true } })
+            assert.include(reason.message, JSON.stringify(name))
+          }
+          // As plain JavaScript can give it
+          for (const value of [undefined, null, {}]) {
+            const reason = yield* refusal({ prefs: { "a.value": value as never } })
+            assert.include(reason.message, `"a.value"`)
+          }
+          assert.strictEqual((yield* refusal({ profilePrefs: { "a.number": 1.5 } })).input, "profile")
+        }))
+
+      it.effect("starts a launch whose preferences Firefox can read", () =>
+        Effect.gen(function*() {
+          const fs = yield* FileSystem.FileSystem
+          const userDataDir = yield* fs.makeTempDirectoryScoped({ prefix: "strider-test-accepted-" })
+          // Node in Firefox's place exits at once, so the launch gets as far as starting it
+          const error = yield* FirefoxLauncher.launch({
+            executablePath: process.execPath,
+            userDataDir,
+            // What the launch's prefs override is never written
+            profilePrefs: { "a.overridden": 1.5 },
+            prefs: {
+              "a.overridden": 1,
+              "a.highest": 2147483647,
+              "a.lowest": -2147483648,
+              "a.zero": -0,
+              "a.pair": "\ud83d\ude00"
+            }
+          }).pipe(flipLaunch)
+          assert.strictEqual(error.reason._tag, "ProcessExited", String(error))
+        }))
+
       it.effect("keeps the preferences a profile of the caller's already sets, and replaces its own", () =>
         Effect.sync(() => {
           const prefs = { "browser.startup.page": 0 }
@@ -2989,6 +3065,24 @@ describe("Firefox's launch in a profile directory the caller keeps", () => {
 
   layer(Layer.mergeAll(NodeServices.layer, NodeSocket.layerWebSocketConstructor), { excludeTestServices: true })(
     (it) => {
+      it.effect("writes the same preference values it checked before creating the profile", () =>
+        Effect.gen(function*() {
+          const profile = yield* profileOf
+          let reads = 0
+          const prefs = {
+            get "a.number"() {
+              return ++reads === 1 ? 1 : 1.5
+            }
+          }
+          let written: string | undefined
+          yield* session(profile, { prefs }, {
+            running: Effect.map(read(`${profile}/user.js`), (text) => {
+              written = text
+            })
+          })
+          assert.include(written, `user_pref("a.number", 1);`)
+        }).pipe(Effect.scoped))
+
       it.effect("reads the preferences a prefs.js sets, as Firefox does", () =>
         Effect.sync(() => {
           const text = [
