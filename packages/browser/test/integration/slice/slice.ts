@@ -1027,6 +1027,8 @@ root.querySelector("#inner").attachShadow({mode:"open"}).innerHTML = "<button>Ne
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* SharedContext.newPage
             yield* page.goto(url, { waitUntil: "load" })
+            // Keeps the engine's install out of the timed expectations
+            yield* page.locator(".box:first-child").pipe(Expect.toBeInViewport())
             for (
               const [selector, options, observed] of [
                 ["#missing", {}, { matches: 0 }],
