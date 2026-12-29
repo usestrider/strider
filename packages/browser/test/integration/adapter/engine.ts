@@ -2271,7 +2271,7 @@ export const engine = (backend: Backend) =>
           Effect.gen(function*() {
             const { send, call } = yield* open(
               backend,
-              `<h2><span contenteditable>ancestor-private</span></h2><button aria-label="Public"><span contenteditable>ignored-private</span></button><input id="field" aria-label="Field" value="embedded-private"><button aria-labelledby="field"></button><div>Nearby public</div><div contenteditable></div><span id="label" contenteditable aria-label="Referenced public"></span><button aria-labelledby="label"></button>`
+              `<h2><span contenteditable>ancestor-private</span></h2><button aria-label="Public"><span contenteditable>ignored-private</span></button><input id="field" aria-label="Field" value="embedded-private"><button aria-labelledby="field"></button><div>Nearby public</div><div contenteditable></div><span id="label" contenteditable aria-label="Referenced public"></span><button aria-labelledby="label"></button><h3>Every <button role="combobox">chosen-private</button></h3><h3>Open <div role="menu" aria-label="menu public"></div></h3><h3>Pick <div role="listbox" aria-label="list public"></div></h3>`
             )
             const answer = yield* send({
               op: "snapshot",
@@ -2299,6 +2299,13 @@ export const engine = (backend: Backend) =>
               value: "embedded-private",
               fieldContent: true
             })
+            assert.deepStrictEqual(names.get("Every chosen-private"), {
+              _tag: "Accessible",
+              value: "Every chosen-private",
+              fieldContent: true
+            })
+            assert.deepStrictEqual(names.get("Open menu public"), { _tag: "Accessible", value: "Open menu public" })
+            assert.deepStrictEqual(names.get("Pick list public"), { _tag: "Accessible", value: "Pick list public" })
             assert.deepStrictEqual(names.get("Public"), { _tag: "Accessible", value: "Public" })
             assert.deepStrictEqual(names.get("Field"), { _tag: "Accessible", value: "Field" })
             assert.deepStrictEqual(names.get("Referenced public"), { _tag: "Accessible", value: "Referenced public" })
@@ -5576,6 +5583,54 @@ i::before {
 <label for="colour">Colour <div role="listbox"><div role="option">Red</div><div role="option" aria-selected="true">Blue</div></div></label><input data-t id="colour">`
             )
             assert.deepStrictEqual(namesOf(yield* send(marked)), ["Size Medium", "Colour Blue"])
+          }), timeout)
+
+        it.effect("a control inside another element's name adds its value, and else its label", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<h2 data-t>Every <button role="combobox">Week</button> days</h2>
+<h2 data-t>Every <button role="combobox" aria-label="Unit">Week</button> days</h2>
+<h2 data-t>Every <button role="combobox" disabled>Week</button> days</h2>
+<h2 data-t>Every <div role="combobox" tabindex="0">Week</div> days</h2>
+<h2 data-t>Every <button role="combobox" aria-label="Unit"></button> days</h2>
+<label for="labelled">Every <button role="combobox">Week</button> days</label> <input data-t id="labelled">
+<button data-t aria-labelledby="hidden"></button>
+<div id="hidden" hidden>Every <button role="combobox"><span>unseen</span>Week<div role="listbox"><div role="option">a</div></div></button> days</div>
+<h2 data-t>Every <div role="combobox" aria-label="Unit">Week</div> days</h2>
+<h2 data-t>Every <div role="listbox" aria-label="Unit"><div role="option">a</div></div> days</h2>
+<h2 data-t>Every <div role="menu" aria-label="Unit"><div role="menuitem">a</div></div> days</h2>
+<h2 data-t>Every <div role="menu" title="Unit"><div role="menuitem">a</div></div> days</h2>
+<h2 data-t>Every <progress aria-label="Unit"></progress> days</h2>
+<h2 data-t>Every <div role="slider" title="Unit"></div> days</h2>
+<h2 data-t>Every <div role="listbox" aria-label="Unit"><div role="option" aria-selected="true"></div></div> days</h2>
+<h2 data-t>Every <select class="unchosen" aria-label="Unit"><option>a</option></select> days</h2>
+<h2 data-t>Every <select multiple aria-label="Unit"><option>a</option></select> days</h2>
+<h2 data-t>Every <select size="3" aria-label="Unit"><option>a</option></select> days</h2>
+<h2 data-t>Every <select aria-labelledby="other"><option>a</option><option selected>b</option></select> days</h2>
+<span id="other">ref</span>
+<script>document.querySelector(".unchosen").selectedIndex = -1</script>`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), [
+              "Every Week days",
+              "Every Week days",
+              "Every Week days",
+              "Every Week days",
+              "Every days",
+              "Every Week days",
+              "Every Week days",
+              "Every Unit days",
+              "Every Unit days",
+              "Every Unit days",
+              "Every Unit days",
+              "Every Unit days",
+              "Every Unit days",
+              "Every days",
+              "Every days",
+              "Every Unit days",
+              "Every Unit days",
+              "Every b days"
+            ])
           }), timeout)
 
         it.effect("an empty text field inside another element's name is named as any element is", () =>
