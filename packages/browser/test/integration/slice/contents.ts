@@ -7830,64 +7830,71 @@ document.getElementById("form").addEventListener("submit", (event) => {
           }))
         }), timeout)
 
-      it.effect("lists a restored page's frames, nested ones too, as back() and forward() return", () =>
-        Effect.gen(function*() {
-          // Chromium loses a restored page's same-site frames too, in its own adapter; stock WebKit refuses
-          // history traversal
-          if (name !== "Firefox") {
-            return
-          }
-          const { crossSite, origin } = yield* site
-          const inner = fixtureUrl(crossSite, "<p>inner</p>")
-          const sameSite = fixtureUrl(origin, `<iframe id="inner" src="${inner}"></iframe>`)
-          // A restore also adds a frame of its own, once
-          const late = fixtureUrl(origin, "<p>late</p>")
-          const framed = fixtureUrl(
-            origin,
-            `<iframe id="outer" src="${sameSite}"></iframe><script>addEventListener("pageshow", (event) => {` +
-              `if (!event.persisted || document.getElementById("late")) return;` +
-              `const frame = document.createElement("iframe"); frame.id = "late";` +
-              `frame.src = ${JSON.stringify(late)}; document.body.append(frame) })</script>`
-          )
-          yield* Effect.scoped(Effect.gen(function*() {
-            const page = yield* SharedContext.newPage
-            const readsInner = Effect.gen(function*() {
-              const tree = yield* page.frames
-              assert.strictEqual(tree.children[0]?.url, sameSite)
-              const nested = tree.children[0]!.children[0]
-              assert.strictEqual(nested?.url, inner)
-              const frame = yield* page.frameById(nested!.id)
-              const outer = page.frame(page.locator("#outer"))
-              yield* outer.frame(outer.locator("#inner")).locator("p").pipe(Expect.toHaveText("inner"))
-              assert.strictEqual(
-                yield* frame.evaluate(() =>
-                  document.querySelector("p")!.textContent
-                ),
-                "inner"
+      // Chromium loses a restored page's same-site frames too, in its own adapter; stock WebKit refuses history
+      // traversal
+      if (name === "Firefox") {
+        it.effect("lists a restored page's frames, nested ones too, as back() and forward() return", () =>
+          Effect.gen(function*() {
+            const { crossSite, origin } = yield* site
+            const inner = fixtureUrl(crossSite, "<p>inner</p>")
+            const sameSite = fixtureUrl(origin, `<iframe id="inner" src="${inner}"></iframe>`)
+            // A restore also adds a frame of its own, once
+            const late = fixtureUrl(origin, "<p>late</p>")
+            const framed = fixtureUrl(
+              origin,
+              `<iframe id="outer" src="${sameSite}"></iframe><script>addEventListener("pageshow", (event) => {` +
+                `if (!event.persisted || document.getElementById("late")) return;` +
+                `const frame = document.createElement("iframe"); frame.id = "late";` +
+                `frame.src = ${JSON.stringify(late)}; frame.onload = () => { frame.dataset.loaded = "" };` +
+                `document.body.append(frame) })</script>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              const readsInner = Effect.gen(function*() {
+                const tree = yield* page.frames
+                assert.strictEqual(tree.children[0]?.url, sameSite)
+                const nested = tree.children[0]!.children[0]
+                assert.strictEqual(nested?.url, inner)
+                const frame = yield* page.frameById(nested!.id)
+                const outer = page.frame(page.locator("#outer"))
+                yield* outer.frame(outer.locator("#inner")).locator("p").pipe(Expect.toHaveText("inner"))
+                assert.strictEqual(
+                  yield* frame.evaluate(() =>
+                    document.querySelector("p")!.textContent
+                  ),
+                  "inner"
+                )
+              })
+              const readsLate = Effect.gen(function*() {
+                yield* page.frames.waitFor((tree) =>
+                  tree.children.length === 2 && tree.children[1]!.url === late
+                )
+                yield* page.frame(page.locator("#late")).locator("p").pipe(Expect.toHaveText("late"))
+                // The page is kept when left only once this frame has loaded too
+                yield* page.locator("#late[data-loaded]").pipe(Expect.toHaveCount(1))
+              })
+              const restores = Effect.fnUntraced(
+                function*(traversal: ReturnType<typeof page.back>) {
+                  assert.strictEqual(Option.getOrThrow(yield* traversal)._tag, "Restored")
+                }
               )
-            })
-            const readsLate = Effect.gen(function*() {
-              yield* page.frames.waitFor((tree) =>
-                tree.children.length === 2 && tree.children[1]!.url === late
-              )
-              yield* page.frame(page.locator("#late")).locator("p").pipe(Expect.toHaveText("late"))
-            })
-            yield* page.goto(fixtureUrl(origin, "first"))
-            yield* page.goto(framed)
-            // The page must have loaded before it's left, or Firefox doesn't keep it
-            yield* page.frames.waitFor((tree) => tree.children[0]?.children[0]?.url === inner)
-            yield* readsInner
-            yield* page.back()
-            yield* page.forward()
-            yield* readsInner
-            yield* readsLate
-            yield* page.goto(fixtureUrl(origin, "last"))
-            yield* page.back()
-            assert.strictEqual((yield* page.frames).children.length, 2)
-            yield* readsInner
-            yield* readsLate
-          }))
-        }), timeout)
+              // A page must have loaded before it's left, or Firefox doesn't keep it to restore
+              yield* page.goto(fixtureUrl(origin, "first"), { waitUntil: "load" })
+              yield* page.goto(framed, { waitUntil: "load" })
+              yield* page.frames.waitFor((tree) => tree.children[0]?.children[0]?.url === inner)
+              yield* readsInner
+              yield* restores(page.back())
+              yield* restores(page.forward())
+              yield* readsInner
+              yield* readsLate
+              yield* page.goto(fixtureUrl(origin, "last"), { waitUntil: "load" })
+              yield* restores(page.back())
+              assert.strictEqual((yield* page.frames).children.length, 2)
+              yield* readsInner
+              yield* readsLate
+            }))
+          }), timeout)
+      }
 
       it.effect("shows the frame tree", () =>
         Effect.gen(function*() {
