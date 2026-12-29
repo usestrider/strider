@@ -213,52 +213,51 @@ describe("cooperative runtime", () => {
    * Runs a round whose page stops answering `stalled`, ended by the handler's own failure or by a 100 ms deadline,
    * and asserts that it ends `after` milliseconds from its start and not one sooner.
    */
-  const stalledCleanup = (
+  const stalledCleanup = Effect.fnUntraced(function*(
     stalled: ReadonlyArray<Step>,
     end: "handler failure" | "deadline",
     after: number
-  ) =>
-    Effect.gen(function*() {
-      const clock = BrowserClock.fromClock(yield* Effect.service(Clock.Clock))
-      const release = yield* Deferred.make<void>()
-      const entered = yield* Deferred.make<void>()
-      let stalling = false
-      const { layer, commands } = scenario(
-        [],
-        () => Effect.void,
-        (step) => stalling && stalled.includes(step) ? Deferred.await(release) : Effect.void
-      )
-      const sentinel = { _tag: "CallbackFailure" } as const
-      yield* Effect.gen(function*() {
-        const page = yield* Browser.newPage()
-        const owner = (page.locator("#ready") as LocatorImpl).owner
-        const hook = Effect.fnUntraced(function*(routed: Runtime.Routed) {
-          // Forgotten, so that the cleanup asks for the engine's realm and installs the engine again
-          if (stalled.includes("realm") || stalled.includes("install")) {
-            yield* Cache.invalidate(owner.runtime.engineRealms, routed.document)
-          }
-          stalling = true
-          yield* Deferred.succeed(entered, undefined)
-          return yield* end === "deadline" ? Effect.never : Effect.fail(sentinel)
-        })
-        const pending = yield* run(owner, hook).pipe(Deadline.within("100 millis"), Effect.flip, Effect.forkChild)
-        yield* Deferred.await(entered)
-        yield* TestClock.adjust(after - 1)
-        assert.isUndefined(pending.pollUnsafe(), `ended before ${after} ms`)
-        yield* TestClock.adjust(1)
-        assert.isDefined(pending.pollUnsafe(), `still pending after ${after} ms`)
-        const error = yield* Fiber.join(pending)
-        if (end === "deadline") assert.strictEqual(error._tag, "Deadline")
-        else assert.strictEqual(error, sentinel)
-      }).pipe(
-        // Answers what was left unanswered, so a failed assertion doesn't leave the cleanup waiting
-        Effect.ensuring(Deferred.succeed(release, undefined)),
-        Effect.scoped,
-        Effect.provide(layer),
-        Effect.provideService(BrowserClock.CurrentClock, clock)
-      )
-      return commands.map((command) => command.command)
-    })
+  ) {
+    const clock = BrowserClock.fromClock(yield* Effect.service(Clock.Clock))
+    const release = yield* Deferred.make<void>()
+    const entered = yield* Deferred.make<void>()
+    let stalling = false
+    const { layer, commands } = scenario(
+      [],
+      () => Effect.void,
+      (step) => stalling && stalled.includes(step) ? Deferred.await(release) : Effect.void
+    )
+    const sentinel = { _tag: "CallbackFailure" } as const
+    yield* Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const owner = (page.locator("#ready") as LocatorImpl).owner
+      const hook = Effect.fnUntraced(function*(routed: Runtime.Routed) {
+        // Forgotten, so that the cleanup asks for the engine's realm and installs the engine again
+        if (stalled.includes("realm") || stalled.includes("install")) {
+          yield* Cache.invalidate(owner.runtime.engineRealms, routed.document)
+        }
+        stalling = true
+        yield* Deferred.succeed(entered, undefined)
+        return yield* end === "deadline" ? Effect.never : Effect.fail(sentinel)
+      })
+      const pending = yield* run(owner, hook).pipe(Deadline.within("100 millis"), Effect.flip, Effect.forkChild)
+      yield* Deferred.await(entered)
+      yield* TestClock.adjust(after - 1)
+      assert.isUndefined(pending.pollUnsafe(), `ended before ${after} ms`)
+      yield* TestClock.adjust(1)
+      assert.isDefined(pending.pollUnsafe(), `still pending after ${after} ms`)
+      const error = yield* Fiber.join(pending)
+      if (end === "deadline") assert.strictEqual(error._tag, "Deadline")
+      else assert.strictEqual(error, sentinel)
+    }).pipe(
+      // Answers what was left unanswered, so a failed assertion doesn't leave the cleanup waiting
+      Effect.ensuring(Deferred.succeed(release, undefined)),
+      Effect.scoped,
+      Effect.provide(layer),
+      Effect.provideService(BrowserClock.CurrentClock, clock)
+    )
+    return commands.map((command) => command.command)
+  })
 
   it.effect("gives an unanswered finish 250 ms past the deadline", () =>
     Effect.gen(function*() {
