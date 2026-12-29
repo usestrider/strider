@@ -5311,7 +5311,9 @@ i::before {
               [
                 Array.from({ length: 101 }, () =>
                   "d").join(" "),
-                `<div id=cl role=combobox tabindex=0>d</div><button data-t aria-labelledby="${"cl ".repeat(200)}"></button>
+                `<div id=cl role=combobox tabindex=0>d</div><button data-t aria-labelledby="${
+                  "cl ".repeat(200)
+                }"></button>
 <script>cl.insertAdjacentHTML("beforeend", "<b></b>".repeat(99))</script>`
               ],
               // Elements that own the same one count its text each time after the first, and so do copies a `<use>` draws

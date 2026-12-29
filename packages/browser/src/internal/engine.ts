@@ -3354,6 +3354,11 @@ export function engine(
     readonly rereads: boolean
     /** Inside an element whose text counts against `REPEAT_LIMIT` as a whole, so nothing under it counts its own. */
     readonly charging: boolean
+    /**
+     * Inside a combobox's content that an ARIA reference reads: the descendant role rule applies there, and elements
+     * are read once, again, and against `REPEAT_LIMIT` as the reference's own are.
+     */
+    readonly referencedContent: boolean
     /** Inside an `aria-labelledby` traversal, so `aria-labelledby` isn't followed again. */
     readonly labelledBy: boolean
     /**
@@ -3618,23 +3623,19 @@ export function engine(
     return label !== "" ? label : flatString(textOfNode(option))
   }
 
-  /** The `<input>` types that are buttons. */
-  const BUTTON_INPUTS = new Set(["button", "image", "reset", "submit"])
-
   /**
-   * The value of a combobox with nothing selected: its content, as for a button, or an `<input>`'s value. Only one that
-   * can take focus, or is a button, has one.
+   * The value of a combobox with nothing selected: an `<input>`'s value, or else its content, as for a button. Any
+   * other element has one only if it can take focus or is a `<button>`.
    */
   const comboboxValue = (element: Element, context: NameContext): string | null => {
-    const button = isHTML(element, "button") || (isHTML(element, "input") && BUTTON_INPUTS.has(element.type))
-    if (!button && !focusable(element)) return null
     if (isHTML(element, "input")) return element.value
+    if (!isHTML(element, "button") && !focusable(element)) return null
     // Read as the control's own content is, not as a reference's: what's hidden in it stays out
     const content = contentOf(element, {
       ...context,
       embedded: "descendant",
-      hiddenReference: false,
-      ...(context.embedded === "reference" ? { visited: new Set(context.traversed) } : {})
+      referencedContent: readByReference(context),
+      hiddenReference: false
     })
     context.contribution.contentNamed = element
     return content
@@ -5030,11 +5031,15 @@ export function engine(
     return nameOfElement(node, context)
   }
 
+  /** Whether an element is read for an ARIA reference, which can read it again, against `REPEAT_LIMIT`. */
+  const readByReference = (context: NameContext): boolean =>
+    context.embedded === "reference" || context.referencedContent
+
   // Propagate only the chosen, nonempty name. Failed naming alternatives must not taint a public label.
   const nameOfElement = (element: Element, context: NameContext): string => {
     const had = context.given.has(element)
     // An element a reference meets again counts the whole text it gives, the copies and new wrappers inside included
-    const again = context.embedded === "reference" && !context.charging && context.visited.has(element)
+    const again = readByReference(context) && !context.charging && context.visited.has(element)
     const previous = context.contribution.fieldContent
     if (provenance) context.contribution.fieldContent = false
     const value = nameOfElementValue(element, again ? { ...context, charging: true } : context)
@@ -5421,7 +5426,7 @@ export function engine(
     // An ARIA reference meeting an element again costs, ahead of anything that takes work, and past the limit it gives
     // nothing. A first read is never limited.
     if (
-      context.embedded === "reference" && context.visited.has(element) && ++context.repeated.cost > REPEAT_LIMIT
+      readByReference(context) && context.visited.has(element) && ++context.repeated.cost > REPEAT_LIMIT
     ) return ""
     // 2A: hidden, unless asked for. A traversal from a hidden reference reads hidden content, but not what the browser
     // skips. Ahead of the visited check, so a second visit still reports the element as unseen
@@ -5432,7 +5437,7 @@ export function engine(
     }
     // Content and native labels read an element once. An ARIA reference can read it again, once for each reference,
     // unless the name has its text already and the reference doesn't repeat it. The named element is never repeated.
-    if (context.embedded === "reference") {
+    if (readByReference(context)) {
       if (context.traversed.has(element)) return ""
       if (context.given.has(element) && (!context.rereads || element === nameRoot)) return ""
     } else if (context.visited.has(element)) return ""
@@ -5521,10 +5526,8 @@ export function engine(
       context.contribution.contentNamed = element
       return content
     }
-    // 2E for a text box that isn't a native text field, and for a menu in a `<symbol>`, after aria-labelledby
-    if (
-      element !== nameRoot && !typed(element) && (role === "textbox" || role === "searchbox" || undrawn && valueFirst)
-    ) {
+    // 2E for a text box that isn't a native text field, after aria-labelledby
+    if (element !== nameRoot && !typed(element) && (role === "textbox" || role === "searchbox")) {
       const value = controlValue()
       if (value !== null) return value
     }
@@ -5813,6 +5816,7 @@ export function engine(
           traversed: new Set(),
           rereads: true,
           charging: false,
+          referencedContent: false,
           labelledBy: false,
           hiddenReference: false,
           embedded: "self",
@@ -5838,6 +5842,7 @@ export function engine(
     traversed: new Set(),
     rereads: true,
     charging: false,
+    referencedContent: false,
     labelledBy: true,
     hiddenReference: hiddenFromAccessibility(target),
     embedded: "reference",
