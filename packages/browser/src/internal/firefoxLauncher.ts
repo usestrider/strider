@@ -187,9 +187,9 @@ const unwritable = /[\0\p{Surrogate}]/u
  * What a launch can't write of the preferences it would, if anything: Firefox drops the line, and says nothing. A
  * string's value is left out of the error, since it can be a credential.
  */
-const refusedPref = (options: Settings) => {
-  for (const [name, value] of Object.entries<unknown>(prefsFor(options))) {
-    const input = options.prefs !== undefined && Object.hasOwn(options.prefs, name) ? "prefs" : "profile"
+const refusedPref = (prefs: Prefs, theirs: Prefs | undefined) => {
+  for (const [name, value] of Object.entries<unknown>(prefs)) {
+    const input = theirs !== undefined && Object.hasOwn(theirs, name) ? "prefs" : "profile"
     const named = JSON.stringify(name)
     const dropped = "Firefox drops a preference with a NUL character or half of a surrogate pair"
     if (unwritable.test(name)) {
@@ -739,10 +739,10 @@ export const launch = Effect.fnUntraced(function*(options: Options) {
         "startupCacheDirectory is for temporary profiles, and a userDataDir keeps a cache of its own; set one of them"
     }, "check the profile")
   }
-  const refused = refusedPref(options)
+  const prefs = prefsFor(options)
+  const refused = refusedPref(prefs, options.prefs)
   if (refused !== undefined) return yield* Launch.invalidInput(refused, "check the preferences")
   const profile = yield* Launch.profileDirectory(options, "strider-firefox-")
-  const prefs = prefsFor(options)
   const args = argsFor(options, profile)
   yield* Effect.annotateCurrentSpan("browser.launch.args", args)
   let ready = false
