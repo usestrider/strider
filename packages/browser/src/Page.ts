@@ -2210,6 +2210,11 @@ export interface Page extends ReadonlyPage {
    *   `navigator.userAgent` is emulated (`emulation.userAgent.dedicatedWorkerRequests`).
    * - A dedicated worker that's already running keeps the `navigator.userAgent` it started with; its languages and
    *   request headers follow a new or removed declaration.
+   * - On Chromium, frames of one site can share a renderer process, which holds some settings for all of them. As a
+   *   frame or page sharing it goes away, Chromium resets them, and Strider sends them again after: a script that
+   *   runs in between sees the browser's own values, and runs even where JavaScript is disabled. Pages of one
+   *   context that declare different locales, time zones, CPU slowdowns, or network conditions on themselves can
+   *   share a renderer, where only one value applies.
    *
    * **Example** (A phone-sized viewport for one step)
    *

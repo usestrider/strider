@@ -12679,12 +12679,12 @@ describe("CDP focus emulation", () => {
 
 describe("CDP settings that frames of a renderer share", () => {
   /** A page and its out-of-process frames, each session answering with the isolate of the renderer it runs in. */
-  const framed = (
-    drain: Effect.Effect<void>,
-    renderers: ReadonlyArray<string>,
-    overrides: ReadonlyArray<Adapter.Override>
-  ) =>
-    Effect.gen(function*() {
+  const framed = Effect.fnUntraced(
+    function*(
+      drain: Effect.Effect<void>,
+      renderers: ReadonlyArray<string>,
+      overrides: ReadonlyArray<Adapter.Override>
+    ) {
       const browser = yield* makeBrowser
       const commands: Array<Sent> = []
       const index = (sessionId: string | undefined) => Number(sessionId?.slice(1) ?? 0)
@@ -12752,7 +12752,8 @@ describe("CDP settings that frames of a renderer share", () => {
           }), { discard: true }).pipe(Effect.andThen(browser.delivered), Effect.andThen(drain))
       const since = () => commands.slice(before)
       return { commands, detach, since }
-    })
+    }
+  )
 
   const settings: ReadonlyArray<Adapter.Override> = [
     { _tag: "JavaScriptEnabled", enabled: false },

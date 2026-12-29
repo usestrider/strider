@@ -4221,7 +4221,7 @@ export const declarations = (
           const { origin } = yield* site
           const context = yield* Browser.newContext()
           const page = yield* context.newPage
-          yield* page.goto(fixtureUrl(origin, "<p>page</p>"))
+          yield* page.goto(fixtureUrl(origin, "<p>page</p>"), { waitUntil: "load" })
           // Chromium reads a context's bodies on a second session once a service worker is in it
           yield* page.evaluateInMainWorld(async () => {
             await navigator.serviceWorker.register("/sw.js")
