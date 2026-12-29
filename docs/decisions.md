@@ -3360,6 +3360,12 @@ it fails with `Timeout` whose `hint` and `message` name the pending navigation's
 `Diagnostics.CurrentPreset`) and `PageNavigation.Id` (and expectations record that hint in `ExpectationFailed.history`),
 while `MayHaveBeenSent` still takes precedence once input or a call has been sent.
 
+The wait rests on every navigation ending. Where nothing opens the URL, Firefox sends no end for a navigation a page
+starts to a scheme it doesn't load itself, so Strider fails a start at such a URL at once, from the URL and Firefox's
+fixed list of schemes, even where a site's handler then opens its page as another navigation. Rejected: waiting a
+while for an end, which is a hidden wait with no right length; and leaving it, so that one link to an app's scheme
+stops every later operation on the page.
+
 Chromium holds replies to all `Runtime.*` calls into a frame until its pending cross-document navigation ends, and
 stock WebKit stops drawing animation frames while one is pending so pointer actionability checks stall on
 `NoRenderingOpportunity`. Only Firefox answers immediately against the outgoing document. Because that old document is

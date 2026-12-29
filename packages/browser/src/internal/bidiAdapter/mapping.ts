@@ -175,3 +175,42 @@ export const originOf = (url: string) => {
 export const errorText = (url: string) => {
   return URL.parse(url)?.searchParams.get("e") ?? "error page"
 }
+
+/**
+ * The schemes Firefox loads itself, as the pinned Firefox registers them. A URL of any other scheme it hands to
+ * another program, or to a site registered for it.
+ */
+export const ownSchemes: ReadonlySet<string> = new Set([
+  "about",
+  "blob",
+  "cached-favicon",
+  "chrome",
+  "data",
+  "file",
+  "http",
+  "https",
+  "indexeddb",
+  "jar",
+  "javascript",
+  "moz",
+  "moz-cached-ohttp",
+  "moz-extension",
+  "moz-icon",
+  "moz-newtab-remote-renderer",
+  "moz-newtab-wallpaper",
+  "moz-page-thumb",
+  "moz-remote-image",
+  "moz-safe-about",
+  "moz-src",
+  "page-icon",
+  "resource",
+  "view-source",
+  "ws",
+  "wss"
+])
+
+/** The scheme of a URL Firefox doesn't load itself; `undefined` for one it does, and for a URL with no scheme. */
+export const handedOffScheme = (url: string) => {
+  const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(url)?.[1]?.toLowerCase()
+  return scheme === undefined || ownSchemes.has(scheme) ? undefined : scheme
+}
