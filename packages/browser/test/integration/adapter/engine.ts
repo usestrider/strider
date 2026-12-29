@@ -6140,7 +6140,12 @@ i::before {
 <button data-t class="c"><span id="alternative">lo</span></button>
 <button data-t lang="tr_TR" style="text-transform:uppercase">i</button>
 <svg><text role="textbox" id="editor" xml:lang="tr" style="text-transform:uppercase">istanbul</text></svg>
-<button data-t aria-labelledby="editor"></button>`
+<button data-t aria-labelledby="editor"></button>
+<button data-t lang="el" style="text-transform:uppercase">άά</button>
+<button data-t lang="el" style="text-transform:uppercase">μάιος</button>
+<button data-t lang="el" style="text-transform:uppercase">ήτα ή</button>
+<button data-t lang="az" style="text-transform:uppercase">i</button>
+<button data-t lang="lt" style="text-transform:lowercase">Ì</button>`
             )
             assert.deepStrictEqual(namesOf(yield* send(marked)), [
               "One Two Three",
@@ -6148,7 +6153,12 @@ i::before {
               "ᾈλφα ქართული",
               "hi lo",
               "İ",
-              "İSTANBUL"
+              "İSTANBUL",
+              "ΑΑ",
+              "ΜΑΪΟΣ",
+              "ΗΤΑ Ή",
+              "İ",
+              "i\u0307\u0300"
             ])
           }), timeout)
 
