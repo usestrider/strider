@@ -216,11 +216,11 @@ export const handedOffScheme = (url: string) => {
 }
 
 /**
- * Whether Firefox lets a page send its own tab to a `data:` URL of this media type. It blocks the others there, though
- * not in an iframe.
+ * Whether Firefox lets a page send its own tab to a `data:` URL of this media type, whatever its parameters, such as a
+ * charset. It blocks the others there, though not in an iframe.
  */
 export const opensDataType = (type: string) => {
-  const essence = type.toLowerCase()
+  const essence = type.split(";", 1)[0]!.trim().toLowerCase()
   return (essence.startsWith("image/") && essence !== "image/svg+xml") ||
     essence === "application/json" || essence === "text/json" || essence === "application/pdf"
 }
