@@ -290,6 +290,11 @@ export interface Keyboard {
    *   where none does, as may happen when the page's window has no system focus, the call fails with
    *   `Reason.Unsupported` (`frames.contentFrame`). So does a focused `embed` that shows no document, in a shadow root
    *   or on a page with another site's frame.
+   * - Stock WebKit can't say which element has the focus inside a closed shadow root. Where the focus may be in a
+   *   frame in one and no child frame says it has it, the call fails with `Reason.Unsupported`
+   *   (`frames.contentFrame`), unless the element holding the root takes text itself or is the body. There the
+   *   editing command runs in the document holding the root, where it may insert nothing, or change what that
+   *   document still has selected.
    *
    * **Example** (Entering text an input method composes)
    *
