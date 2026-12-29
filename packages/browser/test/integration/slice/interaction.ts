@@ -5631,9 +5631,14 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               yield* whenShown(page, "mute", (field) => field.value === "x")
             } else {
               assert(Result.isFailure(exit))
-              assert.include(String(exit.failure), "no child frame says it has the focus")
+              assert.include(String(exit.failure), "may be in a frame inside a closed shadow root")
               assert.strictEqual(yield* whenShown(page, "mute", () => true), "")
             }
+
+            // With nothing focused, the body has the focus as far as a script sees, and no frame says otherwise
+            yield* page.mouse.click({ x: 300, y: 300 })
+            assert.strictEqual(yield* page.evaluateInMainWorld(() => document.activeElement?.localName), "body")
+            yield* page.keyboard.insertText("w")
 
             yield* page.evaluateInMainWorld(() => (window as unknown as { hostBody: () => void }).hostBody())
             yield* focusShown(page, "deep", clickIn(page, "second", "deep"))

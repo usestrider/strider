@@ -3197,6 +3197,7 @@ export const insertText = (
       if (Option.isNone(next)) return "nothing"
       document = next.value
       current = frame.value
+      here = false
     }
   })
 
@@ -3236,7 +3237,7 @@ const hiddenFocus = (
         return Effect.succeed({ _tag: "Moved", gone: { document, target: error.reason.target } })
       }
       if (error.reason._tag !== "Unsupported") return Effect.fail(fromAdapter(error, id, runtime.backend))
-      return focusedChild(runtime, page, current, id).pipe(
+      return focusedChild(runtime, page, current, id, "may be in a frame inside a closed shadow root").pipe(
         Effect.map(into),
         Effect.catch((failure) =>
           kept && failure._tag === "Reason" && failure.reason._tag === "Unsupported"
@@ -3258,7 +3259,9 @@ const focusedChild = (
   runtime: Runtime,
   page: Model.PageEntry,
   parent: Target.NavigableId,
-  id: Diagnostics.OperationId
+  id: Diagnostics.OperationId,
+  /** Why the children are asked, as the failure says it. */
+  where = "is in an element whose frame this browser can't name"
 ): Effect.Effect<Target.NavigableId, SendFailure> =>
   Effect.suspend(() => {
     const state = page.state.getUnsafe()
@@ -3267,7 +3270,7 @@ const focusedChild = (
       reason: new Reason.Unsupported({
         capability: "frames.contentFrame",
         backend: runtime.backend,
-        hint: "the focus is in an element whose frame this browser can't name, and no child frame says it has the focus"
+        hint: `the focus ${where}, and no child frame says it has the focus`
       })
     }
     const asked = state.frames
