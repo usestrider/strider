@@ -4,6 +4,7 @@
  * Strider finishes them with drag events, a held move that starts one known from the page's `dragstart`, and
  * Escape canceling one; and the elements input acts on by binding: an iframe's frame, a file input's files.
  */
+import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Option from "effect/Option"
@@ -842,6 +843,12 @@ const isAccessKey = (state: State, { key, modifiers }: Extract<Adapter.InputEven
  * is for the frame that got the press, or where no press is held: where the page or another frame holds it, as under a
  * drag that started there, the call fails with that error, and the press and the drag go on.
  *
+ * Chromium never answers a mouse command once the frame under its point has gone. So a held move or a release sent on
+ * one session, whose point lands in a frame of a session below it, stops waiting for its answer once that frame's
+ * session ends or its renderer crashes after the command was written: it counts as sent, and the gesture goes on. Input
+ * that names no frame looks up the frame under the point for this (`framelessSession`), as does input whose named
+ * frame has gone; a page with no out-of-process frame below the command's session costs no call.
+ *
  * A mouse, wheel, or touch command for a frame whose renderer has crashed isn't written: the call fails as where a
  * command waiting on the crash does, and owes no release of what that frame held.
  */
@@ -1036,6 +1043,48 @@ export const dispatchInput = Effect.fnUntraced(
     const keys: Array<Adapter.InputEvent> = []
     // The event under way
     let current = 0
+    // Chromium keeps a mouse command unanswered until the frame under its point has handled the event, and never
+    // answers it if that frame goes first. A session that ends fails its own commands, but one sent on a session above
+    // the frame's hears nothing, so a held move or a release is watched here: it stops waiting once that frame's
+    // session ends or its renderer crashes, which counts as sent. This works around Chromium
+    const gone = (target: TargetEntry) => target.ended || rendererGone(target)
+    // The session below `on`, the command's own, whose frame the event's point lands in, if any
+    const landingBelow = Effect.fnUntraced(
+      function*(event: { readonly x: number; readonly y: number }, on: TargetEntry) {
+        const below = (target: TargetEntry) =>
+          target.targetId !== on.targetId &&
+          (on.targetId === page.target.targetId ||
+            sessionsAbove(state, page, target).some((each) => each.targetId === on.targetId))
+        if (![...state.frames.values()].some((each) => each.page === page && below(each.owner))) return undefined
+        // Input that names its frames has checked what its points hit. Where one of those has gone since, the point is
+        // on whatever is there now, which only a lookup tells, as for input that names no frame
+        const others = frameless ? [] : landed.filter((each) => each.owner.targetId !== on.targetId)
+        const owner = !frameless && !others.some((each) => each.removed || gone(each.owner))
+          ? others.find((each) => below(each.owner))?.owner
+          // A lookup that fails leaves the command to wait for its answer
+          : yield* framelessSession(state, page, event.x, event.y).pipe(
+            Effect.map((found) => found.target),
+            Effect.catch(() => Effect.succeed(undefined))
+          )
+        // One already gone isn't where the event goes
+        return owner !== undefined && below(owner) && !gone(owner) ? owner : undefined
+      }
+    )
+    // Only an end after the write counts, so the wait for it starts there
+    const unlessGone = <A, E, R>(
+      owner: TargetEntry | undefined,
+      send: (onWritten: (() => void) | undefined) => Effect.Effect<A, E, R>
+    ): Effect.Effect<A | void, E, R> =>
+      owner === undefined ? send(undefined) : Effect.suspend(() => {
+        const sentOff = Deferred.makeUnsafe<void>()
+        return Effect.raceFirst(
+          send(() => Deferred.doneUnsafe(sentOff, Effect.void)),
+          Deferred.await(sentOff).pipe(
+            Effect.andThen(state.buffer.waitFor(() => gone(owner) ? true : undefined)),
+            Effect.asVoid
+          )
+        )
+      })
     const gesture = Effect.fnUntraced(function*(from: number, only?: "Key") {
       for (current = from; current < events.length; current++) {
         const event = events[current]!
@@ -1098,7 +1147,6 @@ export const dispatchInput = Effect.fnUntraced(
               (source.target.ended || rendererGone(source.target))
             // Sent on a detached session, it fails unwritten, and the gesture ends as one whose frame went away
             const captured = pressTarget(state, page.id) ?? (lostPress ? source : sent)
-            const onCaptured = Protocol.on(captured.target.session)
             const drag = state.drags.get(page.id)
             if (drag !== undefined && event.type !== "down") {
               // An intercepted HTML drag: moves are drag events, and the release drops it
@@ -1120,12 +1168,14 @@ export const dispatchInput = Effect.fnUntraced(
                 ? source ?? captured
                 : captured
               yield* leaveSessions(state, page, to.target, modifierBits(event.modifiers))
-              yield* write(
-                [mouseCommand(event, to)],
-                to.target.session,
-                last,
-                event.type === "down" ? pressWritten : undefined
-              ).pipe(pointerCommand(to.target))
+              const landing = event.type === "up" ? yield* landingBelow(event, to.target) : undefined
+              yield* unlessGone(landing, (onWritten) =>
+                write(
+                  [mouseCommand(event, to)],
+                  to.target.session,
+                  last,
+                  event.type === "down" ? pressWritten : onWritten
+                )).pipe(pointerCommand(to.target))
               pressed ||= event.type === "down"
               break
             }
@@ -1192,11 +1242,15 @@ export const dispatchInput = Effect.fnUntraced(
                 }
               }
             }
+            const landing = yield* landingBelow(event, captured.target)
             const started = yield* Effect.gen(function*() {
               if (priorPending !== undefined && heldAnnouncements !== undefined) {
                 priorPending.holding = heldAnnouncements
               }
-              yield* protocol(captured.target.session)(mouseCommand(event, captured).pipe(onCaptured)).pipe(
+              yield* unlessGone(
+                landing,
+                (onWritten) => write([mouseCommand(event, captured)], captured.target.session, false, onWritten)
+              ).pipe(
                 pointerCommand(captured.target),
                 // A page's session ending is the page gone, and a frame's is the protocol's error
                 Effect.tapError((error) =>
