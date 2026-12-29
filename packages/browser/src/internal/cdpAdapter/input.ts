@@ -24,6 +24,7 @@ import * as Evaluation from "./evaluation.ts"
 import * as Geometry from "./geometry.ts"
 import { macEditingCommand } from "./macEditingCommands.ts"
 import { heldButton, keyCode, keyLocation, modifierBits } from "./mapping.ts"
+import { dialogOpen } from "./release.ts"
 import * as Responses from "./responses.ts"
 import {
   closingOf,
@@ -847,7 +848,9 @@ const isAccessKey = (state: State, { key, modifiers }: Extract<Adapter.InputEven
  * one session, whose point lands in a frame of a session below it, stops waiting for its answer once that frame's
  * session ends or its renderer crashes after the command was written: it counts as sent, and the gesture goes on. Input
  * that names no frame looks up the frame under the point for this (`framelessSession`), as does input whose named
- * frame has gone; a page with no out-of-process frame below the command's session costs no call.
+ * frame has gone; a page with no out-of-process frame below the command's session costs no call. Nothing is held for
+ * that lookup while a dialog is open on the page or one of its frames: where one is, or opens during the lookup, the
+ * command is written without it and waits for its answer.
  *
  * A mouse, wheel, or touch command for a frame whose renderer has crashed isn't written: the call fails as where a
  * command waiting on the crash does, and owes no release of what that frame held.
@@ -1048,6 +1051,10 @@ export const dispatchInput = Effect.fnUntraced(
     // the frame's hears nothing, so a held move or a release is watched here: it stops waiting once that frame's
     // session ends or its renderer crashes, which counts as sent. This works around Chromium
     const gone = (target: TargetEntry) => target.ended || rendererGone(target)
+    // A renderer answers no lookup while a dialog is open on it, and the lookup asks each session on its way down
+    const dialogUp = () =>
+      dialogOpen(state, page.target) ||
+      [...state.frames.values()].some((each) => each.page === page && dialogOpen(state, each.owner))
     // The session below `on`, the command's own, whose frame the event's point lands in, if any
     const landingBelow = Effect.fnUntraced(
       function*(event: { readonly x: number; readonly y: number }, on: TargetEntry) {
@@ -1061,10 +1068,16 @@ export const dispatchInput = Effect.fnUntraced(
         const others = frameless ? [] : landed.filter((each) => each.owner.targetId !== on.targetId)
         const owner = !frameless && !others.some((each) => each.removed || gone(each.owner))
           ? others.find((each) => below(each.owner))?.owner
-          // A lookup that fails leaves the command to wait for its answer
-          : yield* framelessSession(state, page, event.x, event.y).pipe(
-            Effect.map((found) => found.target),
-            Effect.catch(() => Effect.succeed(undefined))
+          // A lookup that fails leaves the command to wait for its answer, and one a dialog would hold is dropped or
+          // never made, so the event is never held for it: a release has to go out before the dialog is decided
+          : dialogUp()
+          ? undefined
+          : yield* Effect.raceFirst(
+            framelessSession(state, page, event.x, event.y).pipe(
+              Effect.map((found) => found.target),
+              Effect.catch(() => Effect.succeed(undefined))
+            ),
+            state.buffer.waitFor(() => dialogUp() ? true : undefined).pipe(Effect.as(undefined))
           )
         // One already gone isn't where the event goes
         return owner !== undefined && below(owner) && !gone(owner) ? owner : undefined
