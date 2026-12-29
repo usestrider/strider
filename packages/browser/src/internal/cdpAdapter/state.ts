@@ -26,6 +26,7 @@ import type * as UserContext from "../../UserContext.ts"
 import type * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Declarations from "../declarations.ts"
+import type * as Gestures from "../input.ts"
 import type * as Matrix from "../matrix.ts"
 import * as Groups from "../objectGroups.ts"
 import type * as ProtocolClient from "../protocolClient.ts"
@@ -101,6 +102,8 @@ export type TargetKind = "page" | "iframe" | "worker" | "service_worker" | "shar
 
 export interface TargetEntry {
   event: DispatchContext
+  /** An out-of-process iframe's, once a button event has gone to it: what {@link loseButton} marks gone. */
+  holder?: Gestures.Holder | undefined
   /**
    * The receive sequence number of the last `Network.policyUpdated` on the target's session: the browser process
    * sends it as it takes in a document a frame of the target committed.
@@ -1179,9 +1182,9 @@ export interface State extends Kit.Ending {
    */
   readonly touchCapture: Map<L1Target.NavigableId, PointerTarget>
   /**
-   * The session each page's held press went to, with the origin of its viewport in the page's, until every button
-   * is released, that session ends or its renderer crashes, or that frame detaches: the frame the press reached keeps
-   * the mouse, as a real mouse's frame does.
+   * The session each page's held press went to, with the origin of its viewport in the page's, until the release
+   * of every button is answered or counted as sent, that session ends or its renderer crashes, or that frame
+   * detaches or loads another document: the frame the press reached keeps the mouse, as a real mouse's frame does.
    */
   readonly pressedOn: Map<
     L1Target.NavigableId,
@@ -1195,7 +1198,7 @@ export interface State extends Kit.Ending {
   readonly pressedAt: Map<L1Target.NavigableId, PressedAt>
   /**
    * Where each page's last held move went, at its point in the page's coordinates: the target of the frame below the
-   * command's session that it landed in. Kept until the press is released, for a release at that point.
+   * command's session that it landed in. Kept until the release is written, for a release at that point.
    */
   readonly heldOver: Map<L1Target.NavigableId, { readonly x: number; readonly y: number; readonly target: TargetEntry }>
   /** Monotonic id assigned to each primary-button press so utility-world hit records cannot go stale across presses. */
@@ -1865,3 +1868,22 @@ export const autoAttachLock = (target: TargetEntry) => target.autoAttachLock ??=
 /** Whether the browser has reported a page or frame target's renderer gone, and not yet back. */
 export const rendererGone = (target: TargetEntry): boolean =>
   target.gone !== undefined && Deferred.isDoneUnsafe(target.gone)
+
+/**
+ * The document or renderer an out-of-process iframe's target had is gone, and any button pressed in it with it: its
+ * release is owed no longer, and the page's next gesture doesn't find it held.
+ */
+export const loseButton = (state: State, target: TargetEntry) => {
+  if (target.holder === undefined) return
+  target.holder.gone = true
+  target.holder = undefined
+  const pageId = target.page?.id
+  if (pageId === undefined || state.pressedOn.get(pageId)?.target !== target) return
+  state.heldButtons.delete(pageId)
+  // Nor does later input go where that press went
+  state.pressedOn.delete(pageId)
+  state.pressedAt.delete(pageId)
+  state.heldOver.delete(pageId)
+  const pressed = state.pressedIn.get(pageId)
+  if (pressed !== undefined) state.pressedIn.set(pageId, pressed.filter((each) => each.owner !== target))
+}

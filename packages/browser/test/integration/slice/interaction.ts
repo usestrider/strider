@@ -13170,15 +13170,18 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             let failed = false
             const dispatchInput: typeof original = Effect.fnUntraced(function*(...args: Parameters<typeof original>) {
               sent.push(args[1].map((event) => event._tag === "Key" ? event.type : event._tag))
-              yield* original(...args)
               if (!failed && args[1].some((event) => event._tag === "Key")) {
                 failed = true
+                // The keydown alone reaches the page, so its release is owed
+                const [page, events, ...rest] = args
+                yield* original(page, [events[0]!], ...rest)
                 return yield* Effect.fail(
                   new Adapter.AdapterError({
                     reason: new Reason.BackendFailure({ kind: "Rejected", method: "input", hint: "test rejection" })
                   })
                 )
               }
+              yield* original(...args)
             })
             yield* Effect.acquireUseRelease(
               Effect.sync(() => Object.assign(adapter, { dispatchInput })),

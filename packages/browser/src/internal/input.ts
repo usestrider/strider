@@ -50,7 +50,20 @@ export interface Broken {
   readonly release: ReadonlyArray<Owed>
 }
 
-/** A key or button the page is owed: pressed again, or released. Its flags and buttons are built when it is sent. */
+/**
+ * The out-of-process iframe a button event went to, where it wasn't the page's own session. `gone` is set once that
+ * iframe is removed, its session ends, its renderer crashes, or it loads another document, any of which takes the
+ * button with it.
+ */
+export interface Holder {
+  gone: boolean
+}
+
+/**
+ * A key or button the page is owed: pressed again, or released. Its flags and buttons are built when it is sent. A
+ * button with a holder is owed only while its iframe is still there: once that is gone, its release is dropped rather
+ * than sent to whatever is under the point now.
+ */
 export type Owed =
   | { readonly _tag: "Key"; readonly type: "down" | "up"; readonly key: string; readonly code: string }
   | {
@@ -60,7 +73,22 @@ export type Owed =
     readonly x: number
     readonly y: number
     readonly clickCount: number
+    readonly holder?: Holder | undefined
   }
+
+const owedRelease = (
+  event: Extract<Adapter.InputEvent, { readonly _tag: "Mouse" }>,
+  button: Mouse.Button,
+  holder: Holder | undefined
+): Owed => ({
+  _tag: "Mouse",
+  type: "up",
+  button,
+  x: event.x,
+  y: event.y,
+  clickCount: event.clickCount,
+  ...(holder === undefined ? {} : { holder })
+})
 
 /** What the page is owed for an event that failed to release, if it releases or presses anything. */
 export const owing = (events: ReadonlyArray<Adapter.InputEvent>): Array<Owed> =>
@@ -68,14 +96,7 @@ export const owing = (events: ReadonlyArray<Adapter.InputEvent>): Array<Owed> =>
     event._tag === "Key"
       ? [{ _tag: "Key", type: event.type, key: event.key, code: event.code }]
       : event._tag === "Mouse" && event.type === "up" && event.button !== "none"
-      ? [{
-        _tag: "Mouse",
-        type: "up",
-        button: event.button,
-        x: event.x,
-        y: event.y,
-        clickCount: event.clickCount
-      }]
+      ? [owedRelease(event, event.button, holders.get(events))]
       : []
   )
 
@@ -144,6 +165,21 @@ const clearOwed = (state: State, owed: ReadonlyArray<Owed>): void => {
 }
 
 /**
+ * Removes from what is owed what the adapter says a failed dispatch of `sent`, built from `owed` one event for each
+ * entry in order, had answered.
+ */
+const clearAnswered = (state: State, owed: ReadonlyArray<Owed>, sent: ReadonlyArray<Adapter.InputEvent>): void =>
+  clearOwed(state, owed.slice(0, eventsAnswered.get(sent) ?? 0))
+
+/** Drops the releases whose iframe is gone from what the page is owed, and answers the rest of `owed`. */
+const stillOwed = (state: State, owed: ReadonlyArray<Owed>): ReadonlyArray<Owed> => {
+  const gone = owed.filter((each) => each._tag === "Mouse" && each.holder?.gone === true)
+  if (gone.length === 0) return owed
+  clearOwed(state, gone)
+  return owed.filter((each) => !gone.includes(each))
+}
+
+/**
  * Before a gesture: on a page whose release failed, sends that release again, and forgets the failure if it gets
  * through, so the page's input is known again. `Some` says why the state is still unknown. When the browser accepts
  * the release before an operation's delivery wait times out, clears what was owed and preserves `Deadline.Timeout`.
@@ -155,7 +191,9 @@ export const recover = <E>(
   settle(state).pipe(Effect.andThen(Effect.suspend(() => {
     if (Option.isNone(state.broken)) return Effect.succeed(Option.none())
     const broken = state.broken.value
-    const owed = broken.release
+    const owed = stillOwed(state, broken.release)
+    // Everything owed went with its iframe
+    if (owed.length === 0 && broken.release.length > 0) return Effect.succeed(Option.none())
     const sent = owedEvents(state, owed)
     return Effect.flatMap(Operation.current, (current) =>
       dispatch(sent).pipe(
@@ -163,6 +201,7 @@ export const recover = <E>(
           Effect.sync(() => {
             const accepted = Exit.isSuccess(exit) || isAcknowledged(sent)
             if (accepted) clearOwed(state, owed)
+            else clearAnswered(state, owed, sent)
             if (Option.isSome(current)) {
               current.value.noteCleanup(
                 accepted
@@ -211,14 +250,19 @@ export const restore = <E>(
     state.cleanups.push(handover)
     // Built when it runs, from the input state then
     return Effect.suspend(() => {
-      const sent = owedEvents(state, owed)
+      const live = stillOwed(state, owed)
+      if (live.length === 0 && owed.length > 0) {
+        handover.settled = true
+        return Effect.void
+      }
+      const sent = owedEvents(state, live)
       return dispatch(sent).pipe(
         Effect.onExit((exit) =>
           Effect.sync(() => {
             if (Exit.isSuccess(exit) || isAcknowledged(sent)) {
               handover.settled = true
               clearOwed(state, owed)
-            }
+            } else clearAnswered(state, live, sent)
           })
         )
       )
@@ -274,6 +318,36 @@ export const stoppedAt = (events: ReadonlyArray<Adapter.InputEvent>, index: numb
   eventsRun.set(events, index)
 }
 
+const eventsReached = new WeakMap<ReadonlyArray<Adapter.InputEvent>, number>()
+
+/**
+ * Records that the adapter has so far sent the first `count` of `events`, and no press or key after them: where the
+ * dispatch then fails or is cut short unanswered, what a later event presses is owed no release. A press counts once
+ * it is written, a key once its command is handed to the protocol client. An adapter that says nothing is taken to
+ * have sent them all.
+ */
+export const reached = (events: ReadonlyArray<Adapter.InputEvent>, count: number): void => {
+  eventsReached.set(events, count)
+}
+
+const eventsAnswered = new WeakMap<ReadonlyArray<Adapter.InputEvent>, number>()
+
+/**
+ * Records that the browser answered the first `count` of `events`, or that the adapter counts them as done: what they
+ * released is owed no release again. The one sent and not answered may or may not have run. An adapter that says
+ * nothing is taken to have had no answer to any of them.
+ */
+export const answered = (events: ReadonlyArray<Adapter.InputEvent>, count: number): void => {
+  eventsAnswered.set(events, count)
+}
+
+const holders = new WeakMap<ReadonlyArray<Adapter.InputEvent>, Holder>()
+
+/** Records the iframe the button events of `events` go to. The first recorded for them stands. */
+export const heldBy = (events: ReadonlyArray<Adapter.InputEvent>, holder: Holder): void => {
+  if (!holders.has(events)) holders.set(events, holder)
+}
+
 const keysRunWithoutFrame = new WeakMap<ReadonlyArray<Adapter.InputEvent>, ReadonlyArray<Adapter.InputEvent>>()
 
 /**
@@ -288,9 +362,15 @@ export const frameTookPointer = (
   keysRunWithoutFrame.set(events, keys)
 }
 
-/** Drops what {@link frameTookPointer} recorded for `events` by an earlier dispatch of them. */
-export const forgetFrame = (events: ReadonlyArray<Adapter.InputEvent>): void => {
+/**
+ * Drops what {@link frameTookPointer}, {@link reached}, {@link answered} and {@link heldBy} recorded for `events` by
+ * an earlier dispatch of them.
+ */
+export const forgetDispatch = (events: ReadonlyArray<Adapter.InputEvent>): void => {
   keysRunWithoutFrame.delete(events)
+  eventsReached.delete(events)
+  eventsAnswered.delete(events)
+  holders.delete(events)
 }
 
 /**
@@ -337,13 +417,23 @@ const recordUnsettled = (
     if (handover.owed.length > 0) owe(state, description, handover.owed)
     return
   }
-  record(state, description, events)
+  const sent = eventsReached.get(events) ?? events.length
+  const done = eventsAnswered.get(events)
+  if (done === undefined) return record(state, description, events.slice(0, sent), holders.get(events))
+  recordAcknowledged(
+    state,
+    description,
+    events.slice(0, done),
+    holders.get(events),
+    sent > done ? events[done] : undefined
+  )
 }
 
 /**
  * After a gesture's dispatch failed: records the release of what it may have left pressed, the buttons and keys
- * its events press that weren't already held, so the next gesture sends it first. `buttons` and `keys` stay as
- * observed: this is protocol uncertainty, not input seen held. Keeps an earlier failure's release, which comes first.
+ * its sent events press that weren't already held, a button with the iframe it was pressed in, so the next gesture
+ * sends it first. `buttons` and `keys` stay as observed: this is protocol uncertainty, not input seen held. Keeps an
+ * earlier failure's release, which comes first.
  */
 export const uncertain = (state: State, description: string, events: ReadonlyArray<Adapter.InputEvent>): void => {
   const handover = handovers.get(events)
@@ -359,41 +449,45 @@ export const uncertain = (state: State, description: string, events: ReadonlyArr
   }
   const keys = keysRunWithoutFrame.get(events)
   if (keys !== undefined) {
-    recordAcknowledged(state, description, keys)
+    recordAcknowledged(state, description, keys, holders.get(events))
     return
   }
   if (acknowledgedEvents.has(events)) {
-    recordAcknowledged(state, description, events)
+    recordAcknowledged(state, description, events, holders.get(events))
     return
   }
   const run = eventsRun.get(events)
   if (run !== undefined) {
-    recordAcknowledged(state, description, events.slice(0, run))
+    recordAcknowledged(state, description, events.slice(0, run), holders.get(events))
     return
   }
   recordUnsettled(state, description, events, handover)
 }
 
-const recordAcknowledged = (state: State, description: string, events: ReadonlyArray<Adapter.InputEvent>): void => {
+/**
+ * What is owed after the browser answered `events`, and `unanswered`, sent after them, may or may not have run: it
+ * leaves the most owed, so what it presses or lifts is owed, and what it releases or presses again still is.
+ */
+const recordAcknowledged = (
+  state: State,
+  description: string,
+  events: ReadonlyArray<Adapter.InputEvent>,
+  holder: Holder | undefined,
+  unanswered?: Adapter.InputEvent | undefined
+): void => {
   const release: Array<Owed> = []
   const lifted: Array<Adapter.InputEvent & { readonly _tag: "Key" }> = []
   const wasLifted = new Set<string>()
   const held: ReadonlySet<string> = state.buttons
-  for (const event of events) {
+  for (const event of unanswered === undefined ? events : [...events, unanswered]) {
+    const ran = event !== unanswered
     if (event._tag === "Mouse" && event.button !== "none") {
       if (event.type === "down") {
         if (held.has(event.button) || release.some((each) => each._tag === "Mouse" && each.button === event.button)) {
           continue
         }
-        release.push({
-          _tag: "Mouse",
-          type: "up",
-          button: event.button,
-          x: event.x,
-          y: event.y,
-          clickCount: event.clickCount
-        })
-      } else if (event.type === "up") {
+        release.push(owedRelease(event, event.button, holder))
+      } else if (event.type === "up" && ran) {
         const index = release.findIndex((each) => each._tag === "Mouse" && each.button === event.button)
         if (index >= 0) release.splice(index, 1)
       }
@@ -401,7 +495,7 @@ const recordAcknowledged = (state: State, description: string, events: ReadonlyA
       if (event.type === "up") {
         const index = release.findIndex((each) => each._tag === "Key" && each.code === event.code)
         if (index >= 0) {
-          release.splice(index, 1)
+          if (ran) release.splice(index, 1)
         } else if (lifts.has(event) || wasLifted.has(event.code)) {
           wasLifted.add(event.code)
           if (!lifted.some((each) => each.code === event.code)) lifted.push(event)
@@ -409,7 +503,7 @@ const recordAcknowledged = (state: State, description: string, events: ReadonlyA
       } else {
         const liftedIndex = lifted.findIndex((each) => each.code === event.code)
         if (liftedIndex >= 0) {
-          lifted.splice(liftedIndex, 1)
+          if (ran) lifted.splice(liftedIndex, 1)
         } else if (
           !state.keys.some((each) => each.code === event.code) &&
           !release.some((each) => each._tag === "Key" && each.code === event.code)
@@ -433,7 +527,12 @@ const recordAcknowledged = (state: State, description: string, events: ReadonlyA
   })
 }
 
-const record = (state: State, description: string, events: ReadonlyArray<Adapter.InputEvent>): void => {
+const record = (
+  state: State,
+  description: string,
+  events: ReadonlyArray<Adapter.InputEvent>,
+  holder: Holder | undefined
+): void => {
   const release: Array<Owed> = []
   // Held modifier keys the gesture lifted, which it may not have pressed again
   const lifted: Array<Adapter.InputEvent & { readonly _tag: "Key" }> = []
@@ -444,14 +543,7 @@ const record = (state: State, description: string, events: ReadonlyArray<Adapter
     if (event._tag === "Mouse" && event.type === "down" && event.button !== "none") {
       if (held.has(event.button) || buttonsSeen.has(event.button)) continue
       buttonsSeen.add(event.button)
-      release.push({
-        _tag: "Mouse",
-        type: "up",
-        button: event.button,
-        x: event.x,
-        y: event.y,
-        clickCount: event.clickCount
-      })
+      release.push(owedRelease(event, event.button, holder))
     } else if (event._tag === "Key" && lifts.has(event)) {
       if (!lifted.some((each) => each.code === event.code)) lifted.push(event)
     } else if (event._tag === "Key" && event.type === "down") {

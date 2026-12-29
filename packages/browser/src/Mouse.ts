@@ -6,11 +6,12 @@
  *
  * Input goes to the element under its point, in the page or in a frame, a cross-site frame included, even one that
  * has just loaded and not drawn yet. While a button is held, mouse input goes to the frame that got the press, so a
- * release outside it still reaches it, until that frame goes away; the wheel goes by its point. A frame may be
- * scaled, turned, or zoomed. Firefox can't map a point into a frame that perspective or preserved 3D depth takes out of
- * its plane, or one on a motion path whose automatic angle it can't read: over a shape other than `path()`, at a corner
- * of a path, or at a distance other than a length, a percentage, or `calc()` of one of each. Input into such a
- * cross-site frame, or into a cross-site frame inside one, fails with `Unsupported`, and nothing is sent.
+ * release outside it still reaches it, until that frame goes away, or, for a cross-site frame on Chromium, loads
+ * another document; the wheel goes by its point. A frame may be scaled, turned, or zoomed. Firefox can't map a point
+ * into a frame that perspective or preserved 3D depth takes out of its plane, or one on a motion path whose automatic
+ * angle it can't read: over a shape other than `path()`, at a corner of a path, or at a distance other than a length,
+ * a percentage, or `calc()` of one of each. Input into such a cross-site frame, or into a cross-site frame inside one,
+ * fails with `Unsupported`, and nothing is sent.
  *
  * @stability unstable
  * @since 0.1.0
@@ -194,7 +195,8 @@ export interface Mouse {
    *
    * A click that fails, or is cut short, after it may have pressed a button leaves that button's release to the next
    * gesture: when the browser didn't confirm the release, it is sent again before that gesture, which can deliver
-   * one extra `mouseup` to a page that already got the first.
+   * one extra `mouseup` to a page that already got the first. On Chromium, a button pressed in a cross-site frame
+   * isn't released again once that frame is gone or has loaded another document.
    *
    * A click whose `modifiers` left out held modifier keys released them before it; when it fails, it presses them
    * again at once, along with the button's release, rather than waiting for the next gesture.

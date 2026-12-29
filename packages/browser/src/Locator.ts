@@ -1827,7 +1827,8 @@ export interface Locator extends ReadonlyLocator {
    *
    * A click that fails, or is cut short, after it may have pressed a button leaves that button's release to the next
    * gesture: when the browser didn't confirm the release, it is sent again before that gesture, which can deliver
-   * one extra `mouseup` to a page that already got the first.
+   * one extra `mouseup` to a page that already got the first. On Chromium, a button pressed in a cross-site frame
+   * isn't released again once that frame is gone or has loaded another document.
    *
    * **Example** (Adding to the cart)
    *
