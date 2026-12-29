@@ -1431,6 +1431,6 @@ already-tracked requests), `Network.requestServedFromMemoryCache`, or `Page.fram
   and `about:blank` error-page events neither trigger `Page.getResourceTree()` nor emit requests or routes. Failed child loads
   (`canceled: false`) emit no `about:blank` error page on WebKit, with a document or without, so only a main frame's
   failed load that wasn't canceled, before or after its commit, waits for one: `ErrorPageExpected`, before its
-  `NavigationEnded`, keeps the frame pending, and `ErrorPageSettled` releases it when the error page commits or its
+  `NavigationEnded` where the load hadn't committed, keeps the frame pending, and `ErrorPageSettled` releases it when the error page commits or its
   load fails, another navigation starts in the frame, or WebKit answers an empty `Runtime.evaluate` on the failed
   load's target and then one on the page's target with no error page's request in.
