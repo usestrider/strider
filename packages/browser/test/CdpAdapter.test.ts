@@ -12676,3 +12676,116 @@ describe("CDP focus emulation", () => {
       })
     ))
 })
+
+describe("CDP settings that frames of a renderer share", () => {
+  /** A page and its out-of-process frames, each session answering with the isolate of the renderer it runs in. */
+  const framed = (
+    drain: Effect.Effect<void>,
+    renderers: ReadonlyArray<string>,
+    overrides: ReadonlyArray<Adapter.Override>
+  ) =>
+    Effect.gen(function*() {
+      const browser = yield* makeBrowser
+      const commands: Array<Sent> = []
+      const index = (sessionId: string | undefined) => Number(sessionId?.slice(1) ?? 0)
+      yield* Effect.gen(function*() {
+        while (true) {
+          const command = yield* browser.next
+          commands.push(command)
+          const frameId = `T${index(command.sessionId)}`
+          const result = command.method === "Browser.getVersion"
+            ? {
+              protocolVersion: "1.3",
+              product: "Chrome/155.0.8059.79",
+              revision: "test",
+              userAgent: "HeadlessChrome",
+              jsVersion: "test"
+            }
+            : command.method === "Target.getBrowserContexts"
+            ? { browserContextIds: [] }
+            : command.method === "Runtime.getIsolateId"
+            ? { id: renderers[index(command.sessionId) - 1] }
+            : command.method === "Page.getFrameTree"
+            ? {
+              frameTree: {
+                frame: { id: frameId, loaderId: frameId, url: "", securityOrigin: "://", mimeType: "text/html" }
+              }
+            }
+            : {}
+          yield* browser.receive({ id: command.id, sessionId: command.sessionId, result })
+        }
+      }).pipe(Effect.forkScoped)
+      const adapter = yield* CdpAdapter.connect(browser.transport, { ownership: "attached", sink: () => Effect.void })
+      for (const override of overrides) {
+        yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
+          _tag: "Override",
+          override
+        }).pipe(Effect.provideService(Scope.Scope, yield* Effect.scope))
+      }
+      // The first session is the page's, the rest its frames'
+      for (const [at] of renderers.entries()) {
+        const type = at === 0 ? "page" : "iframe"
+        yield* browser.receive({
+          ...(at === 0 ? {} : { sessionId: "S1" }),
+          method: "Target.attachedToTarget",
+          params: {
+            sessionId: `S${at + 1}`,
+            targetInfo: {
+              targetId: `T${at + 1}`,
+              type,
+              title: "",
+              url: "",
+              attached: true,
+              ...(at === 0 ? {} : { parentFrameId: "T1" })
+            },
+            waitingForDebugger: at !== 0
+          }
+        }).pipe(Effect.andThen(browser.delivered), Effect.andThen(drain))
+      }
+      const before = commands.length
+      const detach = (...sessions: ReadonlyArray<number>) =>
+        Effect.forEach(sessions, (session) =>
+          browser.receive({
+            sessionId: "S1",
+            method: "Target.detachedFromTarget",
+            params: { sessionId: `S${session}` }
+          }), { discard: true }).pipe(Effect.andThen(browser.delivered), Effect.andThen(drain))
+      const since = () => commands.slice(before)
+      return { commands, detach, since }
+    })
+
+  const settings: ReadonlyArray<Adapter.Override> = [
+    { _tag: "JavaScriptEnabled", enabled: false },
+    { _tag: "Touch", enabled: true, maxTouchPoints: 5 },
+    { _tag: "CpuThrottling", rate: 4 }
+  ]
+
+  it.effect("are sent again to one target of the renderer a frame's session ended in", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const { detach, since } = yield* framed(drain, ["main", "child", "child", "child", "other"], settings)
+        yield* detach(2)
+        const sent = since().filter((command) => command.method.startsWith("Emulation."))
+        // Scripts are toggled nowhere but in the reset renderer
+        assert.deepStrictEqual(
+          sent.map((command) => [command.sessionId, command.method, command.params]).sort(),
+          [
+            ["S3", "Emulation.setCPUThrottlingRate", { rate: 4 }],
+            ["S3", "Emulation.setScriptExecutionDisabled", { value: false }],
+            ["S3", "Emulation.setScriptExecutionDisabled", { value: true }],
+            ["S3", "Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 5 }]
+          ].sort()
+        )
+      })
+    ))
+
+  it.effect("send nothing more where only the default focus emulation applies", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const { commands, detach, since } = yield* framed(drain, ["main", "child", "child"], [])
+        yield* detach(2)
+        assert.notInclude(commands.map((command) => command.method), "Runtime.getIsolateId")
+        assert.deepStrictEqual(since().filter((command) => command.method.startsWith("Emulation.")), [])
+      })
+    ))
+})
