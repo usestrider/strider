@@ -4,10 +4,20 @@
  * means, without waiting on either: the child is at the iframe's URL, and its navigation is logged once.
  */
 import { assert, describe, layer } from "@effect/vitest"
-import { type Browser, Deadline, Dialog, Expect, type Page, PageNavigation, Popup } from "@usestrider/browser"
+import {
+  type Browser,
+  ConsoleMessage,
+  Deadline,
+  Dialog,
+  Expect,
+  type Page,
+  PageNavigation,
+  Popup
+} from "@usestrider/browser"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
+import * as Fiber from "effect/Fiber"
 import type * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import { site } from "../adapter/harness.ts"
@@ -345,6 +355,41 @@ export const childFrames = (name: string, backend: Layer.Layer<Browser.Browser, 
               const page = yield* removedOn("mouseup")
               yield* page.mouse.click({ x: 50, y: 50 }, { clickCount: 3 }).pipe(Deadline.within("3 seconds"))
               assert.strictEqual(yield* page.locator("iframe").count, 0)
+            }),
+          timeout
+        )
+      }
+
+      if (name !== "WebKit") {
+        it.effect(
+          "sends the page no mouseup for a timed-out press whose cross-site iframe is then removed",
+          () =>
+            Effect.gen(function*() {
+              const { crossSite, origin } = yield* site
+              // A console message leaves the frame at once, while its handler goes on holding the press unanswered
+              const inner = "<button style='position:fixed;inset:0;width:100%;height:100%'>in</button>" +
+                "<script>onmousedown=()=>{console.log('pressed');" +
+                "const end=performance.now()+1000;while(performance.now()<end){}}</script>"
+              const page = yield* SharedContext.newPage
+              yield* page.goto(
+                fixtureUrl(
+                  origin,
+                  "<script>addEventListener('mouseup',()=>document.title='mouseup')</script>" +
+                    `<iframe src="${fixtureUrl(crossSite, inner)}"></iframe>`
+                ),
+                { waitUntil: "load" }
+              )
+              const click = yield* page.frame(page.locator("iframe")).locator("button").click().pipe(Effect.forkChild)
+              yield* ConsoleMessage.history(page).pipe(
+                Effect.repeat({ until: (log) => log.entries.some((message) => message.text === "pressed") })
+              )
+              // Cut short as a deadline cuts it, but never before the press is sent
+              yield* Fiber.interrupt(click)
+              const exit = yield* Fiber.await(click)
+              assert.isTrue(Exit.hasInterrupts(exit))
+              yield* page.evaluateInMainWorld(() => document.querySelector("iframe")!.remove())
+              yield* page.mouse.move({ x: 350, y: 300 })
+              assert.strictEqual(yield* page.title, "")
             }),
           timeout
         )

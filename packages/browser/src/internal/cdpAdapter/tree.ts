@@ -26,6 +26,7 @@ import {
   endObligations,
   type FrameEntry,
   keepEndedFramesIfDeclared,
+  loseButton,
   type NavigationEntry,
   type PageCloseRequest,
   pageCredentialsScope,
@@ -211,6 +212,12 @@ export const adoptPending = (state: State, frame: FrameEntry, document: Document
   }
 }
 
+/** Where `frame` is an out-of-process frame's own, the button pressed in it is gone. */
+const loseFrameButton = (state: State, frame: FrameEntry) => {
+  const own = state.targetsById.get(frame.frameId)
+  if (own?.kind === "iframe") loseButton(state, own)
+}
+
 /** Applies evidence received before removal and drops readiness before releasing any descendant responses. */
 const beforeFrameRemoval = (state: State, frame: FrameEntry, received: number) => {
   beforeUnloadSourceEnded(state, frame, received)
@@ -243,6 +250,8 @@ export const removeFrame = (
     for (const realm of frame.pendingRealms.splice(0)) removeRealm(state, realm, reason)
     // Held responses go with the headers they have when the frame ends
     releaseHeld(state, (_, held) => held === frame)
+    // Removed ahead of its session's end, an out-of-process frame's button is gone already
+    loseFrameButton(state, frame)
     // A held mouse kept by a frame that is gone goes back to the page, and the frame starts no drag
     const pressed = state.pressedIn.get(frame.page.id)
     if (pressed?.includes(frame)) {
@@ -355,6 +364,8 @@ export const commit = (
   for (const child of Array.from(frame.children)) {
     removeFrame(state, child, new L1Target.FrameDetached({}), "cdp: the parent's document was replaced", received)
   }
+  // An out-of-process frame that keeps its session as it loads another document keeps no button across it
+  if (old !== undefined && old.loaderId !== snapshot.loaderId) loseFrameButton(state, frame)
   const cause = createdBy(navigation)
   const document: DocumentEntry = {
     id: state.ids.document(),

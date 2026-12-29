@@ -733,8 +733,14 @@ describe("CDP input into an iframe that goes away", () => {
     goes: FrameState,
     reply: boolean | "deadline" | "never" = true,
     // A key the page takes once the frame has ended and never answers, or doesn't answer in time
-    unanswered?: { readonly key: string; readonly how: "deadline" | "never" }
+    unanswered?: { readonly key: string; readonly how: "deadline" | "never" },
+    // The command, by its session and type, that is written and not answered, once
+    stallAt?: string,
+    // How many of them are answered first
+    answeredFirst = 0
   ) {
+    let matching = 0
+    const stalls = (name: string) => name === stallAt && matching++ === answeredFirst
     const sent: Array<string> = []
     // Where each mouse command put the pointer, in the coordinates of the session it went on
     const points: Array<string> = []
@@ -758,6 +764,17 @@ describe("CDP input into an iframe that goes away", () => {
     const main = {
       ...session,
       key: "main",
+      // A command is written before its reply says anything
+      sendOrdered(
+        this: ProtocolClient.Session,
+        commands: ReadonlyArray<Protocol.Command<string, unknown, void>>,
+        onWritten?: (() => void) | undefined
+      ) {
+        return Effect.suspend(() => {
+          onWritten?.()
+          return Effect.forEach(commands, (command) => this.send(command), { discard: true })
+        })
+      },
       send: (command: Protocol.Command<string, unknown, unknown>) =>
         Effect.suspend(() => {
           // A frameless point from x = 100 on hits the iframe, and one short of it the next iframe, where there is one
@@ -782,6 +799,7 @@ describe("CDP input into an iframe that goes away", () => {
           }
           const name = record("page", command)
           sent.push(name)
+          if (stalls(name)) return stall
           // The page can answer the interception command after the source renderer has crashed.
           if (name === "page Input.setInterceptDrags" && endsAt === "interception") detach()
           const key = (command.params as { readonly key?: string } | undefined)?.key
@@ -811,6 +829,7 @@ describe("CDP input into an iframe that goes away", () => {
         Effect.suspend(() => {
           const name = record("child", command)
           sent.push(name)
+          if (stalls(name)) return stall
           const detached = Effect.fail(
             new Protocol.ProtocolError({ reason: new Protocol.SessionEnded({ why: "detached" }) })
           )
@@ -895,7 +914,8 @@ describe("CDP input into an iframe that goes away", () => {
       at: Readonly<Record<string, () => void>> = {},
       source: "the page" | "a sibling iframe's session" = "the page",
       // Run as the hit test is asked
-      lookup: () => void | "stall" = () => {}
+      lookup: () => void | "stall" = () => {},
+      stallKeyUp?: Deferred.Deferred<void>
     ) {
       const sent: Array<string> = []
       const lookups: Array<string> = []
@@ -932,6 +952,9 @@ describe("CDP input into an iframe that goes away", () => {
               return Effect.succeed({ model: { content: box, border: box, width: 100, height: 100 } })
             }
             if (command.method !== "Input.dispatchMouseEvent") {
+              if (type === "keyUp" && stallKeyUp !== undefined) {
+                return Deferred.succeed(stallKeyUp, undefined).pipe(Effect.andThen(Effect.never))
+              }
               at[type]?.()
               return type === "Input.setInterceptDrags"
                 ? state.buffer.flush.pipe(Effect.as({}))
@@ -1061,6 +1084,71 @@ describe("CDP input into an iframe that goes away", () => {
         yield* harness.call("up")
         assert.deepStrictEqual(harness.sent, ["page mouseMoved", "page mouseReleased"])
         assert.isFalse(harness.state.heldOver.has(harness.page.id))
+      }).pipe(Effect.scoped))
+
+    it.effect("forgets the press once a release is counted as sent with its iframe gone", () =>
+      Effect.gen(function*() {
+        const harness: Effect.Success<ReturnType<typeof held>> = yield* held("mouseReleased", "names no frame", {
+          mouseReleased: () => harness.end(harness.child, "detaches")
+        })
+        const { page, state } = harness
+        state.pressedAt.set(page.id, { x: 50, y: 50, id: 1, watched: false })
+        state.pressedIn.set(page.id, [])
+        yield* harness.call("move")
+        // Succeeding, it leaves nothing for the caller to record as owed
+        yield* harness.call("up")
+        for (const kept of [state.pressedOn, state.pressedAt, state.pressedIn, state.heldOver]) {
+          assert.isFalse(kept.has(page.id))
+        }
+      }).pipe(Effect.scoped))
+
+    it.effect("owes only Shift when its release times out after the drag's destination iframe goes away", () =>
+      Effect.gen(function*() {
+        const keyUp = Deferred.makeUnsafe<void>()
+        const harness: Effect.Success<ReturnType<typeof held>> = yield* held(
+          "mouseReleased",
+          "names its frames",
+          { mouseReleased: () => harness.replace() },
+          "the page",
+          undefined,
+          keyUp
+        )
+        const { child, page, sent, state } = harness
+        // This call includes the press on the page as well as the move into the iframe and the release there.
+        state.heldButtons.delete(page.id)
+        state.pressedOn.delete(page.id)
+        const input = Input.make()
+        const drag = Input.drag(input, { x: 10, y: 10 }, { x: 50, y: 50 }, 1, ["Shift"])
+        const running = yield* Effect.forkChild(
+          CdpInput.dispatchInput(state, page.id, drag, undefined, [child.frame.id], true)
+        )
+        yield* Deferred.await(keyUp)
+        yield* Fiber.interrupt(running)
+        assert.deepStrictEqual(sent, ["page mouseMoved", "page mousePressed", "page mouseMoved", "page mouseReleased"])
+        assert.deepStrictEqual(owedAfter(input, drag), [releaseShift])
+      }).pipe(Effect.scoped))
+
+    it.effect("waits for the answer to a release sent again after one left unanswered", () =>
+      Effect.gen(function*() {
+        let releases = 0
+        const harness: Effect.Success<ReturnType<typeof held>> = yield* held("mouseReleased", "names no frame", {
+          mouseReleased: () => {
+            if (++releases === 2) harness.end(harness.child, "detaches")
+          }
+        })
+        const { page, state } = harness
+        yield* harness.call("move")
+        const first = yield* Effect.forkChild(harness.call("up"))
+        for (let i = 0; i < 20; i++) yield* Effect.yieldNow
+        yield* Fiber.interrupt(first)
+        assert.isTrue(state.pressedOn.has(page.id))
+        const again = yield* Effect.forkChild(harness.call("up"))
+        for (let i = 0; i < 20; i++) yield* Effect.yieldNow
+        yield* state.buffer.flush
+        for (let i = 0; i < 20; i++) yield* Effect.yieldNow
+        assert.strictEqual(releases, 2)
+        assert.isUndefined(again.pollUnsafe())
+        yield* Fiber.interrupt(again)
       }).pipe(Effect.scoped))
 
     it.effect("waits for a release's answer where the iframe was replaced since the held move", () =>
@@ -1383,6 +1471,25 @@ describe("CDP input into an iframe that goes away", () => {
       assert.deepStrictEqual(sent, ["child mouseMoved", "child mouseMoved"])
     }).pipe(Effect.scoped))
 
+  it.effect("does not capture the mouse for a hold cut short while leaving an iframe", () =>
+    Effect.gen(function*() {
+      const { dispatch, page, sent, state } = yield* setup("leave", "unanswered")
+      // The iframe no longer takes pointer events, so a hold at the same point would press on the page.
+      yield* dispatch([mouse("move", 0)], false)
+      const input = Input.make()
+      input.position = { x: 10, y: 10 }
+      const hold = [Input.buttonDown(input, "left")]
+      const send = (events: ReadonlyArray<Adapter.InputEvent>) => CdpInput.dispatchInput(state, page.id, events)
+      const error = yield* Effect.flip(send(hold))
+      assert.strictEqual(error.reason._tag === "Protocol" && error.reason.error.reason._tag, "NoReply")
+      Input.uncertain(input, "the leave timed out", hold)
+      yield* Input.recover(input, send)
+      // Only the move and the leave were sent. No press reached the page to capture the next move.
+      assert.deepStrictEqual(sent, ["child mouseMoved", "child mouseMoved"])
+      yield* send(Input.click(input, { x: 100, y: 10 }, "left", 1))
+      assert.deepStrictEqual(sent.slice(2), ["child mouseMoved", "child mousePressed", "child mouseReleased"])
+    }).pipe(Effect.scoped))
+
   for (const prior of ["fresh page", "crash", "interrupted detach"] as const) {
     it.effect(`rejects an unwritten mouse hold without an earlier held button (${prior})`, () =>
       withProtocolScheduler((drain) =>
@@ -1513,6 +1620,358 @@ describe("CDP input into an iframe that goes away", () => {
         assert.isFalse(state.touchCapture.has(page.id))
       }).pipe(Effect.scoped))
   }
+
+  /** A gesture cut short, as by its deadline, while `stallAt` waits for its reply, and what sends what it left owed. */
+  const cutShort = Effect.fnUntraced(function*(
+    stallAt: string,
+    events: ReadonlyArray<Adapter.InputEvent>,
+    input: Input.State = Input.make(),
+    framed = true,
+    answeredFirst = 0
+  ) {
+    const harness = yield* setup("never", "stays", true, undefined, stallAt, answeredFirst)
+    const { child, frame, page, state } = harness
+    const send = (each: ReadonlyArray<Adapter.InputEvent>) => CdpInput.dispatchInput(state, page.id, each)
+    const running = yield* Effect.forkChild(framed ? harness.dispatch(events, true) : send(events))
+    yield* Deferred.await(harness.waiting)
+    yield* Fiber.interrupt(running)
+    Input.uncertain(input, "the gesture was cut short", events)
+    // Sends what the gesture left owed, and answers what that wrote
+    const recover = Effect.suspend(() => {
+      const before = harness.sent.length
+      return Input.recover(input, send).pipe(
+        Effect.map((unknown) => {
+          assert.isTrue(Option.isNone(unknown))
+          assert.isTrue(Option.isNone(input.broken))
+          return harness.sent.slice(before)
+        })
+      )
+    })
+    const handlers = Targets.register(Kit.handlers<State.Event>())
+    // Each of the ways an iframe goes, as the model hears it
+    const gone = {
+      removed: () => Tree.removeFrame(state, frame, new Target.FrameDetached({}), "test"),
+      detached: () => Targets.ended(state, child.session, new Protocol.SessionEnded({ why: "detached" })),
+      crashed: () => handlers.apply("Inspector.targetCrashed", {}, { state, target: child, received: 1 })
+    }
+    return { ...harness, input, recover, send, gone }
+  })
+
+  const single = [mouse("move", 0), mouse("down", 1), mouse("up", 0)]
+
+  it.effect("does not resend a release answered before recovery was interrupted on Shift", () =>
+    Effect.gen(function*() {
+      const input = Input.make()
+      const click = Input.click(input, { x: 10, y: 10 }, "left", 1, ["Shift"])
+      const { page, recover, sent } = yield* cutShort("page mousePressed", click, input, false)
+      const keyUp = Deferred.makeUnsafe<void>()
+      const session = page.target.session
+      const original = session.send
+      Object.assign(session, {
+        send: (command: Protocol.Command<string, unknown, unknown>) =>
+          original(command).pipe(Effect.andThen((reply) => {
+            const params = command.params as { readonly type?: string }
+            return params.type === "keyUp"
+              ? Deferred.succeed(keyUp, undefined).pipe(Effect.andThen(Effect.never))
+              : Effect.succeed(reply)
+          }))
+      })
+      const running = yield* Effect.forkChild(recover)
+      yield* Deferred.await(keyUp)
+      yield* Fiber.interrupt(running)
+      assert.deepStrictEqual(sent.slice(-2), ["page mouseReleased", "page keyUp"])
+      Object.assign(session, { send: original })
+      assert.deepStrictEqual(yield* recover, ["page keyUp"])
+    }).pipe(Effect.scoped))
+
+  it.effect("does not resend a release answered before restoring a lifted modifier failed", () =>
+    Effect.gen(function*() {
+      const input = Input.make()
+      input.keys.push({ key: "Shift", code: "ShiftLeft", text: undefined })
+      const click = Input.click(input, { x: 10, y: 10 }, "left", 1, [])
+      const { page, recover, send, sent } = yield* cutShort("page mousePressed", click, input, false)
+      const before = sent.length
+      const keyDown = Deferred.makeUnsafe<void>()
+      const session = page.target.session
+      const original = session.send
+      // Shift's press is written again, and its reply never comes
+      Object.assign(session, {
+        send: (command: Protocol.Command<string, unknown, unknown>) =>
+          original(command).pipe(Effect.andThen((reply) => {
+            const params = command.params as { readonly type?: string }
+            return params.type === "rawKeyDown"
+              ? Deferred.succeed(keyDown, undefined).pipe(Effect.andThen(Effect.never))
+              : Effect.succeed(reply)
+          }))
+      })
+      yield* Input.restore(input, click, (events) =>
+        send(events).pipe(
+          Effect.raceFirst(Deferred.await(keyDown).pipe(Effect.andThen(Effect.fail("cut short"))))
+        ))
+      yield* Input.settle(input)
+      assert.deepStrictEqual(sent.slice(before), ["page mouseReleased", "page rawKeyDown"])
+      Object.assign(session, { send: original })
+      assert.deepStrictEqual(yield* recover, ["page rawKeyDown"])
+    }).pipe(Effect.scoped))
+
+  it.effect("does not send a mouse release at the source after an intercepted drop was interrupted", () =>
+    Effect.gen(function*() {
+      const { page, sent, state, waiting } = yield* setup("never", "stays", true, undefined, "page drop")
+      const input = Input.make()
+      const send = (events: ReadonlyArray<Adapter.InputEvent>) => CdpInput.dispatchInput(state, page.id, events)
+      const handlers = CdpInput.register(Kit.handlers<State.Event>())
+      const session = page.target.session
+      const original = session.send
+      // Chromium takes the pointer away from the source as the first held move starts the HTML drag.
+      Object.assign(session, {
+        send: (command: Protocol.Command<string, unknown, unknown>) =>
+          original(command).pipe(Effect.tap(() =>
+            Effect.sync(() => {
+              const params = command.params as { readonly type?: string; readonly buttons?: number }
+              if (params.type !== "mouseMoved" || params.buttons !== 1) return
+              handlers.apply("Input.dragIntercepted", { data: { items: [], dragOperationsMask: 1 } }, {
+                state,
+                target: page.target,
+                received: 1
+              })
+            })
+          ))
+      })
+      const drag = Input.drag(input, { x: 10, y: 10 }, { x: 50, y: 10 }, 2)
+      const running = yield* Effect.forkChild(send(drag))
+      yield* Deferred.await(waiting)
+      yield* Fiber.interrupt(running)
+      assert.deepStrictEqual(sent.slice(-2), ["page dragEnter", "page drop"])
+      Input.uncertain(input, "drop interrupted", drag)
+      yield* Input.recover(input, send)
+      assert.notInclude(sent, "page mouseReleased")
+    }).pipe(Effect.scoped))
+
+  it.effect("sends both events of the next Escape after a drag cancellation was interrupted", () =>
+    Effect.gen(function*() {
+      const { page, sent, state, waiting } = yield* setup("never", "stays", true, undefined, "page dragCancel")
+      const input = Input.make()
+      const send = (events: ReadonlyArray<Adapter.InputEvent>) => CdpInput.dispatchInput(state, page.id, events)
+      yield* send([Input.buttonDown(input, "left")])
+      input.buttons.add("left")
+      state.drags.set(page.id, {
+        data: { items: [], dragOperationsMask: 1 },
+        entered: true,
+        at: { target: page.target, x: 20, y: 10 },
+        stale: false
+      })
+      const escape = Input.type(input, "Escape", "us")!
+      const running = yield* Effect.forkChild(send(escape))
+      yield* Deferred.await(waiting)
+      yield* Fiber.interrupt(running)
+      Input.uncertain(input, "drag cancellation interrupted", escape)
+      yield* send([Input.buttonUp(input, "left")])
+      input.buttons.delete("left")
+      yield* Input.recover(input, send)
+      assert.deepStrictEqual(sent, ["page mousePressed", "page dragOver", "page dragCancel", "page mouseReleased"])
+      yield* send(Input.type(input, "Escape", "us")!)
+      assert.deepStrictEqual(sent.slice(4), ["page rawKeyDown", "page keyUp"])
+    }).pipe(Effect.scoped))
+
+  for (
+    const [during, goes] of [
+      ["mouseMoved", "removed"],
+      ["mousePressed", "detached"],
+      ["mousePressed", "removed"],
+      ["mouseReleased", "crashed"]
+    ] as const
+  ) {
+    it.effect(`sends no release after a gesture cut short at ${during} whose iframe was ${goes}`, () =>
+      Effect.gen(function*() {
+        const { gone, page, recover, state } = yield* cutShort(`child ${during}`, single)
+        gone[goes]()
+        yield* state.buffer.flush
+        assert.deepStrictEqual(yield* recover, [])
+        assert.strictEqual(state.heldButtons.get(page.id) ?? 0, 0)
+      }).pipe(Effect.scoped))
+  }
+
+  it.effect("sends no release to the document an iframe that keeps its session has loaded since", () =>
+    Effect.gen(function*() {
+      const { frame, page, recover, state } = yield* cutShort("child mousePressed", single)
+      const load = (loaderId: string) =>
+        Tree.commit(
+          state,
+          frame,
+          { loaderId, url: "https://child.test/", origin: "https://child.test" },
+          () => ({ _tag: "Adopted" }),
+          undefined,
+          "test"
+        )
+      // The document the press went to, as far as the model has one, and the one that replaces it
+      load("pressed")
+      load("next")
+      yield* state.buffer.flush
+      assert.deepStrictEqual(yield* recover, [])
+      assert.strictEqual(state.heldButtons.get(page.id) ?? 0, 0)
+    }).pipe(Effect.scoped))
+
+  it.effect("sends the next click to the page after the iframe that was pressed loads another document", () =>
+    Effect.gen(function*() {
+      const { frame, page, recover, send, sent, state } = yield* cutShort("child mousePressed", single)
+      const load = (loaderId: string) =>
+        Tree.commit(
+          state,
+          frame,
+          { loaderId, url: "https://child.test/", origin: "https://child.test" },
+          () => ({ _tag: "Adopted" }),
+          undefined,
+          "test"
+        )
+      load("pressed")
+      // Where a held move before it had gone
+      state.heldOver.set(page.id, { x: 10, y: 10, target: state.pressedOn.get(page.id)!.target })
+      load("next")
+      yield* state.buffer.flush
+      assert.isFalse(state.heldOver.has(page.id))
+      yield* recover
+      const before = sent.length
+      yield* send(single)
+      // The iframe, which the pointer was over, hears it leave
+      assert.deepStrictEqual(sent.slice(before), [
+        "child mouseMoved",
+        "page mouseMoved",
+        "page mousePressed",
+        "page mouseReleased"
+      ])
+    }).pipe(Effect.scoped))
+
+  // The fake's hit test puts the point on the page, as though the iframe had been hidden or moved since
+  it.effect("releases in the iframe after an unanswered release, wherever its point is now", () =>
+    Effect.gen(function*() {
+      const { page, recover, state } = yield* cutShort("child mouseReleased", single)
+      assert.deepStrictEqual((yield* recover).filter((each) => each.endsWith("mouseReleased")), [
+        "child mouseReleased"
+      ])
+      assert.isFalse(state.pressedOn.has(page.id))
+    }).pipe(Effect.scoped))
+
+  it.effect("releases on the page after an unanswered release there, with an iframe under the point since", () =>
+    Effect.gen(function*() {
+      const { page, recover, sent, state } = yield* cutShort("page mouseReleased", single, Input.make(), false)
+      // The fake's hit test puts the point on a second iframe once there is one
+      const next = Tree.addFrame(state, "next", state.frames.get("T1")!, page.target)
+      const record = (command: Protocol.Command<string, unknown, unknown>) =>
+        void sent.push(`next ${(command.params as { readonly type: string }).type}`)
+      const nextSession = {
+        ...page.target.session,
+        key: "next",
+        send: (command: Protocol.Command<string, unknown, unknown>) => Effect.sync(() => record(command)),
+        sendOrdered: (commands: ReadonlyArray<Protocol.Command<string, unknown, void>>, onWritten?: () => void) =>
+          Effect.sync(() => {
+            onWritten?.()
+            commands.forEach(record)
+          })
+      } as unknown as ProtocolClient.Session
+      next.owner = { ...page.target, kind: "iframe", targetId: "next", session: nextSession, frame: next, page }
+      state.targets.set(nextSession, next.owner)
+      state.targetsById.set("next", next.owner)
+      yield* state.buffer.flush
+      assert.deepStrictEqual((yield* recover).filter((each) => each.endsWith("mouseReleased")), [
+        "page mouseReleased"
+      ])
+      assert.isFalse(state.pressedOn.has(page.id))
+    }).pipe(Effect.scoped))
+
+  it.effect("owes no release for a key that was never sent", () =>
+    Effect.gen(function*() {
+      const input = Input.make()
+      const events = [...Input.type(input, "a", "us")!, ...Input.type(input, "b", "us")!]
+      const { recover } = yield* cutShort("page keyDown", events, input, false)
+      assert.deepStrictEqual(Option.getOrThrow(input.broken).release.map((each) => each._tag === "Key" && each.code), [
+        "KeyA"
+      ])
+      assert.deepStrictEqual(yield* recover, ["page keyUp"])
+    }).pipe(Effect.scoped))
+
+  it.effect("owes no release for a press that was never sent", () =>
+    Effect.gen(function*() {
+      const { recover } = yield* cutShort("child mouseMoved", single)
+      assert.deepStrictEqual(yield* recover, [])
+    }).pipe(Effect.scoped))
+
+  it.effect("releases once, in the iframe still there, after a gesture cut short at its press", () =>
+    Effect.gen(function*() {
+      const { recover } = yield* cutShort("child mousePressed", single)
+      assert.deepStrictEqual(yield* recover, ["child mouseReleased"])
+      assert.deepStrictEqual(yield* recover, [])
+    }).pipe(Effect.scoped))
+
+  const owedBy = (input: Input.State) =>
+    Option.match(input.broken, { onNone: () => [], onSome: (each) => each.release })
+
+  it.effect("owes only the key whose press is unanswered of those typed before it", () =>
+    Effect.gen(function*() {
+      const input = Input.make()
+      const events = ["a", "b", "c"].flatMap((typed) => Input.type(input, typed, "us")!)
+      yield* cutShort("page keyDown", events, input, false, 2)
+      assert.deepStrictEqual(owedBy(input), [{ _tag: "Key", type: "up", key: "c", code: "KeyC" }])
+    }).pipe(Effect.scoped))
+
+  it.effect("owes the second click's release alone where its press is unanswered", () =>
+    Effect.gen(function*() {
+      const input = Input.make()
+      const events = Input.click(input, { x: 10, y: 10 }, "left", 2)
+      yield* cutShort("child mousePressed", events, input, true, 1)
+      assert.deepStrictEqual(owedBy(input).map((each) => each._tag === "Mouse" && each.clickCount), [2])
+    }).pipe(Effect.scoped))
+
+  for (
+    const [title, stallAt] of [
+      ["lift is", "page keyUp"],
+      ["press again is", "page rawKeyDown"]
+    ] as const
+  ) {
+    it.effect(`presses a modifier again, and releases nothing, where its ${title} unanswered`, () =>
+      Effect.gen(function*() {
+        const input = Input.make()
+        input.keys.push({ key: "Control", code: "ControlLeft", text: undefined })
+        const events = Input.click(input, { x: 10, y: 10 }, "left", 1, [])
+        yield* cutShort(stallAt, events, input)
+        assert.deepStrictEqual(owedBy(input), [{ _tag: "Key", type: "down", key: "Control", code: "ControlLeft" }])
+      }).pipe(Effect.scoped))
+  }
+
+  it.effect("releases a press on the page itself after an iframe was removed", () =>
+    Effect.gen(function*() {
+      const { gone, recover, state } = yield* cutShort("page mousePressed", single, Input.make(), false)
+      gone.removed()
+      yield* state.buffer.flush
+      assert.deepStrictEqual(yield* recover, ["page mouseReleased"])
+    }).pipe(Effect.scoped))
+
+  it.effect("still releases an owed Shift beside a button whose iframe went", () =>
+    Effect.gen(function*() {
+      const input = Input.make()
+      const events = Input.click(input, { x: 10, y: 10 }, "left", 1, ["Shift"])
+      const { gone, recover, state } = yield* cutShort("child mousePressed", events, input)
+      gone.removed()
+      yield* state.buffer.flush
+      assert.deepStrictEqual(Option.getOrThrow(input.broken).release.map((each) => each._tag), ["Mouse", "Key"])
+      const owed = Input.owedEvents(input, Option.getOrThrow(input.broken).release.slice(1))
+      assert.deepStrictEqual(owed.map((each) => each._tag === "Key" && [each.type, each.modifiers.shift]), [
+        ["up", false]
+      ])
+      assert.deepStrictEqual(yield* recover, ["page keyUp"])
+    }).pipe(Effect.scoped))
+
+  it.effect("takes the click after a dropped release as a fresh press", () =>
+    Effect.gen(function*() {
+      const { gone, page, recover, send, sent, state } = yield* cutShort("child mousePressed", single)
+      gone.removed()
+      gone.detached()
+      yield* state.buffer.flush
+      yield* recover
+      assert.strictEqual(state.heldButtons.get(page.id) ?? 0, 0)
+      const before = sent.length
+      yield* send(single)
+      assert.deepStrictEqual(sent.slice(before), ["page mouseMoved", "page mousePressed", "page mouseReleased"])
+    }).pipe(Effect.scoped))
 
   // A drag from a cross-site iframe, to an element of the page or of a second cross-site iframe
   for (const to of ["the page", "a second cross-site iframe"] as const) {
@@ -8599,7 +9058,8 @@ describe("CDP operations during held fact delivery", () => {
             }
             assert.isFalse(Input.isAcknowledged(press))
             Input.uncertain(input, "rejected release", press)
-            assert.isTrue(Option.isSome(input.broken))
+            // Every event was answered, so none of what it pressed is owed
+            assert.isTrue(Option.isNone(input.broken))
           })
         ).pipe(Effect.scoped)
     )
