@@ -84,6 +84,16 @@ const liveRenderer = (target: TargetEntry): Send => (command) =>
       : command.pipe(Protocol.on(target.session), Effect.asVoid)
   )
 
+/**
+ * Chromium lets one session per renderer process hold the locale and the time zone, and refuses any other's. The
+ * renderer then already emulates one, so the refusal fails nothing.
+ */
+export const heldElsewhere = (error: Protocol.ProtocolError): boolean =>
+  error.reason._tag === "Rejected" && error.reason.description.includes("override is already in effect")
+
+const unlessHeld = <R>(effect: Effect.Effect<void, Protocol.ProtocolError, R>) =>
+  effect.pipe(Effect.catchIf(heldElsewhere, () => Effect.void))
+
 /** A URL pattern no request matches: a scheme nothing uses, which keeps a worker's interceptor installed. */
 const nothing = "strider-intercepts-nothing:"
 
@@ -405,7 +415,10 @@ const applyOverride = (
       ...(locale?._tag === "Locale" ? { acceptLanguage: locale.locale } : {})
     }).pipe(on)
     if (kind === "UserAgent") return combined
-    const language = Emulation.setLocaleOverride(locale?._tag === "Locale" ? { locale: locale.locale } : {}).pipe(on)
+    const language = Emulation.setLocaleOverride(locale?._tag === "Locale" ? { locale: locale.locale } : {}).pipe(
+      on,
+      unlessHeld
+    )
     return locale === undefined
       ? combined.pipe(Effect.andThen(language))
       : language.pipe(Effect.andThen(combined))
@@ -415,7 +428,7 @@ const applyOverride = (
       case "Viewport":
         return viewport(state, target, effective)
       case "TimeZone":
-        return Emulation.setTimezoneOverride({ timezoneId: "" }).pipe(on)
+        return Emulation.setTimezoneOverride({ timezoneId: "" }).pipe(on, unlessHeld)
       case "Geolocation":
         return Emulation.clearGeolocationOverride().pipe(on)
       case "Media":
@@ -447,7 +460,7 @@ const applyOverride = (
       // Applied together, above
       return Effect.void
     case "TimeZone":
-      return Emulation.setTimezoneOverride({ timezoneId: zoneForCdp(override.timeZone) }).pipe(on)
+      return Emulation.setTimezoneOverride({ timezoneId: zoneForCdp(override.timeZone) }).pipe(on, unlessHeld)
     case "Geolocation":
       return Option.match(override.position, {
         onNone: () => Emulation.setGeolocationOverride({}).pipe(on),

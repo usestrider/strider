@@ -43,6 +43,7 @@ import {
   carryIntercepts,
   configureDedicatedWorker,
   configureTarget,
+  heldElsewhere,
   configureWorker,
   mirrorForServiceWorker,
   reconcileTarget,
@@ -969,7 +970,11 @@ const snapshot = Effect.fnUntraced(function*(
       const setup: Setup = {
         send: Effect.fnUntraced(function*(command, receive) {
           const reply = yield* target.session.start(command, scope)
-          declarations.push(reply.pipe(Effect.tap(({ result }) => Effect.sync(() => receive?.(result))), Effect.asVoid))
+          declarations.push(reply.pipe(
+            Effect.tap(({ result }) => Effect.sync(() => receive?.(result))),
+            Effect.asVoid,
+            Effect.catchIf(heldElsewhere, () => Effect.void)
+          ))
         }),
         read: Effect.fnUntraced(function*(command, receive) {
           const reply = yield* target.session.start(command, scope)
