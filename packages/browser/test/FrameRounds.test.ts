@@ -27,9 +27,9 @@ interface Scenario {
   readonly unrendered?: number
   /**
    * The answer to whether a scroller hides an iframe never comes: its document answers once the cap it was given has
-   * passed, having rendered no update (`blank`) or some (`rendered`).
+   * passed, having rendered no update (`blank`) or some (`rendered`), or finding a different set of matches.
    */
-  readonly unanswered?: "blank" | "rendered"
+  readonly unanswered?: "blank" | "rendered" | "replaced" | "several"
   /** Whether the iframes are scaled, so their documents map through them only given the browser's plane. */
   readonly scaled?: boolean
 }
@@ -115,6 +115,11 @@ const scenario = Effect.fnUntraced(function*(options: Scenario) {
     const mapped = options.scaled === true && request.plane === undefined ? { ...answer, matrix: null } : answer
     if (request.scroll && options.unanswered !== undefined) {
       yield* Effect.sleep(request.cap!)
+      if (options.unanswered === "replaced") return { ...answer, matrix: null, held: false }
+      if (options.unanswered === "several") {
+        const candidate = { description: "<iframe>", visible: true }
+        return { _tag: "Strict", count: 2, visible: 2, candidates: [candidate, candidate] } as const
+      }
       return { ...answer, matrix: null, unrendered: true, ...(options.unanswered === "blank" ? { blank: true } : {}) }
     }
     if (request.collect === undefined) return mapped
@@ -252,7 +257,7 @@ const scenario = Effect.fnUntraced(function*(options: Scenario) {
     Effect.provideService(BrowserClock.CurrentClock, clock)
   )
 
-  /** Maps a point through the iframes, collecting a watch, as the round that found it does. */
+  /** Maps a point through the iframes, collecting a watch or checking clipping without one. */
   const translate = Effect.fnUntraced(
     function*(deadline: `${number} millis`, rendered?: boolean) {
       const page = yield* Browser.newPage()
@@ -270,10 +275,10 @@ const scenario = Effect.fnUntraced(function*(options: Scenario) {
         return yield* locator.translate(
           answer.routed,
           { x: 10, y: 10 },
-          request.checks,
+          options.unanswered === undefined ? request.checks : { ...request.checks, inViewport: true },
           record.id,
           undefined,
-          "watch"
+          options.unanswered === undefined ? "watch" : undefined
         )
       }).pipe(Operation.named("Test.translate"), Deadline.within(deadline), Effect.forkScoped)
       yield* TestClock.adjust(deadline)
@@ -351,6 +356,28 @@ describe("rounds through iframes", () => {
         })
     )
   }
+
+  it.effect("reports no frame when clipping goes unanswered while mapping a point without a watch", () =>
+    Effect.gen(function*() {
+      const { translate } = yield* scenario({ depth: 1, unanswered: "blank" })
+      assert.deepStrictEqual(yield* translate("600 millis"), {
+        _tag: "NotReady",
+        reason: { _tag: "NoRenderingOpportunity" }
+      })
+    }))
+
+  it.effect("starts over when the iframe is replaced while mapping a point through a scroller", () =>
+    Effect.gen(function*() {
+      const { translate } = yield* scenario({ depth: 1, unanswered: "replaced" })
+      assert.deepStrictEqual(yield* translate("600 millis"), { _tag: "Unsettled" })
+    }))
+
+  it.effect("does not report two matching iframes as missing while mapping a point through a scroller", () =>
+    Effect.gen(function*() {
+      const { translate } = yield* scenario({ depth: 1, unanswered: "several" })
+      const result = yield* translate("600 millis")
+      assert.include(["Strict", "Unsettled"], result._tag, JSON.stringify(result))
+    }))
 
   it.effect("waits once for a scaled iframe that renders no frame", () =>
     Effect.gen(function*() {
