@@ -2883,6 +2883,21 @@ user_pref("browser.startup.homepage", "https://example.com/");
           }
         }))
 
+      it.effect("puts launch preferences where Firefox reads them in a NUL-terminated user.js", () =>
+        Effect.sync(() => {
+          const mine = `user_pref("browser.warnOnQuit", true);\0`
+          const prefs = { "ui.primaryPointerCapabilities": 6 }
+          const written = FirefoxLauncher.profileUserJs(mine, prefs)
+          // Firefox's preference parser treats the first NUL byte as end of file.
+          assert.include(written.split("\0")[0]!, FirefoxLauncher.userJs(prefs))
+          assert.deepStrictEqual(
+            FirefoxLauncher.statements(mine + FirefoxLauncher.userJs(prefs)).map(({ name }) => name),
+            [
+              "browser.warnOnQuit"
+            ]
+          )
+        }))
+
       it.effect("takes a user.js line that Firefox drops as not set", () =>
         Effect.sync(() => {
           const tagged = `user_pref("${pref}", true)`
