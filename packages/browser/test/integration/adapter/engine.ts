@@ -5303,6 +5303,12 @@ i::before {
                   "v ".repeat(200)
                 }"></button>`
               ],
+              // A native label inside a referenced combobox is still read only once
+              [
+                "Unit",
+                `<label for=unit>Unit</label><div id=combo role=combobox tabindex=0><input id=unit></div>
+<button data-t aria-labelledby="combo combo"></button>`
+              ],
               // What a combobox's content reads again counts too
               [
                 "Week Week",
@@ -5398,9 +5404,11 @@ i::before {
             const { send } = yield* open(
               backend,
               `<label id=l for=p>Load</label><button id=p>x</button><button aria-describedby="l p">one</button>
-<span id=q>x</span><button aria-describedby="q q">two</button>`
+<span id=q>x</span><button aria-describedby="q q">two</button>
+<label for=unit>Unit</label><div id=combo role=combobox tabindex=0><input id=unit></div>
+<button aria-describedby="combo combo">three</button>`
             )
-            for (const [name, description] of [["one", "Load x"], ["two", "x x"]] as const) {
+            for (const [name, description] of [["one", "Load x"], ["two", "x x"], ["three", "Unit"]] as const) {
               assert.strictEqual(
                 count(
                   yield* send({
