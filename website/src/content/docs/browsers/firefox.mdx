@@ -116,7 +116,7 @@ const CachedFirefox = Firefox.layer({
 
 ### Preferences
 
-`prefs` sets Firefox preferences of your own, by the names `about:config` lists, to a string, a number, or a boolean
+`prefs` sets Firefox preferences of your own, by the names `about:config` lists, to a string, an integer, or a boolean
 each. Here, the page is drawn at 1.5 device pixels per CSS pixel:
 
 ```ts
@@ -133,6 +133,10 @@ const ZoomedFirefox = Firefox.layer({
 - They're written to `user.js` after the launch profile's preferences and Strider's own, so where they name the same
   preference, yours wins. Overriding one of Strider's turns off what it gives: `dom.testing.testutils.enabled: false`
   makes [`page.collectGarbage`](/docs/api/browser/Page#Page.collectGarbage) fail.
+- A number is a whole one from -2147483648 to 2147483647. Firefox keeps a decimal preference as a string, so write
+  `"1.5"`. The launch fails with `InvalidInput` for any other number, and for a name or string with a NUL character or
+  half of a surrogate pair.
+- Firefox ignores a value of another type than the preference's own: `layout.css.devPixelsPerPx` takes `"2"`, not `2`.
 - Only Firefox's layer takes them; Chromium and WebKit have no preferences to set.
 - In a `userDataDir`, they last as long as the launch. To keep a preference there for every launch, set it in the
   directory's own `user.js`.
