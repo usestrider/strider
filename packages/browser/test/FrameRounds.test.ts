@@ -25,6 +25,11 @@ interface Scenario {
   readonly collect?: ReadonlyArray<number>
   /** The document that renders no frame, counted from the page's: it answers once the cap it was given has passed. */
   readonly unrendered?: number
+  /**
+   * The answer to whether a scroller hides an iframe never comes: its document answers once the cap it was given has
+   * passed, having rendered no update (`blank`) or some (`rendered`).
+   */
+  readonly unanswered?: "blank" | "rendered"
   /** Whether the iframes are scaled, so their documents map through them only given the browser's plane. */
   readonly scaled?: boolean
 }
@@ -108,6 +113,10 @@ const scenario = Effect.fnUntraced(function*(options: Scenario) {
       shown: "visible"
     } satisfies Engine.Response
     const mapped = options.scaled === true && request.plane === undefined ? { ...answer, matrix: null } : answer
+    if (request.scroll && options.unanswered !== undefined) {
+      yield* Effect.sleep(request.cap!)
+      return { ...answer, matrix: null, unrendered: true, ...(options.unanswered === "blank" ? { blank: true } : {}) }
+    }
     if (request.collect === undefined) return mapped
     collects.push(request.cap!)
     if (options.unrendered === depth) {
@@ -313,6 +322,34 @@ describe("rounds through iframes", () => {
         yield* send(act(1, { apply: false }), handlers, "500 millis")
         assert.deepStrictEqual(caps, [400])
       }))
+  }
+
+  for (
+    const [unanswered, rendered, hinted] of [
+      ["blank", true, true],
+      ["rendered", true, false],
+      ["blank", false, false]
+    ] as const
+  ) {
+    it.effect(
+      `${hinted ? "says no frame was rendered" : "records nothing"} for an unanswered clipping in a ${unanswered} ` +
+        `document with rendered ${rendered ? "on" : "off"}`,
+      () =>
+        Effect.gen(function*() {
+          const { send, caps } = yield* scenario({ depth: 1, unanswered })
+          const request = act(1, { rendered })
+          const response = yield* send(
+            { ...request, checks: { ...request.checks, stable: 0, inViewport: true, receivesPointer: true } },
+            false,
+            "600 millis"
+          )
+          assert(response._tag === "NotReady", JSON.stringify(response))
+          assert.deepStrictEqual(
+            { history: response.history.map((reason) => reason._tag), checked: response.checked, rounds: caps },
+            { history: hinted ? ["NoRenderingOpportunity"] : [], checked: hinted, rounds: [] }
+          )
+        })
+    )
   }
 
   it.effect("waits once for a scaled iframe that renders no frame", () =>
