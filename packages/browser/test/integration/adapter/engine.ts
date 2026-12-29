@@ -5209,6 +5209,112 @@ i::before {
             assert.deepStrictEqual(namesOf(yield* send(marked)), ["visible", "all of it", "Hidden label"])
           }), timeout)
 
+        it.effect("names read a referenced element again only where its text isn't in the name yet", () =>
+          Effect.gen(function*() {
+            const icon = (ids: string) =>
+              `<svg role=img aria-labelledby="${ids}"><path d="M0 0h5v5z"/></svg>`
+            const rows: ReadonlyArray<readonly [name: string, html: string]> = [
+              // A hidden label before, and after, the icon that points at it, and an svg with no role
+              ["Close", `<button data-t><span id=a hidden>Close</span>${icon("a")}</button>`],
+              ["Close", `<button data-t><span id=b hidden>Close</span><svg aria-labelledby=b></svg></button>`],
+              ["Close", `<button data-t>${icon("c")}<span id=c hidden>Close</span></button>`],
+              ["ref", `<button data-t><i id=d hidden>ref</i><span aria-labelledby=d>x</span></button>`],
+              // Shown text the name already has isn't repeated
+              ["wordx", `<button data-t><b id=e>word</b><span aria-labelledby=e>x</span></button>`],
+              ["Title #", `<h2 data-t id=f>Title <a href=# aria-labelledby=f>#</a></h2>`],
+              [
+                "cell",
+                `<div role=listbox><div data-t role=option><b id=g>cell</b><input type=checkbox aria-labelledby=g></div></div>`
+              ],
+              [
+                "Sel cell Del",
+                `<div role=listbox><div data-t role=option><span id=h1 aria-label=Sel aria-labelledby="h1 h2">x</span>\
+<b id=h2>cell</b><span id=h3 aria-label=Del aria-labelledby="h3 h2">x</span></div></div>`
+              ],
+              [
+                "Permalink Title",
+                `<h2 id=i1>Title <a data-t id=i2 href=# aria-label=Permalink aria-labelledby="i2 i1">#</a></h2>`
+              ],
+              // The named element's own references are each read afresh
+              ["xy y", `<span id=j1>x<b id=j2>y</b></span><button data-t aria-labelledby="j1 j2"></button>`],
+              ["x x", `<span id=k>x</span><button data-t aria-labelledby="k k"></button>`],
+              // A hidden label is read each time, and a native label is a label like content
+              ["Close Close", `<button data-t><span id=l hidden>Close</span>${icon("l")}${icon("l")}</button>`],
+              [
+                "word",
+                `<label for=m1><b id=m2 hidden>word</b><span aria-labelledby=m2>x</span></label><input data-t id=m1>`
+              ],
+              // What was read but gave nothing isn't in the name yet
+              [
+                "Close",
+                `<div data-t role=button><div role=dialog id=n>Close</div><span aria-labelledby=n>x</span></div>`
+              ],
+              [
+                "deep c",
+                `<button data-t><i id=o1 hidden>deep</i><i id=o2 aria-labelledby=o1>c</i><span aria-labelledby=o2>x</span></button>`
+              ],
+              [
+                "z y",
+                `<button data-t><b id=p1 aria-labelledby=p2>y</b><u aria-labelledby=p1>x</u></button><i id=p2>z</i>`
+              ],
+              ["x z", `<button data-t aria-owns=q1>x <span id=q1 aria-labelledby=q2>y</span></button><i id=q2>z</i>`],
+              // Elements that own each other end
+              [
+                "onetwo twoone",
+                `<button data-t aria-labelledby="r1 r2"></button><span id=r1 aria-owns=r2>one</span><span id=r2 aria-owns=r1>two</span>`
+              ],
+              // One name reads at most 1,000 elements again
+              [
+                Array.from({ length: 1000 }, () =>
+                  "r").join(" "),
+                `<button data-t><i id=s hidden>r</i>${icon("s").repeat(1500)}</button>`
+              ]
+            ]
+            const { send } = yield* open(
+              backend,
+              rows.map(([, html]) =>
+                html
+              ).join("\n")
+            )
+            assert.deepStrictEqual(
+              namesOf(yield* send(marked)),
+              rows.map(([name]) =>
+                name
+              )
+            )
+            // With hidden elements included, the content has the label already
+            assert.strictEqual(
+              count(
+                yield* send({
+                  op: "count",
+                  steps: [role("button", text("Close Close", true), true)]
+                })
+              ),
+              0
+            )
+          }), timeout)
+
+        it.effect("descriptions read a label once, though its control is referenced too", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<label id=l for=p>Load</label><button id=p>x</button><button aria-describedby="l p">one</button>
+<span id=q>x</span><button aria-describedby="q q">two</button>`
+            )
+            for (const [name, description] of [["one", "Load x"], ["two", "x x"]] as const) {
+              assert.strictEqual(
+                count(
+                  yield* send({
+                    op: "count",
+                    steps: [{ ...role("button", text(name, true)), description: text(description, true) }]
+                  })
+                ),
+                1,
+                name
+              )
+            }
+          }), timeout)
+
         it.effect("names keep the space of whitespace-only content and trim only the whole name", () =>
           Effect.gen(function*() {
             const { send } = yield* open(backend, `<button data-t>button<span> </span>label</button>`)
