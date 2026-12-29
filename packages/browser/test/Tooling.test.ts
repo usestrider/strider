@@ -455,7 +455,7 @@ describe("AriaRole", () => {
   })
 
   it("gives the engine its roles", () => {
-    assert.include(Engine.install, JSON.stringify([...AriaRole.all]))
+    assert.include(Engine.install, `${JSON.stringify([...AriaRole.all])})`)
   })
 })
 
