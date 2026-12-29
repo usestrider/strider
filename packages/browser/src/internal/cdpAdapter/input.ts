@@ -841,6 +841,9 @@ const isAccessKey = (state: State, { key, modifiers }: Extract<Adapter.InputEven
  * press, or with a button already held; otherwise it fails with the error of the command the frame's end stopped. That
  * is for the frame that got the press, or where no press is held: where the page or another frame holds it, as under a
  * drag that started there, the call fails with that error, and the press and the drag go on.
+ *
+ * Where that frame's renderer has crashed between an answered press and the held move or release after it, the call
+ * fails as where a command finds the crash, with nothing more written and no release of the button owed.
  */
 export const dispatchInput = Effect.fnUntraced(
   function*(
@@ -1078,10 +1081,11 @@ export const dispatchInput = Effect.fnUntraced(
               // out-of-process frame that got the press goes on that frame's session, in its coordinates
               state.pressedOn.set(page.id, source ?? sent)
             }
-            // A press whose frame's session has since detached holds the pointer no longer, but what follows it goes
-            // nowhere else: sent there, it fails unwritten, and the gesture ends as one whose frame went away
+            // A press whose frame's session has since detached, or whose renderer has crashed, holds the pointer no
+            // longer, but what follows it goes nowhere else
             const lostPress = presses > 0 && source !== undefined && source.target !== page.target &&
-              source.target.ended
+              (source.target.ended || rendererGone(source.target))
+            // Sent on a detached session, it fails unwritten, and the gesture ends as one whose frame went away
             const captured = pressTarget(state, page.id) ?? (lostPress ? source : sent)
             const onCaptured = Protocol.on(captured.target.session)
             const drag = state.drags.get(page.id)
@@ -1089,6 +1093,13 @@ export const dispatchInput = Effect.fnUntraced(
               // An intercepted HTML drag: moves are drag events, and the release drops it
               yield* dragEvents(state, page, drag, event, sent).pipe(pointerOn(sent.target))
               break
+            }
+            // A crash leaves the session open, and Chromium may never answer what is written to it, so the event fails
+            // here, as one the crash failed
+            if (lostPress && !source.target.ended) {
+              return yield* Effect.fail(Kit.protocolError(
+                new Protocol.ProtocolError({ reason: new Protocol.SessionEnded({ why: "crashed" }) })
+              )).pipe(pointerOn(source.target))
             }
             // A move with a button held may start an HTML drag, which an interception lets Strider finish. Chromium
             // offers a drag to the sessions of the tab's main frame alone, wherever in the tab it starts, so the
