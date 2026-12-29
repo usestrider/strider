@@ -249,12 +249,13 @@ export const layer = (
             startupCacheDirectory: options.startupCacheDirectory,
             allowSystemAccess: options.allowSystemAccess
           }),
-          ({ launched, temporaryProfile, transport }) =>
+          ({ blocksDataNavigation, launched, temporaryProfile, transport }) =>
             BidiAdapter.connect(transport, {
               sink,
               ownership: "launched",
               launched,
               temporaryProfile,
+              blocksDataNavigation,
               acceptInsecureCerts: options.defaultContext?.acceptInsecureCerts,
               proxy,
               allowSystemAccess: options.allowSystemAccess,

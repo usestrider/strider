@@ -1576,6 +1576,14 @@ const prepareRound = Effect.fnUntraced(function*(
       // Steps that find another iframe than the route's would read another frame's geometry: route again
       if (answer.value.value.held !== true) return new Again()
       if (unavailable(answer.value.value.shown) || answer.value.value.inert !== undefined) return new Again()
+      // Whether a scroller hides the iframe went unanswered: there is no geometry to read, and it didn't move
+      if (answer.value.value.unrendered === true) {
+        const hinted = rendersNone(request.checks.rendered, answer.value.value.blank, request.cap)
+        return {
+          _tag: "Answer",
+          answer: { routed, response: frameNotReady(hinted ? { _tag: "NoRenderingOpportunity" } : undefined) }
+        } as const
+      }
       const { matrix, scrolled } = answer.value.value
       if (scrolled || matrix === null) {
         // Without a plane, the iframe moved while it was read, or can't be mapped yet
@@ -1965,7 +1973,10 @@ const readFrames = Effect.fnUntraced(function*(
   return { _tag: "Still", seen }
 })
 
-/** Whether an iframe's watch says the page rendered no frame, by the rule an element's own check follows. */
+/**
+ * Whether a wait on an iframe, for its watch or for whether a scroller hides it, says the page rendered no frame, by the
+ * rule an element's own check follows.
+ */
 export const rendersNone = (rendered: boolean, blank: boolean | undefined, cap: number): boolean =>
   rendered && blank === true && cap >= 100
 

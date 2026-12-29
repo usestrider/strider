@@ -25,8 +25,10 @@ import * as Stream from "effect/Stream"
 import { site, tlsSite } from "../adapter/harness.ts"
 import {
   cachesFetches,
+  endsBlockedDataNavigation,
   fetchesSiteIcon,
   keepsDocumentOnUnloadableNavigation,
+  opensDataPageInTab,
   reloadAsksFramesForFresh
 } from "./capabilities.ts"
 import * as SharedContext from "./sharedContext.ts"
@@ -263,6 +265,49 @@ export const slice = (
               yield* page.locator("#b").click().pipe(Deadline.within("2 seconds"))
               yield* page.getByText("clicked 1").pipe(Expect.toBeVisible)
             }
+          }))
+        }), timeout)
+
+      it.effect("acts on the page after a link to a data: URL the browser won't open in the tab", () =>
+        Effect.gen(function*() {
+          const url = yield* fixture(`<a href="data:text/html,x">data</a>${counter("")}`)
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            const shown = yield* page.evaluateInMainWorld(() =>
+              location.href
+            )
+            yield* page.getByRole("link", { name: "data" }).click()
+            const answered = page.evaluateInMainWorld(() =>
+              location.href
+            ).pipe(Deadline.within("1 second"))
+            if (!endsBlockedDataNavigation[name as keyof typeof endsBlockedDataNavigation]) {
+              const failed = yield* Effect.flip(answered)
+              assert(Deadline.isTimeout(failed), String(failed))
+              return
+            }
+            assert.strictEqual(yield* answered, shown)
+            yield* page.locator("#b").click().pipe(Deadline.within("2 seconds"))
+            yield* page.getByText("clicked 1").pipe(Expect.toBeVisible)
+          }))
+        }), timeout)
+
+      it.effect("commits an allowed data: URL, and one in an iframe", () =>
+        Effect.gen(function*() {
+          const data = "data:application/json,1"
+          const url = yield* fixture(`<iframe name="frame"></iframe><a href="${data}">data</a>`)
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.evaluateInMainWorld(() => {
+              document.querySelector("iframe")!.src = "data:text/html,<p>framed</p>"
+            })
+            yield* page.frame(page.locator("iframe")).getByText("framed").pipe(Expect.toBeVisible)
+            if (!opensDataPageInTab[name as keyof typeof opensDataPageInTab]) {
+              return
+            }
+            yield* page.getByRole("link", { name: "data" }).click()
+            yield* page.pipe(Expect.toHaveURL(data))
           }))
         }), timeout)
 

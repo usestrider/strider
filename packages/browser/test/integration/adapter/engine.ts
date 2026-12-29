@@ -3339,6 +3339,52 @@ export const engine = (backend: Backend) =>
             assert.isUndefined(response.moved)
           }), timeout)
 
+        it.effect("answers for the iframe it finds after a clipping observation that nothing answers", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(
+              backend,
+              `<div style="height:60px;overflow:auto"><iframe style="display:block;margin-top:120px"></iframe>
+<div style="height:300px"></div></div>`,
+              `() => {
+                globalThis.observed = () => {}
+                IntersectionObserver.prototype.observe = () => globalThis.observed()
+              }`
+            )
+            const read: Extract<Engine.Request, { op: "frame" }> = {
+              op: "frame",
+              steps: [{ _tag: "Css", selector: "iframe" }],
+              scroll: true,
+              point: null,
+              cap: 500
+            }
+            const same = yield* send(read)
+            assert(same._tag === "Frame", JSON.stringify(same))
+            assert.deepInclude(same, { matrix: null, scrolled: false, unrendered: true })
+            // The document kept rendering, and nothing says the iframe moved
+            assert.isUndefined(same.blank)
+            assert.isUndefined(same.moved)
+            yield* call(
+              `() => {
+                globalThis.observed = () => document.querySelector("iframe")
+                  .replaceWith(document.querySelector("iframe").cloneNode())
+              }`,
+              []
+            )
+            const replaced = yield* send(read)
+            assert(replaced._tag === "Frame", JSON.stringify(replaced))
+            assert.strictEqual(replaced.held, false)
+            assert.isUndefined(replaced.unrendered)
+            yield* call(
+              `() => {
+                globalThis.observed = () => document.querySelector("iframe")
+                  .after(document.querySelector("iframe").cloneNode())
+              }`,
+              []
+            )
+            const several = yield* send(read)
+            assert.strictEqual(several._tag, "Strict", JSON.stringify(several))
+          }), timeout)
+
         it.effect("an expired iframe watch releases its pending frame callback", () =>
           Effect.gen(function*() {
             const { call, send } = yield* open(
@@ -7270,6 +7316,113 @@ src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">`
             assert.deepStrictEqual(
               rows.map(([html], index) => [html, names[index]]),
               rows.map(([html, name]) => [html, name])
+            )
+          }), timeout)
+
+        it.effect("a name from content goes by a role that role queries pass over", () =>
+          Effect.gen(function*() {
+            const button = (content: string) =>
+              `<button data-t>one${content}two</button>`
+            const span = (role: string, attributes = "") =>
+              `<span role="${role}" ${attributes}>word</span>`
+            const rows: ReadonlyArray<readonly [html: string, role: string, name: string]> = [
+              [button(span("comment")), "button", "onetwo"],
+              [`<label for="f">one${span("doc-chapter")}two</label><input data-t id="f">`, "textbox", "onetwo"],
+              [button(span("comment button")), "button", "onetwo"],
+              [button(span("doc-noteref button")), "button", "onewordtwo"],
+              // No browser knows doc-foo, so the next token decides
+              [button(span("doc-foo button")), "button", "one word two"],
+              [button(span("comment", `title="tip"`)), "button", "one tip two"],
+              [button(span("suggestion", `title="tip"`)), "button", "onetwo"],
+              [button(`<svg><g role="comment"><text>word</text></g></svg>`), "button", "one two"],
+              [button(`<svg role="graphics-symbol"></svg>`), "button", "one two"],
+              // A native text field gives its value whatever its role
+              [button(`<input role="comment" value="val">`), "button", "one val two"],
+              [button(span("comment textbox")), "button", "onetwo"],
+              [button(`<input role="comment button" value="val">`), "button", "one val two"],
+              [button(`<textarea role="comment slider">val</textarea>`), "button", "one val two"],
+              [button(span("suggestion", `tabindex="0" title="tip"`)), "button", "one tip two"],
+              [button(`<svg role="comment none"><text>word</text></svg>`), "button", "one two"],
+              [button(`<canvas role="comment none"></canvas>`), "button", "one two"],
+              [button(`<br role="comment none">`), "button", "one two"],
+              [
+                button(`<select role="doc-noteref"><option>a</option><option selected>b</option></select>`),
+                "button",
+                "one two"
+              ],
+              [
+                `<button data-t aria-labelledby="ref"></button>` +
+                `<div id="ref">one<select role="comment slider"><option>red</option></select>two</div>`,
+                "button",
+                "one two"
+              ],
+              [
+                `<button data-t aria-labelledby="box"></button>` +
+                `<div id="box">one<span role="comment none" style="display:inline-block"></span>two</div>`,
+                "button",
+                "one two"
+              ],
+              [
+                `<button data-t aria-labelledby="wrap"></button>` +
+                `<div id="wrap">one<span role="comment none"><b aria-label="tag">word</b></span>two</div>`,
+                "button",
+                "onetagtwo"
+              ],
+              // An empty text field goes on to its placeholder, and a `select` or `meter` gives none of what it holds
+              [button(`<input role="comment" placeholder="hint">`), "button", "one hint two"],
+              [button(`<textarea role="combobox">val</textarea>`), "button", "one val two"],
+              [button(`<select role="button"><option>a</option></select>`), "button", "one two"],
+              [
+                `<button data-t aria-labelledby="meter"></button>` +
+                `<div id="meter">one<meter role="comment textbox" value="0.5">m</meter>two</div>`,
+                "button",
+                "one two"
+              ],
+              // Strider puts no password in a name, so the field keeps its label
+              [button(`<input type="password" aria-label="L" value="v">`), "button", "one L two"],
+              // A disabled select with a presentation role gives its options
+              [
+                button(`<select role="none" disabled><option>a</option><option selected>b</option></select>`),
+                "button",
+                "one a b two"
+              ],
+              // A progress inside display: none gives what it holds
+              [
+                `<button data-t aria-labelledby="bar"></button>` +
+                `<div id="bar" hidden>one<progress role="button" value="0.5">p</progress>two</div>`,
+                "button",
+                "one p two"
+              ],
+              // A hidden reference skips disabled number and search fields with presentation roles
+              [
+                `<button data-t aria-labelledby="fields"></button>` +
+                `<div id="fields" hidden>Order <input type="number" disabled role="none" value="12"> ` +
+                `<input type="search" disabled role="presentation" value="tea"> now</div>`,
+                "button",
+                "Order now"
+              ],
+              // It reads the text of a text field there
+              [
+                `<button data-t aria-labelledby="text"></button>` +
+                `<div id="text" hidden>one <input disabled role="none" value="tea"> two</div>`,
+                "button",
+                "one tea two"
+              ],
+              // A role query passes these roles over
+              [`<a href="#x" data-t role="doc-noteref">1</a>`, "link", "1"],
+              [`<svg data-t role="comment"><text>word</text></svg>`, "img", ""]
+            ]
+            const { send } = yield* open(
+              backend,
+              rows.map(([html]) =>
+                `<div>${html}</div>`
+              ).join("")
+            )
+            const response = yield* send(marked)
+            assert(response._tag === "Roles", JSON.stringify(response))
+            assert.deepStrictEqual(
+              rows.map(([html], index) => [html, response.roles[index]?.role, response.roles[index]?.name]),
+              rows.map((row) => [...row])
             )
           }), timeout)
 

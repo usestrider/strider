@@ -16,7 +16,7 @@ import * as Timing from "../requestTiming.ts"
 import * as Urls from "../urls.ts"
 import * as Carry from "./carry.ts"
 import { bytesOf, fieldsOf, headersOf, resourceType } from "./mapping.ts"
-import { dropHeld, settleDropped } from "./navigation.ts"
+import { dropHeld, settleDataResponse, settleDropped } from "./navigation.ts"
 import { continued, pause, requestSnapshot, settled } from "./obligations.ts"
 import {
   type Event,
@@ -293,7 +293,11 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         headersOf(params.response.headers)["location"] === undefined
       ) state.siteIcons.delete(params.request.request)
       const request = state.requests.get(params.request.request)
-      if (request === undefined) return
+      if (request === undefined) {
+        // No request is recorded for a `data:` load, yet its response still says what became of its navigation
+        if (params.request.url.startsWith("data:")) settleDataResponse(state, params)
+        return
+      }
       const delivered = {
         status: Math.min(599, Math.max(100, params.response.status || 200)) as NetworkResponse.StatusCode,
         statusText: params.response.statusText,

@@ -3261,10 +3261,14 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           Effect.as(Runtime.navigationPending(page, targetFrame), { _tag: "Navigating" as const })
         )
         if (answer._tag === "Navigating") return { _tag: "Navigating", frame: targetFrame } as const
-        // The geometry is the hop's iframe's only while the steps find the iframe that holds its frame
         const { response, unmappable } = answer.value
-        if (Option.isNone(response) || response.value._tag !== "Frame" || response.value.held !== true) {
+        if (Option.isSome(response) && response.value._tag === "NoMatch") {
           return { _tag: "NotReady", reason: { _tag: "NoMatch" } } as const
+        }
+        // The geometry is the hop's iframe's only while the steps find the iframe that holds its frame. Any other
+        // answer says nothing is missing: the next round routes again, and answers for what it finds
+        if (Option.isNone(response) || response.value._tag !== "Frame" || response.value.held !== true) {
+          return { _tag: "Unsettled" } as const
         }
         const frame = response.value
         inert = frame.inert ?? inert

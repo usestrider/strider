@@ -3098,6 +3098,82 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         timeout
       )
 
+      // The parent's observers never report, so whether its scroller clips the frame is never answered. Unless the
+      // frame is removed meanwhile, the parent gets no rendering update either, as when nothing is drawn.
+      const unansweredClipping = Effect.fnUntraced(function*(remove: boolean) {
+        const { url } = yield* fixture(() =>
+          `<!doctype html><style>body{margin:0}#s{position:absolute;left:20px;top:100px;width:240px;height:60px;overflow:auto}iframe{display:block;margin-top:120px;width:200px;height:40px;border:0}#tail{height:300px}</style><div id="s"><iframe srcdoc='<a id="go" href="#">Go</a>'></iframe><div id="tail"></div></div>`
+        )
+        const page = yield* newPage
+        yield* page.goto(url, { waitUntil: "load" })
+        const link = page.frame(page.locator("iframe")).locator("#go")
+        assert(link instanceof LocatorImpl)
+        const adapter = link.owner.runtime.model.adapter
+        const descriptor = Object.getOwnPropertyDescriptor(adapter, "evaluate")!
+        const original = adapter.evaluate
+        yield* Effect.acquireRelease(
+          Effect.sync(() => {
+            Object.defineProperty(adapter, "evaluate", {
+              ...descriptor,
+              value: ((realm, call) => {
+                const run = original(realm, call)
+                if (call.functionDeclaration !== Engine.install) return run
+                return Effect.andThen(
+                  original(realm, {
+                    ...call,
+                    arguments: [],
+                    functionDeclaration: `() => {
+                      if (window !== top) return
+                      // On the prototype: where the engine kept the constructor from the document's start, a
+                      // replaced global never reaches it.
+                      IntersectionObserver.prototype.observe = () => {
+                        if (${remove}) setTimeout(() => document.querySelector("iframe")?.remove(), 100)
+                      }
+                      if (!${remove}) globalThis.requestAnimationFrame = () => 0
+                    }`
+                  }),
+                  run
+                )
+              }) as typeof adapter.evaluate
+            })
+          }),
+          () => Effect.sync(() => Object.defineProperty(adapter, "evaluate", descriptor))
+        )
+        const error = yield* link.click().pipe(
+          Deadline.within("1 second"),
+          Effect.match({ onFailure: (error) => error, onSuccess: () => undefined })
+        )
+        assert(error !== undefined && Deadline.isTimeout(error), `the click ended as: ${String(error)}`)
+        return {
+          message: error.message,
+          history: error.history.map((entry) => (entry.value as { _tag: string })._tag),
+          frames: yield* page.locator("iframe").count
+        }
+      })
+
+      it.effect(
+        "reports no rendered frame, not a missing element, when a frame's clipping goes unanswered",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { frames, history, message } = yield* unansweredClipping(false)
+            assert.strictEqual(frames, 1)
+            assert.include(message, "rendered no frame")
+            assert.notInclude(history, "NoMatch")
+          })),
+        timeout
+      )
+
+      it.effect(
+        "reports a frame removed while its clipping is unanswered as missing",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { frames, history } = yield* unansweredClipping(true)
+            assert.strictEqual(frames, 0)
+            assert.include(history, "NoMatch")
+          })),
+        timeout
+      )
+
       for (const handlers of [false, true]) {
         for (
           const [attribute, reason] of [["disabled", "Disabled"], ["readonly", "ReadOnly"], ["inert", "Inert"]] as const
