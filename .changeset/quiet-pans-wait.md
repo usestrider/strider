@@ -2,6 +2,6 @@
 "@usestrider/browser": patch
 ---
 
-On a page with a locator handler, an action or assertion no longer waits until the browser's 30-second command
-timeout for a page that has stopped answering to end a round of checks. Each command that ends a round early now waits
-250 ms at most.
+On a page with a locator handler, an action or assertion no longer waits up to 30 seconds past its deadline when
+the page stops responding: Strider now waits up to 250 ms for each command that ends a round of checks. If the
+deadline passes just after the page reports what it saw, the error now includes it.

@@ -707,8 +707,9 @@ and retention expiry release them. The host can finish a session to collect
 failed-check evidence without another check or application; a missing answer is reported explicitly rather than
 silently starting another round on the same document. Each command that finishes or cancels a session has 250 ms
 of its own, apart from the operation's deadline, which may have passed: the bound covers both the wait for the
-engine's realm and the wait for the page's answer, so a page that answers neither holds the operation for 500 ms
-past its deadline. A waiting evaluation reports departure separately, even before the host receives the new
+engine's realm and the wait for the page's answer, so a page that answers neither holds the operation for up to
+500 ms for both commands. An answer the host has received stands when the deadline passes while the page is
+acknowledging it: the host returns it without asking to finish. A waiting evaluation reports departure separately, even before the host receives the new
 document commit. That reply, or a changed target or ancestor document route after disposal, causes rerouting
 under the original deadline; the old continuation is cancelled, never replayed.
 Page-scoped locator handlers activate this driver only on their page. The mutable page dispatch replaces ordinary

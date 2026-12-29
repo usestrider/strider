@@ -1671,7 +1671,9 @@ const ExpectationFailedTypeId = "~@usestrider/browser/Expect/ExpectationFailed"
  *   `last` is its final entry. For locator expectations, page values must reach Strider before the deadline.
  *   If neither a page value nor a diagnostic error is recorded, `history` is empty and `last` is `Option.none()`.
  *   The first locator check returns its observation immediately; later checks may wait for changes.
- *   Values evaluated in the page but received after the deadline do not update the failure.
+ *   Values evaluated in the page but received after the deadline do not update the failure. The exception is a page
+ *   with a locator handler, where Strider can still collect, for up to 250 ms after the deadline, what the page saw
+ *   before it.
  * - For `Expect.that` on an effect, `last` is the last value a check returned. Only when no check returned a
  *   value does a check still running at the deadline record `{ error: "a check was still running at the deadline" }`.
  *   No check starts once the deadline has passed.
