@@ -2693,6 +2693,15 @@ user_pref("browser.startup.homepage", "https://example.com/");
           assert.include(FirefoxLauncher.argsFor({ allowSystemAccess: true }, "/p"), "--remote-allow-system-access")
         }))
 
+      it.effect("ignores a user.js data: preference missing its semicolon before the launch profile", () =>
+        Effect.sync(() => {
+          const name = "security.data_uri.block_toplevel_data_uri_navigations"
+          // Firefox ignores the incomplete statement and keeps the value from prefs.js, or its default.
+          const blocks = FirefoxLauncher.blocksDataNavigation
+          assert.isFalse(blocks({}, `user_pref("${name}", true)\n`, `user_pref("${name}", false);\n`))
+          assert.isTrue(blocks({}, `user_pref("${name}", false)\n`, ""))
+        }))
+
       it.effect("reads whether Firefox will block data: navigations, from the launch's prefs and then the profile", () =>
         Effect.sync(() => {
           const name = "security.data_uri.block_toplevel_data_uri_navigations"
