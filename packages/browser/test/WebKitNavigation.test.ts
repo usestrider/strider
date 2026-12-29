@@ -1131,6 +1131,48 @@ describe("WebKit provisional target load transfer", () => {
       assert.isFalse(f.seen.some((fact) => fact._tag === "NavigationStarted" && fact.navigation !== navId))
     }))
 
+  it.effect("fails a parked navigation when an earlier load's error page arrives in the provisional target", () =>
+    Effect.gen(function*() {
+      const coopUrl = "http://localhost/coop"
+      const f = yield* makeCoopFixture()
+      yield* f.requestWillBeSent("t1", { requestId: "0.10", loaderId: "0.3", url: "http://localhost/cut" })
+      yield* f.fromTarget("t1", {
+        method: "Page.frameNavigated",
+        params: {
+          frame: {
+            id: "0.1",
+            loaderId: "0.3",
+            url: "http://localhost/cut",
+            securityOrigin: "http://localhost",
+            mimeType: "text/html"
+          }
+        }
+      })
+      yield* f.drain
+
+      const navId = yield* f.adapter.navigate(f.pageId, coopUrl, {
+        referrer: Option.none(),
+        referrerPolicy: Option.none()
+      })
+      yield* f.requestWillBeSent("t1", { requestId: "0.12", loaderId: "0.4", url: coopUrl })
+      yield* f.createProvisional("t2")
+      yield* f.loadingFailed("t1", { requestId: "0.12", canceled: true })
+      yield* f.loadingFailed("t1", { requestId: "0.10", errorText: "Connection terminated", canceled: false })
+      // The committed load's error page: no replay of the parked request, and no navigation of its own
+      yield* f.requestWillBeSent("t2", { requestId: "0.9", loaderId: "0.5", url: "about:blank" })
+      yield* f.drain
+
+      const failed = f.seen.filter((fact) => fact._tag === "RequestFailed")
+      const sent = f.seen.filter((fact) => fact._tag === "RequestSent")
+      assert.sameMembers(failed.map((fact) => fact.hop), sent.map((fact) => fact.request.hop))
+      assert.lengthOf(failed, 2)
+      const ended = f.seen.find((fact): fact is Extract<Adapter.Fact, { _tag: "NavigationEnded" }> =>
+        fact._tag === "NavigationEnded" && fact.navigation === navId
+      )
+      assert.strictEqual(ended?.outcome._tag, "Failed")
+      assert.strictEqual(ended?.evidence, "webkit:Network.requestWillBeSent")
+    }))
+
   it.effect("lets a waiting replacement goto take precedence over parking on a provisional target", () =>
     Effect.gen(function*() {
       const firstUrl = "http://localhost/first"
