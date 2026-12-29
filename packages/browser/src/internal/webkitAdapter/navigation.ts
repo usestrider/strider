@@ -52,7 +52,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         if (parent === undefined) return
         frame = addFrame(state, key, parent)
       }
-      const failed = state.navigations.has(loader) ? undefined : errorPage(state, frame, loader, f.url)
+      const failed = state.navigations.has(loader) ? undefined : errorPage(state, frame, loader, f.url, false)
       if (failed !== undefined) {
         commit(
           state,

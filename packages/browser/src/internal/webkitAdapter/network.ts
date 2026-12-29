@@ -445,7 +445,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           navigation = state.navigations.get(loader)
           if (
             navigation === undefined && frame.document?.loaderId !== loader &&
-            errorPage(state, frame, loader, params.request.url) === undefined
+            errorPage(state, frame, loader, params.request.url, true) === undefined
           ) {
             navigation = startNavigation(state, frame, loader, params.request.url, "crossDocument", false)
           }

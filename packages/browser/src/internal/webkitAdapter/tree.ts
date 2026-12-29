@@ -227,6 +227,7 @@ export const expectErrorPage = (
   frame: FrameEntry,
   navigation: Pick<NavigationEntry, "id" | "url">
 ): AwaitedErrorPage => {
+  const earlier = state.errorPageFor.get(frame)
   const awaited: AwaitedErrorPage = { navigation: navigation.id }
   state.errorPageFor.set(frame, awaited)
   state.buffer.emit({
@@ -235,6 +236,8 @@ export const expectErrorPage = (
     navigable: frame.id,
     url: Urls.reported(navigation.url)
   })
+  // A frame has one error page to wait for. After the new wait's start, so the frame stays pending
+  if (earlier !== undefined) state.buffer.emit({ _tag: "ErrorPageSettled", navigation: earlier.navigation })
   return awaited
 }
 
@@ -249,17 +252,21 @@ export const settleErrorPage = (state: State, frame: FrameEntry) => {
  * Stock WebKit's error page is a load of its own, about:blank, after the failure (QUIRKS.md, Q199): the failed
  * navigation's document, never a navigation of its own. A load it refuses before any request, such as to a port
  * it blocks, shows only the error page: the goto it stands in for failed then.
+ *
+ * An error page after a failed load has a request, and an `about:blank` a command loads has none, so only one whose
+ * request was seen (`requested`) is taken for the error page a frame waits for.
  */
 export const errorPage = (
   state: State,
   frame: FrameEntry,
   loaderId: string,
-  url: string
+  url: string,
+  requested: boolean
 ): PageNavigation.Id | undefined => {
   const known = state.errorLoaders.get(loaderId)
   if (known !== undefined || Kit.normalize(url) !== "about:blank") return known
   const awaited = state.errorPageFor.get(frame)
-  if (awaited !== undefined && awaited.loaderId === undefined) {
+  if (requested && awaited !== undefined && awaited.loaderId === undefined) {
     awaited.loaderId = loaderId
     state.errorLoaders.set(loaderId, awaited.navigation)
     return awaited.navigation
