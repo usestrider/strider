@@ -2854,6 +2854,53 @@ user_pref("browser.startup.homepage", "https://example.com/");
           assert.strictEqual(written(once), once)
           assert.strictEqual(FirefoxLauncher.profileUserJs(once, {}), mine)
         }))
+
+      it.effect("ends what the caller's user.js leaves unfinished before the launch profile's preferences", () =>
+        Effect.sync(() => {
+          const prefs = { "a.launch": 1 }
+          const clean = FirefoxLauncher.profileUserJs("", prefs)
+          const [marker, ...rest] = clean.split("\n")
+          const cases: ReadonlyArray<readonly [mine: string, closing: string | undefined]> = [
+            [`user_pref("x", 1)`, ":;"],
+            [`user_pref("x", 1`, ":;"],
+            [`/* note`, "// */"],
+            [`user_pref("x", 1)\n/* note`, "// */:;"],
+            [`user_pref("x", "y`, `// ":;`],
+            // The apostrophe in the block's first line closes the string
+            [`user_pref('x', 'y`, ":;"],
+            [`user_pref("x", 1);`, undefined],
+            [`;`, undefined],
+            [`; // note`, undefined],
+            [`user_pref("x", "/*;"); /* note */ # ;`, undefined]
+          ]
+          for (const [mine, closing] of cases) {
+            const block = closing === undefined ? clean : [marker, closing, ...rest].join("\n")
+            const once = FirefoxLauncher.profileUserJs(`${mine}\n`, prefs)
+            assert.strictEqual(once, `${mine}\n${block}`, mine)
+            // A second launch replaces the block, and closing takes the line out with it
+            assert.strictEqual(FirefoxLauncher.profileUserJs(once, prefs), once, mine)
+            assert.strictEqual(FirefoxLauncher.ownUserJs(once), `${mine}\n`, mine)
+          }
+        }))
+
+      it.effect("takes a user.js line that Firefox drops as not set", () =>
+        Effect.sync(() => {
+          const tagged = `user_pref("${pref}", true)`
+          const homepage = `user_pref("browser.startup.homepage", "https://example.com/")`
+          for (const mine of [tagged, `bad\n${tagged};`, ` ${tagged};`]) {
+            const overrides = FirefoxLauncher.overridesOf("", mine, {}, { [pref]: false })
+            assert.deepStrictEqual([...overrides.written], [[pref, false]], mine)
+          }
+          for (const mine of [homepage, `/; ${homepage}\n${homepage};`]) {
+            assert.deepStrictEqual(FirefoxLauncher.startupPrefsFor("", mine), FirefoxLauncher.startupPagePrefs, mine)
+            assert.deepStrictEqual(FirefoxLauncher.startupPrefsFor(mine, ""), FirefoxLauncher.startupPagePrefs, mine)
+          }
+          // A line of prefs.js that Firefox drops isn't put back with a semicolon
+          assert.deepStrictEqual([...FirefoxLauncher.overridesOf(tagged, "", { [pref]: false }, {}).before], [])
+          // Firefox skips a byte order mark, and the next semicolon ends what's unfinished
+          assert.deepStrictEqual(FirefoxLauncher.startupPrefsFor("", `﻿${homepage};`), {})
+          assert.deepStrictEqual(FirefoxLauncher.startupPrefsFor("", `bad;\n${homepage};`), {})
+        }))
     }
   )
 })
@@ -2960,6 +3007,17 @@ describe("Firefox's launch in a profile directory the caller keeps", () => {
           )
           assert.strictEqual(FirefoxLauncher.restoredPrefsJs(saved, left!), mine)
           assert.isUndefined(FirefoxLauncher.leftOverrides(mine))
+        }))
+
+      it.effect("takes back a killed launch whose block ends what the caller's user.js left unfinished", () =>
+        Effect.sync(() => {
+          for (const mine of [`user_pref("a.mine", 1)`, `/* note`, `user_pref("a.mine", "y`]) {
+            const before = new Map([["a.profile", `user_pref("a.profile", 1);`]])
+            const userJs = FirefoxLauncher.profileUserJs(`${mine}\n`, { "a.profile": 2 }, { "a.default": 3 }, before)
+            const left = FirefoxLauncher.leftOverrides(userJs)!
+            assert.deepStrictEqual([...left.written], [["a.default", 3], ["a.profile", 2]], mine)
+            assert.deepStrictEqual([...left.before], [...before], mine)
+          }
         }))
 
       it.effect("keeps the recorded values when a second launch in the folder fails while the first runs", () =>

@@ -67,6 +67,39 @@ describe("Firefox launch preferences", () => {
           assert.include(saved, `user_pref("browser.startup.homepage", "https://example.com/");`)
         }).pipe(Effect.scoped), timeout)
 
+      // Firefox skips from an unfinished line to the next semicolon, and an open comment runs on until one closes it
+      it.effect("states the headless pointer after a user.js line with no semicolon", () =>
+        Effect.gen(function*() {
+          const fs = yield* FileSystem.FileSystem
+          const profile = yield* fs.makeTempDirectoryScoped({ prefix: "strider-firefox-semicolon-" })
+          yield* fs.writeFileString(
+            `${profile}/prefs.js`,
+            `user_pref("ui.primaryPointerCapabilities", 0);\nuser_pref("ui.allPointerCapabilities", 0);\n`
+          )
+          const mine = `user_pref("browser.warnOnQuit", true)`
+          yield* fs.writeFileString(`${profile}/user.js`, mine)
+          const matched = yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* Browser.newPage()
+            return yield* page.evaluateInMainWorld(() =>
+              ["(hover: hover)", "(any-hover: hover)", "(pointer: fine)", "(any-pointer: fine)"]
+                .map((query) => matchMedia(query).matches)
+            )
+          })).pipe(Effect.provide(Firefox.layer({ executablePath: firefox.executable, userDataDir: profile })))
+          assert.deepStrictEqual(matched, [true, true, true, true])
+          assert.strictEqual(yield* fs.readFileString(`${profile}/user.js`), mine)
+        }).pipe(Effect.scoped), timeout)
+
+      it.effect("sets the caller's preferences after a comment their user.js never closes", () =>
+        Effect.gen(function*() {
+          const fs = yield* FileSystem.FileSystem
+          const profile = yield* fs.makeTempDirectoryScoped({ prefix: "strider-firefox-comment-" })
+          yield* fs.writeFileString(`${profile}/user.js`, "/* note\n")
+          const ratio = yield* devicePixelRatio.pipe(
+            Effect.provide(Firefox.layer({ executablePath: firefox.executable, userDataDir: profile, prefs }))
+          )
+          assert.strictEqual(ratio, 1.5)
+        }).pipe(Effect.scoped), timeout)
+
       it.effect("sets the caller's preferences in a profile directory of the caller's", () =>
         Effect.gen(function*() {
           const fs = yield* FileSystem.FileSystem
