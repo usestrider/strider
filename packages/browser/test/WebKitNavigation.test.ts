@@ -1757,6 +1757,48 @@ describe("WebKit's error page after a failed load", () => {
       assert.strictEqual(commit.createdBy._tag, "Navigation")
     }).pipe(Effect.scoped))
 
+  it.live("releases both waits when a committed load and its replacement fail together", () =>
+    Effect.gen(function*() {
+      const h = yield* makeFailingPage()
+      yield* h.request("0.21", "0.4", "http://site/cut")
+      yield* h.committed("0.4", "http://site/cut", 2)
+      yield* h.request("0.22", "0.5", "http://site/next")
+      // The server drops both connections before WebKit answers either question.
+      yield* h.failed("0.21")
+      yield* h.failed("0.22")
+      yield* h.request("0.23", "0.6", "about:blank")
+      yield* h.committed("0.6", "about:blank", 3)
+      yield* h.answerProbes
+      yield* h.request("0.24", "0.7", "http://other/")
+      yield* h.committed("0.7", "http://other/", 4)
+      yield* h.settle
+      const value = yield* h.page.evaluateInMainWorld(() => "ran").pipe(Deadline.within("1 second"))
+      assert.strictEqual(value, "ran")
+      assert.deepStrictEqual(h.evaluated, [4])
+    }).pipe(Effect.scoped))
+
+  it.live("completes a commanded about:blank before the answers to a failure with no error page", () =>
+    Effect.gen(function*() {
+      const h = yield* makeFailingPage()
+      const failed = yield* h.page.goto("https://site/").pipe(Effect.exit, Effect.forkScoped)
+      yield* h.settle
+      yield* h.request("0.21", "0.4", "https://site/")
+      yield* h.failed("0.21")
+      assert(Exit.isFailure(yield* Fiber.join(failed)))
+      const blank = yield* h.page.goto("about:blank", { waitUntil: "commit" }).pipe(
+        Deadline.within("1 second"),
+        Effect.forkScoped
+      )
+      yield* h.settle
+      // A commanded about:blank commits without Network.requestWillBeSent.
+      yield* h.committed("0.5", "about:blank", 2)
+      yield* h.answerProbes
+      assert.strictEqual((yield* Fiber.join(blank))._tag, "Committed")
+      const commit = h.facts.findLast((fact) => fact._tag === "DocumentCommitted")
+      assert(commit?._tag === "DocumentCommitted")
+      assert.strictEqual(commit.createdBy._tag, "Navigation")
+    }).pipe(Effect.scoped))
+
   it.live("stops waiting when the error page's load fails", () =>
     Effect.gen(function*() {
       const h = yield* failing
