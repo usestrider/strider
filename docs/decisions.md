@@ -2668,14 +2668,15 @@ label, what a `<symbol>` holds where it's written count though the list leaves t
 the first `role` token Chromium knows, even one a role query passes over ([Shared DOM roles](#shared-dom-roles)), so a
 `comment` or a `doc-chapter` contributes none of its content. The element decides some of this, not its role: a native
 text field with text in it gives that text, ahead of its own `aria-labelledby`, `aria-label`, and label, and an empty
-one, or a password field, which gives none, is named as any other element is, by its `aria-label`, label, title, or
-placeholder, as in Chromium (a disabled search or number field with a presentation role inside a hidden reference counts
-as empty, unless the reference names it), and a `<select>`, `<meter>`, or `<progress>` whose role isn't a control's
-gives none of what it holds, though a `<progress>` inside `display: none` does, and so does a disabled `<select>` with a
-presentation role unless a reference names it itself. A `suggestion`'s title counts only when it can take focus, and the
-spaces a `<br>` or a box adds go by the same first token as the content. Inside an `aria-labelledby` or
-`aria-describedby` target, every other descendant counts. Chromium never names a figure from its `figcaption`; Strider
-does, as HTML-AAM, Playwright, and Firefox do. A `table` with a `caption` element is the
+one, or a password field, which gives none, is named as any other element is, by the first of its `aria-labelledby`,
+`aria-label`, label, title, or placeholder that gives a name, as in Chromium (a disabled search or number field with a
+presentation role inside a hidden reference counts as empty, unless the reference names it), and a `<select>`,
+`<meter>`, or `<progress>` whose role isn't a control's gives none of what it holds, though a `<progress>` inside
+`display: none` does, and so does a disabled `<select>` with a presentation role unless a reference names it itself. A
+`suggestion`'s title counts only when it can take focus, and the spaces a `<br>` or a box adds go by the same first
+token as the content. Inside an `aria-labelledby` or `aria-describedby` target, every other descendant counts. Chromium
+never names a figure from its `figcaption`; Strider does, as HTML-AAM, Playwright, and Firefox do. A `table` with a
+`caption` element is the
 exception, as in Chromium: it gives its content only when the innermost of those traversals is an ARIA reference, so not
 through a native label inside one, unless its role is `none` or `presentation`. Chromium, Firefox, and Playwright
 compute names from content by this rule. In Chromium and Playwright, a nested tree item's group or a heading's `alert`
