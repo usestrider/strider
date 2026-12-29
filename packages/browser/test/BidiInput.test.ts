@@ -579,6 +579,23 @@ describe("BiDi input that navigates the document it goes to", () => {
       assert.deepStrictEqual(sent.slice(-2).map((each) => each.actions), [["pointerUp"], ["keyUp"]])
     }))
 
+  it.effect("keeps the rejection if the only navigation already became a download", () =>
+    Effect.gen(function*() {
+      const { exit } = yield* dispatching("page", click, (performed, event) =>
+        Effect.gen(function*() {
+          if (!pressing(performed)) return
+          const navigation = navigationStarted("page")
+          yield* event("browsingContext.navigationStarted", navigation)
+          yield* event("browsingContext.downloadWillBegin", {
+            ...navigation,
+            download: "file",
+            suggestedFilename: "file.pdf"
+          })
+          return failure
+        }))
+      assert.strictEqual(Option.getOrUndefined(Exit.findErrorOption(exit))?.reason._tag, "Protocol")
+    }))
+
   it.effect("reports the page gone if it closes during a rejected release after navigation", () =>
     Effect.gen(function*() {
       const { exit } = yield* dispatching("page", click, (performed, event) =>
