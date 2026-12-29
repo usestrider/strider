@@ -19,6 +19,7 @@ import {
   Mouse,
   Operation,
   type Page,
+  Popup,
   Route,
   type UserContext
 } from "@usestrider/browser"
@@ -1824,6 +1825,35 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           timeout
         )
       }
+
+      it.effect(
+        "keeps an opener alive when its popup closes with focus in a frame nested in another origin's",
+        () =>
+          Effect.gen(function*() {
+            // Stock WebKit reports a popup as the browser's page, not its opener's, so there is no popup to read.
+            if (!(yield* supports("popups.opener"))) return
+            const { origin, crossSite } = yield* site
+            const leaf = `<button onclick="this.textContent='clicked'">go</button>`
+            const middle = `<iframe src="${fixtureUrl(origin, leaf)}"></iframe>`
+            const nested = `<iframe src="${fixtureUrl(crossSite, middle)}"></iframe>`
+            const opener = `<button data-url="${fixtureUrl(origin, nested).replaceAll("&", "&amp;")}"
+            onclick="window.open(this.dataset.url)">open</button>`
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(fixtureUrl(origin, opener), { waitUntil: "load" })
+              const opened = yield* Popup.next(page)
+              yield* page.locator("button").click()
+              const popup = yield* opened
+              const outer = popup.frame(popup.locator("iframe"))
+              const button = outer.frame(outer.locator("iframe")).locator("button")
+              yield* button.click()
+              yield* button.pipe(Expect.toHaveText("clicked"))
+              yield* popup.close()
+              assert.strictEqual(yield* page.locator("button").readText, "open")
+            }))
+          }),
+        timeout
+      )
 
       it.effect(
         "waits for an offscreen explicit drop point during a synthetic or trial drag",
