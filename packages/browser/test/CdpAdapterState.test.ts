@@ -1659,6 +1659,32 @@ describe("CDP input into an iframe that goes away", () => {
 
   const single = [mouse("move", 0), mouse("down", 1), mouse("up", 0)]
 
+  it.effect("sends both events of the next Escape after a drag cancellation was interrupted", () =>
+    Effect.gen(function*() {
+      const { page, sent, state, waiting } = yield* setup("never", "stays", true, undefined, "page dragCancel")
+      const input = Input.make()
+      const send = (events: ReadonlyArray<Adapter.InputEvent>) => CdpInput.dispatchInput(state, page.id, events)
+      yield* send([Input.buttonDown(input, "left")])
+      input.buttons.add("left")
+      state.drags.set(page.id, {
+        data: { items: [], dragOperationsMask: 1 },
+        entered: true,
+        at: { target: page.target, x: 20, y: 10 },
+        stale: false
+      })
+      const escape = Input.type(input, "Escape", "us")!
+      const running = yield* Effect.forkChild(send(escape))
+      yield* Deferred.await(waiting)
+      yield* Fiber.interrupt(running)
+      Input.uncertain(input, "drag cancellation interrupted", escape)
+      yield* send([Input.buttonUp(input, "left")])
+      input.buttons.delete("left")
+      yield* Input.recover(input, send)
+      assert.deepStrictEqual(sent, ["page mousePressed", "page dragOver", "page dragCancel", "page mouseReleased"])
+      yield* send(Input.type(input, "Escape", "us")!)
+      assert.deepStrictEqual(sent.slice(4), ["page rawKeyDown", "page keyUp"])
+    }).pipe(Effect.scoped))
+
   for (
     const [during, goes] of [
       ["mouseMoved", "removed"],
