@@ -1973,7 +1973,10 @@ const readFrames = Effect.fnUntraced(function*(
   return { _tag: "Still", seen }
 })
 
-/** Whether an iframe's watch says the page rendered no frame, by the rule an element's own check follows. */
+/**
+ * Whether a wait on an iframe, for its watch or for whether a scroller hides it, says the page rendered no frame, by the
+ * rule an element's own check follows.
+ */
 export const rendersNone = (rendered: boolean, blank: boolean | undefined, cap: number): boolean =>
   rendered && blank === true && cap >= 100
 
