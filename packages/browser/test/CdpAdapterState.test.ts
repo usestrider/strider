@@ -890,12 +890,12 @@ describe("CDP input into an iframe that goes away", () => {
 
     const held = Effect.fnUntraced(function*(
       stalls: Stalls,
-      input: "names its frames" | "names no frame",
+      input: "names its frames" | "names no frame" | "names the sibling at the last step",
       // What happens to which frames as a command of this type is written
       at: Readonly<Record<string, () => void>> = {},
       source: "the page" | "a sibling iframe's session" = "the page",
       // Run as the hit test is asked
-      lookup: () => void = () => {}
+      lookup: () => void | "stall" = () => {}
     ) {
       const sent: Array<string> = []
       const lookups: Array<string> = []
@@ -923,7 +923,7 @@ describe("CDP input into an iframe that goes away", () => {
             const type = (command.params as { readonly type?: string } | undefined)?.type ?? command.method
             if (command.method === "DOM.getNodeForLocation") {
               lookups.push(command.method)
-              lookup()
+              if (lookup() === "stall") return Effect.never
               // A renderer answers nothing while a dialog is open
               return state.obligations.size > 0
                 ? state.buffer.flush.pipe(Effect.andThen(Effect.never))
@@ -1003,9 +1003,17 @@ describe("CDP input into an iframe that goes away", () => {
       const dispatch = CdpInput.dispatchInput(
         state,
         page.id,
-        stalls === "mouseMoved" ? [event("move"), event("up")] : [event("up")],
+        input === "names the sibling at the last step"
+          ? [event("move"), { ...event("move"), x: 150 }, { ...event("up"), x: 150 }]
+          : stalls === "mouseMoved"
+          ? [event("move"), event("up")]
+          : [event("up")],
         undefined,
-        input === "names its frames" ? [child.frame.id] : undefined
+        input === "names its frames" ?
+          [child.frame.id] :
+          input === "names the sibling at the last step"
+          ? [sibling.frame.id]
+          : undefined
       )
       const openDialog = (on: "the page" | "the iframe") =>
         Obligations.register(Kit.handlers<State.Event>()).apply("Page.javascriptDialogOpening", {
@@ -1029,6 +1037,31 @@ describe("CDP input into an iframe that goes away", () => {
       })
       return { state, page, sent, lookups, child, sibling, end, replace, dispatch, stillWaits, openDialog }
     })
+
+    it.effect("waits for a drag's first step over one iframe when the destination iframe goes away", () =>
+      Effect.gen(function*() {
+        const { sibling, end, stillWaits, sent } = yield* held("mouseMoved", "names the sibling at the last step")
+        // The first point (50, 50) hits child. Only the next point (150, 50) is in the named sibling.
+        yield* stillWaits(() => end(sibling, "detaches"))
+        assert.deepStrictEqual(sent, ["page mouseMoved"])
+      }).pipe(Effect.scoped))
+
+    it.effect("sends a release interrupted during its lookup on the session that still holds the press", () =>
+      Effect.gen(function*() {
+        const looking = yield* Deferred.make<void>()
+        const { dispatch, sent, stillWaits } = yield* held("mouseReleased", "names no frame", {}, "the page", () => {
+          if (Deferred.isDoneUnsafe(looking)) return
+          Deferred.doneUnsafe(looking, Effect.void)
+          return "stall"
+        })
+        const fiber = yield* Effect.forkChild(dispatch)
+        yield* Deferred.await(looking)
+        yield* Fiber.interrupt(fiber)
+        assert.deepStrictEqual(sent, [])
+        // Recovery sends the owed release again, still over the iframe
+        yield* stillWaits(() => {})
+        assert.deepStrictEqual(sent, ["page mouseReleased"])
+      }).pipe(Effect.scoped))
 
     for (const on of ["the page", "the iframe"] as const) {
       for (const when of ["is open", "opens during the lookup"] as const) {
