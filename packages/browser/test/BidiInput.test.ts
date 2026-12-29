@@ -5,8 +5,15 @@ import { assert, describe, it } from "@effect/vitest"
 import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
 import * as Adapter from "../src/internal/adapter.ts"
+import * as Kit from "../src/internal/adapterKit.ts"
+import * as Evaluation from "../src/internal/bidiAdapter/evaluation.ts"
 import { contentFrame, dispatchInput, setFilesError } from "../src/internal/bidiAdapter/input.ts"
+import * as Navigation from "../src/internal/bidiAdapter/navigation.ts"
+import * as BidiState from "../src/internal/bidiAdapter/state.ts"
 import type { NavigableEntry, State } from "../src/internal/bidiAdapter/state.ts"
+import * as Tree from "../src/internal/bidiAdapter/tree.ts"
+import * as Matrix from "../src/internal/matrix.ts"
+import type * as ProtocolClient from "../src/internal/protocolClient.ts"
 import * as Protocol from "../src/protocol/Protocol.ts"
 import type * as L1Target from "../src/Target.ts"
 
@@ -64,6 +71,123 @@ describe("BiDi input", () => {
           ]
         }]
       }])
+    }))
+})
+
+/**
+ * A page holding a frame of another site, in the adapter's own state. Each command is answered by `answer`, given the
+ * function that folds one of the browser's events into that state.
+ */
+const crossSiteFrame = Effect.fnUntraced(function*(
+  answer: (
+    command: { readonly method: string; readonly params: any },
+    event: (method: string, params: unknown) => Effect.Effect<void>
+  ) => Effect.Effect<unknown, Protocol.ProtocolError>
+) {
+  const control: ProtocolClient.FoldControl = {
+    sync: () => {},
+    settled: () => Effect.void,
+    session: () => undefined,
+    received: () => undefined,
+    end: () => {},
+    failPending: () => {},
+    run: (effect) => effect
+  }
+  const buffer = yield* Kit.makeFactBuffer(() => Effect.void)
+  buffer.connect(control)
+  const handlers = Kit.handlers<BidiState.Event>()
+  Navigation.register(handlers)
+  Evaluation.register(handlers)
+  let received = 0
+  const event = (method: string, params: unknown) =>
+    Effect.suspend(() => {
+      handlers.apply(method, params, { state, received: ++received })
+      return buffer.flush
+    })
+  const root = {
+    key: undefined,
+    send: (command: { readonly method: string; readonly params: any }) => answer(command, event),
+    drainObserved: Effect.void
+  } as unknown as ProtocolClient.Session
+  const state: BidiState.State = BidiState.make({
+    cleanupScope: yield* Effect.scope,
+    connect: { sink: () => Effect.void, ownership: "launched" },
+    ids: Kit.makeIds(),
+    buffer,
+    control,
+    root: () => root
+  })
+  const add = (context: string, parent: string | null, url: string) =>
+    Tree.addNavigable(state, {
+      context: context as never,
+      parent: parent as never,
+      userContext: "default",
+      originalOpener: null,
+      url
+    }, false)!
+  const page = add("page", null, "http://127.0.0.1/")
+  const frame = add("frame", "page", "http://localhost/")
+  yield* buffer.flush
+  yield* event("script.realmCreated", {
+    realm: "old",
+    origin: "http://localhost",
+    context: "frame",
+    type: "window",
+    userContext: "default"
+  })
+  return { state, page, frame }
+})
+
+describe("BiDi input into a frame of another site", () => {
+  // As recorded from Firefox 158.0 for a click whose `mousedown` navigates the frame to the page's site: the frame
+  // gets the press, its navigation starts, its realm is replaced, and then the whole command is refused. The frame
+  // itself stays, and its new document commits only after the refusal
+  it.effect("completes a click whose press navigated the frame before its release", () =>
+    Effect.gen(function*() {
+      const presses: Array<unknown> = []
+      const refused = new Protocol.ProtocolError({
+        reason: new Protocol.Rejected({
+          method: "input.performActions",
+          reason: "Unrecognized",
+          code: "unknown error",
+          description: "[Exception... \"(null)\"  nsresult: \"0x80004005 (NS_ERROR_FAILURE)\"  location: " +
+            "\"JS frame :: chrome://remote/content/external/EventUtils.js :: synthesizeMouseAtPoint :: line 788\"  " +
+            "data: no]"
+        })
+      })
+      const { frame, page, state } = yield* crossSiteFrame((command, event) =>
+        Effect.gen(function*() {
+          const down = command.method === "input.performActions" &&
+            command.params.actions[0].actions.some((action: { type: string }) => action.type === "pointerDown")
+          if (!down) return {}
+          presses.push(command.params)
+          yield* event("browsingContext.navigationStarted", {
+            context: "frame",
+            navigation: "next",
+            timestamp: 0,
+            url: "http://127.0.0.1/next"
+          })
+          yield* event("script.realmCreated", {
+            realm: "new",
+            origin: "http://127.0.0.1",
+            context: "frame",
+            type: "window",
+            userContext: "default"
+          })
+          yield* event("script.realmDestroyed", { realm: "old" })
+          return yield* Effect.fail(refused)
+        })
+      )
+      const matrix = Matrix.translation(10, 10)
+      const point = { x: 160, y: 85, button: "left" }
+      const events = [
+        { _tag: "Mouse", type: "move", ...point },
+        { _tag: "Mouse", type: "down", ...point },
+        { _tag: "Mouse", type: "up", ...point }
+      ] as unknown as ReadonlyArray<Adapter.InputEvent>
+      yield* dispatchInput(state, page.id, events, { frame: frame.id, matrix, path: [{ frame: frame.id, matrix }] })
+      // Sent once: the press landed, so it isn't sent again
+      assert.strictEqual(presses.length, 1)
     }))
 })
 
