@@ -2667,7 +2667,8 @@ MathML's `math`, the role lists Chromium reads as `graphics-object`, `doc-subtit
 label, what a `<symbol>` holds where it's written count though the list leaves them out, as in Chromium. The role is
 the first `role` token Chromium knows, even one a role query passes over ([Shared DOM roles](#shared-dom-roles)), so a
 `comment` or a `doc-chapter` contributes none of its content. The element decides some of this, not its role: a native
-text field with text in it gives that text (a password field gives none), an empty one whose role is neither a text
+text field with text in it gives that text (a password field gives none, nor does a disabled search or number field with a
+presentation role inside a hidden reference, unless the reference names it), an empty one whose role is neither a text
 box's nor another control's goes on to its title or placeholder, and a `<select>`, `<meter>`, or `<progress>` whose role
 isn't a control's gives none of what it holds, though a `<progress>` inside `display: none` does, and so does a disabled
 `<select>` with a presentation role unless a reference names it itself. A `suggestion`'s title counts only when it can

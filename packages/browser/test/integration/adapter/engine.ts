@@ -7355,6 +7355,13 @@ src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">`
                 "button",
                 "Order now"
               ],
+              // It reads the text of a text field there
+              [
+                `<button data-t aria-labelledby="text"></button>` +
+                `<div id="text" hidden>one <input disabled role="none" value="tea"> two</div>`,
+                "button",
+                "one tea two"
+              ],
               // A role query passes these roles over
               [`<a href="#x" data-t role="doc-noteref">1</a>`, "link", "1"],
               [`<svg data-t role="comment"><text>word</text></svg>`, "img", ""]

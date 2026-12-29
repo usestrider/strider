@@ -5397,7 +5397,12 @@ export function engine(
     // contributes its value, and so does a native text field with text in it, whatever its role, but for a password
     // field, which gives no text and so keeps its label. Only the element whose name is being computed is exempt, even
     // when its aria-labelledby names itself.
-    const filled = typed(element) && element.type !== "password" && element.value !== ""
+    // Chromium reads a disabled field with a presentation role as content, not as a control, and inside a hidden
+    // reference that reading doesn't reach the text of a search or number field, unless the reference names the field.
+    const presentational = !namedWhateverRole(element) && (role === "none" || role === "presentation")
+    const unread = presentational && context.hiddenReference && element !== context.referent &&
+      isHTML(element, "input") && (element.type === "search" || element.type === "number")
+    const filled = typed(element) && element.type !== "password" && element.value !== "" && !unread
     if (element !== nameRoot && (embeddedControlRole(role) || filled)) {
       const value = embeddedValue(element, role, context)
       if (value.trim() !== "") context.contribution.fieldContent = true
@@ -5410,7 +5415,6 @@ export function engine(
       return label
     }
     // 2D: the host language's label, `label` elements first
-    const presentational = !namedWhateverRole(element) && (role === "none" || role === "presentation")
     const labelled = presentational ? null : labelElementsName(element, context)
     if (labelled !== null) {
       nameSource(context, element, "native")
