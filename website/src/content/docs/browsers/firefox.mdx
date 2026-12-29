@@ -69,8 +69,8 @@ const AdasFirefox = Firefox.layer({
   other than `about:blank` or `about:newtab`, or at a later tab-list check or resync.
 - A `userDataDir` of your own is never deleted. Its `user.js` keeps its own preferences; Strider's go in a block after
   them, and its defaults, such as `accessibility.tagged_pdf_output.enabled`, in a block before them, so a line of yours
-  sets them otherwise. Firefox ignores a line it can't finish reading, such as one with no semicolon, so that line sets
-  nothing; Strider's preferences still apply.
+  sets them otherwise. Firefox ignores a line it can't finish reading, such as one with no semicolon, and the line after
+  it too, since it skips to the next semicolon; Strider's preferences still apply.
 - Closing the browser takes back every preference the launch wrote to a `userDataDir`, the startup page's, the headless
   pointer's, and your `prefs` included: both blocks leave `user.js`, and each preference Firefox saved into `prefs.js`
   gets the value it had before, or is unset. A preference changed to another value while Firefox ran stays, as do

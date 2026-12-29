@@ -2896,6 +2896,11 @@ user_pref("browser.startup.homepage", "https://example.com/");
               "browser.warnOnQuit"
             ]
           )
+          // What Firefox doesn't read is kept, and a second launch gives the same text
+          const rest = `${mine.slice(0, -1)}\n\0user_pref("a.after", 1);\n`
+          const once = FirefoxLauncher.profileUserJs(rest, prefs)
+          assert.strictEqual(FirefoxLauncher.profileUserJs(once, prefs), once)
+          assert.strictEqual(FirefoxLauncher.ownUserJs(once), rest)
         }))
 
       it.effect("takes a user.js line that Firefox drops as not set", () =>
