@@ -1885,6 +1885,108 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           }))
         }), timeout)
 
+      it.effect("gives focus to a frame that navigates out of its page's renderer", () =>
+        Effect.gen(function*() {
+          if (!(yield* supports("emulation.focus"))) return
+          const { origin, crossSite } = yield* site
+          // A third site on loopback: Chromium resolves `*.localhost` itself, and macOS answers on no other address
+          const third = origin.replace("127.0.0.1", "other.localhost")
+          const home = fixtureUrl(origin, `<button onclick="this.textContent='clicked'">go</button>`)
+          const away = fixtureUrl(
+            third,
+            `<a href="${home.replaceAll("&", "&amp;")}">back</a><input><script>
+              onmessage=e=>e.source.postMessage(document.hasFocus(),"*")</script>`
+          )
+          const start = fixtureUrl(origin, `<a href="${away.replaceAll("&", "&amp;")}">away</a>`)
+          const middle = `<iframe src="${start.replaceAll("&", "&amp;")}"></iframe>`
+          const html = `<iframe src="${fixtureUrl(crossSite, middle).replaceAll("&", "&amp;")}"></iframe><p>open</p>`
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* newPage
+            yield* page.goto(fixtureUrl(origin, html), { waitUntil: "load" })
+            const outer = page.frame(page.locator("iframe"))
+            const inner = outer.frame(outer.locator("iframe"))
+            yield* inner.locator("a").click()
+            yield* inner.locator("input").click()
+            // A page opened later takes the browser's own focus, so only focus emulation keeps the first one's.
+            yield* newPage
+            const focused = page.evaluateInMainWorld(() =>
+              new Promise<boolean>((resolve) => {
+                addEventListener("message", (event) => resolve(event.data), { once: true })
+                document.querySelector("iframe")!.contentWindow![0]!.postMessage("focus?", "*")
+              })
+            )
+            assert.isTrue(yield* focused)
+          }))
+        }), timeout)
+
+      it.effect(
+        "keeps a page alive as a frame that navigated into its renderer is removed",
+        () =>
+          Effect.gen(function*() {
+            if (!(yield* supports("emulation.focus"))) return
+            const { origin, crossSite } = yield* site
+            // A third site on loopback: Chromium resolves `*.localhost` itself, and macOS answers on no other address
+            const third = origin.replace("127.0.0.1", "other.localhost")
+            const home = fixtureUrl(origin, `<button onclick="this.textContent='clicked'">go</button>`)
+            const away = fixtureUrl(third, `<a href="${home.replaceAll("&", "&amp;")}">in</a>`)
+            const middle = `<iframe src="${away.replaceAll("&", "&amp;")}"></iframe>`
+            const html = `<iframe src="${fixtureUrl(crossSite, middle).replaceAll("&", "&amp;")}"></iframe><p>open</p>`
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(fixtureUrl(origin, html), { waitUntil: "load" })
+              const outer = page.frame(page.locator("iframe"))
+              const inner = outer.frame(outer.locator("iframe"))
+              yield* inner.locator("a").click()
+              yield* inner.locator("button").click()
+              yield* inner.locator("button").pipe(Expect.toHaveText("clicked"))
+              // A page opened later takes the browser's own focus, which would otherwise hide the crash.
+              yield* newPage
+              yield* page.evaluateInMainWorld(() => document.querySelector("iframe")!.remove())
+              assert.strictEqual(yield* page.locator("p").readText, "open")
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "keeps a frame's focus when another frame of its origin navigates to another",
+        () =>
+          Effect.gen(function*() {
+            if (!(yield* supports("emulation.focus"))) return
+            const { origin, crossSite } = yield* site
+            const third = origin.replace("127.0.0.1", "other.localhost")
+            const child = fixtureUrl(
+              crossSite,
+              `<input><script>onmessage=e=>e.source.postMessage(document.hasFocus(),"*")</script>`
+            )
+            const html = `<iframe id="first" src="${child}"></iframe><iframe id="second" src="${child}"></iframe>`
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(fixtureUrl(origin, html), { waitUntil: "load" })
+              yield* page.frame(page.locator("#second")).locator("input").click()
+              yield* newPage
+              const focused = page.evaluateInMainWorld(() =>
+                new Promise<boolean>((resolve) => {
+                  addEventListener("message", (event) => resolve(event.data), { once: true })
+                  document.querySelector<HTMLIFrameElement>("#second")!.contentWindow!.postMessage("focus?", "*")
+                })
+              )
+              assert.isTrue(yield* focused)
+              yield* page.evaluateInMainWorld(
+                (url) =>
+                  new Promise<void>((resolve) => {
+                    const first = document.querySelector<HTMLIFrameElement>("#first")!
+                    first.onload = () => resolve()
+                    first.src = url
+                  }),
+                fixtureUrl(third, "<p>away</p>")
+              )
+              assert.isTrue(yield* focused)
+            }))
+          }),
+        timeout
+      )
+
       it.effect(
         "waits for an offscreen explicit drop point during a synthetic or trial drag",
         () =>
