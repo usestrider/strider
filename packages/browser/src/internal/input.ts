@@ -402,8 +402,9 @@ const recordUnsettled = (
 
 /**
  * After a gesture's dispatch failed: records the release of what it may have left pressed, the buttons and keys
- * its sent events press that weren't already held, a button with the iframe it was pressed in, so the next gesture sends it first. `buttons` and `keys` stay as
- * observed: this is protocol uncertainty, not input seen held. Keeps an earlier failure's release, which comes first.
+ * its sent events press that weren't already held, a button with the iframe it was pressed in, so the next gesture
+ * sends it first. `buttons` and `keys` stay as observed: this is protocol uncertainty, not input seen held. Keeps an
+ * earlier failure's release, which comes first.
  */
 export const uncertain = (state: State, description: string, events: ReadonlyArray<Adapter.InputEvent>): void => {
   const handover = handovers.get(events)

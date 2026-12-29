@@ -1378,7 +1378,13 @@ describe("CDP input into an iframe that goes away", () => {
       yield* recover
       const before = sent.length
       yield* send(single)
-      assert.deepStrictEqual(sent.slice(before), ["page mouseMoved", "page mousePressed", "page mouseReleased"])
+      // The iframe, which the pointer was over, hears it leave
+      assert.deepStrictEqual(sent.slice(before), [
+        "child mouseMoved",
+        "page mouseMoved",
+        "page mousePressed",
+        "page mouseReleased"
+      ])
     }).pipe(Effect.scoped))
 
   // The fake's hit test puts the point on the page, as though the iframe had been hidden or moved since

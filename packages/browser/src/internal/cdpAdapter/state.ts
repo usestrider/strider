@@ -1178,9 +1178,9 @@ export interface State extends Kit.Ending {
    */
   readonly touchCapture: Map<L1Target.NavigableId, PointerTarget>
   /**
-   * The session each page's held press went to, with the origin of its viewport in the page's, until every button
-   * is released, that session ends or its renderer crashes, or that frame detaches: the frame the press reached keeps
-   * the mouse, as a real mouse's frame does.
+   * The session each page's held press went to, with the origin of its viewport in the page's, until the release
+   * of every button is answered, that session ends or its renderer crashes, or that frame detaches or loads another
+   * document: the frame the press reached keeps the mouse, as a real mouse's frame does.
    */
   readonly pressedOn: Map<
     L1Target.NavigableId,
@@ -1867,7 +1867,12 @@ export const loseButton = (state: State, target: TargetEntry) => {
   if (target.holder === undefined) return
   target.holder.gone = true
   target.holder = undefined
-  if (target.page !== undefined && state.pressedOn.get(target.page.id)?.target === target) {
-    state.heldButtons.delete(target.page.id)
-  }
+  const pageId = target.page?.id
+  if (pageId === undefined || state.pressedOn.get(pageId)?.target !== target) return
+  state.heldButtons.delete(pageId)
+  // Nor does later input go where that press went
+  state.pressedOn.delete(pageId)
+  state.pressedAt.delete(pageId)
+  const pressed = state.pressedIn.get(pageId)
+  if (pressed !== undefined) state.pressedIn.set(pageId, pressed.filter((each) => each.owner !== target))
 }

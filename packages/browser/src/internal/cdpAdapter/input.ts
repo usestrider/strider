@@ -1125,7 +1125,6 @@ export const dispatchInput = Effect.fnUntraced(
               yield* protocol(page.target.session)(Input.setInterceptDrags({ enabled: true }).pipe(onPageSession))
             }
             if (!held) {
-              if (event.type === "up" && event.buttons === 0) releasePress(state, page)
               // The moves before a press, and the press, go to the frame the input names
               const to = event.type === "down" || event.buttons === 0 && event.type === "move"
                 ? source ?? captured
@@ -1140,6 +1139,9 @@ export const dispatchInput = Effect.fnUntraced(
                 last,
                 event.type === "down" ? pressWritten : undefined
               ).pipe(pointerCommand(to.target))
+              // Only once answered, or written to a page it closed: until then the release may be owed, to the session
+              // that has the button
+              if (event.type === "up" && event.buttons === 0) releasePress(state, page)
               pressed ||= event.type === "down"
               break
             }
