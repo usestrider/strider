@@ -2457,6 +2457,8 @@ export interface Locator extends ReadonlyLocator {
    *
    * - The drag is a press at the element's action point, `steps` moves with the button held, and a release at the
    *   target's, which drives pages that drag with pointer events.
+   * - A target that matches several elements, or whose selector is invalid, fails the drag at once, naming the
+   *   target. A target that matches nothing yet is waited for.
    * - An HTML drag (`draggable="true"` on the element or an ancestor) needs `input.dragAndDrop`, which Chromium
    *   has; elsewhere it fails with `Unsupported` before anything is sent.
    * - On Chromium, a native HTML drag fires `dragenter` at the target on the first move that reaches it,

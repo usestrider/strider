@@ -1881,6 +1881,58 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         timeout
       )
 
+      it.effect(
+        "fails a drag at once when its target is ambiguous or invalid, and waits for a missing one",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const page = yield* newPage
+            yield* page.setContent(`<button id="source" onclick="window.clicks++">Drag</button>
+              <button id="other" onclick="window.clicks++">Other</button>
+              <div class="drop">A</div><div class="drop">B</div>
+              <iframe srcdoc="<p id='inside'>one</p>"></iframe><iframe srcdoc="<p id='inside'>two</p>"></iframe>
+              <script>window.clicks = 0</script>`)
+            const source = page.locator("#source")
+            const clicks = page.evaluateInMainWorld(() => (globalThis as unknown as { clicks: number }).clicks)
+            let clicked = 0
+            for (
+              const [target, reason] of [
+                [page.locator(".drop"), "StrictViolation"],
+                [page.locator("div[["), "InvalidInput"],
+                [page.frame(page.locator("iframe")).locator("#inside"), "StrictViolation"],
+                [page.frame(page.locator("#other")).locator("#inside"), "WrongElement"]
+              ] as const
+            ) {
+              const expected = yield* target.click().pipe(Deadline.within("5 seconds"), Effect.flip)
+              const error = yield* source.dragTo(target).pipe(Deadline.within("5 seconds"), Effect.flip)
+              assert(Locator.isLocatorError(error), String(error))
+              assert(Locator.isLocatorError(expected), String(expected))
+              assert.strictEqual(error.reason._tag, reason, error.message)
+              assert.strictEqual(error.operation, "Locator.dragTo")
+              assert.strictEqual(error.locator, expected.locator)
+              assert.strictEqual(error.diagnostics.dispatch._tag, "NotSent")
+              // This click arms no guard of its own, which would replace one the failed drag left armed, so that one
+              // would stop it
+              yield* page.locator("#other").click({ checks: { receivesPointer: false } })
+              yield* source.click()
+              clicked += 2
+              assert.strictEqual(yield* clicks, clicked)
+            }
+
+            const dragging = yield* source.dragTo(page.locator("#late")).pipe(Effect.forkChild)
+            yield* Effect.sleep("500 millis")
+            yield* page.evaluateInMainWorld(() => {
+              const late = document.createElement("div")
+              late.id = "late"
+              late.textContent = "Late"
+              late.onmouseup = () => late.textContent = "dropped"
+              document.body.prepend(late)
+            })
+            yield* Fiber.join(dragging)
+            assert.strictEqual(yield* page.locator("#late").readText, "dropped")
+          })),
+        timeout
+      )
+
       for (const mode of ["wholly covered", "explicit covered", "disabled pointer checks", "drag target"] as const) {
         it.effect(`preserves ${mode} through parent coverage`, () =>
           Effect.gen(function*() {
