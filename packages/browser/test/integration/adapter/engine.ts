@@ -5400,6 +5400,15 @@ i::before {
 .boxless-counter::before { content: counter(n) ". " }
 .boxless-string::before { content: "pre " }
 .boxless-alt::before { content: "x" / "alt " }
+.contents::before, .ruby::before, .ruby-text::before, .list-item::before { content: "word"; list-style: none }
+.contents::before { display: contents }
+.ruby::before { display: ruby }
+.ruby-text::before { display: ruby-text }
+.list-item::before { display: inline list-item }
+.after-contents::after, .after-list-item::after { content: "word"; list-style: none }
+.after-contents::after { display: contents }
+.after-list-item::after { display: inline list-item }
+.reading::before { content: attr(data-r); display: ruby-text }
 </style>
 <button data-t id="alt">label</button>
 <button data-t id="image">label</button>
@@ -5445,7 +5454,14 @@ i::before {
 <button data-t id="counter-letter" style="counter-reset:n 2;text-transform:lowercase">three</button>
 <button data-t id="counter-after-letter" style="counter-reset:n 2;text-transform:lowercase">three</button>
 <button data-t><span lang="de"><template shadowrootmode="open"><slot lang="fr"></slot></template><span><template shadowrootmode="open"><slot lang="en"></slot></template><q>hi</q></span></span></button>
-<button data-t><span><template shadowrootmode="open"><i lang="fr"><slot></slot></i></template><q>hi</q></span></button>`
+<button data-t><span><template shadowrootmode="open"><i lang="fr"><slot></slot></i></template><q>hi</q></span></button>
+<button data-t>one<span class="contents">two</span>three</button>
+<button data-t>one<span class="ruby">two</span>three</button>
+<button data-t>one<span class="ruby-text">two</span>three</button>
+<button data-t>one<span class="list-item">two</span>three</button>
+<button data-t style="text-transform:capitalize">one<span class="after-contents">two</span>three</button>
+<button data-t style="text-transform:capitalize">one<span class="after-list-item">two</span>three</button>
+<h2 data-t><ruby class="reading" data-r="kana">kanji</ruby> <ruby class="reading" data-r="ji">moji</ruby></h2>`
             )
             assert.deepStrictEqual(namesOf(yield* send(marked)), [
               "alt label",
@@ -5494,7 +5510,14 @@ i::before {
               "Wordthree",
               "A)three",
               "„hi“",
-              "“hi”"
+              "“hi”",
+              "onewordtwothree",
+              "onewordtwothree",
+              "onewordtwothree",
+              "onewordtwothree",
+              "Onetwowordthree",
+              "Onetwowordthree",
+              "kanakanji jimoji"
             ])
           }), timeout)
 
