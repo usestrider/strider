@@ -2390,6 +2390,8 @@ describe("a call inside an action's attempt that is unanswered at the deadline",
   const failed = Effect.fnUntraced(function*<E>(
     options: {
       readonly answer: (call: Call) => Adapter.RemoteResult | Adapter.AdapterError | "hold" | undefined
+      /** The page's context leaves its dialogs for the caller to decide, so one nothing decides blocks it. */
+      readonly leaveDialogs?: boolean
       /** Runs once a call is held, before the clock moves past the deadline. */
       readonly onHeld?: (
         emit: (fact: Adapter.Fact) => Effect.Effect<void>,
@@ -2468,7 +2470,9 @@ describe("a call inside an action's attempt that is unanswered at the deadline",
       })))
     )
     return yield* Effect.scoped(Effect.gen(function*() {
-      const page = yield* Browser.newPage()
+      const page = options.leaveDialogs === true
+        ? yield* (yield* Browser.newContext({ dialogs: "leaveOpen" })).newPage
+        : yield* Browser.newPage()
       const child = Target.NavigableId.make("child")
       yield* emit({ _tag: "FrameAdded", frame: child, parent: page.id, page: page.id })
       yield* emit({
@@ -2617,6 +2621,7 @@ describe("a call inside an action's attempt that is unanswered at the deadline",
   it.effect("a drag whose target check a dialog blocks fails with PromptBlocking", () =>
     expectTargetError("PromptBlocking", "NotSent", {
       answer: (call) => onTarget(call) ? "hold" : undefined,
+      leaveDialogs: true,
       onHeld: (emit, page) =>
         emit({
           _tag: "ObligationOpened",
