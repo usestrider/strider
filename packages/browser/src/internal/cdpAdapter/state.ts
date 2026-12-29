@@ -153,6 +153,10 @@ export interface TargetEntry {
   configured?: boolean | undefined
   /** Whether `folderWatchScript` has been installed on this target's session. */
   folderWatchInstalled?: boolean | undefined
+  /** For an out-of-process frame: the origin of the document its session last committed. */
+  origin?: string | undefined
+  /** Override kinds this target's session has switched on that Chromium keeps per renderer (`declare.ts`). */
+  switchedOn?: Set<Adapter.Override["_tag"]> | undefined
   /** Override kinds added, updated, or released while this target's renderer was gone. */
   missedOverrides?: Set<Adapter.Override["_tag"]> | undefined
   /** Whether init scripts were added or released while this target's renderer was gone. */
@@ -1189,6 +1193,11 @@ export interface State extends Kit.Ending {
    * a held move starts an HTML drag.
    */
   readonly pressedAt: Map<L1Target.NavigableId, PressedAt>
+  /**
+   * Where each page's last held move went, at its point in the page's coordinates: the target of the frame below the
+   * command's session that it landed in. Kept until the press is released, for a release at that point.
+   */
+  readonly heldOver: Map<L1Target.NavigableId, { readonly x: number; readonly y: number; readonly target: TargetEntry }>
   /** Monotonic id assigned to each primary-button press so utility-world hit records cannot go stale across presses. */
   pressSequence: number
   /**
@@ -1313,6 +1322,7 @@ export const make = (options: {
     interceptingDrags: new Set(),
     heldButtons: new Map(),
     touchCapture: new Map(),
+    heldOver: new Map(),
     pressedIn: new Map(),
     pressedOn: new Map(),
     pressedAt: new Map(),

@@ -994,7 +994,7 @@ await runtime.dispose()
   for (const assertion of [false, true]) {
     it.effect(
       assertion
-        ? "leaves handlerTrigger unset when an expectation times out waiting for the handler permit"
+        ? "keeps finish observations and leaves handlerTrigger unset when an expectation times out waiting for the handler permit"
         : "reports a queued handler when the cooperative deadline interrupts permit acquisition",
       () => {
         const f = fixture(true, false, true)
@@ -1029,6 +1029,8 @@ await runtime.dispose()
             if (assertion) {
               assert(Expect.isExpectationFailed(error), String(error))
               assert.isUndefined(error.handlerTrigger)
+              assert.deepStrictEqual(error.history.map(({ value }) => value), ["waiting"])
+              assert.isFalse(f.requests.some(({ request }) => request === "resume"))
             } else {
               assert(Deadline.isTimeout(error), String(error))
               assert.deepStrictEqual(error.hint, Option.some("Waiting for another locator handler"))

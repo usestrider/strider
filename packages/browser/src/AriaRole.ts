@@ -58,6 +58,7 @@ export type AriaRole =
   | "listitem"
   | "log"
   | "main"
+  | "mark"
   | "marquee"
   | "math"
   | "menu"
@@ -150,6 +151,7 @@ export const all: ReadonlySet<AriaRole> = new Set<AriaRole>([
   "listitem",
   "log",
   "main",
+  "mark",
   "marquee",
   "math",
   "menu",

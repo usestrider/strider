@@ -882,6 +882,256 @@ describe("CDP input into an iframe that goes away", () => {
     assert.isFalse(state.pressedAt.has(page.id))
   }
 
+  // The page's button is held, and the point lands in an out-of-process iframe: the held move and the release are
+  // written on the page's session, which hears nothing of the iframe going and is never answered for them
+  describe("a held move or release on a session above the frame under its point", () => {
+    type Stalls = "mouseMoved" | "mouseReleased"
+    type End = "detaches" | "crashes"
+
+    const held = Effect.fnUntraced(function*(
+      stalls: Stalls,
+      input: "names its frames" | "names no frame" | "names the sibling at the last step",
+      // What happens to which frames as a command of this type is written
+      at: Readonly<Record<string, () => void>> = {},
+      source: "the page" | "a sibling iframe's session" = "the page",
+      // Run as the hit test is asked
+      lookup: () => void | "stall" = () => {}
+    ) {
+      const sent: Array<string> = []
+      const lookups: Array<string> = []
+      const written = Deferred.makeUnsafe<void>()
+      // The frame whose element the hit test finds
+      let under = "child"
+      let state: State.State
+      const wire = (on: string) =>
+        ({
+          ...session,
+          key: on,
+          sendOrdered(
+            this: ProtocolClient.Session,
+            commands: ReadonlyArray<Protocol.Command<string, unknown, void>>,
+            onWritten?: (() => void) | undefined
+          ) {
+            return Effect.suspend(() => {
+              const replies = commands.map((command) => this.send(command))
+              onWritten?.()
+              // What the hooks did is published, as the model publishes what the browser says
+              return state.buffer.flush.pipe(Effect.andThen(Effect.all(replies, { discard: true })))
+            })
+          },
+          send: (command: Protocol.Command<string, unknown, unknown>) => {
+            const type = (command.params as { readonly type?: string } | undefined)?.type ?? command.method
+            if (command.method === "DOM.getNodeForLocation") {
+              lookups.push(command.method)
+              if (lookup() === "stall") return Effect.never
+              return Effect.succeed({ backendNodeId: 99 })
+            }
+            if (command.method === "DOM.describeNode") return Effect.succeed({ node: { frameId: under } })
+            if (command.method === "DOM.getBoxModel") {
+              const box = [0, 0, 100, 0, 100, 100, 0, 100]
+              return Effect.succeed({ model: { content: box, border: box, width: 100, height: 100 } })
+            }
+            if (command.method !== "Input.dispatchMouseEvent") {
+              at[type]?.()
+              return type === "Input.setInterceptDrags"
+                ? state.buffer.flush.pipe(Effect.as({}))
+                : Effect.succeed({})
+            }
+            sent.push(`${on} ${type}`)
+            // Written as it is sent: what follows is the wait for its answer
+            at[type]?.()
+            if (type !== stalls) return Effect.succeed({})
+            Deferred.doneUnsafe(written, Effect.void)
+            return Effect.never
+          }
+        }) as unknown as ProtocolClient.Session
+      const harness = yield* withPage(wire("page"))
+      state = harness.state
+      const { page, target: parent } = harness
+      Object.assign(parent, { page })
+      state.targets.set(parent.session, parent)
+      const attach = (id: string) => {
+        const frame = Tree.addFrame(state, id, state.frames.get("T1")!, parent)
+        const target: State.TargetEntry = {
+          ...parent,
+          kind: "iframe",
+          targetId: id,
+          session: wire(id),
+          frame,
+          page
+        }
+        target.event = State.dispatchContext(state, target)
+        frame.owner = target
+        state.targets.set(target.session, target)
+        state.targetsById.set(id, target)
+        return { frame, target }
+      }
+      const child = attach("child")
+      const sibling = attach("sibling")
+      yield* state.buffer.flush
+      const end = (which: { readonly frame: State.FrameEntry; readonly target: State.TargetEntry }, how: End) => {
+        if (how === "crashes") {
+          const handlers = Targets.register(Kit.handlers<State.Event>())
+          return handlers.apply("Inspector.targetCrashed", {}, { state, target: which.target, received: 1 })
+        }
+        Tree.removeFrame(state, which.frame, new Target.FrameDetached({}), "test")
+        which.target.ended = true
+        state.targets.delete(which.target.session)
+      }
+      // Another iframe takes the old one's place, under the point
+      const replace = () => {
+        end(child, "detaches")
+        under = "next"
+        return attach("next")
+      }
+      state.heldButtons.set(page.id, 1)
+      const holder = source === "the page" ? parent : sibling.target
+      state.pressedOn.set(page.id, { target: holder, x: 0, y: 0 })
+      const event = (type: "move" | "up", x = 50): Adapter.InputEvent => ({
+        _tag: "Mouse",
+        type,
+        x,
+        y: 50,
+        button: type === "move" ? "none" : "left",
+        buttons: type === "move" ? 1 : 0,
+        clickCount: type === "move" ? 0 : 1,
+        modifiers
+      })
+      const dispatch = CdpInput.dispatchInput(
+        state,
+        page.id,
+        input === "names the sibling at the last step"
+          ? [event("move"), event("move", 150), event("up", 150)]
+          : [event("move"), event("up")],
+        undefined,
+        input === "names its frames" ?
+          [child.frame.id] :
+          input === "names the sibling at the last step"
+          ? [sibling.frame.id]
+          : undefined
+      )
+      // Whether the call still waits for the stalled command's answer, once `then` has happened
+      const stillWaits = Effect.fnUntraced(function*(then: () => void) {
+        const fiber = yield* Effect.forkChild(dispatch)
+        yield* Deferred.await(written)
+        then()
+        yield* state.buffer.flush
+        for (let i = 0; i < 20; i++) yield* Effect.yieldNow
+        const waits = fiber.pollUnsafe() === undefined
+        yield* Fiber.interrupt(fiber)
+        return waits
+      })
+      const call = (type: "move" | "up") => CdpInput.dispatchInput(state, page.id, [event(type)])
+      return { state, page, sent, lookups, child, sibling, end, replace, dispatch, stillWaits, call }
+    })
+
+    it.effect("waits for a drag's first step over one iframe when the destination iframe goes away", () =>
+      Effect.gen(function*() {
+        const { sibling, end, stillWaits, sent } = yield* held("mouseMoved", "names the sibling at the last step")
+        // The first point (50, 50) hits child. Only the next point (150, 50) is in the named sibling.
+        yield* stillWaits(() => end(sibling, "detaches"))
+        assert.deepStrictEqual(sent, ["page mouseMoved"])
+      }).pipe(Effect.scoped))
+
+    it.effect("sends a release over an iframe with no lookup, while the page answers none", () =>
+      Effect.gen(function*() {
+        let answers = true
+        const harness: Effect.Success<ReturnType<typeof held>> = yield* held(
+          "mouseReleased",
+          "names no frame",
+          {
+            mouseMoved: () => {
+              answers = false
+            }
+          },
+          "the page",
+          () => answers ? undefined : "stall"
+        )
+        assert.isTrue(yield* harness.stillWaits(() => {}))
+        assert.deepStrictEqual(harness.sent, ["page mouseMoved", "page mouseReleased"])
+        assert.lengthOf(harness.lookups, 1)
+      }).pipe(Effect.scoped))
+
+    it.effect("goes on past a release whose held move an earlier call sent", () =>
+      Effect.gen(function*() {
+        const harness: Effect.Success<ReturnType<typeof held>> = yield* held("mouseReleased", "names no frame", {
+          mouseReleased: () => harness.end(harness.child, "detaches")
+        })
+        yield* harness.call("move")
+        yield* harness.call("up")
+        assert.deepStrictEqual(harness.sent, ["page mouseMoved", "page mouseReleased"])
+        assert.isFalse(harness.state.heldOver.has(harness.page.id))
+      }).pipe(Effect.scoped))
+
+    it.effect("waits for a release's answer where the iframe was replaced since the held move", () =>
+      Effect.gen(function*() {
+        let next: ReturnType<Effect.Success<ReturnType<typeof held>>["replace"]> | undefined
+        const harness: Effect.Success<ReturnType<typeof held>> = yield* held("mouseReleased", "names no frame", {
+          mouseMoved: () => {
+            next = harness.replace()
+          }
+        })
+        assert.isTrue(yield* harness.stillWaits(() => harness.end(next!, "detaches")))
+      }).pipe(Effect.scoped))
+
+    for (const input of ["names its frames", "names no frame"] as const) {
+      for (const stalls of ["mouseMoved", "mouseReleased"] as const) {
+        const what = stalls === "mouseMoved" ? "a held move" : "a release"
+        for (const how of ["detaches", "crashes"] as const) {
+          it.effect(`goes on past ${what} where the iframe ${how} under input that ${input}`, () =>
+            Effect.gen(function*() {
+              const harness: Effect.Success<ReturnType<typeof held>> = yield* held(stalls, input, {
+                [stalls]: () => harness.end(harness.child, how)
+              })
+              const { state, page, sent, lookups, dispatch } = harness
+              assert.isUndefined(yield* dispatch)
+              assert.deepStrictEqual(sent, ["page mouseMoved", "page mouseReleased"])
+              assert.strictEqual(state.heldButtons.get(page.id), 0)
+              // Input that names its frames asks nothing more of the page while they are there
+              if (input === "names its frames") assert.deepStrictEqual(lookups, [])
+            }).pipe(Effect.scoped))
+        }
+
+        it.effect(`waits for ${what}'s answer as an unrelated iframe ends, under input that ${input}`, () =>
+          Effect.gen(function*() {
+            const { sibling, end, stillWaits } = yield* held(stalls, input)
+            assert.isTrue(yield* stillWaits(() => end(sibling, "detaches")))
+          }).pipe(Effect.scoped))
+
+        it.effect(
+          `waits for ${what}'s answer as a frame not below its session ends, under input that ${input}`,
+          () =>
+            Effect.gen(function*() {
+              const { child, end, stillWaits } = yield* held(stalls, input, {}, "a sibling iframe's session")
+              assert.isTrue(yield* stillWaits(() => end(child, "detaches")))
+            }).pipe(Effect.scoped)
+        )
+      }
+
+      it.effect(`waits for the answer where the iframe went before the write, under input that ${input}`, () =>
+        Effect.gen(function*() {
+          // The iframe goes while drag interception is enabled, ahead of the held move
+          const harness: Effect.Success<ReturnType<typeof held>> = yield* held("mouseMoved", input, {
+            "Input.setInterceptDrags": () => harness.end(harness.child, "detaches")
+          })
+          assert.isTrue(yield* harness.stillWaits(() => {}))
+        }).pipe(Effect.scoped))
+
+      it.effect(`stops waiting as the iframe that replaced one goes too, under input that ${input}`, () =>
+        Effect.gen(function*() {
+          let next: ReturnType<Effect.Success<ReturnType<typeof held>>["replace"]> | undefined
+          const harness: Effect.Success<ReturnType<typeof held>> = yield* held("mouseMoved", input, {
+            "Input.setInterceptDrags": () => {
+              next = harness.replace()
+            },
+            mouseMoved: () => harness.end(next!, "detaches")
+          })
+          assert.isUndefined(yield* harness.dispatch)
+          assert.deepStrictEqual(harness.sent, ["page mouseMoved", "page mouseReleased"])
+        }).pipe(Effect.scoped))
+    }
+  })
+
   it.effect("ends a guarded gesture whose press the session ended under, and leaves the answer to the guard", () =>
     Effect.gen(function*() {
       const { state, page, sent, dispatch } = yield* setup("mousePressed", "removed")
