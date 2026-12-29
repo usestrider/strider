@@ -751,6 +751,13 @@ describe("CDP input into an iframe that goes away", () => {
       key: "main",
       send: (command: Protocol.Command<string, unknown, unknown>) =>
         Effect.suspend(() => {
+          // A subsequent frameless press hits the next iframe
+          if (command.method === "DOM.getNodeForLocation") return Effect.succeed({ backendNodeId: 77 })
+          if (command.method === "DOM.describeNode") return Effect.succeed({ node: { frameId: "next" } })
+          if (command.method === "DOM.getBoxModel") {
+            const box = [0, 0, 100, 0, 100, 100, 0, 100]
+            return Effect.succeed({ model: { content: box, border: box, width: 100, height: 100 } })
+          }
           // What is asked of the page once a frame has ended is no input of the gesture's
           if (command.method === "Runtime.evaluate") {
             if (reply === "never") return stall
@@ -813,7 +820,10 @@ describe("CDP input into an iframe that goes away", () => {
     yield* flush
     if (goes === "removed") {
       ends = () => Tree.removeFrame(state, frame, new Target.FrameDetached({}), "test")
-    } else if (goes === "crashed" || goes === "crashes") {
+    } else if (goes === "crashes") {
+      const handlers = Targets.register(Kit.handlers<State.Event>())
+      ends = () => handlers.apply("Inspector.targetCrashed", {}, { state, target: child, received: 1 })
+    } else if (goes === "crashed") {
       const gone = Deferred.makeUnsafe<void>()
       Deferred.doneUnsafe(gone, Effect.void)
       ends = () => void Object.assign(child, { gone })
@@ -1016,6 +1026,57 @@ describe("CDP input into an iframe that goes away", () => {
         yield* Effect.flip(dispatch(events, true))
         assert.deepStrictEqual(owedAfter(input, events), [releaseShift, pressControl])
       }).pipe(Effect.scoped))
+  }
+
+  for (const prior of ["fresh page", "crash", "interrupted detach"] as const) {
+    it.effect(`rejects an unwritten mouse hold without an earlier held button (${prior})`, () =>
+      withProtocolScheduler((drain) =>
+        Effect.gen(function*() {
+          const { child, dispatch, page, state } = yield* setup(
+            "mousePressed",
+            prior === "crash" ? "crashes" : "removed"
+          )
+          const input = Input.make()
+          const events = click.slice()
+          if (prior === "crash") {
+            yield* Effect.flip(dispatch(events, true))
+          } else if (prior === "interrupted detach") {
+            const release = state.buffer.hold()
+            const running = yield* Effect.forkChild(dispatch(events, true))
+            yield* drain
+            assert.isUndefined(running.pollUnsafe())
+            Targets.ended(state, child.session, new Protocol.SessionEnded({ why: "detached" }))
+            yield* Fiber.interrupt(running)
+            release(() => {})
+            yield* state.buffer.flush
+          }
+          if (prior !== "fresh page") assert.deepStrictEqual(owedAfter(input, events), [])
+
+          // The iframe now under the pointer detaches after hit testing but before the hold is written.
+          const frame = Tree.addFrame(state, "next", state.frames.get("T1")!, page.target)
+          let attempted = false
+          const next = {
+            ...session,
+            key: "next",
+            ended: state.buffer.flush,
+            sendOrdered: () =>
+              Effect.suspend(() => {
+                attempted = true
+                Tree.removeFrame(state, frame, new Target.FrameDetached({}), "test")
+                return Effect.fail(
+                  new Protocol.ProtocolError({ reason: new Protocol.SessionEnded({ why: "detached" }) })
+                )
+              })
+          } as unknown as ProtocolClient.Session
+          frame.owner = { ...page.target, kind: "iframe", targetId: "next", session: next, frame, page }
+          state.targets.set(next, frame.owner)
+          state.targetsById.set("next", frame.owner)
+          yield* state.buffer.flush
+          const hold = yield* Effect.exit(CdpInput.dispatchInput(state, page.id, [Input.buttonDown(input, "left")]))
+          assert.isTrue(attempted)
+          assert.isTrue(Exit.isFailure(hold))
+        })
+      ).pipe(Effect.scoped))
   }
 
   it.effect("still owes the button where a live frame's session ends for want of its model", () =>
