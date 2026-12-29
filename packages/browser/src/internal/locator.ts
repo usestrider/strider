@@ -1724,11 +1724,13 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           Effect.flatMap((found) =>
             found._tag === "Found" || found._tag === "Navigating"
               ? Effect.succeed(found)
+              : found.response._tag !== "NoMatch"
+              ? locator.unmatched(operation, found.response, id)
               : Effect.fail(this.error(
                 operation,
                 Redaction.presetReason((preset) =>
                   new Locator.NoMatch({
-                    hint: `${locator.diagnosticDescription[preset]} matched no one element as the drag began`
+                    hint: `${locator.diagnosticDescription[preset]} matched no element as the drag began`
                   })
                 ),
                 id
@@ -2134,8 +2136,12 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           reasons: response.checked ? [...response.history, response.reason] : response.history
         } as const
       }
-      if (response._tag !== "Ready" || response.point === null) {
+      // A missing target is waited for; any other answer fails the drag, as `click`'s does
+      if (response._tag === "NoMatch" || response._tag === "Ready" && response.point === null) {
         return { _tag: "NotReady", reasons: [{ _tag: "NoMatch" }] } as const
+      }
+      if (response._tag !== "Ready" || response.point === null) {
+        return yield* this.unmatched("Locator.dragTo", response, id)
       }
       if (answer.routed.hops.length === 0) {
         return { _tag: "Point", point: response.point, local: response.point } as const
@@ -2314,12 +2320,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           return { navigating: io.sourceFrame } as const
         }
         const resolved = yield* Effect.raceFirst(
-          checkTarget(io.attempt).pipe(Effect.catch((failure) =>
-            failure._tag === "Deadline" || Deadline.isTimeout(failure) || Target.isTargetGone(failure) ||
-              Locator.isLocatorError(failure) && failure.reason._tag === "LocatorHandlerFailed" ?
-              Effect.fail(failure) :
-              Effect.succeed({ _tag: "NotReady", reasons: [{ _tag: "NoMatch" }] } as const)
-          )),
+          checkTarget(io.attempt),
           Effect.as(
             Runtime.navigationPending(owner.page, io.sourceFrame),
             { _tag: "Navigating" as const, frame: io.sourceFrame }
