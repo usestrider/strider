@@ -1008,6 +1008,23 @@ describe("CDP input into an iframe that goes away", () => {
       assert.isTrue(owedAfter(input, events).some((each) => each._tag === "Mouse" && each.type === "up"))
     }).pipe(Effect.scoped))
 
+  it.effect("still owes the crashed frame's button when interrupted waiting for model delivery", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const { child, dispatch, state } = yield* setup("mouseReleased", "crashed")
+        const { events, input } = modified()
+        const release = state.buffer.hold()
+        const running = yield* Effect.forkChild(dispatch(events, true))
+        yield* drain
+        assert.isTrue(State.rendererGone(child))
+        assert.isUndefined(running.pollUnsafe())
+        yield* Fiber.interrupt(running)
+        release(() => {})
+        yield* state.buffer.flush
+        assert.isTrue(owedAfter(input, events).some((each) => each._tag === "Mouse" && each.type === "up"))
+      })
+    ).pipe(Effect.scoped))
+
   // The gesture's frames have sessions of their own, so the press goes on the page's, and lands in the iframe
   it.effect("counts a press sent on the page's session where the iframe then ends", () =>
     Effect.gen(function*() {
