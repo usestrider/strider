@@ -274,6 +274,25 @@ export const stoppedAt = (events: ReadonlyArray<Adapter.InputEvent>, index: numb
   eventsRun.set(events, index)
 }
 
+const keysRunWithoutFrame = new WeakMap<ReadonlyArray<Adapter.InputEvent>, ReadonlyArray<Adapter.InputEvent>>()
+
+/**
+ * Records that the frame the pointer input of `events` went to detached under it, taking with it what that input
+ * held, so no release of it is owed, however the dispatch ends. `keys` is the key events the browser accepted, which
+ * the adapter goes on adding to as it sends the rest: what they leave pressed or lifted is still owed.
+ */
+export const frameDetached = (
+  events: ReadonlyArray<Adapter.InputEvent>,
+  keys: ReadonlyArray<Adapter.InputEvent>
+): void => {
+  keysRunWithoutFrame.set(events, keys)
+}
+
+/** Drops what {@link frameDetached} recorded for `events`: their frame did not take the pointer input with it. */
+export const frameStays = (events: ReadonlyArray<Adapter.InputEvent>): void => {
+  keysRunWithoutFrame.delete(events)
+}
+
 /**
  * An adapter that owes the release of what a gesture's events pressed, because the dispatch failed or was cut short,
  * says so with the events array it was given, until it knows the outcome. Until `settled`, the release is
@@ -336,6 +355,11 @@ export const uncertain = (state: State, description: string, events: ReadonlyArr
     handover.afterwards.push(() => {
       if (!handover.settled) recordUnsettled(state, description, events, handover)
     })
+    return
+  }
+  const keys = keysRunWithoutFrame.get(events)
+  if (keys !== undefined) {
+    recordAcknowledged(state, description, keys)
     return
   }
   if (acknowledgedEvents.has(events)) {

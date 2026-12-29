@@ -746,33 +746,52 @@ const leaveSessions = Effect.fnUntraced(function*(
 /**
  * Whether a command's failure is an out-of-process frame's session detaching from a page that lives on, as when its
  * iframe is removed or navigates to another process. A crashed frame stays a failure, and so does a closing page,
- * whose frames' sessions detach too.
+ * whose frames' sessions detach too. The frame takes the pointer input it held with it, which is recorded as soon as
+ * the session is seen to have detached: the gesture may yet fail or be cut short, and owes no release of it then.
+ * `keys` is the key events the browser accepted.
  */
-const detachedUnder = Effect.fnUntraced(function*(
+const frameDetached = Effect.fnUntraced(function*(
   state: State,
   page: PageEntry,
   target: TargetEntry,
-  error: Adapter.AdapterError
+  error: Adapter.AdapterError,
+  events: ReadonlyArray<Adapter.InputEvent>,
+  keys: ReadonlyArray<Adapter.InputEvent>
 ) {
   if (target === page.target) return false
   if (error.reason._tag !== "Protocol") return false
   const reason = error.reason.error.reason
   if (reason._tag !== "SessionEnded" || reason.why !== "detached") return false
+  Gestures.frameDetached(events, keys)
   // The reply that says the session ended can come ahead of the model's word of it
   yield* target.session.ended
   yield* Responses.waitDelivered(state, "Input.dispatchMouseEvent")
-  if (rendererGone(target) || page.ended || page.closing !== undefined) return false
-  // A page can be closing before the model has word of it. A call into its renderer is answered only after what
-  // that was doing, so an answer says the page was still there once the frame's session ended, and only the page's
-  // session ending says it is closing. Any other failure, as of the deadline on a busy page, is the call's own
-  return yield* Runtime.evaluate({ expression: "0" }).pipe(
+  if (rendererGone(target)) {
+    Gestures.frameStays(events)
+    return false
+  }
+  if (page.ended || page.closing !== undefined) return false
+  state.heldButtons.delete(page.id)
+  state.touchCapture.delete(page.id)
+  state.drags.delete(page.id)
+  releasePress(state, page)
+  return true
+})
+
+/**
+ * Whether the page is still there once a frame's session ended. A page can be closing before the model has word of
+ * it. A call into its renderer is answered only after what that was doing, so an answer says the page was still
+ * there, and only the page's session ending, as it does when the page closes or the connection is lost, says it is
+ * not. Any other failure, as of the deadline on a busy page, is the call's own.
+ */
+const pageAnswers = (page: PageEntry) =>
+  Runtime.evaluate({ expression: "0" }).pipe(
     Protocol.on(page.target.session),
     Effect.as(true),
     Effect.catch((failed) =>
       failed.reason._tag === "SessionEnded" ? Effect.succeed(false) : Effect.fail(Kit.protocolError(failed))
     )
   )
-})
 
 // Marks `events` acknowledged only when the post-dispatch delivery wait fails or is interrupted, never when
 // `dispatchInput` succeeds, so a successful dispatch leaves no stale acknowledgment on `events`.
@@ -794,7 +813,8 @@ const isAccessKey = (state: State, { key, modifiers }: Extract<Adapter.InputEven
  it pressed.
  *
  * Where the out-of-process frame that pointer input goes to detaches under it, removed or navigating, no more pointer
- * input is sent, the gesture's remaining keys are, and the call answers how many presses it wrote to that frame.
+ * input is sent, the gesture's remaining keys are, and the call answers how many presses it wrote, those on the
+ * page's session included, as one sent there can have landed in that frame.
  * Input that isn't `guarded` answers that only once Chromium has answered its press, or with a button already held;
  * otherwise it fails with the error of the command the frame's end stopped.
  */
@@ -809,6 +829,7 @@ export const dispatchInput = Effect.fnUntraced(
   ) {
     // Whatever fails before the first command is written sent nothing
     const page = yield* pageOf(state, id).pipe(Effect.mapError(Adapter.unsent))
+    Gestures.frameStays(events)
     // Keys and text go to the focused element, with no hit testing
     const pointer = events.some((event) => event._tag !== "Key" && event._tag !== "InsertText")
     const landed = !pointer ? [] : yield* Effect.forEach(
@@ -961,9 +982,11 @@ export const dispatchInput = Effect.fnUntraced(
     let pressed = false
     // The target the last pointer command went to
     let recipient = sent.target
-    // The presses written to each target, answered or not
-    const presses = new Map<TargetEntry, number>()
-    const pressWritten = (target: TargetEntry) => () => presses.set(target, (presses.get(target) ?? 0) + 1)
+    // The presses written, answered or not
+    let presses = 0
+    const pressWritten = () => presses++
+    // The key events the browser accepted
+    const keys: Array<Adapter.InputEvent> = []
     // The event under way
     let current = 0
     const gesture = Effect.fnUntraced(function*(from: number, only?: "Key") {
@@ -1050,7 +1073,7 @@ export const dispatchInput = Effect.fnUntraced(
                 [mouseCommand(event, to)],
                 to.target.session,
                 last,
-                event.type === "down" ? pressWritten(to.target) : undefined
+                event.type === "down" ? pressWritten : undefined
               )
               pressed ||= event.type === "down"
               break
@@ -1328,6 +1351,7 @@ export const dispatchInput = Effect.fnUntraced(
               page.target.session,
               last
             )
+            keys.push(event)
             break
           }
           case "InsertText":
@@ -1358,7 +1382,7 @@ export const dispatchInput = Effect.fnUntraced(
               })],
               sent.target.session,
               last,
-              event.type === "start" ? pressWritten(sent.target) : undefined
+              event.type === "start" ? pressWritten : undefined
             )
             pressed ||= event.type === "start"
             break
@@ -1367,27 +1391,19 @@ export const dispatchInput = Effect.fnUntraced(
     })
     const frameEnded = yield* gesture(0).pipe(
       Effect.as(false),
-      Effect.catch((error) =>
+      Effect.catch(Effect.fnUntraced(function*(error) {
+        const detached = yield* frameDetached(state, page, recipient, error, events, keys)
         // With no guard to say what landed, only a gesture that had begun can count as sent
-        Effect.flatMap(
-          guarded === true || pressed ? detachedUnder(state, page, recipient, error) : Effect.succeed(false),
-          (detached) => detached ? Effect.succeed(true) : Effect.fail(error)
-        )
-      )
+        if (detached && (guarded === true || pressed) && (yield* pageAnswers(page))) return true
+        return yield* Effect.fail(error)
+      }))
     )
-    if (frameEnded) {
-      // The frame took the held buttons and the press with it
-      state.heldButtons.delete(page.id)
-      state.touchCapture.delete(page.id)
-      state.drags.delete(page.id)
-      releasePress(state, page)
-      // The keys that follow go to the page, which still holds what the gesture pressed or lifted around it
-      yield* gesture(current + 1, "Key")
-    }
+    // The keys that follow go to the page, which still holds what the gesture pressed or lifted around it
+    if (frameEnded) yield* gesture(current + 1, "Key")
     if (events.length > 0 && !terminal && !page.ended) {
       yield* waitInputDelivered(state, "Input.dispatchInput", events)
     }
-    if (frameEnded) return { presses: presses.get(recipient) ?? 0 }
+    if (frameEnded) return { presses }
   }
 )
 
