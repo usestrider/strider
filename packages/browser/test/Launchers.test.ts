@@ -3013,6 +3013,36 @@ describe("Firefox's launch in a profile directory the caller keeps", () => {
           }
         }))
 
+      it.effect("keeps repeated prefs.js lines when Firefox exits before saving", () =>
+        Effect.gen(function*() {
+          const profile = yield* profileOf
+          const saved = `user_pref("a", 1);\nuser_pref("a", 2);\nuser_pref("b", 3)`
+          yield* write(`${profile}/prefs.js`, saved)
+          yield* session(profile, { prefs: { a: 2 } }, {})
+          assert.strictEqual(yield* read(`${profile}/prefs.js`), saved)
+        }).pipe(Effect.scoped))
+
+      it.effect("restores a saved integer with whitespace after its sign", () =>
+        Effect.sync(() => {
+          const saved = "user_pref(\"browser.sessionhistory.max_total_viewers\", - 1);\n"
+          const prefs = { "browser.sessionhistory.max_total_viewers": 2 }
+          const overrides = FirefoxLauncher.overridesOf(saved, "", prefs, {})
+          assert.strictEqual(FirefoxLauncher.restoredPrefsJs(FirefoxLauncher.userJs(prefs), overrides), saved)
+        }))
+
+      it.effect("ignores invalid startup preference literals in either profile file", () =>
+        Effect.sync(() => {
+          const lines = [
+            "user_pref(\"browser.startup.page\", 1.0);",
+            "user_pref(\"browser.startup.page\", 2147483648);",
+            "user_pref(\"browser.startup.homepage\", \"file:///C:\\Users\\me\");"
+          ]
+          for (const line of lines) {
+            assert.deepStrictEqual(FirefoxLauncher.startupPrefsFor("", line), FirefoxLauncher.startupPagePrefs, line)
+            assert.deepStrictEqual(FirefoxLauncher.startupPrefsFor(line, ""), FirefoxLauncher.startupPagePrefs, line)
+          }
+        }))
+
       it.effect("takes back a killed launch whose block ends what the caller's user.js left unfinished", () =>
         Effect.sync(() => {
           for (const mine of [`user_pref("a.mine", 1)`, `/* note`, `user_pref("a.mine", "y`]) {
