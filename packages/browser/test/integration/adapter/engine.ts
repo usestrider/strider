@@ -5303,6 +5303,17 @@ i::before {
                   "v ".repeat(200)
                 }"></button>`
               ],
+              // What a combobox's content reads again counts too
+              [
+                "Week Week",
+                `<div id=cw role=combobox tabindex=0>Week</div><button data-t aria-labelledby="cw cw"></button>`
+              ],
+              [
+                Array.from({ length: 101 }, () =>
+                  "d").join(" "),
+                `<div id=cl role=combobox tabindex=0>d</div><button data-t aria-labelledby="${"cl ".repeat(200)}"></button>
+<script>cl.insertAdjacentHTML("beforeend", "<b></b>".repeat(99))</script>`
+              ],
               // Elements that own the same one count its text each time after the first, and so do copies a `<use>` draws
               [
                 Array.from({ length: 11 }, () =>
@@ -5609,6 +5620,7 @@ i::before {
 <h2 data-t>Every <select size="3" aria-label="Unit"><option>a</option></select> days</h2>
 <h2 data-t>Every <select aria-labelledby="other"><option>a</option><option selected>b</option></select> days</h2>
 <span id="other">ref</span>
+<h2 data-t>Every <input type="date" role="combobox" disabled value="2026-01-02" aria-label="Unit"> days</h2>
 <label for="symbol">Every <svg width="9" height="9"><symbol><g role="menu" title="Unit"><text>a</text></g></symbol></svg> days</label> <input data-t id="symbol">
 <script>document.querySelector(".unchosen").selectedIndex = -1</script>`
             )
@@ -5631,6 +5643,7 @@ i::before {
               "Every Unit days",
               "Every Unit days",
               "Every b days",
+              "Every 2026-01-02 days",
               "Every Unit days"
             ])
           }), timeout)
