@@ -712,6 +712,17 @@ const sessionsAbove = (state: State, page: PageEntry, target: TargetEntry): Read
 }
 
 /**
+ * How a command's failure says its out-of-process frame has gone, if it does. A session also ends when the connection
+ * or the model is lost, which says nothing of the frame.
+ */
+const frameLost = (error: Adapter.AdapterError): "detached" | "crashed" | undefined => {
+  if (error.reason._tag !== "Protocol") return undefined
+  const reason = error.reason.error.reason
+  if (reason._tag !== "SessionEnded") return undefined
+  return reason.why === "detached" || reason.why === "crashed" ? reason.why : undefined
+}
+
+/**
  * Tells each out-of-process session the pointer leaves, as a page's mouse input moves on to another session, that
  * it has left, and records the session the input goes on. Chromium hands `Input.dispatchMouseEvent` to the widget
  * under its point alone, never through the router that sends a real pointer's leave to the widget it left, so the
@@ -737,12 +748,14 @@ const leaveSessions = Effect.fnUntraced(function*(
     if (state.targets.get(left.session) !== left || rendererGone(left)) continue
     yield* Kit.protocol(
       Input.dispatchMouseEvent({ type: "mouseMoved", x: -1, y: -1, button: "none", buttons: 0, modifiers }).pipe(
-        Protocol.on(left.session),
-        // One that goes as the pointer leaves it took that state too
-        Effect.catchIf(
-          ({ reason }) => reason._tag === "SessionEnded" && (reason.why === "detached" || reason.why === "crashed"),
-          () => Effect.void
-        )
+        Protocol.on(left.session)
+      )
+    ).pipe(
+      // One that goes as the pointer leaves it took that state too, unless it went with the whole page: input written
+      // to a page that is closing would pass for input that closed it
+      Effect.catchIf(
+        (error) => frameLost(error) !== undefined,
+        (error) => Effect.flatMap(pageAnswers(page), (answers) => answers ? Effect.void : Effect.fail(error))
       )
     )
   }
@@ -766,10 +779,8 @@ const frameDetached = Effect.fnUntraced(function*(
   keys: ReadonlyArray<Adapter.InputEvent>
 ) {
   if (target === page.target) return false
-  if (error.reason._tag !== "Protocol") return false
-  const reason = error.reason.error.reason
-  // A session also ends when the connection or the model is lost, which says nothing of what its frame holds
-  if (reason._tag !== "SessionEnded" || (reason.why !== "detached" && reason.why !== "crashed")) return false
+  const lost = frameLost(error)
+  if (lost === undefined) return false
   // A press whose own frame is gone is held no longer
   const holder = pressTarget(state, page.id)
   if (holder !== undefined && holder.target !== target) return false
@@ -780,7 +791,7 @@ const frameDetached = Effect.fnUntraced(function*(
   state.drags.delete(page.id)
   releasePress(state, page)
   // A crash leaves the session open, so there is no end to wait for
-  if (reason.why === "crashed") return false
+  if (lost === "crashed") return false
   // The reply that says the session ended can come ahead of the model's word of it
   yield* target.session.ended
   yield* Responses.waitDelivered(state, "Input.dispatchMouseEvent")
