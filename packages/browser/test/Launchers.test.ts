@@ -3009,6 +3009,14 @@ describe("Firefox's launch in a profile directory the caller keeps", () => {
           assert.isUndefined(FirefoxLauncher.leftOverrides(mine))
         }))
 
+      it.effect("leaves a prefs.js line that Firefox drops as it was when a launch fails before Firefox saves", () =>
+        Effect.sync(() => {
+          for (const saved of [`user_pref("a", 1)`, `user_pref("a", 1)\nuser_pref("b", 2);\n`]) {
+            const overrides = FirefoxLauncher.overridesOf(saved, "", { a: 1, b: 2 }, {})
+            assert.strictEqual(FirefoxLauncher.restoredPrefsJs(saved, overrides), saved, saved)
+          }
+        }))
+
       it.effect("takes back a killed launch whose block ends what the caller's user.js left unfinished", () =>
         Effect.sync(() => {
           for (const mine of [`user_pref("a.mine", 1)`, `/* note`, `user_pref("a.mine", "y`]) {
