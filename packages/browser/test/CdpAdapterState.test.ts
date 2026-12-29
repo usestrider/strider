@@ -1773,6 +1773,61 @@ describe("CDP input into an iframe that goes away", () => {
       assert.deepStrictEqual(sent.slice(4), ["page rawKeyDown", "page keyUp"])
     }).pipe(Effect.scoped))
 
+  it.effect("cancels a drag whose Escape was cut short before the next key", () =>
+    Effect.gen(function*() {
+      const { page, sent, state, waiting } = yield* setup("never", "stays", true, undefined, "page dragOver")
+      const send = (events: ReadonlyArray<Adapter.InputEvent>) => CdpInput.dispatchInput(state, page.id, events)
+      state.drags.set(page.id, {
+        data: { items: [], dragOperationsMask: 1 },
+        entered: true,
+        at: { target: page.target, x: 20, y: 10 },
+        stale: false
+      })
+      const escape = yield* Effect.forkChild(send(Input.type(Input.make(), "Escape", "us")!))
+      yield* Deferred.await(waiting)
+      yield* Fiber.interrupt(escape)
+      yield* send(Input.type(Input.make(), "x", "us")!)
+      assert.deepStrictEqual(sent, ["page dragOver", "page dragCancel", "page keyDown", "page keyUp"])
+      assert.isFalse(state.drags.has(page.id))
+    }).pipe(Effect.scoped))
+
+  it.effect("cancels a drag announced after its release before a key press", () =>
+    Effect.gen(function*() {
+      const { page, sent, state } = yield* setup("never", "stays")
+      state.drags.set(page.id, {
+        data: { items: [], dragOperationsMask: 1 },
+        entered: false,
+        at: undefined,
+        stale: true
+      })
+      yield* CdpInput.dispatchInput(state, page.id, Input.type(Input.make(), "x", "us")!)
+      assert.deepStrictEqual(sent, ["page dragCancel", "page keyDown", "page keyUp"])
+      assert.isFalse(state.drags.has(page.id))
+    }).pipe(Effect.scoped))
+
+  it.effect("drops with the owed release of a drag cut short while entering its target", () =>
+    Effect.gen(function*() {
+      const { page, sent, state, waiting } = yield* setup("never", "stays", true, undefined, "page dragEnter")
+      const input = Input.make()
+      const send = (events: ReadonlyArray<Adapter.InputEvent>) => CdpInput.dispatchInput(state, page.id, events)
+      yield* send([Input.buttonDown(input, "left")])
+      input.buttons.add("left")
+      state.drags.set(page.id, {
+        data: { items: [], dragOperationsMask: 1 },
+        entered: false,
+        at: undefined,
+        stale: false
+      })
+      const events = [Input.buttonUp(input, "left")]
+      const release = yield* Effect.forkChild(send(events))
+      yield* Deferred.await(waiting)
+      yield* Fiber.interrupt(release)
+      Input.uncertain(input, "release interrupted", events)
+      yield* Input.recover(input, send)
+      assert.deepStrictEqual(sent, ["page mousePressed", "page dragEnter", "page drop"])
+      assert.isFalse(state.drags.has(page.id))
+    }).pipe(Effect.scoped))
+
   for (
     const [during, goes] of [
       ["mouseMoved", "removed"],

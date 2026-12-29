@@ -7,6 +7,7 @@ import * as NodeSocket from "@effect/platform-node/NodeSocket"
 import { assert, describe, layer } from "@effect/vitest"
 import {
   Browser,
+  ConsoleMessage,
   BrowserWorker,
   Deadline,
   Dialog,
@@ -1969,6 +1970,39 @@ describe("Chromium adapter, CDP only", () => {
               "keydown",
               "keyup"
             ])
+          }).pipe(Effect.provide(recordingDrags(order)))
+        }), timeout)
+
+      it.effect("ends a drag whose Escape was cut short during dragleave", () =>
+        Effect.gen(function*() {
+          const served = yield* site
+          const order: Array<string> = []
+          yield* Effect.gen(function*() {
+            const page = yield* Browser.newPage()
+            // The handler stays busy, so that the Escape waiting for its answer is cut short during it
+            const fixture = dragFixture +
+              "<script>window.order=[];for(const t of ['keydown','keyup','mouseup','dragend'])" +
+              "addEventListener(t,(e)=>order.push(t+(e.code||'')),true);" +
+              "target.addEventListener('dragleave',()=>{order.push('dragleave');console.log('busy');" +
+              "const end=performance.now()+700;while(performance.now()<end){}},{once:true})</script>"
+            yield* page.goto(`${served.origin}/fixture?html=${encodeURIComponent(fixture)}`, { waitUntil: "load" })
+            yield* page.locator("#source").hover()
+            yield* Effect.scoped(Effect.gen(function*() {
+              const mouse = yield* page.mouse.hold("left")
+              yield* page.locator("#target").hover()
+              const escape = yield* Effect.forkChild(page.keyboard.press("Escape"))
+              yield* ConsoleMessage.history(page).pipe(
+                Effect.repeat({ until: (log) => log.entries.some((message) => message.text === "busy") })
+              )
+              yield* Fiber.interrupt(escape)
+              yield* mouse.release
+            }))
+            yield* page.keyboard.press("x")
+            assert.deepStrictEqual(
+              yield* page.evaluateInMainWorld(() => (window as any).order),
+              ["dragleave", "dragend", "mouseup", "keydownKeyX", "keyupKeyX"],
+              order.join(", ")
+            )
           }).pipe(Effect.provide(recordingDrags(order)))
         }), timeout)
 
