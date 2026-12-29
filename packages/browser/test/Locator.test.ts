@@ -2646,6 +2646,17 @@ describe("a call inside an action's attempt that is unanswered at the deadline",
       assert.include(error.locator, "#off")
     }))
 
+  it.effect("a synthetic drag whose target matches nothing as the drag begins names the target", () =>
+    Effect.gen(function*() {
+      const error = yield* expectTargetError("NoMatch", "NotSent", {
+        answer: (call) =>
+          call.op === "element" && call.text.includes("#off")
+            ? string({ _tag: "NoMatch" })
+            : seen(call, { draggable: true })
+      }, syntheticDragTo)
+      assert.strictEqual(error.locator, `page.locator("#off")`)
+    }))
+
   for (
     const [name, action] of [
       ["setInputFiles", (page: Page.Page) => page.locator("#file").setInputFiles(bytes)],
