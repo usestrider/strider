@@ -133,8 +133,8 @@ interface ErrorMatcher {
   to the context it is sent to alone. So each adapter keeps the session or context a page's last mouse event went to,
   and when the next goes elsewhere (after a release, since a held press keeps its routing), first tells what the
   pointer leaves. On Chromium, each out-of-process session left gets a `mouseMoved` at (-1, -1) on its own session,
-  innermost first, and one whose session ends, or whose renderer crashes, before it answers is passed over, as it took
-  that state with it; the page's session gets nothing, since a move outside its viewport would fire the leave of every
+  innermost first, and one that detaches or crashes before it answers is passed over, as it took that state with it,
+  unless the page went too, which fails the move; the page's session gets nothing, since a move outside its viewport would fire the leave of every
   element holding the frame and a `mouseout` as though the pointer had left the window, so the page's documents miss
   the crossing (`input.frameBoundaries` is `partial`). On Firefox, each frame of another origin than its parent's
   that the pointer leaves gets a `pointerMove` to its right edge, `(innerWidth, 0)`, read with one `script.callFunction`:
