@@ -123,11 +123,13 @@ interface ErrorMatcher {
   first (its `InputInjector` has no path for it). A command sent on the frame's own session fails as the session ends;
   one sent on a session above it hears nothing. So a held move or a release whose point lands in an out-of-process
   frame below its own session is watched: once that frame's session ends or its renderer crashes after the write, the
-  adapter stops waiting, counts it as sent and goes on. The frame is the one a locator named, or, for input that names
-  no frame and where a named frame has already gone, the one the hit test finds, which costs a page with no
-  out-of-process frame below the session no call. A renderer answers no lookup while a dialog is open on it, so the
-  event is never held for one: with a dialog open on the page or a frame of it, or once one opens during the lookup, the
-  event is written without it and waits for its answer. This works around Chromium. From a touch's start
+  adapter stops waiting, counts it as sent and goes on. A held move finds that frame: the one a locator named where the
+  move is at the gesture's last point, the one point checked against it, and otherwise, as for a step on the way, for
+  input that names no frame, and where the named frame has gone, the one the hit test finds, which costs a page with no
+  out-of-process frame below the session no call. The adapter keeps what the last held move found, with its point,
+  until the press is released, across calls, since `page.mouse` sends the release in a later one. A release asks the
+  page nothing: at that point, and while that frame is there, it's watched as the move was, and otherwise it waits for
+  its answer. This works around Chromium. From a touch's start
   until its end, touch input that names no frame goes on the session the start went on, until that session or context
   ends, or its renderer crashes; a wheel goes by its
   point. Firefox doesn't deliver page coordinates into a cross-site frame, so the BiDi adapter does the same on a

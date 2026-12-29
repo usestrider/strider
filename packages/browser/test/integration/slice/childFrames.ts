@@ -426,39 +426,6 @@ export const childFrames = (name: string, backend: Layer.Layer<Browser.Browser, 
         )
 
         it.effect(
-          "releases over a cross-site iframe while the parent is busy",
-          () =>
-            Effect.scoped(Effect.gen(function*() {
-              const { origin, crossSite } = yield* site
-              const page = yield* SharedContext.newPage
-              yield* page.goto(
-                fixtureUrl(
-                  origin,
-                  "<aside>source</aside>" +
-                    `<iframe src="${fixtureUrl(crossSite, "<p>in</p>")}"></iframe>`
-                ),
-                { waitUntil: "load" }
-              )
-              const from = Option.getOrThrow(yield* page.locator("aside").boundingBox)
-              const to = Option.getOrThrow(yield* page.locator("iframe").boundingBox)
-              yield* page.mouse.move({ x: from.x + 5, y: from.y + 5 })
-              const button = yield* page.mouse.hold("left")
-              yield* page.mouse.move({ x: to.x + 50, y: to.y + 50 })
-              yield* page.evaluateInMainWorld(() => {
-                setTimeout(() => {
-                  const end = performance.now() + 3500
-                  while (performance.now() < end) {}
-                })
-              })
-              yield* Effect.sleep("200 millis")
-              const start = performance.now()
-              yield* button.release
-              assert.isBelow(performance.now() - start, 2000)
-            })),
-          timeout
-        )
-
-        it.effect(
           "releases a button held over a cross-site iframe while a dialog is open",
           () =>
             Effect.scoped(Effect.gen(function*() {

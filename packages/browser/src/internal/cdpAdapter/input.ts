@@ -24,7 +24,6 @@ import * as Evaluation from "./evaluation.ts"
 import * as Geometry from "./geometry.ts"
 import { macEditingCommand } from "./macEditingCommands.ts"
 import { heldButton, keyCode, keyLocation, modifierBits } from "./mapping.ts"
-import { dialogOpen } from "./release.ts"
 import * as Responses from "./responses.ts"
 import {
   closingOf,
@@ -153,6 +152,7 @@ export const releasePress = (state: State, page: PageEntry) => {
   state.pressedIn.delete(page.id)
   state.pressedOn.delete(page.id)
   state.pressedAt.delete(page.id)
+  state.heldOver.delete(page.id)
 }
 
 /** Whether a frame's owning renderer, or its own out-of-process target after ownership returned to its parent, is gone. */
@@ -846,11 +846,11 @@ const isAccessKey = (state: State, { key, modifiers }: Extract<Adapter.InputEven
  *
  * Chromium never answers a mouse command once the frame under its point has gone. So a held move or a release sent on
  * one session, whose point lands in a frame of a session below it, stops waiting for its answer once that frame's
- * session ends or its renderer crashes after the command was written: it counts as sent, and the gesture goes on. Input
- * that names no frame looks up the frame under the point for this (`framelessSession`), as does input whose named
- * frame has gone; a page with no out-of-process frame below the command's session costs no call. Nothing is held for
- * that lookup while a dialog is open on the page or one of its frames: where one is, or opens during the lookup, the
- * command is written without it and waits for its answer.
+ * session ends or its renderer crashes after the command was written: it counts as sent, and the gesture goes on. A
+ * held move looks up the frame under its point for this (`framelessSession`), except at the last point of input that
+ * names its frames, where the named frame is the one unless it has gone. A page with no out-of-process frame below the
+ * command's session costs no call. A release looks up nothing: at the point of the last held move it takes the frame
+ * that move found, while that frame is there, and otherwise waits for its answer.
  *
  * A mouse, wheel, or touch command for a frame whose renderer has crashed isn't written: the call fails as where a
  * command waiting on the crash does, and owes no release of what that frame held.
@@ -1051,38 +1051,40 @@ export const dispatchInput = Effect.fnUntraced(
     // the frame's hears nothing, so a held move or a release is watched here: it stops waiting once that frame's
     // session ends or its renderer crashes, which counts as sent. This works around Chromium
     const gone = (target: TargetEntry) => target.ended || rendererGone(target)
-    // A renderer answers no lookup while a dialog is open on it, and the lookup asks each session on its way down
-    const dialogUp = () =>
-      dialogOpen(state, page.target) ||
-      [...state.frames.values()].some((each) => each.page === page && dialogOpen(state, each.owner))
-    // The session below `on`, the command's own, whose frame the event's point lands in, if any
+    const below = (target: TargetEntry, on: TargetEntry) =>
+      target.targetId !== on.targetId &&
+      (on.targetId === page.target.targetId ||
+        sessionsAbove(state, page, target).some((each) => each.targetId === on.targetId))
+    // Input that names its frames checked what its points hit at the last one alone: a drag's steps cross others
+    const checked = events.findLast((event) => event._tag === "Mouse")
+    // The session below `on`, the command's own, whose frame a held move's point lands in, if any
     const landingBelow = Effect.fnUntraced(
       function*(event: { readonly x: number; readonly y: number }, on: TargetEntry) {
-        const below = (target: TargetEntry) =>
-          target.targetId !== on.targetId &&
-          (on.targetId === page.target.targetId ||
-            sessionsAbove(state, page, target).some((each) => each.targetId === on.targetId))
-        if (![...state.frames.values()].some((each) => each.page === page && below(each.owner))) return undefined
-        // Input that names its frames has checked what its points hit. Where one of those has gone since, the point is
-        // on whatever is there now, which only a lookup tells, as for input that names no frame
-        const others = frameless ? [] : landed.filter((each) => each.owner.targetId !== on.targetId)
-        const owner = !frameless && !others.some((each) => each.removed || gone(each.owner))
-          ? others.find((each) => below(each.owner))?.owner
-          // A lookup that fails leaves the command to wait for its answer, and one a dialog would hold is dropped or
-          // never made, so the event is never held for it: a release has to go out before the dialog is decided
-          : dialogUp()
-          ? undefined
-          : yield* Effect.raceFirst(
-            framelessSession(state, page, event.x, event.y).pipe(
-              Effect.map((found) => found.target),
-              Effect.catch(() => Effect.succeed(undefined))
-            ),
-            state.buffer.waitFor(() => dialogUp() ? true : undefined).pipe(Effect.as(undefined))
+        if (![...state.frames.values()].some((each) => each.page === page && below(each.owner, on))) return undefined
+        // Where a named frame has gone since, the point is on whatever is there now, which only a lookup tells, as for
+        // a step on the way and for input that names no frame
+        const named = !frameless && event.x === checked?.x && event.y === checked.y
+        const others = named ? landed.filter((each) => each.owner.targetId !== on.targetId) : []
+        const owner = named && !others.some((each) => each.removed || gone(each.owner))
+          ? others.find((each) => below(each.owner, on))?.owner
+          // A lookup that fails leaves the command to wait for its answer
+          : yield* framelessSession(state, page, event.x, event.y).pipe(
+            Effect.map((found) => found.target),
+            Effect.catch(() => Effect.succeed(undefined))
           )
         // One already gone isn't where the event goes
-        return owner !== undefined && below(owner) && !gone(owner) ? owner : undefined
+        return owner !== undefined && below(owner, on) && !gone(owner) ? owner : undefined
       }
     )
+    // A release asks the page nothing, so nothing that keeps the page from answering holds it: at the point of the
+    // last held move it goes where that move went, and anywhere else it waits for its answer
+    const releasedOver = (event: { readonly x: number; readonly y: number }, on: TargetEntry) => {
+      const last = state.heldOver.get(page.id)
+      return last !== undefined && last.x === event.x && last.y === event.y && below(last.target, on) &&
+          !gone(last.target)
+        ? last.target
+        : undefined
+    }
     // Only an end after the write counts, so the wait for it starts there
     const unlessGone = <A, E, R>(
       owner: TargetEntry | undefined,
@@ -1124,6 +1126,7 @@ export const dispatchInput = Effect.fnUntraced(
             } else if ((event.buttons & 1) === 0) {
               state.pressedAt.delete(page.id)
             }
+            if (event.type === "down" && previousButtons === 0) state.heldOver.delete(page.id)
             const announced = state.drags.get(page.id)
             if (announced?.stale === true) {
               // A drag Chromium announced after its gesture's release belongs to no gesture: it is canceled before
@@ -1175,13 +1178,14 @@ export const dispatchInput = Effect.fnUntraced(
               yield* protocol(page.target.session)(Input.setInterceptDrags({ enabled: true }).pipe(onPageSession))
             }
             if (!held) {
+              // Read before the release forgets the press
+              const landing = event.type === "up" ? releasedOver(event, captured.target) : undefined
               if (event.type === "up" && event.buttons === 0) releasePress(state, page)
               // The moves before a press, and the press, go to the frame the input names
               const to = event.type === "down" || event.buttons === 0 && event.type === "move"
                 ? source ?? captured
                 : captured
               yield* leaveSessions(state, page, to.target, modifierBits(event.modifiers))
-              const landing = event.type === "up" ? yield* landingBelow(event, to.target) : undefined
               yield* unlessGone(landing, (onWritten) =>
                 write(
                   [mouseCommand(event, to)],
@@ -1256,6 +1260,8 @@ export const dispatchInput = Effect.fnUntraced(
               }
             }
             const landing = yield* landingBelow(event, captured.target)
+            if (landing === undefined) state.heldOver.delete(page.id)
+            else state.heldOver.set(page.id, { x: event.x, y: event.y, target: landing })
             const started = yield* Effect.gen(function*() {
               if (priorPending !== undefined && heldAnnouncements !== undefined) {
                 priorPending.holding = heldAnnouncements

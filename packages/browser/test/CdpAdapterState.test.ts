@@ -924,10 +924,7 @@ describe("CDP input into an iframe that goes away", () => {
             if (command.method === "DOM.getNodeForLocation") {
               lookups.push(command.method)
               if (lookup() === "stall") return Effect.never
-              // A renderer answers nothing while a dialog is open
-              return state.obligations.size > 0
-                ? state.buffer.flush.pipe(Effect.andThen(Effect.never))
-                : Effect.succeed({ backendNodeId: 99 })
+              return Effect.succeed({ backendNodeId: 99 })
             }
             if (command.method === "DOM.describeNode") return Effect.succeed({ node: { frameId: under } })
             if (command.method === "DOM.getBoxModel") {
@@ -1005,9 +1002,7 @@ describe("CDP input into an iframe that goes away", () => {
         page.id,
         input === "names the sibling at the last step"
           ? [event("move"), event("move", 150), event("up", 150)]
-          : stalls === "mouseMoved"
-          ? [event("move"), event("up")]
-          : [event("up")],
+          : [event("move"), event("up")],
         undefined,
         input === "names its frames" ?
           [child.frame.id] :
@@ -1015,15 +1010,6 @@ describe("CDP input into an iframe that goes away", () => {
           ? [sibling.frame.id]
           : undefined
       )
-      const openDialog = (on: "the page" | "the iframe") =>
-        Obligations.register(Kit.handlers<State.Event>()).apply("Page.javascriptDialogOpening", {
-          url: "about:blank",
-          frameId: "T1",
-          message: "hi",
-          type: "alert",
-          hasBrowserHandler: false,
-          defaultPrompt: ""
-        } as never, { state, target: on === "the page" ? parent : child.target, received: 1 })
       // Whether the call still waits for the stalled command's answer, once `then` has happened
       const stillWaits = Effect.fnUntraced(function*(then: () => void) {
         const fiber = yield* Effect.forkChild(dispatch)
@@ -1035,7 +1021,8 @@ describe("CDP input into an iframe that goes away", () => {
         yield* Fiber.interrupt(fiber)
         return waits
       })
-      return { state, page, sent, lookups, child, sibling, end, replace, dispatch, stillWaits, openDialog }
+      const call = (type: "move" | "up") => CdpInput.dispatchInput(state, page.id, [event(type)])
+      return { state, page, sent, lookups, child, sibling, end, replace, dispatch, stillWaits, call }
     })
 
     it.effect("waits for a drag's first step over one iframe when the destination iframe goes away", () =>
@@ -1046,48 +1033,46 @@ describe("CDP input into an iframe that goes away", () => {
         assert.deepStrictEqual(sent, ["page mouseMoved"])
       }).pipe(Effect.scoped))
 
-    it.effect("sends a release interrupted during its lookup on the session that still holds the press", () =>
+    it.effect("sends a release over an iframe with no lookup, while the page answers none", () =>
       Effect.gen(function*() {
-        const looking = yield* Deferred.make<void>()
-        const { dispatch, sent, stillWaits } = yield* held("mouseReleased", "names no frame", {}, "the page", () => {
-          if (Deferred.isDoneUnsafe(looking)) return
-          Deferred.doneUnsafe(looking, Effect.void)
-          return "stall"
-        })
-        const fiber = yield* Effect.forkChild(dispatch)
-        yield* Deferred.await(looking)
-        yield* Fiber.interrupt(fiber)
-        assert.deepStrictEqual(sent, [])
-        // Recovery sends the owed release again, still over the iframe
-        yield* stillWaits(() => {})
-        assert.deepStrictEqual(sent, ["page mouseReleased"])
+        let answers = true
+        const harness: Effect.Success<ReturnType<typeof held>> = yield* held(
+          "mouseReleased",
+          "names no frame",
+          {
+            mouseMoved: () => {
+              answers = false
+            }
+          },
+          "the page",
+          () => answers ? undefined : "stall"
+        )
+        assert.isTrue(yield* harness.stillWaits(() => {}))
+        assert.deepStrictEqual(harness.sent, ["page mouseMoved", "page mouseReleased"])
+        assert.lengthOf(harness.lookups, 1)
       }).pipe(Effect.scoped))
 
-    for (const on of ["the page", "the iframe"] as const) {
-      for (const when of ["is open", "opens during the lookup"] as const) {
-        it.effect(`writes a release without the lookup where a dialog on ${on} ${when}`, () =>
-          Effect.gen(function*() {
-            let open: () => void = () => {}
-            const harness: Effect.Success<ReturnType<typeof held>> = yield* held(
-              "mouseReleased",
-              "names no frame",
-              {},
-              "the page",
-              () => {
-                if (when === "opens during the lookup") open()
-              }
-            )
-            const { child, sent, lookups, end, openDialog, stillWaits } = harness
-            open = () => openDialog(on)
-            if (when === "is open") openDialog(on)
-            yield* harness.state.buffer.flush
-            // It was written, and waits for its answer whatever becomes of the iframe
-            assert.isTrue(yield* stillWaits(() => end(child, "detaches")))
-            assert.deepStrictEqual(sent, ["page mouseReleased"])
-            assert.strictEqual(lookups.length, when === "is open" ? 0 : 1)
-          }).pipe(Effect.scoped))
-      }
-    }
+    it.effect("goes on past a release whose held move an earlier call sent", () =>
+      Effect.gen(function*() {
+        const harness: Effect.Success<ReturnType<typeof held>> = yield* held("mouseReleased", "names no frame", {
+          mouseReleased: () => harness.end(harness.child, "detaches")
+        })
+        yield* harness.call("move")
+        yield* harness.call("up")
+        assert.deepStrictEqual(harness.sent, ["page mouseMoved", "page mouseReleased"])
+        assert.isFalse(harness.state.heldOver.has(harness.page.id))
+      }).pipe(Effect.scoped))
+
+    it.effect("waits for a release's answer where the iframe was replaced since the held move", () =>
+      Effect.gen(function*() {
+        let next: ReturnType<Effect.Success<ReturnType<typeof held>>["replace"]> | undefined
+        const harness: Effect.Success<ReturnType<typeof held>> = yield* held("mouseReleased", "names no frame", {
+          mouseMoved: () => {
+            next = harness.replace()
+          }
+        })
+        assert.isTrue(yield* harness.stillWaits(() => harness.end(next!, "detaches")))
+      }).pipe(Effect.scoped))
 
     for (const input of ["names its frames", "names no frame"] as const) {
       for (const stalls of ["mouseMoved", "mouseReleased"] as const) {
@@ -1100,13 +1085,10 @@ describe("CDP input into an iframe that goes away", () => {
               })
               const { state, page, sent, lookups, dispatch } = harness
               assert.isUndefined(yield* dispatch)
-              assert.deepStrictEqual(
-                sent,
-                stalls === "mouseMoved" ? ["page mouseMoved", "page mouseReleased"] : ["page mouseReleased"]
-              )
+              assert.deepStrictEqual(sent, ["page mouseMoved", "page mouseReleased"])
               assert.strictEqual(state.heldButtons.get(page.id), 0)
               // Input that names its frames asks nothing more of the page while they are there
-              if (input === "names its frames" && stalls === "mouseReleased") assert.deepStrictEqual(lookups, [])
+              if (input === "names its frames") assert.deepStrictEqual(lookups, [])
             }).pipe(Effect.scoped))
         }
 
