@@ -253,20 +253,19 @@ export const settleErrorPage = (state: State, frame: FrameEntry) => {
  * navigation's document, never a navigation of its own. A load it refuses before any request, such as to a port
  * it blocks, shows only the error page: the goto it stands in for failed then.
  *
- * An error page after a failed load has a request, and an `about:blank` a command loads has none, so only one whose
- * request was seen (`requested`) is taken for the error page a frame waits for.
+ * Call it only for a load's request. The error page always sends one, and an `about:blank` a command or a script
+ * loads sends none, so a commit alone never makes a document an error page.
  */
 export const errorPage = (
   state: State,
   frame: FrameEntry,
   loaderId: string,
-  url: string,
-  requested: boolean
+  url: string
 ): PageNavigation.Id | undefined => {
   const known = state.errorLoaders.get(loaderId)
   if (known !== undefined || Kit.normalize(url) !== "about:blank") return known
   const awaited = state.errorPageFor.get(frame)
-  if (requested && awaited !== undefined && awaited.loaderId === undefined) {
+  if (awaited !== undefined && awaited.loaderId === undefined) {
     awaited.loaderId = loaderId
     state.errorLoaders.set(loaderId, awaited.navigation)
     return awaited.navigation

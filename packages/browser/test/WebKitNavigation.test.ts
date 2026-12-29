@@ -1863,6 +1863,23 @@ describe("WebKit's error page after a failed load", () => {
       assert.strictEqual(outcome.url, url)
     }).pipe(Effect.scoped))
 
+  it.live("keeps a goto when a script's about:blank commits before its request, with no load failed", () =>
+    Effect.gen(function*() {
+      const h = yield* makeFailingPage()
+      const url = "http://site/next"
+      const next = yield* h.page.goto(url, { waitUntil: "commit" }).pipe(
+        Deadline.within("1 second"),
+        Effect.forkScoped
+      )
+      yield* h.settle
+      yield* h.committed("0.5", "about:blank", 2)
+      yield* h.request("0.22", "0.6", url)
+      yield* h.committed("0.6", url, 3)
+      const outcome = yield* Fiber.join(next)
+      assert.strictEqual(outcome._tag, "Committed")
+      assert.strictEqual(outcome.url, url)
+    }).pipe(Effect.scoped))
+
   it.live("stops waiting when the error page's load fails", () =>
     Effect.gen(function*() {
       const h = yield* failing

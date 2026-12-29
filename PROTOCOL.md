@@ -1428,9 +1428,10 @@ already-tracked requests), `Network.requestServedFromMemoryCache`, or `Page.fram
   and `Input.dispatchInputLaunched` wait for active discovery completion, signaled through `FactBuffer.onDelivered` after
   L1's sink applies every drained fact.
 - `Urls.answeredLocally` covers `about:` alongside `data:` and `blob:` so stock WebKit's `about:srcdoc` (`status: 0`)
-  and `about:blank` error-page events neither trigger `Page.getResourceTree()` nor emit requests or routes. Failed child loads
-  (`canceled: false`) emit no `about:blank` error page on WebKit, with a document or without, so only a main frame's
-  failed load that wasn't canceled, before or after its commit, waits for one: `ErrorPageExpected`, before its
-  `NavigationEnded` where the load hadn't committed, keeps the frame pending, and `ErrorPageSettled` releases it when the error page commits or its
-  load fails, another navigation starts in the frame, or WebKit answers an empty `Runtime.evaluate` on the failed
-  load's target and then one on the page's target with no error page's request in.
+  and `about:blank` error-page events neither trigger `Page.getResourceTree()` nor emit requests or routes. Failed
+  child loads (`canceled: false`) emit no `about:blank` error page on WebKit, with a document or without, so only a
+  main frame's failed load that wasn't canceled, before or after its commit, waits for one: `ErrorPageExpected`,
+  before its `NavigationEnded` where the load hadn't committed, keeps the frame pending, and `ErrorPageSettled`
+  releases it when the error page commits or its load fails, another navigation starts in the frame, or WebKit
+  answers an empty `Runtime.evaluate` on the failed load's target and then one on the page's target with no error
+  page's request in.
