@@ -3592,8 +3592,6 @@ export function engine(
 
   /** What an embedded control contributes to another element's name (accname 2E). */
   const embeddedValue = (element: Element, role: string | null, context: NameContext): string => {
-    // A native text field gets here only with text to give, and gives it whatever its role, as Chromium has it
-    if (typed(element)) return element.value
     if (role !== null && RANGE_ROLES.has(role)) {
       return dom.getAttribute(element, "aria-valuetext") ?? dom.getAttribute(element, "aria-valuenow") ??
         (isHTML(element, "input") ? element.value : dom.getAttribute(element, "value") ?? "")
@@ -5383,6 +5381,22 @@ export function engine(
       if (value.trim() !== "") context.contribution.fieldContent = true
       return value
     }
+    // 2E for a native text field inside another element's name, reached as a descendant or through a reference: one
+    // with text to give contributes it, whatever its role, ahead of its aria-labelledby, aria-label and label, as in
+    // Chromium. An empty one, or a password field, which gives no text, is named as any other element is. Only the
+    // element whose name is being computed is exempt, even when its aria-labelledby names itself.
+    const role = element === nameRoot ? roleOf(element) : roleInContent(element)
+    // Chromium reads a disabled field with a presentation role as content, not as a control, and inside a hidden
+    // reference that reading doesn't reach the text of a search or number field, unless the reference names the field.
+    const presentational = !namedWhateverRole(element) && (role === "none" || role === "presentation")
+    const unread = presentational && context.hiddenReference && element !== context.referent &&
+      isHTML(element, "input") && (element.type === "search" || element.type === "number")
+    const filled = typed(element) && element.type !== "password" && element.value !== "" && !unread
+    if (element !== nameRoot && filled) {
+      context.visited.add(element)
+      if (element.value.trim() !== "") context.contribution.fieldContent = true
+      return element.value
+    }
     // 2B: aria-labelledby, not followed twice
     if (!context.labelledBy) {
       const copied = context.copies[context.copies.length - 1]
@@ -5406,23 +5420,13 @@ export function engine(
     }
     // Marked only now, so an element whose aria-labelledby names itself still reaches its own aria-label
     context.visited.add(element)
-    const role = element === nameRoot ? roleOf(element) : roleInContent(element)
     if (undrawn && role !== "menu") {
       const content = contentOf(element, context)
       context.contribution.contentNamed = element
       return content
     }
-    // 2E: an embedded control inside another element's name, reached as a descendant or through a reference,
-    // contributes its value. A native text field is one only when it has text to give, whatever its role: an empty one,
-    // or a password field, which gives no text, is named as any other element is. Only the element whose name is being
-    // computed is exempt, even when its aria-labelledby names itself.
-    // Chromium reads a disabled field with a presentation role as content, not as a control, and inside a hidden
-    // reference that reading doesn't reach the text of a search or number field, unless the reference names the field.
-    const presentational = !namedWhateverRole(element) && (role === "none" || role === "presentation")
-    const unread = presentational && context.hiddenReference && element !== context.referent &&
-      isHTML(element, "input") && (element.type === "search" || element.type === "number")
-    const filled = typed(element) && element.type !== "password" && element.value !== "" && !unread
-    if (element !== nameRoot && (typed(element) ? filled : embeddedControlRole(role))) {
+    // 2E for any other embedded control inside another element's name: it contributes its value
+    if (element !== nameRoot && !typed(element) && embeddedControlRole(role)) {
       const value = embeddedValue(element, role, context)
       if (value.trim() !== "") context.contribution.fieldContent = true
       return value

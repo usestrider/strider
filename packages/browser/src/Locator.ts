@@ -332,10 +332,11 @@ export interface Queries<L> {
    * order, open shadow roots included, which isn't always the one opened last.
    *
    * A name from content takes only the descendants whose role gives their text, as Chromium and Firefox do: text,
-   * generic and structural elements such as lists and paragraphs, and roles named from content. A nested tree
-   * item's group, or an `alert` inside a heading, adds nothing. An embedded combobox or listbox adds its selected
-   * options, but a native text field, an `<input role="combobox">` included, adds the text in it instead. An empty
-   * one, or a password field, adds its `aria-label`, label, `title`, or placeholder. Soft hyphens and zero-width spaces are dropped from a name, and non-breaking spaces are kept.
+   * generic and structural elements such as lists and paragraphs, and roles named from content. A nested tree item's
+   * group, or an `alert` inside a heading, adds nothing. An embedded combobox or listbox adds its selected options, but
+   * a native text field, an `<input role="combobox">` included, adds the text in it instead, ahead of its own
+   * `aria-labelledby` and `aria-label`. An empty one, or a password field, adds its `aria-label`, label, `title`, or
+   * placeholder. Soft hyphens and zero-width spaces are dropped from a name, and non-breaking spaces are kept.
    *
    * Roles that prohibit naming, such as paragraph, code, and an explicit `role="generic"`, have an empty name even
    * with an author label, except an element made editable by its own `contenteditable` attribute that has a
