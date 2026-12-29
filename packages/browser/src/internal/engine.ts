@@ -3356,7 +3356,8 @@ export function engine(
     readonly charging: boolean
     /**
      * Inside a combobox's content that an ARIA reference reads: the descendant role rule applies there, and elements
-     * are read once, again, and against `REPEAT_LIMIT` as the reference's own are.
+     * are read once, again, and against `REPEAT_LIMIT` as the reference's own are. A native label, legend, or caption
+     * in that content doesn't take it: its traversal reads each element once.
      */
     readonly referencedContent: boolean
     /** Inside an `aria-labelledby` traversal, so `aria-labelledby` isn't followed again. */
@@ -5565,8 +5566,8 @@ export function engine(
     // Elsewhere, a descendant in another element's content, a native label, legend, caption, or figcaption included,
     // gives its content only if its role allows it, and one marked as an image gives none
     // A ruby annotation gives its content only through a reference, or to its own name
-    // In a label, what a `<symbol>` holds where it's written gives its text whatever its role, an image's included, but
-    // for a `text`, and a menu's
+    // In a label, what a `<symbol>` holds where it's written gives its text whatever its role, an image's included. A
+    // `text` and a menu are the exceptions: they give only what their role does anywhere else
     const inSymbol = context.undrawn && context.embedded === "native" && isSVGElement(element) &&
       dom.localName(element) !== "text"
     // Inside another element's name, a native control that doesn't render its content as written gives none of it, even
@@ -5656,6 +5657,7 @@ export function engine(
     ...context,
     hiddenReference: context.hiddenReference || hiddenFromAccessibility(element),
     embedded: "native",
+    referencedContent: false,
     referent: element
   })
 
