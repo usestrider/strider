@@ -277,19 +277,19 @@ export const stoppedAt = (events: ReadonlyArray<Adapter.InputEvent>, index: numb
 const keysRunWithoutFrame = new WeakMap<ReadonlyArray<Adapter.InputEvent>, ReadonlyArray<Adapter.InputEvent>>()
 
 /**
- * Records that the frame the pointer input of `events` went to detached under it, taking with it what that input
- * held, so no release of it is owed, however the dispatch ends. `keys` is the key events the browser accepted, which
+ * Records that the frame the pointer input of `events` went to detached or crashed under it, taking with it what that
+ * input held, so no release of it is owed, however the dispatch ends. `keys` is the key events the browser accepted, which
  * the adapter goes on adding to as it sends the rest: what they leave pressed or lifted is still owed.
  */
-export const frameDetached = (
+export const frameTookPointer = (
   events: ReadonlyArray<Adapter.InputEvent>,
   keys: ReadonlyArray<Adapter.InputEvent>
 ): void => {
   keysRunWithoutFrame.set(events, keys)
 }
 
-/** Drops what {@link frameDetached} recorded for `events`: their frame did not take the pointer input with it. */
-export const frameStays = (events: ReadonlyArray<Adapter.InputEvent>): void => {
+/** Drops what {@link frameTookPointer} recorded for `events` by an earlier dispatch of them. */
+export const forgetFrame = (events: ReadonlyArray<Adapter.InputEvent>): void => {
   keysRunWithoutFrame.delete(events)
 }
 

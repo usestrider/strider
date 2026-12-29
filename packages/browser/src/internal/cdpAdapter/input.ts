@@ -746,9 +746,9 @@ const leaveSessions = Effect.fnUntraced(function*(
 /**
  * Whether a command's failure is an out-of-process frame's session detaching from a page that lives on, as when its
  * iframe is removed or navigates to another process. A crashed frame stays a failure, and so does a closing page,
- * whose frames' sessions detach too. The frame takes the pointer input it held with it, which is recorded as soon as
- * the session is seen to have detached: the gesture may yet fail or be cut short, and owes no release of it then.
- * `keys` is the key events the browser accepted.
+ * whose frames' sessions detach too. A frame that detaches or crashes takes the pointer input it held with it, which
+ * is recorded as soon as the command says so: the gesture may yet fail or be cut short, and owes no release of it
+ * then. `keys` is the key events the browser accepted.
  */
 const frameDetached = Effect.fnUntraced(function*(
   state: State,
@@ -761,15 +761,15 @@ const frameDetached = Effect.fnUntraced(function*(
   if (target === page.target) return false
   if (error.reason._tag !== "Protocol") return false
   const reason = error.reason.error.reason
-  if (reason._tag !== "SessionEnded" || reason.why !== "detached") return false
-  Gestures.frameDetached(events, keys)
+  // A session also ends when the connection or the model is lost, which says nothing of what its frame holds
+  if (reason._tag !== "SessionEnded" || (reason.why !== "detached" && reason.why !== "crashed")) return false
+  Gestures.frameTookPointer(events, keys)
+  // A crash leaves the session open, so there is no end to wait for
+  if (reason.why === "crashed") return false
   // The reply that says the session ended can come ahead of the model's word of it
   yield* target.session.ended
   yield* Responses.waitDelivered(state, "Input.dispatchMouseEvent")
-  if (rendererGone(target)) {
-    Gestures.frameStays(events)
-    return false
-  }
+  if (rendererGone(target)) return false
   if (page.ended || page.closing !== undefined) return false
   state.heldButtons.delete(page.id)
   state.touchCapture.delete(page.id)
@@ -829,7 +829,7 @@ export const dispatchInput = Effect.fnUntraced(
   ) {
     // Whatever fails before the first command is written sent nothing
     const page = yield* pageOf(state, id).pipe(Effect.mapError(Adapter.unsent))
-    Gestures.frameStays(events)
+    Gestures.forgetFrame(events)
     // Keys and text go to the focused element, with no hit testing
     const pointer = events.some((event) => event._tag !== "Key" && event._tag !== "InsertText")
     const landed = !pointer ? [] : yield* Effect.forEach(
