@@ -182,6 +182,7 @@ const errorNavigation = (
  * restore and the restored realms, but creates no context for the frames, which only `browsingContext.getTree` lists.
  */
 const restoring = Effect.fnUntraced(function*() {
+  const observed = yield* Deferred.make<void>()
   const asked = yield* Deferred.make<void>()
   const tree = yield* Deferred.make<{ result: unknown; received: number }, Protocol.ProtocolError>()
   const realmOf = (context: string) => ({
@@ -209,7 +210,7 @@ const restoring = Effect.fnUntraced(function*() {
       command.method === "browsingContext.getTree"
         ? Effect.andThen(Deferred.succeed(asked, undefined), Deferred.await(tree))
         : Effect.succeed({ result: { realms: [realmOf(command.params.context!)] }, received: 100 }),
-    drainObserved: Effect.void
+    drainObserved: Deferred.await(observed)
   } as unknown as ProtocolClient.Session
   const world = yield* withPage({}, {}, root)
   const { facts, page, realm, state } = world
@@ -243,6 +244,8 @@ const restoring = Effect.fnUntraced(function*() {
   yield* event("script.realmDestroyed", { realm: realm.bidi }, 2)
   yield* event("script.realmCreated", { ...realmOf(page.bidi), realm: "R2" }, 3)
   yield* event("script.realmCreated", realmOf("F1"), 4)
+  // The traversal drains these events before reading location.href and the tree. Joining it waits for both.
+  yield* Deferred.succeed(observed, undefined)
   return {
     ...world,
     event,
@@ -250,9 +253,9 @@ const restoring = Effect.fnUntraced(function*() {
     /** Waits until the restore has asked for the page's tree. */
     asked: Deferred.await(asked),
     /** Answers the tree, read at receive sequence 10, with the frames given. */
-    answer: (frames: ReadonlyArray<unknown>) =>
+    answer: (frames: ReadonlyArray<unknown>, url = "http://past.example/") =>
       Deferred.succeed(tree, {
-        result: { contexts: [{ ...info(page.bidi, "", frames), parent: null }] },
+        result: { contexts: [{ ...info(page.bidi, "", frames), url, parent: null }] },
         received: 10
       }),
     fail: Deferred.fail(
@@ -285,6 +288,42 @@ const restoring = Effect.fnUntraced(function*() {
 })
 
 describe("BidiAdapter state", () => {
+  it.effect("ends the restore when the restored page updates its history during the frame lookup", () =>
+    Effect.gen(function*() {
+      const restore = yield* restoring()
+      yield* restore.asked
+      // A persisted pageshow handler calls history.replaceState after location.href was read.
+      const url = "http://past.example/after"
+      yield* restore.event("browsingContext.historyUpdated", { context: restore.page.bidi, url, timestamp: 2 }, 9)
+      yield* restore.answer([restore.info("F1", "C1")], url)
+      yield* restore.restored
+      assert.strictEqual(restore.page.document?.url, url)
+      assert.deepStrictEqual(restore.frames(), ["F1"])
+    }))
+
+  for (const source of ["tree", "contextCreated"] as const) {
+    it.effect(`keeps a frame navigation committed after the restore's tree reply (frame from ${source})`, () =>
+      Effect.gen(function*() {
+        const restore = yield* restoring()
+        yield* restore.asked
+        const context = source === "tree" ? "F1" : "F2"
+        const frames = [restore.info("F1", "C1")]
+        if (source === "contextCreated") {
+          yield* restore.event("browsingContext.contextCreated", {
+            ...restore.info(context, "C1"),
+            url: "about:blank"
+          }, 11)
+        }
+        const next = { context, navigation: "next", url: "http://past.example/new", timestamp: 2 }
+        yield* restore.event("browsingContext.navigationStarted", next, 12)
+        yield* restore.event("browsingContext.navigationCommitted", { ...next, timestamp: 3 }, 13)
+        yield* restore.answer(frames)
+        yield* restore.restored
+        const frame = Array.from(restore.page.children).find((child) => child.bidi === context)
+        assert.strictEqual(frame?.document?.url, next.url)
+      }))
+  }
+
   it.effect("adds a restored page's frames, nested ones too, and their realms as the restore commits", () =>
     Effect.gen(function*() {
       const restore = yield* restoring()
