@@ -3877,7 +3877,8 @@ export function engine(
    * `display: none` or `visibility: hidden` pseudo-element contributes nothing, nor does one of an element with no
    * box, as in a `display: none` subtree, which has none although `getComputedStyle` gives its `content`. A rendered
    * `display: contents` element has no box of its own and keeps its generated text, as does what a `<select>` holds
-   * (`rendersPseudos`). One that isn't inline is separated by spaces.
+   * (`rendersPseudos`). One that isn't laid out inline is separated by spaces: `contents`, `inline list-item`, and the
+   * ruby displays are, as `inline` is.
    */
   const cssContent = (
     element: Element,
@@ -3896,7 +3897,10 @@ export function engine(
     if (!hidden && object !== undefined && !rendersObjectFallback(object) && !readsObjectPseudo(object, style)) {
       return undefined
     }
-    return style.display === "inline" || style.display === "" ? content : separated(content)
+    const { display } = style
+    return laysOutInline(display) || display === "contents" || display === "" || display.startsWith("ruby")
+      ? content
+      : separated(content)
   }
 
   /** The parent of a node in the flat tree: an assigned node's slot, a shadow root's host, else its parent element. */
