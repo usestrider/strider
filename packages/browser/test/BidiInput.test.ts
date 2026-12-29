@@ -3,9 +3,11 @@
  */
 import { assert, describe, it } from "@effect/vitest"
 import * as Effect from "effect/Effect"
+import * as Exit from "effect/Exit"
 import * as Option from "effect/Option"
 import * as Adapter from "../src/internal/adapter.ts"
 import * as Kit from "../src/internal/adapterKit.ts"
+import * as Contexts from "../src/internal/bidiAdapter/contexts.ts"
 import * as Evaluation from "../src/internal/bidiAdapter/evaluation.ts"
 import { contentFrame, dispatchInput, setFilesError } from "../src/internal/bidiAdapter/input.ts"
 import * as Navigation from "../src/internal/bidiAdapter/navigation.ts"
@@ -98,6 +100,7 @@ const crossSiteFrame = Effect.fnUntraced(function*(
   const handlers = Kit.handlers<BidiState.Event>()
   Navigation.register(handlers)
   Evaluation.register(handlers)
+  Contexts.register(handlers)
   let received = 0
   const event = (method: string, params: unknown) =>
     Effect.suspend(() => {
@@ -386,4 +389,227 @@ describe("BiDi setFilesError", () => {
       assert.strictEqual(error.reason.error, protocol)
     }
   })
+})
+
+const unclassified = (code: string) =>
+  new Protocol.ProtocolError({
+    reason: new Protocol.Rejected({
+      method: "input.performActions",
+      reason: "Unrecognized",
+      code: "unknown error",
+      description: `[Exception... "(null)"  nsresult: "${code}"]`
+    })
+  })
+
+const outOfBounds = new Protocol.ProtocolError({
+  reason: new Protocol.Rejected({
+    method: "input.performActions",
+    reason: "InvalidArgument",
+    code: "move target out of bounds",
+    description: ""
+  })
+})
+
+const failure = unclassified("0x80004005 (NS_ERROR_FAILURE)")
+const veto = unclassified("0x80570027 (NS_ERROR_XPC_SECURITY_MANAGER_VETO)")
+
+const navigationStarted = (context: string, navigation = "next") => ({
+  context,
+  navigation,
+  timestamp: 0,
+  url: "http://127.0.0.1/next"
+})
+
+/** One performActions command, as the adapter sent it. */
+interface Performed {
+  readonly context: string
+  readonly type: string
+  readonly actions: ReadonlyArray<string>
+}
+
+/**
+ * Dispatches `events` into the frame, or the page, where `answer` is each command's fate: the events the browser
+ * sends before its reply, and the rejection it replies with, if any.
+ */
+const dispatching = Effect.fnUntraced(function*(
+  into: "frame" | "page",
+  events: ReadonlyArray<object>,
+  answer: (
+    performed: Performed,
+    event: (method: string, params: unknown) => Effect.Effect<void>,
+    index: number
+  ) => Effect.Effect<Protocol.ProtocolError | void>,
+  before?: (event: (method: string, params: unknown) => Effect.Effect<void>) => Effect.Effect<void>
+) {
+  const sent: Array<Performed> = []
+  let emit: (method: string, params: unknown) => Effect.Effect<void>
+  const { frame, page, state } = yield* crossSiteFrame((command, event) =>
+    Effect.gen(function*() {
+      emit = event
+      if (command.method !== "input.performActions") return {}
+      const source = command.params.actions[0]
+      const performed = {
+        context: command.params.context,
+        type: source.type,
+        actions: source.actions.map((action: { type: string }) => action.type)
+      }
+      sent.push(performed)
+      const rejection = yield* answer(performed, emit, sent.length - 1)
+      return rejection === undefined ? {} : yield* Effect.fail(rejection)
+    })
+  )
+  if (before !== undefined) {
+    yield* before((method, params) =>
+      Effect.suspend(() => {
+        const handlers = Kit.handlers<BidiState.Event>()
+        Navigation.register(handlers)
+        handlers.apply(method, params, { state, received: 0 })
+        return state.buffer.flush
+      })
+    )
+  }
+  const matrix = Matrix.translation(10, 10)
+  const exit = yield* dispatchInput(
+    state,
+    page.id,
+    events as ReadonlyArray<Adapter.InputEvent>,
+    into === "frame" ? { frame: frame.id, matrix, path: [{ frame: frame.id, matrix }] } : undefined,
+    into === "frame" ? undefined : [page.id]
+  ).pipe(Effect.exit)
+  return { exit, sent }
+})
+
+const at = { x: 160, y: 85, button: "left" }
+const move = { _tag: "Mouse", type: "move", ...at }
+const down = { _tag: "Mouse", type: "down", ...at }
+const up = { _tag: "Mouse", type: "up", ...at }
+const click = [move, down, up]
+const shift = (type: "down" | "up") => ({ _tag: "Key", type, key: "Shift", code: "ShiftLeft" })
+
+const pressing = (performed: Performed) => performed.actions.includes("pointerDown")
+
+describe("BiDi input that navigates the document it goes to", () => {
+  it.effect("is cut short on a whole page, releasing on the page", () =>
+    Effect.gen(function*() {
+      const { exit, sent } = yield* dispatching("page", click, (performed, event) =>
+        pressing(performed)
+          ? Effect.as(event("browsingContext.navigationStarted", navigationStarted("page")), failure)
+          : Effect.void)
+      assert.deepStrictEqual(exit, Exit.succeed({ presses: 1 }))
+      assert.deepStrictEqual(sent.at(-1), { context: "page", type: "pointer", actions: ["pointerUp"] })
+    }))
+
+  it.effect("is cut short in a frame whose press navigates the top page, which takes the frame", () =>
+    Effect.gen(function*() {
+      const { exit, sent } = yield* dispatching("frame", click, (performed, event) =>
+        pressing(performed)
+          ? Effect.gen(function*() {
+            yield* event("browsingContext.navigationStarted", navigationStarted("page"))
+            yield* event("browsingContext.contextDestroyed", {
+              context: "frame",
+              url: "http://localhost/",
+              userContext: "default",
+              originalOpener: null,
+              parent: "page",
+              children: []
+            })
+            return veto
+          })
+          : Effect.void)
+      assert.deepStrictEqual(exit, Exit.succeed({ presses: 1 }))
+      // The frame is gone, and what it held with it
+      assert.isTrue(pressing(sent.at(-1)!))
+    }))
+
+  it.effect("releases on the frame that navigated, not the page", () =>
+    Effect.gen(function*() {
+      const { exit, sent } = yield* dispatching("frame", click, (performed, event) =>
+        pressing(performed)
+          ? Effect.as(event("browsingContext.navigationStarted", navigationStarted("frame")), failure)
+          : Effect.void)
+      assert.deepStrictEqual(exit, Exit.succeed({ presses: 1 }))
+      assert.deepStrictEqual(sent.at(-1), { context: "frame", type: "pointer", actions: ["pointerUp"] })
+    }))
+
+  it.effect("is cut short at a second press, whose button it releases once", () =>
+    Effect.gen(function*() {
+      const { exit, sent } = yield* dispatching("page", [move, down, up, down, up], (performed, event) =>
+        pressing(performed)
+          ? Effect.as(event("browsingContext.navigationStarted", navigationStarted("page")), failure)
+          : Effect.void)
+      assert.deepStrictEqual(exit, Exit.succeed({ presses: 2 }))
+      assert.deepStrictEqual(
+        sent.filter((each) =>
+          !pressing(each)
+        ),
+        [
+          { context: "page", type: "pointer", actions: ["pointerUp"] }
+        ]
+      )
+    }))
+
+  it.effect("releases the modifier it held for the gesture", () =>
+    Effect.gen(function*() {
+      const { exit, sent } = yield* dispatching(
+        "frame",
+        [shift("down"), ...click, shift("up")],
+        (performed, event) =>
+          pressing(performed)
+            ? Effect.as(event("browsingContext.navigationStarted", navigationStarted("frame")), failure)
+            : Effect.void
+      )
+      assert.deepStrictEqual(exit, Exit.succeed({ presses: 1 }))
+      assert.deepStrictEqual(sent.slice(-2), [
+        { context: "frame", type: "pointer", actions: ["pointerUp"] },
+        { context: "frame", type: "key", actions: ["keyUp"] }
+      ])
+    }))
+
+  it.effect("drops a release the navigation rejects too, and sends the rest", () =>
+    Effect.gen(function*() {
+      const { exit, sent } = yield* dispatching(
+        "page",
+        [shift("down"), ...click, shift("up")],
+        (_, event, index) =>
+          index === 0
+            ? Effect.void
+            : Effect.as(event("browsingContext.navigationStarted", navigationStarted("page")), failure)
+      )
+      assert.deepStrictEqual(exit, Exit.succeed({ presses: 1 }))
+      assert.deepStrictEqual(sent.slice(-2).map((each) => each.actions), [["pointerUp"], ["keyUp"]])
+    }))
+
+  it.effect("fails where a release is refused for another reason", () =>
+    Effect.gen(function*() {
+      const { exit } = yield* dispatching("page", click, (performed, event) =>
+        pressing(performed)
+          ? Effect.as(event("browsingContext.navigationStarted", navigationStarted("page")), failure)
+          : Effect.succeed(outOfBounds))
+      assert.isTrue(Exit.isFailure(exit))
+    }))
+
+  it.effect("fails on the same rejection with no navigation", () =>
+    Effect.gen(function*() {
+      const { exit, sent } = yield* dispatching("page", click, () => Effect.succeed(failure))
+      assert.isTrue(Exit.isFailure(exit))
+      assert.strictEqual(sent.length, 1)
+    }))
+
+  it.effect("fails on the same rejection where the navigation started before the input", () =>
+    Effect.gen(function*() {
+      const { exit } = yield* dispatching(
+        "page",
+        click,
+        () => Effect.succeed(failure),
+        (event) => event("browsingContext.navigationStarted", navigationStarted("page", "earlier"))
+      )
+      assert.isTrue(Exit.isFailure(exit))
+    }))
+
+  it.effect("fails on a rejection it knows, though a navigation started", () =>
+    Effect.gen(function*() {
+      const { exit } = yield* dispatching("page", click, (_, event) =>
+        Effect.as(event("browsingContext.navigationStarted", navigationStarted("page")), outOfBounds))
+      assert.isTrue(Exit.isFailure(exit))
+    }))
 })
