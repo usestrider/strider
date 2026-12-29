@@ -1949,41 +1949,78 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
       )
 
       it.effect(
-        "keeps a frame's focus when another frame of its origin navigates to another",
+        "keeps the page focused when a returning frame removes itself in its first script",
         () =>
           Effect.gen(function*() {
             if (!(yield* supports("emulation.focus"))) return
             const { origin, crossSite } = yield* site
             const third = origin.replace("127.0.0.1", "other.localhost")
-            const child = fixtureUrl(
-              crossSite,
-              `<input><script>onmessage=e=>e.source.postMessage(document.hasFocus(),"*")</script>`
-            )
-            const html = `<iframe id="first" src="${child}"></iframe><iframe id="second" src="${child}"></iframe>`
+            const home = fixtureUrl(origin, `<script>top.document.querySelector("iframe").remove()</script>`)
+            const away = fixtureUrl(third, `<script>onmessage=()=>location.href=${JSON.stringify(home)}</script>`)
+            const middle = `<iframe src="${away}"></iframe>`
+            const html = `<iframe src="${fixtureUrl(crossSite, middle)}"></iframe>`
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* newPage
               yield* page.goto(fixtureUrl(origin, html), { waitUntil: "load" })
-              yield* page.frame(page.locator("#second")).locator("input").click()
               yield* newPage
-              const focused = page.evaluateInMainWorld(() =>
-                new Promise<boolean>((resolve) => {
-                  addEventListener("message", (event) => resolve(event.data), { once: true })
-                  document.querySelector<HTMLIFrameElement>("#second")!.contentWindow!.postMessage("focus?", "*")
-                })
-              )
+              const focused = page.evaluateInMainWorld(() => document.hasFocus())
               assert.isTrue(yield* focused)
-              yield* page.evaluateInMainWorld(
-                (url) =>
-                  new Promise<void>((resolve) => {
-                    const first = document.querySelector<HTMLIFrameElement>("#first")!
-                    first.onload = () => resolve()
-                    first.src = url
-                  }),
-                fixtureUrl(third, "<p>away</p>")
-              )
+              // The new document can remove its enclosing iframe before the adapter hears back from its session.
+              yield* page.evaluateInMainWorld(() => window[0]![0]!.postMessage("go", "*"))
+              yield* page.locator("iframe").pipe(Expect.toHaveCount(0))
               assert.isTrue(yield* focused)
             }))
           }),
+        timeout
+      )
+
+      const siblingFocus = Effect.fnUntraced(function*(sandboxed: boolean) {
+        if (!(yield* supports("emulation.focus"))) return
+        const { origin, crossSite } = yield* site
+        const third = origin.replace("127.0.0.1", "other.localhost")
+        const child = fixtureUrl(
+          crossSite,
+          `<input><script>onmessage=e=>e.source.postMessage(document.hasFocus(),"*")</script>`
+        )
+        const attributes = sandboxed ? `sandbox="allow-scripts"` : ""
+        const html = `<iframe ${attributes} id="first" src="${child}"></iframe>
+              <iframe ${attributes} id="second" src="${child}"></iframe>`
+        yield* Effect.scoped(Effect.gen(function*() {
+          // WebKit cannot export an opaque origin's storage when checking the shared context.
+          const open = sandboxed ? (yield* Browser.newContext()).newPage : newPage
+          const page = yield* open
+          yield* page.goto(fixtureUrl(origin, html), { waitUntil: "load" })
+          yield* page.frame(page.locator("#second")).locator("input").click()
+          yield* open
+          const focused = page.evaluateInMainWorld(() =>
+            new Promise<boolean>((resolve) => {
+              addEventListener("message", (event) => resolve(event.data), { once: true })
+              document.querySelector<HTMLIFrameElement>("#second")!.contentWindow!.postMessage("focus?", "*")
+            })
+          )
+          assert.isTrue(yield* focused)
+          yield* page.evaluateInMainWorld(
+            (url) =>
+              new Promise<void>((resolve) => {
+                const first = document.querySelector<HTMLIFrameElement>("#first")!
+                first.onload = () => resolve()
+                first.src = url
+              }),
+            fixtureUrl(third, "<p>away</p>")
+          )
+          assert.isTrue(yield* focused)
+        }))
+      })
+
+      it.effect(
+        "keeps a frame's focus when another frame of its origin navigates to another",
+        () => siblingFocus(false),
+        timeout
+      )
+
+      it.effect(
+        "keeps a sandboxed frame's focus when its sandboxed sibling navigates to another site",
+        () => siblingFocus(true),
         timeout
       )
 
