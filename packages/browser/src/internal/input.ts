@@ -740,7 +740,9 @@ const mouse = (
 /** Moves from the pointer's position to `to`, in `steps` events, the last at `to`. */
 const path = (from: Point, to: Point, steps: number): Array<Point> =>
   Array.from({ length: Math.max(1, steps) }, (_, index) => {
-    const share = (index + 1) / Math.max(1, steps)
+    // The last is `to` itself: `from + (to - from)` can round to a neighbor, and a release is matched to it
+    if (index + 1 >= steps) return to
+    const share = (index + 1) / steps
     return { x: from.x + (to.x - from.x) * share, y: from.y + (to.y - from.y) * share }
   })
 
