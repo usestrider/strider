@@ -1507,8 +1507,8 @@ export interface AdapterConnection {
   readonly contentFrame: (node: NodeBinding) => Effect.Effect<Option.Option<Target.NavigableId>, AdapterError>
   /**
    * The deepest element that has a document's focus, through open and closed shadow roots, asked in `world`: `None`
-   * where the document has none. A frame element is answered as itself. Only a backend whose `textInsertion` is
-   * `"native"` is asked.
+   * where the document has none. A frame element is answered as itself. Fails as `Unsupported` where the backend
+   * can't see into closed shadow roots.
    */
   readonly focusedElement: (
     document: Target.DocumentId,

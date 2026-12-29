@@ -380,7 +380,7 @@ export const playwrightComparison = async (options: {
     runs,
     browser,
     playwrightFirefox: browser === "firefox" ? playwrightFirefox(roots.driver) : undefined,
-    // Two of these, with the builds before them, fit the job's 120 minutes
+    // Two of these, with the builds before them, fit the job's time limit
     deadlineMs: 45 * 60_000,
     env: process.env
   })

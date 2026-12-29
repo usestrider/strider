@@ -587,6 +587,12 @@ export type Request =
     readonly op: "insert"
     readonly text: string
     readonly beforeInput: boolean
+    /** The document has child frames: answer `FocusHidden` where the focus may be in one the script can't see. */
+    readonly frames?: boolean
+    /** The focus was found to be in this document, so insert here without asking where it is. */
+    readonly here?: boolean
+    /** This document said it has the focus: answer `FocusLeft` where it no longer does. */
+    readonly claimed?: boolean
     /** For a fill: answer that nothing was inserted when the element is unchanged and can't take text. */
     readonly fill?: boolean
   }
@@ -920,6 +926,13 @@ export const Response = Schema.Union([
   Schema.TaggedStruct("Insertion", { nothing: Schema.Boolean }),
   /** The focused element shows a document: the `index`th element, from 0, that a `selector` query finds. */
   Schema.TaggedStruct("InFrame", { selector: Schema.String, index: Schema.Number }),
+  /**
+   * The focus may be in a frame inside a closed shadow root, so nothing was inserted. `kept` when the element that
+   * has the focus, as far as the script sees, takes text itself or is only the body.
+   */
+  Schema.TaggedStruct("FocusHidden", { kept: Schema.Boolean }),
+  /** The document no longer has the focus it said it had, so nothing was inserted. */
+  Schema.TaggedStruct("FocusLeft", {}),
   Schema.TaggedStruct("HasFocus", { focused: Schema.Boolean }),
   Schema.TaggedStruct("FillGuard", {
     blocked: Schema.NullOr(Schema.String),
@@ -1135,6 +1148,7 @@ const constructorNames = [
   "ShadowRoot",
   "Text",
   "TypeError",
+  "URL",
   "WeakMap",
   "WeakRef",
   "XMLSerializer",
@@ -1253,6 +1267,7 @@ export function engine(
   const DOMTokenList = constructorOf("DOMTokenList")
   const Range = constructorOf("Range")
   const SVGElement = constructorOf("SVGElement")
+  const URL = constructorOf("URL")
   const Selection = constructorOf("Selection")
   const ShadowRoot = constructorOf("ShadowRoot")
   const Text = constructorOf("Text")
@@ -1322,6 +1337,8 @@ export function engine(
     firstChild: getter(Node.prototype, "firstChild"),
     nextSibling: getter(Node.prototype, "nextSibling"),
     textContent: getter(Node.prototype, "textContent"),
+    baseURI: getter(Node.prototype, "baseURI"),
+    documentURL: getter(Document.prototype, "URL"),
     isConnected: getter(Node.prototype, "isConnected"),
     getRootNode: method(Node.prototype, "getRootNode"),
     contains: method(Node.prototype, "contains"),
@@ -2312,8 +2329,10 @@ export function engine(
   ])
 
   /**
-   * Roles that also take their name from content as a descendant of the target's own content, after w3c/aria#1821,
-   * as Chromium and Firefox do. A descendant of another role, such as a nested tree item's group, contributes nothing.
+   * Roles that also give their content as a descendant of another element's content, or of a native label, legend,
+   * caption, or figcaption, after w3c/aria#1821, as Chromium does; Firefox counts a group or an alert too. A
+   * descendant of another role, such as a nested tree item's group or an image, contributes none of its content, apart
+   * from `countsDespiteRole`'s and, in those native ones, what a `<symbol>` holds where it's written.
    */
   const NAME_FROM_CONTENT_DESCENDANT = new Set([
     "caption",
@@ -2541,6 +2560,19 @@ export function engine(
     "sectionfooter",
     "sectionheader",
     "suggestion"
+  ])
+
+  /**
+   * Roles Chromium reads as part of the content around them when one is the first it knows among an element's `role`
+   * tokens, whatever role `explicitRole` falls back to.
+   */
+  const CONTENT_ROLES: ReadonlySet<string> = new Set([
+    "doc-backlink",
+    "doc-biblioref",
+    "doc-glossref",
+    "doc-noteref",
+    "doc-subtitle",
+    "graphics-object"
   ])
 
   /** The first `role` token the engine or Chromium knows, which can be one `explicitRole` skips; `null` for none. */
@@ -3251,14 +3283,23 @@ export function engine(
     readonly hiddenReference: boolean
     /**
      * Where the node is: the target itself, a descendant in the target's own content, or inside the innermost
-     * traversal that started elsewhere, where every descendant counts: an ARIA reference (`aria-labelledby`,
-     * `aria-describedby` or `aria-errormessage`), or a native label, legend or caption, which alone leaves out a ruby
-     * annotation. Only inside an ARIA reference does a table with a caption give its cells.
+     * traversal that started elsewhere: an ARIA reference (`aria-labelledby`, `aria-describedby` or
+     * `aria-errormessage`), where every descendant counts, or a native label, legend or caption, where a descendant
+     * counts as it does in the target's own content. Only inside an ARIA reference does a table with a caption give its
+     * cells.
      */
     readonly embedded: "self" | "descendant" | "reference" | "native"
     /** The element the innermost reference or label traversal started from, or `null` outside one. */
     readonly referent: Element | null
     readonly includeHidden: boolean
+    /** The elements whose copies, each drawn by a `<use>`, the traversal is inside, the innermost last. */
+    readonly copies: ReadonlyArray<Element>
+    /** The copies inside another copy read for this name so far, and what each copied `<switch>` chooses. */
+    readonly copied: { nested: number; readonly branches: SwitchBranches }
+    /** How many elements deep in copies the traversal is, counted through every copy it's inside. */
+    readonly copyDepth: number
+    /** Inside a `<symbol>` where it's written, which draws nothing, so in an element's content only its text counts. */
+    readonly undrawn: boolean
     /**
      * What a traversal reports back: whether a field's text is in the name, the last element named by its content,
      * the last named by its CSS content's alternative text, whether a block box was inside, and what of it Chromium's
@@ -3277,6 +3318,138 @@ export function engine(
       renders: boolean
       inTree: boolean
     }
+  }
+
+  /** Whether an SVG element of this name is one a `<use>` can draw a copy of. */
+  const useTarget = (name: string): boolean =>
+    // Asked of each name, since a set made from another reads it as the engine loads, on a page that may have none
+    name !== "foreignObject" && (SVG_DRAWN.has(name) || name === "switch" || name === "symbol" || name === "text")
+
+  /** Whether a `<use>`'s copy keeps an element that its target contains. */
+  const keptInCopy = (element: Element): boolean =>
+    isSVGElement(element) && (useTarget(dom.localName(element)) || SVG_UNDRAWN.has(dom.localName(element)))
+
+  /** Whether an element is an SVG `<title>` or `<desc>`. */
+  const isTitleOrDesc = (element: Element): boolean =>
+    isSVGElement(element) && (dom.localName(element) === "title" || dom.localName(element) === "desc")
+
+  /** Whether a `<use>`'s copy keeps an element without drawing it, so only a reference, or its parent's name, reads it. */
+  const keptUndrawn = (element: Element): boolean =>
+    isTitleOrDesc(element) || (isSVGElement(element) && dom.localName(element) === "metadata")
+
+  const withoutFragment = (url: string): string => url.replace(/#.*$/s, "")
+
+  /** Whether a URL with a fragment is this document's own address. One that can't be parsed isn't. */
+  const inThisDocument = (url: string): boolean => {
+    // Outside the `try`, so a page without the constructor fails the query instead of reading as another document
+    const own = new URL(dom.documentURL(document)).href
+    try {
+      return withoutFragment(new URL(url, dom.baseURI(document)).href) === withoutFragment(own)
+    } catch {
+      return false
+    }
+  }
+
+  /**
+   * Whether an element is in a copy of `target`: it is `target`, or inside it through elements that `keeps` accepts,
+   * itself included.
+   */
+  const inCopy = (element: Element, target: Element, keeps: (element: Element) => boolean): boolean => {
+    for (let current: Element | null = element; current !== null; current = dom.parentElement(current)) {
+      if (current === target) return true
+      if (!keeps(current)) return false
+    }
+    return false
+  }
+
+  /** Whether a copy holds an element, given that it holds its parent. An ARIA name reference finds what it holds. */
+  const heldInCopy = (element: Element): boolean => keptInCopy(element) || keptUndrawn(element)
+
+  /**
+   * The child a copied `<switch>` chooses: the first with no condition on the browser, so not one for a language or an
+   * extension. A `<title>`, `<desc>` or `<metadata>` takes no condition, and is chosen though it draws nothing.
+   */
+  const switchBranch = (element: Element): Element | undefined =>
+    elementsOf(dom.children(element)).find((child) =>
+      keptUndrawn(child) || (keptInCopy(child) && !dom.hasAttribute(child, "systemLanguage") &&
+        !dom.hasAttribute(child, "requiredExtensions"))
+    )
+
+  /** What each copied `<switch>` chooses, kept for one name, since every child of a `<switch>` asks. */
+  type SwitchBranches = Map<Element, Element | undefined>
+
+  /** Whether a copy draws an element, given that it draws its parent: a `<switch>` draws one child. */
+  const drawnInCopy = (element: Element, branches: SwitchBranches): boolean => {
+    if (!keptInCopy(element)) return false
+    const parent = dom.parentElement(element)
+    if (parent === null || !isSVGElement(parent) || dom.localName(parent) !== "switch") return true
+    if (!branches.has(parent)) branches.set(parent, switchBranch(parent))
+    return branches.get(parent) === element
+  }
+
+  /**
+   * How many copies inside another copy one name reads. Symbols that use each other, twice a level, hold exponentially
+   * many copies, even in a sprite the browser never draws. A `<use>` on the page itself isn't limited, as the page
+   * bounds those.
+   */
+  const NESTED_COPIES = 500
+
+  /**
+   * How many elements deep in copies one name reads. A browser nests what it parses 512 deep at most, which bounds the
+   * traversal of a page, but each symbol that uses another adds its own depth, until the traversal overflows the stack.
+   */
+  const COPY_DEPTH = 256
+
+  /** A URL's fragment, percent-decoded, or as written where its escapes aren't UTF-8. */
+  const decodedFragment = (fragment: string): string => {
+    try {
+      return decodeURIComponent(fragment)
+    } catch {
+      return fragment
+    }
+  }
+
+  /**
+   * The element a `<use>` draws a copy of, from the same tree: the one its `href`, or else its older `xlink:href`,
+   * names. `null` for one in another document, which can't be read, for an element that isn't drawn so, and for one
+   * the `<use>` is inside, or is already a copy of, which would never end.
+   */
+  const usedElement = (use: Element, copies: ReadonlyArray<Element>): Element | null => {
+    const href = (dom.getAttribute(use, "href") ??
+      dom.getAttributeNS(use, "http://www.w3.org/1999/xlink", "href") ?? "").trim()
+    const hash = href.indexOf("#")
+    // A fragment alone names this document whatever its base
+    if (hash < 0 || (hash > 0 && !inThisDocument(href))) return null
+    const id = decodedFragment(href.slice(hash + 1))
+    const target = id === "" ? null : byId(use, id)
+    if (target === null || !isSVGElement(target) || !useTarget(dom.localName(target))) return null
+    if (copies.includes(target)) return null
+    for (let current: Element | null = use; current !== null; current = composedParent(current)) {
+      if (current === target) return null
+    }
+    return target
+  }
+
+  /**
+   * Whether an element is the `<symbol>` a copy is of. A `<symbol>` is drawn only in a copy, and some browsers give it
+   * `display: none` where it's written.
+   */
+  const copiedSymbol = (element: Element, copies: ReadonlyArray<Element>): boolean =>
+    element === copies[copies.length - 1] && dom.localName(element) === "symbol"
+
+  /**
+   * Whether an element is hidden in the copy a `<use>` draws of it: by its own `aria-hidden`, `display` or
+   * `visibility`, and not by what is around it where it's written, such as a hidden sprite. The traversal reaches it
+   * from the target down, and stops at what hides the rest.
+   */
+  const hiddenInCopy = (element: Element, copies: ReadonlyArray<Element>): boolean => {
+    if (ariaHidden(element)) return true
+    const style = getComputedStyle(element)
+    if (style.display === "none" && !copiedSymbol(element, copies)) return true
+    if (style.visibility === "visible") return false
+    // Inherited from what hides the sprite, unless the parent is visible
+    const parent = flatParent(element)
+    return parent === null || getComputedStyle(parent).visibility === "visible"
   }
 
   /** What separates the ids of an ID reference list: ASCII whitespace, so a non-breaking space can be part of an id. */
@@ -3316,19 +3489,38 @@ export function engine(
     return Array.from(REFERENCES[attribute]?.(element) ?? [])
   }
 
+  /** The elements an element owns through `aria-owns`, inside a `<use>`'s copy only those the copy draws. */
+  const ownedElements = (element: Element, context: NameContext): Array<Element> => {
+    const owned = referencedElements(element, "aria-owns")
+    const target = context.copies[context.copies.length - 1]
+    return target === undefined
+      ? owned
+      : owned.filter((each) => inCopy(each, target, (kept) => drawnInCopy(kept, context.copied.branches)))
+  }
+
   const RANGE_ROLES = new Set(["meter", "progressbar", "scrollbar", "slider", "spinbutton"])
   const embeddedControlRole = (role: string | null): boolean =>
     role === "textbox" || role === "searchbox" || role === "combobox" || role === "listbox" || role === "menu" ||
     (role !== null && RANGE_ROLES.has(role))
 
-  /** The elements an element contains or owns through `aria-owns`, in that order. */
-  const ownedDescendants = (element: Element): Array<Element> => {
-    const out = nodesOf(dom.querySelectorAll(element, "*"))
-    for (const owned of referencedElements(element, "aria-owns")) {
-      out.push(owned, ...nodesOf(dom.querySelectorAll(owned, "*")))
-    }
-    return out
+  /** The elements an element contains, inside a `<use>`'s copy only those the copy draws. */
+  const drawnDescendants = (element: Element, context: NameContext): Array<Element> => {
+    const all = nodesOf(dom.querySelectorAll(element, "*"))
+    if (context.copies.length === 0) return all
+    // In document order, so each element's parent is decided before it
+    const drawn = new Set<Element | null>([element])
+    return all.filter((each) => {
+      const draws = drawn.has(dom.parentElement(each)) && drawnInCopy(each, context.copied.branches)
+      if (draws) drawn.add(each)
+      return draws
+    })
   }
+
+  /** The elements an element contains or owns through `aria-owns`, in that order. */
+  const ownedDescendants = (element: Element, context: NameContext): Array<Element> => [
+    ...drawnDescendants(element, context),
+    ...ownedElements(element, context).flatMap((owned) => [owned, ...drawnDescendants(owned, context)])
+  ]
 
   /**
    * A native option's label, as Chromium names it: its `label` attribute unless that's empty, else its text as
@@ -3355,11 +3547,11 @@ export function engine(
         return chosen.map(optionLabel).join(" ")
       }
       const listbox = role === "combobox"
-        ? ownedDescendants(element).find((each) => roleOf(each) === "listbox")
+        ? ownedDescendants(element, context).find((each) => roleOf(each) === "listbox")
         : element
       const selected = listbox === undefined ?
         [] :
-        ownedDescendants(listbox).filter((each) =>
+        ownedDescendants(listbox, context).filter((each) =>
           roleOf(each) === "option" && (dom.getAttribute(each, "aria-selected") ?? "").toLowerCase() === "true"
         )
       if (selected.length === 0 && isHTML(element, "input")) return element.value
@@ -3698,7 +3890,8 @@ export function engine(
    * `display: none` or `visibility: hidden` pseudo-element contributes nothing, nor does one of an element with no
    * box, as in a `display: none` subtree, which has none although `getComputedStyle` gives its `content`. A rendered
    * `display: contents` element has no box of its own and keeps its generated text, as does what a `<select>` holds
-   * (`rendersPseudos`). One that isn't inline is separated by spaces.
+   * (`rendersPseudos`). One that isn't laid out inline is separated by spaces: `contents`, `inline list-item`, and the
+   * ruby displays are, as `inline` is.
    */
   const cssContent = (
     element: Element,
@@ -3717,7 +3910,10 @@ export function engine(
     if (!hidden && object !== undefined && !rendersObjectFallback(object) && !readsObjectPseudo(object, style)) {
       return undefined
     }
-    return style.display === "inline" || style.display === "" ? content : separated(content)
+    const { display } = style
+    return laysOutInline(display) || display === "contents" || display === "" || display.startsWith("ruby")
+      ? content
+      : separated(content)
   }
 
   /** The parent of a node in the flat tree: an assigned node's slot, a shadow root's host, else its parent element. */
@@ -4745,12 +4941,51 @@ export function engine(
     if (source !== "label" || !sources.has(element)) sources.set(element, source)
   }
 
+  /** Whether the traversal leaves an element out as hidden. */
+  const skippedAsHidden = (element: Element, context: NameContext): boolean => {
+    if (context.copies.length === 0) {
+      return context.hiddenReference ? inSkippedContent(element) : hiddenFromAccessibility(element)
+    }
+    // A hidden reference reads all of a copy, as it does any content
+    return !context.hiddenReference && hiddenInCopy(element, context.copies)
+  }
+
+  /**
+   * The nodes an element's content is read from, each with the context it's read in: its rendered children, or, for a
+   * `<use>`, the element it draws a copy of.
+   */
+  const contentNodes = (
+    element: Element,
+    context: NameContext,
+    hidden: boolean
+  ): ReadonlyArray<readonly [Node, NameContext]> => {
+    if (isSVGElement(element) && dom.localName(element) === "use") {
+      const nested = context.copies.length > 0
+      // Asked before the lookup, so a name past the limit does no more work for the copies it leaves out
+      if (nested && context.copied.nested >= NESTED_COPIES) return []
+      const target = usedElement(element, context.copies)
+      if (target === null) return []
+      if (nested) context.copied.nested++
+      // Each copy is read afresh, so one element can be in the name once for each
+      return [[target, { ...context, visited: new Set(), copies: [...context.copies, target], undrawn: false }]]
+    }
+    const copied = context.copies.length > 0
+    const inSwitch = copied && isSVGElement(element) && dom.localName(element) === "switch"
+    return renderedChildNodes(element, hidden).flatMap((node): Array<readonly [Node, NameContext]> => {
+      if (!isElement(node)) return inSwitch ? [] : [[node, context]]
+      if (SKIPPED.has(dom.localName(node)) || (copied && !drawnInCopy(node, context.copied.branches))) return []
+      return [[node, isSVGElement(node) && dom.localName(node) === "symbol" ? { ...context, undrawn: true } : context]]
+    })
+  }
+
   /**
    * An element's content as name from content reads it: its `::before`, then its own CSS content, which replaces
-   * its children, or its children and the elements it owns through `aria-owns`, then its `::after`. `child` is
-   * the context its children are read in.
+   * its children, or its children and the elements it owns through `aria-owns`, then its `::after`. `context` is
+   * the one its children are read in, but for their depth in copies.
    */
-  const contentOf = (element: Element, child: NameContext): string => {
+  const contentOf = (element: Element, context: NameContext): string => {
+    if (context.copyDepth >= COPY_DEPTH) return ""
+    const child = context.copies.length === 0 ? context : { ...context, copyDepth: context.copyDepth + 1 }
     const hidden = child.includeHidden || child.hiddenReference
     const style = hidden ? undefined : getComputedStyle(element)
     // A hidden reference reads what its element skips only when the element is inside `display: none`, where its
@@ -4778,12 +5013,12 @@ export function engine(
       if (renders) {
         if (!hidden) content += generatedObjectChildren(element, true)
         // An object's fallback is read as hidden content is, whether or not the browser shows it
-        for (const node of renderedChildNodes(element, isHTML(element, "object") ? hidden : everything)) {
-          if (isElement(node) && SKIPPED.has(dom.localName(node))) continue
+        const nodes = contentNodes(element, child, isHTML(element, "object") ? hidden : everything)
+        for (const [node, nodeContext] of nodes) {
           // A slot's fallback content can be a nested slot's, whose text renders in that slot's style
-          const name = nameOfNode(node, child, nodeParent(node) === element ? style : undefined)
+          const name = nameOfNode(node, nodeContext, nodeParent(node) === element ? style : undefined)
           if (isElement(node)) {
-            const part = childName(node, name, child)
+            const part = childName(node, name, nodeContext)
             content += part
             filled ||= span ? child.contribution.inTree && part !== "" : child.contribution.renders
           } else {
@@ -4793,7 +5028,7 @@ export function engine(
         }
       }
       // Elements it owns through aria-owns follow its children
-      const owned = referencedElements(element, "aria-owns")
+      const owned = ownedElements(element, child)
       // An owned element renders elsewhere, so it's spaced from what it follows when another block holds it
       const ownBlock = !hidden && owned.length > 0 ? blockOf(element) : null
       let previousBlock = ownBlock
@@ -4950,7 +5185,7 @@ export function engine(
     }
     const style = getComputedStyle(element)
     const display = style.display
-    if (display === "none") return ""
+    if (display === "none" && !copiedSymbol(element, context.copies)) return ""
     context.contribution.renders = true
     // Unseen as the traversal found it, `inert` included, and hidden from view or by its own `aria-hidden`
     const unseen = context.contribution.unseen === element
@@ -5027,32 +5262,74 @@ export function engine(
     return text
   }
 
+  /**
+   * The text of an editor in a `<use>`'s copy, as `editorText` gives one on the page: what the copy draws in it, without
+   * the names of its descendants, or what a `<use>` in it draws. A copy has no boxes to ask about, so this follows what
+   * the copy is built from.
+   */
+  const copiedEditorText = (element: Element, context: NameContext): string => {
+    if (context.copyDepth >= COPY_DEPTH || (isSVGElement(element) && dom.localName(element) === "use")) return ""
+    const inside = { ...context, copyDepth: context.copyDepth + 1 }
+    const style = getComputedStyle(element)
+    let text = ""
+    for (const [node, nodeContext] of contentNodes(element, inside, true)) {
+      if (isText(node)) text += textForName(node, style)
+      else if (isElement(node) && (context.includeHidden || !skippedAsHidden(node, nodeContext))) {
+        const inner = copiedEditorText(node, nodeContext)
+        text += dom.localName(node) === "text" ? separated(inner) : inner
+      }
+    }
+    return text
+  }
+
+  /**
+   * Whether an element's content counts in the content around it though the role `explicitRole` or HTML gives it may be
+   * one that gives none, as in Chromium: an `address`, a `details` with no role of its own, or an SVG group,
+   * `role="math"`, and a first known `role` token in `CONTENT_ROLES`. MathML's `math` never does.
+   */
+  const countsDespiteRole = (element: Element, role: string | null): boolean => {
+    if (dom.localName(element) === "math") return false
+    if (role === "math" || CONTENT_ROLES.has(markedRole(element) ?? "")) return true
+    return role === "group" && (isHTML(element, "address") || isSVGElement(element) ||
+      (isHTML(element, "details") && explicitRole(element) === null))
+  }
+
   const nameOfElementValue = (element: Element, context: NameContext): string => {
     // 2A: hidden, unless asked for. A traversal from a hidden reference reads hidden content, but not what the browser
     // skips. Ahead of the visited check, so a second visit still reports the element as unseen
-    if (
-      !context.includeHidden &&
-      (context.hiddenReference ? inSkippedContent(element) : hiddenFromAccessibility(element))
-    ) {
+    if (!context.includeHidden && skippedAsHidden(element, context)) {
       context.visited.add(element)
       context.contribution.unseen = element
       return ""
     }
     if (context.visited.has(element)) return ""
+    // A `<symbol>` where it's written draws nothing, so in an element's own content it gives its text, and the titles
+    // and descriptions its elements refer to, and no other name of theirs. A label or a reference reads its titles and
+    // labels as it does any others.
+    const undrawn = context.undrawn && context.embedded === "descendant" && isSVGElement(element) &&
+      dom.localName(element) !== "text"
     // An editor inside another element's name, reached as a descendant or through a reference, gives the text it
     // renders, as Chromium gives it: ahead of its own aria-labelledby, aria-label and any range value, whatever its
     // role, and without the names of its children or its hidden descendants, unless it isn't rendered itself, when
     // it gives all its text, as innerText does. Only the element whose name is being computed is exempt, even when
     // its aria-labelledby names itself.
-    if (element !== nameRoot && hintNamesFirst(element)) {
+    if (!undrawn && element !== nameRoot && hintNamesFirst(element)) {
       context.visited.add(element)
-      const value = isHTMLElement(element) ? dom.innerText(element) : editorText(element)
+      const value = context.copies.length > 0
+        ? copiedEditorText(element, context)
+        : isHTMLElement(element)
+        ? dom.innerText(element)
+        : editorText(element)
       if (value.trim() !== "") context.contribution.fieldContent = true
       return value
     }
     // 2B: aria-labelledby, not followed twice
     if (!context.labelledBy) {
-      const parts = referencedElements(element, "aria-labelledby").map((target) =>
+      const copied = context.copies[context.copies.length - 1]
+      const targets = referencedElements(element, "aria-labelledby").filter((target) =>
+        (copied === undefined || inCopy(target, copied, heldInCopy)) && (!undrawn || isTitleOrDesc(target))
+      )
+      const parts = targets.map((target) =>
         nameOfElement(target, {
           ...context,
           labelledBy: true,
@@ -5070,6 +5347,11 @@ export function engine(
     // Marked only now, so an element whose aria-labelledby names itself still reaches its own aria-label
     context.visited.add(element)
     const role = roleOf(element)
+    if (undrawn && role !== "menu") {
+      const content = contentOf(element, context)
+      context.contribution.contentNamed = element
+      return content
+    }
     // 2E: an embedded control inside another element's name, reached as a descendant or through a reference,
     // contributes its value. Only the element whose name is being computed is exempt, even when its
     // aria-labelledby names itself.
@@ -5110,23 +5392,31 @@ export function engine(
       role !== "none" &&
       role !== "presentation" && elementsOf(dom.children(element)).some((child) => dom.localName(child) === "caption")
     // A native option is never named by what it renders
-    // An element marked as an image gives its content only through a reference, or a native label, legend, or caption
+    // Elsewhere, a descendant in another element's content, a native label, legend, caption, or figcaption included,
+    // gives its content only if its role allows it, and one marked as an image gives none
     // A ruby annotation gives its content only through a reference, or to its own name
-    const fromContent = !captioned && !isHTML(element, "option") && (context.embedded === "reference" ||
-      (rubyAnnotation(element, role) ? context.embedded === "self" : context.embedded === "native" || (
+    // In a label, what a `<symbol>` holds where it's written gives its text whatever its role, an image's included, but
+    // for a `text`
+    const inSymbol = context.undrawn && context.embedded === "native" && isSVGElement(element) &&
+      dom.localName(element) !== "text"
+    const fromContent = !captioned && !isHTML(element, "option") && (context.embedded === "reference" || inSymbol ||
+      (rubyAnnotation(element, role) ? context.embedded === "self" : (
         !markedAsImage(element) && (
           (role !== null && NAME_FROM_CONTENT.has(role)) ||
           // A summary without a role is named by its content too, before its title, as Chromium names it
           (role === null && dom.localName(element) === "summary") ||
           // An `svg` with no role of its own is a container for what it draws, though its own role is `img`, as
           // Chromium has it
-          (context.embedded === "descendant" &&
-            (role === null || NAME_FROM_CONTENT_DESCENDANT.has(role) || svgContainer(element)))
+          ((context.embedded === "descendant" || context.embedded === "native") && (
+            role === null || NAME_FROM_CONTENT_DESCENDANT.has(role) || svgContainer(element) ||
+            countsDespiteRole(element, role)
+          ))
         )
       )))
     // Through a reference, and on the element being named, every title counts
     const inside = context.embedded === "descendant" || context.embedded === "native"
-    const untitled = presentational || (inside && isSVGElement(element) && !svgTitleCounts(element))
+    const untitled = presentational || (inside && isSVGElement(element) && !svgTitleCounts(element) &&
+      element !== context.copies[context.copies.length - 1])
     const title = untitled ? "" : dom.getAttribute(element, "title") ?? ""
     if (fromContent) {
       const child: NameContext = context.embedded === "self" ? { ...context, embedded: "descendant" } : context
@@ -5252,7 +5542,9 @@ export function engine(
     // A skipped legend, caption or title is as good as none, but for an option group's legend, read as written
     const first = (selector: string) => {
       const child = elementsOf(dom.children(element)).find((child) => dom.matches(child, selector))
-      return child === undefined || !readable(child, context.includeHidden) ? undefined : child
+      return child === undefined || (context.copies.length === 0 && !readable(child, context.includeHidden))
+        ? undefined
+        : child
     }
     if (isHTML(element, "optgroup")) {
       // Returned as written: the whole name is flattened at the end, which keeps the non-breaking spaces inside it
@@ -5348,6 +5640,10 @@ export function engine(
           embedded: "self",
           referent: null,
           includeHidden,
+          copies: [],
+          copied: { nested: 0, branches: new Map() },
+          copyDepth: 0,
+          undrawn: false,
           contribution
         })
       )
@@ -5366,6 +5662,10 @@ export function engine(
     embedded: "reference",
     referent: target,
     includeHidden,
+    copies: [],
+    copied: { nested: 0, branches: new Map() },
+    copyDepth: 0,
+    undrawn: false,
     contribution: {
       fieldContent: false,
       contentNamed: null,
@@ -8307,6 +8607,41 @@ export function engine(
     return { _tag: "Insertion", nothing }
   }
 
+  /** The elements a page can give a shadow root, besides custom elements. */
+  const SHADOW_HOSTS = [
+    "article",
+    "aside",
+    "blockquote",
+    "body",
+    "div",
+    "footer",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "header",
+    "main",
+    "nav",
+    "p",
+    "section",
+    "span"
+  ]
+
+  /**
+   * Whether the focus may be further in than `active`, where a script can't look. An element that holds the focus in
+   * its own closed shadow root matches `:focus`, but not one whose root holds a frame that has it.
+   */
+  const mayHideFocus = (active: Element): active is HTMLElement => {
+    if (!isHTMLElement(active) || dom.shadowRoot(active) !== null) return false
+    const name = dom.localName(active)
+    return (SHADOW_HOSTS.includes(name) || name.includes("-")) && !dom.matches(active, ":focus")
+  }
+
+  // The active element the last insertion answered `FocusHidden` for, held weakly, since no other insertion may follow
+  let hiddenAt: WeakRef<Element> | null = null
+
   /**
    * Inserts text where the focus is, with the document's editing command, which sends no key events: the
    * engine's own `execCommand`, taken from `Document.prototype` at install, so a page's replacement isn't called.
@@ -8314,8 +8649,17 @@ export function engine(
    * other browsers do, and a page that cancels it gets nothing inserted, though the text reached it. An armed fill
    * guard checks the target here, before anything is dispatched.
    */
-  const insert = (text: string, beforeInput: boolean, fill: boolean): Response => {
+  const insert = (
+    text: string,
+    beforeInput: boolean,
+    fill: boolean,
+    { claimed, frames, here }: { readonly claimed: boolean; readonly frames: boolean; readonly here: boolean }
+  ): Response => {
     const active = deepActive()
+    // `here` holds only for the element the focus was asked about. One gap stays: where the focus moves into a frame
+    // without changing the active element, as under a body that hosts the closed root itself, a script can't see it
+    const askFocus = frames && !(here && active !== null && active === hiddenAt?.deref())
+    hiddenAt = null
     const guard = fillGuard
     // An armed guard, in an ancestor document too, decides before anything goes further or is dispatched
     const blocked = (): boolean => {
@@ -8324,10 +8668,17 @@ export function engine(
       return guard.blocked !== null
     }
     if (blocked()) return { _tag: "Inserted", inserted: false, declined: true }
+    // Checked before anything is dispatched, so going back for the focus can't insert twice
+    if (claimed && !dom.hasFocus(document)) return { _tag: "FocusLeft" }
     // An `object` or `embed` can show a document too, which takes the text as an iframe's does
     const selector = "iframe, frame, object, embed"
     if (isHTML(active, "iframe") || isHTML(active, "frame") || isHTML(active, "object") || isHTML(active, "embed")) {
       return { _tag: "InFrame", selector, index: resolve([{ _tag: "Css", selector }], undefined).indexOf(active) }
+    }
+    // An armed guard has already found where the focus is
+    if (askFocus && guard === null && active !== null && mayHideFocus(active)) {
+      hiddenAt = new WeakRef(active)
+      return { _tag: "FocusHidden", kept: dom.isContentEditable(active) || active === dom.body(document) }
     }
     if (beforeInput && active !== null) {
       const event = new InputEvent("beforeinput", {
@@ -11289,7 +11640,14 @@ export function engine(
         case "fillWatch":
           return JSON.stringify(await watchFill() satisfies Response)
         case "insert":
-          return JSON.stringify(insert(request.text, request.beforeInput, request.fill === true) satisfies Response)
+          return JSON.stringify(
+            insert(
+              request.text,
+              request.beforeInput,
+              request.fill === true,
+              { claimed: request.claimed === true, frames: request.frames === true, here: request.here === true }
+            ) satisfies Response
+          )
         case "insertionRead":
           return JSON.stringify(insertionRead(request.watch) satisfies Response)
         case "hasFocus":

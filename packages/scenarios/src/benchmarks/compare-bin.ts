@@ -77,13 +77,14 @@ const report = {
 }
 const save = () => fs.writeFileSync(path.join(output, "comparison.json"), JSON.stringify(report, null, 2))
 const children: Array<ReturnType<typeof fork>> = []
-const inboxes: Array<ReturnType<typeof workerMessages>> = []
 const deadline = comparisonDeadline((error) => {
   report.status = "failed"
   report.error ??= String(error)
-  save()
-  for (const inbox of inboxes) inbox.fail(error)
-  killWorkers(children)
+  console.error(report.error)
+  finish()
+  // A mode that runs its browser in the driver is still waiting, so nothing else would end the run. The exit ends
+  // that browser too.
+  process.exit(1)
 })
 save()
 try {
@@ -264,12 +265,11 @@ try {
         fs.closeSync(log)
         children.push(child)
         const inbox = workerMessages(child, role)
-        inboxes.push(inbox)
         return [role, { child, ...inbox }]
       })
     ) as Record<
       "base" | "head",
-      { child: ReturnType<typeof fork>; next: () => Promise<Message>; fail: (error: Error) => void }
+      ReturnType<typeof workerMessages> & { child: ReturnType<typeof fork> }
     >
     while (true) {
       const [base, head] = await Promise.all([workers.base.next(), workers.head.next()])
@@ -282,10 +282,11 @@ try {
       for (let i = -warmups; i < runs; i++) {
         for (const role of rotation(i < 0 ? i + warmups : i)) {
           const [ref, library] = role.split(":") as ["base" | "head", "strider" | "playwright"]
-          workers[ref].child.send({ library, repetition: i + 1, warmup: i < 0 }, (error) => {
+          const request = { library, repetition: i + 1, warmup: i < 0 }
+          workers[ref].child.send(request, (error) => {
             if (error) workers[ref].fail(error)
           })
-          const sample = await workers[ref].next()
+          const sample = await workers[ref].next(request)
           if (
             sample.type !== "sample" || sample.name !== base.name || sample.library !== library ||
             !Number.isFinite(sample.ms) || sample.ms! <= 0
@@ -322,11 +323,16 @@ try {
   report.status = "complete"
 } catch (error) {
   report.status = "failed"
-  report.error ??= String(deadline.failure(error))
+  report.error ??= String(error)
   console.error(report.error)
   process.exitCode = 1
 } finally {
   deadline.close()
+  finish()
+}
+
+/** Ends the workers and writes the report and summary of whatever was measured */
+function finish() {
   killWorkers(children)
   save()
   const format = (c: ReturnType<typeof pairedInterval>) =>

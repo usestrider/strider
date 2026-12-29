@@ -2652,18 +2652,28 @@ the page declares with `<link rel="icon">` at another URL stays a request.
 When an element is named from its content, a descendant in that content contributes only if its role allows it: the
 roles always named from content, no role, and the structural roles w3c/aria#1821 lists, such as `generic`, `list`,
 `paragraph`, and `table`. An `svg` with no role of its own counts as a container, as in Chromium, though its role to a
-query is `img`, so a button labelled by text drawn in it has that name; one the page marks as an image doesn't count.
-Inside an `aria-labelledby` or `aria-describedby` target or a native label, legend, or caption, every descendant counts,
-except that a native one leaves out a ruby annotation, an `<rt>` with no role of its own, as a name from content does, as
-in Chromium.
-A `table` with a `caption` element is the exception, as in Chromium: it gives its content only when the innermost of
-those traversals is an ARIA reference, so not through a native label inside one, unless its role is `none` or
-`presentation`. Chromium, Firefox, and Playwright compute names this way, so a nested tree item's group or a heading's
-`alert` adds nothing. Names keep U+00A0 as accname's flat string does, while name matching collapses whitespace on both
-sides and folds it into a space, as Playwright's role selector does. Snapshot names fold it too, as Playwright's aria
-snapshot does: a snapshot is text to read and diff, where a non-breaking space can't be seen. Rejected: recursing into
-every child, which gave names no browser reports, and exact matches that tell a non-breaking space from a space, which
-would make a name typed with an ordinary space miss a `&nbsp;` the page author chose for layout.
+query is `img`, so a button labelled by text drawn in it has that name; one the page marks as an image gives none of its
+content. A native label, legend, caption, or figcaption follows the same rule, so an icon marked `role=img` adds none of
+its content to a field's name, though its label or title still counts, and neither rule takes a ruby annotation, an
+`<rt>` with no role of its own. An `address`, a `details` with no role of its own, an SVG group, `role=math` but not
+MathML's `math`, the role lists Chromium reads as `graphics-object`, `doc-subtitle`, or a DPub link role, and, in a
+label, what a `<symbol>` holds where it's written count though the list leaves them out, as in Chromium. Inside an
+`aria-labelledby` or `aria-describedby` target, every descendant counts. Chromium never names a figure from its
+`figcaption`; Strider does, as HTML-AAM, Playwright, and Firefox do. A `table` with a `caption` element is the
+exception, as in Chromium: it gives its content only when the innermost of those traversals is an ARIA reference, so not
+through a native label inside one, unless its role is `none` or `presentation`. Chromium, Firefox, and Playwright
+compute names from content by this rule. In Chromium and Playwright, a nested tree item's group or a heading's `alert`
+adds nothing; Firefox counts a group or an alert, in a label, a button, and a heading alike. Names keep U+00A0 as
+accname's flat string does, while name matching collapses whitespace on both sides and folds it into a space, as
+Playwright's role selector does. Snapshot names fold it too, as Playwright's aria snapshot does: a snapshot is text to
+read and diff, where a non-breaking space can't be seen. Rejected: recursing into every child, which gave names no
+browser reports, counting every descendant of a label, legend, or caption, which the accessible name computation and
+Playwright do but neither browser does, so an icon font's ligature text became part of a field's name, and exact matches
+that tell a non-breaking space from a space, which would make a name typed with an ordinary space miss a `&nbsp;` the
+page author chose for layout. An icon drawn with an SVG `<use>` counts as the copy the browser draws, except where the
+page hides the `<use>` or the `<svg>` around it with `aria-hidden`. Chromium reads the copy's title even then, naming
+`<button><svg aria-hidden="true"><use href="#save"/></svg> Save</button>` `tip Save`; Strider names it `Save`, since
+ARIA leaves hidden content out, the page asked for that, and this is a common way to write an icon.
 
 ## Native names are the ones Chromium computes where the specifications and Playwright disagree
 
@@ -2761,6 +2771,18 @@ the editing command alone, which would leave a Firefox page's `beforeinput` hand
 editor would get nothing from `fill`; typing each character as a key, which sends key events `insertText` promises
 not to, loses the text when a page cancels a `keydown`, and runs a `beforeinput` handler once per character; and
 refusing `insertText` on those backends, which breaks callers for a gap Strider can fill.
+
+A page script can't see into a closed shadow root: where the focus is in a frame inside one, the script sees only its
+host, which doesn't match `:focus`, and the editing command would run in the outer document, on whatever it still has
+selected. So before inserting there, in a document with child frames, Firefox is asked for the focused element, which
+it gives through closed roots, and stock WebKit's child frames for which has the focus. Where none does on WebKit and
+the element the script sees neither takes text nor is the body, the call fails with `Unsupported` (`frames.contentFrame`).
+The focus can move between being asked and the insertion, so the page script checks in the same step as the edit. Where
+a child frame no longer has the focus it said it had, the walk starts again from the top. Where the active element
+changed, the script drops the earlier answer and looks at the new element in place, which can mean inserting there at
+once. A move that leaves the active element as it was goes unseen. Rejected: asking the frames on Firefox too, since a
+page behind another says it has the focus in none; and inserting in the outer document anyway, which succeeds having
+written nothing, or into another field.
 
 CDP's `Input.insertText` takes text that is exactly `"\n"` as pressing Enter, which submits an input's form and leaves
 its value as it was. So Chromium is sent `"\r\n"`, the same line break taken as text, where the focus is on an `input`,
@@ -3349,6 +3371,12 @@ never cause waiting. Navigation commands (`goto`, `reload`, `back`, `forward`), 
 it fails with `Timeout` whose `hint` and `message` name the pending navigation's URL (redacted by
 `Diagnostics.CurrentPreset`) and `PageNavigation.Id` (and expectations record that hint in `ExpectationFailed.history`),
 while `MayHaveBeenSent` still takes precedence once input or a call has been sent.
+
+The wait rests on every navigation ending. Where nothing opens the URL, Firefox sends no end for a navigation a page
+starts to a scheme it doesn't load itself, so Strider fails a start at such a URL at once, from the URL and Firefox's
+fixed list of schemes, even where a site's handler then opens its page as another navigation. Rejected: waiting a
+while for an end, which is a hidden wait with no right length; and leaving it, so that one link to an app's scheme
+stops every later operation on the page.
 
 Chromium holds replies to all `Runtime.*` calls into a frame until its pending cross-document navigation ends, and
 stock WebKit stops drawing animation frames while one is pending so pointer actionability checks stall on

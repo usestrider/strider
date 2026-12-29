@@ -730,8 +730,13 @@ The summary reports geometric means of paired head/base and head/Playwright rati
 intervals on log ratios (conservative degrees-of-freedom table). These describe uncertainty across repetitions,
 not systematic machine bias; cases have separate intervals with no multiple-comparison correction. Ratios below
 one favor head. A failed or incomplete run retains evidence and publishes no valid comparison in its summary;
-partial per-case estimates in JSON must not be used as a successful comparison. A worker that fails ends the run:
-the driver kills the other with `SIGKILL`, prints the error to stderr and exits with status 1. Failed scenario attempts are
+partial per-case estimates in JSON must not be used as a successful comparison. A worker that fails ends the run: the
+driver kills the other with `SIGKILL`, prints the error to stderr and exits with status 1. So does a paired worker
+that gives no answer for five minutes, whether a sample, its next case, or its exit, and the error names the worker
+and what it was asked for. `firefox-launch-phases` gives its workers two minutes a reply. The driver also has a limit
+of 90 minutes. When it passes, the driver writes the report and summary, stops any browser it launched itself and
+exits with status 1. It isn't a hard cutoff: the diagnostics that run a subprocess synchronously keep to limits of
+their own, as does each half of the comparison with Playwright at two commits. Failed scenario attempts are
 retained in `<base|head>/run/attempts.jsonl` and the worker log. They are not successful timing samples and are
 absent from the parent’s `samples.ndjson`. A scenario run with `--output` keeps more of a Strider attempt whose
 program fails, in `failures/<scenario>-<attempt>/` under that run's directory (`initial` for the untimed attempt, else
