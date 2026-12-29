@@ -2683,11 +2683,12 @@ export const sendCooperative = <E, R>(
             }
           )
         }
-        // Evidence collection/acknowledgement is bounded cleanup, never another readiness check.
+        // Evidence collection/acknowledgement is bounded cleanup, never another readiness check. It often starts
+        // after the deadline, so each command is an operation of its own, whose 250 ms bound both its wait for the
+        // engine's realm and its wait for the page's answer.
         const cleanupCommand = (value: Payload<Engine.CooperativeCommand>) =>
           command(value).pipe(
-            Operation.detached,
-            Deadline.within("250 millis"),
+            Operation.apart("cooperative.cleanup", Duration.millis(250)),
             Effect.catch(() => Effect.succeed(Option.none<Engine.CooperativeResponse>()))
           )
         const timedOut = Effect.fnUntraced(function*(): Effect.fn.Return<Answer, SendFailure> {
