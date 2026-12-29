@@ -5409,6 +5409,9 @@ i::before {
 <span id="kind">Kind</span> <textarea id="cleared">draft</textarea>
 <button data-t aria-labelledby="kind cleared"></button>
 <label><input data-t type="checkbox"> Repeat every <input value="3" placeholder="5"> days</label>
+<span id="units">count</span>
+<h2 data-t>Every <input aria-labelledby="units" placeholder="5"> days</h2>
+<h2 data-t>Every <input data-t aria-labelledby="units" value="3" placeholder="5"> days</h2>
 <input data-t aria-label="count" placeholder="5">
 <script>document.getElementById("cleared").value = ""</script>`
             )
@@ -5423,6 +5426,9 @@ i::before {
               "Your secret key",
               "Kind",
               "Repeat every 3 days",
+              "Every count days",
+              "Every 3 days",
+              "count",
               "count"
             ])
           }), timeout)
