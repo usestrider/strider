@@ -782,6 +782,8 @@ describe("CDP input into an iframe that goes away", () => {
           }
           const name = record("page", command)
           sent.push(name)
+          // The page can answer the interception command after the source renderer has crashed.
+          if (name === "page Input.setInterceptDrags" && endsAt === "interception") detach()
           const key = (command.params as { readonly key?: string } | undefined)?.key
           if (ended && unanswered !== undefined && `${name.slice(5)} ${key}` === unanswered.key) {
             return unanswered.how === "never" ? stall : noReply(command.method)
@@ -1348,6 +1350,24 @@ describe("CDP input into an iframe that goes away", () => {
           assert.deepStrictEqual(yield* dispatch, { presses: 1 })
           // The held move fails on the ended session, unwritten
           assert.deepStrictEqual(pointer(), ["child mouseMoved", "child mousePressed", "child mouseMoved"])
+          assertCleared(state, page)
+        }).pipe(Effect.scoped))
+
+      it.effect("does not press a source that crashed after answering the hover", () =>
+        Effect.gen(function*() {
+          const { dispatch, pointer, state, page } = yield* drag("after mouseMoved", "crashes")
+          const exit = yield* Effect.exit(dispatch)
+          assert.deepStrictEqual(pointer(), ["child mouseMoved"])
+          assert.isTrue(Exit.isFailure(exit))
+          assertCleared(state, page)
+        }).pipe(Effect.scoped))
+
+      it.effect("does not send a held move to a source that crashed while enabling drag interception", () =>
+        Effect.gen(function*() {
+          const { dispatch, pointer, state, page } = yield* drag("interception", "crashes")
+          const exit = yield* Effect.exit(dispatch)
+          assert.deepStrictEqual(pointer(), ["child mouseMoved", "child mousePressed"])
+          assert.isTrue(Exit.isFailure(exit))
           assertCleared(state, page)
         }).pipe(Effect.scoped))
 
