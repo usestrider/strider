@@ -1855,6 +1855,36 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         timeout
       )
 
+      it.effect("keeps a frame's focus when another frame of its origin is removed", () =>
+        Effect.gen(function*() {
+          // Without focus emulation a page behind another reports no focus, so there is nothing to keep.
+          if (!(yield* supports("emulation.focus"))) return
+          const { origin, crossSite } = yield* site
+          // The frame answers the page, since stock WebKit can't evaluate in a frame.
+          const child = fixtureUrl(
+            crossSite,
+            `<input><script>onmessage=e=>e.source.postMessage(document.hasFocus(),"*")</script>`
+          )
+          const html = `<iframe id="first" src="${child}"></iframe><iframe id="second" src="${child}"></iframe>`
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* newPage
+            yield* page.goto(fixtureUrl(origin, html), { waitUntil: "load" })
+            const second = page.frame(page.locator("#second"))
+            yield* second.locator("input").click()
+            // A page opened later takes the browser's own focus, so only focus emulation keeps the first one's.
+            yield* newPage
+            const focused = page.evaluateInMainWorld(() =>
+              new Promise<boolean>((resolve) => {
+                addEventListener("message", (event) => resolve(event.data), { once: true })
+                document.querySelector<HTMLIFrameElement>("#second")!.contentWindow!.postMessage("focus?", "*")
+              })
+            )
+            assert.isTrue(yield* focused)
+            yield* page.evaluateInMainWorld(() => document.querySelector("#first")!.remove())
+            assert.isTrue(yield* focused)
+          }))
+        }), timeout)
+
       it.effect(
         "waits for an offscreen explicit drop point during a synthetic or trial drag",
         () =>
