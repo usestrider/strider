@@ -41,6 +41,7 @@ import { inspect } from "node:util"
 import * as Chromium from "../src/internal/chromiumLauncher.ts"
 import * as ExportTest from "../src/internal/cli/exportTest.ts"
 import * as CliSession from "../src/internal/cli/session.ts"
+import * as Engine from "../src/internal/engine.ts"
 import * as Fake from "../src/internal/fake.ts"
 import * as Firefox from "../src/internal/firefoxLauncher.ts"
 import * as Handles from "../src/internal/handles.ts"
@@ -444,7 +445,17 @@ describe("AriaRole", () => {
     assert.isTrue(AriaRole.isAriaRole("treeitem"))
     assert.isFalse(AriaRole.isAriaRole("buton"))
     assert.isFalse(AriaRole.isAriaRole(1))
-    assert.strictEqual(AriaRole.all.size, 82)
+    assert.isTrue(AriaRole.isAriaRole("mark"))
+  })
+
+  it("lists in its type the roles in all", () => {
+    const source = fs.readFileSync(new URL("../src/AriaRole.ts", import.meta.url), "utf8")
+    const type = source.slice(source.indexOf("export type AriaRole ="), source.indexOf("| (string & {})"))
+    assert.deepStrictEqual(Array.from(type.matchAll(/\| "([^"]+)"/g), (match) => match[1]), [...AriaRole.all])
+  })
+
+  it("gives the engine its roles", () => {
+    assert.include(Engine.install, JSON.stringify([...AriaRole.all]))
   })
 })
 
