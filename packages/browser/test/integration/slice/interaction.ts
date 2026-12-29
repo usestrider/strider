@@ -1910,8 +1910,9 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               assert.strictEqual(error.operation, "Locator.dragTo")
               assert.strictEqual(error.locator, expected.locator)
               assert.strictEqual(error.diagnostics.dispatch._tag, "NotSent")
-              // A guard the failed drag left armed would stop the next click outside the element it dragged
-              yield* page.locator("#other").click()
+              // This click arms no guard of its own, which would replace one the failed drag left armed, so that one
+              // would stop it
+              yield* page.locator("#other").click({ checks: { receivesPointer: false } })
               yield* source.click()
               clicked += 2
               assert.strictEqual(yield* clicks, clicked)
