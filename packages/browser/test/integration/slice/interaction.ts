@@ -5504,6 +5504,50 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           [root, id] as const
         ).pipe(Effect.flatMap((point) => page.mouse.click(point)))
 
+      it.effect(
+        "releases a detached shadow host after insertText follows focus into its frame",
+        (context) =>
+          Effect.scoped(Effect.gen(function*() {
+            if (name === "Chromium") context.skip("Native insertion does not ask the page script to follow focus")
+            const { origin } = yield* site
+            const page = yield* newPage
+            yield* page.goto(
+              fixtureUrl(
+                origin,
+                `<input><div id="host"></div><script>
+                  window.root = document.getElementById("host").attachShadow({ mode: "closed" })
+                  window.root.innerHTML = '<iframe srcdoc="<input>"></iframe>'
+                  window.root.querySelector("iframe").onload = function() {
+                    this.contentDocument.querySelector("input").focus()
+                  }
+                </script>`
+              ),
+              { waitUntil: "load" }
+            )
+            assert.strictEqual(yield* page.evaluateInMainWorld(() => document.activeElement?.id), "host")
+            yield* page.keyboard.insertText("x")
+            const value = yield* page.evaluateInMainWorld(() => {
+              document.querySelector("input")!.focus()
+              const host = document.getElementById("host")!
+              const state = window as unknown as { root?: ShadowRoot; weak?: WeakRef<Element> }
+              const value = state.root!.querySelector("iframe")!.contentDocument!.querySelector("input")!.value
+              state.root!.replaceChildren()
+              delete state.root
+              state.weak = new WeakRef(host)
+              host.remove()
+              return value
+            })
+            assert.strictEqual(value, "x")
+            yield* page.collectGarbage
+            assert.isTrue(
+              yield* page.evaluateInMainWorld(() =>
+                (window as unknown as { weak: WeakRef<Element> }).weak.deref() === undefined
+              )
+            )
+          })),
+        timeout
+      )
+
       for (const direction of ["leaves", "enters"] as const) {
         it.effect(
           `does not edit the old selection when focus ${direction} a closed-root frame during insertText`,
