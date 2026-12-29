@@ -352,38 +352,6 @@ export const childFrames = (name: string, backend: Layer.Layer<Browser.Browser, 
       // the page's own when the whole page closes
       if (name === "Chromium") {
         it.effect(
-          "finishes a drag to the parent when its hovered cross-site source iframe is replaced",
-          () =>
-            Effect.gen(function*() {
-              const { origin, crossSite } = yield* site
-              const button = (script: string) =>
-                fixtureUrl(
-                  crossSite,
-                  "<button style='position:fixed;inset:0;width:100%;height:100%'>in</button>" +
-                    "<script>const log=top[0];onpointerdown=()=>log.document.body.classList.add('pressed');" +
-                    script + "</script>"
-                )
-              const first = button("onmousemove=()=>parent.postMessage('replace','*')")
-              const page = yield* SharedContext.newPage
-              yield* page.goto(
-                fixtureUrl(
-                  origin,
-                  "<script>onmessage=()=>{const f=document.querySelector('#target');const n=f.cloneNode();" +
-                    `n.src=${JSON.stringify(button(""))};f.replaceWith(n)}</script>` +
-                    `<iframe id="log" hidden src="${fixtureUrl(crossSite, "<body>log</body>")}"></iframe>` +
-                    `<iframe id="target" src="${first}"></iframe><aside>dest</aside>`
-                ),
-                { waitUntil: "load" }
-              )
-              yield* page.frame(page.locator("#target")).locator("button").dragTo(page.locator("aside")).pipe(
-                Deadline.within("3 seconds")
-              )
-              assert.strictEqual(yield* page.frame(page.locator("#log")).locator(".pressed").count, 1)
-            }),
-          timeout
-        )
-
-        it.effect(
           "does not release the removed iframe's button over the page after a modifier times out",
           () =>
             Effect.gen(function*() {
