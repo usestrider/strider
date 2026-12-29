@@ -436,7 +436,7 @@ export const childFrames = (name: string, backend: Layer.Layer<Browser.Browser, 
               yield* page.goto(
                 fixtureUrl(
                   origin,
-                  "<aside onmousedown=\"setTimeout(()=>alert('hi'),50)\">source</aside>" +
+                  "<aside>source</aside>" +
                     `<iframe id="target" src="${fixtureUrl(crossSite, "<p>in</p>")}"></iframe>`
                 ),
                 { waitUntil: "load" }
@@ -451,6 +451,10 @@ export const childFrames = (name: string, backend: Layer.Layer<Browser.Browser, 
               yield* page.mouse.move({ x: from.x + 5, y: from.y + 5 })
               const button = yield* page.mouse.hold("left")
               yield* page.mouse.move({ x: to.x + 50, y: to.y + 50 })
+              // Opened only now: a dialog open during the move would block it
+              yield* page.evaluateInMainWorld(() => {
+                setTimeout(() => alert("hi"))
+              })
               yield* Deferred.await(shown)
               // The dialog is decided only after the release, so a release that waits for the page takes its deadline
               const released = performance.now()
