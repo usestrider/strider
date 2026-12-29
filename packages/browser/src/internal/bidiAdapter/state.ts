@@ -35,6 +35,7 @@ import * as WorldNames from "../worldNames.ts"
 import * as Carry from "./carry.ts"
 import type * as Input from "./input.ts"
 import * as SystemAccess from "./systemAccess.ts"
+import type { FrameChange } from "./tree.ts"
 
 // ── Entries ───────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -583,6 +584,8 @@ export interface State extends Kit.Ending {
   readonly worlds: WorldNames.WorldNames
   readonly buffer: Kit.FactBuffer
   readonly control: ProtocolClient.FoldControl
+  /** The frame changes recorded for each read of a restored page's frames under way (`restoreWithFrames`). */
+  readonly frameChanges: Set<Array<FrameChange>>
   /** The connection's one session, once the client is made: the fold never needs it. */
   readonly root: () => ProtocolClient.Session
   /** Sends a command on the session. */
@@ -766,6 +769,7 @@ export const make = (options: {
     realmsById: new Map(),
     realmAliases: new Map(),
     regainedIds: new Map(),
+    frameChanges: new Set(),
     displacedRealms: new Map(),
     workerPages: new Map(),
     realmEnds: new Set(),

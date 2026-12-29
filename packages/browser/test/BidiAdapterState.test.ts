@@ -271,9 +271,7 @@ const restoring = Effect.fnUntraced(function*() {
       const navigation = yield* Fiber.join(fiber)
       assert(Option.isSome(navigation))
       yield* state.buffer.flush
-      const ended = facts.findIndex((fact) =>
-        fact._tag === "NavigationEnded" && fact.navigation === navigation.value
-      )
+      const ended = facts.findIndex((fact) => fact._tag === "NavigationEnded" && fact.navigation === navigation.value)
       assert(ended !== -1, "the restore did not end its navigation")
       const outcome = facts[ended]!
       assert(outcome._tag === "NavigationEnded")

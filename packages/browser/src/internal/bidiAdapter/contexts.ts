@@ -44,7 +44,7 @@ import {
   type State
 } from "./state.ts"
 import * as SystemAccess from "./systemAccess.ts"
-import { addNavigable, addTree, endNavigation, removeNavigable } from "./tree.ts"
+import { addNavigable, addTree, endNavigation, recordFrameChange, removeNavigable } from "./tree.ts"
 import * as Windows from "./windows.ts"
 
 // ── Events ────────────────────────────────────────────────────────────────────────────────────────────────
@@ -98,6 +98,9 @@ export const register = (handlers: Kit.Handlers<Event>) => {
     )
     .on(BrowsingContext.contextCreated, (params, { received, state }) => {
       if (Windows.hidden(state, params.context)) return
+      if (params.parent !== null && params.parent !== undefined) {
+        recordFrameChange(state, { created: true, info: params, received })
+      }
       // It may be a blank tab whose creation hasn't answered: held until it does
       if (Windows.hold(state, params, state.adopting, false, received ?? 0)) {
         Preloads.holdParked(state, params, received ?? 0)
@@ -111,7 +114,8 @@ export const register = (handlers: Kit.Handlers<Event>) => {
         state.buffer.later(applyCache(state))
       }
     })
-    .on(BrowsingContext.contextDestroyed, (params, { state }) => {
+    .on(BrowsingContext.contextDestroyed, (params, { received, state }) => {
+      recordFrameChange(state, { created: false, info: params, received })
       const windows = Windows.of(state)
       if (windows.blanks.has(params.context)) {
         Windows.ended(state, params.context)

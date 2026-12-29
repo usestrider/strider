@@ -48,6 +48,7 @@ import {
   regainWindow,
   releaseCacheHold,
   restoreCache,
+  restoreWithFrames,
   settleCache,
   startNavigation
 } from "./tree.ts"
@@ -969,7 +970,7 @@ export const traverse = Effect.fnUntraced(function*(state: State, id: L1Target.N
   // says where it is: the URL Firefox announces a restore at is the history entry's original one, before any
   // redirect, not the restored document's (Firefox 158.0).
   const evidence = "bidi:browsingContext.traverseHistory replied with a new realm and no commit"
-  const restore = (entry: NavigationEntry, realm: RealmEntry, url: string) => {
+  const restore = (entry: NavigationEntry, realm: RealmEntry, url: string, addFrames: () => void) => {
     const from = navigable.past.get(url)
     const document = commit(
       state,
@@ -982,6 +983,7 @@ export const traverse = Effect.fnUntraced(function*(state: State, id: L1Target.N
       entry.bidi,
       evidence
     )
+    addFrames()
     endNavigation(
       state,
       entry,
@@ -1019,21 +1021,23 @@ export const traverse = Effect.fnUntraced(function*(state: State, id: L1Target.N
       ),
       Effect.orElseSucceed(() => undefined)
     )
-    yield* state.buffer.run(() => {
+    if (href === undefined || !valid(realm)) {
+      return yield* state.buffer.run(() => {
+        if (valid(realm)) cancelRestoration(navigable)
+      })
+    }
+    yield* restoreWithFrames(state, navigable, (addFrames) => {
       if (!valid(realm)) return
-      if (href === undefined) {
-        cancelRestoration(navigable)
-        return
-      }
       const announced = [...navigable.navigations.values()].find((pending) => pending.id === navigation)
       if (announced !== undefined) {
-        if (!announced.ended) restore(announced, realm, href)
+        if (!announced.ended) restore(announced, realm, href, addFrames)
         return
       }
       const index = navigable.expected.list.findIndex((expected) => expected.id === navigation)
       if (index < 0) return
       const [taken] = navigable.expected.list.splice(index, 1)
-      restore(startNavigation(state, navigable, `restored:${navigation}`, href, "traversal", false, taken), realm, href)
+      const started = startNavigation(state, navigable, `restored:${navigation}`, href, "traversal", false, taken)
+      restore(started, realm, href, addFrames)
     })
   })
   // Install before sending: newer commands and events can invalidate this record while the reply

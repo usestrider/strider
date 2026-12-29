@@ -7834,7 +7834,9 @@ document.getElementById("form").addEventListener("submit", (event) => {
         Effect.gen(function*() {
           // Chromium loses a restored page's same-site frames too, in its own adapter; stock WebKit refuses
           // history traversal
-          if (name !== "Firefox") return
+          if (name !== "Firefox") {
+            return
+          }
           const { crossSite, origin } = yield* site
           const inner = fixtureUrl(crossSite, "<p>inner</p>")
           const sameSite = fixtureUrl(origin, `<iframe id="inner" src="${inner}"></iframe>`)
@@ -7857,10 +7859,17 @@ document.getElementById("form").addEventListener("submit", (event) => {
               const frame = yield* page.frameById(nested!.id)
               const outer = page.frame(page.locator("#outer"))
               yield* outer.frame(outer.locator("#inner")).locator("p").pipe(Expect.toHaveText("inner"))
-              assert.strictEqual(yield* frame.evaluate(() => document.querySelector("p")!.textContent), "inner")
+              assert.strictEqual(
+                yield* frame.evaluate(() =>
+                  document.querySelector("p")!.textContent
+                ),
+                "inner"
+              )
             })
             const readsLate = Effect.gen(function*() {
-              yield* page.frames.waitFor((tree) => tree.children.length === 2 && tree.children[1]!.url === late)
+              yield* page.frames.waitFor((tree) =>
+                tree.children.length === 2 && tree.children[1]!.url === late
+              )
               yield* page.frame(page.locator("#late")).locator("p").pipe(Expect.toHaveText("late"))
             })
             yield* page.goto(fixtureUrl(origin, "first"))

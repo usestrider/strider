@@ -10,7 +10,7 @@
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
-import type * as BrowsingContext from "../../bidi-protocol/BrowsingContext.ts"
+import * as BrowsingContext from "../../bidi-protocol/BrowsingContext.ts"
 import * as Script from "../../bidi-protocol/Script.ts"
 import * as ConsoleMessage from "../../ConsoleMessage.ts"
 import type * as PageNavigation from "../../PageNavigation.ts"
@@ -1086,6 +1086,76 @@ export const addTree = (
   const navigable = addNavigable(state, withParent, adopted)
   for (const child of withParent.children ?? []) addTree(state, child, adopted, withParent.context)
   return navigable
+}
+
+/** A frame's context that Firefox announced as created or destroyed, and when the announcement was received. */
+export interface FrameChange {
+  readonly created: boolean
+  readonly info: BrowsingContext.Info
+  readonly received: number | undefined
+}
+
+/** Records a frame's change for each read of a restored page's frames under way. */
+export const recordFrameChange = (state: State, change: FrameChange) => {
+  for (const changes of state.frameChanges) changes.push(change)
+}
+
+/**
+ * Reads the frames of a page restored from the back/forward cache, then runs `commit` in the fold, which commits the
+ * restored document and calls `addFrames` to add them. Firefox 158 brings a restored page's frames back without a
+ * `browsingContext.contextCreated`, so only its tree lists them. Frames created or destroyed after the tree was read
+ * are applied on top of it. A tree that can't be read adds only the frames announced meanwhile.
+ */
+export const restoreWithFrames = (
+  state: State,
+  navigable: NavigableEntry,
+  commit: (addFrames: () => void) => void
+): Effect.Effect<void> =>
+  Effect.suspend(() => {
+    const session = state.root()
+    const changes: Array<FrameChange> = []
+    state.frameChanges.add(changes)
+    const read = typeof session.sendSequenced !== "function"
+      ? Effect.succeed(undefined)
+      : session.sendSequenced(
+        BrowsingContext.getTree({ root: navigable.bidi as BrowsingContext.BrowsingContext })
+      ).pipe(Effect.orElseSucceed(() => undefined))
+    return read.pipe(
+      Effect.flatMap((tree) => state.buffer.run(() => commit(() => addFrames(state, navigable, tree, changes)))),
+      Effect.ensuring(Effect.sync(() => void state.frameChanges.delete(changes)))
+    )
+  })
+
+/** Adds a restored page's frames: those its tree lists, then what changed after the tree was read. */
+const addFrames = (
+  state: State,
+  navigable: NavigableEntry,
+  tree: { readonly received: number; readonly result: BrowsingContext.GetTreeResult } | undefined,
+  changes: ReadonlyArray<FrameChange>
+) => {
+  for (const child of tree?.result.contexts[0]?.children ?? []) addTree(state, child, true, navigable.bidi)
+  for (const { created, info, received } of changes) {
+    if (tree !== undefined && received !== undefined && received <= tree.received) continue
+    if (created) {
+      const parent = info.parent === null || info.parent === undefined ? undefined : state.navigables.get(info.parent)
+      if (parent?.page === navigable) addNavigable(state, info, false)
+    } else {
+      const frame = state.navigables.get(info.context)
+      if (frame !== undefined && frame !== navigable && frame.page === navigable) {
+        removeNavigable(state, frame, new L1Target.FrameDetached({}), "bidi:browsingContext.contextDestroyed")
+      }
+    }
+  }
+  const frames: Array<string> = []
+  const visit = (parent: NavigableEntry) => {
+    for (const child of parent.children) {
+      frames.push(child.bidi)
+      visit(child)
+    }
+  }
+  visit(navigable)
+  // Their realms were announced before the model held them: each is asked for its own
+  if (frames.length > 0) state.buffer.later(Preloads.realmsOf(state, frames))
 }
 
 /**
