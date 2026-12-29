@@ -745,10 +745,12 @@ const leaveSessions = Effect.fnUntraced(function*(
 
 /**
  * Whether a command's failure is an out-of-process frame's session detaching from a page that lives on, as when its
- * iframe is removed or navigates to another process. A crashed frame stays a failure, and so does a closing page,
- * whose frames' sessions detach too. A frame that detaches or crashes takes the pointer input it held with it, which
- * is recorded as soon as the command says so: the gesture may yet fail or be cut short, and owes no release of it
- * then. `keys` is the key events the browser accepted.
+ * iframe is removed or navigates to another process, with no held press elsewhere. A crashed frame stays a failure,
+ * and so does a closing page, whose frames' sessions detach too. A frame that detaches or crashes takes the pointer
+ * input it held with it, which is dropped and recorded as soon as the command says so: the gesture may yet fail or be
+ * cut short, and owes no release of it then. Where the page or another frame holds the press, as under a drag that
+ * started there, the press and the drag are left as they are, and the command's failure stands. `keys` is the key
+ * events the browser accepted.
  */
 const frameDetached = Effect.fnUntraced(function*(
   state: State,
@@ -763,19 +765,22 @@ const frameDetached = Effect.fnUntraced(function*(
   const reason = error.reason.error.reason
   // A session also ends when the connection or the model is lost, which says nothing of what its frame holds
   if (reason._tag !== "SessionEnded" || (reason.why !== "detached" && reason.why !== "crashed")) return false
+  // A press whose own frame is gone is held no longer
+  const holder = pressTarget(state, page.id)
+  if (holder !== undefined && holder.target !== target) return false
   Gestures.frameTookPointer(events, keys)
+  // Before any wait, so that an interrupted one leaves no button the next gesture would take as held
+  state.heldButtons.delete(page.id)
+  state.touchCapture.delete(page.id)
+  state.drags.delete(page.id)
+  releasePress(state, page)
   // A crash leaves the session open, so there is no end to wait for
   if (reason.why === "crashed") return false
   // The reply that says the session ended can come ahead of the model's word of it
   yield* target.session.ended
   yield* Responses.waitDelivered(state, "Input.dispatchMouseEvent")
   if (rendererGone(target)) return false
-  if (page.ended || page.closing !== undefined) return false
-  state.heldButtons.delete(page.id)
-  state.touchCapture.delete(page.id)
-  state.drags.delete(page.id)
-  releasePress(state, page)
-  return true
+  return !page.ended && page.closing === undefined
 })
 
 /**
