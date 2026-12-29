@@ -900,6 +900,7 @@ describe("CDP input into an iframe that goes away", () => {
       const written = Deferred.makeUnsafe<void>()
       // The frame whose element the hit test finds
       let under = "child"
+      let state: State.State
       const wire = (on: string) =>
         ({
           ...session,
@@ -912,7 +913,8 @@ describe("CDP input into an iframe that goes away", () => {
             return Effect.suspend(() => {
               const replies = commands.map((command) => this.send(command))
               onWritten?.()
-              return Effect.all(replies, { discard: true })
+              // What the hooks did is published, as the model publishes what the browser says
+              return state.buffer.flush.pipe(Effect.andThen(Effect.all(replies, { discard: true })))
             })
           },
           send: (command: Protocol.Command<string, unknown, unknown>) => {
@@ -928,7 +930,9 @@ describe("CDP input into an iframe that goes away", () => {
             }
             if (command.method !== "Input.dispatchMouseEvent") {
               at[type]?.()
-              return Effect.succeed({})
+              return type === "Input.setInterceptDrags"
+                ? state.buffer.flush.pipe(Effect.as({}))
+                : Effect.succeed({})
             }
             sent.push(`${on} ${type}`)
             // Written as it is sent: what follows is the wait for its answer
@@ -938,7 +942,9 @@ describe("CDP input into an iframe that goes away", () => {
             return Effect.never
           }
         }) as unknown as ProtocolClient.Session
-      const { state, page, target: parent } = yield* withPage(wire("page"))
+      const harness = yield* withPage(wire("page"))
+      state = harness.state
+      const { page, target: parent } = harness
       Object.assign(parent, { page })
       state.targets.set(parent.session, parent)
       const attach = (id: string) => {
