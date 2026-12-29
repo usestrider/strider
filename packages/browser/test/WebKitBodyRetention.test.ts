@@ -114,6 +114,7 @@ const fixture = Effect.fnUntraced(function*(collect: boolean, via: "automation" 
     workers: new Map(),
     targets: new Map([[session, target]]),
     pausedRequests: new Map(),
+    errorPageFor: new Map(),
     realms: new Map()
   })
   target.event = State.eventContext(state, session, page, target, undefined)

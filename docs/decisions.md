@@ -2692,6 +2692,20 @@ page hides the `<use>` or the `<svg>` around it with `aria-hidden`. Chromium rea
 `<button><svg aria-hidden="true"><use href="#save"/></svg> Save</button>` `tip Save`; Strider names it `Save`, since
 ARIA leaves hidden content out, the page asked for that, and this is a common way to write an icon.
 
+## `aria-labelledby` doesn't repeat shown text
+
+A name reads an element once from content and native labels. An `aria-labelledby` can read one again: a hidden target
+each time (unless hidden elements are included, when its text counts as shown), and each target of the named element's
+own list, or of `aria-describedby`, afresh, though the named element only once. Inside content, or a native label,
+legend, or caption, it gives nothing for shown text the name already has, as accname 1.2, Firefox, and Playwright have
+it. An element that gave nothing, such as a hidden label passed before the icon that points at it, doesn't count as
+read. What one name's references meet again is limited to 10,000, counting each element, and each UTF-16 code unit of
+the text it gives, once where they nest. First reads and comments aren't counted, so the limit stops text and elements
+multiplying, without bounding a name's time on every page. Rejected: repeating shown text as Chromium does, which
+lengthens the names of headings with a self-referring link and of options whose checkbox is labelled by their text,
+breaking exact matches against one browser's behavior; and reading each element once whatever refers to it, which left
+an icon after its hidden label unnamed.
+
 ## Native names are the ones Chromium computes where the specifications and Playwright disagree
 
 An element's name from its host language, such as an input's label or value or a table's caption, follows HTML-AAM and
@@ -3394,6 +3408,14 @@ starts to a scheme it doesn't load itself, so Strider fails a start at such a UR
 fixed list of schemes, even where a site's handler then opens its page as another navigation. Rejected: waiting a
 while for an end, which is a hidden wait with no right length; and leaving it, so that one link to an app's scheme
 stops every later operation on the page.
+
+On stock WebKit a failed load's end isn't the last word: an error page loads next and replaces the document, so the
+frame stays pending until that page commits, while the navigation itself fails at once. Some failures show none, such
+as a TLS certificate failure in MiniBrowser, or any an app handles itself, so Strider asks: once WebKit has answered a
+command on the target whose load failed, and then one on the page's target, an error page that is coming has sent its
+request. Rejected: waiting from the error page's request, which comes after the failure has already released what was
+waiting; and expecting an error page after every failure, which would leave a page without one stuck until the next
+navigation.
 
 By default Firefox blocks a page from sending its tab to most `data:` URLs, and also sends no end for that, though it
 loads others, so the URL's scheme can't tell. Strider asks the page once the response is in, and fails the navigation

@@ -125,7 +125,7 @@ const menuShows = Effect.fn("menuShows")(
   scope. Pages stay open after the program ends.
 - [`browser.info`](/docs/api/browser/Browser#Browser.info) is `WebKit (stock)`, version `unknown`.
 - `goto` sets `location.href`; a fragment-only change is refused.
-- After a failed load, the error page is `about:blank`, as the failed navigation's document.
+- After a failed load, when the browser shows one, the error page is `about:blank`, as the failed navigation's document.
 - An `alert` stops the page, unreported, until a person dismisses it.
 - A program can't open a new page; the browser's own new pages appear in the list.
 - The `strider` CLI's [`--attach`](/docs/agents/cli#attaching) accepts the same WebKit inspector HTTP endpoint

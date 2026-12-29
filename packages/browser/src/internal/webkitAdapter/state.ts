@@ -50,6 +50,13 @@ export interface ContextEntry {
   readonly processEnd?: (() => L1Target.CloseReason | undefined) | undefined
 }
 
+/** The error page of a failed navigation: its load's id and request, once WebKit has started it. */
+export interface AwaitedErrorPage {
+  readonly navigation: PageNavigation.Id
+  loaderId?: string | undefined
+  request?: string | undefined
+}
+
 export interface PageEntry {
   event: Event
   readonly id: L1Target.NavigableId
@@ -463,8 +470,8 @@ export interface State extends Kit.Ending {
   readonly webSocketUrls: Map<string, { readonly url: string; readonly request: NetworkRequest.Id }>
   /** Requests each target has paused and not resolved: its interception stays on while there are any. */
   readonly pausedRequests: Map<TargetEntry, number>
-  /** A failed navigation whose error page loads next, by its frame (QUIRKS.md, Q199). */
-  readonly errorPageFor: Map<FrameEntry, PageNavigation.Id>
+  /** The failed navigation whose error page each frame is pending for, by frame (QUIRKS.md, Q199). */
+  readonly errorPageFor: Map<FrameEntry, AwaitedErrorPage>
   /** The navigation each error page's loader stands for. */
   readonly errorLoaders: Map<string, PageNavigation.Id>
   /** Targets attached now existed before the connection: they are adopted. */

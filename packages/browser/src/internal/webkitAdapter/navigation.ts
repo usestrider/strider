@@ -29,7 +29,7 @@ import {
   type State,
   targetOf
 } from "./state.ts"
-import { addFrame, commit, endNavigation, errorPage, removeFrame, startNavigation, withoutFragment } from "./tree.ts"
+import { addFrame, commit, endNavigation, removeFrame, startNavigation, withoutFragment } from "./tree.ts"
 
 // ── Events ────────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -52,7 +52,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         if (parent === undefined) return
         frame = addFrame(state, key, parent)
       }
-      const failed = state.navigations.has(loader) ? undefined : errorPage(state, frame, loader, f.url)
+      // Only its request says a load is an error page (`errorPage`): a commit alone decides nothing
+      const failed = state.errorLoaders.get(loader)
       if (failed !== undefined) {
         commit(
           state,

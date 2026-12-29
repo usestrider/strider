@@ -337,7 +337,9 @@ export interface Queries<L> {
    * a native text field, an `<input role="combobox">` included, adds the text in it instead, ahead of its own
    * `aria-labelledby` and `aria-label`. An empty one, or a password field, adds what the first of its
    * `aria-labelledby`, `aria-label`, label, `title`, or placeholder gives. Soft hyphens and zero-width spaces are
-   * dropped from a name, and non-breaking spaces are kept.
+   * dropped from a name, and non-breaking spaces are kept. An `aria-labelledby` inside content or a native label
+   * doesn't repeat text the name already has, but reads a hidden element it names each time, as for icons that share a
+   * hidden label, unless `includeHidden` is set, when hidden text counts as shown.
    *
    * Roles that prohibit naming, such as paragraph, code, and an explicit `role="generic"`, have an empty name even
    * with an author label, except an element made editable by its own `contenteditable` attribute that has a
