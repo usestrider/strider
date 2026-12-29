@@ -6132,6 +6132,7 @@ i::before {
               backend,
               `<style>
 .c { text-transform: capitalize }
+.colored::first-letter { color: green }
 #alternative::before { content: "hel" / "hi " }
 </style>
 <button data-t class="c">one<div>two</div>three</button>
@@ -6144,6 +6145,12 @@ i::before {
 <button data-t lang="el" style="text-transform:uppercase">άά</button>
 <button data-t lang="el" style="text-transform:uppercase">μάιος</button>
 <button data-t lang="el" style="text-transform:uppercase">ήτα ή</button>
+<div lang="el" style="text-transform:uppercase">
+  <h2 data-t>ήτα</h2>
+  <h2 data-t class="colored">ήτα</h2>
+  <h2 data-t>άι</h2>
+  <h2 data-t class="colored">άι</h2>
+</div>
 <button data-t lang="az" style="text-transform:uppercase">i</button>
 <button data-t lang="lt" style="text-transform:lowercase">Ì</button>`
             )
@@ -6157,6 +6164,10 @@ i::before {
               "ΑΑ",
               "ΜΑΪΟΣ",
               "ΗΤΑ Ή",
+              "ΗΤΑ",
+              "ΉΤΑ",
+              "ΑΪ",
+              "ΑΙ",
               "İ",
               "i\u0307\u0300"
             ])
