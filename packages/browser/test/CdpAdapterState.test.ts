@@ -893,7 +893,9 @@ describe("CDP input into an iframe that goes away", () => {
       input: "names its frames" | "names no frame",
       // What happens to which frames as a command of this type is written
       at: Readonly<Record<string, () => void>> = {},
-      source: "the page" | "a sibling iframe's session" = "the page"
+      source: "the page" | "a sibling iframe's session" = "the page",
+      // Run as the hit test is asked
+      lookup: () => void = () => {}
     ) {
       const sent: Array<string> = []
       const lookups: Array<string> = []
@@ -921,7 +923,11 @@ describe("CDP input into an iframe that goes away", () => {
             const type = (command.params as { readonly type?: string } | undefined)?.type ?? command.method
             if (command.method === "DOM.getNodeForLocation") {
               lookups.push(command.method)
-              return Effect.succeed({ backendNodeId: 99 })
+              lookup()
+              // A renderer answers nothing while a dialog is open
+              return state.obligations.size > 0
+                ? state.buffer.flush.pipe(Effect.andThen(Effect.never))
+                : Effect.succeed({ backendNodeId: 99 })
             }
             if (command.method === "DOM.describeNode") return Effect.succeed({ node: { frameId: under } })
             if (command.method === "DOM.getBoxModel") {
@@ -1001,6 +1007,15 @@ describe("CDP input into an iframe that goes away", () => {
         undefined,
         input === "names its frames" ? [child.frame.id] : undefined
       )
+      const openDialog = (on: "the page" | "the iframe") =>
+        Obligations.register(Kit.handlers<State.Event>()).apply("Page.javascriptDialogOpening", {
+          url: "about:blank",
+          frameId: "T1",
+          message: "hi",
+          type: "alert",
+          hasBrowserHandler: false,
+          defaultPrompt: ""
+        } as never, { state, target: on === "the page" ? parent : child.target, received: 1 })
       // Whether the call still waits for the stalled command's answer, once `then` has happened
       const stillWaits = Effect.fnUntraced(function*(then: () => void) {
         const fiber = yield* Effect.forkChild(dispatch)
@@ -1012,8 +1027,34 @@ describe("CDP input into an iframe that goes away", () => {
         yield* Fiber.interrupt(fiber)
         return waits
       })
-      return { state, page, sent, lookups, child, sibling, end, replace, dispatch, stillWaits }
+      return { state, page, sent, lookups, child, sibling, end, replace, dispatch, stillWaits, openDialog }
     })
+
+    for (const on of ["the page", "the iframe"] as const) {
+      for (const when of ["is open", "opens during the lookup"] as const) {
+        it.effect(`writes a release without the lookup where a dialog on ${on} ${when}`, () =>
+          Effect.gen(function*() {
+            let open: () => void = () => {}
+            const harness: Effect.Success<ReturnType<typeof held>> = yield* held(
+              "mouseReleased",
+              "names no frame",
+              {},
+              "the page",
+              () => {
+                if (when === "opens during the lookup") open()
+              }
+            )
+            const { child, sent, lookups, end, openDialog, stillWaits } = harness
+            open = () => openDialog(on)
+            if (when === "is open") openDialog(on)
+            yield* harness.state.buffer.flush
+            // It was written, and waits for its answer whatever becomes of the iframe
+            assert.isTrue(yield* stillWaits(() => end(child, "detaches")))
+            assert.deepStrictEqual(sent, ["page mouseReleased"])
+            assert.strictEqual(lookups.length, when === "is open" ? 0 : 1)
+          }).pipe(Effect.scoped))
+      }
+    }
 
     for (const input of ["names its frames", "names no frame"] as const) {
       for (const stalls of ["mouseMoved", "mouseReleased"] as const) {

@@ -4,7 +4,8 @@
  * means, without waiting on either: the child is at the iframe's URL, and its navigation is logged once.
  */
 import { assert, describe, layer } from "@effect/vitest"
-import { type Browser, Deadline, Expect, type Page, PageNavigation, Popup } from "@usestrider/browser"
+import { type Browser, Deadline, Dialog, Expect, type Page, PageNavigation, Popup } from "@usestrider/browser"
+import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import type * as Layer from "effect/Layer"
@@ -421,6 +422,42 @@ export const childFrames = (name: string, backend: Layer.Layer<Browser.Browser, 
                 }))
               }
             }),
+          timeout
+        )
+
+        it.effect(
+          "releases a button held over a cross-site iframe while a dialog is open",
+          () =>
+            Effect.scoped(Effect.gen(function*() {
+              const { origin, crossSite } = yield* site
+              const page = yield* SharedContext.newPage
+              const shown = yield* Deferred.make<void>()
+              const decide = yield* Deferred.make<void>()
+              yield* page.goto(
+                fixtureUrl(
+                  origin,
+                  "<aside onmousedown=\"setTimeout(()=>alert('hi'),50)\">source</aside>" +
+                    `<iframe id="target" src="${fixtureUrl(crossSite, "<p>in</p>")}"></iframe>`
+                ),
+                { waitUntil: "load" }
+              )
+              yield* Dialog.handle(page, (dialog) =>
+                Deferred.succeed(shown, undefined).pipe(
+                  Effect.andThen(Deferred.await(decide)),
+                  Effect.andThen(Dialog.dismissAll(dialog))
+                ))
+              const from = Option.getOrThrow(yield* page.locator("aside").boundingBox)
+              const to = Option.getOrThrow(yield* page.locator("#target").boundingBox)
+              yield* page.mouse.move({ x: from.x + 5, y: from.y + 5 })
+              const button = yield* page.mouse.hold("left")
+              yield* page.mouse.move({ x: to.x + 50, y: to.y + 50 })
+              yield* Deferred.await(shown)
+              // The dialog is decided only after the release, so a release that waits for the page takes its deadline
+              const released = performance.now()
+              yield* button.release
+              assert.isBelow(performance.now() - released, 5000)
+              yield* Deferred.succeed(decide, undefined)
+            })),
           timeout
         )
 
