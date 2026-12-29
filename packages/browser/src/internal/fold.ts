@@ -356,13 +356,18 @@ export const make = Effect.fnUntraced(function*(options: {
   // The page of each navigation in a page's `navigating`, until it ends: kept apart from `started`, which forgets
   // the oldest starts past its bound while their navigations may still be under way
   const navigatingPages = new Map<PageNavigation.Id, Model.PageEntry>()
+  // Failed loads whose error page is still awaited: they stay in `navigating` past their end
+  const awaitingErrorPage = new Set<PageNavigation.Id>()
   // A removed frame's navigations, and a closed page's, end with it, with no NavigationEnded of their own
   const forgetNavigations = (page: Model.PageEntry, gone: (frame: Target.NavigableId) => boolean) => {
     for (const each of started.values()) {
       if (each.page === page && gone(each.frame)) started.delete(each.navigation)
     }
     for (const each of page.state.getUnsafe().navigating) {
-      if (gone(each.frame)) navigatingPages.delete(each.navigation)
+      if (gone(each.frame)) {
+        navigatingPages.delete(each.navigation)
+        awaitingErrorPage.delete(each.navigation)
+      }
     }
   }
   // The navigation of each navigation request, and the navigable it runs in, until its response or its end
@@ -676,6 +681,18 @@ export const make = Effect.fnUntraced(function*(options: {
         yield* page.input.resize(0)
       }
     }
+  })
+
+  /** Takes a navigation off its page's `navigating`. */
+  const stopNavigating = Effect.fnUntraced(function*(id: PageNavigation.Id) {
+    const page = navigatingPages.get(id)
+    if (page === undefined) return
+    navigatingPages.delete(id)
+    yield* update(page.state, (state) => ({
+      ...state,
+      navigating: state.navigating.filter((each) => each.navigation !== id)
+    }))
+    yield* syncInputGuard(page)
   })
 
   /** The navigation's entry, made now if it isn't there yet. */
@@ -1561,6 +1578,23 @@ export const make = Effect.fnUntraced(function*(options: {
           }
           return
         }
+        case "ErrorPageExpected": {
+          const page = pageOf(fact.navigable)
+          if (Option.isNone(page)) return
+          awaitingErrorPage.add(fact.navigation)
+          if (navigatingPages.has(fact.navigation)) return
+          navigatingPages.set(fact.navigation, page.value)
+          yield* update(page.value.state, (state) => ({
+            ...state,
+            navigating: [...state.navigating, { navigation: fact.navigation, frame: fact.navigable, url: fact.url }]
+          }))
+          yield* syncInputGuard(page.value)
+          return
+        }
+        case "ErrorPageSettled": {
+          if (awaitingErrorPage.delete(fact.navigation)) yield* stopNavigating(fact.navigation)
+          return
+        }
         case "NavigationEnded": {
           const reached = progressGet(fact.navigation)
           if (Option.isSome(reached)) {
@@ -1568,15 +1602,7 @@ export const make = Effect.fnUntraced(function*(options: {
           }
           // The event first, then the outcome: `goto` returns once the outcome is latched, and a `next` its caller
           // subscribes then must not see the navigation `goto` made
-          const pending = navigatingPages.get(fact.navigation)
-          if (pending !== undefined) {
-            navigatingPages.delete(fact.navigation)
-            yield* update(pending.state, (state) => ({
-              ...state,
-              navigating: state.navigating.filter((each) => each.navigation !== fact.navigation)
-            }))
-            yield* syncInputGuard(pending)
-          }
+          if (!awaitingErrorPage.has(fact.navigation)) yield* stopNavigating(fact.navigation)
           const start = started.get(fact.navigation)
           if (Option.isSome(start)) {
             started.delete(fact.navigation)

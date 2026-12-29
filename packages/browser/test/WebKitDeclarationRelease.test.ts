@@ -76,6 +76,7 @@ const make = (send: Send = () => Effect.succeed({})) => {
     automation: {},
     cleanupScope: Effect.runSync(Scope.make()),
     pausedRequests: new Map(),
+    errorPageFor: new Map(),
     obligations: new Map(),
     buffer: { waitFor },
     capabilities: Effect.runSync(SubscriptionRef.make({ entries: [] }))

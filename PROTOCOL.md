@@ -1194,7 +1194,8 @@ Adapter responsibilities:
 - **Expectations by capability.** The conformance suite and the slices read a backend's capability table (`supports`, `slice/capabilities.ts`) where a case depends on what it can do, and check its refusal, under that capability's name, where it can't. Six entries are new on every backend: `prompts.kind`, `popups.opener`, `close.runBeforeUnload`, `network.headersSent`, `input.touch`, and `storageState.partitioned`, which stock WebKit lacks or has in part; and four that only stock WebKit's table had are now in every table, `navigation.sameDocument`, `navigation.traverse`, `frames.contentFrame`, and `screenshot.format`, so a test can ask any backend.
 - **What the suites found, built** (`webkitAdapter.ts`, launched profile, unless said):
   - an override stock WebKit can't apply is refused under its capability, never ignored: a mobile or scaled viewport, the locale, the time zone, the user agent, and when attached, every one; a declared viewport's window is restored when it's released; downloads are refused under `downloads`;
-  - the error page after a failed load is the failed navigation's document (`ErrorPage`), as Chromium's is (Q1, Q199);
+  - the error page after a failed load is the failed navigation's document (`ErrorPage`), as Chromium's is (Q1, Q199),
+    and the frame stays pending until it's in, so what waits for the navigation runs in it;
   - a frame locator's frame, found through Automation and confirmed by a temporary window mark (QUIRKS.md, Q228), so frames work, a file input's in a frame too (an `object`'s or `embed`'s frame is found by its place among the window's frames, an `embed`'s by the window whose `frameElement` it is, so one showing another site's document is refused, as is an `object` or `embed` in a shadow root, whose frames aren't among them), except an iframe or file input that keeps another window's prototypes, such as one created in an iframe's document and adopted, which Automation makes no node handle for (`frames.contentFrame`, `upload.otherWindowInput`), and, once a page replaces or removes its global `Node`, an element that isn't an `instanceof` the page's current `Node` (`frames.contentFrame`, `upload.replacedNode`). The path to the element is built and followed through the DOM's own getters, so a form control named for a tree member, such as `previousElementSibling` or `children`, can't redirect it. Every newly established child-frame pairing in either direction uses the mark; time-origin/URL fingerprints neither prove identity nor exclude candidates, and a failed confirmation does not stop the search. Established handle caching is retained. Confirmation rejects a removed frame or a document replaced during the check or cleanup, and removes the mark even after a failed or interrupted check. This adds protocol commands, and page scripts can briefly see the mark on unique-fingerprint lookups too;
   - one `dispatchInput` is one interaction sequence, so a double click is one, the wheel's state is cumulative, and a newline is Enter (Q223); input that opens a dialog returns once it's decided (Q224);
   - a request's body read as stock WebKit's text, not base64 (Q221);
@@ -1427,7 +1428,9 @@ already-tracked requests), `Network.requestServedFromMemoryCache`, or `Page.fram
   and `Input.dispatchInputLaunched` wait for active discovery completion, signaled through `FactBuffer.onDelivered` after
   L1's sink applies every drained fact.
 - `Urls.answeredLocally` covers `about:` alongside `data:` and `blob:` so stock WebKit's `about:srcdoc` (`status: 0`)
-  and `about:blank` error-page events neither trigger `Page.getResourceTree()` nor emit requests or routes. Failed
-  initial child loads (`canceled: false`) emit no `about:blank` error page on WebKit, so `state.errorPageFor` is only
-  set for a main frame or a child frame that already has a committed document, and cleared on `removeFrame` and
-  non-`ErrorPage` commits.
+  and `about:blank` error-page events neither trigger `Page.getResourceTree()` nor emit requests or routes. Failed child loads
+  (`canceled: false`) emit no `about:blank` error page on WebKit, with a document or without, so only a main frame's
+  failed load that wasn't canceled, before or after its commit, waits for one: `ErrorPageExpected`, before its
+  `NavigationEnded`, keeps the frame pending, and `ErrorPageSettled` releases it when the error page commits or its
+  load fails, another navigation starts in the frame, or WebKit answers an empty `Runtime.evaluate` on the failed
+  load's target and then one on the page's target with no error page's request in.

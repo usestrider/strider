@@ -1105,39 +1105,30 @@ describe("WebKit provisional target load transfer", () => {
       })
   )
 
-  it.effect("fails a parked navigation when the provisional target loads an error page without starting a new navigation", () =>
+  it.effect("fails a parked navigation when the replay fails in the provisional target, and takes its error page for no navigation", () =>
     Effect.gen(function*() {
       const coopUrl = "http://localhost/coop"
       const f = yield* makeCoopFixture()
-      // An earlier non-canceled failure records `errorPageFor` for the main frame
-      yield* f.requestWillBeSent("t1", { requestId: "0.10", loaderId: "0.2", url: "http://localhost/earlier-err" })
-      yield* f.until("NavigationStarted")
-      yield* f.loadingFailed("t1", { requestId: "0.10", errorText: "Connection refused", canceled: false })
-      yield* f.until("NavigationEnded")
-      yield* f.drain
-      f.seen.length = 0
-
       const navId = yield* f.adapter.navigate(f.pageId, coopUrl, {
         referrer: Option.none(),
         referrerPolicy: Option.none()
       })
       yield* f.requestWillBeSent("t1", { requestId: "0.12", loaderId: "0.3", url: coopUrl })
-      const firstSent = yield* f.until("RequestSent")
+      yield* f.until("RequestSent")
       yield* f.createProvisional("t2")
       yield* f.loadingFailed("t1", { requestId: "0.12", canceled: true })
       yield* f.drain
 
-      // about:blank consumes `errorPageFor`, so `startNavigation` does not run; the parked navigation must still fail
-      yield* f.requestWillBeSent("t2", { requestId: "0.9", loaderId: "0.4", url: "about:blank" })
+      yield* f.requestWillBeSent("t2", { requestId: "0.9", loaderId: "0.4", url: coopUrl })
+      yield* f.loadingFailed("t2", { requestId: "0.9", errorText: "Connection terminated", canceled: false })
       const ended = yield* f.until("NavigationEnded")
+      yield* f.requestWillBeSent("t2", { requestId: "0.10", loaderId: "0.5", url: "about:blank" })
       yield* f.drain
 
-      const failedReq = f.seen.find((fact): fact is Extract<Adapter.Fact, { _tag: "RequestFailed" }> =>
-        fact._tag === "RequestFailed" && fact.hop === firstSent.request.hop
-      )
-      assert.isDefined(failedReq)
       assert.strictEqual(ended.navigation, navId)
       assert.strictEqual(ended.outcome._tag, "Failed")
+      assert.strictEqual(ended.evidence, "webkit:Network.loadingFailed")
+      assert.isFalse(f.seen.some((fact) => fact._tag === "NavigationStarted" && fact.navigation !== navId))
     }))
 
   it.effect("lets a waiting replacement goto take precedence over parking on a provisional target", () =>

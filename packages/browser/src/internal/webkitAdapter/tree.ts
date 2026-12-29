@@ -13,6 +13,7 @@ import * as Kit from "../adapterKit.ts"
 import * as Urls from "../urls.ts"
 import { forgetRealm } from "./evaluation.ts"
 import {
+  type AwaitedErrorPage,
   type ContextEntry,
   contextKey,
   type DocumentEntry,
@@ -185,7 +186,6 @@ export const commit = (
   for (const child of Array.from(frame.children)) {
     removeFrame(state, child, new L1Target.FrameDetached({}), "webkit: the parent's document was replaced")
   }
-  if (createdBy._tag !== "ErrorPage") state.errorPageFor.delete(frame)
   const old = frame.document
   if (old !== undefined && frame.parent === undefined) endWorkers(state, frame.page, new L1Target.RealmDestroyed({}))
   const document: DocumentEntry = {
@@ -213,7 +213,36 @@ export const commit = (
   })
   // WebKit never reports a context destroyed: the old document's realms end with it
   if (old !== undefined) dropDocument(state, old, new L1Target.RealmDestroyed({}))
+  // After the commit, so the frame has its new document before it stops being pending
+  settleErrorPage(state, frame)
   return document
+}
+
+/**
+ * Keeps a frame pending past its failed navigation's end, for the error page WebKit may load next. Call it before the
+ * navigation ends, so the frame is never briefly idle.
+ */
+export const expectErrorPage = (
+  state: State,
+  frame: FrameEntry,
+  navigation: Pick<NavigationEntry, "id" | "url">
+): AwaitedErrorPage => {
+  const awaited: AwaitedErrorPage = { navigation: navigation.id }
+  state.errorPageFor.set(frame, awaited)
+  state.buffer.emit({
+    _tag: "ErrorPageExpected",
+    navigation: navigation.id,
+    navigable: frame.id,
+    url: Urls.reported(navigation.url)
+  })
+  return awaited
+}
+
+export const settleErrorPage = (state: State, frame: FrameEntry) => {
+  const awaited = state.errorPageFor.get(frame)
+  if (awaited === undefined) return
+  state.errorPageFor.delete(frame)
+  state.buffer.emit({ _tag: "ErrorPageSettled", navigation: awaited.navigation })
 }
 
 /**
@@ -229,11 +258,11 @@ export const errorPage = (
 ): PageNavigation.Id | undefined => {
   const known = state.errorLoaders.get(loaderId)
   if (known !== undefined || Kit.normalize(url) !== "about:blank") return known
-  const after = state.errorPageFor.get(frame)
-  if (after !== undefined) {
-    state.errorPageFor.delete(frame)
-    state.errorLoaders.set(loaderId, after)
-    return after
+  const awaited = state.errorPageFor.get(frame)
+  if (awaited !== undefined && awaited.loaderId === undefined) {
+    awaited.loaderId = loaderId
+    state.errorLoaders.set(loaderId, awaited.navigation)
+    return awaited.navigation
   }
   if (frame.expected.list.some((expected) => Kit.normalize(expected.url) === "about:blank")) return undefined
   const refused = frame.expected.list.shift()
@@ -247,6 +276,7 @@ export const errorPage = (
     refused.initiatedAs,
     false
   )
+  expectErrorPage(state, frame, failed).loaderId = loaderId
   endNavigation(
     state,
     failed,
@@ -342,6 +372,8 @@ export const startNavigationAs = (
     initiatedAs: type,
     sameDocument
   })
+  // After its start, so the frame stays pending
+  if (!sameDocument) settleErrorPage(state, frame)
   return navigation
 }
 
