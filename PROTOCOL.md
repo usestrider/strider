@@ -118,7 +118,14 @@ interface ErrorMatcher {
   point alone, so the adapter keeps one press state for every press: held moves and the release after a press that
   went to an out-of-process frame, whether the press named its frame or the hit test found it, go on that frame's
   session, in its coordinates, a release outside the frame included, until that session ends, its renderer crashes, or
-  the frame detaches; an intercepted drag's events still go where the gesture's points land. From a touch's start
+  the frame detaches; an intercepted drag's events still go where the gesture's points land. Chromium keeps `Input.dispatchMouseEvent`
+  unanswered until the widget under its point has acknowledged the event, and never answers it if that widget goes
+  first (its `InputInjector` has no path for it). A command sent on the frame's own session fails as the session ends;
+  one sent on a session above it hears nothing. So a held move or a release whose point lands in an out-of-process
+  frame below its own session is watched: once that frame's session ends or its renderer crashes after the write, the
+  adapter stops waiting, counts it as sent and goes on. The frame is the one a locator named, or, for input that names
+  no frame and where a named frame has already gone, the one the hit test finds, which costs a page with no
+  out-of-process frame below the session no call. This works around Chromium. From a touch's start
   until its end, touch input that names no frame goes on the session the start went on, until that session or context
   ends, or its renderer crashes; a wheel goes by its
   point. Firefox doesn't deliver page coordinates into a cross-site frame, so the BiDi adapter does the same on a
