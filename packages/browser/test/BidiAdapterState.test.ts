@@ -181,7 +181,10 @@ const errorNavigation = (
  * A page Firefox restores from its back/forward cache, as far as the read of its frames: Firefox 158 announces the
  * restore and the restored realms, but creates no context for the frames, which only `browsingContext.getTree` lists.
  */
-const restoring = Effect.fnUntraced(function*() {
+const restoring = Effect.fnUntraced(function*(options?: {
+  /** An update of the page's history Firefox reports before its replacement main realm, and before the reply. */
+  readonly update?: "historyUpdated" | "fragmentNavigated"
+}) {
   const observed = yield* Deferred.make<void>()
   const asked = yield* Deferred.make<void>()
   const tree = yield* Deferred.make<{ result: unknown; received: number }, Protocol.ProtocolError>()
@@ -201,7 +204,11 @@ const restoring = Effect.fnUntraced(function*() {
             realm: "R2",
             result: {
               type: "string",
-              value: command.params.expression === "location.href" ? "http://past.example/" : "loading"
+              value: command.params.expression !== "location.href"
+                ? "loading"
+                : options?.update === undefined
+                ? "http://past.example/"
+                : "http://past.example/#after"
             }
           }
           : {}
@@ -242,6 +249,13 @@ const restoring = Effect.fnUntraced(function*() {
     timestamp: 1
   }, 1)
   yield* event("script.realmDestroyed", { realm: realm.bidi }, 2)
+  if (options?.update !== undefined) {
+    yield* event(`browsingContext.${options.update}`, {
+      context: page.bidi,
+      url: "http://past.example/#after",
+      timestamp: 2
+    }, 2)
+  }
   yield* event("script.realmCreated", { ...realmOf(page.bidi), realm: "R2" }, 3)
   yield* event("script.realmCreated", realmOf("F1"), 4)
   // The traversal drains these events before reading location.href and the tree. Joining it waits for both.
@@ -288,6 +302,69 @@ const restoring = Effect.fnUntraced(function*() {
 })
 
 describe("BidiAdapter state", () => {
+  for (const update of ["historyUpdated", "fragmentNavigated"] as const) {
+    it.effect(`applies a restored page's ${update} from before the reply to the restored document`, () =>
+      Effect.gen(function*() {
+        const restore = yield* restoring({ update })
+        const from = restore.document.id
+        yield* restore.asked
+        yield* restore.answer([], "http://past.example/#after")
+        yield* restore.restored
+        assert.strictEqual(restore.page.document?.url, "http://past.example/#after")
+        const committed = restore.facts.find((fact) =>
+          fact._tag === "DocumentCommitted" && fact.document === restore.page.document!.id
+        )
+        assert(committed?._tag === "DocumentCommitted" && committed.createdBy._tag === "Restored")
+        assert.strictEqual(committed.createdBy.from, from)
+        // None of it was applied to the document being left
+        assert.isFalse(restore.facts.some((fact) => fact._tag === "DocumentUrlChanged" && fact.document === from))
+      }))
+  }
+
+  it.effect("applies what was held for a restore after an ordinary commit that ends it", () =>
+    Effect.gen(function*() {
+      const restore = yield* restoring()
+      yield* restore.asked
+      const url = "http://past.example/#after"
+      yield* restore.event("browsingContext.historyUpdated", { context: restore.page.bidi, url, timestamp: 2 }, 9)
+      assert.notStrictEqual(restore.page.document?.url, url)
+      yield* restore.event("browsingContext.navigationCommitted", {
+        context: restore.page.bidi,
+        navigation: "restore",
+        url: "http://past.example/",
+        timestamp: 3
+      }, 10)
+      yield* restore.state.buffer.waitFor(() => restore.page.document?.url === url ? true : undefined)
+      assert.notStrictEqual(restore.page.document?.id, restore.document.id)
+    }))
+
+  it.effect("applies what was held for a restore once it is cancelled", () =>
+    Effect.gen(function*() {
+      const restore = yield* restoring()
+      yield* restore.asked
+      const url = "http://past.example/#after"
+      yield* restore.event("browsingContext.historyUpdated", { context: restore.page.bidi, url, timestamp: 2 }, 9)
+      assert.notStrictEqual(restore.document.url, url)
+      yield* restore.event("script.realmDestroyed", { realm: "R2" }, 10)
+      yield* restore.state.buffer.waitFor(() => restore.document.url === url ? true : undefined)
+    }))
+
+  for (const update of ["historyUpdated", "fragmentNavigated"] as const) {
+    it.effect(`applies a same-document traversal's ${update} at once`, () =>
+      Effect.gen(function*() {
+        const { page, document, state } = yield* withPage({ "browsingContext.traverseHistory": Effect.never })
+        const handlers = Kit.handlers<State.Event>()
+        Contexts.register(handlers)
+        Navigation.register(handlers)
+        const fiber = yield* Effect.forkChild(Navigation.traverse(state, page.id, -1))
+        yield* Effect.yieldNow
+        const url = "about:blank#earlier"
+        handlers.apply(`browsingContext.${update}`, { context: page.bidi, url, timestamp: 1 }, { state, received: 1 })
+        assert.strictEqual(document.url, url)
+        yield* Fiber.interrupt(fiber)
+      }))
+  }
+
   it.effect("ends the restore when the restored page updates its history during the frame lookup", () =>
     Effect.gen(function*() {
       const restore = yield* restoring()

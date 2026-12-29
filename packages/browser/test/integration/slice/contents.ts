@@ -7838,12 +7838,15 @@ document.getElementById("form").addEventListener("submit", (event) => {
             const { crossSite, origin } = yield* site
             const inner = fixtureUrl(crossSite, "<p>inner</p>")
             const sameSite = fixtureUrl(origin, `<iframe id="inner" src="${inner}"></iframe>`)
-            // A restore also adds a frame of its own, once
+            // A restore changes its history entry, counting the restores, and adds a frame of its own, once
             const late = fixtureUrl(origin, "<p>late</p>")
             const framed = fixtureUrl(
               origin,
-              `<iframe id="outer" src="${sameSite}"></iframe><script>addEventListener("pageshow", (event) => {` +
-                `if (!event.persisted || document.getElementById("late")) return;` +
+              `<iframe id="outer" src="${sameSite}"></iframe><script>let shown = 0; const url = location.href;` +
+                `addEventListener("pageshow", (event) => {` +
+                `if (!event.persisted) return;` +
+                `history.replaceState(null, "", url + "&shown=" + ++shown);` +
+                `if (document.getElementById("late")) return;` +
                 `const frame = document.createElement("iframe"); frame.id = "late";` +
                 `frame.src = ${JSON.stringify(late)}; frame.onload = () => { frame.dataset.loaded = "" };` +
                 `document.body.append(frame) })</script>`
@@ -7885,10 +7888,12 @@ document.getElementById("form").addEventListener("submit", (event) => {
               yield* readsInner
               yield* restores(page.back())
               yield* restores(page.forward())
+              assert.strictEqual(yield* page.url, `${framed}&shown=1`)
               yield* readsInner
               yield* readsLate
               yield* page.goto(fixtureUrl(origin, "last"), { waitUntil: "load" })
               yield* restores(page.back())
+              assert.strictEqual(yield* page.url, `${framed}&shown=2`)
               assert.strictEqual((yield* page.frames).children.length, 2)
               yield* readsInner
               yield* readsLate
