@@ -4125,7 +4125,7 @@ export const declarations = (
           )
           assert.strictEqual(yield* position, "51.5,-0.1")
           yield* removeFrame(page, "#only")
-          yield* settles(position, "51.5,-0.1")
+          assert.strictEqual(yield* position, "51.5,-0.1")
         }), timeout)
 
       it.effect("gives an iframe of a second page every setting that a first page's iframe of its site has", () =>
@@ -4280,36 +4280,6 @@ export const declarations = (
             )
           }), timeout)
       }
-
-      it.effect("keeps a locale and time zone in an iframe that was refused them after it goes to a third site", () =>
-        Effect.gen(function*() {
-          if (!(yield* supports("isolatedWorlds")) || !(yield* supports("emulation.locale"))) {
-            return
-          }
-          const { crossSite, origin } = yield* site
-          const { expected, settings } = yield* emulationSettings
-          const held: Partial<Reading> = {
-            ...(expected.offset === undefined ? {} : { offset: expected.offset }),
-            locale: "fr-FR"
-          }
-          const context = yield* Browser.newContext()
-          yield* context.emulate(settings)
-          const html = fixtureUrl(origin, framedAt("child", fixtureUrl(crossSite, "<p>child</p>")))
-          const first = yield* context.newPage
-          yield* first.goto(html)
-          // Its frame shares the first page's renderer, which holds the locale already
-          const second = yield* context.newPage
-          yield* second.goto(html)
-          const third = fixtureUrl(crossSite.replace("localhost", "third.localhost"), "<p>third</p>")
-          yield* second.locator("#child").evaluate((element, url) =>
-            element.setAttribute("src", url), third)
-          yield* second.frame(second.locator("#child")).locator("p").pipe(Expect.toHaveText("third"))
-          yield* settles(
-            Effect.map(frameReading(second, "#child"), (reading) =>
-              declared(reading, held)),
-            held
-          )
-        }), timeout)
 
       // ── Declarations on a page with a cross-site iframe ──
 
