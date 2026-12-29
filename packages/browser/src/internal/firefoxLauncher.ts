@@ -165,7 +165,7 @@ export const startupPagePrefs: Prefs = { "browser.startup.page": 0, "browser.sta
 
 /** The startup page preferences a launch writes into a profile whose `prefs.js` and `user.js` lines are these. */
 export const startupPrefsFor = (saved: string, userLines: string): Prefs => {
-  const set = new Set([...statements(saved), ...statements(userLines)].map(({ name }) => name))
+  const set = new Set([...scan(saved).applied, ...scan(userLines).applied].map(({ name }) => name))
   return Object.keys(startupPagePrefs).some((name) => set.has(name)) ? {} : startupPagePrefs
 }
 
@@ -210,11 +210,14 @@ const commentEnd = (text: string, at: number): number => {
   return end
 }
 
+/** What Firefox's parser reads as whitespace; any other, such as a no-break space, is an error to it. */
+const whitespace = /[\t\n\v\f\r ]/
+
 /** Where the whitespace and comments from `at` end. */
 const gapEnd = (text: string, at: number): number => {
   let end = at
   while (end < text.length) {
-    const next = /\s/.test(text[end]!) ? end + 1 : commentEnd(text, end)
+    const next = whitespace.test(text[end]!) ? end + 1 : commentEnd(text, end)
     if (next === end) break
     end = next
   }
@@ -285,29 +288,74 @@ const statementAt = (text: string, start: number, at: number): Statement | undef
   }
 }
 
+/** A `prefs.js` or `user.js` as Firefox's parser reads it. */
+interface Scan {
+  /** Its `user_pref` statements, in order, outside comments and strings. */
+  readonly statements: ReadonlyArray<Statement>
+  /** The statements Firefox applies: each has its semicolon, and nothing unfinished comes before it. */
+  readonly applied: ReadonlyArray<Statement>
+  /** Whether it ends inside a block comment. */
+  readonly comment: boolean
+  /** The quote of the string it ends inside. */
+  readonly quote: string | undefined
+  /** Whether it ends partway through a statement, or after an error that no semicolon has ended. */
+  readonly open: boolean
+}
+
 /**
- * The `user_pref` statements of a `prefs.js` or `user.js`, in order, outside comments, which Firefox's parser skips:
- * from `//` or `#` to the line's end, and block comments. Either quote style is read, and a missing semicolon.
+ * Reads a `prefs.js` or `user.js`. Comments run from `//` or `#` to the line's end, or are block comments. Either
+ * quote style is read, and a missing semicolon. After an error, Firefox skips to the next semicolon outside a comment
+ * or string, so anything but a whole statement leaves one open until then.
  */
-export const statements = (text: string): ReadonlyArray<Statement> => {
-  const found: Array<Statement> = []
-  const next = /["'#]|\/[/*]|\buser_pref/g
-  for (let match = next.exec(text); match !== null; match = next.exec(text)) {
-    const start = match.index
-    if (match[0] === "user_pref") {
-      const statement = statementAt(text, start, next.lastIndex)
-      if (statement === undefined) continue
-      found.push(statement)
-      next.lastIndex = statement.end
+const scan = (text: string): Scan => {
+  const statements: Array<Statement> = []
+  const applied: Array<Statement> = []
+  let comment = false
+  let quote: string | undefined
+  let open = false
+  const word = /\w+/y
+  // Firefox skips a byte order mark at the start
+  let at = text.startsWith("\ufeff") ? 1 : 0
+  while (at < text.length) {
+    const char = text[at]!
+    const past = commentEnd(text, at)
+    if (past !== at) {
+      comment = text.startsWith("/*", at) && text.indexOf("*/", at + 2) === -1
+      at = past
+    } else if (whitespace.test(char)) {
+      at++
+    } else if (char === ";") {
+      open = false
+      at++
+    } else if (char === "\"" || char === "'") {
+      const end = stringEnd(text, at)
+      if (end === undefined) quote = char
+      open = true
+      at = end ?? text.length
+    } else if (char === "/") {
+      // Firefox reads the character after a lone slash with it, so a semicolon there ends nothing
+      open = true
+      at += text[at + 1] === "\n" || text[at + 1] === "\r" ? 1 : 2
     } else {
-      // Nothing inside a comment or a stray string is a statement, and a string never closed runs to the end
-      next.lastIndex = match[0] === "\"" || match[0] === "'"
-        ? stringEnd(text, start) ?? text.length
-        : commentEnd(text, start)
+      word.lastIndex = at
+      const name = word.exec(text)?.[0]
+      const statement = name === "user_pref" ? statementAt(text, at, word.lastIndex) : undefined
+      if (statement === undefined) {
+        open = true
+        at += name?.length ?? 1
+      } else {
+        statements.push(statement)
+        if (!open && statement.ended) applied.push(statement)
+        open = !statement.ended
+        at = statement.end
+      }
     }
   }
-  return found
+  return { statements, applied, comment, quote, open }
 }
+
+/** The `user_pref` statements of a `prefs.js` or `user.js`, in order, whether or not Firefox applies each. */
+export const statements = (text: string): ReadonlyArray<Statement> => scan(text).statements
 
 /** What a launch did to a profile's saved preferences: the values it wrote, and the statements they replaced. */
 interface Overrides {
@@ -382,21 +430,39 @@ const withBlocksOf = (text: string, earlier: string): string => {
 /** Starts a comment in a block that records, as a JSON string, the `prefs.js` statement a preference there replaced. */
 const recorded = "// Saved before this launch: "
 
-/** A block of Strider's that sets preferences, with the statements they replaced, or nothing when it sets none. */
-const blockOf = (block: typeof profileBlock, prefs: Prefs, before: Overrides["before"]): string => {
+/**
+ * The line that ends what a `user.js` leaves unfinished, so Firefox applies what follows; nothing when it leaves
+ * nothing, since a stray semicolon is an error. The colon makes the unfinished statement one Firefox still drops,
+ * rather than one the semicolon completes. After a comment or string, the line starts as a comment: read with its
+ * block alone, as `leftOverrides` reads it, it opens neither.
+ */
+const closingLine = (text: string): string => {
+  const { comment, open, quote } = scan(text)
+  const closing = `${comment ? "*/" : quote ?? ""}${open ? ":;" : ""}`
+  if (closing === "") return ""
+  return `${comment || quote !== undefined ? "// " : ""}${closing}\n`
+}
+
+/**
+ * A block of Strider's that sets preferences, with the statements they replaced, or nothing when it sets none. It ends
+ * what the text before it leaves unfinished.
+ */
+const blockOf = (block: typeof profileBlock, prefs: Prefs, before: Overrides["before"], preceding = ""): string => {
   const lines = userJs(prefs)
   if (lines === "") return ""
   const old = Object.keys(prefs).flatMap((name) => {
     const statement = before.get(name)
     return statement === undefined ? [] : [`${recorded}${JSON.stringify(statement)}\n`]
   })
-  return `${block.start}\n${old.join("")}${lines}${block.end}\n`
+  // Worked out through the block's first line, whose apostrophe closes a string in single quotes
+  const closing = closingLine(`${preceding}${block.start}\n`)
+  return `${block.start}\n${closing}${old.join("")}${lines}${block.end}\n`
 }
 
 /** The values in force of the preferences a launch writes around a `user.js`'s own lines. */
 const writtenAround = (own: string, defaults: Iterable<[string, Prefs[string]]>, prefs: typeof defaults) => {
   // A line of the caller's overrides a default, so its value there isn't the launch's
-  const theirs = new Set(statements(own).map(({ name }) => name))
+  const theirs = new Set(scan(own).applied.map(({ name }) => name))
   return new Map([...[...defaults].filter(([name]) => !theirs.has(name)), ...prefs])
 }
 
@@ -405,7 +471,7 @@ export const overridesOf = (saved: string, own: string, prefs: Prefs, defaults: 
   const written = writtenAround(own, Object.entries(defaults), Object.entries(prefs))
   return {
     written,
-    before: new Map(statements(saved).filter(({ name }) => written.has(name)).map(({ name, text }) => [name, text]))
+    before: new Map(scan(saved).applied.filter(({ name }) => written.has(name)).map(({ name, text }) => [name, text]))
   }
 }
 
@@ -448,9 +514,8 @@ export const profileUserJs = (
   let end = own.length
   while (own[end - 1] === "\n") end--
   const kept = own.slice(0, end)
-  return `${blockOf(defaultsBlock, defaults, before)}${kept === "" ? "" : `${kept}\n`}${
-    blockOf(profileBlock, prefs, before)
-  }`
+  const head = `${blockOf(defaultsBlock, defaults, before)}${kept === "" ? "" : `${kept}\n`}`
+  return `${head}${blockOf(profileBlock, prefs, before, head)}`
 }
 
 /**
@@ -544,21 +609,11 @@ const profileUnavailable = (path: string, action: string, step: string) => (erro
 /**
  * Whether Firefox will block a page from sending its own tab to most `data:` URLs, as it does by default: what the
  * preferences the launch writes say, else the last line of the profile's own `user.js` that sets it, else of its
- * `prefs.js`. It is only read, never written. A file's statement that lacks its semicolon doesn't count, nor does the
- * next one: Firefox drops the first and skips to the next semicolon.
+ * `prefs.js`. It is only read, never written. Only the statements Firefox applies count.
  */
 export const blocksDataNavigation = (prefs: Prefs, userJs: string, prefsJs: string): boolean => {
   const name = "security.data_uri.block_toplevel_data_uri_navigations"
-  const inFile = (text: string) => {
-    let value: Prefs[string] | undefined
-    let skipping = false
-    for (const statement of statements(text)) {
-      if (!statement.ended) skipping = true
-      else if (skipping) skipping = false
-      else if (statement.name === name) value = statement.value
-    }
-    return value
-  }
+  const inFile = (text: string) => scan(text).applied.findLast((statement) => statement.name === name)?.value
   return (prefs[name] ?? inFile(userJs) ?? inFile(prefsJs)) !== false
 }
 

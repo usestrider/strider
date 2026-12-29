@@ -89,16 +89,20 @@ describe("Firefox launch preferences", () => {
           assert.strictEqual(yield* fs.readFileString(`${profile}/user.js`), mine)
         }).pipe(Effect.scoped), timeout)
 
-      it.effect("sets the caller's preferences after a comment their user.js never closes", () =>
-        Effect.gen(function*() {
-          const fs = yield* FileSystem.FileSystem
-          const profile = yield* fs.makeTempDirectoryScoped({ prefix: "strider-firefox-comment-" })
-          yield* fs.writeFileString(`${profile}/user.js`, "/* note\n")
-          const ratio = yield* devicePixelRatio.pipe(
-            Effect.provide(Firefox.layer({ executablePath: firefox.executable, userDataDir: profile, prefs }))
-          )
-          assert.strictEqual(ratio, 1.5)
-        }).pipe(Effect.scoped), timeout)
+      it.effect(
+        "sets the caller's preferences after a comment their user.js never closes",
+        () =>
+          Effect.gen(function*() {
+            const fs = yield* FileSystem.FileSystem
+            const profile = yield* fs.makeTempDirectoryScoped({ prefix: "strider-firefox-comment-" })
+            yield* fs.writeFileString(`${profile}/user.js`, "/* note\n")
+            const ratio = yield* devicePixelRatio.pipe(
+              Effect.provide(Firefox.layer({ executablePath: firefox.executable, userDataDir: profile, prefs }))
+            )
+            assert.strictEqual(ratio, 1.5)
+          }).pipe(Effect.scoped),
+        timeout
+      )
 
       it.effect("sets the caller's preferences in a profile directory of the caller's", () =>
         Effect.gen(function*() {
