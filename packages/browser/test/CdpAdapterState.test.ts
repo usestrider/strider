@@ -809,6 +809,7 @@ describe("CDP input into an iframe that goes away", () => {
     } as unknown as ProtocolClient.Session
     const { state, page, target: parent } = yield* withPage(main)
     Object.assign(parent, { page })
+    state.targets.set(main, parent)
     const frame = Tree.addFrame(state, "child", state.frames.get("T1")!, parent)
     const child: State.TargetEntry = {
       ...parent,
