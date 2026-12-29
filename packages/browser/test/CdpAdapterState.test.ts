@@ -916,7 +916,8 @@ describe("CDP input into an iframe that goes away", () => {
       at: Readonly<Record<string, () => void>> = {},
       source: "the page" | "a sibling iframe's session" = "the page",
       // Run as the hit test is asked
-      lookup: () => void | "stall" = () => {}
+      lookup: () => void | "stall" = () => {},
+      stallKeyUp?: Deferred.Deferred<void>
     ) {
       const sent: Array<string> = []
       const lookups: Array<string> = []
@@ -953,6 +954,9 @@ describe("CDP input into an iframe that goes away", () => {
               return Effect.succeed({ model: { content: box, border: box, width: 100, height: 100 } })
             }
             if (command.method !== "Input.dispatchMouseEvent") {
+              if (type === "keyUp" && stallKeyUp !== undefined) {
+                return Deferred.succeed(stallKeyUp, undefined).pipe(Effect.andThen(Effect.never))
+              }
               at[type]?.()
               return type === "Input.setInterceptDrags"
                 ? state.buffer.flush.pipe(Effect.as({}))
@@ -1098,6 +1102,32 @@ describe("CDP input into an iframe that goes away", () => {
         for (const kept of [state.pressedOn, state.pressedAt, state.pressedIn, state.heldOver]) {
           assert.isFalse(kept.has(page.id))
         }
+      }).pipe(Effect.scoped))
+
+    it.effect("owes only Shift when its release times out after the drag's destination iframe goes away", () =>
+      Effect.gen(function*() {
+        const keyUp = Deferred.makeUnsafe<void>()
+        const harness: Effect.Success<ReturnType<typeof held>> = yield* held(
+          "mouseReleased",
+          "names its frames",
+          { mouseReleased: () => harness.replace() },
+          "the page",
+          undefined,
+          keyUp
+        )
+        const { child, page, sent, state } = harness
+        // This call includes the press on the page as well as the move into the iframe and the release there.
+        state.heldButtons.delete(page.id)
+        state.pressedOn.delete(page.id)
+        const input = Input.make()
+        const drag = Input.drag(input, { x: 10, y: 10 }, { x: 50, y: 50 }, 1, ["Shift"])
+        const running = yield* Effect.forkChild(
+          CdpInput.dispatchInput(state, page.id, drag, undefined, [child.frame.id], true)
+        )
+        yield* Deferred.await(keyUp)
+        yield* Fiber.interrupt(running)
+        assert.deepStrictEqual(sent, ["page mouseMoved", "page mousePressed", "page mouseMoved", "page mouseReleased"])
+        assert.deepStrictEqual(owedAfter(input, drag), [releaseShift])
       }).pipe(Effect.scoped))
 
     it.effect("waits for the answer to a release sent again after one left unanswered", () =>
