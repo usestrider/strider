@@ -134,6 +134,9 @@ describe("Firefox adapter, BiDi only", () => {
                 ["data:,x", false]
               ] as const
             ) {
+              // `data:`, then spaces, then the type up to its parameters or data
+              const type = /^data: *([^;,]*)/.exec(url)![1]!
+              assert.strictEqual(Mapping.opensDataType(type || "text/plain"), opens, url)
               yield* Effect.scoped(Effect.gen(function*() {
                 const page = yield* context.newPage
                 yield* page.goto(`${served.origin}/hello`, { waitUntil: "load" })

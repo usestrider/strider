@@ -330,6 +330,8 @@ export interface NavigationEntry extends Kit.NavigationNode {
   /** A move through history, which may restore a document from the back/forward cache. */
   readonly traversal: boolean
   documentHop: NetworkRequest.HopId | undefined
+  /** A navigate, reload, or traversal command of Strider's started it. */
+  readonly fromCommand: boolean
   /** Where it has gone, normalized: its URL and each hop of its document request, redirects included. */
   readonly destinations: Set<string>
   status: number | undefined

@@ -3366,6 +3366,14 @@ fixed list of schemes, even where a site's handler then opens its page as anothe
 while for an end, which is a hidden wait with no right length; and leaving it, so that one link to an app's scheme
 stops every later operation on the page.
 
+Firefox also sends no end for a page's navigation of its tab to a `data:` URL it blocks there, though it loads others,
+so the URL's scheme can't tell. Strider asks the page once the response is in, and fails the navigation on an answer
+with no commit, download, or new start, only where Firefox blocks: a top frame, a navigation no command started, a
+media type it doesn't open there, and a URL the tab hasn't shown. Rejected: the type alone, which would fail a
+download, a reload, and a step back; and the answer alone, which can overtake the commit of a large document. A page
+that sends itself again to a `data:` URL its tab showed still waits, since Firefox reports that as it does an allowed
+reload until the commit.
+
 Chromium holds replies to all `Runtime.*` calls into a frame until its pending cross-document navigation ends, and
 stock WebKit stops drawing animation frames while one is pending so pointer actionability checks stall on
 `NoRenderingOpportunity`. Only Firefox answers immediately against the outgoing document. Because that old document is
