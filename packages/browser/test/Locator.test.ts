@@ -3,7 +3,7 @@ import { assert, describe, it } from "@effect/vitest"
 import {
   Browser,
   Deadline,
-  Dialog,
+  type Dialog,
   FileInput,
   type FilePath,
   Locator,
