@@ -7322,6 +7322,16 @@ src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">`
                 "button",
                 "onetagtwo"
               ],
+              // An empty text field goes on to its placeholder, and a `select` or `meter` gives none of what it holds
+              [button(`<input role="comment" placeholder="hint">`), "button", "one hint two"],
+              [button(`<textarea role="combobox">val</textarea>`), "button", "one val two"],
+              [button(`<select role="button"><option>a</option></select>`), "button", "one two"],
+              [
+                `<button data-t aria-labelledby="meter"></button>` +
+                `<div id="meter">one<meter role="comment textbox" value="0.5">m</meter>two</div>`,
+                "button",
+                "one two"
+              ],
               // A role query passes these roles over
               [`<a href="#x" data-t role="doc-noteref">1</a>`, "link", "1"],
               [`<svg data-t role="comment"><text>word</text></svg>`, "img", ""]
