@@ -91,7 +91,10 @@ behind another rendering, and a page-level setting can't turn it off there. Chro
 page in each renderer and turns it off as any session that turned it on closes, crashing the renderer where that
 session's frame document is already destroyed (fixed in Chromium by commit fa7ae2505fff, which leaves the loss of
 focus). So an out-of-process frame that shares the main frame's renderer is left to the page's session, and the other
-frames get it again as a frame's session ends or moves to another origin. Popups follow Chromium's own placement.
+frames get it again as a frame's session ends or moves to another origin, as does the page's session for a frame
+inside another frame. A crash remains before that Chromium fix: Strider hears of a frame that navigates into the page's
+renderer only after it has, so one removed before the emulation is switched off there can still crash the page. Popups
+follow Chromium's own placement.
 Firefox's pages are windows, since a background tab there renders about once a second and reports itself hidden, and
 building a window is the heaviest work its main process does while a new page's first commands wait on it. So a
 closed page's window is kept for the next page in any user context, which opens as a tab in front of a blank tab the

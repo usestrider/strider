@@ -308,54 +308,56 @@ const emulateFocus = (target: TargetEntry, enabled: boolean, on: Send) =>
   })
 
 /**
- * Chromium turns a per-renderer switch off as a session that turned it on closes, though other frames of the page in
- * that renderer still have it: it is sent again to the page's other frames that do. Which of them shared the ended
- * one's renderer isn't known, so all of them get it.
+ * Chromium turns a per-renderer switch off as a session that turned it on closes, though others of the page in that
+ * renderer still have it: it is sent again to the page's other frames that do. Which of them shared the ended one's
+ * renderer isn't known, so all of them get it. A frame that another frame's session attached may have taken it into
+ * the main-frame renderer, so the page's session sends it again too, whatever became of the frame's own commands.
  */
-export const resendToFrames = (
+export const resendSwitches = (
   state: State,
   ended: TargetEntry,
   kinds: ReadonlyArray<Adapter.Override["_tag"]>
 ) => {
   const page = ended.page
+  // Read now, before the caller changes what the session has switched on
   const lost = kinds.filter((kind) => ended.switchedOn?.has(kind))
   if (ended.kind !== "iframe" || page === undefined || lost.length === 0) return Effect.void
-  return Effect.suspend(() =>
-    page.ended || page.closing !== undefined
-      ? Effect.void
-      : Effect.forEach(
-        [...state.targets.values()].filter((target) =>
-          target !== ended && target.kind === "iframe" && target.page === page && !target.ended && !rendererGone(target)
-        ),
-        (target) =>
-          withOverrides(
-            target,
-            Effect.suspend(() => {
-              const overrides = state.registry.overrides(placement(page))
-              return Effect.forEach(
-                lost.filter((kind) => target.switchedOn?.has(kind)),
-                (kind) => applyOverride(state, target, kind, overrides),
-                { discard: true }
-              )
-            })
-          ).pipe(Effect.ignore),
-        { concurrency: "unbounded", discard: true }
-      )
-  )
+  return Effect.suspend(() => {
+    if (page.ended || page.closing !== undefined) return Effect.void
+    const others = [...state.targets.values()].filter((target) =>
+      target !== ended && target.kind === "iframe" && target.page === page && !target.ended && !rendererGone(target)
+    )
+    if (ended.attachedBy?.kind !== "page") others.push(page.target)
+    return Effect.forEach(
+      others,
+      (target) =>
+        withOverrides(
+          target,
+          Effect.suspend(() => {
+            const overrides = state.registry.overrides(placement(page))
+            return Effect.forEach(
+              lost.filter((kind) => target.switchedOn?.has(kind)),
+              (kind) => applyOverride(state, target, kind, overrides),
+              { discard: true }
+            )
+          })
+        ).pipe(Effect.ignore),
+      { concurrency: "unbounded", discard: true }
+    )
+  })
 }
 
 /**
- * An out-of-process frame's session committed a document of another origin, which may run in another renderer, the
- * session staying. Chromium switches off what the session had set in the renderer the frame left, so the page's other
- * frames get it again, and it restores it in the one the frame entered. A frame that moved into the main-frame
- * renderer switches it off there, before closing its session can, and the page's session sets it again. One that
- * moved out of that renderer, never sent it, gets it now.
+ * An out-of-process frame's session committed a document that may run in another renderer, the session staying.
+ * Chromium switches off what the session had set in the renderer the frame left, and restores it in the one the frame
+ * entered. A frame that moved into the main-frame renderer switches it off there, before closing its session can, and
+ * then the page's session and the page's other frames send it again. One that moved out of that renderer, never sent
+ * it, gets it now.
  */
 export const frameMoved = (state: State, target: TargetEntry, kinds: ReadonlyArray<Adapter.Override["_tag"]>) => {
   const page = target.page
   if (page === undefined) return Effect.void
-  // What the session has switched on is read here, before it's changed below
-  const resend = resendToFrames(state, target, kinds)
+  const resend = resendSwitches(state, target, kinds)
   const follow = withOverrides(
     target,
     Effect.suspend(() => {
@@ -364,13 +366,13 @@ export const frameMoved = (state: State, target: TargetEntry, kinds: ReadonlyArr
       if (!target.switchedOn?.has("FocusEmulation")) {
         return applyOverride(state, target, "FocusEmulation", overrides)
       }
-      return Effect.flatMap(sharesMainRenderer(target), (shared) => {
-        if (!shared) return Effect.void
-        target.switchedOn?.delete("FocusEmulation")
-        return liveRenderer(target)(Emulation.setFocusEmulationEnabled({ enabled: false })).pipe(
-          Effect.andThen(withOverrides(page.target, applyOverride(state, page.target, "FocusEmulation", overrides)))
-        )
-      })
+      return Effect.flatMap(sharesMainRenderer(target), (shared) =>
+        shared
+          // Still recorded as on until Chromium has answered: a session that ends first turns the switch off
+          ? liveRenderer(target)(Emulation.setFocusEmulationEnabled({ enabled: false })).pipe(
+            Effect.tap(() => Effect.sync(() => target.switchedOn?.delete("FocusEmulation")))
+          )
+          : Effect.void)
     })
   ).pipe(Effect.ignore)
   return Effect.andThen(follow, resend)

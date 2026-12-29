@@ -137,7 +137,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       if (target.kind === "iframe" && target.frame?.frameId === f.id) {
         const left = target.origin
         target.origin = f.securityOrigin
-        if (left !== undefined && left !== f.securityOrigin) {
+        // Chromium may report every opaque origin, as a sandboxed document's, as the same string
+        if (left !== undefined && (left !== f.securityOrigin || left === "://" || left === "null")) {
           state.buffer.later(frameMoved(state, target, ["FocusEmulation"]))
         }
       }
