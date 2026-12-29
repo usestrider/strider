@@ -314,11 +314,23 @@ const eventsReached = new WeakMap<ReadonlyArray<Adapter.InputEvent>, number>()
 
 /**
  * Records that the adapter has so far sent the first `count` of `events`, and no press or key after them: where the
- * dispatch then fails or is cut short unanswered, what a later event presses is owed no release. An adapter that says
- * nothing is taken to have sent them all.
+ * dispatch then fails or is cut short unanswered, what a later event presses is owed no release. A press counts once
+ * it is written, a key once its command is handed to the protocol client. An adapter that says nothing is taken to
+ * have sent them all.
  */
 export const reached = (events: ReadonlyArray<Adapter.InputEvent>, count: number): void => {
   eventsReached.set(events, count)
+}
+
+const eventsAnswered = new WeakMap<ReadonlyArray<Adapter.InputEvent>, number>()
+
+/**
+ * Records that the browser answered the first `count` of `events`, or that the adapter counts them as done: what they
+ * released is owed no release again. The one sent and not answered may or may not have run. An adapter that says
+ * nothing is taken to have had no answer to any of them.
+ */
+export const answered = (events: ReadonlyArray<Adapter.InputEvent>, count: number): void => {
+  eventsAnswered.set(events, count)
 }
 
 const holders = new WeakMap<ReadonlyArray<Adapter.InputEvent>, Holder>()
@@ -343,12 +355,13 @@ export const frameTookPointer = (
 }
 
 /**
- * Drops what {@link frameTookPointer}, {@link reached} and {@link heldBy} recorded for `events` by an earlier
- * dispatch of them.
+ * Drops what {@link frameTookPointer}, {@link reached}, {@link answered} and {@link heldBy} recorded for `events` by
+ * an earlier dispatch of them.
  */
 export const forgetDispatch = (events: ReadonlyArray<Adapter.InputEvent>): void => {
   keysRunWithoutFrame.delete(events)
   eventsReached.delete(events)
+  eventsAnswered.delete(events)
   holders.delete(events)
 }
 
@@ -396,8 +409,16 @@ const recordUnsettled = (
     if (handover.owed.length > 0) owe(state, description, handover.owed)
     return
   }
-  const count = eventsReached.get(events)
-  record(state, description, count === undefined ? events : events.slice(0, count), holders.get(events))
+  const sent = eventsReached.get(events) ?? events.length
+  const done = eventsAnswered.get(events)
+  if (done === undefined) return record(state, description, events.slice(0, sent), holders.get(events))
+  recordAcknowledged(
+    state,
+    description,
+    events.slice(0, done),
+    holders.get(events),
+    sent > done ? events[done] : undefined
+  )
 }
 
 /**
@@ -435,24 +456,30 @@ export const uncertain = (state: State, description: string, events: ReadonlyArr
   recordUnsettled(state, description, events, handover)
 }
 
+/**
+ * What is owed after the browser answered `events`, and `unanswered`, sent after them, may or may not have run: it
+ * leaves the most owed, so what it presses or lifts is owed, and what it releases or presses again still is.
+ */
 const recordAcknowledged = (
   state: State,
   description: string,
   events: ReadonlyArray<Adapter.InputEvent>,
-  holder: Holder | undefined
+  holder: Holder | undefined,
+  unanswered?: Adapter.InputEvent | undefined
 ): void => {
   const release: Array<Owed> = []
   const lifted: Array<Adapter.InputEvent & { readonly _tag: "Key" }> = []
   const wasLifted = new Set<string>()
   const held: ReadonlySet<string> = state.buttons
-  for (const event of events) {
+  for (const event of unanswered === undefined ? events : [...events, unanswered]) {
+    const ran = event !== unanswered
     if (event._tag === "Mouse" && event.button !== "none") {
       if (event.type === "down") {
         if (held.has(event.button) || release.some((each) => each._tag === "Mouse" && each.button === event.button)) {
           continue
         }
         release.push(owedRelease(event, event.button, holder))
-      } else if (event.type === "up") {
+      } else if (event.type === "up" && ran) {
         const index = release.findIndex((each) => each._tag === "Mouse" && each.button === event.button)
         if (index >= 0) release.splice(index, 1)
       }
@@ -460,7 +487,7 @@ const recordAcknowledged = (
       if (event.type === "up") {
         const index = release.findIndex((each) => each._tag === "Key" && each.code === event.code)
         if (index >= 0) {
-          release.splice(index, 1)
+          if (ran) release.splice(index, 1)
         } else if (lifts.has(event) || wasLifted.has(event.code)) {
           wasLifted.add(event.code)
           if (!lifted.some((each) => each.code === event.code)) lifted.push(event)
@@ -468,7 +495,7 @@ const recordAcknowledged = (
       } else {
         const liftedIndex = lifted.findIndex((each) => each.code === event.code)
         if (liftedIndex >= 0) {
-          lifted.splice(liftedIndex, 1)
+          if (ran) lifted.splice(liftedIndex, 1)
         } else if (
           !state.keys.some((each) => each.code === event.code) &&
           !release.some((each) => each._tag === "Key" && each.code === event.code)

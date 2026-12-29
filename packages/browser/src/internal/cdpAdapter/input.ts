@@ -1111,6 +1111,8 @@ export const dispatchInput = Effect.fnUntraced(
           )
         )
       })
+    // From here each event is answered before the next is sent, so what was done is known too
+    Gestures.answered(events, 0)
     const gesture = Effect.fnUntraced(function*(from: number, only?: "Key") {
       for (current = from; current < events.length; current++) {
         const event = events[current]!
@@ -1131,12 +1133,16 @@ export const dispatchInput = Effect.fnUntraced(
             }
             const previousButtons = state.heldButtons.get(page.id) ?? 0
             pressed ||= previousButtons !== 0
-            state.heldButtons.set(page.id, event.buttons)
-            if (event.type === "down" && (previousButtons & 1) === 0 && (event.buttons & 1) !== 0) {
-              state.pressedAt.set(page.id, { x: event.x, y: event.y, id: ++state.pressSequence, watched: false })
-            } else if ((event.buttons & 1) === 0) {
-              state.pressedAt.delete(page.id)
+            // What a press holds is remembered only as it is written: one never sent leaves what was there before
+            const hold = () => {
+              state.heldButtons.set(page.id, event.buttons)
+              if (event.type === "down" && (previousButtons & 1) === 0 && (event.buttons & 1) !== 0) {
+                state.pressedAt.set(page.id, { x: event.x, y: event.y, id: ++state.pressSequence, watched: false })
+              } else if ((event.buttons & 1) === 0) {
+                state.pressedAt.delete(page.id)
+              }
             }
+            if (event.type !== "down") hold()
             if (event.type === "down" && previousButtons === 0) state.heldOver.delete(page.id)
             const announced = state.drags.get(page.id)
             if (announced?.stale === true) {
@@ -1153,20 +1159,24 @@ export const dispatchInput = Effect.fnUntraced(
               )
             }
             if (event.type === "down" && previousButtons === 0) state.pendingDrag.delete(page.id)
-            if (event.type === "down" && frameless) {
-              // The frame the lookup found takes the press, as a frame the press names does; a press on the page's
-              // own session lands in no frame it knows, so any of the page's documents may start its drag
-              if (holder === undefined) {
-                state.pressedIn.set(page.id, hit === undefined ? [] : [hit])
-                state.pressedOn.set(page.id, sent)
+            const onPress = event.type !== "down" ? undefined : () => {
+              pressWritten()
+              hold()
+              if (frameless) {
+                // The frame the lookup found takes the press, as a frame the press names does; a press on the page's
+                // own session lands in no frame it knows, so any of the page's documents may start its drag
+                if (holder === undefined) {
+                  state.pressedIn.set(page.id, hit === undefined ? [] : [hit])
+                  state.pressedOn.set(page.id, sent)
+                }
+              } else {
+                // The frame the press itself went to, not the gesture's destination
+                state.pressedIn.set(page.id, namedFrame === undefined ? landed : [namedFrame])
+                // A real mouse is captured by the frame its press went to, until every button is released; Chromium
+                // routes input sent on the page's session by its point alone, so a held move or a release out of an
+                // out-of-process frame that got the press goes on that frame's session, in its coordinates
+                state.pressedOn.set(page.id, source ?? sent)
               }
-            } else if (event.type === "down") {
-              // The frame the press itself went to, not the gesture's destination
-              state.pressedIn.set(page.id, namedFrame === undefined ? landed : [namedFrame])
-              // A real mouse is captured by the frame its press went to, until every button is released; Chromium
-              // routes input sent on the page's session by its point alone, so a held move or a release out of an
-              // out-of-process frame that got the press goes on that frame's session, in its coordinates
-              state.pressedOn.set(page.id, source ?? sent)
             }
             // A press whose frame's session has since detached, or whose renderer has crashed, holds the pointer no
             // longer, but what follows it goes nowhere else
@@ -1194,7 +1204,9 @@ export const dispatchInput = Effect.fnUntraced(
               const landing = event.type === "up" ? releasedOver(event, captured.target) : undefined
               if (event.type === "up" && event.buttons === 0) state.heldOver.delete(page.id)
               // The moves before a press, and the press, go to the frame the input names
-              const to = event.type === "down" || event.buttons === 0 && event.type === "move"
+              const to = event.type === "down"
+                ? source ?? sent
+                : event.buttons === 0 && event.type === "move"
                 ? source ?? captured
                 : captured
               if (event.type !== "move" && to.target !== page.target) {
@@ -1206,7 +1218,7 @@ export const dispatchInput = Effect.fnUntraced(
                   [mouseCommand(event, to)],
                   to.target.session,
                   last,
-                  event.type === "down" ? pressWritten : onWritten
+                  onPress ?? onWritten
                 )).pipe(pointerCommand(to.target))
               // Only once answered, counted as sent, or written to a page it closed: until then the release may be owed,
               // to the session that has the button
@@ -1526,6 +1538,8 @@ export const dispatchInput = Effect.fnUntraced(
             pressed ||= event.type === "start"
             break
         }
+        // Answered, counted as sent with its iframe gone, or handled with nothing to send
+        Gestures.answered(events, current + 1)
       }
     })
     const frameEnded = yield* gesture(0).pipe(
