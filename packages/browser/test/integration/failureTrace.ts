@@ -204,9 +204,10 @@
  * attaches, the Transport instrumentation sends extra commands on its session: a binding and a capture-phase,
  * passive `window` listener in an isolated world, which never touch the document's own listeners or their order.
  * `pointer-dispatch` is each `Input.dispatchMouseEvent` sent; `pointer-recipient` is each trusted
- * `pointer*`/`mouse*`/`click` event a document received, with its URL, session and target (page, or out-of-process
- * frame), event type, client coordinates, target element, and the page's `performance.now()` plus time origin
- * (add them for epoch milliseconds; the entry timestamps are the host's). `pointer-recipient-summary` lists, for each
+ * `pointerdown`, `pointerup`, `pointermove`, `mousedown`, `mouseup`, `mousemove`, `mouseover` and `click` a
+ * document received, with its URL, session and target (page, or out-of-process frame), event type, client
+ * coordinates, target element, and the page's `performance.now()` plus time origin (add them for epoch milliseconds;
+ * the entry timestamps are the host's). `pointer-recipient-summary` lists, for each
  * dispatched press, the documents that received a `mousedown`, or says none did. It shows where the browser
  * delivered a gesture, such as the middle frame instead of the leaf. It cannot show why, and it doesn't know which
  * document should have received it. Frames in the same process as their parent share a session, so tell them apart

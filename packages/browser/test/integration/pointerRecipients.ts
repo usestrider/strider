@@ -16,6 +16,8 @@ import type { Record } from "./failureTrace.ts"
 
 const binding = "__striderPointerRecipient"
 const world = "strider-pointer-recipients"
+// `mouseover` shows a hover that comes back by itself. No touch event is listed: a listener for one can change how
+// Chromium delivers touches
 const types = [
   "pointerdown",
   "pointerup",
@@ -23,6 +25,7 @@ const types = [
   "mousedown",
   "mouseup",
   "mousemove",
+  "mouseover",
   "click"
 ]
 const limit = 256
