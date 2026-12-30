@@ -18,6 +18,7 @@ import type * as Network from "../../bidi-protocol/Network.ts"
 import type * as Script from "../../bidi-protocol/Script.ts"
 import type * as Dialog from "../../Dialog.ts"
 import type * as Download from "../../Download.ts"
+import type * as Keyboard from "../../Keyboard.ts"
 import type * as NetworkRequest from "../../NetworkRequest.ts"
 import * as NetworkResponse from "../../NetworkResponse.ts"
 import type * as PageNavigation from "../../PageNavigation.ts"
@@ -635,6 +636,11 @@ export interface State extends Kit.Ending {
    * moves the pointer out of each frame of another origin it leaves, and into each it enters (`crossFrames`).
    */
   readonly pointerIn: Map<L1Target.NavigableId, NavigableEntry>
+  /**
+   * The modifiers each context was last sent down, which Firefox keeps by the context a command names, so input gives
+   * a context those its events carry (`dispatchInput`).
+   */
+  readonly modifiersIn: Map<NavigableEntry, Map<Keyboard.Modifier, Input.Modifier>>
   readonly navigablesById: Map<L1Target.NavigableId, NavigableEntry>
   /**
    * Navigable ids given out before their navigable is known: an attached browser can list a popup before the page
@@ -788,6 +794,7 @@ export const make = (options: {
     mouseCapture: new Map(),
     touchCapture: new Map(),
     pointerIn: new Map(),
+    modifiersIn: new Map(),
     endedPages: new Map(),
     documents: new Map(),
     captures: new Set(),

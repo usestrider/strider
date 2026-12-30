@@ -156,7 +156,17 @@ interface ErrorMatcher {
   BiDi's bounds check accepts that point and nothing in the frame covers it. Each context above a frame of another
   origin it enters gets the move at its own point first, outermost first, which moves its hover onto the frame's
   element; for a frame its caller names, those contexts and their origins come from the frame's path, as for input
-  that names no frame they come from the hit test. Any other
+  that names no frame they come from the hit test. Firefox keeps
+  held keys by the context a command names, and takes a pointer or key event's modifiers from that context's keys, not
+  from any flags. So the BiDi adapter records the modifiers it last left in each context, and before it sends input to
+  one, presses or releases there the difference from the events' flags; a modifier whose command failed or was
+  interrupted is released before it is pressed. As a dispatch ends, a modifier its last event no longer holds is
+  released in every context of the page that may have it. A frame a locator names gets its keys where its pointer input
+  goes, the outermost context of its site, and Firefox gives them to the focused element of that context's process. A
+  cross-site frame therefore hears a `keydown` for a modifier held on the page, which Chromium doesn't send it.
+  Firefox drops a page's own context's held keys when the page loads another document, which the record doesn't see, so
+  a modifier held across a navigation isn't carried there until input lifts or changes it; a frame's context keeps
+  them. Any other
   pointer input, such as a locator's drag from the page into a frame, goes on the page's session, in its
   coordinates. Keys and text go on the page's session, which sends them to the focused element. Nothing hit-tests the
   parent documents for input a locator sends on the frame's session: the locator's pointer check does, before anything

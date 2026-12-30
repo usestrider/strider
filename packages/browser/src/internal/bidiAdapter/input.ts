@@ -8,6 +8,7 @@ import * as Redacted from "effect/Redacted"
 import * as BrowsingContext from "../../bidi-protocol/BrowsingContext.ts"
 import * as Input from "../../bidi-protocol/Input.ts"
 import * as Script from "../../bidi-protocol/Script.ts"
+import type * as Keyboard from "../../Keyboard.ts"
 import type * as Protocol from "../../protocol/Protocol.ts"
 import * as L1Target from "../../Target.ts"
 import * as Adapter from "../adapter.ts"
@@ -371,6 +372,101 @@ type Building =
     readonly actions: Array<Input.KeySourceAction>
   }
 
+/**
+ * What a context was last left with of a modifier, and the key value, which says the side. `unknown` where the command
+ * that pressed or released it failed or was interrupted, so it may be down or up.
+ */
+export interface Modifier {
+  readonly value: Redacted.Redacted<string>
+  readonly state: "down" | "up" | "unknown"
+}
+
+const modifierNames: ReadonlyArray<Keyboard.Modifier> = ["Alt", "Control", "Meta", "Shift"]
+
+/** The modifier each WebDriver key value names, on either side. */
+const modifierValues = new Map(
+  modifierNames.flatMap((name) => ["Left", "Right"].map((side) => [keyValue(name, `${name}${side}`), name] as const))
+)
+
+const flagged = (flags: Adapter.Modifiers, name: Keyboard.Modifier): boolean =>
+  flags[name.toLowerCase() as keyof Adapter.Modifiers]
+
+/**
+ * Sends one source's actions to a context, keeping the record of the modifiers that context holds: Firefox keeps them
+ * by the context a command names.
+ */
+const perform = (state: State, to: NavigableEntry, action: Input.SourceActions) =>
+  Effect.suspend(() => {
+    const command = state.send(Input.performActions({ context: to.bidi, actions: [action] }))
+    const changes = action.type !== "key" ? [] : action.actions.flatMap((each) => {
+      if (each.type === "pause") return []
+      const name = modifierValues.get(Redacted.value(each.value))
+      return name === undefined ? [] : [{ name, value: each.value, down: each.type === "keyDown" }]
+    })
+    if (changes.length === 0) return command
+    const held = state.modifiersIn.get(to) ?? new Map<Keyboard.Modifier, Modifier>()
+    state.modifiersIn.set(to, held)
+    for (const { name, value } of changes) held.set(name, { value, state: "unknown" })
+    return Effect.tap(command, () =>
+      Effect.sync(() => {
+        for (const { down, name, value } of changes) held.set(name, { value, state: down ? "down" : "up" })
+      }))
+  })
+
+/**
+ * The key actions that make a context's modifiers those of an event's flags, leaving out the event's own key where it
+ * is a modifier. A modifier that may be down is released before it is pressed, which Firefox ignores where it isn't.
+ * One that is pressed takes the side another context of the page holds, else the side this one had, else the left.
+ */
+const matching = (state: State, to: NavigableEntry, event: Adapter.InputEvent): Array<Input.KeySourceAction> => {
+  if (event._tag === "InsertText") return []
+  const own = event._tag === "Key" ? Keys.modifierOf(event.key) : undefined
+  return modifierNames.flatMap((name): Array<Input.KeySourceAction> => {
+    if (name === own) return []
+    const held = state.modifiersIn.get(to)?.get(name)
+    const current = held?.state ?? "up"
+    const wanted = flagged(event.modifiers, name)
+    if (wanted ? current === "down" : current === "up") return []
+    const up: Array<Input.KeySourceAction> = current === "unknown" || !wanted
+      ? [{ type: "keyUp", value: held!.value }]
+      : []
+    if (!wanted) return up
+    let elsewhere: Redacted.Redacted<string> | undefined
+    for (const [context, modifiers] of state.modifiersIn) {
+      const other = modifiers.get(name)
+      if (context.page === to.page && !context.removed && other?.state === "down") elsewhere = other.value
+    }
+    const value = elsewhere ?? held?.value ?? Redacted.make(keyValue(name, `${name}Left`))
+    return [...up, { type: "keyDown", value }]
+  })
+}
+
+/**
+ * Releases, in every context of a page that may still have it, each modifier the input's last event no longer holds,
+ * so releasing the page's hold releases it in its frames too. A context that refuses keeps its record as unknown, for
+ * the next input to it to set right.
+ */
+const releaseUnheld = Effect.fnUntraced(function*(state: State, page: NavigableEntry, flags: Adapter.Modifiers) {
+  for (const [context, held] of state.modifiersIn) {
+    if (context.removed) {
+      state.modifiersIn.delete(context)
+      continue
+    }
+    if (context.page !== page) continue
+    const actions = Array.from(held).flatMap(([name, { state, value }]): Array<Input.KeySourceAction> =>
+      state === "up" || flagged(flags, name) ? [] : [{ type: "keyUp", value }]
+    )
+    if (actions.length === 0) continue
+    yield* perform(state, context, { type: "key", id: "strider-keyboard", actions }).pipe(
+      Effect.catch((error) =>
+        error.reason._tag === "Rejected"
+          ? Effect.void
+          : Effect.andThen(stillOpen(state, page), Effect.fail(Kit.protocolError(error)))
+      )
+    )
+  }
+})
+
 export const dispatchInput = Effect.fnUntraced(
   function*(
     state: State,
@@ -393,8 +489,6 @@ export const dispatchInput = Effect.fnUntraced(
     // Firefox doesn't deliver page coordinates into a cross-site frame, so pointer input aimed inside a frame goes to
     // the outermost context of the frame's site (`delivered`), at the point mapped into it
     const named = namedTarget(state, navigable.page, frame)
-    // Keys go to the frame itself, whichever context its pointer input goes to
-    const focused = (frame === undefined ? undefined : state.navigablesById.get(frame.frame)) ?? navigable.page
     let sent = named
     let aimed: { readonly x: number; readonly y: number; readonly sent: PointerTarget } | undefined
     // Pointer input that names no frame goes to the context under each event's point, once for consecutive events
@@ -427,11 +521,18 @@ export const dispatchInput = Effect.fnUntraced(
     }
     // Consecutive events of one kind to one context go in one source of actions, in order
     const sources: Array<Building> = []
+    // The event each source starts with, whose modifiers its context is given before it is sent
+    const startedBy = new Map<Building, Adapter.InputEvent>()
+    let current: Adapter.InputEvent
+    const add = (source: Building) => {
+      sources.push(source)
+      startedBy.set(source, current)
+    }
     const pointer = (id: "strider-mouse" | "strider-touch", to: NavigableEntry = sent.navigable) => {
       const last = sources.at(-1)
       if (last?.type === "pointer" && last.id === id && last.navigable === to) return last.actions
       const actions: Array<Input.PointerSourceAction> = []
-      sources.push({
+      add({
         navigable: to,
         type: "pointer",
         id,
@@ -444,14 +545,16 @@ export const dispatchInput = Effect.fnUntraced(
       const last = sources.at(-1)
       if (last?.type === "wheel" && last.navigable === sent.navigable) return last.actions
       const actions: Array<Input.WheelSourceAction> = []
-      sources.push({ navigable: sent.navigable, type: "wheel", id: "strider-wheel", actions })
+      add({ navigable: sent.navigable, type: "wheel", id: "strider-wheel", actions })
       return actions
     }
     const key = () => {
       const last = sources.at(-1)
       if (last?.type === "key") return last.actions
       const actions: Array<Input.KeySourceAction> = []
-      sources.push({ navigable: focused, type: "key", id: "strider-keyboard", actions })
+      // A frame's keys go where its pointer input does: Firefox gives a key to the focused element of that
+      // context's process, which reaches the frame, and a frame and its outermost context then share one set of keys
+      add({ navigable: named.navigable, type: "key", id: "strider-keyboard", actions })
       return actions
     }
     // Firefox delivers a move sent to a frame of another origin to that frame's document alone, and one sent to the
@@ -493,6 +596,7 @@ export const dispatchInput = Effect.fnUntraced(
       }
     })
     for (const event of events) {
+      current = event
       switch (event._tag) {
         case "Mouse": {
           const button = buttons[event.button] ?? 0
@@ -595,7 +699,7 @@ export const dispatchInput = Effect.fnUntraced(
     const settle = Effect.fnUntraced(function*(to: NavigableEntry, source: Building) {
       if (to.removed) return
       const { navigable: _, ...action } = source
-      yield* state.send(Input.performActions({ context: to.bidi, actions: [action] })).pipe(
+      yield* perform(state, to, action).pipe(
         Effect.catch((error) => {
           if (navigatedAway(error, to)) return Effect.void
           if (error.reason._tag === "Rejected" && error.reason.reason === "NoSuchFrame") {
@@ -606,6 +710,12 @@ export const dispatchInput = Effect.fnUntraced(
           return Effect.andThen(stillOpen(state, navigable.page), Effect.fail(Kit.protocolError(error)))
         })
       )
+    })
+    // Gives a source's context the modifiers its first event carries, sending nothing where it has them
+    const giveModifiers = Effect.fnUntraced(function*(source: Building) {
+      const to = source.navigable
+      const actions = matching(state, to, startedBy.get(source)!)
+      if (actions.length > 0) yield* settle(to, { navigable: to, type: "key", id: "strider-keyboard", actions })
     })
     // What a source that wasn't sent, or wasn't run to its end, still owes
     const settleSource = Effect.fnUntraced(function*(source: Building, failed: boolean) {
@@ -629,6 +739,8 @@ export const dispatchInput = Effect.fnUntraced(
     for (const source of sources) {
       const { navigable: to, ...action } = source
       if (action.actions.length === 0) continue
+      // Once cut short, only the keys are still sent
+      if (!to.removed && (!cut || source.type === "key")) yield* giveModifiers(source)
       if (cut) {
         yield* settleSource(source, false)
         continue
@@ -644,7 +756,7 @@ export const dispatchInput = Effect.fnUntraced(
           pressedIn.set(each.button, to)
         }
       }
-      const rejected = yield* state.send(Input.performActions({ context: to.bidi, actions: [action] })).pipe(
+      const rejected = yield* perform(state, to, action).pipe(
         Effect.as(false),
         Effect.catch((error) => {
           if (
@@ -665,11 +777,11 @@ export const dispatchInput = Effect.fnUntraced(
       cut = true
       yield* settleSource(source, true)
     }
-    if (cut) {
-      // A page that closed during the releases took the input with it, whatever they answered
-      yield* stillOpen(state, navigable.page)
-      return { presses }
-    }
+    // A page that closed during the releases of input cut short took it with it, whatever they answered
+    if (cut) yield* stillOpen(state, navigable.page)
+    const last = events.at(-1)
+    if (last !== undefined && last._tag !== "InsertText") yield* releaseUnheld(state, navigable.page, last.modifiers)
+    if (cut) return { presses }
   }
 )
 
@@ -724,7 +836,7 @@ const ranUntilRemoved = Effect.fnUntraced(function*(
         (value) => ({ type: "keyUp" as const, value })
       )
     }
-  yield* Kit.protocol(state.send(Input.performActions({ context: page.bidi, actions: [actions] })))
+  yield* Kit.protocol(perform(state, page, actions))
 })
 
 export const setInputFiles = Effect.fnUntraced(
