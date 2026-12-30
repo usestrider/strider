@@ -50,6 +50,13 @@ const filling = (html: string) =>
   `<iframe style="position:fixed;inset:0;width:100%;height:100%;border:0" srcdoc="${escaped(html)}"></iframe>`
 const listening = "<script>window.clicks=0;onmessage=(e)=>{if(e.data==='click')window.clicks++}</script>"
 
+/**
+ * A field whose document lists each key it gets down, `+` marking Shift and `*` a repeat.
+ */
+const keyLog = "<input><p></p><script>const log=[];onkeydown=(e)=>{if(e.key==='Shift')return;" +
+  "log.push(e.key.toLowerCase()+(e.shiftKey?'+':'')+(e.repeat?'*':''));" +
+  "document.querySelector('p').textContent=log.join(' ')}</script>"
+
 /** Waits for the top page to hear `clicks` clicks, then long enough that a further one would have arrived. */
 const assertClicks = Effect.fnUntraced(function*(page: Page.Page, clicks: number) {
   const heard = yield* page.evaluateInMainWorld(async (clicks) => {
@@ -840,6 +847,96 @@ export const childFrames = (name: string, backend: Layer.Layer<Browser.Browser, 
                 yield* frame.locator("p").evaluate((element) => element.textContent),
                 "ShiftRightArrowLeft"
               )
+            }),
+          timeout
+        )
+      }
+
+      for (const where of ["same-site", "cross-site"] as const) {
+        it.effect(`types page.keyboard's keys into the focused ${where} iframe`, () =>
+          Effect.gen(function*() {
+            const { crossSite, origin } = yield* site
+            const src = fixtureUrl(where === "same-site" ? origin : crossSite, keyLog)
+            const page = yield* SharedContext.newPage
+            yield* page.goto(fixtureUrl(origin, `<input id="outer"><iframe src="${src}"></iframe>`), {
+              waitUntil: "load"
+            })
+            const frame = page.frame(page.locator("iframe"))
+            const log = frame.locator("p")
+            yield* frame.locator("input").press("a")
+            yield* page.keyboard.press("c")
+            yield* page.keyboard.pressSequentially("de")
+            yield* page.keyboard.press("f", { modifiers: ["Shift"] })
+            yield* Expect.toHaveText(log, "a c d e f+").pipe(Deadline.within("3 seconds"))
+            // Held before the focus enters the iframe
+            yield* page.locator("#outer").focus()
+            const shift = yield* page.keyboard.hold("Shift")
+            yield* frame.locator("input").focus()
+            yield* page.keyboard.press("g")
+            yield* shift.release
+            yield* page.keyboard.press("h")
+            yield* Expect.toHaveText(log, "a c d e f+ g+ h").pipe(Deadline.within("3 seconds"))
+          }), timeout)
+      }
+
+      it.effect(
+        "releases a key held in a cross-site iframe after the focus has moved to the page",
+        () =>
+          Effect.gen(function*() {
+            const { crossSite, origin } = yield* site
+            const page = yield* SharedContext.newPage
+            yield* page.goto(
+              fixtureUrl(origin, `<input id="outer"><iframe src="${fixtureUrl(crossSite, keyLog)}"></iframe>`),
+              { waitUntil: "load" }
+            )
+            const frame = page.frame(page.locator("iframe"))
+            const input = frame.locator("input")
+            yield* input.focus()
+            const x = yield* page.keyboard.hold("x")
+            yield* page.locator("#outer").focus()
+            yield* x.release
+            yield* input.focus()
+            // Were `x` still down in the iframe, this press would arrive as a repeat
+            yield* page.keyboard.press("x")
+            yield* Expect.toHaveText(frame.locator("p"), "x x").pipe(Deadline.within("3 seconds"))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "accepts keys while the page navigates away from a focused cross-site iframe",
+        () =>
+          Effect.gen(function*() {
+            const { crossSite, origin } = yield* site
+            const page = yield* SharedContext.newPage
+            const src = fixtureUrl(crossSite, keyLog)
+            yield* page.goto(fixtureUrl(origin, `<iframe src="${src}"></iframe>`), { waitUntil: "load" })
+            yield* page.frame(page.locator("iframe")).locator("input").focus()
+            const navigation = yield* Effect.forkChild(page.goto(fixtureUrl(origin, "<p>next</p>"), {
+              waitUntil: "load"
+            }))
+            yield* page.keyboard.press("x")
+            yield* Fiber.join(navigation)
+          }),
+        timeout
+      )
+
+      if (name !== "WebKit") {
+        it.effect(
+          "types page.keyboard's keys into an iframe of the page's site inside a cross-site one",
+          () =>
+            Effect.gen(function*() {
+              const { crossSite, origin } = yield* site
+              const middle = `<iframe src="${fixtureUrl(origin, keyLog)}"></iframe>`
+              const page = yield* SharedContext.newPage
+              yield* page.goto(fixtureUrl(origin, `<iframe src="${fixtureUrl(crossSite, middle)}"></iframe>`), {
+                waitUntil: "load"
+              })
+              const outer = page.frame(page.locator("iframe"))
+              const frame = outer.frame(outer.locator("iframe"))
+              yield* frame.locator("input").press("a")
+              yield* page.keyboard.press("c")
+              yield* Expect.toHaveText(frame.locator("p"), "a c").pipe(Deadline.within("3 seconds"))
             }),
           timeout
         )
