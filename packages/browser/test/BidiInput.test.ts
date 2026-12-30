@@ -699,6 +699,26 @@ describe("BiDi keys that name no frame", () => {
       assert.deepStrictEqual(sent, [])
     }))
 
+  it.effect("are not sent after a refused lookup when only a new sibling frame appeared", () =>
+    Effect.gen(function*() {
+      let lookups = 0
+      const { onPage, sent } = yield* focusScene((_, event) => {
+        if (++lookups > 1) return undefined
+        return event("browsingContext.contextCreated", {
+          context: "sibling",
+          parent: "page",
+          userContext: "default",
+          originalOpener: null,
+          url: "about:blank",
+          children: null
+        }).pipe(Effect.andThen(refusedLookup("Unrecognized")))
+      })
+      const result = yield* Effect.exit(onPage(pressed))
+      assert.deepStrictEqual(sent, [])
+      assert.strictEqual(lookups, 1)
+      assert.isTrue(result._tag === "Failure")
+    }))
+
   it.effect("search again for a document replaced after its realm ended", () =>
     Effect.gen(function*() {
       let first = true
