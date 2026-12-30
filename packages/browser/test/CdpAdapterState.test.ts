@@ -1812,6 +1812,63 @@ describe("CDP input into an iframe that goes away", () => {
       assert.isFalse(state.drags.has(page.id))
     }).pipe(Effect.scoped))
 
+  /** A drag being canceled, on a page whose first `dragCancel` fails with `failure`. */
+  const canceling = Effect.fnUntraced(function*(failure: Protocol.ProtocolError["reason"]) {
+    const { page, sent, state } = yield* setup("never", "stays")
+    const session = page.target.session
+    const original = session.send
+    let failed = false
+    Object.assign(session, {
+      send: (command: Protocol.Command<string, unknown, unknown>) =>
+        original(command).pipe(Effect.andThen((reply) => {
+          if (failed || (command.params as { readonly type?: string }).type !== "dragCancel") {
+            return Effect.succeed(reply)
+          }
+          failed = true
+          return Effect.fail(new Protocol.ProtocolError({ reason: failure }))
+        }))
+    })
+    state.drags.set(page.id, {
+      data: { items: [], dragOperationsMask: 1 },
+      entered: true,
+      at: { target: page.target, x: 20, y: 10 },
+      stale: false,
+      canceling: true
+    })
+    const press = () => CdpInput.dispatchInput(state, page.id, Input.type(Input.make(), "x", "us")!)
+    return { page, sent, state, press }
+  })
+
+  it.effect("fails input as unsent while a drag's cancellation goes unanswered", () =>
+    Effect.gen(function*() {
+      const { page, press, sent, state } = yield* canceling(
+        new Protocol.NoReply({ method: "Input.dispatchDragEvent", timeout: Duration.millis(350) })
+      )
+      const error = yield* Effect.flip(press())
+      assert(error._tag === "AdapterError")
+      assert.isTrue(error.unsent)
+      assert.deepStrictEqual(sent, ["page dragCancel"])
+      assert.isTrue(state.drags.has(page.id))
+      yield* press()
+      assert.deepStrictEqual(sent.slice(1), ["page dragCancel", "page keyDown", "page keyUp"])
+      assert.isFalse(state.drags.has(page.id))
+    }).pipe(Effect.scoped))
+
+  it.effect("sends the input after a drag's cancellation is refused", () =>
+    Effect.gen(function*() {
+      const { page, press, sent, state } = yield* canceling(
+        new Protocol.Rejected({
+          method: "Input.dispatchDragEvent",
+          reason: "InvalidArgument",
+          code: -32000,
+          description: "refused"
+        })
+      )
+      yield* press()
+      assert.deepStrictEqual(sent, ["page dragCancel", "page keyDown", "page keyUp"])
+      assert.isFalse(state.drags.has(page.id))
+    }).pipe(Effect.scoped))
+
   it.effect("drops with the owed release of a drag cut short while entering its target", () =>
     Effect.gen(function*() {
       const { page, sent, state, waiting } = yield* setup("never", "stays", true, undefined, "page dragEnter")

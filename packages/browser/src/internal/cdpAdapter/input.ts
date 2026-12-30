@@ -166,14 +166,16 @@ const dragCancel = (drag: DragEntry, at: NonNullable<DragEntry["at"]>) =>
 /**
  * Cancels, before the next input, a drag that none may continue: one whose `Escape` was cut short, or one announced
  * after its gesture's release (QUIRKS.md, Q88). Chromium drops input while it is dragging, and input written behind the
- * `dragCancel` can overtake it, so the answer is waited for, and the drag stays on record until it comes. A refusal,
- * or a session that has ended, leaves nothing to cancel.
+ * `dragCancel` can overtake it, so the answer is waited for, and the drag stays on record until it comes: with none
+ * in time, the input fails. A refusal, or a session that has ended, leaves nothing to cancel.
  */
 const finishCancel = Effect.fnUntraced(function*(state: State, page: PageEntry) {
   const drag = state.drags.get(page.id)
   if (drag === undefined || (drag.canceling !== true && !drag.stale)) return
   const at = cancelPoint(state, drag) ?? { target: page.target, x: -1, y: -1 }
-  yield* dragCancel(drag, at).pipe(Effect.ignore)
+  yield* dragCancel(drag, at).pipe(
+    Effect.catch((error) => error.reason._tag === "NoReply" ? Effect.fail(Kit.protocolError(error)) : Effect.void)
+  )
   if (state.drags.get(page.id) === drag) state.drags.delete(page.id)
 })
 
@@ -1149,8 +1151,8 @@ export const dispatchInput = Effect.fnUntraced(
       for (current = from; current < events.length; current++) {
         const event = events[current]!
         if (only !== undefined && event._tag !== only) continue
-        yield* finishCancel(state, page)
         written ||= event !== events[0]
+        yield* finishCancel(state, page).pipe(Effect.mapError((error) => written ? error : Adapter.unsent(error)))
         const last = event === events.at(-1)
         switch (event._tag) {
           case "Mouse": {
