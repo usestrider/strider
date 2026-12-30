@@ -43,6 +43,8 @@ import * as Fold from "../src/internal/fold.ts"
 import * as Handles from "../src/internal/handles.ts"
 import * as Har from "../src/internal/har.ts"
 import * as HeaderFields from "../src/internal/headerFields.ts"
+import * as Input from "../src/internal/input.ts"
+import * as Keys from "../src/internal/keys.ts"
 import * as ProtocolClient from "../src/internal/protocolClient.ts"
 import * as Readable from "../src/internal/readable.ts"
 import type * as Page from "../src/Page.ts"
@@ -9025,6 +9027,30 @@ describe("CDP popup attachment", () => {
       ).map((command) => command.params)
     return { adapter, browser, commands, withheld, attach, attachIframe, viewports, added }
   })
+
+  it.effect("fails a key press when the connection drops under its unanswered key down", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const { adapter, attach, browser, commands, withheld } = yield* popupHarness("attached", {})
+        const page = yield* attach("S1", "T1", false)
+        yield* drain
+        withheld.add("Input.dispatchKeyEvent")
+        const events = Input.press(Input.make(), Keys.definition("Enter")!, [])
+        const pressing = yield* adapter.dispatchInput(page, events).pipe(Effect.exit, Effect.forkScoped)
+        yield* drain
+        const keys = () => commands.filter((c) => c.method === "Input.dispatchKeyEvent")
+        assert.lengthOf(keys(), 1)
+        assert.include(keys()[0]!.params, { type: "keyDown" })
+        assert.isUndefined(pressing.pollUnsafe())
+        yield* browser.lose("test disconnect")
+        yield* drain
+        const result = yield* Fiber.join(pressing)
+        assert.lengthOf(keys(), 1)
+        assert.isTrue(Exit.isFailure(result))
+        const error = Option.getOrThrow(Exit.findErrorOption(result))
+        assert.strictEqual(error.reason._tag === "Gone" && error.reason.reason._tag, "ConnectionLost")
+      }).pipe(Effect.scoped)
+    ))
 
   for (const end of ["closes", "crashes", "disconnects"] as const) {
     it.effect(`preserves the unanswered key's failure when an iframe detaches and the page ${end}`, () =>
