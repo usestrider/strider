@@ -791,6 +791,230 @@ export const childFrames = (name: string, backend: Layer.Layer<Browser.Browser, 
         )
       }
 
+      if (name !== "WebKit") {
+        it.effect(
+          "sends keys to an iframe of the page's site inside a cross-site iframe",
+          () =>
+            Effect.gen(function*() {
+              const { crossSite, origin } = yield* site
+              const inner = "<input><p></p><script>onkeydown=e=>{if(e.key==='ArrowLeft')" +
+                "document.querySelector('p').textContent+=e.shiftKey?'shift':'plain'}</script>"
+              const middle = `<iframe src="${fixtureUrl(origin, inner)}"></iframe>`
+              const page = yield* SharedContext.newPage
+              yield* page.goto(fixtureUrl(origin, `<iframe src="${fixtureUrl(crossSite, middle)}"></iframe>`), {
+                waitUntil: "load"
+              })
+              const outer = page.frame(page.locator("iframe"))
+              const frame = outer.frame(outer.locator("iframe"))
+              const input = frame.locator("input")
+              yield* input.click()
+              const held = yield* page.keyboard.hold("Shift")
+              yield* input.press("ArrowLeft")
+              yield* held.release
+              yield* input.press("ArrowLeft")
+              assert.strictEqual(yield* frame.locator("p").evaluate((element) => element.textContent), "shiftplain")
+            }),
+          timeout
+        )
+      }
+
+      // Chromium sends a cross-site frame no keydown for a modifier held on the page
+      if (name === "Firefox") {
+        it.effect(
+          "keeps the side of a modifier held across navigation for the first key in a cross-site iframe",
+          () =>
+            Effect.gen(function*() {
+              const { crossSite, origin } = yield* site
+              const page = yield* SharedContext.newPage
+              yield* page.goto(fixtureUrl(origin, "<p>start</p>"), { waitUntil: "load" })
+              const held = yield* page.keyboard.hold("ShiftRight")
+              const inner =
+                "<input><p></p><script>onkeydown=e=>document.querySelector('p').textContent+=e.code</script>"
+              yield* page.goto(fixtureUrl(origin, `<iframe src="${fixtureUrl(crossSite, inner)}"></iframe>`), {
+                waitUntil: "load"
+              })
+              const frame = page.frame(page.locator("iframe"))
+              yield* frame.locator("input").press("ArrowLeft")
+              yield* held.release
+              assert.strictEqual(
+                yield* frame.locator("p").evaluate((element) => element.textContent),
+                "ShiftRightArrowLeft"
+              )
+            }),
+          timeout
+        )
+      }
+
+      for (const where of ["same-site", "cross-site"] as const) {
+        it.effect(`carries only the modifiers held to a click in a ${where} iframe`, () =>
+          Effect.gen(function*() {
+            const { crossSite, origin } = yield* site
+            const inner = `<button style="position:fixed;inset:0;width:100%;height:100%" ` +
+              `onclick="this.textContent+=event.shiftKey?' shift':' plain'">in</button>`
+            const page = yield* SharedContext.newPage
+            const src = fixtureUrl(where === "same-site" ? origin : crossSite, inner)
+            yield* page.goto(fixtureUrl(origin, `<iframe src="${src}"></iframe>`), { waitUntil: "load" })
+            const button = page.frame(page.locator("iframe")).locator("button")
+            // Not held: with the option, then without it
+            yield* button.click({ modifiers: ["Shift"] })
+            yield* button.click()
+            // Held on the page: as it is, lifted for one click, then held still
+            const held = yield* page.keyboard.hold("Shift")
+            yield* button.click()
+            yield* button.click({ modifiers: [] })
+            yield* button.click()
+            yield* held.release
+            yield* button.click()
+            yield* Expect.toHaveText(button, "in shift plain shift plain shift plain")
+          }), timeout * 2)
+
+        it.effect(`types in a ${where} iframe with only the modifiers held`, () =>
+          Effect.gen(function*() {
+            const { crossSite, origin } = yield* site
+            const inner = `<input><p></p><script>onkeydown=(e)=>{if(e.key!=='Shift')` +
+              `document.querySelector('p').textContent+=(e.shiftKey?' shift':' plain')}</script>`
+            const page = yield* SharedContext.newPage
+            const src = fixtureUrl(where === "same-site" ? origin : crossSite, inner)
+            yield* page.goto(fixtureUrl(origin, `<iframe src="${src}"></iframe>`), { waitUntil: "load" })
+            const frame = page.frame(page.locator("iframe"))
+            const input = frame.locator("input")
+            const held = yield* page.keyboard.hold("Shift")
+            yield* input.press("ArrowLeft")
+            yield* input.press("b", { modifiers: [] })
+            yield* input.press("Escape")
+            yield* held.release
+            yield* input.press("b")
+            yield* Expect.toHaveValue(input, "bb")
+            yield* Expect.toHaveText(frame.locator("p"), "shift plain shift plain")
+          }), timeout * 2)
+      }
+
+      it.effect(
+        "carries the modifiers held to each pointer gesture over an iframe inside another",
+        () =>
+          Effect.gen(function*() {
+            const { crossSite, origin } = yield* site
+            const inner = `<button style="position:fixed;inset:0;width:100%;height:100%">in</button>` +
+              `<p id="mousemove" style="position:fixed;left:0;top:0;pointer-events:none"></p>` +
+              `<p id="dblclick" style="position:fixed;left:0;top:30px;pointer-events:none"></p>` +
+              `<p id="mousedown" style="position:fixed;left:0;top:60px;pointer-events:none"></p>` +
+              `<script>for(const t of ['mousemove','dblclick','mousedown'])addEventListener(t,(e)=>` +
+              `document.getElementById(t).textContent=e.shiftKey?'shift':'plain')</script>`
+            const fill = "position:fixed;left:0;top:0;width:100%;height:100%;border:0"
+            const middle = `<iframe style="${fill}" src="${fixtureUrl(crossSite, inner)}"></iframe>`
+            const page = yield* SharedContext.newPage
+            yield* page.goto(fixtureUrl(origin, `<iframe src="${fixtureUrl(crossSite, middle)}"></iframe>`), {
+              waitUntil: "load"
+            })
+            const outer = page.frame(page.locator("iframe"))
+            const frame = outer.frame(outer.locator("iframe"))
+            const button = frame.locator("button")
+            const heard = (type: string, value: string) => Expect.toHaveText(frame.locator(`#${type}`), value)
+            const held = yield* page.keyboard.hold("Shift")
+            yield* button.hover()
+            yield* heard("mousemove", "shift")
+            yield* button.dblclick()
+            yield* heard("dblclick", "shift")
+            yield* page.mouse.click({ x: 60, y: 60 })
+            yield* heard("mousedown", "shift")
+            yield* held.release
+            yield* page.mouse.click({ x: 70, y: 70 })
+            yield* heard("mousedown", "plain")
+            yield* button.hover()
+            yield* heard("mousemove", "plain")
+            yield* button.dblclick()
+            yield* heard("dblclick", "plain")
+          }),
+        timeout * 2
+      )
+
+      it.effect("carries the modifiers held to a drag within a cross-site iframe", () =>
+        Effect.gen(function*() {
+          const { crossSite, origin } = yield* site
+          const inner = `<button>from</button> <button>to</button><p></p><script>` +
+            `for(const t of ['mousedown','mouseup'])addEventListener(t,(e)=>` +
+            `document.querySelector('p').textContent+=(e.shiftKey?' shift':' plain'))</script>`
+          const page = yield* SharedContext.newPage
+          yield* page.goto(fixtureUrl(origin, `<iframe src="${fixtureUrl(crossSite, inner)}"></iframe>`), {
+            waitUntil: "load"
+          })
+          const frame = page.frame(page.locator("iframe"))
+          const from = frame.getByText("from")
+          const to = frame.getByText("to")
+          const held = yield* page.keyboard.hold("Shift")
+          yield* from.dragTo(to)
+          yield* held.release
+          yield* from.dragTo(to)
+          yield* Expect.toHaveText(frame.locator("p"), "shift shift plain plain")
+        }), timeout * 2)
+
+      if (name !== "WebKit") {
+        const button = `<button onclick="this.textContent+=event.shiftKey?' shift':' plain'">in</button>`
+
+        it.effect("carries a held modifier to a click after a navigation", () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const page = yield* SharedContext.newPage
+            yield* page.goto(fixtureUrl(origin, button), { waitUntil: "load" })
+            const held = yield* page.keyboard.hold("Shift")
+            yield* page.locator("button").click()
+            yield* page.goto(fixtureUrl(origin, `<p>next</p>${button}`), { waitUntil: "load" })
+            yield* page.locator("button").click()
+            yield* Expect.toHaveText(page.locator("button"), "in shift")
+            yield* held.release
+          }), timeout)
+
+        for (const where of ["page", "same-site iframe", "cross-site iframe"] as const) {
+          it.effect(`carries no released modifier to a click on a restored ${where}`, () =>
+            Effect.gen(function*() {
+              const { crossSite, origin } = yield* site
+              const src = fixtureUrl(where === "cross-site iframe" ? crossSite : origin, button)
+              const page = yield* SharedContext.newPage
+              yield* page.goto(fixtureUrl(origin, where === "page" ? button : `<iframe src="${src}"></iframe>`), {
+                waitUntil: "load"
+              })
+              const clicked = where === "page"
+                ? page.locator("button")
+                : page.frame(page.locator("iframe")).locator("button")
+              const held = yield* page.keyboard.hold("Shift")
+              yield* clicked.click()
+              yield* page.goto(fixtureUrl(origin, "<p>next</p>"), { waitUntil: "load" })
+              yield* held.release
+              assert.strictEqual(Option.getOrThrow(yield* page.back())._tag, "Restored")
+              yield* clicked.click()
+              yield* Expect.toHaveText(clicked, "in shift plain")
+            }), timeout)
+        }
+      }
+
+      if (name !== "Chromium") {
+        it.effect(
+          "keeps a released page modifier out of the iframe after its button navigates",
+          () =>
+            Effect.gen(function*() {
+              const { crossSite, origin } = yield* site
+              const next = fixtureUrl(
+                crossSite,
+                "<button onmousedown='this.textContent=event.shiftKey?&quot;shift&quot;:&quot;plain&quot;'>next</button>"
+              )
+              const inner = "<button style='position:fixed;inset:0;width:100%;height:100%'>in</button>" +
+                `<script>onmousedown=()=>location.href=${JSON.stringify(next)}</script>`
+              const page = yield* SharedContext.newPage
+              yield* page.goto(fixtureUrl(origin, `<iframe src="${fixtureUrl(crossSite, inner)}"></iframe>`), {
+                waitUntil: "load"
+              })
+              const frame = page.frame(page.locator("iframe"))
+              const held = yield* page.keyboard.hold("Shift")
+              yield* frame.locator("button").click({ modifiers: [] })
+              yield* frame.getByText("next").pipe(Expect.toBeVisible)
+              yield* held.release
+              yield* frame.getByText("next").click()
+              yield* Expect.toHaveCount(frame.getByText("plain"), 1)
+            }),
+          timeout
+        )
+      }
+
       it.effect("holds a child frame's URL once the page has awaited its load", () =>
         Effect.gen(function*() {
           const { crossSite, origin } = yield* site

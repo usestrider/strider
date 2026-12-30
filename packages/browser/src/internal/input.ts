@@ -1,14 +1,15 @@
 /**
  * Each page's input state (CONCEPTS.md §5): the keys and buttons held, and where the
  * pointer is. Every gesture is built from it, and every event carries what is held, so the adapters keep no
- * state of their own: the CDP adapter never sent the buttons held, and WebKit's forgot them between calls. The one
+ * state of their own: the CDP adapter never sent the buttons held, and WebKit's forgot them between calls. One
  * exception is which side of a modifier is held, which an event's flags don't say: stock WebKit's adapter keeps
- * the modifier keys a page holds by code, since each of Automation's states names the keys held.
+ * the modifier keys a page holds by code, since each of Automation's states names the keys held. The other is the
+ * BiDi adapter's record of the modifiers it left in each browsing context, since Firefox keeps held keys by context.
  *
  * Modifiers are keys. A gesture that names no modifiers carries the ones held. One that names a list has exactly
  * those: in the same dispatch, it releases the held modifier keys the list leaves out and presses the listed ones not
  * held before it, then undoes both after it, the held keys pressed again last, by the side held. It also sets the
- * events' flags, which Firefox ignores.
+ * events' flags, which Firefox ignores: its adapter makes each context's held modifiers match them.
  *
  * Callers hold the page's input permit while they build and send, so the state matches what was sent.
  */
