@@ -913,10 +913,10 @@ export const restoreWorkers = (
 /**
  * Reads a restored document's frames. Chromium announces only the page's own commit: a same-site frame comes back
  * with its execution contexts alone, and the frame tree, which leaves out out-of-process frames, is what names it.
- * Those attach before the commit, and are attached once the tree's frames are in. Events fold in order meanwhile, and
- * those about a frame not yet listed that came after the tree's reply, `unlisted` since the incoming document took
- * over among them, are folded again over the tree. The effect returned ends once the frames are listed, those
- * attached inside them included.
+ * Those attach before the commit, and are attached once the tree's frames are in. Events about frames not yet listed,
+ * `unlisted` since the incoming document took over among them, and contexts are kept meanwhile, and folded in the order
+ * received once the tree's frames are listed. The effect returned ends once the frames are listed, those attached
+ * inside them included.
  */
 export const restoreFrames = (
   state: State,
@@ -935,53 +935,48 @@ export const restoreFrames = (
     }
   }
   const install = (tree: Page.FrameTree, received: number) => {
-    const events = restoring.unlisted.splice(0)
-    const folded = new Set<Deferrable>()
-    const foldKept = (each: ReadonlyArray<Deferrable>) => {
-      for (const event of each) {
-        folded.add(event)
-        event.fold()
-      }
-    }
+    const events = [...restoring.unlisted.splice(0), ...(target.orphans?.splice(0) ?? [])]
+      .sort((a, b) => a.received - b.received)
+    const dropped = new Set<Deferrable>()
     // The tree says where a frame is, not how it got there, which only the frame's own events do
     const list = (node: Page.FrameTree, parent: FrameEntry) => {
-      const own = events.filter((event) => event.frame === node.frame.id)
-      for (const event of own) folded.add(event)
-      // A frame that committed this document since the page was left is added by that commit, as one under the page
-      // is, so its navigation is reported
-      const committed = own.findLastIndex((event) => event.commits === node.frame.loaderId)
-      if (committed >= 0) return foldKept(own.slice(committed))
-      const added = commit(
-        state,
-        addFrame(state, node.frame.id, parent, target),
-        frameDocument(node.frame),
-        () => ({ _tag: "Adopted" }),
-        undefined,
-        "cdp:Page.getFrameTree",
-        received
-      )
-      // A frame that has started a load since is where its own events say; any other was cached, so it has loaded
-      if (!own.some((event) => event.restarts)) {
-        added.readiness = "complete"
-        reportReadiness(state, added, "complete")
+      let child = state.frames.get(node.frame.id)
+      if (child === undefined) {
+        const own = events.filter((event) => event.frame === node.frame.id)
+        // Attached since the page was left, so its events say all there is of it, and of the frames inside it
+        if (own.some((event) => event.attaches)) return
+        // It has committed the tree's document since the page was left: its first commit adds it. What it said before
+        // was about the cached document, which is gone, and nothing names it
+        if (own.some((event) => event.commits === node.frame.loaderId)) {
+          const first = own.findIndex((event) => event.commits !== undefined)
+          for (const event of own.slice(0, first)) dropped.add(event)
+          return
+        }
+        child = addFrame(state, node.frame.id, parent, target)
+        const added = commit(
+          state,
+          child,
+          frameDocument(node.frame),
+          () => ({ _tag: "Adopted" }),
+          undefined,
+          "cdp:Page.getFrameTree",
+          received
+        )
+        // A frame that has started a load since is where its own events say; any other was cached, so it has loaded
+        if (!own.some((event) => event.restarts)) {
+          added.readiness = "complete"
+          reportReadiness(state, added, "complete")
+        }
       }
-      // No new document came between, so all it said is about this one, before the tree's reply too
-      foldKept(own)
+      // One at another document has that document's frames, not the tree's
+      if (child.document?.loaderId !== node.frame.loaderId) return
+      for (const each of node.childFrames ?? []) list(each, child)
     }
-    const visit = (node: Page.FrameTree, parent: FrameEntry) => {
-      if (!state.frames.has(node.frame.id)) list(node, parent)
-      const child = state.frames.get(node.frame.id)
-      // One at another document, listed by its own events, has that document's frames, not the tree's
-      if (child?.document?.loaderId !== node.frame.loaderId) return
-      for (const each of node.childFrames ?? []) visit(each, child)
+    for (const each of tree.childFrames ?? []) list(each, frame)
+    // Across frames, in the order the changes happened. One about a frame that is never listed does nothing
+    for (const event of events) {
+      if (!dropped.has(event)) event.fold()
     }
-    for (const each of tree.childFrames ?? []) visit(each, frame)
-    // Of frames the tree doesn't list, it shows what came before its reply. What arrived for contexts shows nowhere
-    const again = [
-      ...events.filter((event) => !folded.has(event) && event.received > received),
-      ...(target.orphans?.splice(0) ?? [])
-    ]
-    for (const event of again.sort((a, b) => a.received - b.received)) event.fold()
   }
   const read = whileSwapping(target.session.sendSequenced(Page.getFrameTree())).pipe(
     Effect.flatMap(({ received, result }) =>

@@ -92,7 +92,7 @@ const keepUnlisted = <P>(
   params: P,
   event: Event,
   handler: (params: P, event: Event) => void,
-  about?: Pick<Deferrable, "frame" | "commits" | "restarts">
+  about?: Pick<Deferrable, "frame" | "commits" | "restarts" | "attaches">
 ): void => {
   const page = event.target?.page
   const unlisted = (page?.restoring ?? page?.incoming)?.unlisted
@@ -127,7 +127,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       const { state, target } = event
       if (target === undefined || state.frames.has(params.frameId)) return
       const parent = state.frames.get(params.parentFrameId)
-      if (parent === undefined) return keepUnlisted(params, event, attached, { frame: params.frameId })
+      if (parent === undefined) return keepUnlisted(params, event, attached, { frame: params.frameId, attaches: true })
       const frame = attachFrame(state, params.frameId, parent, target)
       commit(
         state,

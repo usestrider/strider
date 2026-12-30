@@ -681,6 +681,8 @@ export interface Deferrable {
   readonly commits?: string | undefined
   /** Whether it starts that frame's load again. */
   readonly restarts?: boolean | undefined
+  /** Whether it attaches that frame. */
+  readonly attaches?: boolean | undefined
 }
 
 /** An event of an execution context whose frame the model doesn't have yet. */
@@ -1983,7 +1985,7 @@ export const deferred = <P>(
   params: P,
   event: Event,
   handler: (params: P, event: Event) => void,
-  about?: Pick<Deferrable, "frame" | "commits" | "restarts">
+  about?: Pick<Deferrable, "frame" | "commits" | "restarts" | "attaches">
 ): Deferrable => {
   const received = event.received
   return { ...about, received, fold: () => handler(params, { ...event, received }) }
