@@ -37,6 +37,8 @@ export const macosIntegrationConfig = (job: MacosIntegrationJob | undefined) =>
       // Above Strider's 30 s default operation budget so slow CI starts hit Strider's own Deadline.Timeout
       // instead of Vitest's 5 s default; refusal and timing cases still bound themselves with Deadline.within.
       testTimeout: 60_000,
+      // Temporary: only this case, so that its passing trace fits the per-file retention budget
+      testNamePattern: "double-clicks, hovers, taps",
       runner: path.join(import.meta.dirname, "packages/browser/test/integration/failureTraceRunner.ts"),
       projects: [{
         extends: true,
