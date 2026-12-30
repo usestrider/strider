@@ -784,6 +784,30 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
           )
         })))
 
+      it.effect("a cross-site iframe navigating as a binding is removed loses the binding", () =>
+        Effect.gen(function*() {
+          const { crossSite, origin } = yield* site
+          const context = yield* Browser.newContext()
+          const page = yield* context.newPage
+          yield* page.goto(fixtureUrl(origin, "one"), { waitUntil: "load" })
+          const registration = yield* context.exposeBinding("late", numbers, ([a, b]) => Effect.succeed(a + b))
+          const opening = yield* context.newPage.pipe(Effect.forkScoped)
+          yield* page.evaluateInMainWorld((url) => {
+            const frame = document.createElement("iframe")
+            frame.src = url
+            document.body.append(frame)
+          }, fixtureUrl(crossSite, "<p>loaded</p>"))
+          yield* registration.remove
+          const other = yield* Fiber.join(opening)
+          assert.strictEqual(yield* other.evaluateInMainWorld(() => typeof (window as any).late), "undefined")
+          const frame = page.frame(page.locator("iframe"))
+          yield* Expect.toHaveText(frame.locator("p"), "loaded")
+          assert.strictEqual(
+            yield* (yield* frame.resolve).evaluateInMainWorld(() => typeof (window as any).late),
+            "undefined"
+          )
+        }).pipe(Effect.scoped))
+
       it.effect("a context binding is there before the page's scripts, in popups and in cross-site frames", () =>
         Effect.scoped(Effect.gen(function*() {
           const { crossSite, origin } = yield* site
