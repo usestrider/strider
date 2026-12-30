@@ -4709,6 +4709,63 @@ export function engine(
     return true
   }
 
+  // The table box that renders its contents is a caption's on Chromium alone
+  const chromium = renderedTableBox === "table-caption"
+
+  /**
+   * The inherited properties of a `::first-letter` that are compared, which one with no rule has from its block.
+   * One a browser doesn't have reads as `""` for both.
+   */
+  const FIRST_LETTER_INHERITED = [
+    "color",
+    "font-family",
+    "font-size",
+    "font-size-adjust",
+    "font-stretch",
+    "font-style",
+    "font-weight",
+    "font-language-override",
+    "font-palette",
+    "font-synthesis-small-caps",
+    "font-synthesis-style",
+    "font-synthesis-weight",
+    "font-variant-alternates",
+    "font-variant-caps",
+    "font-variant-east-asian",
+    "font-variant-emoji",
+    "font-variant-ligatures",
+    "font-variant-numeric",
+    "font-variant-position",
+    "font-feature-settings",
+    "font-kerning",
+    "font-optical-sizing",
+    "font-variation-settings",
+    "letter-spacing",
+    "line-height",
+    "text-shadow",
+    "text-transform",
+    "word-spacing",
+    "-webkit-text-fill-color",
+    "-webkit-text-stroke-color",
+    "-webkit-text-stroke-width"
+  ]
+
+  /**
+   * Whether some rule styles a block's `::first-letter`, of the style `letter`, where the block's own is `style`.
+   * Chromium computes a `transform-origin` of `50% 50%` only for a letter with no rule, except in a block whose
+   * layout `content-visibility: auto` skips. Firefox and WebKit have no such sign, so there a rule is seen where
+   * the letter differs from the block in one of the listed inherited properties. One that changes none of them,
+   * such as one that sets only a margin, background, float, border, underline, or `initial-letter`, isn't seen,
+   * nor is one that gives the letter nothing new, as `bold` on a bold heading does. WebKit computes an outer
+   * block's rule for some nested blocks it doesn't reach, so there the answer may be about that rule.
+   */
+  const styledFirstLetter = (style: CSSStyleDeclaration, letter: CSSStyleDeclaration): boolean =>
+    chromium
+      ? letter.transformOrigin !== "50% 50%"
+      : FIRST_LETTER_INHERITED.some((property) =>
+        letter.getPropertyValue(property) !== style.getPropertyValue(property)
+      )
+
   /** Whether a block around has a `::first-letter` of this `text-transform`, other than that block's own. */
   const outerFirstLetterHas = (block: Element, transform: string): boolean => {
     for (let box = flatParent(block); box !== null; box = flatParent(box)) {
@@ -4725,18 +4782,11 @@ export function engine(
   }
 
   /**
-   * Whether the `::first-letter` WebKit computes for a block can be an outer block's. WebKit gives a block with no
-   * such rule the one of a block around it wherever the block comes first in its parent, without asking whether
-   * that parent comes first in turn, and computed style doesn't say whose it is. It can be an outer one's when a
-   * block around has a `::first-letter` with the same `text-transform`, other than that block's own. WebKit stops
-   * giving a block the outer one where text comes before it among its siblings, or an element whose computed
-   * `display` can have a first letter, floated and positioned ones included. This misses a block with its own rule
-   * of the same transform as an outer one, with no such sibling to tell them apart, whose letter is then read only
-   * if the outer one reaches it.
+   * Whether a block comes first in its parent as WebKit counts it to give the block an outer one's `::first-letter`:
+   * no text comes before it among its siblings, nor an element whose computed `display` can have a first letter,
+   * floated and positioned ones included.
    */
-  const canBeOuterFirstLetter = (block: Element, transform: string): boolean => {
-    // Asked first: the walk over the siblings grows with their number, and each block of a row would make it
-    if (!outerFirstLetterHas(block, transform)) return false
+  const comesFirst = (block: Element): boolean => {
     for (let sibling = previousFlatSibling(block); sibling !== null; sibling = previousFlatSibling(sibling)) {
       if (isText(sibling)) {
         if (!blank(dom.nodeValue(sibling) ?? "")) return false
@@ -4750,20 +4800,59 @@ export function engine(
   }
 
   /**
-   * The `::first-letter` style that the first letter of a text node, or of an element's `::before` or `::after`,
-   * renders in: that of the innermost block container it is first in whose `::first-letter` has a
-   * `text-transform` other than the block's own, or `undefined` for none. Computed style can't tell a block with no
-   * `::first-letter` rule from one whose rule leaves `text-transform` as the block's, so an inner block that styles
-   * only, say, its first letter's color doesn't stop an outer block's transform, where it does in Chromium.
-   * Uppercase Greek is then mapped across that letter too, the block's own or an outer one, where Chromium maps the
-   * letter and the rest separately.
+   * Whether the `::first-letter` WebKit computes for a block, whose `text-transform` isn't the block's, can be an
+   * outer block's. WebKit gives a block with no such rule the one of a block around it wherever the block
+   * `comesFirst`, without asking whether its parent comes first in turn, and computed style doesn't say whose it
+   * is. It can be an outer one's where `outerFirstLetterHas` says so. This misses a block's own rule of the same
+   * `text-transform` as an outer block's rule and not the block's own, where the block comes first. Its letter is
+   * then read as the rule styles it only if an outer one reaches it.
+   */
+  const canBeOuterFirstLetter = (block: Element, transform: string): boolean =>
+    // Asked first: the walk over the siblings grows with their number, and each block of a row would make it
+    outerFirstLetterHas(block, transform) && comesFirst(block)
+
+  /** A text in its `text-transform`: its first letter mapped apart from the rest, and all of it mapped at once. */
+  type Cased = readonly [split: string, whole: string]
+
+  /**
+   * Whether WebKit renders a text node as `split`, its first letter's case changed apart from the rest's, and not as
+   * `whole`, its case changed at once, which it does only where some `::first-letter` rule reaches the letter. The
+   * `innerText` of its parent has the case as rendered. It can't say where the text isn't visible, is directly in a
+   * shadow root or is itself slotted, nor where an underscore or `@` ends the language's primary subtag, as in
+   * `el_GR`, whose case mapping WebKit doesn't apply. `whole` anywhere in that `innerText`, such as in a sibling,
+   * hides the rule.
+   */
+  const casedApart = (node: Text, [split, whole]: Cased): boolean => {
+    const parent = nodeParent(node)
+    if (
+      parent === null || !isHTMLElement(parent) || getComputedStyle(parent).visibility !== "visible" ||
+      /^[a-z]+[_@]/i.test(languageOf(parent))
+    ) return false
+    const rendered = collapse(dom.innerText(parent))
+    return rendered.includes(collapse(split)) && !rendered.includes(collapse(whole))
+  }
+
+  /**
+   * How the first letter of a text node, or of an element's `::before` or `::after`, is cased, by the innermost
+   * block container it is first in that has a `::first-letter` rule: the rule's style where its `text-transform`
+   * isn't the block's own; `"apart"` where it is, so the letter keeps the text's transform but is mapped apart from
+   * the rest; or `undefined` for no rule. A block whose letter has the block's `text-transform` is looked at for
+   * other properties of a rule only where that can change the name: where an outer block's transform would pass it,
+   * or, with `apart`, where mapping the letter apart from the rest gives different text. `styledFirstLetter` says
+   * which rules are seen: on Firefox and WebKit, only those that change a listed inherited property. With `apart`,
+   * WebKit's computed style can't say whose rule it is in a block that `comesFirst`, so there the rule counts only
+   * where the letter is `casedApart`: its parent's `innerText` shows it changed case apart from the rest, and nowhere
+   * has the text changed case at once, as a sibling might. That isn't asked of `::before` or `::after` text.
    */
   const firstLetterStyle = (
     node: Node,
     pseudo?: "::before" | "::after",
-    known?: CSSStyleDeclaration
-  ): CSSStyleDeclaration | undefined => {
+    known?: CSSStyleDeclaration,
+    apart?: Cased
+  ): CSSStyleDeclaration | "apart" | undefined => {
     let element: Element
+    // The blocks passed whose `::first-letter` has their own `text-transform`, innermost first
+    const passed: Array<readonly [CSSStyleDeclaration, CSSStyleDeclaration]> = []
     // Whether the walk has yet to read the `::before` of the element it is at
     let before = true
     // Whether the box the walk climbs from is an in-flow block, which only boxless content may come before
@@ -4801,10 +4890,16 @@ export function engine(
         if (meets === "apart") return undefined
         if (meets !== "inline") {
           const letter = getComputedStyle(element, "::first-letter")
-          if (
-            letter.textTransform !== style.textTransform &&
-            !(webkit && canBeOuterFirstLetter(element, letter.textTransform))
-          ) return letter
+          if (letter.textTransform === style.textTransform) {
+            if (apart === undefined) passed.push([style, letter])
+            else if (
+              styledFirstLetter(style, letter) &&
+              (!webkit || !comesFirst(element) || (isText(node) && casedApart(node, apart)))
+            ) return "apart"
+          } else if (!(webkit && canBeOuterFirstLetter(element, letter.textTransform))) {
+            // An outer transform applies only past blocks that come first, so WebKit's rule for one reaches the letter
+            return passed.some(([own, its]) => styledFirstLetter(own, its)) ? "apart" : letter
+          }
         }
         if (
           meets === "own" || style.position === "absolute" || style.position === "fixed" ||
@@ -4823,17 +4918,19 @@ export function engine(
    * Each `firstLetterStyle`, of a text node or of an element's `::before` or `::after`, kept until the tree caches
    * clear: many names can read the same text.
    */
-  const firstLetters = new Map<Node, Map<string | undefined, CSSStyleDeclaration | undefined>>()
+  const firstLetters = new Map<Node, Map<string, ReturnType<typeof firstLetterStyle>>>()
   const cachedFirstLetterStyle = (
     node: Node,
+    apart: Cased | undefined,
     pseudo?: "::before" | "::after",
     parentStyle?: CSSStyleDeclaration
-  ): CSSStyleDeclaration | undefined => {
+  ): ReturnType<typeof firstLetterStyle> => {
     let found = firstLetters.get(node)
     if (found === undefined) firstLetters.set(node, found = new Map())
-    else if (found.has(pseudo)) return found.get(pseudo)
-    const letter = firstLetterStyle(node, pseudo, parentStyle)
-    found.set(pseudo, letter)
+    const key = `${apart !== undefined}${pseudo}`
+    if (found.has(key)) return found.get(key)
+    const letter = firstLetterStyle(node, pseudo, parentStyle, apart)
+    found.set(key, letter)
     return letter
   }
 
@@ -4860,19 +4957,20 @@ export function engine(
   /**
    * Rendered text as a name from content reads it: in its computed `text-transform`, `uppercase`, `lowercase` or
    * `capitalize`, read from `style`, the style of `element`, the element or pseudo-element it renders in, with
-   * `before` giving the code unit rendered before it, for `capitalize`. Its first letter is read in the style
-   * `firstLetter` gives, if any. Only text with a layout box is transformed: text that isn't rendered, as in a
-   * `display: none` subtree, is read as written. Where the text joins generated strings, each is transformed for
-   * itself: `runs` gives, by the offset where one begins, the code unit rendered before it, and is read only where
-   * some part of the text has a first letter or is transformed. There is no first letter where what renders ahead of
-   * the letter isn't in the text, as a counter or an image after punctuation, or where an image comes first.
+   * `before` giving the code unit rendered before it, for `capitalize`. Its first letter is cased as
+   * `firstLetter` says, which is asked to look for a rule that keeps the transform only where mapping the letter
+   * apart from the rest gives different text. Only text with a layout box is transformed: text that isn't rendered, as
+   * in a `display: none` subtree, is read as written. Where the text joins generated strings, each is transformed for
+   * itself: `runs` gives, by the offset where one begins, the code unit rendered before it, and is read only where some
+   * part of the text has a first letter or is transformed. There is no first letter where what renders ahead of the
+   * letter isn't in the text, as a counter or an image after punctuation, or where an image comes first.
    */
   const transformed = (
     text: string,
     element: Element,
     style: CSSStyleDeclaration,
     before: () => string,
-    firstLetter: () => CSSStyleDeclaration | undefined,
+    firstLetter: (apart?: Cased) => ReturnType<typeof firstLetterStyle>,
     runs?: () => ReadonlyMap<number, string>
   ): string => {
     if (text === "") return text
@@ -4888,15 +4986,6 @@ export function engine(
     }
     let read: ReadonlyMap<number, string> | undefined
     const starts = (): ReadonlyMap<number, string> | undefined => read ??= runs?.()
-    if (letter !== undefined) {
-      // Only white space, which a first letter passes over, is ahead of it up to `spaces`, and the letter itself
-      // begins at `begins`, after any punctuation: what renders later comes too late to stop it
-      const spaces = firstLetterSpaces(text).length
-      const begins = spaces + PUNCTUATION.exec(text.slice(spaces))![0].length
-      for (const [at, unit] of starts() ?? []) {
-        if (at <= begins && (at <= spaces ? unit === "\ufffc" : unit !== text[at - 1])) letter = undefined
-      }
-    }
     // A part of the text, which begins at `from`, a string at a time
     const casedRuns = (
       from: number,
@@ -4915,11 +5004,30 @@ export function engine(
       }
       return out
     }
-    if (letter === undefined) return casedRuns(0, text, transform, before)
+    // Asked once: it walks back over what renders before the text
+    let previous: string | undefined
+    const preceding = (): string => previous ??= before()
     // The rest is a run of its own, which continues the word the first letter starts
     const head = text.slice(0, length)
-    return casedRuns(0, head, caseTransform(letter), before) +
-      casedRuns(length, text.slice(length), transform, () => head[length - 1]!)
+    const split = (as: ReturnType<typeof caseTransform>): string =>
+      casedRuns(0, head, as, preceding) + casedRuns(length, text.slice(length), transform, () => head[length - 1]!)
+    if (letter === undefined) {
+      const whole = casedRuns(0, text, transform, preceding)
+      const parted = length === 0 ? whole : split(transform)
+      if (parted === whole) return whole
+      letter = firstLetter([parted, whole])
+      if (letter === undefined) return whole
+    }
+    // Only white space, which a first letter passes over, is ahead of it up to `spaces`, and the letter itself
+    // begins at `begins`, after any punctuation: what renders later comes too late to stop it
+    const spaces = firstLetterSpaces(text).length
+    const begins = spaces + PUNCTUATION.exec(text.slice(spaces))![0].length
+    for (const [at, unit] of starts() ?? []) {
+      if (at <= begins && (at <= spaces ? unit === "\ufffc" : unit !== text[at - 1])) {
+        return casedRuns(0, text, transform, preceding)
+      }
+    }
+    return split(letter === "apart" ? transform : caseTransform(letter))
   }
 
   /**
@@ -4935,7 +5043,7 @@ export function engine(
       parent,
       style ?? getComputedStyle(parent),
       () => characterBefore(node),
-      () => cachedFirstLetterStyle(node, undefined, style)
+      (apart) => cachedFirstLetterStyle(node, apart, undefined, style)
     )
   }
 
@@ -4972,7 +5080,7 @@ export function engine(
       const read = parseCssContent(element, style.content, pseudo, undefined, style, starts)
       return content === read ? starts : new Map([...starts].map(([offset, unit]) => [offset + 1, unit]))
     }
-    return transformed(content, element, style, before, () => cachedFirstLetterStyle(element, pseudo), runs)
+    return transformed(content, element, style, before, (apart) => cachedFirstLetterStyle(element, apart, pseudo), runs)
   }
 
   /**

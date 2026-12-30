@@ -60,6 +60,21 @@ const holdForSelectedTextDrag = process.platform === "darwin" ? BrowserClock.sle
 describe("Chromium adapter, CDP only", () => {
   layer(Layer.mergeAll(NodeServices.layer, NodeSocket.layerWebSocketConstructor), { excludeTestServices: true })(
     (it) => {
+      it.effect(
+        "reads an outer first-letter transform through a plain heading in forced colors",
+        () =>
+          Effect.gen(function*() {
+            const page = yield* Browser.newPage()
+            yield* page.setContent(
+              "<style>div::first-letter { text-transform: uppercase }</style><div><h2>hello</h2></div>"
+            )
+            assert.strictEqual(yield* page.getByRole("heading", { name: "Hello", exact: true }).count, 1)
+          }).pipe(
+            Effect.provide(Chromium.layer({ executablePath: executable, args: ["--force-high-contrast"] }))
+          ),
+        timeout
+      )
+
       it.effect("resumes a noopener popup while its context records response bodies", () =>
         Effect.gen(function*() {
           const { crossSite, origin } = yield* site

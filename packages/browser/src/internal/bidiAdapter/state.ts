@@ -35,6 +35,7 @@ import * as SetupWait from "../setupWait.ts"
 import * as WorldNames from "../worldNames.ts"
 import * as Carry from "./carry.ts"
 import type * as Input from "./input.ts"
+import type * as SubframeTraversal from "./subframeTraversal.ts"
 import * as SystemAccess from "./systemAccess.ts"
 
 // ── Entries ───────────────────────────────────────────────────────────────────────────────────────────────
@@ -109,6 +110,8 @@ export interface NavigableEntry extends Kit.NavigableNode<NavigableEntry> {
     readonly offer?: ((update: HistoryUpdate) => void) | undefined
     /** Applies the held updates to the current document as the page's own. */
     readonly disown?: (() => void) | undefined
+    /** What the page's iframes do meanwhile, where it had any as the command was sent. */
+    readonly frames?: SubframeTraversal.Watch | undefined
     /** What the restored page's document reported before it was committed. */
     readonly held: Array<HeldEvent>
     /** The page's frames created since the browser replaced its document, which the restored document keeps. */
