@@ -14,4 +14,7 @@ label, as in Chromium, not its value. These names change:
 - One with `role="button"` or another role named from content, and no label, now adds its value, where it added its
   `title` or nothing.
 
+A browser without one of these types, as Firefox is without `week` and `month`, treats the input as a text field, so it
+still adds its text ahead of its label.
+
 A locator or expectation that matched the old name exactly no longer matches it.

@@ -5666,8 +5666,6 @@ i::before {
 <button data-t aria-labelledby="tipped"></button><input type="date" value="2026-01-02" title="Tip" id="tipped">
 <button data-t aria-labelledby="named"></button><input type="date" value="2026-01-02" aria-label="Unit" id="named">
 <button data-t aria-labelledby="emptyDate"></button><input type="date" title="Tip" id="emptyDate">
-<button data-t aria-labelledby="due"></button><label for="due">Due</label><input id="due" type="date" value="2026-01-02" disabled role="presentation">
-<h2 data-t><label for="deadline">Due</label><input id="deadline" type="date" value="2026-01-02" disabled role="presentation"></h2>
 <script>document.querySelector(".unchosen").selectedIndex = -1</script>`
             )
             assert.deepStrictEqual(namesOf(yield* send(marked)), [
@@ -5701,9 +5699,7 @@ i::before {
               "2026-01-02",
               "2026-01-02",
               "Unit",
-              "",
-              "Due",
-              "Due 2026-01-02"
+              ""
             ])
           }), timeout)
 

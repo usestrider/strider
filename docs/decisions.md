@@ -2702,7 +2702,8 @@ is named as any other element is. A date, time, datetime-local, month, or week i
 ([Implicit roles beyond HTML-AAM's table](#implicit-roles-beyond-html-aams-table)): in a label or heading it adds its
 label or title, and nothing when it has neither, as in Chromium, and it gives its value only where its content is read,
 as through an `aria-labelledby` that reaches it. That value is the one the input holds, such as `2026-01-02`, not
-Chromium's spelling of it, which depends on the browser and its language. A `<select>`,
+Chromium's spelling of it, which depends on the browser and its language. A browser without one of these types treats
+the input as a text field, so it adds its text ahead of its label, as Firefox does for `week` and `month`. A `<select>`,
 `<meter>`, or `<progress>` whose role isn't a control's gives none of what it holds, though a `<progress>` inside
 `display: none` does, and so does a disabled `<select>` with a presentation role unless a reference names it itself. A
 `suggestion`'s title counts only when it can take focus, and the spaces a `<br>` or a box adds go by the same first

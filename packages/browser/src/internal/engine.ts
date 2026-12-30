@@ -5713,7 +5713,8 @@ export function engine(
       // attribute to go on to the title. Elsewhere deeper down, whitespace separates its neighbours.
       const whole = context.embedded === "self" || element === context.referent ||
         (isSVGElement(element) && title.trim() !== "")
-      if (whole ? content.trim() !== "" : content !== "") {
+      // A date input's value is all it gives where its content is read: an empty one doesn't go on to the title
+      if (dated || (whole ? content.trim() !== "" : content !== "")) {
         if (provenance && context.embedded === "self") namesFromContent.add(element)
         nameSource(context, element, "content")
         if (context.contribution.altNamed !== element) context.contribution.contentNamed = element
