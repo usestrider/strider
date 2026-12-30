@@ -441,14 +441,23 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
             yield* Deferred.await(started)
             yield* leaveFromPage(page, fixtureUrl(origin, "other"))
             yield* registration.remove
+            // One that came and went while the page was cached leaves nothing in it
+            const passing = yield* page.exposeBinding("passing", numbers, ([a]) => Effect.succeed(a))
+            yield* passing.remove
             assert.strictEqual(Option.getOrThrow(yield* page.back())._tag, "Restored")
             const got = yield* inEach(() =>
               Promise.race([
                 (window as any).waiting as Promise<string>,
                 new Promise<string>((resolve) => setTimeout(resolve, 1000, "still waiting"))
-              ]).then((call) => `${typeof (window as any).wait}, call ${call}`)
+              ]).then((call) => {
+                const held = Object.getOwnPropertySymbols(window).filter((key) =>
+                  Symbol.keyFor(key)?.startsWith("strider.binding.")
+                )
+                return `${typeof (window as any).wait}, call ${call}, ${held.length} held`
+              })
             )
-            const removed = `undefined, call rejected Binding "wait" was removed`
+            // What each document holds is of the one binding it had
+            const removed = `undefined, call rejected Binding "wait" was removed, 1 held`
             // The page, its same-site iframe and its cross-site iframe
             assert.deepStrictEqual(got, [removed, removed, removed])
           }).pipe(Effect.scoped))
