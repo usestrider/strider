@@ -1688,6 +1688,10 @@ export interface Page extends ReadonlyPage {
    *
    * **Details**
    *
+   * When the earlier entry is another document, the browser decides whether it is restored as it was left (`Restored`)
+   * or loaded again (`Committed`), so handle both. Firefox before 161 sometimes loads again a page left by `goto`,
+   * even one that had finished loading.
+   *
    * On Chromium, where the history entry moves only an iframe, the navigation returned is the iframe's: its
    * `frame` is the iframe's id, and `page.url` stays the same. Where the entry moves several iframes, it is the first
    * to start. It fails with `TargetGone` if that iframe is removed first.
@@ -1718,6 +1722,10 @@ export interface Page extends ReadonlyPage {
    * Goes forward one history entry; `None` when there is none.
    *
    * **Details**
+   *
+   * When the next entry is another document, the browser decides whether it is restored as it was left (`Restored`)
+   * or loaded again (`Committed`), so handle both. Firefox before 161 sometimes loads again a page left by `goto`,
+   * even one that had finished loading.
    *
    * On Chromium, where the history entry moves only an iframe, the navigation returned is the iframe's: its
    * `frame` is the iframe's id, and `page.url` stays the same. Where the entry moves several iframes, it is the first
