@@ -186,10 +186,10 @@ export const workerEndsWithSelfClosedPage: Readonly<Record<"Chromium" | "Firefox
 }
 
 /**
- * Whether a tap whose `touchstart` closes its page completes from a cross-site frame, and with a modifier held. On
- * Chromium the first doesn't finish and the second fails with `TargetGone`.
+ * Whether a tap with a modifier whose `touchstart` closes its page completes. Chromium's fails with `TargetGone`,
+ * and stock WebKit has no touch.
  */
-export const completesClosingTapVariants: Readonly<Record<"Chromium" | "Firefox" | "WebKit", boolean>> = {
+export const completesModifiedClosingTap: Readonly<Record<"Chromium" | "Firefox" | "WebKit", boolean>> = {
   Chromium: false,
   Firefox: true,
   WebKit: false
