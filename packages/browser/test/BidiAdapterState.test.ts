@@ -231,7 +231,7 @@ const restoring = Effect.fnUntraced(function*(options?: {
   } as unknown as ProtocolClient.Session
   const world = yield* withPage({}, {}, root)
   const { facts, page, realm, state } = world
-  page.past.set("http://past.example/", page.document!.id)
+  page.past.set("http://past.example/", { id: page.document!.id, urls: new Set(["http://past.example/"]) })
   const handlers = Kit.handlers<State.Event>()
   Contexts.register(handlers)
   Navigation.register(handlers)
@@ -442,7 +442,7 @@ describe("BidiAdapter state", () => {
       const restore = yield* restoring({ update: "historyUpdated" })
       const url = "http://past.example/#after"
       // A different document previously occupied the URL that replaceState has just chosen.
-      restore.page.past.set(url, restore.state.ids.document())
+      restore.page.past.set(url, { id: restore.state.ids.document(), urls: new Set([url]) })
       yield* restore.asked
       yield* restore.answer([], url)
       yield* restore.restored
@@ -501,9 +501,12 @@ describe("BidiAdapter state", () => {
     }))
 
   for (const update of ["historyUpdated", "fragmentNavigated"] as const) {
-    it.effect(`applies a same-document traversal's ${update} at once`, () =>
+    it.effect(`applies a same-document traversal's ${update} once the traversal is answered`, () =>
       Effect.gen(function*() {
-        const { page, document, state } = yield* withPage({ "browsingContext.traverseHistory": Effect.never })
+        const reply = yield* Deferred.make<object>()
+        const { page, document, state } = yield* withPage({
+          "browsingContext.traverseHistory": Deferred.await(reply)
+        })
         const handlers = Kit.handlers<State.Event>()
         Contexts.register(handlers)
         Navigation.register(handlers)
@@ -511,8 +514,11 @@ describe("BidiAdapter state", () => {
         yield* Effect.yieldNow
         const url = "about:blank#earlier"
         handlers.apply(`browsingContext.${update}`, { context: page.bidi, url, timestamp: 1 }, { state, received: 1 })
+        // Nothing says yet whether the traversal or the page made it
+        assert.notStrictEqual(document.url, url)
+        yield* Deferred.succeed(reply, {})
+        yield* Fiber.join(fiber)
         assert.strictEqual(document.url, url)
-        yield* Fiber.interrupt(fiber)
       }))
   }
 
@@ -6230,7 +6236,8 @@ describe("BidiAdapter state", () => {
           yield* Fiber.interrupt(fiber)
           assert.strictEqual(drains, 1)
         } else {
-          assert(Option.isNone(yield* Navigation.traverse(state, page.id, -1)))
+          if (completion === "rejection") assert(Option.isNone(yield* Navigation.traverse(state, page.id, -1)))
+          else assert(Exit.isFailure(yield* Effect.exit(Navigation.traverse(state, page.id, -1))))
           assert.strictEqual(drains, 0)
         }
         assert.isEmpty(page.expected.list)
@@ -6302,7 +6309,7 @@ describe("BidiAdapter state", () => {
           "script.evaluate": { type: "success", realm: "R2", result: { type: "string", value: url } }
         })
         const from = page.document!.id
-        page.past.set(url, from)
+        page.past.set(url, { id: from, urls: new Set([url]) })
         const handlers = Evaluation.register(Navigation.register(Kit.handlers<State.Event>()))
         const fiber = yield* Effect.forkChild(Navigation.traverse(state, page.id, -1))
         yield* Deferred.await(entered)
@@ -6720,7 +6727,9 @@ describe("BidiAdapter state", () => {
           const fiber = yield* Effect.forkChild(Navigation.traverse(state, page.id, -1))
           yield* Deferred.await(entered)
           yield* Fiber.interrupt(fiber)
-        } else assert(Option.isNone(yield* Navigation.traverse(state, page.id, 1)))
+        } else if (failure === "rejected with no history") {
+          assert(Option.isNone(yield* Navigation.traverse(state, page.id, 1)))
+        } else assert(Exit.isFailure(yield* Effect.exit(Navigation.traverse(state, page.id, 1))))
         handlers.apply("script.realmDestroyed", { realm: realm.bidi }, { state })
         const second = yield* Effect.forkChild(Navigation.traverse(state, page.id, -1))
         yield* Deferred.await(secondEntered)
@@ -18167,5 +18176,469 @@ describe("a page's navigation to a data: URL", () => {
       start("A", html, "C2")
       respond("A", html, "text/html", "C2")
       assert.strictEqual(yield* asked, before)
+    }))
+})
+
+describe("Firefox history traversal whose reply times out", () => {
+  const url = "http://past.example/"
+  // Firefox 158.0 starts the traversal, then waits up to 1 s to see the history index at the target
+  const failure = (code: string, description: string) =>
+    Effect.fail(
+      new Protocol.ProtocolError({
+        reason: new Protocol.Rejected({
+          method: "browsingContext.traverseHistory",
+          reason: "Unrecognized",
+          code,
+          description
+        })
+      })
+    )
+  const timedOut = failure("timeout", "History was not updated for index \"0\" after 1000 ms")
+
+  const world = Effect.fnUntraced(function*(
+    reply: (events: Events) => Effect.Effect<unknown, Protocol.ProtocolError>
+  ) {
+    const handlers = Kit.handlers<State.Event>()
+    Navigation.register(handlers)
+    Evaluation.register(handlers)
+    Obligations.register(handlers)
+    let events!: Events
+    const built = yield* withPage({
+      "browsingContext.traverseHistory": Effect.suspend(() => reply(events)),
+      "script.evaluate": { type: "success", realm: "R2", result: { type: "string", value: url } }
+    })
+    const { facts, page, realm, state } = built
+    page.past.set(url, { id: page.document!.id, urls: new Set([url]) })
+    const apply = (method: string, params: object) =>
+      handlers.apply(method, { context: page.bidi, ...params }, { state, received: 1 })
+    const navigation = (method: string, id: string) =>
+      apply(`browsingContext.${method}`, { navigation: id, url, timestamp: 1 })
+    events = {
+      navigation,
+      apply,
+      restore: () => {
+        handlers.apply("script.realmDestroyed", { realm: realm.bidi }, { state, received: 1 })
+        apply("script.realmCreated", { realm: "R2", type: "window", origin: "http://past.example" })
+      },
+      refuse: (first = "failure") => {
+        const closed = () => apply("browsingContext.userPromptClosed", { type: "beforeunload", accepted: false })
+        apply("browsingContext.userPromptOpened", { type: "beforeunload", message: "Leave?", handler: "ignore" })
+        navigation("navigationStarted", "back")
+        if (first === "answer") closed()
+        navigation("navigationFailed", "back")
+        if (first === "failure") closed()
+      }
+    }
+    const ended = (id: PageNavigation.Id) =>
+      facts.filter((fact) => fact._tag === "NavigationEnded" && fact.navigation === id)
+    /** Waits for the navigation's end, and returns it. */
+    const outcome = Effect.fnUntraced(function*(id: PageNavigation.Id) {
+      yield* state.buffer.flush
+      yield* state.buffer.waitFor(() => ended(id).length > 0 ? true : undefined)
+      const [end] = ended(id)
+      assert(end?._tag === "NavigationEnded")
+      return end.outcome
+    })
+    const back = Effect.map(Navigation.traverse(state, page.id, -1), Option.getOrThrow)
+    return { ...built, events, outcome, ended, back }
+  })
+
+  type Events = {
+    readonly navigation: (method: string, id: string) => void
+    readonly apply: (method: string, params: object) => void
+    readonly restore: () => void
+    readonly refuse: (first?: "failure" | "answer") => void
+  }
+
+  it.effect("waits for a navigation still loading", () =>
+    Effect.gen(function*() {
+      const { back, ended, events, outcome, state } = yield* world((events) => {
+        events.navigation("navigationStarted", "back")
+        return timedOut
+      })
+      const id = yield* back
+      yield* state.buffer.flush
+      assert.lengthOf(ended(id), 0)
+      events.navigation("navigationCommitted", "back")
+      assert.strictEqual((yield* outcome(id))._tag, "Committed")
+    }))
+
+  it.effect("returns a navigation already committed", () =>
+    Effect.gen(function*() {
+      const { back, outcome } = yield* world((events) => {
+        events.navigation("navigationStarted", "back")
+        events.navigation("navigationCommitted", "back")
+        return timedOut
+      })
+      assert.strictEqual((yield* outcome(yield* back))._tag, "Committed")
+    }))
+
+  it.effect("claims the history update after a timeout when popstate pushes another entry", () =>
+    Effect.gen(function*() {
+      // A busy document processed the traversal only after Firefox stopped polling the index.
+      const { back, ended, events, facts, state } = yield* world(() => timedOut)
+      // The document has had the URL being gone back to
+      events.apply("browsingContext.historyUpdated", { url, timestamp: 0 })
+      events.apply("browsingContext.historyUpdated", { url: `${url}before`, timestamp: 1 })
+      yield* state.buffer.flush
+      facts.length = 0
+      const id = yield* back
+      events.apply("browsingContext.historyUpdated", { url, timestamp: 2 })
+      events.apply("browsingContext.historyUpdated", { url: `${url}after`, timestamp: 3 })
+      yield* state.buffer.flush
+      const ends = facts.filter((fact) => fact._tag === "NavigationEnded")
+      assert.lengthOf(ends, 2)
+      assert.strictEqual(ends[0]!.navigation, id)
+      assert.strictEqual(ends[0]!.outcome._tag, "SameDocument")
+      assert.lengthOf(ended(id), 1)
+    }))
+
+  const replaced = (path: string) => `${url}${path}`
+  /** The URL updates reported so far, each with the navigation it ended. */
+  const updates = (facts: ReadonlyArray<Adapter.Fact>) =>
+    facts.flatMap((fact) => fact._tag === "DocumentUrlChanged" ? [[fact.url, fact.navigation] as const] : [])
+
+  for (const reply of ["a successful", "a timeout"] as const) {
+    for (const next of ["before", "after"] as const) {
+      // Uncached: Firefox starts and commits the traversal. `after` is possible only for a timeout reply
+      if (reply === "a successful" && next === "after") continue
+      it.effect(`leaves an update to the page when the traversal starts ${next} ${reply} reply`, () =>
+        Effect.gen(function*() {
+          const start = (events: Events) => {
+            events.navigation("navigationStarted", "back")
+            events.navigation("navigationCommitted", "back")
+          }
+          const { back, events, facts, document, outcome, state } = yield* world((events) => {
+            events.apply("browsingContext.historyUpdated", { url: replaced("new"), timestamp: 1 })
+            if (next === "before") start(events)
+            return reply === "a timeout" ? timedOut : Effect.succeed({})
+          })
+          const id = yield* back
+          if (next === "after") start(events)
+          assert.strictEqual((yield* outcome(id))._tag, "Committed")
+          const [update] = updates(facts)
+          assert.strictEqual(update?.[0], replaced("new"))
+          assert.notStrictEqual(update?.[1], id)
+          assert(
+            facts.findIndex((fact) => fact._tag === "DocumentUrlChanged" && fact.document === document.id) <
+              facts.findIndex((fact) => fact._tag === "NavigationStarted" && fact.navigation === id),
+            "applied to the document being left, before the start"
+          )
+          yield* state.buffer.flush
+        }))
+    }
+
+    it.effect(`leaves an update to the page when its main realm is replaced before ${reply} reply`, () =>
+      Effect.gen(function*() {
+        const { back, facts, outcome, document } = yield* world((events) => {
+          events.apply("browsingContext.historyUpdated", { url: replaced("new"), timestamp: 1 })
+          events.restore()
+          return reply === "a timeout" ? timedOut : Effect.succeed({})
+        })
+        const id = yield* back
+        assert.strictEqual((yield* outcome(id))._tag, "Restored")
+        const [update] = updates(facts)
+        assert.strictEqual(update?.[0], replaced("new"))
+        assert.notStrictEqual(update?.[1], id)
+        assert(facts.some((fact) => fact._tag === "DocumentUrlChanged" && fact.document === document.id))
+      }))
+  }
+
+  it.effect("gives a traversal the first update held before a successful reply, and the page the rest", () =>
+    Effect.gen(function*() {
+      const { back, facts, page, outcome } = yield* world((events) => {
+        events.apply("browsingContext.historyUpdated", { url: replaced("first"), timestamp: 1 })
+        events.apply("browsingContext.historyUpdated", { url: replaced("second"), timestamp: 2 })
+        return Effect.succeed({})
+      })
+      const id = yield* back
+      assert.strictEqual((yield* outcome(id))._tag, "SameDocument")
+      const [first, second] = updates(facts)
+      assert.strictEqual(first?.[1], id)
+      assert.notStrictEqual(second?.[1], id)
+      assert.strictEqual(page.document!.url, replaced("second"))
+    }))
+
+  for (const when of ["held before", "arriving after"] as const) {
+    it.effect(`gives a traversal the update ${when} a timeout reply whose URL the document has had`, () =>
+      Effect.gen(function*() {
+        const send = (events: Events) => {
+          // New to the document, showing now, then one it had
+          events.apply("browsingContext.historyUpdated", { url: replaced("new"), timestamp: 2 })
+          events.apply("browsingContext.historyUpdated", { url: replaced("new"), timestamp: 3 })
+          events.apply("browsingContext.historyUpdated", { url: replaced("had"), timestamp: 4 })
+        }
+        const { back, events, facts, page, outcome, state } = yield* world((events) => {
+          if (when === "held before") send(events)
+          return timedOut
+        })
+        events.apply("browsingContext.historyUpdated", { url: replaced("had"), timestamp: 0 })
+        events.apply("browsingContext.historyUpdated", { url, timestamp: 1 })
+        yield* state.buffer.flush
+        facts.length = 0
+        const id = yield* back
+        if (when === "arriving after") send(events)
+        assert.strictEqual((yield* outcome(id))._tag, "SameDocument")
+        assert.deepStrictEqual(updates(facts).map(([, navigation]) => navigation === id), [false, false, true])
+        assert.strictEqual(page.document!.url, replaced("had"))
+        assert.isUndefined(page.restoring)
+      }))
+  }
+
+  it.effect("keeps one entry for the documents left at a URL, however often it is reloaded", () =>
+    Effect.gen(function*() {
+      const { events, page, state } = yield* world(() => timedOut)
+      const reload = Effect.fnUntraced(function*(navigation: string) {
+        events.navigation("navigationStarted", navigation)
+        events.navigation("navigationCommitted", navigation)
+        yield* state.buffer.flush
+      })
+      yield* reload("first")
+      yield* reload("second")
+      const entries = () => [page.past.size, page.started.size]
+      const before = entries()
+      for (let index = 0; index < 20; index++) yield* reload(`again${index}`)
+      assert.deepStrictEqual(entries(), before)
+    }))
+
+  it.effect("keeps a restored document's earlier URLs for a traversal within it", () =>
+    Effect.gen(function*() {
+      let restoring = true
+      const { back, events, ended, document, page, outcome, state } = yield* world((events) => {
+        if (!restoring) return timedOut
+        events.restore()
+        return Effect.succeed({})
+      })
+      events.apply("browsingContext.historyUpdated", { url: replaced("first"), timestamp: 1 })
+      events.apply("browsingContext.historyUpdated", { url, timestamp: 2 })
+      events.apply("browsingContext.navigationStarted", { navigation: "away", url: replaced("away"), timestamp: 3 })
+      events.apply("browsingContext.navigationCommitted", { navigation: "away", url: replaced("away"), timestamp: 4 })
+      assert.strictEqual((yield* outcome(yield* back))._tag, "Restored")
+      assert.notStrictEqual(page.document!.id, document.id)
+
+      restoring = false
+      const id = yield* back
+      events.apply("browsingContext.historyUpdated", { url: replaced("first"), timestamp: 5 })
+      yield* state.buffer.flush
+      assert.lengthOf(ended(id), 1)
+      assert.strictEqual((yield* outcome(id))._tag, "SameDocument")
+    }))
+
+  it.effect("reports a popup's last history update before it closes during back()", () =>
+    Effect.gen(function*() {
+      const sent = yield* Deferred.make<void>()
+      const { facts, page, state } = yield* withPage({
+        "browsingContext.traverseHistory": Effect.andThen(Deferred.succeed(sent, undefined), Effect.never)
+      })
+      const handlers = Kit.handlers<State.Event>()
+      Contexts.register(handlers)
+      Navigation.register(handlers)
+      const fiber = yield* Effect.forkChild(Navigation.traverse(state, page.id, -1))
+      yield* Deferred.await(sent)
+      // The popup calls replaceState and window.close() in the same task before Firefox answers.
+      const params = { context: page.bidi, url: replaced("edited") }
+      handlers.apply("browsingContext.historyUpdated", { ...params, timestamp: 1 }, { state, received: 1 })
+      handlers.apply("browsingContext.contextDestroyed", { ...params, children: [] }, { state, received: 2 })
+      yield* Fiber.interrupt(fiber)
+      yield* state.buffer.flush
+      const removed = facts.findIndex((fact) => fact._tag === "NavigableRemoved")
+      assert.isAtLeast(removed, 0)
+      assert.deepStrictEqual(updates(facts.slice(0, removed)).map(([url]) => url), [params.url])
+    }))
+
+  for (const ending of ["rejected", "interrupted"] as const) {
+    it.effect(`leaves a held update to the page when the traversal is ${ending}`, () =>
+      Effect.gen(function*() {
+        const sent = yield* Deferred.make<void>()
+        const { facts, page, state } = yield* world((events) => {
+          events.apply("browsingContext.historyUpdated", { url: replaced("new"), timestamp: 1 })
+          return ending === "rejected"
+            ? failure("unknown error", "no")
+            : Effect.andThen(Deferred.succeed(sent, undefined), Effect.never)
+        })
+        const fiber = yield* Effect.forkChild(Navigation.traverse(state, page.id, -1))
+        if (ending === "interrupted") {
+          yield* Deferred.await(sent)
+          assert.lengthOf(updates(facts), 0)
+          yield* Fiber.interrupt(fiber)
+        } else yield* Fiber.await(fiber)
+        yield* state.buffer.flush
+        assert.lengthOf(updates(facts), 1)
+        assert.strictEqual(page.document!.url, replaced("new"))
+      }))
+  }
+
+  it.effect("returns a navigation announced only after the reply", () =>
+    Effect.gen(function*() {
+      const { back, events, outcome } = yield* world(() => timedOut)
+      const id = yield* back
+      events.navigation("navigationStarted", "back")
+      events.navigation("navigationCommitted", "back")
+      assert.strictEqual((yield* outcome(id))._tag, "Committed")
+    }))
+
+  for (const realmArrives of ["before", "after"] as const) {
+    it.effect(`restores a document whose realm arrives ${realmArrives} the reply`, () =>
+      Effect.gen(function*() {
+        const { back, events, outcome } = yield* world((events) => {
+          events.navigation("navigationStarted", "back")
+          if (realmArrives === "before") events.restore()
+          return timedOut
+        })
+        const id = yield* back
+        if (realmArrives === "after") events.restore()
+        assert.strictEqual((yield* outcome(id))._tag, "Restored")
+      }))
+  }
+
+  for (
+    const [prompt, first] of [["before", "failure"], ["before", "answer"], ["after", "failure"], [
+      "after",
+      "answer"
+    ]] as const
+  ) {
+    it.effect(`cancels a traversal whose prompt is dismissed ${prompt} the reply, ${first} first`, () =>
+      Effect.gen(function*() {
+        let calls = 0
+        const { back, events, outcome, page, state } = yield* world((events) => {
+          if (calls++ > 0) {
+            events.navigation("navigationStarted", "again")
+            events.restore()
+          } else if (prompt === "before") events.refuse(first)
+          return timedOut
+        })
+        const id = yield* back
+        if (prompt === "after") events.refuse(first)
+        const canceled = yield* outcome(id)
+        assert(canceled._tag === "Canceled")
+        assert.strictEqual(canceled.reason, "beforeunload")
+        yield* state.buffer.flush
+        assert.isFalse(page.restorationAmbiguous)
+        // Nothing was traversed, so the next traversal is the only one that can own a restored realm
+        assert.strictEqual((yield* outcome(yield* back))._tag, "Restored")
+      }))
+  }
+
+  it.effect("keeps a traversal loading when a prompt opened after it started is dismissed", () =>
+    Effect.gen(function*() {
+      const { back, ended, events, outcome, state } = yield* world((events) => {
+        events.navigation("navigationStarted", "back")
+        return timedOut
+      })
+      const id = yield* back
+      // As a close of the page that runs beforeunload asks
+      events.apply("browsingContext.userPromptOpened", { type: "beforeunload", message: "Leave?", handler: "ignore" })
+      events.apply("browsingContext.userPromptClosed", { type: "beforeunload", accepted: false })
+      yield* state.buffer.flush
+      assert.lengthOf(ended(id), 0)
+      events.navigation("navigationCommitted", "back")
+      assert.strictEqual((yield* outcome(id))._tag, "Committed")
+    }))
+
+  // With its prompt, a close that runs `beforeunload` announces a start with no URL, and so does a navigation held by
+  // one (Firefox 158.0)
+  const prompts = (events: Events) => {
+    const open = () =>
+      events.apply("browsingContext.userPromptOpened", { type: "beforeunload", message: "Leave?", handler: "ignore" })
+    const answer = (accepted: boolean) =>
+      events.apply("browsingContext.userPromptClosed", { type: "beforeunload", accepted })
+    const start = (id: string) => events.apply("browsingContext.navigationStarted", { navigation: id, timestamp: 1 })
+    return { open, answer, start }
+  }
+  const closing = (page: State.NavigableEntry) => State.addCloseRequest(page, {} as Target.PageClosed)
+
+  for (const cached of [false, true]) {
+    it.effect(`leaves a ${cached ? "cached " : ""}traversal its own start when a close's is announced first`, () =>
+      Effect.gen(function*() {
+        const { back, outcome, page } = yield* world((events) => {
+          const { answer, open, start } = prompts(events)
+          open()
+          start("close")
+          open()
+          answer(false)
+          events.navigation("navigationFailed", "close")
+          answer(true)
+          if (cached) events.restore()
+          else {
+            start("back")
+            events.navigation("navigationCommitted", "back")
+          }
+          return timedOut
+        })
+        closing(page)
+        assert.strictEqual((yield* outcome(yield* back))._tag, cached ? "Restored" : "Committed")
+      }))
+  }
+
+  it.effect("leaves a goto its own start when a close's is announced first", () =>
+    Effect.gen(function*() {
+      const handlers = Kit.handlers<State.Event>()
+      Navigation.register(handlers)
+      Obligations.register(handlers)
+      let announce = () => {}
+      const { facts, page, state } = yield* withPage({
+        "browsingContext.navigate": Effect.sync(() => {
+          announce()
+          return { navigation: "go", url }
+        })
+      })
+      announce = () => {
+        const { answer, open, start } = prompts({
+          apply: (method: string, params: object) =>
+            handlers.apply(method, { context: page.bidi, ...params }, { state, received: 1 })
+        } as Events)
+        open()
+        start("close")
+        answer(false)
+        start("go")
+        handlers.apply("browsingContext.navigationCommitted", {
+          context: page.bidi,
+          navigation: "go",
+          url,
+          timestamp: 1
+        }, { state, received: 1 })
+      }
+      closing(page)
+      const id = yield* Navigation.navigate(state, page.id, url, {
+        referrer: Option.none(),
+        referrerPolicy: Option.none()
+      })
+      yield* state.buffer.flush
+      const end = facts.find((fact) => fact._tag === "NavigationEnded" && fact.navigation === id)
+      assert(end?._tag === "NavigationEnded")
+      assert.strictEqual(end.outcome._tag, "Committed")
+    }))
+
+  for (const refused of ["close", "back"] as const) {
+    it.effect(`with a close's and a traversal's prompts open, cancels the traversal only if ${refused}'s is`, () =>
+      Effect.gen(function*() {
+        const { back, ended, events, outcome, page, state } = yield* world((events) => {
+          const { open, start } = prompts(events)
+          open()
+          open()
+          start("back")
+          return timedOut
+        })
+        closing(page)
+        const id = yield* back
+        const { answer } = prompts(events)
+        // Firefox answers the older prompt, the close's, first
+        answer(refused !== "close")
+        yield* state.buffer.flush
+        assert.lengthOf(ended(id), 0)
+        answer(refused !== "back")
+        if (refused === "close") events.navigation("navigationCommitted", "back")
+        assert.strictEqual((yield* outcome(id))._tag, refused === "close" ? "Committed" : "Canceled")
+      }))
+  }
+
+  it.effect("fails when Firefox rejects the history entry's URL", () =>
+    Effect.gen(function*() {
+      const { page, state } = yield* world(() => failure("unsupported operation", "privileged URL"))
+      const error = yield* Effect.flip(Navigation.traverse(state, page.id, -1))
+      assert(error._tag === "AdapterError" && error.reason._tag === "Protocol")
+      const { reason } = error.reason.error
+      assert(reason._tag === "Rejected")
+      assert.strictEqual(reason.code, "unsupported operation")
     }))
 })

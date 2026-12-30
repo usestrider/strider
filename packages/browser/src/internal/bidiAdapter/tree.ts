@@ -36,6 +36,7 @@ import {
   type HeldEvent,
   type NavigableEntry,
   type NavigationEntry,
+  type PastDocument,
   type RealmEntry,
   recordEmittedLog,
   sameWorld,
@@ -141,8 +142,8 @@ export const cancelRestoration = (navigable: NavigableEntry) => {
 
 /**
  * Releases the pending restoration's reservation without marking the navigable ambiguous: for a restoration whose
- * own navigation ended in the same document, which has no realm left to produce. Every other ending cancels it, since
- * a failed navigation's error page may still commit.
+ * own navigation ended in the same document, or was refused, which has no realm left to produce. Other endings cancel
+ * it, since a failed navigation's error page may still commit.
  */
 const finishRestoration = (navigable: NavigableEntry) => {
   if (navigable.restoring === undefined) return
@@ -294,7 +295,8 @@ export const endNavigation = (
   Kit.endNavigation(state.buffer, navigation, outcome, evidence, (navigation) => {
     ended = true
     if (navigation.navigable.restoring?.navigation === navigation.id) {
-      if (outcome._tag === "SameDocument") finishRestoration(navigation.navigable)
+      // A refused one traversed nothing
+      if (outcome._tag === "SameDocument" || outcome._tag === "Canceled") finishRestoration(navigation.navigable)
       else cancelRestoration(navigation.navigable)
     }
     // A reload past the cache holds it until its document loads; any other outcome ends the hold
@@ -317,7 +319,10 @@ export const endNavigation = (
     const commandEnd = navigation.navigable.commandEnds.get(navigation.id)
     if (commandEnd !== undefined) Deferred.doneUnsafe(commandEnd, Effect.void)
     navigation.starts.clear()
-    if (outcome._tag === "Download" || outcome._tag === "NoContent" || outcome._tag === "SameDocument") {
+    if (
+      outcome._tag === "Download" || outcome._tag === "NoContent" || outcome._tag === "SameDocument" ||
+      outcome._tag === "Canceled"
+    ) {
       navigation.keptDocument = true
       if (navigation.start !== undefined) navigation.navigable.keptStarts.add(navigation.start)
       // The window's new realm after an earlier download can have come while this one was in flight
@@ -423,8 +428,10 @@ export const removeNavigable = (
   navigable: NavigableEntry,
   reason: L1Target.CloseReason,
   evidence: string
-) =>
-  Kit.removeNavigable(state.buffer, navigable, reason, evidence, (navigable, reason) => {
+) => {
+  // Updates a pending traversal holds are the page's own, applied while it is still there to report them
+  navigable.restoring?.disown?.()
+  return Kit.removeNavigable(state.buffer, navigable, reason, evidence, (navigable, reason) => {
     cancelRestoration(navigable)
     state.cache.reloads.delete(navigable.bidi)
     if (navigable.page === navigable) Carry.dropPage(state, navigable.bidi)
@@ -486,6 +493,7 @@ export const removeNavigable = (
       }
     }
   })
+}
 
 // ── Documents and navigations ─────────────────────────────────────────────────────────────────────────────
 
@@ -554,6 +562,7 @@ export const commit = (
     id: state.ids.document(),
     navigable,
     url,
+    urls: new Set([url]),
     startUrl: (navigation === undefined ? undefined : state.navigations.get(navigation)?.url) ?? url,
     generation: 0,
     navigation,
@@ -583,8 +592,9 @@ export const commit = (
     old.emittedLogs.console.clear()
     old.emittedLogs.javascript.clear()
     state.documents.delete(old.id)
-    navigable.past.set(old.url, old.id)
-    navigable.started.set(old.startUrl, old.id)
+    const left: PastDocument = { id: old.id, urls: old.urls }
+    navigable.past.set(old.url, left)
+    navigable.started.set(old.startUrl, left)
     for (const realm of carried) {
       document.realms.add(realm)
       if (realm.world._tag === "Main") document.hadMainRealm = true
@@ -837,12 +847,17 @@ export const startNavigation = (
   type: Adapter.InitiatedAs,
   sameDocument: boolean,
   /** A command's expectation, already taken; null means no match, undefined takes one here. */
-  taken?: { readonly id: PageNavigation.Id; readonly initiatedAs: Adapter.InitiatedAs } | null
+  taken?: { readonly id: PageNavigation.Id; readonly initiatedAs: Adapter.InitiatedAs } | null,
+  /**
+   * Leaves a pending traversal in place: a close's own start, which takes no command's place and ends nothing a
+   * command waits for, or an update known to be the page's own.
+   */
+  keeps?: boolean
 ): NavigationEntry => {
   const bound = navigable.commandNavigations.get(bidi)
   navigable.commandNavigations.delete(bidi)
   const expected = bound ?? (taken === undefined ? Kit.take(navigable.expected, url) : taken)
-  if (navigable.restoring?.navigation !== expected?.id) cancelRestoration(navigable)
+  if (!keeps && navigable.restoring?.navigation !== expected?.id) cancelRestoration(navigable)
   const initiatedAs = expected?.initiatedAs ?? type
   const navigation: NavigationEntry = {
     id: expected?.id ?? state.ids.navigation(),
