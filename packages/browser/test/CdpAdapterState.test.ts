@@ -22961,6 +22961,20 @@ describe("CDP frames of a page the back/forward cache restores", () => {
     const trees: { current: Tree; held: boolean } = { current: tree(), held: false }
     const emit = (method: string, params: object, sessionId = "P") => browser.receive({ method, params, sessionId })
     let restored = false
+    const info = (targetId: string, type: string, extra: object = {}) => ({
+      targetId,
+      type,
+      title: "",
+      url,
+      attached: true,
+      ...extra
+    })
+    const attachIframe = (frameId: string, parentFrameId: string, sessionId = "P") =>
+      emit("Target.attachedToTarget", {
+        sessionId: frameId,
+        waitingForDebugger: false,
+        targetInfo: info(frameId, "iframe", { parentFrameId, url: `https://${frameId}.test/` })
+      }, sessionId)
     yield* Effect.gen(function*() {
       while (true) {
         const command = yield* browser.next
@@ -22969,7 +22983,10 @@ describe("CDP frames of a page the back/forward cache restores", () => {
           if (command.sessionId === "P") {
             if (trees.held) yield* Queue.offer(reads, command.id)
             else yield* reply({ frameTree: trees.current })
+          } else if (command.sessionId === "inner" && trees.held) {
+            yield* Queue.offer(reads, command.id)
           } else {
+            if (command.sessionId === "outer") yield* attachIframe("inner", "outer", "outer")
             yield* reply({ frameTree: node(command.sessionId!, `https://${command.sessionId}.test/`) })
           }
           continue
@@ -23014,14 +23031,6 @@ describe("CDP frames of a page the back/forward cache restores", () => {
         yield* Effect.promise(() => new Promise<void>((resolve) => setTimeout(resolve, 1)))
       }
     })
-    const info = (targetId: string, type: string, extra: object = {}) => ({
-      targetId,
-      type,
-      title: "",
-      url,
-      attached: true,
-      ...extra
-    })
     yield* browser.receive({
       method: "Target.attachedToTarget",
       params: { sessionId: "P", waitingForDebugger: false, targetInfo: info("T1", "page") }
@@ -23041,12 +23050,6 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       restored = true
       return emit("Page.frameNavigated", { frame: frameInfo("T1", "L1", url), type: "BackForwardCacheRestore" })
     })
-    const attachIframe = (frameId: string, parentFrameId: string) =>
-      emit("Target.attachedToTarget", {
-        sessionId: frameId,
-        waitingForDebugger: false,
-        targetInfo: info(frameId, "iframe", { parentFrameId, url: `https://${frameId}.test/` })
-      })
     const pendingRead = Queue.take(reads)
     const answerTree = Effect.gen(function*() {
       const id = yield* pendingRead
@@ -23056,11 +23059,16 @@ describe("CDP frames of a page the back/forward cache restores", () => {
     /** The frames listed now: each one's parent and latest URL, by the URL's path or host. */
     const frames = () => {
       const listed = new Map<Target.NavigableId, { parent: Target.NavigableId; url: string }>()
+      const documents = new Map<Target.DocumentId, Target.NavigableId>()
       for (const fact of facts) {
         if (fact._tag === "FrameAdded") listed.set(fact.frame, { parent: fact.parent, url: "" })
         else if (fact._tag === "NavigableRemoved") listed.delete(fact.navigable)
         else if (fact._tag === "DocumentCommitted") {
           const frame = listed.get(fact.navigable)
+          if (frame !== undefined) frame.url = fact.url
+          documents.set(fact.document, fact.navigable)
+        } else if (fact._tag === "DocumentUrlChanged") {
+          const frame = listed.get(documents.get(fact.document)!)
           if (frame !== undefined) frame.url = fact.url
         }
       }
@@ -23114,6 +23122,27 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       })
     ))
 
+  it.live("waits for a cross-site frame inside another cross-site one", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        h.trees.held = true
+        h.trees.current = tree()
+        yield* h.leaveAndReturn
+        yield* h.attachIframe("outer", "T1")
+        yield* h.restore
+        yield* h.answerTree
+        assert.deepStrictEqual(h.ended(), [], "the inner frame isn't set up yet")
+        yield* h.browser.receive({
+          id: yield* h.pendingRead,
+          sessionId: "inner",
+          result: { frameTree: node("inner", "https://inner.test/") }
+        })
+        yield* h.settle
+        assert.deepStrictEqual(h.ended(), ["Restored"])
+        assert.deepStrictEqual(h.frames(), ["https://inner.test/", "https://outer.test/"])
+      })
+    ))
+
   it.live("lists cross-site frames, one directly in the page and one inside a same-site frame", () =>
     run((h) =>
       Effect.gen(function*() {
@@ -23163,12 +23192,11 @@ describe("CDP frames of a page the back/forward cache restores", () => {
         yield* h.emit("Page.frameDetached", { frameId: "removed", reason: "remove" })
         yield* h.emit("Page.frameNavigated", { frame: { ...frameInfo("added", "L4"), parentId: "T1" } })
         yield* h.emit("Page.frameNavigated", { frame: { ...frameInfo("moved", "L2"), parentId: "T1" } })
-        // A reply made before the removal reached the adapter names it still
-        h.trees.current = tree(node("added"), node("removed"), node("early"), node("later"), {
+        h.trees.current = tree(node("added"), node("early"), node("later"), {
           frame: frameInfo("moved", "L2")
         })
         yield* h.answerTree
-        // After the reply
+        // After the frames are listed
         yield* h.emit("Page.frameDetached", { frameId: "later", reason: "remove" })
         yield* h.emit("Page.frameAttached", { frameId: "last", parentFrameId: "T1" })
         yield* h.emit("Page.frameNavigated", { frame: { ...frameInfo("early", "L3", `${url}again`), parentId: "T1" } })
@@ -23250,4 +23278,79 @@ describe("CDP frames of a page the back/forward cache restores", () => {
         assert.deepStrictEqual(h.frames(), ["https://direct.test/"])
       })
     ))
+
+  /**
+   * A restore whose tree is replied to at receive sequence 5, installed only once the events behind that reply have
+   * folded.
+   */
+  const restoredBehind = Effect.fnUntraced(function*(
+    frameTree: Tree,
+    ...after: ReadonlyArray<readonly [string, object]>
+  ) {
+    const reading = {
+      ...session,
+      sendSequenced: () => Effect.succeed({ result: { frameTree }, received: 5 })
+    } as unknown as ProtocolClient.Session
+    const { facts, state, target } = yield* withPage(reading)
+    const behind = yield* Deferred.make<void>()
+    Object.assign(state, {
+      control: { ...control, run: (effect: Effect.Effect<void>) => Deferred.await(behind).pipe(Effect.andThen(effect)) }
+    })
+    const handlers = Navigation.register(Evaluation.register(Kit.handlers<State.Event>()))
+    const apply = (method: string, params: object, received: number) => {
+      target.event.received = received
+      handlers.apply(method, params, target.event)
+    }
+    apply("Page.frameNavigated", { frame: frameInfo("T1", "L1", url), type: "BackForwardCacheRestore" }, 4)
+    for (const [index, [method, params]] of after.entries()) apply(method, params, 6 + index)
+    yield* Deferred.succeed(behind, undefined)
+    for (let turn = 0; turn < 20; turn++) {
+      yield* state.buffer.flush
+      yield* Effect.yieldNow
+    }
+    const listed = Array.from(state.frames.values()).filter((frame) => frame.parent !== undefined)
+    return { facts, state, urls: listed.map((frame) => frame.document?.url).sort() }
+  })
+
+  it.effect("keeps a URL a frame's history changed behind the tree's reply", () =>
+    Effect.gen(function*() {
+      const { urls } = yield* restoredBehind(
+        tree(node("same")),
+        ["Page.navigatedWithinDocument", { frameId: "same", url: `${url}pushed`, navigationType: "historyApi" }]
+      )
+      assert.deepStrictEqual(urls, [`${url}pushed`])
+    }).pipe(Effect.scoped))
+
+  it.effect("drops the tree's children of a frame that navigated behind its reply", () =>
+    Effect.gen(function*() {
+      const { urls } = yield* restoredBehind(
+        tree(node("same", undefined, node("child"))),
+        ["Page.frameNavigated", { frame: { ...frameInfo("same", "L2", `${url}next`), parentId: "T1" } }]
+      )
+      assert.deepStrictEqual(urls, [`${url}next`])
+    }).pipe(Effect.scoped))
+
+  it.effect("gives a frame that navigated behind the tree's reply no children of its old document", () =>
+    Effect.gen(function*() {
+      // The frame is listed by its own navigation, at another document than the tree's, before the tree is in
+      const { urls } = yield* restoredBehind(
+        tree(node("outer", undefined, node("same", undefined, node("child")))),
+        ["Page.frameAttached", { frameId: "late", parentFrameId: "same" }],
+        ["Page.frameDetached", { frameId: "late", reason: "remove" }],
+        ["Page.frameNavigated", { frame: { ...frameInfo("outer", "L2", `${url}next`), parentId: "T1" } }]
+      )
+      assert.deepStrictEqual(urls, [`${url}next`])
+    }).pipe(Effect.scoped))
+
+  it.effect("applies what was said behind the tree's reply of a frame it names", () =>
+    Effect.gen(function*() {
+      const { facts, urls } = yield* restoredBehind(
+        tree(node("same", undefined, node("child"))),
+        ["Page.frameAttached", { frameId: "added", parentFrameId: "same" }],
+        ["Page.documentOpened", { frame: frameInfo("same", "loader-same") }],
+        ["Page.frameDetached", { frameId: "child", reason: "remove" }]
+      )
+      assert.deepStrictEqual(urls, ["about:blank", `${url}same`])
+      assert.isTrue(facts.some((fact) => fact._tag === "DocumentOpened"))
+    }).pipe(Effect.scoped))
 })
