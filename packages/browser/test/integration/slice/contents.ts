@@ -96,6 +96,22 @@ const frameRectRefused = Effect.fnUntraced(function*(read: Effect.Effect<unknown
   return true
 })
 
+/**
+ * Leaves `page` by a navigation the page starts itself, and waits for `url` to load. Firefox can load again, rather
+ * than restore, a page left by `goto`, even a loaded, idle one: the page's process reports the new load's request
+ * before it says that the request is the new load, and if the response arrives in between, Firefox takes the request
+ * for the old page's own and doesn't keep the page.
+ */
+const leaveFromPage = Effect.fnUntraced(function*(page: Page.Page, url: string) {
+  const loaded = yield* PageNavigation.next(page, { url, waitUntil: "load" })
+  yield* page.evaluateInMainWorld((to) => {
+    setTimeout(() => {
+      location.href = to
+    })
+  }, url)
+  yield* loaded
+})
+
 /** A frame's document: a counter button, a text input and what was typed. */
 const counter = (label: string) =>
   `<body style="margin:0"><h1>${label}</h1><button style="margin:20px" onclick="document.getElementById('count').textContent = String(Number(document.getElementById('count').textContent) + 1)">Add</button><span id="count">0</span><input aria-label="Name"></body>`
@@ -7914,9 +7930,10 @@ document.getElementById("form").addEventListener("submit", (event) => {
                   assert.strictEqual(status._tag === "Open" ? status.document.readiness : status._tag, "complete")
                 }
               )
-              // A page must have loaded before it's left, or the browser doesn't keep it to restore
+              // A page must have loaded before it's left, or the browser doesn't keep it to restore. On Firefox that
+              // isn't enough after a `goto`, so the pages left here for later restores leave by themselves
               yield* page.goto(fixtureUrl(origin, "first"), { waitUntil: "load" })
-              yield* page.goto(framed, { waitUntil: "load" })
+              yield* leaveFromPage(page, framed)
               yield* page.frames.waitFor((tree) =>
                 tree.children.length === 2 && tree.children.some((child) => child.children[0]?.url === inner) &&
                 tree.children.some((child) => child.children[0]?.url === deep)
@@ -7927,7 +7944,7 @@ document.getElementById("form").addEventListener("submit", (event) => {
               assert.strictEqual(yield* page.url, `${framed}&shown=1`)
               yield* readsInner
               yield* readsLate
-              yield* page.goto(fixtureUrl(origin, "last"), { waitUntil: "load" })
+              yield* leaveFromPage(page, fixtureUrl(origin, "last"))
               yield* restores(page.back())
               assert.strictEqual(yield* page.url, `${framed}&shown=2`)
               assert.deepStrictEqual(alerts, ["restored"])
@@ -8457,7 +8474,7 @@ document.getElementById("form").addEventListener("submit", (event) => {
               "<script>addEventListener(\"pageshow\", e => { if (e.persisted) history.replaceState(null, \"\", \"/after\") })</script>"
             )
             yield* page.goto(`${origin}/redirect-to?to=${encodeURIComponent(first)}`, { waitUntil: "load" })
-            yield* page.goto(fixtureUrl(origin, "second"), { waitUntil: "load" })
+            yield* leaveFromPage(page, fixtureUrl(origin, "second"))
             const navigation = Option.getOrThrow(yield* page.back())
             assert.strictEqual(yield* page.url, `${origin}/after`)
             assert.strictEqual(navigation._tag, "Restored")
