@@ -461,14 +461,16 @@ const keep = (state: State, target: TargetEntry) => {
 
 /**
  * Whether a page has a route, a binding, an init script, or an override in force, which its cached iframes need on a
- * session of their own to have them as they're restored. A viewport is the page's alone.
+ * session of their own to have them as they're restored. A viewport is the page's alone, and focus emulation, which
+ * every context declares, is only ever written at the restore.
  */
 const hasKeepsakes = (state: State, page: PageEntry): boolean => {
   const where = placement(page)
   return state.registry.all().some(({ declaration, scope }) =>
     Declarations.covers(scope, where) && (
       declaration._tag === "Intercept" || declaration._tag === "InitScript" ||
-      (declaration._tag === "Override" && declaration.override._tag !== "Viewport")
+      (declaration._tag === "Override" && declaration.override._tag !== "Viewport" &&
+        declaration.override._tag !== "FocusEmulation")
     )
   )
 }

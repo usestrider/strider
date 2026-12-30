@@ -24010,6 +24010,11 @@ describe("CDP frames of a page the back/forward cache restores", () => {
   it.live("leaves a cached iframe alone where the page has nothing to keep for it", () =>
     run((h) =>
       Effect.gen(function*() {
+        // Every context declares focus emulation, which a cached document takes only once restored
+        yield* h.adapter.declare({ _tag: "Browser" } as any, {
+          _tag: "Override",
+          override: { _tag: "FocusEmulation", enabled: true }
+        })
         yield* h.attachIframe("child", "T1")
         yield* h.settle
         yield* leave(h)
