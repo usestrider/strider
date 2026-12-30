@@ -176,11 +176,9 @@ export interface NavigableEntry extends Kit.NavigableNode<NavigableEntry> {
   /** Which of those, by their count, ended leaving its document in place. */
   readonly keptStarts: Set<number>
   /** The documents it had, by last URL: what a restore from the back/forward cache restores. */
-  readonly past: Map<string, L1Target.DocumentId>
+  readonly past: Map<string, PastDocument>
   /** The same documents by the URL their navigation started at, before redirects and the page's own updates. */
-  readonly started: Map<string, L1Target.DocumentId>
-  /** The URLs each of those had, for the document that restores it. */
-  readonly pastUrls: Map<L1Target.DocumentId, ReadonlySet<string>>
+  readonly started: Map<string, PastDocument>
   /**
    * For a new top-level tab whose scripts-off switch is being confirmed: done once the confirmation has decided, and
    * a defect naming the switch when it found scripts on. `createPage` waits on it.
@@ -229,6 +227,13 @@ export interface EmittedLogEntry {
   readonly origin: string
   readonly world: Adapter.World
   count: number
+}
+
+/** A document a navigable had: what one restoring it takes over. */
+export interface PastDocument {
+  readonly id: L1Target.DocumentId
+  /** Every URL it had. */
+  readonly urls: ReadonlySet<string>
 }
 
 export interface DocumentEntry {

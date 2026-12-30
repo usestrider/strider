@@ -1015,12 +1015,12 @@ export const traverse = Effect.fnUntraced(function*(state: State, id: L1Target.N
       realm.origin,
       from === undefined
         ? { _tag: "Navigation", navigation: entry.id }
-        : { _tag: "Restored", navigation: entry.id, from },
+        : { _tag: "Restored", navigation: entry.id, from: from.id },
       entry.bidi,
       evidence
     )
     // The restored document has had every URL the one it restores had: a traversal within it may return to one
-    if (from !== undefined) { for (const past of navigable.pastUrls.get(from) ?? []) document.urls.add(past) }
+    for (const past of from?.urls ?? []) document.urls.add(past)
     addFrames(held, restoration.destroyed)
     endNavigation(
       state,

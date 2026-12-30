@@ -36,6 +36,7 @@ import {
   type HeldEvent,
   type NavigableEntry,
   type NavigationEntry,
+  type PastDocument,
   type RealmEntry,
   recordEmittedLog,
   sameWorld,
@@ -591,9 +592,9 @@ export const commit = (
     old.emittedLogs.console.clear()
     old.emittedLogs.javascript.clear()
     state.documents.delete(old.id)
-    navigable.past.set(old.url, old.id)
-    navigable.started.set(old.startUrl, old.id)
-    navigable.pastUrls.set(old.id, old.urls)
+    const left: PastDocument = { id: old.id, urls: old.urls }
+    navigable.past.set(old.url, left)
+    navigable.started.set(old.startUrl, left)
     for (const realm of carried) {
       document.realms.add(realm)
       if (realm.world._tag === "Main") document.hadMainRealm = true
@@ -997,7 +998,6 @@ export const addNavigable = (state: State, info: {
     failedNavigation: undefined,
     past: new Map(),
     started: new Map(),
-    pastUrls: new Map(),
     navigations: new Map(),
     heldCommands: new Map(),
     earlyDocumentRequests: new Map(),

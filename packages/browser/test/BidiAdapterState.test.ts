@@ -231,7 +231,7 @@ const restoring = Effect.fnUntraced(function*(options?: {
   } as unknown as ProtocolClient.Session
   const world = yield* withPage({}, {}, root)
   const { facts, page, realm, state } = world
-  page.past.set("http://past.example/", page.document!.id)
+  page.past.set("http://past.example/", { id: page.document!.id, urls: new Set(["http://past.example/"]) })
   const handlers = Kit.handlers<State.Event>()
   Contexts.register(handlers)
   Navigation.register(handlers)
@@ -410,7 +410,7 @@ describe("BidiAdapter state", () => {
       const restore = yield* restoring({ update: "historyUpdated" })
       const url = "http://past.example/#after"
       // A different document previously occupied the URL that replaceState has just chosen.
-      restore.page.past.set(url, restore.state.ids.document())
+      restore.page.past.set(url, { id: restore.state.ids.document(), urls: new Set([url]) })
       yield* restore.asked
       yield* restore.answer([], url)
       yield* restore.restored
@@ -6281,7 +6281,7 @@ describe("BidiAdapter state", () => {
           "script.evaluate": { type: "success", realm: "R2", result: { type: "string", value: url } }
         })
         const from = page.document!.id
-        page.past.set(url, from)
+        page.past.set(url, { id: from, urls: new Set([url]) })
         const handlers = Evaluation.register(Navigation.register(Kit.handlers<State.Event>()))
         const fiber = yield* Effect.forkChild(Navigation.traverse(state, page.id, -1))
         yield* Deferred.await(entered)
@@ -18180,7 +18180,7 @@ describe("Firefox history traversal whose reply times out", () => {
       "script.evaluate": { type: "success", realm: "R2", result: { type: "string", value: url } }
     })
     const { facts, page, realm, state } = built
-    page.past.set(url, page.document!.id)
+    page.past.set(url, { id: page.document!.id, urls: new Set([url]) })
     const apply = (method: string, params: object) =>
       handlers.apply(method, { context: page.bidi, ...params }, { state, received: 1 })
     const navigation = (method: string, id: string) =>
@@ -18356,6 +18356,22 @@ describe("Firefox history traversal whose reply times out", () => {
         assert.isUndefined(page.restoring)
       }))
   }
+
+  it.effect("keeps one entry for the documents left at a URL, however often it is reloaded", () =>
+    Effect.gen(function*() {
+      const { events, page, state } = yield* world(() => timedOut)
+      const reload = Effect.fnUntraced(function*(navigation: string) {
+        events.navigation("navigationStarted", navigation)
+        events.navigation("navigationCommitted", navigation)
+        yield* state.buffer.flush
+      })
+      yield* reload("first")
+      yield* reload("second")
+      const entries = () => [page.past.size, page.started.size]
+      const before = entries()
+      for (let index = 0; index < 20; index++) yield* reload(`again${index}`)
+      assert.deepStrictEqual(entries(), before)
+    }))
 
   it.effect("keeps a restored document's earlier URLs for a traversal within it", () =>
     Effect.gen(function*() {
