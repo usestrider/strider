@@ -158,8 +158,9 @@ export const reportedBefore = (target: TargetEntry, kind: keyof Reported, at: nu
 
 /**
  * A cross-site iframe of a page that may be in the back/forward cache. Chromium detaches the iframe's session as the
- * page is left and auto-attaches a new one on restore, after the iframe's `pageshow` may have run, so Strider attaches
- * one of its own at once, which stays through the cache.
+ * page is left and auto-attaches a new one on restore, after the iframe's `pageshow` may have run. Where the page has
+ * something to keep on it, Strider attaches one of its own at once, which stays through the cache, and elsewhere only
+ * remembers the iframe.
  */
 export interface KeptFrame {
   readonly page: PageEntry
@@ -1273,7 +1274,10 @@ export interface State extends Kit.Ending {
    * (`TargetEntry.bodyMirror`), and those an interception write waits through while a navigation is held.
    */
   readonly sideSessions: Set<ProtocolClient.Session>
-  /** The cross-site iframes attached to again as their page was left, by target id. */
+  /**
+   * The cross-site iframes of pages left, by target id: attached to again where their page has something to keep on
+   * them.
+   */
   readonly keptFrames: Map<string, KeptFrame>
   /** The idle second session of each restored iframe (`KeptFrame.idle`). */
   readonly idleSessions: Map<ProtocolClient.Session, KeptFrame>
