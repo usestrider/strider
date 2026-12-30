@@ -690,7 +690,10 @@ const endWorkers = (state: State, parent: TargetEntry) => {
   }
 }
 
-/** A restored iframe's page was left again, which the kept session, still attached, isn't told. */
+/**
+ * A restored iframe's idle session detached: its page was left again, or the iframe moved to its parent's renderer. The
+ * kept session, still attached, isn't told of a page being left; for a move, its own detach follows.
+ */
 const cacheAgain = (state: State, kept: KeptFrame) => {
   const target = kept.target
   if (target === undefined || target.ended || target.cached === true) return

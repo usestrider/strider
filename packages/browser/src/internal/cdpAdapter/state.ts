@@ -163,7 +163,10 @@ export interface KeptFrame {
   target?: TargetEntry | undefined
   /** The session Strider asked for, once the browser has named it. */
   explicit?: string | undefined
-  /** The other session, left idle: its detach says the page was left again. */
+  /**
+   * The other session, left idle: its detach says that the page was left again, or that the iframe moved to its parent's
+   * renderer.
+   */
   idle?: ProtocolClient.Session | undefined
   /** Whether Strider has asked for a session on it: only where its page has something to keep on it. */
   asked?: boolean | undefined
@@ -493,7 +496,10 @@ export interface FrameEntry extends Kit.NavigableNode<FrameEntry> {
   readonly page: PageEntry
   /** The session that owns the frame now: its page's, or its own when out of process. */
   owner: TargetEntry
-  /** Set as the frame's own session ends and it goes back to its parent's, until that session reports a commit. */
+  /**
+   * Set as the frame goes back to its parent's session, when its own session ends or a restored iframe's idle one does.
+   * It lasts until the parent's session reports a commit, or `adopt` lists the frame again.
+   */
   handedBack?: boolean | undefined
   document: DocumentEntry | undefined
   /** URL expectations for either reload mode, traversal or a Page.navigate whose session detached, oldest first. */
