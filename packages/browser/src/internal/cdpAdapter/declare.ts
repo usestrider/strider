@@ -314,13 +314,15 @@ export const sharesMainRenderer = (target: TargetEntry): Effect.Effect<boolean, 
  * frame's document, can crash the renderer (fixed in Chromium by commit fa7ae2505fff).
  */
 const emulateFocus = (target: TargetEntry, enabled: boolean, on: Send) =>
-  Effect.flatMap(sharesMainRenderer(target), (shared) => {
-    if (shared) return Effect.void
-    const switchedOn = target.switchedOn ??= new Set()
-    if (enabled) switchedOn.add("FocusEmulation")
-    else switchedOn.delete("FocusEmulation")
-    return Emulation.setFocusEmulationEnabled({ enabled }).pipe(on)
-  })
+  target.cached === true ?
+    Effect.void :
+    Effect.flatMap(sharesMainRenderer(target), (shared) => {
+      if (shared) return Effect.void
+      const switchedOn = target.switchedOn ??= new Set()
+      if (enabled) switchedOn.add("FocusEmulation")
+      else switchedOn.delete("FocusEmulation")
+      return Emulation.setFocusEmulationEnabled({ enabled }).pipe(on)
+    })
 
 type Kind = Adapter.Override["_tag"]
 
@@ -1306,7 +1308,7 @@ const writeIntercepts = Effect.fnUntraced(function*(
     if (
       !(yield* send(
         (superseded, disabled, disabling) =>
-          live && !worker && !alreadyEnabled && !rendererGone(target)
+          live && !worker && !alreadyEnabled && !rendererGone(target) && target.cached !== true
             ? interceptorInstalled(state, target, enable, superseded, disabled, Deferred.await(disabling))
             : enable.pipe(on, Effect.as(true)),
         "enabled"

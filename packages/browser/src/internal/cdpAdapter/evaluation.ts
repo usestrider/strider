@@ -213,9 +213,14 @@ const requiresDecoder = (value: Adapter.RemoteValue, nested = false): boolean =>
 // ── Events ────────────────────────────────────────────────────────────────────────────────────────────────
 
 /** Folds a native context, as its `Runtime.executionContextCreated` event arrives in sequence. */
-export const contextCreated = (params: Runtime.ExecutionContextCreatedParams, { state, target }: Event): void => {
+export const contextCreated = (params: Runtime.ExecutionContextCreatedParams, event: Event): void => {
+  const { state, target } = event
   if (target === undefined) return
   const context = params.context
+  if (target.contexts !== undefined) {
+    target.contexts.set(context.uniqueId ?? String(context.id), deferred(params, event, contextCreated))
+    if (target.cached === true) return
+  }
   const auxData = (context.auxData ?? {}) as { frameId?: string; isDefault?: boolean; type?: string }
   const base = {
     uniqueId: context.uniqueId ?? contextKey(target, context.id as number),
@@ -333,6 +338,7 @@ const categoryOf = (entry: Log.LogEntry): ConsoleMessage.Category =>
 function contextDestroyed(params: Runtime.ExecutionContextDestroyedParams, event: Event): void {
   const { state, target } = event
   if (target === undefined || params.executionContextUniqueId === undefined) return
+  target.contexts?.delete(params.executionContextUniqueId)
   // A context whose creation is still kept may have logged, which takes its realm to report: its end is kept too, and
   // ends the realm in its turn
   const kept = target.orphans?.find((orphan) => orphan.uniqueId === params.executionContextUniqueId)
@@ -351,6 +357,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     .on(Runtime.executionContextDestroyed, contextDestroyed)
     // A worker's realm goes too: a service worker started again on its session clears it before its new one
     .on(Runtime.executionContextsCleared, (_params, { state, target }) => {
+      target?.contexts?.clear()
       if (target !== undefined) target.orphans = undefined
       // With a traversal in flight, what follows on the page's session is the incoming document's
       const page = target?.kind === "page" ? target.page : undefined
