@@ -125,26 +125,36 @@ const keyOf = (token: string) => `globalThis[Symbol.for(${JSON.stringify("stride
 /** A name exposed, with its script once declared. */
 interface Exposed {
   readonly token: string
+  readonly number: number
   script?: string | undefined
 }
 
-/** What is exposed in a context, by the context or by one of its pages, and what has been removed. */
+/** What is exposed in a context now, by the context or by one of its pages. */
 interface Registry {
+  /** Starts each of its tokens, apart from those of any other connection to the browser. */
+  readonly id: string
+  /** The number of the newest token. */
+  issued: number
   readonly context: Map<string, Exposed>
   readonly pages: Map<Target.NavigableId, Map<string, Exposed>>
-  readonly removed: Array<{ readonly token: string; readonly page: Target.NavigableId | undefined }>
 }
 
 const exposed = new WeakMap<Model.ContextEntry, Registry>()
 
 /**
- * Removes a binding from a document. One that doesn't have it yet keeps a mark instead, so that an install still on
- * its way does nothing.
+ * Removes from a document each binding of the registry's that it holds and that is neither `kept` nor newer than
+ * `issued`: an install of a newer one may reach the document first.
  */
-const removal = (token: string) =>
-  `{ const key = Symbol.for(${JSON.stringify("strider.binding." + token)}); ` +
-  `if (globalThis[key]) globalThis[key].remove?.(); ` +
-  `else Object.defineProperty(globalThis, key, { configurable: true, value: {} }) }`
+const sweep = (prefix: string, issued: number, kept: ReadonlyArray<number>) =>
+  `for (const key of Object.getOwnPropertySymbols(globalThis)) {
+const name = Symbol.keyFor(key)
+if (!name?.startsWith(${JSON.stringify(prefix)})) continue
+const number = Number(name.slice(${prefix.length}))
+if (number <= ${issued} && !${JSON.stringify(kept)}.includes(number)) {
+globalThis[key].remove()
+delete globalThis[key]
+}
+}`
 
 /** Runs a function in a document's main world, unless the document has gone. */
 const evaluateIn = (
@@ -188,11 +198,10 @@ const catchUp = (runtime: Runtime.Runtime, registry: Registry) => (page: Model.P
       Effect.forEach(documentsIn(state), (document) =>
         evaluateIn(runtime, page, document, () => {
           // Read as the script is sent, so that a change made since the restore began is in it
-          const removed = registry.removed.filter((each) => each.page === undefined || each.page === page.id)
           const live = [...registry.context.values(), ...registry.pages.get(page.id)?.values() ?? []]
           return `() => {\n${
             [
-              ...removed.map((each) => removal(each.token)),
+              sweep(`strider.binding.${registry.id}.`, registry.issued, live.map((each) => each.number)),
               ...live.flatMap((each) =>
                 each.script === undefined ? [] : [each.script, `${keyOf(each.token)}?.resume?.();`]
               )
@@ -228,7 +237,7 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
     }
     let names = exposed.get(context)
     if (names === undefined) {
-      names = { context: new Map(), pages: new Map(), removed: [] }
+      names = { id: crypto.randomUUID(), issued: 0, context: new Map(), pages: new Map() }
       exposed.set(context, names)
       Restoration.addStep(context, catchUp(runtime, names))
     }
@@ -253,8 +262,9 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
       if (set === undefined) names.pages.set(page.id, set = new Map())
       return set
     })()
-    const token = crypto.randomUUID()
-    const entry: Exposed = { token }
+    const number = ++names.issued
+    const token = `${names.id}.${number}`
+    const entry: Exposed = { token, number }
     owned.set(name, entry)
     const services = yield* Effect.context<R>()
     const environment = yield* Effect.context<never>()
@@ -262,7 +272,7 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
     const clock = yield* BrowserClock.CurrentClock
     const scope = yield* Scope.fork(yield* Effect.scope)
     const bridgeScope = yield* Scope.fork(scope)
-    const bridgeName = `__strider_binding_${token.replaceAll("-", "")}`
+    const bridgeName = `__strider_binding_${token.replaceAll(/[-.]/g, "")}`
     const transport = adapter.info.protocol === "webkit" ? "console" : "binding"
     const script = source(name, bridgeName, token, transport)
     const mapped = (error: Adapter.AdapterError | Deadline.Timeout) => {
@@ -446,8 +456,7 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
       if (!live) return
       live = false
       owned.delete(name)
-      names.removed.push({ token, page: page?.id })
-      yield* inDocuments(`() => ${removal(token)}`).pipe(
+      yield* inDocuments(`() => { ${keyOf(token)}?.remove() }`).pipe(
         Effect.catchCause((cause) => Handlers.report(`Binding "${name}" removal failed`, cause))
       )
     }).pipe(

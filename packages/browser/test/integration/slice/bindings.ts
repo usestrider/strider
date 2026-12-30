@@ -456,8 +456,8 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
                 return `${typeof (window as any).wait}, call ${call}, ${held.length} held`
               })
             )
-            // What each document holds is of the one binding it had
-            const removed = `undefined, call rejected Binding "wait" was removed, 1 held`
+            // No document holds anything of a binding removed
+            const removed = `undefined, call rejected Binding "wait" was removed, 0 held`
             // The page, its same-site iframe and its cross-site iframe
             assert.deepStrictEqual(got, [removed, removed, removed])
           }).pipe(Effect.scoped))

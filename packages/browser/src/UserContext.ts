@@ -541,8 +541,9 @@ export interface UserContext extends ObservedUserContext {
    *
    * A page restored from the back/forward cache catches up: a binding added while it was cached appears in it, and one
    * removed meanwhile is deleted. `page.back()` and `page.forward()` return once that is done; after a restore the page
-   * starts itself, such as by `history.back()`, it happens soon after. The restored page's own `pageshow` runs first, so
-   * a binding added meanwhile isn't there yet.
+   * starts itself, such as by `history.back()`, it happens soon after, except on Firefox, where such a restore goes
+   * unnoticed and the page doesn't catch up. The restored page's own `pageshow` runs first, so a binding added meanwhile
+   * isn't there yet.
    *
    * **Example** (Reading a value the test holds)
    *

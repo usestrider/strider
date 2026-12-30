@@ -499,16 +499,6 @@ const fold = (state: State.State): ProtocolClient.Fold => ({
 // ── Connecting ────────────────────────────────────────────────────────────────────────────────────────────
 
 /**
- * Connects the BiDi adapter over a transport. The connection lives as long as the scope.
- *
- * For a launched browser, a lost connection during the handshake waits up to the launch deadline for a confirmed
- * exit. A confirmed exit fails with `ProcessExited` and includes the exit code and stderr. If no exit is confirmed
- * by the deadline, the failure is `ConnectionFailed`. A launched browser's command unanswered at its operation's
- * deadline fails with the operation's `Timeout`, naming it (`Launch.byCommandDeadline`). Attached connections and
- * other handshake errors fail with `ConnectionFailed` immediately. When `options.exited` is omitted, the launched
- * process supplies it for graceful close.
- */
-/**
  * Gives a restored page's documents each host bridge's channel again: Firefox 158 keeps a restored document's globals,
  * but a channel it held from before sends nothing. It announces no realm for a restored iframe, so each document's is
  * asked for.
@@ -534,6 +524,16 @@ const restored = (state: State.State, document: L1Target.DocumentId) =>
     )
   })
 
+/**
+ * Connects the BiDi adapter over a transport. The connection lives as long as the scope.
+ *
+ * For a launched browser, a lost connection during the handshake waits up to the launch deadline for a confirmed
+ * exit. A confirmed exit fails with `ProcessExited` and includes the exit code and stderr. If no exit is confirmed
+ * by the deadline, the failure is `ConnectionFailed`. A launched browser's command unanswered at its operation's
+ * deadline fails with the operation's `Timeout`, naming it (`Launch.byCommandDeadline`). Attached connections and
+ * other handshake errors fail with `ConnectionFailed` immediately. When `options.exited` is omitted, the launched
+ * process supplies it for graceful close.
+ */
 export const connect = Effect.fnUntraced(
   function*(transport: Transport.Transport, options: ConnectOptions) {
     const buffer = yield* Kit.makeFactBuffer(options.sink)
