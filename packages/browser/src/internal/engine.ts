@@ -1485,7 +1485,6 @@ export function engine(
     documentElement: getter(Document.prototype, "documentElement"),
     scrollingElement: getter(Document.prototype, "scrollingElement"),
     body: getter(Document.prototype, "body"),
-    head: getter(Document.prototype, "head"),
     doctype: getter(Document.prototype, "doctype"),
     title: getter(Document.prototype, "title"),
     designMode: getter(Document.prototype, "designMode"),
@@ -4713,7 +4712,10 @@ export function engine(
   // The table box that renders its contents is a caption's on Chromium alone
   const chromium = renderedTableBox === "table-caption"
 
-  /** The inherited properties a `::first-letter` can take, which one with no rule has from its block. */
+  /**
+   * The inherited properties of a `::first-letter` that are compared, which one with no rule has from its block.
+   * One a browser doesn't have reads as `""` for both.
+   */
   const FIRST_LETTER_INHERITED = [
     "color",
     "font-family",
@@ -4722,8 +4724,15 @@ export function engine(
     "font-stretch",
     "font-style",
     "font-weight",
+    "font-language-override",
+    "font-palette",
+    "font-synthesis-small-caps",
+    "font-synthesis-style",
+    "font-synthesis-weight",
+    "font-variant-alternates",
     "font-variant-caps",
     "font-variant-east-asian",
+    "font-variant-emoji",
     "font-variant-ligatures",
     "font-variant-numeric",
     "font-variant-position",
@@ -4744,47 +4753,22 @@ export function engine(
   /**
    * Whether some rule styles a block's `::first-letter`, of the style `letter`, where the block's own is `style`.
    * Chromium computes a `transform-origin` of `50% 50%` only for a letter with no rule, except in a block whose
-   * layout `content-visibility: auto` skips. Firefox and WebKit have no such sign, so a rule changes a property
-   * where the letter differs from the block in an inherited one, or in another from the block and from three
-   * references: the root element's letter, `head`'s letter, and `head` itself, which stand in for the values with
-   * no rule. A page's rule may style either letter, and WebKit gives `head`'s no bare `::first-letter` rule, while
-   * `head` has the initial values unless the page styles it. Colors other than the text's and the background's
-   * follow the text's, and `display` follows `float`, so they aren't compared.
-   *
-   * There a rule that gives the letter nothing new, as `bold` on a bold heading does, isn't seen, nor is a change
-   * to a property compared with the references that one of them has too. With no `head`, only the inherited ones
-   * are compared. A rule is still seen where there is none on Firefox, where a page styles the letters of both
-   * the root element and `head` and also gives every element a value for the same property, as
-   * `* { margin: 1px }` does.
+   * layout `content-visibility: auto` skips. Firefox and WebKit have no such sign, so there a rule is seen where
+   * the letter differs from the block in one of the listed inherited properties. One that changes none of them,
+   * such as one that sets only a margin, background, float, border, underline, or `initial-letter`, isn't seen,
+   * nor is one that gives the letter nothing new, as `bold` on a bold heading does.
    */
-  const styledFirstLetter = (style: CSSStyleDeclaration, letter: CSSStyleDeclaration): boolean => {
-    if (chromium) return letter.transformOrigin !== "50% 50%"
-    if (
-      FIRST_LETTER_INHERITED.some((property) => letter.getPropertyValue(property) !== style.getPropertyValue(property))
-    ) return true
-    const head = dom.head(document)
-    if (head === null) return false
-    const references = [
-      getComputedStyle(dom.documentElement(document)!, "::first-letter"),
-      getComputedStyle(head, "::first-letter"),
-      getComputedStyle(head)
-    ]
-    for (let index = 0; index < letter.length; index++) {
-      const property = letter[index]!
-      if (property === "display" || (property.endsWith("-color") && property !== "background-color")) continue
-      const value = letter.getPropertyValue(property)
-      if (
-        value !== style.getPropertyValue(property) &&
-        references.every((reference) => value !== reference.getPropertyValue(property))
-      ) return true
-    }
-    return false
-  }
+  const styledFirstLetter = (style: CSSStyleDeclaration, letter: CSSStyleDeclaration): boolean =>
+    chromium
+      ? letter.transformOrigin !== "50% 50%"
+      : FIRST_LETTER_INHERITED.some((property) =>
+        letter.getPropertyValue(property) !== style.getPropertyValue(property)
+      )
 
   /**
    * Whether a block around has a `::first-letter` rule that could give a block of `style` the letter style
    * `letter`: one of the same `text-transform`, other than the block around's own. Where the letter keeps the
-   * transform of the block it is computed for, that rule may change anything else.
+   * transform of the block it is computed for, any rule of that transform that `styledFirstLetter` sees counts.
    */
   const outerFirstLetterHas = (block: Element, style: CSSStyleDeclaration, letter: CSSStyleDeclaration): boolean => {
     const transforms = letter.textTransform !== style.textTransform
@@ -4812,7 +4796,8 @@ export function engine(
    * block the outer one where text comes before it among its siblings, or an element whose computed `display` can
    * have a first letter, floated and positioned ones included. This misses a block with its own rule of the same
    * `text-transform` as an outer rule, with no such sibling to tell them apart, whose letter is then read only if
-   * the outer one reaches it.
+   * the outer one reaches it. An outer rule that keeps its block's transform and sets only values that block has
+   * isn't seen there, so where an inner block's values differ, its copy of that rule is taken for the block's own.
    */
   const canBeOuterFirstLetter = (
     block: Element,
@@ -4840,7 +4825,7 @@ export function engine(
    * the rest; or `undefined` for no rule. A block whose letter has the block's `text-transform` is looked at for
    * other properties of a rule only where that can change the name: where an outer block's transform would pass it,
    * or, with `apart`, where mapping the letter apart from the rest gives different text. `styledFirstLetter` says
-   * which rules are seen.
+   * which rules are seen: on Firefox and WebKit, only those that change a listed inherited property.
    */
   const firstLetterStyle = (
     node: Node,

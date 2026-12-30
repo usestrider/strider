@@ -6387,7 +6387,8 @@ x<div><h2 data-t>hello</h2></div>
               "Hello",
               "hello",
               "hello",
-              "hello",
+              // A rule that changes no inherited property, which Firefox and WebKit can't see
+              adapter.info.protocol === "cdp" ? "hello" : "Hello",
               // A rule that gives the letter nothing new, which Firefox and WebKit can't see
               adapter.info.protocol === "cdp" ? "hello" : "Hello"
             ])
