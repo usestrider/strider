@@ -2244,7 +2244,7 @@ A snapshot places each visible iframe's content under the iframe, cross-site fra
 
 ## Route declaration boundary
 
-A route is in force for requests that start after its declaration returns. On Chromium, requests already underway without response interception may miss a later response route; existing response pauses select the current routes by precedence. On Chromium, a route added while a dialog is open, on a page with no route yet, can miss the request the page's script starts as that dialog returns (Chromium's request interception, below). This follows the browser's selection of interception stages at request start while keeping later handler selection current. Requiring retroactive response interception was rejected because it would require pausing responses from the start even without response routes.
+A route is in force for requests that start after its declaration returns. On Chromium, requests already underway without response interception may miss a later response route; existing response pauses select the current routes by precedence. On Chromium, a route added while a dialog is open, on a page with no route yet, can miss the request the page's script starts as that dialog returns (Chromium's request interception, below). This follows the browser's selection of interception stages at request start while keeping later handler selection current. Requiring retroactive response interception was rejected because it would require pausing responses from the start even without response routes. On Chromium, a new document in an iframe that joins its page's renderer takes the interception of the session the iframe had, which ends with the move, so the browser's session intercepts while such an iframe moves. Leaving it on whenever a routed page has a cross-site iframe was rejected, since every matching request a route continues, on any page, would then pause twice.
 
 
 ## Removing a route lets its running handlers decide
@@ -2452,7 +2452,9 @@ turns into a GET drops its body's headers, unless the route set one itself. A la
 with the change, and the route's own change, measured from what it saw, goes on top. A redirect can go anywhere, so
 while a page has a request carrying a change, the page pauses every request at the request stage (on Firefox, one
 intercept per page, shared by its records), following [Pay for what you use](#pay-for-what-you-use): a page pays
-only while it has such a request. A record ends at the first of its request's terminal evidence, the page's end, or
+only while it has such a request. The exception is one of the first requests of a
+Chromium iframe's document as the iframe moves to its page's renderer: only the browser's session pauses its
+redirects, so every page pays until that request is answered or ends. A record ends at the first of its request's terminal evidence, the page's end, or
 the bounded request history retiring the request, and one whose pause can't be installed is rolled back. On
 Firefox, a redirect another hop may follow (a 301, 302, 303, 307 or 308 with a `Location`) that a fetch completes
 without following looks like one it follows, which

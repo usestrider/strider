@@ -14,7 +14,7 @@ A declaration is a setting held for a scope: a route, an [init script](/docs/eve
 [emulated setting or a granted permission](/docs/pages/contexts#settings-for-a-while), a
 [dialog or file chooser handler](/docs/events/kinds#dialogs-and-file-choosers).
 
-- The browser confirms it before the call returns, except a route's [cache setting](#routes-and-the-cache) during a navigation or while a dialog is open. A route is in force for requests that start after its declaration returns, except on Chromium for the request a page's script starts as a dialog returns, when the route was added while that dialog was open on a page with no route yet.
+- The browser confirms it before the call returns, except a route's [cache setting](#routes-and-the-cache) during a navigation or while a dialog is open. A route is in force for requests that start after its declaration returns, except on Chromium for the request a page's script starts as a dialog returns, when the route was added while that dialog was open on a page with no route yet, and for the first requests of a `srcdoc`, `blob:`, or `about:blank` document of the page's own site that an iframe from another site navigates to.
 - It's removed when its scope closes, or earlier with its handle's `remove`.
 
 ## Handlers and decisions

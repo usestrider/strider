@@ -12,7 +12,8 @@
  * underway without response interception may miss a later response route. Existing response pauses select
  * the current routes by precedence. On Chromium, a route added while a dialog is open, on a page with no route
  * yet, can miss the request the page's script starts as that dialog returns, such as a `fetch` right after
- * `alert`; requests that start later are routed.
+ * `alert`; requests that start later are routed. It can also miss the first requests of a `srcdoc`, `blob:`, or
+ * `about:blank` document of the page's own site that an iframe from another site navigates to.
  *
  * **Gotchas**
  *

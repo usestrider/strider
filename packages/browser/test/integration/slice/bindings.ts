@@ -365,7 +365,7 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
               .then((h) => say("headers", [h["x-moved"] ?? null, h["user-agent"] === "moved-ua"]))
             window.add?.(2, 3).then((v) => say("binding", v))
           </script><img src="/moved-routed?img" onload="say('img', true)" onerror="say('img', false)">`
-          /** What the iframe's document on `host` said, once it has said all five things. */
+          /** What the iframe's document on `host` said, once it has said all six things. */
           const said = (host: string) =>
             page.evaluateInMainWorld(
               (host) =>
