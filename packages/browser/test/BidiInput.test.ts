@@ -2,9 +2,12 @@
  * The BiDi input translation: what a pointer gesture sends to Firefox.
  */
 import { assert, describe, it } from "@effect/vitest"
+import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
+import * as Fiber from "effect/Fiber"
 import * as Option from "effect/Option"
+import * as Redacted from "effect/Redacted"
 import * as Adapter from "../src/internal/adapter.ts"
 import * as Kit from "../src/internal/adapterKit.ts"
 import * as Contexts from "../src/internal/bidiAdapter/contexts.ts"
@@ -17,19 +20,25 @@ import * as Tree from "../src/internal/bidiAdapter/tree.ts"
 import * as Matrix from "../src/internal/matrix.ts"
 import type * as ProtocolClient from "../src/internal/protocolClient.ts"
 import * as Protocol from "../src/protocol/Protocol.ts"
-import type * as L1Target from "../src/Target.ts"
+import * as L1Target from "../src/Target.ts"
+
+const noModifiers: Adapter.Modifiers = { alt: false, control: false, meta: false, shift: false }
+const shiftHeld: Adapter.Modifiers = { ...noModifiers, shift: true }
 
 /** Just enough state to resolve one page and record each command sent. */
 const recording = () => {
   const sent: Array<unknown> = []
   const id = "page-1" as L1Target.NavigableId
+  const page: Record<string, unknown> = { id, bidi: "context-1", children: new Set() }
+  page.page = page
   const state = {
     ids: {},
     endedPages: new Set(),
-    navigablesById: new Map([[id, { removed: false, page: { id, bidi: "context-1", children: new Set() } }]]),
+    navigablesById: new Map([[id, { removed: false, page }]]),
     mouseCapture: new Map(),
     touchCapture: new Map(),
     pointerIn: new Map(),
+    modifiersIn: new Map(),
     send: (command: { readonly params: unknown }) => Effect.sync(() => void sent.push(command.params))
   } as unknown as State
   return { id, sent, state }
@@ -40,8 +49,8 @@ describe("BiDi input", () => {
     Effect.gen(function*() {
       const { id, sent, state } = recording()
       const events = [
-        { _tag: "Mouse", type: "move", x: 27, y: 119.5, button: "left" },
-        { _tag: "Mouse", type: "down", x: 27, y: 119.5, button: "left" }
+        { _tag: "Mouse", type: "move", x: 27, y: 119.5, button: "left", modifiers: noModifiers },
+        { _tag: "Mouse", type: "down", x: 27, y: 119.5, button: "left", modifiers: noModifiers }
       ] as unknown as ReadonlyArray<Adapter.InputEvent>
       yield* dispatchInput(state, id, events)
       const moves = JSON.stringify(sent).match(/"type":"pointerMove","x":[^,]+,"y":[^}]+/g)
@@ -182,7 +191,7 @@ describe("BiDi input into a frame of another site", () => {
         })
       )
       const matrix = Matrix.translation(10, 10)
-      const point = { x: 160, y: 85, button: "left" }
+      const point = { x: 160, y: 85, button: "left", modifiers: noModifiers }
       const events = [
         { _tag: "Mouse", type: "move", ...point },
         { _tag: "Mouse", type: "down", ...point },
@@ -191,6 +200,284 @@ describe("BiDi input into a frame of another site", () => {
       yield* dispatchInput(state, page.id, events, { frame: frame.id, matrix, path: [{ frame: frame.id, matrix }] })
       // Sent once: the press landed, so it isn't sent again
       assert.strictEqual(presses.length, 1)
+    }))
+})
+
+describe("BiDi input's modifiers in each context", () => {
+  const none = noModifiers
+  const shift = shiftHeld
+
+  const key = (type: "down" | "up", name: string, modifiers: Adapter.Modifiers) =>
+    ({
+      _tag: "Key",
+      type,
+      key: name,
+      code: name === "Shift" ? "ShiftLeft" : "KeyA",
+      modifiers
+    }) as unknown as Adapter.InputEvent
+
+  const click = (modifiers: Adapter.Modifiers) =>
+    (["move", "down", "up"] as const).map((type) =>
+      ({ _tag: "Mouse", type, x: 20, y: 20, button: "left", modifiers }) as unknown as Adapter.InputEvent
+    )
+
+  /** Each action sent, as its context and type, and a key's name. */
+  const described = (params: any): Array<string> =>
+    params.actions.flatMap((source: any) =>
+      source.actions.map((action: any) => {
+        const value = action.value === undefined ? undefined : Redacted.value(action.value as Redacted.Redacted<string>)
+        const name = value === undefined ? "" : value === "" ? " Shift" : ` ${value}`
+        return `${params.context} ${action.type}${name}`
+      })
+    )
+
+  /**
+   * A page holding a frame of another site. `reply` may answer a command in place of an empty success. `inFrame`
+   * dispatches events a locator aimed into the frame, and `onPage` those of the page's own devices.
+   */
+  const scene = Effect.fnUntraced(function*(
+    reply: (
+      actions: Array<string>,
+      event: (method: string, params: unknown) => Effect.Effect<void>
+    ) => Effect.Effect<unknown, Protocol.ProtocolError> | undefined = () => undefined
+  ) {
+    const sent: Array<string> = []
+    const { frame, page, state } = yield* crossSiteFrame((command, event) =>
+      Effect.suspend(() => {
+        const actions = described(command.params)
+        sent.push(...actions)
+        return reply(actions, event) ?? Effect.succeed({})
+      })
+    )
+    const matrix = Matrix.translation(10, 10)
+    const inFrame = (events: ReadonlyArray<Adapter.InputEvent>) => {
+      // Looked up each time: a frame restored with its page is an entry of its own
+      const id = state.navigables.get("frame")?.id ?? frame.id
+      return dispatchInput(state, page.id, events, { frame: id, matrix, path: [{ frame: id, matrix }] })
+    }
+    const onPage = (events: ReadonlyArray<Adapter.InputEvent>) => dispatchInput(state, page.id, events)
+    return { sent, inFrame, onPage, page, state }
+  })
+
+  const clicked = [
+    "frame pointerMove",
+    "frame pointerMove",
+    "frame pointerDown",
+    "frame pointerMove",
+    "frame pointerUp"
+  ]
+  /** The first click moves the page's pointer onto the frame's element. */
+  const entered = ["page pointerMove", ...clicked]
+
+  it.effect("sends a gesture with no modifiers as its own actions alone", () =>
+    Effect.gen(function*() {
+      const { inFrame, sent } = yield* scene()
+      yield* inFrame(click(none))
+      assert.deepStrictEqual(sent, entered)
+    }))
+
+  it.effect("presses a held modifier in the frame once, and releases it there with the page's hold", () =>
+    Effect.gen(function*() {
+      const { inFrame, onPage, sent } = yield* scene()
+      yield* onPage([key("down", "Shift", shift)])
+      yield* inFrame(click(shift))
+      yield* inFrame(click(shift))
+      yield* onPage([key("up", "Shift", none)])
+      assert.deepStrictEqual(sent, [
+        "page keyDown Shift",
+        "page pointerMove",
+        "frame keyDown Shift",
+        ...clicked,
+        ...clicked,
+        "page keyUp Shift",
+        "frame keyUp Shift"
+      ])
+    }))
+
+  const rejected = (reason: "Unrecognized" | "NoSuchFrame") =>
+    new Protocol.ProtocolError({
+      reason: new Protocol.Rejected({
+        method: "input.performActions",
+        reason,
+        code: reason === "NoSuchFrame" ? "no such frame" : "unknown error",
+        description: ""
+      })
+    })
+
+  it.effect("releases, then presses, a modifier whose command a navigation rejected", () =>
+    Effect.gen(function*() {
+      let refuse = true
+      const { inFrame, sent } = yield* scene((actions, event) => {
+        if (!refuse || actions[0] !== "frame keyDown Shift") return undefined
+        refuse = false
+        return event("browsingContext.navigationStarted", {
+          context: "frame",
+          navigation: "next",
+          timestamp: 0,
+          url: "http://127.0.0.1/next"
+        }).pipe(Effect.andThen(Effect.fail(rejected("Unrecognized"))))
+      })
+      // The press's flags still ask for Shift, so it stays in the frame afterwards
+      yield* inFrame(click(shift))
+      assert.deepStrictEqual(sent, ["page keyDown Shift", "page pointerMove", "frame keyDown Shift", ...clicked])
+      sent.length = 0
+      yield* inFrame(click(shift))
+      assert.deepStrictEqual(sent, ["frame keyUp Shift", "frame keyDown Shift", ...clicked])
+    }))
+
+  it.effect("releases a modifier whose command was interrupted", () =>
+    Effect.gen(function*() {
+      const started = yield* Deferred.make<void>()
+      let hang = true
+      const { inFrame, sent } = yield* scene((actions) => {
+        if (!hang || actions[0] !== "frame keyDown Shift") return undefined
+        hang = false
+        return Deferred.succeed(started, void 0).pipe(Effect.andThen(Effect.never))
+      })
+      const fiber = yield* Effect.forkChild(inFrame(click(shift)))
+      yield* Deferred.await(started)
+      yield* Fiber.interrupt(fiber)
+      sent.length = 0
+      yield* inFrame(click(none))
+      // The page's context still holds what it was given before the interruption, released as this input ends
+      assert.deepStrictEqual(sent, ["frame keyUp Shift", ...clicked, "page keyUp Shift"])
+    }))
+
+  it.effect("sends nothing to a frame removed while it held a modifier", () =>
+    Effect.gen(function*() {
+      let remove = false
+      const { inFrame, onPage, sent } = yield* scene((actions, event) =>
+        remove && actions.includes("frame pointerUp")
+          ? event("browsingContext.contextDestroyed", {
+            context: "frame",
+            parent: "page",
+            userContext: "default",
+            originalOpener: null,
+            url: "http://localhost/",
+            children: null
+          }).pipe(Effect.andThen(Effect.fail(rejected("NoSuchFrame"))))
+          : undefined
+      )
+      yield* onPage([key("down", "Shift", shift)])
+      remove = true
+      yield* inFrame(click(shift))
+      sent.length = 0
+      yield* onPage([key("up", "Shift", none)])
+      assert.deepStrictEqual(sent, ["page keyUp Shift"])
+    }))
+
+  const type = (modifiers: Adapter.Modifiers) => [key("down", "a", modifiers), key("up", "a", modifiers)]
+  const typed = ["page keyDown a", "page keyUp a"]
+
+  /** Commits another document of the same origin to a context. */
+  const commit = (state: State, context: "page" | "frame") =>
+    Effect.sync(() => {
+      const origin = context === "page" ? "http://127.0.0.1" : "http://localhost"
+      Tree.commit(
+        state,
+        state.navigables.get(context)!,
+        `${origin}/next`,
+        origin,
+        { _tag: "Navigation", navigation: "next" as never },
+        undefined,
+        "test"
+      )
+    })
+
+  /** Restores the page from the back/forward cache, its tree listing the frame it had. */
+  const restore = (state: State, page: NavigableEntry) => {
+    const info = (context: string, parent: string | null, url: string) => ({
+      context,
+      parent,
+      url,
+      userContext: "default",
+      originalOpener: null,
+      clientWindow: "window",
+      children: [] as Array<unknown>
+    })
+    const top = info("page", null, "http://127.0.0.1/")
+    top.children.push(info("frame", "page", "http://localhost/"))
+    Object.assign(state.root(), {
+      sendSequenced: () => Effect.succeed({ received: 100, result: { contexts: [top] } })
+    })
+    return Tree.restoreWithFrames(state, page, (addFrames) => addFrames([], new Set()))
+  }
+
+  it.effect("sends a frame's keys to the outermost context of its site reached through its own parents", () =>
+    Effect.gen(function*() {
+      const { page, sent, state } = yield* scene()
+      Tree.addNavigable(state, {
+        context: "inner" as never,
+        parent: "frame" as never,
+        userContext: "default",
+        originalOpener: null,
+        url: "http://127.0.0.1/inner"
+      }, false)
+      // A key has no point, so its frame is named with no path to it
+      const id = state.navigables.get("inner")!.id
+      yield* dispatchInput(state, page.id, type(none), { frame: id, matrix: Matrix.translation(0, 0), path: [] })
+      assert.deepStrictEqual(sent, ["inner keyDown a", "inner keyUp a"])
+    }))
+
+  it.effect("releases, then presses, a held modifier after the page commits a new document", () =>
+    Effect.gen(function*() {
+      const { onPage, sent, state } = yield* scene()
+      yield* onPage([key("down", "Shift", shift)])
+      yield* commit(state, "page")
+      sent.length = 0
+      yield* onPage(type(shift))
+      yield* onPage(type(shift))
+      assert.deepStrictEqual(sent, ["page keyUp Shift", "page keyDown Shift", ...typed, ...typed])
+    }))
+
+  it.effect("keeps a frame's record when the frame commits a new document", () =>
+    Effect.gen(function*() {
+      const { inFrame, onPage, sent, state } = yield* scene()
+      yield* onPage([key("down", "Shift", shift)])
+      yield* inFrame(click(shift))
+      yield* commit(state, "frame")
+      sent.length = 0
+      yield* inFrame(click(shift))
+      assert.deepStrictEqual(sent, clicked)
+    }))
+
+  it.effect("releases a modifier on a restored page, whatever its record says", () =>
+    Effect.gen(function*() {
+      const { onPage, page, sent, state } = yield* scene()
+      yield* onPage([key("down", "Shift", shift)])
+      yield* onPage([key("up", "Shift", none)])
+      yield* restore(state, page)
+      sent.length = 0
+      yield* onPage(type(none))
+      yield* onPage(type(none))
+      assert.deepStrictEqual(sent, ["page keyUp Shift", ...typed, ...typed])
+    }))
+
+  it.effect("releases a modifier in a frame restored with its page", () =>
+    Effect.gen(function*() {
+      const { inFrame, onPage, page, sent, state } = yield* scene()
+      yield* onPage([key("down", "Shift", shift)])
+      yield* inFrame(click(shift))
+      yield* Effect.sync(() => {
+        Tree.removeNavigable(state, state.navigables.get("frame")!, new L1Target.PageClosed({ by: "script" }), "test")
+      })
+      yield* onPage([key("up", "Shift", none)])
+      yield* restore(state, page)
+      sent.length = 0
+      yield* inFrame(click(none))
+      assert.include(sent, "frame keyUp Shift")
+      assert.isBelow(sent.indexOf("frame keyUp Shift"), sent.indexOf("frame pointerDown"))
+    }))
+
+  it.effect("sends nothing extra after a navigation for a page that never used a modifier", () =>
+    Effect.gen(function*() {
+      const { onPage, page, sent, state } = yield* scene()
+      yield* onPage(type(none))
+      yield* commit(state, "page")
+      yield* restore(state, page)
+      sent.length = 0
+      yield* onPage(type(none))
+      assert.deepStrictEqual(sent, typed)
     }))
 })
 
@@ -479,12 +766,19 @@ const dispatching = Effect.fnUntraced(function*(
   return { exit, sent }
 })
 
-const at = { x: 160, y: 85, button: "left" }
+const at = { x: 160, y: 85, button: "left", modifiers: noModifiers }
 const move = { _tag: "Mouse", type: "move", ...at }
 const down = { _tag: "Mouse", type: "down", ...at }
 const up = { _tag: "Mouse", type: "up", ...at }
 const click = [move, down, up]
-const shift = (type: "down" | "up") => ({ _tag: "Key", type, key: "Shift", code: "ShiftLeft" })
+const shift = (type: "down" | "up") => ({
+  _tag: "Key",
+  type,
+  key: "Shift",
+  code: "ShiftLeft",
+  modifiers: type === "down" ? shiftHeld : noModifiers
+})
+const shiftClick = [shift("down"), ...click.map((each) => ({ ...each, modifiers: shiftHeld })), shift("up")]
 
 const pressing = (performed: Performed) => performed.actions.includes("pointerDown")
 
@@ -552,16 +846,18 @@ describe("BiDi input that navigates the document it goes to", () => {
     Effect.gen(function*() {
       const { exit, sent } = yield* dispatching(
         "frame",
-        [shift("down"), ...click, shift("up")],
+        shiftClick,
         (performed, event) =>
           pressing(performed)
             ? Effect.as(event("browsingContext.navigationStarted", navigationStarted("frame")), failure)
             : Effect.void
       )
       assert.deepStrictEqual(exit, Exit.succeed({ presses: 1 }))
-      assert.deepStrictEqual(sent.slice(-2), [
+      assert.deepStrictEqual(sent.slice(-3), [
         { context: "frame", type: "pointer", actions: ["pointerUp"] },
-        { context: "frame", type: "key", actions: ["keyUp"] }
+        { context: "frame", type: "key", actions: ["keyUp"] },
+        // The page's context, given Shift for the move onto the frame's element
+        { context: "page", type: "key", actions: ["keyUp"] }
       ])
     }))
 
@@ -569,14 +865,15 @@ describe("BiDi input that navigates the document it goes to", () => {
     Effect.gen(function*() {
       const { exit, sent } = yield* dispatching(
         "page",
-        [shift("down"), ...click, shift("up")],
+        shiftClick,
         (_, event, index) =>
           index === 0
             ? Effect.void
             : Effect.as(event("browsingContext.navigationStarted", navigationStarted("page")), failure)
       )
       assert.deepStrictEqual(exit, Exit.succeed({ presses: 1 }))
-      assert.deepStrictEqual(sent.slice(-2).map((each) => each.actions), [["pointerUp"], ["keyUp"]])
+      // The rejected release leaves Shift in doubt, so it is released once more as the input ends
+      assert.deepStrictEqual(sent.slice(-3).map((each) => each.actions), [["pointerUp"], ["keyUp"], ["keyUp"]])
     }))
 
   it.effect("keeps the rejection if the only navigation already became a download", () =>
