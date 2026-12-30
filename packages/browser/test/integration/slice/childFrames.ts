@@ -20,6 +20,7 @@ import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import type * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
+import * as Protocol from "../../../src/protocol/Protocol.ts"
 import { site } from "../adapter/harness.ts"
 import * as SharedContext from "./sharedContext.ts"
 
@@ -398,6 +399,34 @@ export const childFrames = (name: string, backend: Layer.Layer<Browser.Browser, 
       // Firefox's input can fail while the frame it goes to navigates, and only Chromium ends a frame's session before
       // the page's own when the whole page closes
       if (name === "Chromium") {
+        it.effect(
+          "sends a new document no mouse release for a drop that went unanswered",
+          () =>
+            Effect.scoped(Effect.gen(function*() {
+              const { origin } = yield* site
+              const page = yield* SharedContext.newPage
+              yield* page.goto(
+                fixtureUrl(
+                  origin,
+                  "<div draggable='true' style='position:fixed;left:0;top:0;width:80px;height:80px'>source</div>" +
+                    "<div style='position:fixed;left:200px;top:0;width:80px;height:80px'>target</div>" +
+                    "<script>ondragstart=(e)=>e.dataTransfer.setData('text/plain','x');ondragover=(e)=>e.preventDefault();" +
+                    "for(const t of ['mouseup','keydown'])addEventListener(t,()=>document.title+=' '+t);" +
+                    "ondrop=(e)=>{e.preventDefault();const end=performance.now()+600;while(performance.now()<end){}}</script>"
+                ),
+                { waitUntil: "load" }
+              )
+              yield* page.mouse.move({ x: 30, y: 30 })
+              const button = yield* page.mouse.hold("left")
+              yield* page.mouse.move({ x: 220, y: 30 })
+              yield* button.release.pipe(Protocol.withCommandTimeout("200 millis"))
+              yield* page.reload({ waitUntil: "load" })
+              yield* page.keyboard.press("x")
+              assert.strictEqual(yield* page.title, "keydown")
+            })),
+          timeout
+        )
+
         it.effect(
           "does not release the removed iframe's button over the page after a modifier times out",
           () =>
