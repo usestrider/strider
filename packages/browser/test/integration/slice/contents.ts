@@ -8393,6 +8393,37 @@ document.getElementById("form").addEventListener("submit", (event) => {
             assert.strictEqual(navigation._tag, "Restored")
           })), timeout)
 
+        it.effect("back() ignores a late replaceState on the departing page before its prompt is dismissed", () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { origin } = yield* site
+            const page = yield* SharedContext.newPage
+            yield* page.goto(`${origin}/no-store?html=first`, { waitUntil: "load" })
+            yield* page.goto(
+              fixtureUrl(origin, "<button onclick=\"onbeforeunload=e=>e.preventDefault()\">Edit</button>"),
+              { waitUntil: "load" }
+            )
+            yield* page.getByRole("button", { name: "Edit" }).click()
+            const staying = yield* Dialog.handle(page, Dialog.dismissAll)
+            // Finish the current task after Firefox stops polling the history index, before it can run the traversal.
+            yield* page.evaluateInMainWorld(() => {
+              setTimeout(() => {
+                const end = performance.now() + 1800
+                while (performance.now() < end) {
+                  // Keep the page busy.
+                }
+                history.replaceState(null, "", "/edited")
+              }, 0)
+            })
+            const result = yield* Effect.exit(page.back().pipe(Deadline.within("5 seconds")))
+            yield* staying.handled.waitFor((count) =>
+              count === 1
+            ).pipe(Deadline.within("2 seconds"))
+            assert.strictEqual(yield* page.url, `${origin}/edited`)
+            assert(Exit.isFailure(result), `expected NavigationCanceled, got ${result}`)
+            const canceled = yield* Effect.flip(result)
+            assert(Page.isPageError(canceled) && canceled.reason._tag === "NavigationCanceled", String(canceled))
+          })), timeout)
+
         it.effect("back() waits for its own prompt when a concurrent close is refused", () =>
           Effect.scoped(Effect.gen(function*() {
             const { origin } = yield* site
