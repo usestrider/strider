@@ -1,6 +1,6 @@
 /** Host bindings through the public API, one case per rule, on every backend. */
 import { assert, describe, layer } from "@effect/vitest"
-import { Binding, Browser, Expect, Popup, Reason, Route } from "@usestrider/browser"
+import { Binding, Browser, Expect, PageNavigation, Popup, Reason, Route } from "@usestrider/browser"
 import type { Page } from "@usestrider/browser"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
@@ -387,10 +387,27 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
           Effect.gen(function*() {
             const { crossSite, origin } = yield* site
             const page = yield* newPage
+            yield* page.exposeBinding("kept", numbers, ([a, b]) => Effect.succeed(a * b))
             const inEach = yield* framed(page, origin, crossSite)
+            yield* page.evaluateInMainWorld(() => {
+              addEventListener("pageshow", () => {
+                const global = window as any
+                global.seen = typeof global.add
+                global.early = global.kept(3, 4)
+              })
+            })
             yield* leaveFromPage(page, fixtureUrl(origin, "other"))
             yield* page.exposeBinding("add", numbers, ([a, b]) => Effect.succeed(a + b))
             assert.strictEqual(Option.getOrThrow(yield* page.back())._tag, "Restored")
+            // The page's own `pageshow` runs before the added binding arrives, and its call of the kept one is answered
+            assert.deepStrictEqual(
+              yield* page.evaluateInMainWorld(async () => [(window as any).seen, await (window as any).early]),
+              ["undefined", 12]
+            )
+            assert.deepStrictEqual(
+              yield* inEach(() => (window as any).kept(2, 3).then(String) as Promise<string>),
+              ["6", "6", "6"]
+            )
             const got = yield* inEach(() => {
               const add = (window as any).add
               return add === undefined ? "undefined" : add(2, 3).then((sum: number) => `resolved ${sum}`) as string
@@ -434,6 +451,36 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
             const removed = `undefined, call rejected Binding "wait" was removed`
             // The page, its same-site iframe and its cross-site iframe
             assert.deepStrictEqual(got, [removed, removed, removed])
+          }).pipe(Effect.scoped))
+
+        it.effect("a restored page gets a context's binding exposed again under its name while cached", () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const context = yield* Browser.newContext()
+            const page = yield* context.newPage
+            const first = yield* context.exposeBinding("combine", numbers, ([a, b]) => Effect.succeed(a + b))
+            yield* page.goto(fixtureUrl(origin, "<p>one</p>"), { waitUntil: "load" })
+            yield* page.evaluateInMainWorld(() => {
+              ;(window as any).before = (window as any).combine
+            })
+            yield* leaveFromPage(page, fixtureUrl(origin, "other"))
+            yield* first.remove
+            yield* context.exposeBinding("combine", numbers, ([a, b]) => Effect.succeed(a * b))
+            // A restore the page starts itself. Firefox 158 reports none that Strider can follow.
+            if (name === "Chromium") {
+              const restored = yield* PageNavigation.next(page, { url: "**" })
+              yield* page.evaluateInMainWorld(() => history.back())
+              assert.strictEqual((yield* restored)._tag, "Restored")
+            } else {
+              assert.strictEqual(Option.getOrThrow(yield* page.back())._tag, "Restored")
+            }
+            // Nothing waits for a restore the page started, so the page waits for its new function
+            const got = yield* page.evaluateInMainWorld(async () => {
+              const global = window as any
+              while (global.combine === global.before) await new Promise((resolve) => setTimeout(resolve, 10))
+              return await global.combine(2, 3)
+            })
+            assert.strictEqual(got, 6)
           }).pipe(Effect.scoped))
       }
 

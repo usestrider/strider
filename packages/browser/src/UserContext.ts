@@ -539,6 +539,11 @@ export interface UserContext extends ObservedUserContext {
    * waiting. A name the page or its context already exposes fails with `NameTaken`. On WebKit, a new popup may run its first scripts before the binding arrives.
    * A document holds at most 4096 waiting calls per binding; the next one rejects. The name must be ASCII letters, digits, `_` or `$`, not starting with a digit (`/^[A-Za-z_$][\w$]*$/`), or the call fails with `InvalidInput`.
    *
+   * A page restored from the back/forward cache catches up: a binding added while it was cached appears in it, and one
+   * removed meanwhile is deleted. `page.back()` and `page.forward()` return once that is done; after a restore the page
+   * starts itself, such as by `history.back()`, it happens soon after. The restored page's own `pageshow` runs first, so
+   * a binding added meanwhile isn't there yet.
+   *
    * **Example** (Reading a value the test holds)
    *
    * ```ts import.meta.vitest

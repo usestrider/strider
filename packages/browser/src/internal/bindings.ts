@@ -24,6 +24,7 @@ import * as BrowserClock from "./browserClock.ts"
 import * as Handlers from "./handlers.ts"
 import type * as Model from "./model.ts"
 import * as Operation from "./operation.ts"
+import * as Restoration from "./restoration.ts"
 import * as Runtime from "./runtime.ts"
 import * as Serialization from "./serialization.ts"
 
@@ -94,6 +95,10 @@ export const install = (name: string, bridge: string, token: string, transport: 
         }
         if (!drained) unread = 0
       },
+      // Sends the notice again for calls not yet read: a restored document's earlier one may have been lost
+      resume: () => {
+        if (unread > 0) send(stringify({}))
+      },
       settle: (id: number, ok: boolean, value: unknown) => {
         const waiting = pending.get(id)
         if (waiting === undefined) return
@@ -117,8 +122,88 @@ const source = (name: string, bridge: string, token: string, transport: string) 
 
 const keyOf = (token: string) => `globalThis[Symbol.for(${JSON.stringify("strider.binding." + token)})]`
 
-/** The names exposed in a context, by the context or by one of its pages. */
-const exposed = new WeakMap<Model.ContextEntry, { context: Set<string>; pages: Map<Target.NavigableId, Set<string>> }>()
+/** A name exposed, with its script once declared. */
+interface Exposed {
+  readonly token: string
+  script?: string | undefined
+}
+
+/** What is exposed in a context, by the context or by one of its pages, and what has been removed. */
+interface Registry {
+  readonly context: Map<string, Exposed>
+  readonly pages: Map<Target.NavigableId, Map<string, Exposed>>
+  readonly removed: Array<{ readonly token: string; readonly page: Target.NavigableId | undefined }>
+}
+
+const exposed = new WeakMap<Model.ContextEntry, Registry>()
+
+/**
+ * Removes a binding from a document. One that doesn't have it yet keeps a mark instead, so that an install still on
+ * its way does nothing.
+ */
+const removal = (token: string) =>
+  `{ const key = Symbol.for(${JSON.stringify("strider.binding." + token)}); ` +
+  `if (globalThis[key]) globalThis[key].remove?.(); ` +
+  `else Object.defineProperty(globalThis, key, { configurable: true, value: {} }) }`
+
+/** Runs a function in a document's main world, unless the document has gone. */
+const evaluateIn = (
+  runtime: Runtime.Runtime,
+  owner: Model.PageEntry,
+  document: Target.DocumentId,
+  functionDeclaration: () => string
+) => {
+  const adapter = runtime.model.adapter
+  const call = adapter.realm(document, { _tag: "Main" }).pipe(
+    Effect.flatMap((realm) =>
+      adapter.evaluate(realm, {
+        functionDeclaration: functionDeclaration(),
+        arguments: [],
+        awaitPromise: false,
+        result: "value",
+        userActivation: false
+      })
+    ),
+    Effect.catch((error) =>
+      error._tag === "AdapterError" && error.reason._tag === "Gone" ? Effect.void : Effect.fail(error)
+    )
+  )
+  // A page that is closing takes the binding with it, so its answer needn't be waited for
+  return runtime.model.inPage(owner, call)
+}
+
+const documentsIn = (state: Model.PageState): ReadonlyArray<Target.DocumentId> => [
+  ...(state.status._tag === "Open" ? [state.status.document.id] : []),
+  ...state.frames.flatMap((frame) => Option.toArray(frame.document))
+]
+
+/**
+ * Gives a restored page's documents the bindings exposed now: those removed while it was cached go, those added come,
+ * and those it kept are told to send again what they have waiting.
+ */
+const catchUp = (runtime: Runtime.Runtime, registry: Registry) => (page: Model.PageEntry) =>
+  Effect.flatMap(
+    page.state.get,
+    (state) =>
+      Effect.forEach(documentsIn(state), (document) =>
+        evaluateIn(runtime, page, document, () => {
+          // Read as the script is sent, so that a change made since the restore began is in it
+          const removed = registry.removed.filter((each) => each.page === undefined || each.page === page.id)
+          const live = [...registry.context.values(), ...registry.pages.get(page.id)?.values() ?? []]
+          return `() => {\n${
+            [
+              ...removed.map((each) => removal(each.token)),
+              ...live.flatMap((each) =>
+                each.script === undefined ? [] : [each.script, `${keyOf(each.token)}?.resume?.();`]
+              )
+            ].join("\n")
+          }\n}`
+        }).pipe(
+          Effect.catchCause((cause) =>
+            Handlers.report("Bringing a restored document's bindings up to date failed", cause)
+          )
+        ), { concurrency: "unbounded", discard: true })
+  )
 
 const messageOf = (error: unknown): string =>
   error instanceof Error ? error.message : typeof error === "string" ? error : String(error)
@@ -143,8 +228,9 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
     }
     let names = exposed.get(context)
     if (names === undefined) {
-      names = { context: new Set(), pages: new Map() }
+      names = { context: new Map(), pages: new Map(), removed: [] }
       exposed.set(context, names)
+      Restoration.addStep(context, catchUp(runtime, names))
     }
     const taken: "page" | "context" | undefined = names.context.has(name)
       ? "context"
@@ -164,17 +250,18 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
     }
     const owned = page === undefined ? names.context : (() => {
       let set = names.pages.get(page.id)
-      if (set === undefined) names.pages.set(page.id, set = new Set())
+      if (set === undefined) names.pages.set(page.id, set = new Map())
       return set
     })()
-    owned.add(name)
+    const token = crypto.randomUUID()
+    const entry: Exposed = { token }
+    owned.set(name, entry)
     const services = yield* Effect.context<R>()
     const environment = yield* Effect.context<never>()
     const budget = yield* Deadline.DefaultBudget
     const clock = yield* BrowserClock.CurrentClock
     const scope = yield* Scope.fork(yield* Effect.scope)
     const bridgeScope = yield* Scope.fork(scope)
-    const token = crypto.randomUUID()
     const bridgeName = `__strider_binding_${token.replaceAll("-", "")}`
     const transport = adapter.info.protocol === "webkit" ? "console" : "binding"
     const script = source(name, bridgeName, token, transport)
@@ -346,39 +433,21 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
         // A page still opening, such as a tab adopted by this operation, has documents the model doesn't hold yet,
         // and the init script registered meanwhile doesn't run in them: wait for it to open, as evaluation does.
         yield* Runtime.openState(each, record.id).pipe(BrowserClock.until(record.budget.at), Effect.ignore)
-        const state = yield* each.state.get
-        if (state.status._tag === "Open") documents.push([each, state.status.document.id])
-        for (const frame of state.frames) {
-          if (Option.isSome(frame.document)) documents.push([each, frame.document.value])
-        }
+        for (const document of documentsIn(yield* each.state.get)) documents.push([each, document])
       }
       return documents
     })
     const inDocuments = Effect.fnUntraced(function*(functionDeclaration: string) {
       for (const [owner, document] of yield* documentsOf) {
-        const call = adapter.realm(document, { _tag: "Main" }).pipe(
-          Effect.flatMap((realm) =>
-            adapter.evaluate(realm, {
-              functionDeclaration,
-              arguments: [],
-              awaitPromise: false,
-              result: "value",
-              userActivation: false
-            })
-          ),
-          Effect.catch((error) =>
-            error._tag === "AdapterError" && error.reason._tag === "Gone" ? Effect.void : Effect.fail(error)
-          )
-        )
-        // A page that is closing takes the binding with it, so its answer needn't be waited for
-        yield* runtime.model.inPage(owner, call)
+        yield* evaluateIn(runtime, owner, document, () => functionDeclaration)
       }
     })
     const cleanup = Effect.gen(function*() {
       if (!live) return
       live = false
       owned.delete(name)
-      yield* inDocuments(`() => { ${keyOf(token)}?.remove() }`).pipe(
+      names.removed.push({ token, page: page?.id })
+      yield* inDocuments(`() => ${removal(token)}`).pipe(
         Effect.catchCause((cause) => Handlers.report(`Binding "${name}" removal failed`, cause))
       )
     }).pipe(
@@ -416,6 +485,7 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
           hostBridge: bridge
         }
       ).pipe(Scope.provide(bridgeScope))
+      entry.script = script
       // Documents already open get the binding now; the declaration covers the ones that follow.
       yield* inDocuments(`() => { ${script} }`)
     }).pipe(

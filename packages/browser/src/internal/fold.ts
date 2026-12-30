@@ -254,6 +254,8 @@ interface Reports {
 export const make = Effect.fnUntraced(function*(options: {
   /** Releases a popup its opener's owner releases (`ownership.ts`). */
   readonly release: (page: Model.PageEntry, by: Scope.Scope) => Effect.Effect<void>
+  /** Starts the work of a restore from the back/forward cache (`restoration.ts`), without waiting for it. */
+  readonly restored?: ((page: Model.PageEntry, document: Model.DocumentEntry) => Effect.Effect<void>) | undefined
   /** The browser's console arguments kept for subscriptions to calls (`consoleArguments.ts`); a fresh table if absent. */
   readonly consoleArguments?: ConsoleArguments.Table | undefined
 }) {
@@ -1635,6 +1637,8 @@ export const make = Effect.fnUntraced(function*(options: {
               }
               yield* update(document.state, (state) => ({ ...state, readiness: "complete" as const }))
             }
+            const page = document === undefined ? undefined : pages.get(document.navigable)
+            if (page !== undefined && options.restored !== undefined) yield* options.restored(page, document!)
           }
           if ("document" in fact.outcome) {
             const document = documents.get(fact.outcome.document)

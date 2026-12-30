@@ -721,6 +721,8 @@ export interface State extends Kit.Ending {
    * consumers, which Firefox doesn't always tell with `script.realmDestroyed`.
    */
   readonly realmEnds: Set<(realm: RealmEntry, reason: L1Target.CloseReason) => void>
+  /** What gives a restored realm each host bridge's channel again. */
+  readonly hostBridges: Set<(realm: RealmEntry) => Effect.Effect<void, Adapter.AdapterError>>
   readonly navigations: Map<string, NavigationEntry>
   readonly requests: Map<string, RequestEntry>
   /**
@@ -858,6 +860,7 @@ export const make = (options: {
     displacedRealms: new Map(),
     workerPages: new Map(),
     realmEnds: new Set(),
+    hostBridges: new Set(),
     navigations: new Map(),
     requests,
     siteIcons: new Map(),
