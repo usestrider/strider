@@ -417,6 +417,9 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
           yield* Scope.close(scope, Exit.void)
           yield* Fiber.join(installing)
           assert.strictEqual(yield* page.evaluateInMainWorld(() => typeof (window as any).late), "undefined")
+          // Nor does a later document get it
+          yield* page.goto(fixtureUrl(origin, "two"), { waitUntil: "load" })
+          assert.strictEqual(yield* page.evaluateInMainWorld(() => typeof (window as any).late), "undefined")
         }).pipe(Effect.scoped))
 
       it.effect("an iframe opened while a binding's scope closes loses the binding", () =>

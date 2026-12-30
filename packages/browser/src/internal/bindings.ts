@@ -276,6 +276,9 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
     const budget = yield* Deadline.DefaultBudget
     const clock = yield* BrowserClock.CurrentClock
     const scope = yield* Scope.fork(yield* Effect.scope)
+    // Apart from the bridge's, to unregister the init script before the function is removed from open documents,
+    // while the calls made meanwhile still find their channel
+    const declarationScope = yield* Scope.fork(scope)
     const bridgeScope = yield* Scope.fork(scope)
     const bridgeName = `__strider_binding_${token.replaceAll(/[-.]/g, "")}`
     const transport = adapter.info.protocol === "webkit" ? "console" : "binding"
@@ -459,11 +462,16 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
         yield* evaluateIn(runtime, owner, document, functionDeclaration)
       }
     })
+    const removal = `() => { ${keyOf(token)}?.remove() }`
     const cleanup = Effect.gen(function*() {
       if (!live) return
       live = false
       owned.delete(name)
-      yield* inDocuments(() => `() => { ${keyOf(token)}?.remove() }`).pipe(
+      // First, so that no document opened from here on gets the function after the open ones are listed
+      yield* Scope.close(declarationScope, Exit.void).pipe(
+        Effect.catchCause((cause) => Handlers.report(`Binding "${name}" unregistration failed`, cause))
+      )
+      yield* inDocuments(() => removal).pipe(
         Effect.catchCause((cause) => Handlers.report(`Binding "${name}" removal failed`, cause))
       )
     }).pipe(
@@ -500,12 +508,12 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
           after: [],
           hostBridge: bridge
         }
-      ).pipe(Scope.provide(bridgeScope))
+      ).pipe(Scope.provide(declarationScope))
       entry.script = script
       // Documents already open get the binding now; the declaration covers the ones that follow.
-      // Read as each script is sent: a binding released meanwhile isn't installed, and one released after is removed
-      // by what follows
-      yield* inDocuments(() => live ? `() => { ${script} }` : "() => {}")
+      // Read as each script is sent: one released after is removed by what follows. One released meanwhile isn't
+      // installed, and is removed again from a document that opened before its declaration was in
+      yield* inDocuments(() => live ? `() => { ${script} }` : removal)
     }).pipe(
       Effect.mapError(mapped),
       Effect.onError(() => remove)
