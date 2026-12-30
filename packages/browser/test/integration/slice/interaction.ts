@@ -10562,6 +10562,42 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
       )
 
       it.effect(
+        "delivers the next tap after interrupting a tap during touchstart",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            if (!(yield* supports("input.touch"))) return
+            const { url } = yield* fixture(() =>
+              `<button id="go">Go</button>${out}<script>
+              let starts = 0
+              addEventListener("touchstart", () => {
+                starts++
+                ${say("String(starts)")}
+                if (starts === 1) alert("Wait")
+              })
+            </script>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            const shown = yield* Deferred.make<void>()
+            const decide = yield* Deferred.make<void>()
+            yield* Dialog.handle(page, (dialog) =>
+              Deferred.succeed(shown, undefined).pipe(
+                Effect.andThen(Deferred.await(decide)),
+                Effect.andThen(Dialog.dismissAll(dialog))
+              ))
+            const target = page.locator("#go")
+            const first = yield* target.tap().pipe(Effect.forkScoped)
+            yield* Deferred.await(shown).pipe(Effect.timeout("3 seconds"))
+            yield* Fiber.interrupt(first).pipe(Effect.ensuring(Deferred.succeed(decide, undefined)))
+            yield* page.status.waitFor((status) => status._tag === "Open" && Option.isNone(status.prompt))
+              .pipe(Deadline.within("2 seconds"))
+            yield* target.tap().pipe(Deadline.within("2 seconds"))
+            assert.strictEqual(yield* page.locator("#out").readText, "2")
+          })),
+        timeout
+      )
+
+      it.effect(
         "taps with one identifier for a first touch, 0 where the backend names it",
         () =>
           Effect.gen(function*() {
