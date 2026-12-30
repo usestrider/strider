@@ -23189,6 +23189,48 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       })
     ))
 
+  /** Makes the session lose an event, so that it is synced again from the tree. */
+  const resync = (h: Effect.Success<ReturnType<typeof harness>>) =>
+    h.emit("Page.frameNavigated", {}).pipe(Effect.andThen(h.settle))
+
+  it.live("folds the page's events after a resync during a traversal", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* h.leaveAndReturn
+        yield* resync(h)
+        const lifecycle = (name: string) =>
+          h.emit("Page.lifecycleEvent", { frameId: "T1", loaderId: "L1", name, timestamp: 0 })
+        yield* lifecycle("DOMContentLoaded")
+        yield* lifecycle("load")
+        yield* h.emit("Page.navigatedWithinDocument", {
+          frameId: "T1",
+          url: `${url}#later`,
+          navigationType: "historyApi"
+        })
+        yield* h.settle
+        assert.deepStrictEqual(
+          h.facts.flatMap((fact) => fact._tag === "DocumentReadiness" ? [fact.readiness] : []),
+          ["interactive", "complete"]
+        )
+        assert.deepStrictEqual(
+          h.facts.flatMap((fact) => fact._tag === "DocumentUrlChanged" ? [fact.url] : []),
+          [`${url}#later`]
+        )
+      })
+    ))
+
+  it.live("attaches a held cross-site frame once a resync during a traversal has the tree", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* h.leaveAndReturn
+        yield* h.attachIframe("direct", "T1")
+        yield* h.settle
+        assert.deepStrictEqual(h.frames(), [])
+        yield* resync(h)
+        assert.deepStrictEqual(h.frames(), ["https://direct.test/"])
+      })
+    ))
+
   it.live("lists cross-site frames, one directly in the page and one inside a same-site frame", () =>
     run((h) =>
       Effect.gen(function*() {
