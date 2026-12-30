@@ -346,31 +346,62 @@ const restoreTargets = (state: State, page: PageEntry) =>
     !target.page.ended && target.page.closing === undefined
   )
 
-/** Sends a target the settings in force for its page, of the kinds given. */
-const sendAgain = (state: State, target: TargetEntry, kinds: ReadonlyArray<Kind>) =>
-  withOverrides(
+/**
+ * Disables a target's scripts again, where they're declared off and it runs in the reset `renderer`, if that's known.
+ * Chromium handles this command ahead of the renderer's main thread, and resets on that thread, so a command the main
+ * thread answers is sent first: a toggle sent at once could land before the reset. No lock is held while waiting, as
+ * the page may be busy or showing a dialog.
+ */
+const disableScriptsAgain = (state: State, target: TargetEntry, renderer: string | undefined) => {
+  const disabled = () => {
+    const override = state.registry.overrides(placement(target.page!)).get("JavaScriptEnabled")
+    return override?._tag === "JavaScriptEnabled" && !override.enabled
+  }
+  return Effect.suspend(() => {
+    if (!disabled()) return Effect.void
+    return Runtime.getIsolateId().pipe(
+      Protocol.on(target.session),
+      Effect.flatMap(({ id }) =>
+        renderer !== undefined && id !== renderer ? Effect.void : withOverrides(
+          target,
+          Effect.suspend(() => {
+            if (!disabled()) return Effect.void
+            // Chromium ignores a session disabling scripts that has them disabled, so it is told they're on first.
+            // Both are written before either reply.
+            const on = liveRenderer(target)
+            return Effect.all([
+              on(Emulation.setScriptExecutionDisabled({ value: false })),
+              on(Emulation.setScriptExecutionDisabled({ value: true }))
+            ], { concurrency: "unbounded", discard: true })
+          })
+        )
+      )
+    )
+  }).pipe(Effect.ignore)
+}
+
+/** Sends a target the settings in force for its page, of the kinds given, after a reset of `renderer`. */
+const sendAgain = (state: State, target: TargetEntry, kinds: ReadonlyArray<Kind>, renderer?: string) => {
+  const others = withOverrides(
     target,
     Effect.suspend(() => {
       const overrides = state.registry.overrides(placement(target.page!))
       return Effect.forEach(
-        restorable(kinds.filter((kind) => overrides.has(kind) || kind === "FocusEmulation")),
-        (kind) => {
-          if (kind === "FocusEmulation" && !target.switchedOn?.has(kind)) return Effect.void
-          if (kind !== "JavaScriptEnabled") return applyOverride(state, target, kind, overrides)
-          // Chromium ignores a session disabling scripts that has them disabled, so it is told they're on first.
-          // Both are written before either reply.
-          const override = overrides.get(kind)
-          if (override?._tag !== "JavaScriptEnabled" || override.enabled) return Effect.void
-          const on = liveRenderer(target)
-          return Effect.all([
-            on(Emulation.setScriptExecutionDisabled({ value: false })),
-            on(Emulation.setScriptExecutionDisabled({ value: true }))
-          ], { concurrency: "unbounded", discard: true })
-        },
+        restorable(
+          kinds.filter((kind) => kind !== "JavaScriptEnabled" && (overrides.has(kind) || kind === "FocusEmulation"))
+        ),
+        (kind) =>
+          kind === "FocusEmulation" && !target.switchedOn?.has(kind)
+            ? Effect.void
+            : applyOverride(state, target, kind, overrides),
         { discard: true }
       )
     })
   ).pipe(Effect.ignore)
+  return kinds.includes("JavaScriptEnabled")
+    ? Effect.all([others, disableScriptsAgain(state, target, renderer)], { concurrency: "unbounded", discard: true })
+    : others
+}
 
 /**
  * Chromium resets what a closing session had set for everything that shares its renderer, so the settings in force
@@ -419,7 +450,7 @@ export const restoreSettings = (
         else planned.push(kind)
       }
     }
-    return Effect.forEach(plan, ([target, lost]) => sendAgain(state, target, lost), {
+    return Effect.forEach(plan, ([target, lost]) => sendAgain(state, target, lost, renderer), {
       concurrency: "unbounded",
       discard: true
     })
