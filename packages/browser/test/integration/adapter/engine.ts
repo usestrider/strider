@@ -6157,7 +6157,8 @@ i::before {
 <h2 data-t class="l color">ΟΣ</h2>
 <div class="u color"><h2 data-t>ήτα</h2></div>
 <div class="u color">x<section><h2 data-t>ήτα</h2></section></div>
-</div>`
+</div>
+<button data-t class="c color">l'eau</button>`
             )
             assert.deepStrictEqual(namesOf(yield* send(marked)), [
               "One Two Three",
@@ -6176,7 +6177,8 @@ i::before {
               "ΉΤΑ",
               "οσ",
               "ΉΤΑ",
-              "ΗΤΑ"
+              "ΗΤΑ",
+              "L'Eau"
             ])
           }), timeout)
 
@@ -6191,6 +6193,9 @@ i::before {
 .plain::first-letter, .cn::first-letter { text-transform: none }
 .upper::first-letter { text-transform: uppercase }
 .color::first-letter { color: green }
+.same, .same::first-letter { font-size: 20px }
+.same::first-letter { text-transform: uppercase }
+.same h2 { font-size: 30px }
 .styled { color: red; margin: 4px; background: yellow; text-decoration: underline }
 .word::before { content: "aBC " }
 .quote::before { content: "“" }
@@ -6265,7 +6270,8 @@ i::before {
 <button data-t class="f"><b>h</b>ELLO</button>
 <div class="upper"><h2 data-t class="color">hello</h2></div>
 <div class="upper"><section class="color"><h2 data-t>hello</h2></section></div>
-<div class="upper"><h2 data-t class="styled">hello</h2></div>`
+<div class="upper"><h2 data-t class="styled">hello</h2></div>
+<div class="same">x<section><h2 data-t>hello</h2></section></div>`
             )
             assert.deepStrictEqual(namesOf(yield* send(marked)), [
               "Hello",
@@ -6333,7 +6339,8 @@ i::before {
               "Hello",
               "hello",
               "hello",
-              "Hello"
+              "Hello",
+              "hello"
             ])
           }), timeout)
 
