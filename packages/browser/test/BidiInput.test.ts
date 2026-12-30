@@ -17,6 +17,7 @@ import * as Navigation from "../src/internal/bidiAdapter/navigation.ts"
 import * as BidiState from "../src/internal/bidiAdapter/state.ts"
 import type { NavigableEntry, State } from "../src/internal/bidiAdapter/state.ts"
 import * as Tree from "../src/internal/bidiAdapter/tree.ts"
+import * as Input from "../src/internal/input.ts"
 import * as Matrix from "../src/internal/matrix.ts"
 import type * as ProtocolClient from "../src/internal/protocolClient.ts"
 import * as Protocol from "../src/protocol/Protocol.ts"
@@ -1158,6 +1159,27 @@ describe("BiDi input that closes its page", () => {
         }))
       succeeded(exit)
       assert.strictEqual(sent.length, 3)
+    }))
+
+  it.effect("keeps a modifier release failure while a beforeunload close can still be refused", () =>
+    Effect.gen(function*() {
+      const request = new L1Target.PageClosed({ by: "command" })
+      const { page, state } = yield* crossSiteFrame((command) =>
+        Effect.suspend(() => {
+          if (command.method !== "input.performActions" || command.params.actions[0].actions[0].type !== "keyUp") {
+            return Effect.succeed({})
+          }
+          BidiState.addCloseRequest(page, request)
+          return Effect.fail(failure)
+        })
+      )
+      const events = Input.click(Input.make(), { x: 160, y: 85 }, "left", 1, ["Shift"])
+      const exit = yield* dispatchInput(state, page.id, events, undefined, [page.id]).pipe(Effect.exit)
+      assert.strictEqual(page.closeRequested, request)
+      BidiState.clearCloseRequests(page)
+      assert.isFalse(page.removed)
+      const error = Option.getOrUndefined(Exit.findErrorOption(exit))
+      assert.strictEqual(error?.reason._tag, "Protocol")
     }))
 
   it.effect("fails a click whose press closes the page, leaving its release unsent", () =>
