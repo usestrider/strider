@@ -19300,6 +19300,15 @@ describe("CDP carried header lifetime", () => {
       assert.strictEqual(state.carried.size, 1)
     }).pipe(Effect.scoped))
 
+  it.effect("drops the change of a request that ended with no report, at a later pause", () =>
+    Effect.gen(function*() {
+      const { jobs, pause, state, target } = yield* continued()
+      jobs.clear()
+      yield* pause("job-2.0", `${origin}/unrelated`, "other")
+      assert.strictEqual(state.carried.size, 0)
+      assert.isFalse(target.catchesAllRequests)
+    }).pipe(Effect.scoped))
+
   it.effect("drops the change at a failure that isn't an abort, without asking", () =>
     Effect.gen(function*() {
       const { asked, fail, state, target } = yield* continued()

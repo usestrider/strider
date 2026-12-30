@@ -1175,6 +1175,18 @@ export interface DragEntry {
   canceling?: boolean | undefined
 }
 
+/** A header change a route made that each later hop of its request's redirects carries. */
+export interface CarriedChange {
+  readonly target: TargetEntry
+  readonly change: Kit.HeaderChange
+  /** The current hop's pause: its `Fetch` id, and the session that paused it. */
+  pause?: { readonly session: ProtocolClient.Session; readonly requestId: string }
+  /** Set once the page reports the request aborted, which Chromium can go on with (`carried.ts`). */
+  aborted?: boolean
+  /** Set while Chromium is asked whether it still has the request. */
+  asking?: boolean
+}
+
 /**
  * A held move's drag outcome while a late `Input.dragIntercepted` may still arrive: `dead: false` records a live
  * closed-shadow source that did not wait for the announcement, and `dead: true` records a crashed or ended source
@@ -1350,9 +1362,10 @@ export interface State extends Kit.Ending {
   readonly routeFailed: Set<string>
   /**
    * The header change a route's continue made to a request, by its Network id, with the target its hops pause on:
-   * each later hop of its redirect chain carries it, until the request finishes, fails, or its target's renderer ends.
+   * each later hop of its redirect chain carries it, until the request finishes or fails, the browser no longer has a
+   * request the page didn't see end (`carried.ts`), or its target's renderer ends.
    */
-  readonly carried: Map<string, { readonly target: TargetEntry; readonly change: Kit.HeaderChange }>
+  readonly carried: Map<string, CarriedChange>
   readonly obligations: Map<Adapter.ObligationId, ObligationEntry>
   readonly downloads: Map<string, DownloadEntry>
   /**

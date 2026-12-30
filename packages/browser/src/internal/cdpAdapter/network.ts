@@ -23,6 +23,7 @@ import type * as ProtocolClient from "../protocolClient.ts"
 import * as Sizes from "../requestSizes.ts"
 import * as Timing from "../requestTiming.ts"
 import * as Urls from "../urls.ts"
+import * as Carried from "./carried.ts"
 import { carryIntercepts } from "./declare.ts"
 import { postData, resourceTypes } from "./mapping.ts"
 import * as Moving from "./moving.ts"
@@ -206,14 +207,6 @@ export const eventScopes = (state: State): NonNullable<ProtocolClient.Fold["even
 
 // ── Events ────────────────────────────────────────────────────────────────────────────────────────────────
 
-/** A request's chain carries no header change once it ends, and its target pauses only what it declared again. */
-const dropCarried = (state: State, networkId: string) => {
-  const carried = state.carried.get(networkId)
-  if (carried === undefined) return
-  state.carried.delete(networkId)
-  state.buffer.later(carryIntercepts(state, carried.target).pipe(Effect.ignore))
-}
-
 /**
  * The credential-attempt maps a request's `Network` id can sit in: every scope when a shared worker's main script
  * reports on the worker after pausing on its creating page or frame, otherwise the target's own credentials scope.
@@ -324,7 +317,9 @@ const fail = (
   const key = requestKey(target, requestId)
   // A pause still waiting for this request's event won't get it
   resumeUndecided(state, target, requestId)
-  dropCarried(state, requestId)
+  // A page's abort isn't the request's end, as a route's failing it is
+  if (canceled && !state.routeFailed.has(key)) Carried.aborted(state, requestId)
+  else Carried.drop(state, requestId)
   const request = state.requests.get(key)
   if (request !== undefined && !Deferred.isDoneUnsafe(request.finished) && request.workerScript) {
     unannouncedRedirects(state, request, undefined)
@@ -934,7 +929,7 @@ export const register = (handlers: Kit.Handlers<Event>) => {
       if (awaited(Network.loadingFinished.method, params.requestId, params, event)) return
       const key = requestKey(target, params.requestId)
       resumeUndecided(state, target, params.requestId)
-      dropCarried(state, params.requestId)
+      Carried.drop(state, params.requestId)
       dropPending(state, key)
       dropAttempted(state, target, params.requestId)
       state.unreported.delete(key)
@@ -981,7 +976,9 @@ export const register = (handlers: Kit.Handlers<Event>) => {
     .on(Network.loadingFailed, (params, event) => {
       const { received, state, target } = event
       if (target === undefined) return
-      Moving.failed(state, params.requestId)
+      // A request with a carried change that the page aborted can go on, so a moving iframe's parent waits for its
+      // redirects until the change ends
+      if (!(params.canceled === true && state.carried.has(params.requestId))) Moving.failed(state, params.requestId)
       if (awaited(Network.loadingFailed.method, params.requestId, params, event)) return
       // A request the browser blocks itself, as by a content security policy or as mixed content, has an empty
       // `errorText` and its cause in `blockedReason` (`csp`, `mixed-content`, …)

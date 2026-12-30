@@ -23,6 +23,7 @@ import * as ProtocolClient from "../protocolClient.ts"
 import * as Proxy from "../proxy.ts"
 import * as StatusPhrases from "../statusPhrases.ts"
 import * as Urls from "../urls.ts"
+import * as Carried from "./carried.ts"
 import { carryIntercepts } from "./declare.ts"
 import * as Input from "./input.ts"
 import { failReasons, fetchHeaders, postData, resourceTypes } from "./mapping.ts"
@@ -32,6 +33,7 @@ import {
   type Attribution,
   type BeforeUnloadAttempt,
   beforeUnloadRendererGone,
+  type CarriedChange,
   credentialsScope,
   dropPendingEntry,
   endObligations,
@@ -499,8 +501,10 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     .on(Fetch.requestPaused, (params, { state, target }) => {
       if (target === undefined) {
         const owner = Moving.movedTo(state, params)
-        if (owner !== undefined) paused(state, owner, params, false, false, state.root())
-        else {
+        if (owner !== undefined) {
+          Carried.paused(state, owner, state.root(), params)
+          paused(state, owner, params, false, false, state.root())
+        } else {
           state.buffer.later(
             Fetch.continueRequest({ requestId: params.requestId }).pipe(Protocol.on(state.root()))
           )
@@ -509,6 +513,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         return
       }
       Moving.ownPause(state, target, params)
+      Carried.paused(state, target, target.session, params)
       const held = heldFor(state, target, params)
       if (held === undefined) return paused(state, target, params)
       const fromCatchAll = hasCatchAll(state, target) ||
@@ -898,7 +903,11 @@ const decide = (
       // Each later hop of the chain carries the change, so every request pauses until the chain ends, whatever
       // its URL: a pattern can't say which URL a redirect goes to
       const networkId = obligation.networkId
-      const entry = { target: obligation.target, change }
+      const entry: CarriedChange = {
+        target: obligation.target,
+        change,
+        pause: { session: obligation.through ?? obligation.target.session, requestId: obligation.requestId }
+      }
       state.carried.set(networkId, entry)
       // Before the request is continued, so the browser's session pauses its redirect too
       if (obligation.through !== undefined) Moving.sync(state)

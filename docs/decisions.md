@@ -2475,7 +2475,12 @@ the history retires the request, a retention bound rather than evidence that it 
 request until then, and nothing grows without bound.
 Pausing every request whenever a page has a route, as Playwright does, was rejected: it charges each request of a
 page with one narrow route a round trip. Re-applying the whole header map was rejected because it restores the
-headers a redirect drops. Ending a record after a timeout was rejected because it could drop the change before a
+headers a redirect drops. On Chromium, a page's report that a request was aborted isn't the request's end: the
+browser goes on with a `keepalive` fetch after its document, and reports nothing at all for one whose page navigates.
+So the record is kept while Chromium has the request, which is asked as the abort is reported, and again as later
+requests pause, about each record not held: its interception job is there, or a redirect has moved it to the next one.
+Keeping an aborted record until the history retires it was rejected, since a page that aborts fetches as its user
+types would pause every request nearly all the time. Ending a record after a timeout was rejected because it could drop the change before a
 late successor. Stock WebKit pauses only a redirect's first hop, so there the change reaches only that hop.
 
 ## Routes see every redirect hop the browser pauses
