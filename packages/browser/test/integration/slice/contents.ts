@@ -68,6 +68,7 @@ import {
 import { consoleCalls } from "./consoleCalls.ts"
 import { frameVisibility } from "./frameVisibility.ts"
 import { garbage } from "./garbage.ts"
+import { leaveFromPage } from "./leaveFromPage.ts"
 import { overlays } from "./overlays.ts"
 import { pageConstructors } from "./pageConstructors.ts"
 import { scriptTags } from "./scriptTags.ts"
@@ -95,23 +96,6 @@ const frameRectRefused = Effect.fnUntraced(function*(read: Effect.Effect<unknown
   })
   assert.include((error as { readonly reason: { readonly hint: string } }).reason.hint, "frame")
   return true
-})
-
-/**
- * Leaves `page` by a navigation the page starts itself, and waits for `url` to load. Firefox before 161 can load
- * again, rather than restore, a page left by `goto`, even a loaded, idle one: the page's process reports the new
- * load's request before it says that the request is the new load, and if the response arrives in between, Firefox
- * takes the request for the old page's own and doesn't keep the page
- * (https://bugzilla.mozilla.org/show_bug.cgi?id=2083897).
- */
-const leaveFromPage = Effect.fnUntraced(function*(page: Page.Page, url: string) {
-  const loaded = yield* PageNavigation.next(page, { url, waitUntil: "load" })
-  yield* page.evaluateInMainWorld((to) => {
-    setTimeout(() => {
-      location.href = to
-    })
-  }, url)
-  yield* loaded
 })
 
 /** A frame's document: a counter button, a text input and what was typed. */
@@ -8470,15 +8454,29 @@ document.getElementById("form").addEventListener("submit", (event) => {
       if (name !== "WebKit") {
         it.effect("back() waits for an earlier page whose server is slow to answer", () =>
           Effect.scoped(Effect.gen(function*() {
-            const { hold, origin } = yield* site
+            const { hold, origin, served } = yield* site
             const page = yield* SharedContext.newPage
-            // An unload listener keeps the page out of the back/forward cache
-            const path = `/no-store?html=${encodeURIComponent("<script>onunload = () => {}</script>")}`
+            const path = "/no-store?html=first"
             yield* page.goto(`${origin}${path}`, { waitUntil: "load" })
+            // Chromium keeps a `cache-control: no-store` page in the back/forward cache unless the page has also
+            // fetched a `no-store` response from script
+            yield* page.evaluateInMainWorld(() =>
+              fetch("/no-store").then((response) =>
+                response.text()
+              )
+            )
             yield* page.goto(fixtureUrl(origin, "second"), { waitUntil: "load" })
             const answer = yield* hold(path)
             const back = yield* Effect.forkChild(page.back())
             yield* Effect.sleep("1500 millis")
+            assert.strictEqual(
+              served.filter((request) =>
+                request.path === path
+              ).length,
+              2,
+              "back() must ask the server for the earlier page again, not restore it"
+            )
+            assert.strictEqual(back.pollUnsafe(), undefined, "back() must still be waiting for the server's answer")
             yield* answer
             const navigation = Option.getOrThrow(yield* Fiber.join(back))
             assert.strictEqual(navigation._tag, "Committed")

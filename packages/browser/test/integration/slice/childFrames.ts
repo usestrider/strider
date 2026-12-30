@@ -1084,33 +1084,121 @@ export const childFrames = (name: string, backend: Layer.Layer<Browser.Browser, 
         }
       }
 
-      if (name !== "Chromium") {
+      it.effect(
+        "keeps a released page modifier out of the iframe after its button navigates",
+        () =>
+          Effect.gen(function*() {
+            const { crossSite, origin } = yield* site
+            const next = fixtureUrl(
+              crossSite,
+              "<button onmousedown='this.textContent=event.shiftKey?&quot;shift&quot;:&quot;plain&quot;'>next</button>"
+            )
+            const inner = "<button style='position:fixed;inset:0;width:100%;height:100%'>in</button>" +
+              `<script>onmousedown=()=>location.href=${JSON.stringify(next)}</script>`
+            const page = yield* SharedContext.newPage
+            yield* page.goto(fixtureUrl(origin, `<iframe src="${fixtureUrl(crossSite, inner)}"></iframe>`), {
+              waitUntil: "load"
+            })
+            const frame = page.frame(page.locator("iframe"))
+            const held = yield* page.keyboard.hold("Shift")
+            yield* frame.locator("button").click({ modifiers: [] })
+            yield* frame.getByText("next").pipe(Expect.toBeVisible)
+            yield* held.release
+            yield* frame.getByText("next").click()
+            yield* Expect.toHaveCount(frame.getByText("plain"), 1)
+          }),
+        timeout
+      )
+
+      // The iframe's key handler is still running when the page takes the iframe away, 250 ms after it gets the focus
+      const busy = "const end=Date.now()+1500;while(Date.now()<end){}"
+
+      for (
+        const { action, goes, handler } of [
+          { action: "press", goes: "removes", handler: "onkeydown" },
+          { action: "insertText", goes: "loads another site in", handler: "oninput" },
+          { action: "modified click", goes: "loads another site in", handler: "onkeyup" }
+        ] as const
+      ) {
         it.effect(
-          "keeps a released page modifier out of the iframe after its button navigates",
+          `completes a ${action} when the page ${goes} the iframe handling its key`,
           () =>
             Effect.gen(function*() {
               const { crossSite, origin } = yield* site
-              const next = fixtureUrl(
-                crossSite,
-                "<button onmousedown='this.textContent=event.shiftKey?&quot;shift&quot;:&quot;plain&quot;'>next</button>"
-              )
-              const inner = "<button style='position:fixed;inset:0;width:100%;height:100%'>in</button>" +
-                `<script>onmousedown=()=>location.href=${JSON.stringify(next)}</script>`
+              const third = crossSite.replace(/\/\/[^:/]+/, "//third.localhost")
+              const inner = `<input onfocus="parent.postMessage('focus','*')"><script>${handler}=()=>{${busy}}</script>`
+              const next = fixtureUrl(third, "<button>next</button>")
+              const change = goes === "removes" ? "frame.remove()" : `frame.src=${JSON.stringify(next)}`
               const page = yield* SharedContext.newPage
-              yield* page.goto(fixtureUrl(origin, `<iframe src="${fixtureUrl(crossSite, inner)}"></iframe>`), {
-                waitUntil: "load"
-              })
+              yield* page.goto(
+                fixtureUrl(
+                  origin,
+                  `<iframe src="${fixtureUrl(crossSite, inner)}"></iframe><script>` +
+                    `const frame=document.querySelector("iframe");onmessage=()=>setTimeout(()=>{${change}},250)</script>`
+                ),
+                { waitUntil: "load" }
+              )
               const frame = page.frame(page.locator("iframe"))
-              const held = yield* page.keyboard.hold("Shift")
-              yield* frame.locator("button").click({ modifiers: [] })
-              yield* frame.getByText("next").pipe(Expect.toBeVisible)
-              yield* held.release
-              yield* frame.getByText("next").click()
-              yield* Expect.toHaveCount(frame.getByText("plain"), 1)
+              const input = frame.locator("input")
+              if (action === "press") {
+                yield* input.press("a").pipe(Deadline.within("5 seconds"))
+              } else if (action === "insertText") {
+                yield* input.focus()
+                yield* page.keyboard.insertText("a").pipe(Deadline.within("5 seconds"))
+              } else {
+                yield* input.click({ modifiers: ["Shift"] }).pipe(Deadline.within("5 seconds"))
+              }
+              if (goes === "removes") yield* Expect.toHaveCount(page.locator("iframe"), 0)
+              else yield* Expect.toBeVisible(frame.getByText("next"))
             }),
           timeout
         )
       }
+
+      it.effect("waits for a slow iframe's key handler while another iframe reloads", () =>
+        Effect.gen(function*() {
+          const { crossSite, origin } = yield* site
+          const third = crossSite.replace(/\/\/[^:/]+/, "//third.localhost")
+          const slow = fixtureUrl(
+            crossSite,
+            "<input><p></p><script>const p=document.querySelector('p');" +
+              "onkeydown=()=>{const end=Date.now()+400;while(Date.now()<end){};p.textContent+='down '};" +
+              "onkeyup=()=>{p.textContent+='up'}</script>"
+          )
+          const reloading = fixtureUrl(third, "<script>setTimeout(()=>location.reload(),40)</script>")
+          const page = yield* SharedContext.newPage
+          yield* page.goto(fixtureUrl(origin, `<iframe src="${slow}"></iframe><iframe src="${reloading}"></iframe>`), {
+            waitUntil: "load"
+          })
+          const frame = page.frame(page.locator("iframe").first)
+          yield* frame.locator("input").press("a")
+          assert.strictEqual(yield* frame.locator("p").readText, "down up")
+        }), timeout)
+
+      it.effect("fails typing whose page closes while its iframe handles the first key", () =>
+        Effect.gen(function*() {
+          if (!(yield* supports("popups.opener"))) return
+          const { crossSite, origin } = yield* site
+          const inner = `<input><script>onkeydown=()=>{top.postMessage('close','*');${busy}}</script>`
+          const popup = fixtureUrl(
+            origin,
+            `<iframe src="${fixtureUrl(crossSite, inner)}"></iframe><script>onmessage=()=>window.close()</script>`
+          )
+          const page = yield* SharedContext.newPage
+          yield* page.goto(
+            fixtureUrl(
+              origin,
+              `<button onclick='window.open(${JSON.stringify(popup.replaceAll("'", "%27"))})'>Open</button>`
+            )
+          )
+          const next = yield* Popup.next(page)
+          yield* page.getByText("Open").click()
+          const opened = yield* next
+          const input = opened.frame(opened.locator("iframe")).locator("input")
+          const error = yield* Effect.flip(input.pressSequentially("abc").pipe(Deadline.within("5 seconds")))
+          assert.strictEqual(error._tag, "TargetGone")
+          assert.strictEqual((yield* opened.closed)._tag, "PageClosed")
+        }), timeout)
 
       it.effect("holds a child frame's URL once the page has awaited its load", () =>
         Effect.gen(function*() {
