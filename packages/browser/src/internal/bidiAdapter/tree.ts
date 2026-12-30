@@ -1010,8 +1010,8 @@ export const addNavigable = (state: State, info: {
     heldCommands: new Map(),
     earlyDocumentRequests: new Map(),
     crossDocumentStarts: 0,
-    losses: 0,
     keptStarts: new Set(),
+    losses: 0,
     removed: false
   }
   state.navigables.set(info.context, navigable)

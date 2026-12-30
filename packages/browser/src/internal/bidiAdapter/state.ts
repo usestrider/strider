@@ -173,10 +173,10 @@ export interface NavigableEntry extends Kit.NavigableNode<NavigableEntry> {
   readonly earlyDocumentRequests: Map<string, { readonly request: RequestEntry; readonly urls: Set<string> }>
   /** Cross-document navigations started on it, counted, so an answer asked before one knows it may be stale. */
   crossDocumentStarts: number
-  /** On a page, how many documents, frames, and realms of its tree have gone. */
-  losses: number
   /** Which of those, by their count, ended leaving its document in place. */
   readonly keptStarts: Set<number>
+  /** On a page, how many documents, frames, and realms of its tree have gone. */
+  losses: number
   /** The documents it had, by last URL: what a restore from the back/forward cache restores. */
   readonly past: Map<string, PastDocument>
   /** The same documents by the URL their navigation started at, before redirects and the page's own updates. */
