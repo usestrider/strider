@@ -8915,6 +8915,12 @@ describe("CDP iframes handed back to their page's session", () => {
           hasExtraInfo: false,
           response: response("https://page.test/first", 200)
         }, { state, target: fixture.target, received: 1 })
+      const addsFrame = (frameId: string, parentFrameId: string) =>
+        navigation.apply("Page.frameAttached", { frameId, parentFrameId }, {
+          state,
+          target: fixture.target,
+          received: 1
+        })
       const finishes = (id: string) =>
         network.apply("Network.loadingFinished", { requestId: id, timestamp: 2, encodedDataLength: 0 }, {
           state,
@@ -8981,6 +8987,7 @@ describe("CDP iframes handed back to their page's session", () => {
         gone,
         reports,
         finishes,
+        addsFrame,
         redirects,
         responds,
         changesHeader,
@@ -9164,6 +9171,26 @@ describe("CDP iframes handed back to their page's session", () => {
       yield* harness.delivered
       assert.notInclude(harness.browserSent(), "browser Fetch.disable")
       assert.isFalse(harness.state.ownPauses.has("later"))
+    }).pipe(Effect.scoped))
+
+  it.effect("remembers no request paused outside the moving iframe", () =>
+    Effect.gen(function*() {
+      const harness = yield* reportedThenMoved("https://elsewhere.test/start")
+      harness.pauses("another", "https://page.test/another", "another-page", harness.page)
+      yield* harness.delivered
+      assert.isFalse(harness.state.ownPauses.has("another"))
+    }).pipe(Effect.scoped))
+
+  it.effect("forgets a paused request whose frame in the moved iframe is removed unanswered", () =>
+    Effect.gen(function*() {
+      const harness = yield* reportedThenMoved("https://elsewhere.test/start")
+      harness.addsFrame("nested", "child")
+      harness.pauses("nested", "https://page.test/nested", "nested", harness.page)
+      yield* harness.delivered
+      assert.isTrue(harness.state.ownPauses.has("nested"))
+      harness.gone("nested", harness.page)
+      yield* harness.delivered
+      assert.isFalse(harness.state.ownPauses.has("nested"))
     }).pipe(Effect.scoped))
 
   it.effect("pauses every request on the browser's session while a redirect there carries a changed header", () =>
