@@ -9579,14 +9579,6 @@ const sent = (
   })
 })
 
-/** Flushes what was folded, and lets a restore's report, which waits for the restored frames, be emitted. */
-const flushRestore = Effect.fnUntraced(function*(state: State.State) {
-  for (let turn = 0; turn < 20; turn++) {
-    yield* state.buffer.flush
-    yield* Effect.yieldNow
-  }
-})
-
 describe("CDP history traversal correlation", () => {
   for (
     const terminal of [
@@ -9629,7 +9621,7 @@ describe("CDP history traversal correlation", () => {
         const replacement = frame.navigations.get("replacement")!
         const outcomes = () =>
           facts.flatMap((fact) => fact._tag === "NavigationEnded" && fact.navigation === expected ? [fact.outcome] : [])
-        yield* flushRestore(state)
+        yield* state.buffer.flush
         assert.deepStrictEqual(outcomes(), [])
         assert.strictEqual(state.navigations.get("traversal")?.id, expected)
         const abort = () =>
@@ -9641,13 +9633,13 @@ describe("CDP history traversal correlation", () => {
           })
         if (terminal === "restore") {
           commit("cached", historyUrl, "BackForwardCacheRestore")
-          yield* flushRestore(state)
+          yield* state.buffer.flush
           assert.deepStrictEqual(outcomes().map((outcome) => outcome._tag), ["Restored"])
           assert.strictEqual(state.navigations.get("replacement"), replacement)
         }
         if (terminal === "traversal abort") {
           abort()
-          yield* flushRestore(state)
+          yield* state.buffer.flush
           assert.deepStrictEqual(outcomes(), [{ _tag: "Superseded", by: replacement.id }])
         }
         if (terminal === "frame detach") {
@@ -9667,14 +9659,14 @@ describe("CDP history traversal correlation", () => {
             url,
             navigationType: "differentDocument"
           })
-          yield* flushRestore(state)
+          yield* state.buffer.flush
           assert.deepStrictEqual(outcomes(), [])
           commit("final", url)
         } else {
           commit("replacement", replacementUrl)
         }
         abort()
-        yield* flushRestore(state)
+        yield* state.buffer.flush
         assert.deepStrictEqual(
           outcomes().map((outcome) => outcome._tag),
           terminal === "restore"
@@ -10214,7 +10206,7 @@ describe("CDP history traversals to one URL", () => {
       assert.deepStrictEqual(sentEntries, [13, 17])
       context("second-realm", 4)
       commit("second", url, "BackForwardCacheRestore")
-      yield* flushRestore(state)
+      yield* state.buffer.flush
       assert.deepStrictEqual(outcomes(back), [{ _tag: "Superseded", by: forward }])
       assert.deepStrictEqual(outcomes(forward), [{ _tag: "Restored", document: frame.document!.id }])
       assert.isEmpty(frame.navigations)
@@ -10228,12 +10220,12 @@ describe("CDP history traversals to one URL", () => {
       assert.deepStrictEqual(sentEntries, [13])
       commit("first", url, "BackForwardCacheRestore")
       const first = frame.document!.id
-      yield* flushRestore(state)
+      yield* state.buffer.flush
       assert.deepStrictEqual(outcomes(back), [{ _tag: "Restored", document: first }])
       assert.deepStrictEqual(outcomes(forward), [])
       context("second-realm", 4)
       commit("second", url, "BackForwardCacheRestore")
-      yield* flushRestore(state)
+      yield* state.buffer.flush
       assert.deepStrictEqual(outcomes(back), [{ _tag: "Restored", document: first }])
       assert.deepStrictEqual(outcomes(forward), [{ _tag: "Restored", document: frame.document!.id }])
       assert.isEmpty(frame.navigations)
@@ -10286,12 +10278,12 @@ describe("CDP history restores whose context names another traversal", () => {
       context("one-realm", 2)
       commit("one", one, "BackForwardCacheRestore")
       const restoredOne = frame.document!.id
-      yield* flushRestore(state)
+      yield* state.buffer.flush
       assert.deepStrictEqual(outcomes(back), [{ _tag: "Restored", document: restoredOne }])
       assert.deepStrictEqual(outcomes(forward), [])
       context("two-realm", 4)
       commit("two", two, "BackForwardCacheRestore")
-      yield* flushRestore(state)
+      yield* state.buffer.flush
       assert.deepStrictEqual(outcomes(forward), [{ _tag: "Restored", document: frame.document!.id }])
       const realmDocuments = facts.flatMap((fact) =>
         fact._tag === "RealmAdded" && fact.kind._tag === "Window" ? [fact.kind.document] : []
