@@ -146,10 +146,12 @@ export const cancelRestoration = (navigable: NavigableEntry) => {
  * it, since a failed navigation's error page may still commit.
  */
 const finishRestoration = (navigable: NavigableEntry) => {
-  if (navigable.restoring === undefined) return
-  navigable.restoring.release()
-  navigable.restoring.keptDocument = true
-  Kit.unexpect(navigable.expected, navigable.restoring.navigation)
+  const restoring = navigable.restoring
+  if (restoring === undefined) return
+  // Releasing it resumes a traversal waiting on an iframe, which may give up the record itself
+  restoring.release()
+  restoring.keptDocument = true
+  Kit.unexpect(navigable.expected, restoring.navigation)
   navigable.restoring = undefined
 }
 
@@ -873,6 +875,7 @@ export const startNavigation = (
     status: undefined,
     ended: false
   }
+  if (!sameDocument && navigable.page !== navigable) navigable.page.restoring?.frames?.started(navigation)
   // It takes the document request Firefox sent before starting it, under another navigation's identity
   const held = expected === null || expected === undefined ? undefined : navigable.heldCommands.get(expected.id)
   if (held !== undefined) {

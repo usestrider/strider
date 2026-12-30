@@ -417,7 +417,12 @@ export const navigateIn = <E>(
       // Its stages, where they were kept: a navigation named with none would be named for nothing
       return Option.isSome(own) && Option.isSome(model.progress(own.value))
         ? stageOf(own.value)
-        : Option.some("The browser didn't answer the navigation before the deadline; it may have started")
+        : Option.some(
+          // A traversal is also waited for after the browser's reply, until it shows which frame it moved
+          Option.isNone(url) && !reloads
+            ? "The browser didn't show what the traversal did before the deadline; it may have started"
+            : "The browser didn't answer the navigation before the deadline; it may have started"
+        )
     }
     record.markSent()
     const started = yield* record.bound(
