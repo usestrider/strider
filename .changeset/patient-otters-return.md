@@ -1,5 +1,5 @@
 ---
-"@usestrider/browser": patch
+"@usestrider/browser": minor
 ---
 
 On Firefox, `page.back()` and `page.forward()` no longer return `None` after 1 s when the page is slow to load or adds

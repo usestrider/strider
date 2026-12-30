@@ -141,8 +141,8 @@ export const cancelRestoration = (navigable: NavigableEntry) => {
 
 /**
  * Releases the pending restoration's reservation without marking the navigable ambiguous: for a restoration whose
- * own navigation ended in the same document, or was refused, which has no realm left to produce. Other endings cancel it, since
- * a failed navigation's error page may still commit.
+ * own navigation ended in the same document, or was refused, which has no realm left to produce. Other endings cancel
+ * it, since a failed navigation's error page may still commit.
  */
 const finishRestoration = (navigable: NavigableEntry) => {
   if (navigable.restoring === undefined) return
