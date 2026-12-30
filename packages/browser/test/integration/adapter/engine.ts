@@ -6179,6 +6179,9 @@ i::before {
 <div class="face">x<section><h2 data-t class="u" style="--family: monospace">ήτα</h2></section></div>
 <div class="line">x<section><h2 data-t class="u" style="line-height: 45px">ήτα</h2></section></div>
 <div class="color" style="width: 1px; word-break: break-all">x<section><h2 data-t class="u">ήτα</h2></section></div>
+<div class="color">x<section><h2 data-t class="u">ή&rlm;τα</h2></section></div>
+<div class="color">x<section><h2 data-t class="u" style="width: 1px; word-break: break-all; transform: rotate(90deg)">ήτα</h2></section></div>
+<div class="color">x<section><h2 data-t class="u" style="width: 1px; word-break: break-all; text-indent: 30px; line-height: .25">ήτα</h2></section></div>
 </div>`
             )
             assert.deepStrictEqual(namesOf(yield* send(marked)), [
@@ -6212,6 +6215,10 @@ i::before {
               "ΗΤΑ",
               "ΗΤΑ",
               // A line break right after the letter is not a rule drawing it apart
+              "ΗΤΑ",
+              // A bidi boundary and separate lines can also give side-by-side rects
+              "Η\u200fΤΑ",
+              "ΗΤΑ",
               "ΗΤΑ"
             ])
           }), timeout)
