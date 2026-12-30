@@ -88,8 +88,13 @@ const liveRenderer = (target: TargetEntry): Send => (command) =>
  * Chromium lets one session per renderer process hold the locale and the time zone, and refuses any other's. The
  * renderer then already emulates one, so the refusal fails nothing.
  */
-export const heldElsewhere = (error: Protocol.ProtocolError): boolean =>
-  error.reason._tag === "Rejected" && error.reason.description.includes("override is already in effect")
+export const heldElsewhere = (error: Protocol.ProtocolError): boolean => {
+  if (error.reason._tag !== "Rejected") return false
+  const { description, method } = error.reason
+  return (method === "Emulation.setLocaleOverride" &&
+    description.includes("Another locale override is already in effect")) ||
+    (method === "Emulation.setTimezoneOverride" && description.includes("Timezone override is already in effect"))
+}
 
 const unlessHeld = <R>(effect: Effect.Effect<void, Protocol.ProtocolError, R>) =>
   effect.pipe(Effect.catchIf(heldElsewhere, () => Effect.void))
@@ -1704,7 +1709,8 @@ export const configureTarget = Effect.fnUntraced(
           yield* (target.overrideLock ??= Semaphore.makeUnsafe(1)).takeScoped(1)
           const overrides = state.registry.overrides(placement(page))
           const kinds = kindsFor(state, page, overrides)
-          // Written ahead of the settings, so it is answered before a session holding one can end
+          // Written ahead of the settings, so Chromium answers it before them. A session can still end with the answer
+          // unread, which leaves the renderer asked for and unknown
           if ((target.kind === "page" || target.kind === "iframe") && kinds.some(tracksRenderer)) {
             target.rendererAsked = true
             yield* setup.read(Runtime.getIsolateId(), (reply) => {
