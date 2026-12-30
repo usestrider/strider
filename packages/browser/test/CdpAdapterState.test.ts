@@ -1937,12 +1937,12 @@ describe("CDP input into an iframe that goes away", () => {
   const moved = ["child mousePressed", "page Input.setInterceptDrags", "child mouseMoved"]
 
   for (
-    const [next, event, written] of [
-      ["plain mouse move", { ...mouse("move", 0), x: 150 }, "child mouseMoved"],
-      ["wheel", { _tag: "Wheel", x: 150, y: 10, deltaX: 0, deltaY: 10, modifiers }, "child mouseWheel"],
+    const [next, events, written] of [
+      ["plain mouse move", Input.move(Input.make(), { x: 150, y: 10 }, 1), "child mouseMoved"],
+      ["wheel", [{ _tag: "Wheel", x: 150, y: 10, deltaX: 0, deltaY: 10, modifiers }], "child mouseWheel"],
       [
         "touch start",
-        { _tag: "Touch", type: "start", points: [{ id: 0, x: 150, y: 10 }], modifiers },
+        [{ _tag: "Touch", type: "start", points: [{ id: 0, x: 150, y: 10 }], modifiers }],
         "child touchStart"
       ]
     ] as const
@@ -1963,7 +1963,7 @@ describe("CDP input into an iframe that goes away", () => {
             ))
         })
         const before = sent.length
-        yield* CdpInput.dispatchInput(state, page.id, [event])
+        yield* CdpInput.dispatchInput(state, page.id, events)
         assert.deepStrictEqual(sent.slice(before), ["child dragCancel", written])
       }).pipe(Effect.scoped))
   }
