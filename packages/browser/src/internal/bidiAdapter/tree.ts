@@ -427,8 +427,10 @@ export const removeNavigable = (
   navigable: NavigableEntry,
   reason: L1Target.CloseReason,
   evidence: string
-) =>
-  Kit.removeNavigable(state.buffer, navigable, reason, evidence, (navigable, reason) => {
+) => {
+  // Updates a pending traversal holds are the page's own, applied while it is still there to report them
+  navigable.restoring?.disown?.()
+  return Kit.removeNavigable(state.buffer, navigable, reason, evidence, (navigable, reason) => {
     cancelRestoration(navigable)
     state.cache.reloads.delete(navigable.bidi)
     if (navigable.page === navigable) Carry.dropPage(state, navigable.bidi)
@@ -490,6 +492,7 @@ export const removeNavigable = (
       }
     }
   })
+}
 
 // ── Documents and navigations ─────────────────────────────────────────────────────────────────────────────
 
