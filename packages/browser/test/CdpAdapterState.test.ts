@@ -1573,6 +1573,14 @@ describe("CDP input into an iframe that goes away", () => {
       }).pipe(Effect.scoped))
   }
 
+  it.effect("fails a Shift-click whose iframe's session ends under its release on a page that lives", () =>
+    Effect.gen(function*() {
+      const { dispatch } = yield* setup("mouseReleased", "unmodelled")
+      const events = Input.click(Input.make(), { x: 10, y: 10 }, "left", 1, ["Shift"])
+      const error = yield* Effect.flip(dispatch(events, true))
+      assert.strictEqual(error.reason._tag === "Protocol" && error.reason.error.reason._tag, "SessionEnded")
+    }).pipe(Effect.scoped))
+
   it.effect("owes nothing after a gesture whose frame ended completes", () =>
     Effect.gen(function*() {
       const { dispatch } = yield* setup("mousePressed", "removed")
@@ -2678,7 +2686,15 @@ describe("CDP input with modifiers that closes its page", () => {
    * "after" its answer, before anything else is written. With `startHeld`, a touch's start is answered only by that
    * end.
    */
-  const setup = Effect.fnUntraced(function*(at: string, when: "under" | "after", nth = 1, startHeld = false) {
+  const setup = Effect.fnUntraced(function*(
+    at: string,
+    when: "under" | "after" | "unanswered" | "crashed",
+    nth = 1,
+    startHeld = false
+  ) {
+    // Whether the page was asked whether it is still there
+    let asked = false
+    let crash: () => void = () => {}
     const sent: Array<string> = []
     const ended = Deferred.makeUnsafe<never, Protocol.ProtocolError>()
     const failure = new Protocol.ProtocolError({ reason: new Protocol.SessionEnded({ why: "detached" }) })
@@ -2700,11 +2716,23 @@ describe("CDP input with modifiers that closes its page", () => {
       },
       send: (command: Protocol.Command<string, unknown, unknown>) =>
         Effect.suspend(() => {
+          if (command.method === "Runtime.evaluate") asked = true
           if (closed) return Effect.fail(failure)
           if (!command.method.startsWith("Input.dispatch")) return Effect.succeed({})
           const name = (command.params as { readonly type: string }).type
           sent.push(name)
           if (name === at && ++seen === nth) {
+            if (when === "unanswered") {
+              return Effect.fail(
+                new Protocol.ProtocolError({
+                  reason: new Protocol.NoReply({ method: command.method, timeout: Duration.millis(350) })
+                })
+              )
+            }
+            if (when === "crashed") {
+              crash()
+              return Effect.fail(crashedReply)
+            }
             close()
             return when === "under" ? Effect.fail(failure) : Effect.succeed({})
           }
@@ -2719,8 +2747,10 @@ describe("CDP input with modifiers that closes its page", () => {
       Targets.ended(state, wire, failure.reason as Protocol.SessionEnded)
       Deferred.doneUnsafe(ended, Effect.fail(failure))
     }
+    const handlers = Targets.register(Kit.handlers<State.Event>())
+    crash = () => handlers.apply("Inspector.targetCrashed", {}, { state, target, received: 1 })
     const send = (events: ReadonlyArray<Adapter.InputEvent>) => CdpInput.dispatchInput(state, page.id, events)
-    return { sent, send, close }
+    return { sent, send, close, asked: () => asked }
   })
 
   const shiftHeld = () => {
@@ -2793,6 +2823,22 @@ describe("CDP input with modifiers that closes its page", () => {
         assert.strictEqual(error.reason._tag, "Gone")
       }).pipe(Effect.scoped))
   }
+
+  it.effect("completes a click whose page crashes before Shift's release is answered, without asking it", () =>
+    Effect.gen(function*() {
+      const { asked, send } = yield* setup("keyUp", "crashed")
+      yield* send(click(Input.make(), ["Shift"]))
+      // A crashed page answers no call
+      assert.isFalse(asked())
+    }).pipe(Effect.scoped))
+
+  it.effect("fails a click whose Shift release times out after it landed, without asking the page", () =>
+    Effect.gen(function*() {
+      const { asked, send } = yield* setup("keyUp", "unanswered")
+      const error = yield* Effect.flip(send(click(Input.make(), ["Shift"])))
+      assert.strictEqual(error.reason._tag === "Protocol" && error.reason.error.reason._tag, "NoReply")
+      assert.isFalse(asked())
+    }).pipe(Effect.scoped))
 
   it.effect("fails a tap as the page gone where its end is written and its start never answered", () =>
     Effect.gen(function*() {

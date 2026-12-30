@@ -904,7 +904,8 @@ const isAccessKey = (state: State, { key, modifiers }: Extract<Adapter.InputEven
  * A gesture's own input is delivered once its last event, what comes before its modifiers are put back, is answered,
  * or is written and its session then ends; a tap's start must have been answered too, and a move with a button held
  * is delivered only once answered. From then on the page going completes the call, whichever later step finds it
- * gone. Before that, the call fails with the page gone.
+ * gone. Before that, the call fails with the page gone. A crashed iframe isn't an ended session: its crash fails what
+ * waits on it, and is no delivery of the input, except of the call's last command.
  *
  * A mouse, wheel, or touch command for a frame whose renderer has crashed isn't written: the call fails as where a
  * command waiting on the crash does, and owes no release of what that frame held.
@@ -987,7 +988,10 @@ export const dispatchInput = Effect.fnUntraced(
       }).pipe(
         Effect.tapError((error) =>
           Effect.sync(() => {
-            delivered ||= written && error.reason._tag === "SessionEnded"
+            // A crashed iframe fails what waits on it and keeps its session, which says nothing of the input. A call's
+            // last command still counts, as its session ending does
+            delivered ||= written && error.reason._tag === "SessionEnded" &&
+              (error.reason.why !== "crashed" || session === page.target.session || event === events.at(-1))
           })
         ),
         // Where keys follow, they say whether the page is still there to put them back on
@@ -1741,10 +1745,16 @@ export const dispatchInput = Effect.fnUntraced(
         // The keys that follow go to the page, which still holds what the gesture pressed or lifted around it
         yield* gesture(current + 1, "Key")
       })),
-      // Once the gesture is delivered, the page going ends the call, whichever later step finds it gone
+      // Once the gesture is delivered, the page going ends the call, whichever later step finds it gone. A crashed
+      // iframe or a deadline says nothing of the page going, and a busy page would hold the question
       Effect.catch(Effect.fnUntraced(function*(error) {
-        const gone = delivered &&
-          (page.ended || !(yield* pageAnswers(page).pipe(Effect.orElseSucceed(() => true))))
+        if (!delivered) return yield* Effect.fail(error)
+        // The page's own session ended under a command, or else an iframe's ended, as it does when the page closes
+        const lost = frameLost(error)
+        const gone = error.reason._tag === "Gone" ||
+          (lost !== "crashed" && error.reason._tag === "Protocol" &&
+            error.reason.error.reason._tag === "SessionEnded" &&
+            (page.ended || !(yield* pageAnswers(page).pipe(Effect.orElseSucceed(() => true)))))
         if (!gone) return yield* Effect.fail(error)
         terminal = true
       }))
