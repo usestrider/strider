@@ -1075,7 +1075,7 @@ export const childFrames = (name: string, backend: Layer.Layer<Browser.Browser, 
           })
           const frame = page.frame(page.locator("iframe").first)
           yield* frame.locator("input").press("a")
-          yield* Expect.toHaveText(frame.locator("p"), "down up", { timeout: "0 millis" })
+          assert.strictEqual(yield* frame.locator("p").evaluate((element) => element.textContent), "down up")
         }), timeout)
 
       it.effect("fails typing whose page closes while its iframe handles the first key", () =>
