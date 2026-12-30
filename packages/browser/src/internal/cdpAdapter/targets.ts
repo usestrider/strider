@@ -54,7 +54,7 @@ import * as HostBridge from "./hostBridge.ts"
 import * as Input from "./input.ts"
 import { frameDocument, targetKind } from "./mapping.ts"
 import { handOver } from "./network.ts"
-import { mayMissExtraInfo, releaseHeld } from "./responses.ts"
+import { mayMissExtraInfo, releaseHeld, reportReadiness } from "./responses.ts"
 import {
   autoAttachLock,
   closingOf,
@@ -62,6 +62,7 @@ import {
   ContextEntry,
   type ContextGate,
   credentialsScope,
+  type Deferrable,
   type DispatchContext,
   dispatchContext,
   type DocumentEntry,
@@ -78,6 +79,8 @@ import {
   placement,
   rendererGone,
   requestScope,
+  restorePending,
+  type Restoring,
   settlePendingLoss,
   settleWithoutWorkers,
   sizesOf,
@@ -86,6 +89,7 @@ import {
   type WindowSize,
   type WorkerGate
 } from "./state.ts"
+import { whileSwapping } from "./swapping.ts"
 import {
   addFrame,
   beforeUnloadRendererEnding,
@@ -94,6 +98,7 @@ import {
   endNavigation,
   endPage,
   newFrame,
+  releaseAfterTraversal,
   removeRealm
 } from "./tree.ts"
 
@@ -163,10 +168,11 @@ const attached = (
   state: State,
   parent: TargetEntry | undefined,
   params: Target.AttachedToTargetParams,
-  received: number
+  received: number,
+  held?: ProtocolClient.Session
 ) => {
   const key = params.sessionId as string as Protocol.SessionKey
-  const session = state.control.session(key)
+  const session = held ?? state.control.session(key)
   if (session === undefined) return
   const info = params.targetInfo
   const kind = targetKind(info.type)
@@ -242,6 +248,17 @@ const attached = (
       return
     }
     case "iframe": {
+      // A restore brings out-of-process frames back before it commits, under a page whose document is about to be
+      // replaced and frames the model doesn't have yet. The session stays held until the restore is over
+      const restoring = parent?.page
+      if (held === undefined && restoring !== undefined && !params.waitingForDebugger) {
+        if (restorePending(state, restoring)) {
+          ;(restoring.heldAttaches ??= []).push(() => {
+            if (state.control.received(key) === session) attached(state, parent, params, received, session)
+          })
+          return
+        }
+      }
       const known = state.frames.get(info.targetId)
       // Chromium leaves an out-of-process frame out of its parent's frame tree, so a client that attached after
       // the frame was added has seen no event for it: the frame is added under the parent its target names
@@ -893,6 +910,108 @@ export const restoreWorkers = (
   return Effect.raceFirst(visit(target), state.buffer.waitFor(() => left() ? true : undefined)).pipe(Effect.asVoid)
 }
 
+/**
+ * Reads a restored document's frames. Chromium announces only the page's own commit: a same-site frame comes back
+ * with its execution contexts alone, and the frame tree, which leaves out out-of-process frames, is what names it.
+ * Those attach before the commit, and are attached once the tree's frames are in. Events about frames not yet listed,
+ * `unlisted` since the incoming document took over among them, and contexts are kept meanwhile, and folded in the order
+ * received once the tree's frames are listed. The effect returned ends once the frames are listed, those attached
+ * inside them included.
+ */
+export const restoreFrames = (
+  state: State,
+  target: TargetEntry,
+  document: DocumentEntry,
+  unlisted: ReadonlyArray<Deferrable>
+): Effect.Effect<void> => {
+  const frame = document.frame
+  const page = frame.page
+  const restoring: Restoring = { unlisted: [...unlisted] }
+  page.restoring = restoring
+  const over = () => {
+    if (page.restoring === restoring) {
+      page.restoring = undefined
+      releaseAfterTraversal(state, page)
+    }
+  }
+  const install = (tree: Page.FrameTree, received: number) => {
+    const events = [...restoring.unlisted.splice(0), ...(target.orphans?.splice(0) ?? [])]
+      .sort((a, b) => a.received - b.received)
+    const dropped = new Set<Deferrable>()
+    // The tree says where a frame is, not how it got there, which only the frame's own events do
+    const list = (node: Page.FrameTree, parent: FrameEntry) => {
+      let child = state.frames.get(node.frame.id)
+      if (child === undefined) {
+        const own = events.filter((event) => event.frame === node.frame.id)
+        // Attached since the page was left, so its events say all there is of it, and of the frames inside it
+        if (own.some((event) => event.attaches)) return
+        // It has committed the tree's document since the page was left: its first commit adds it. What it said before
+        // was about the cached document, which is gone, and nothing names it
+        if (own.some((event) => event.commits === node.frame.loaderId)) {
+          const first = own.findIndex((event) => event.commits !== undefined)
+          for (const event of own.slice(0, first)) dropped.add(event)
+          return
+        }
+        child = addFrame(state, node.frame.id, parent, target)
+        const added = commit(
+          state,
+          child,
+          frameDocument(node.frame),
+          () => ({ _tag: "Adopted" }),
+          undefined,
+          "cdp:Page.getFrameTree",
+          received
+        )
+        // A frame that has started a load since is where its own events say; any other was cached, so it has loaded
+        if (!own.some((event) => event.restarts)) {
+          added.readiness = "complete"
+          reportReadiness(state, added, "complete")
+        }
+      }
+      // One at another document has that document's frames, not the tree's
+      if (child.document?.loaderId !== node.frame.loaderId) return
+      for (const each of node.childFrames ?? []) list(each, child)
+    }
+    for (const each of tree.childFrames ?? []) list(each, frame)
+    // Across frames, in the order the changes happened. One about a frame that is never listed does nothing
+    for (const event of events) {
+      if (!dropped.has(event)) event.fold()
+    }
+  }
+  const read = whileSwapping(target.session.sendSequenced(Page.getFrameTree())).pipe(
+    Effect.flatMap(({ received, result }) =>
+      state.control.run(Effect.suspend(() => {
+        const tree = result.frameTree
+        if (
+          frame.removed || frame.document !== document || target.ended || tree.frame.loaderId !== document.loaderId
+        ) return Effect.void
+        install(tree, received)
+        over()
+        return state.buffer.flush
+      }))
+    ),
+    // A read that fails leaves the restore with no same-site frames
+    Effect.ignore,
+    Effect.ensuring(state.control.run(Effect.suspend(() => {
+      over()
+      return state.buffer.flush
+    })))
+  )
+  // A frame inside an out-of-process one attaches on that frame's session as it is set up
+  const settled = new Set<TargetEntry>()
+  const attachedSettled: Effect.Effect<void> = Effect.suspend(() => {
+    const waiting = Array.from(state.targets.values()).filter((child) =>
+      child.kind === "iframe" && child.page === page && !settled.has(child)
+    )
+    if (waiting.length === 0) return Effect.void
+    return Effect.forEach(waiting, (child) => {
+      settled.add(child)
+      return state.control.settled(child.session)
+    }, { concurrency: "unbounded", discard: true }).pipe(Effect.andThen(attachedSettled))
+  })
+  return read.pipe(Effect.andThen(attachedSettled))
+}
+
 const snapshot = Effect.fnUntraced(function*(
   state: State,
   target: TargetEntry,
@@ -1102,7 +1221,24 @@ const snapshot = Effect.fnUntraced(function*(
         result === undefined || target.ended || (gone !== undefined && Deferred.isDoneUnsafe(gone)) ||
         (target.kind === "page" && page?.ended)
       ) return state.buffer.flush
+      // A resync during a traversal ends the incoming document's lead, since the commit that would may be among what
+      // was lost. The tree covers the `Page` events kept for it, but not the contexts of frames it lists: the resync
+      // leaves `Runtime` enabled, so Chromium doesn't announce them again
+      const resynced = target.kind === "page" ? page : undefined
+      // Taken first, since a navigation the tree ends drops them
+      const orphans = resynced === undefined ? undefined : target.orphans
+      if (resynced !== undefined) {
+        resynced.incoming = undefined
+        target.orphans = undefined
+      }
       installTree(state, target, result.frameTree, adopted, received)
+      if (resynced !== undefined) {
+        // After the tree, whose commit of a new document keeps the frames that document added
+        for (const child of state.navigables.get(resynced.id)?.children ?? []) child.incoming = false
+        for (const orphan of orphans ?? []) orphan.fold()
+        // The frames they are under are listed now, though the traversal may still be pending
+        for (const attach of resynced.heldAttaches?.splice(0) ?? []) attach()
+      }
       // A frame held before its first document shows none that the session committed
       if (!paused && target.kind === "iframe") target.origin = result.frameTree.frame.securityOrigin
       if (page !== undefined && target.kind === "page") {

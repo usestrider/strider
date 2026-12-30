@@ -84,6 +84,7 @@ const methods: { readonly [K in Method]: K extends Release ? typeof release : Ki
   navigate: write("the navigation"),
   reload: write("the reload"),
   traverse: write("the move through history"),
+  restored: read("the restored page's frames"),
   realm: read("the document's realm"),
   settled: read("the round trip"),
   closeBrowser: write("closing the browser"),

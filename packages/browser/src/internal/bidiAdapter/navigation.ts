@@ -987,15 +987,12 @@ export const traverse = Effect.fnUntraced(function*(state: State, id: L1Target.N
       entry.bidi,
       evidence
     )
+    // It had loaded before it was cached, and Firefox reports none of that again. A later `document.open()` is told
+    // by a readiness event on a document already complete.
+    document.interactive = true
+    document.complete = true
     addFrames(held, restoration.destroyed)
-    endNavigation(
-      state,
-      entry,
-      from === undefined
-        ? { _tag: "Committed", document: document.id, response: Option.none() }
-        : { _tag: "Restored", document: document.id },
-      evidence
-    )
+    endNavigation(state, entry, { _tag: "Restored", document: document.id }, evidence)
   }
   const pendingRealm = () => navigable.pendingRealms.find((pending) => !pending.ended && pending.world._tag === "Main")
   const restoration = {

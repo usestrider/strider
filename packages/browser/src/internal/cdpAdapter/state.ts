@@ -101,6 +101,11 @@ export const contextLock = (context: ContextEntry) => context.lifecycleLock ??= 
 export type TargetKind = "page" | "iframe" | "worker" | "service_worker" | "shared_worker" | "other"
 
 export interface TargetEntry {
+  /**
+   * While a restore may be under way, what arrived for contexts of frames the model doesn't have, in order: Chromium
+   * announces a restored frame only by its contexts, before the restore commits.
+   */
+  orphans?: Array<Orphan> | undefined
   event: DispatchContext
   /** An out-of-process iframe's, once a button event has gone to it: what {@link loseButton} marks gone. */
   holder?: Gestures.Holder | undefined
@@ -326,6 +331,15 @@ export interface PressedAt {
 }
 
 export interface PageEntry {
+  /** Set while a restored document's frames are being read from the browser. */
+  restoring?: Restoring | undefined
+  /**
+   * Set from the moment a traversal's incoming document takes over the session, which its contexts being cleared
+   * marks, until the page's commit.
+   */
+  incoming?: Incoming | undefined
+  /** Out-of-process frames attached while a restore may be under way, each to be attached once it is over. */
+  heldAttaches?: Array<() => void> | undefined
   readonly id: L1Target.NavigableId
   readonly targetId: string
   readonly context: ContextEntry
@@ -377,6 +391,8 @@ export interface PageEntry {
 }
 
 export interface FrameEntry extends Kit.NavigableNode<FrameEntry> {
+  /** Set on a frame the incoming document added before its commit, which that commit keeps. */
+  incoming?: boolean | undefined
   readonly frameId: string
   readonly page: PageEntry
   /** The session that owns the frame now: its page's, or its own when out of process. */
@@ -403,6 +419,8 @@ export interface FrameEntry extends Kit.NavigableNode<FrameEntry> {
 }
 
 export interface DocumentEntry {
+  /** Set on a restored document, and done once its frames and workers are listed. */
+  restored?: Deferred.Deferred<void> | undefined
   readonly id: L1Target.DocumentId
   readonly frame: FrameEntry
   loaderId: string | undefined
@@ -628,6 +646,50 @@ export interface NavigationEntry extends Kit.NavigationNode {
 
 export const canRestore = (navigation: NavigationEntry): boolean =>
   navigation.traversal && !navigation.sameDocument && !navigation.announced && navigation.failed === undefined
+
+/**
+ * Whether the page may be restoring a document from the back/forward cache: a traversal to another document is in
+ * flight, or one committed as a restore and the restored frames aren't read yet.
+ */
+export const restorePending = (state: State, page: PageEntry): boolean =>
+  page.restoring !== undefined || traversing(state, page)
+
+/** Whether a traversal of the page to another document is in flight. */
+export const traversing = (state: State, page: PageEntry): boolean =>
+  Array.from(state.navigables.get(page.id)?.navigations.values() ?? []).some((navigation) =>
+    navigation.traversal && !navigation.sameDocument && !navigation.ended
+  )
+
+/** What events say, while a restored document's frames are read, of frames not yet listed. */
+export interface Restoring {
+  readonly unlisted: Array<Deferrable>
+}
+
+/** What a traversal's incoming document says before the page's commit. */
+export interface Incoming extends Restoring {
+  /** The page's own events, which are about the incoming document, to fold once it is committed. */
+  readonly kept: Array<Deferrable>
+}
+
+/** An event kept to be folded once the frames are listed, with its receive sequence. */
+export interface Deferrable {
+  readonly received: number
+  readonly fold: () => void
+  /** The frame a kept `Page` event is about. */
+  readonly frame?: string | undefined
+  /** The loader of the document it committed in that frame. */
+  readonly commits?: string | undefined
+  /** Whether it starts that frame's load again. */
+  readonly restarts?: boolean | undefined
+  /** Whether it attaches that frame. */
+  readonly attaches?: boolean | undefined
+}
+
+/** An event of an execution context whose frame the model doesn't have yet. */
+export interface Orphan extends Deferrable {
+  readonly contextId: number
+  readonly uniqueId: string | undefined
+}
 
 export interface BeforeUnloadAttempt {
   readonly initiator: FrameEntry | undefined
@@ -1916,4 +1978,15 @@ export const loseButton = (state: State, target: TargetEntry) => {
   state.heldOver.delete(pageId)
   const pressed = state.pressedIn.get(pageId)
   if (pressed !== undefined) state.pressedIn.set(pageId, pressed.filter((each) => each.owner !== target))
+}
+
+/** Folds an event again later, as it was received. */
+export const deferred = <P>(
+  params: P,
+  event: Event,
+  handler: (params: P, event: Event) => void,
+  about?: Pick<Deferrable, "frame" | "commits" | "restarts" | "attaches">
+): Deferrable => {
+  const received = event.received
+  return { ...about, received, fold: () => handler(params, { ...event, received }) }
 }
