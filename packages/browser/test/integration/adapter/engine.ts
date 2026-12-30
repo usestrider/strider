@@ -6143,6 +6143,10 @@ i::before {
 .big h2, .tall h2 { font-size: 30px }
 .tall { font-size: 20px; line-height: 40px }
 .tall::first-letter { line-height: 2 }
+.tint::first-letter { color: var(--cap, green) }
+.face::first-letter { font-family: var(--family, serif) }
+.line { font-size: 20px; line-height: 20px }
+.line::first-letter { font-size: 1lh }
 </style>
 <button data-t class="c">one<div>two</div>three</button>
 <button data-t class="c">one<span style="display:inline-block">two</span>three</button>
@@ -6171,6 +6175,9 @@ i::before {
 <div class="color">x<section><h2 data-t class="u">ήτα</h2></section></div>
 <div class="u big">x<section><h2 data-t>ήτα</h2></section></div>
 <div class="u tall">x<section><h2 data-t>ήτα</h2></section></div>
+<div class="tint">x<section><h2 data-t class="u" style="--cap: orange">ήτα</h2></section></div>
+<div class="face">x<section><h2 data-t class="u" style="--family: monospace">ήτα</h2></section></div>
+<div class="line">x<section><h2 data-t class="u" style="line-height: 45px">ήτα</h2></section></div>
 </div>`
             )
             assert.deepStrictEqual(namesOf(yield* send(marked)), [
@@ -6196,6 +6203,10 @@ i::before {
               // An h2 is bold already: Firefox and WebKit can't see a rule that gives the letter nothing new
               adapter.info.protocol === "cdp" ? "ΉΤΑ" : "ΗΤΑ",
               // Outer rules that don't reach the h2, though WebKit computes them for its letter
+              "ΗΤΑ",
+              "ΗΤΑ",
+              "ΗΤΑ",
+              // The same outer rule computes to different values on the two blocks
               "ΗΤΑ",
               "ΗΤΑ",
               "ΗΤΑ"
