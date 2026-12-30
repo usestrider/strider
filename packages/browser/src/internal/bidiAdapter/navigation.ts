@@ -967,10 +967,13 @@ export const traverse = Effect.fnUntraced(function*(state: State, id: L1Target.N
     entry: NavigationEntry,
     realm: RealmEntry,
     url: string,
-    addFrames: (held: ReadonlyArray<HeldEvent>) => void
+    addFrames: (held: ReadonlyArray<HeldEvent>, ended: ReadonlySet<string>) => void
   ) => {
-    // The restored page may have changed its URL already: it is then found at the one the traversal was announced at
-    const from = navigable.past.get(url) ?? navigable.past.get(entry.url)
+    // A restored page that has changed its URL already, as the held history updates show, is looked for at the one the
+    // traversal was announced at first: the new one may be another document's
+    const from = (restoration.held.length === 0
+      ? undefined
+      : navigable.started.get(entry.url) ?? navigable.past.get(entry.url)) ?? navigable.past.get(url)
     // Taken before the commit, which ends the restoration
     const held = restoration.held.splice(0)
     const document = commit(
@@ -984,7 +987,7 @@ export const traverse = Effect.fnUntraced(function*(state: State, id: L1Target.N
       entry.bidi,
       evidence
     )
-    addFrames(held)
+    addFrames(held, restoration.destroyed)
     endNavigation(
       state,
       entry,
@@ -1000,6 +1003,8 @@ export const traverse = Effect.fnUntraced(function*(state: State, id: L1Target.N
     sameDocumentThrough: undefined as number | undefined,
     keptDocument: false,
     held: [] as Array<HeldEvent>,
+    created: new Set<NavigableEntry>(),
+    destroyed: new Set<string>(),
     release: () => RestoredEvents.release(state, restoration.held),
     arrived: (realm: RealmEntry) => {
       if (replied) state.buffer.later(complete(realm))

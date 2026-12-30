@@ -110,6 +110,7 @@ export const register = (handlers: Kit.Handlers<Event>) => {
       }
       const known = state.navigables.has(params.context)
       const navigable = addNavigable(state, params, state.adopting)
+      if (!known && navigable !== undefined) RestoredEvents.frameAdded(navigable)
       // A page the session's cache setting doesn't suit, as one in a context without routes while another
       // context's bypass the cache, gets its own once the fold has delivered it
       if (!known && navigable !== undefined && navigable.parent === undefined) {
@@ -127,6 +128,7 @@ export const register = (handlers: Kit.Handlers<Event>) => {
         Windows.unpark(state, params.context)
         return
       }
+      if (navigable.parent !== undefined) RestoredEvents.frameEnded(navigable)
       // A recording of the page is stopped, which still finishes its file once the page is gone
       if (navigable.parent === undefined) Capture.pageEnded(state, params.context)
       removeNavigable(

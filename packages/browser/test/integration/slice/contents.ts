@@ -12,6 +12,7 @@ import {
   CookieJar,
   Deadline,
   Diagnostics,
+  Dialog,
   Expect,
   FileInput,
   JSHandle,
@@ -7846,6 +7847,9 @@ document.getElementById("form").addEventListener("submit", (event) => {
                 `addEventListener("pageshow", (event) => {` +
                 `if (!event.persisted) return;` +
                 `history.replaceState(null, "", url + "&shown=" + ++shown);` +
+                // The second restore raises an alert from a frame it has only just appended
+                `if (shown === 2) { const alerting = document.createElement("iframe");` +
+                `document.body.append(alerting); alerting.contentWindow.alert("restored"); alerting.remove() }` +
                 `if (document.getElementById("late")) return;` +
                 `const frame = document.createElement("iframe"); frame.id = "late";` +
                 `frame.src = ${JSON.stringify(late)}; frame.onload = () => { frame.dataset.loaded = "" };` +
@@ -7853,6 +7857,12 @@ document.getElementById("form").addEventListener("submit", (event) => {
             )
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* SharedContext.newPage
+              const alerts: Array<string> = []
+              yield* Dialog.handle(page, (dialog) =>
+                Effect.suspend(() => {
+                  alerts.push(dialog.message)
+                  return Dialog.acceptAll(dialog)
+                }))
               const readsInner = Effect.gen(function*() {
                 const tree = yield* page.frames
                 assert.strictEqual(tree.children[0]?.url, sameSite)
@@ -7894,6 +7904,7 @@ document.getElementById("form").addEventListener("submit", (event) => {
               yield* page.goto(fixtureUrl(origin, "last"), { waitUntil: "load" })
               yield* restores(page.back())
               assert.strictEqual(yield* page.url, `${framed}&shown=2`)
+              assert.deepStrictEqual(alerts, ["restored"])
               assert.strictEqual((yield* page.frames).children.length, 2)
               yield* readsInner
               yield* readsLate
