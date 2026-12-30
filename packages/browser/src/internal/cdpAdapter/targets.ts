@@ -1205,9 +1205,12 @@ const snapshot = Effect.fnUntraced(function*(
         result === undefined || target.ended || (gone !== undefined && Deferred.isDoneUnsafe(gone)) ||
         (target.kind === "page" && page?.ended)
       ) return state.buffer.flush
-      // A resync during a traversal replaces what was said since the incoming document took over: the tree covers
-      // it, and the commit that would end that lead may be among what was lost
+      // A resync during a traversal ends the incoming document's lead, since the commit that would may be among what
+      // was lost. The tree covers the `Page` events kept for it, but not the contexts of frames it lists: the resync
+      // leaves `Runtime` enabled, so Chromium doesn't announce them again
       const resynced = target.kind === "page" ? page : undefined
+      // Taken first, since a navigation the tree ends drops them
+      const orphans = resynced === undefined ? undefined : target.orphans
       if (resynced !== undefined) {
         resynced.incoming = undefined
         target.orphans = undefined
@@ -1216,6 +1219,7 @@ const snapshot = Effect.fnUntraced(function*(
       if (resynced !== undefined) {
         // After the tree, whose commit of a new document keeps the frames that document added
         for (const child of state.navigables.get(resynced.id)?.children ?? []) child.incoming = false
+        for (const orphan of orphans ?? []) orphan.fold()
         // The frames they are under are listed now, though the traversal may still be pending
         for (const attach of resynced.heldAttaches?.splice(0) ?? []) attach()
       }
