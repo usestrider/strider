@@ -577,7 +577,7 @@ const focusScene = Effect.fnUntraced(function*(
           return Effect.as(
             event("script.realmCreated", {
               realm,
-              origin: "null",
+              origin: context === "frame" ? "http://localhost" : "http://127.0.0.1",
               context,
               type: "window",
               userContext: "default",
@@ -680,6 +680,47 @@ describe("BiDi keys that name no frame", () => {
       // The same document still has the cross-site iframe focused. A fresh lookup can see it.
       yield* onPage(pressed)
       assert.deepStrictEqual(sent, ["frame keyDown a", "frame keyUp a"])
+    }))
+
+  it.effect("are not sent after one lookup refused with nothing changed", () =>
+    Effect.gen(function*() {
+      let lookups = 0
+      const { onPage, sent } = yield* focusScene(() => {
+        lookups++
+        return refusedLookup("NoSuchObject")
+      })
+      const error = yield* Effect.flip(onPage(pressed))
+      assert.isTrue(error._tag === "AdapterError" && error.unsent === true)
+      assert.strictEqual(lookups, 1)
+      assert.deepStrictEqual(sent, [])
+    }))
+
+  it.effect("search again for a document replaced after its realm ended", () =>
+    Effect.gen(function*() {
+      let first = true
+      let replace: Effect.Effect<void> = Effect.void
+      const { focus, onPage, sent, state } = yield* focusScene((context, event) => {
+        if (context !== "frame" || !first) return undefined
+        first = false
+        return event("script.realmDestroyed", { realm: "utility-2" }).pipe(
+          Effect.andThen(replace),
+          Effect.andThen(refusedLookup("Unrecognized"))
+        )
+      })
+      yield* nest(state, focus)
+      replace = Effect.sync(() => {
+        Tree.commit(
+          state,
+          state.navigables.get("frame")!,
+          "http://localhost/next",
+          "http://localhost",
+          { _tag: "Navigation", navigation: "next" as never },
+          undefined,
+          "test"
+        )
+      })
+      yield* onPage(pressed)
+      assert.deepStrictEqual(sent, ["inner keyDown a", "inner keyUp a"])
     }))
 
   it.effect("report invalid key actions even if the iframe has since been removed", () =>

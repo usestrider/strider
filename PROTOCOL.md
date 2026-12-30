@@ -176,11 +176,13 @@ interface ErrorMatcher {
   Firefox gives a key only to the focused element of the named context's process, so on a page that holds a cross-site
   frame the adapter follows the focused element down, frame by frame, until a context that holds no cross-site frame or
   whose focused element holds no frame, and sends the keys to the outermost context of that one's site. Where a lookup
-  finds what it asked gone, it starts again from the page if that document has been replaced or its frame removed, and
-  otherwise ends where it is. The answer may be out of date by the time the keys are sent: a context already removed
+  finds what it asked gone, it starts again from the page if that document has been replaced, its frame removed, or the
+  realm the lookup ran in has ended, and otherwise fails with the lookup's error, nothing sent. The answer may be out of
+  date by the time the keys are sent: a context already removed
   when the search ends is searched for again, nothing having been sent; a navigation that starts from the search on
-  explains a refusal, as one that starts during the input does; and keys refused by a context that has been removed by
-  then went with it, and are not sent again, only their releases, to the page. Input that only releases keys needs no
+  explains a refusal, as one that starts during the input does; and keys a context that has been removed by then refuses
+  as `no such frame` or with Firefox's unrecognized error went with it, and are not sent again, only their releases, to
+  the page. Any other refusal reaches the caller. Input that only releases keys needs no
   search: it goes to the page, and each key is released where it is down. A page with no cross-site frame costs no call,
   its keys going to its own context. A page's new document may be in a browsing context of its own, holding no key,
   while BiDi's id for it stays

@@ -281,9 +281,10 @@ const focusedFrame = Effect.fnUntraced(function*(state: State, document: Documen
  * Where the keys go that name no frame. Firefox gives a key to the focused element of the named context's process, and
  * a frame of another site is in another one, so a page holding such a frame (`crossesSite`) has its focus followed
  * down, until a context that holds none, or whose focused element holds no frame. Where a lookup finds what it asked
- * gone, the search starts again from the page if the document asked has been replaced or its frame removed, and ends
- * where it is otherwise. It also starts again if the context it found has been removed by the time it ends, as nothing
- * has been sent. A page with no cross-site frame costs no call.
+ * gone, the search starts again from the page if something has changed: the document asked was replaced, its frame
+ * removed, or the realm the lookup ran in has ended. Otherwise it fails, so no key goes anywhere the focus wasn't
+ * found to be. It also starts again if the context it found has been removed by the time it ends, as nothing has been
+ * sent. A page with no cross-site frame costs no call.
  */
 const focusedContext = Effect.fnUntraced(function*(state: State, page: NavigableEntry) {
   let at = page
@@ -294,9 +295,14 @@ const focusedContext = Effect.fnUntraced(function*(state: State, page: Navigable
         // A frame can go before its sandbox is made, which is the same as its going later
         reportingGone(state, page, at === page, document.id),
         Effect.catch((error) => {
-          if (error.reason._tag !== "Gone" || error.reason.target._tag === "Page") return Effect.fail(error)
-          const changed = at.removed || at.document !== document
-          return Effect.succeed(changed && !page.removed ? "again" as const : undefined)
+          if (error.reason._tag !== "Gone" || error.reason.target._tag === "Page" || page.removed) {
+            return Effect.fail(error)
+          }
+          const { target } = error.reason
+          // A realm the model still shows as live hasn't ended, whatever the browser answered
+          const changed = at.removed || at.document !== document ||
+            (target._tag === "Realm" && state.realmsById.get(target.id)?.ended !== false)
+          return changed ? Effect.succeed("again" as const) : Effect.fail(error)
         })
       )
       if (next === undefined) break
@@ -902,11 +908,11 @@ export const dispatchInput = Effect.fnUntraced(
             error.reason._tag === "Rejected" && error.reason.reason === "NoSuchFrame" && to.removed &&
             to.parent !== undefined && !removedBefore.has(to)
           ) return Effect.as(ranUntilRemoved(state, source), false)
-          // Keys sent to the frame the focus was found in went with it, whatever the refusal says, as when a
-          // navigation pending before the lookup removes it
+          // Keys sent to the frame the focus was found in went with it where the refusal is one its removal explains,
+          // as when a navigation pending before the lookup removes it
           if (
-            frame === undefined && source.type === "key" && error.reason._tag === "Rejected" && to.removed &&
-            to.parent !== undefined && !removedBefore.has(to)
+            frame === undefined && source.type === "key" && error.reason._tag === "Rejected" &&
+            error.reason.reason === "Unrecognized" && to.removed && to.parent !== undefined && !removedBefore.has(to)
           ) return Effect.as(ranUntilRemoved(state, source), false)
           // Firefox refuses actions for a page that closed before it took them, as a press whose handler closes
           // the page leaves its release: that is the page gone, for its reason
