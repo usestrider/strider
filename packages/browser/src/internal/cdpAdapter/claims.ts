@@ -98,13 +98,20 @@ export const make = (
     dialogs: Effect.fnUntraced(
       function*(id) {
         const page = yield* pageOf(state, id)
-        // Added first, so it runs once the connection below has closed its session on the page
-        yield* Effect.addFinalizer(() => sideSessionClosed(state, page.target))
         const identity = yield* client
-        const { sessionId } = yield* Target.attachToTarget({
-          targetId: page.targetId as Target.TargetID,
-          flatten: true
-        }).pipe(Protocol.on(identity.browser))
+        // Detached and answered before the settings are sent again: closing the connection alone says nothing of
+        // when Chromium has reset them
+        const { sessionId } = yield* Effect.acquireRelease(
+          Target.attachToTarget({ targetId: page.targetId as Target.TargetID, flatten: true }).pipe(
+            Protocol.on(identity.browser)
+          ),
+          ({ sessionId }) =>
+            Target.detachFromTarget({ sessionId }).pipe(
+              Protocol.on(identity.browser),
+              Effect.ignore,
+              Effect.andThen(sideSessionClosed(state, page.target))
+            )
+        )
         const session = yield* identity.session(sessionId)
         const found: Array<{ readonly kind: L1Page.Prompt["kind"]; readonly message: string }> = []
         const opened = yield* session.subscribe(Page.javascriptDialogOpening)
