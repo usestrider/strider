@@ -92,7 +92,8 @@ const owedRelease = (
 
 /**
  * The events of a failed dispatch that may still need doing: none where the browser accepted them all, only the keys
- * it didn't accept where {@link frameTookPointer}, and otherwise those after the ones {@link answered}.
+ * it didn't accept where the frame took the pointer ({@link frameTookPointer}), and otherwise those after the ones
+ * {@link answered}.
  */
 const stillOpen = (events: ReadonlyArray<Adapter.InputEvent>): ReadonlyArray<Adapter.InputEvent> => {
   if (isAcknowledged(events)) return []
