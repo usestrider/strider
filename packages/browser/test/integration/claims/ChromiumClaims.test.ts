@@ -29,6 +29,7 @@ import * as Layer from "effect/Layer"
 import * as Logger from "effect/Logger"
 import * as Option from "effect/Option"
 import * as Redacted from "effect/Redacted"
+import * as Schedule from "effect/Schedule"
 import * as Schema from "effect/Schema"
 import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
@@ -269,6 +270,32 @@ describe("Chromium claims", () => {
               !infos.some((info) =>
                 info.targetId === saved.target.targetId || info.targetId === saved.tab.targetId
               ))
+          }),
+        60_000
+      )
+
+      it.effect(
+        "keeps print and offline emulation after identifying the tab for a page claim",
+        () =>
+          Effect.gen(function*() {
+            const browser = yield* launch
+            const { origin } = yield* serve
+            yield* Effect.scoped(Effect.gen(function*() {
+              const context = yield* api.UserContext.create({ reclaimable: true })
+              const page = yield* context.newPage
+              yield* page.goto(`${origin}/before`)
+              yield* page.emulate({ media: { type: "print" }, network: "offline" })
+              const read = page.evaluateInMainWorld(() => [matchMedia("print").matches, navigator.onLine])
+              assert.deepStrictEqual(yield* read, [true, false])
+              // Identifying the tab attaches a second session to its page, then detaches it.
+              yield* api.Page.claim(page)
+              const after = yield* read.pipe(Effect.repeat({
+                until: ([print, online]) => print === true && !online,
+                schedule: Schedule.spaced("50 millis"),
+                times: 100
+              }))
+              assert.deepStrictEqual(after, [true, false])
+            })).pipe(Effect.provide(browser.connect))
           }),
         60_000
       )
