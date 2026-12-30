@@ -12683,8 +12683,11 @@ describe("CDP settings that frames of a renderer share", () => {
     function*(
       drain: Effect.Effect<void>,
       renderers: ReadonlyArray<string>,
-      overrides: ReadonlyArray<Adapter.Override>
+      overrides: ReadonlyArray<Adapter.Override>,
+      // How many of the first sessions are pages; the rest are the first page's frames
+      pageCount = 1
     ) {
+      const pages: Array<Page.Id> = []
       const browser = yield* makeBrowser
       const commands: Array<Sent> = []
       let holdCpu = false
@@ -12730,18 +12733,23 @@ describe("CDP settings that frames of a renderer share", () => {
           yield* browser.receive({ id: command.id, sessionId: command.sessionId, result })
         }
       }).pipe(Effect.forkScoped)
-      const adapter = yield* CdpAdapter.connect(browser.transport, { ownership: "attached", sink: () => Effect.void })
+      const adapter = yield* CdpAdapter.connect(browser.transport, {
+        ownership: "attached",
+        sink: (fact) =>
+          Effect.sync(() => {
+            if (fact._tag === "PageAdded") pages.push(fact.page)
+          })
+      })
       for (const override of overrides) {
         yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
           _tag: "Override",
           override
         }).pipe(Effect.provideService(Scope.Scope, yield* Effect.scope))
       }
-      // The first session is the page's, the rest its frames'
       for (const [at] of renderers.entries()) {
-        const type = at === 0 ? "page" : "iframe"
+        const type = at < pageCount ? "page" : "iframe"
         yield* browser.receive({
-          ...(at === 0 ? {} : { sessionId: "S1" }),
+          ...(type === "page" ? {} : { sessionId: "S1" }),
           method: "Target.attachedToTarget",
           params: {
             sessionId: `S${at + 1}`,
@@ -12751,9 +12759,9 @@ describe("CDP settings that frames of a renderer share", () => {
               title: "",
               url: "",
               attached: true,
-              ...(at === 0 ? {} : { parentFrameId: "T1" })
+              ...(type === "page" ? {} : { parentFrameId: "T1" })
             },
-            waitingForDebugger: at !== 0
+            waitingForDebugger: type === "iframe"
           }
         }).pipe(Effect.andThen(browser.delivered), Effect.andThen(drain))
       }
@@ -12815,7 +12823,30 @@ describe("CDP settings that frames of a renderer share", () => {
         yield* browser.delivered
         yield* drain
       })
-      return { commands, detach, leaveDuringRestore, move, moveAgain, moveWhileSiblingBusy, since }
+      const changeSiteDuringRestore = Effect.gen(function*() {
+        yield* navigate("first")
+        holdCpu = true
+        yield* detach(3)
+        assert.isDefined(cpu)
+        holdCpu = false
+        // Another site, in the same renderer, while the restore still holds the override lock
+        yield* navigate("next")
+        yield* browser.receive({ id: cpu!.id, sessionId: "S2", result: {} })
+        yield* browser.delivered
+        yield* drain
+      })
+      return {
+        adapter,
+        changeSiteDuringRestore,
+        commands,
+        detach,
+        leaveDuringRestore,
+        move,
+        moveAgain,
+        moveWhileSiblingBusy,
+        pages,
+        since
+      }
     }
   )
 
@@ -12849,6 +12880,41 @@ describe("CDP settings that frames of a renderer share", () => {
           command.sessionId === "S2" && command.method === "Emulation.setScriptExecutionDisabled"
         )
         assert.deepStrictEqual(scripts.map((command) => command.params), [])
+      })
+    ))
+
+  it.effect("disable a frame's scripts again when it changes site within its renderer during that wait", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const { changeSiteDuringRestore, since } = yield* framed(drain, ["main", "first", "first"], settings)
+        yield* changeSiteDuringRestore
+        const scripts = since().filter((command) =>
+          command.sessionId === "S2" && command.method === "Emulation.setScriptExecutionDisabled"
+        )
+        assert.deepStrictEqual(scripts.map((command) => command.params), [{ value: false }, { value: true }])
+      })
+    ))
+
+  it.effect("send a page its locale again when another page in its renderer releases one", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const { adapter, pages, since } = yield* framed(drain, ["main", "main"], [], 2)
+        const declare = Effect.fnUntraced(function*(page: Page.Id, scope: Scope.Scope) {
+          yield* adapter.declare({ _tag: "Page", page }, {
+            _tag: "Override",
+            override: { _tag: "Locale", locale: "fr-FR" }
+          }).pipe(Effect.provideService(Scope.Scope, scope))
+        })
+        const released = yield* Scope.make()
+        yield* declare(pages[0]!, released)
+        yield* declare(pages[1]!, yield* Effect.scope)
+        const sent = () =>
+          since().filter((command) => command.sessionId === "S2" && command.method === "Emulation.setLocaleOverride")
+        const before = sent().length
+        yield* Scope.close(released, Exit.void)
+        // Nothing else arrives on the connection
+        yield* drain
+        assert.deepStrictEqual(sent().slice(before).map((command) => command.params), [{ locale: "fr-FR" }])
       })
     ))
 
