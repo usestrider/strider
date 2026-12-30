@@ -18,7 +18,6 @@ import type * as Network from "../../bidi-protocol/Network.ts"
 import type * as Script from "../../bidi-protocol/Script.ts"
 import type * as Dialog from "../../Dialog.ts"
 import type * as Download from "../../Download.ts"
-import type * as Keyboard from "../../Keyboard.ts"
 import type * as NetworkRequest from "../../NetworkRequest.ts"
 import * as NetworkResponse from "../../NetworkResponse.ts"
 import type * as PageNavigation from "../../PageNavigation.ts"
@@ -622,9 +621,9 @@ export interface HandleEntry {
  * Puts in doubt what a context is recorded to hold, where Firefox may hold other keys than the record says: the
  * modifiers recorded as down, or with `all`, every one recorded.
  */
-export const doubt = (held: Map<Keyboard.Modifier, Input.Modifier> | undefined, all = false): void => {
-  for (const [name, { state, value }] of held ?? []) {
-    if (all || state === "down") held!.set(name, { value, state: "unknown" })
+export const doubt = (held: Input.ContextKeys | undefined, all = false): void => {
+  for (const [slot, { state, value }] of held ?? []) {
+    if (all || state === "down") held!.set(slot, { value, state: "unknown" })
   }
 }
 
@@ -681,11 +680,12 @@ export interface State extends Kit.Ending {
    */
   readonly pointerIn: Map<L1Target.NavigableId, NavigableEntry>
   /**
-   * The modifiers each context was last sent down, by page and by the context's BiDi id, which Firefox keeps by the
-   * context a command names, so input gives a context those its events carry (`dispatchInput`). Kept until the page
-   * ends: a frame restored with its page from the back/forward cache brings back the keys it had.
+   * The keys each context was last sent, by page and by the context's BiDi id, which Firefox keeps by the context a
+   * command names, so input gives a context the modifiers its events carry, and releases a key where it is down
+   * (`dispatchInput`). A key other than a modifier is kept only while it may be down. Kept until the page ends: a frame
+   * restored with its page from the back/forward cache brings back the keys it had.
    */
-  readonly modifiersIn: Map<L1Target.NavigableId, Map<string, Map<Keyboard.Modifier, Input.Modifier>>>
+  readonly keysIn: Map<L1Target.NavigableId, Map<string, Input.ContextKeys>>
   readonly navigablesById: Map<L1Target.NavigableId, NavigableEntry>
   /**
    * Navigable ids given out before their navigable is known: an attached browser can list a popup before the page
@@ -839,7 +839,7 @@ export const make = (options: {
     mouseCapture: new Map(),
     touchCapture: new Map(),
     pointerIn: new Map(),
-    modifiersIn: new Map(),
+    keysIn: new Map(),
     endedPages: new Map(),
     documents: new Map(),
     captures: new Set(),

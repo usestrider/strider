@@ -879,42 +879,50 @@ export const childFrames = (name: string, backend: Layer.Layer<Browser.Browser, 
           }), timeout)
       }
 
-      it.effect("releases a key held in a cross-site iframe after the focus has moved to the page", () =>
-        Effect.gen(function*() {
-          const { crossSite, origin } = yield* site
-          const page = yield* SharedContext.newPage
-          yield* page.goto(
-            fixtureUrl(origin, `<input id="outer"><iframe src="${fixtureUrl(crossSite, keyLog)}"></iframe>`),
-            { waitUntil: "load" }
-          )
-          const frame = page.frame(page.locator("iframe"))
-          const input = frame.locator("input")
-          yield* input.focus()
-          const x = yield* page.keyboard.hold("x")
-          yield* page.locator("#outer").focus()
-          yield* x.release
-          yield* input.focus()
-          // Were `x` still down in the iframe, this press would arrive as a repeat
-          yield* page.keyboard.press("x")
-          yield* Expect.toHaveText(frame.locator("p"), "x x").pipe(Deadline.within("3 seconds"))
-        }), timeout)
+      it.effect(
+        "releases a key held in a cross-site iframe after the focus has moved to the page",
+        () =>
+          Effect.gen(function*() {
+            const { crossSite, origin } = yield* site
+            const page = yield* SharedContext.newPage
+            yield* page.goto(
+              fixtureUrl(origin, `<input id="outer"><iframe src="${fixtureUrl(crossSite, keyLog)}"></iframe>`),
+              { waitUntil: "load" }
+            )
+            const frame = page.frame(page.locator("iframe"))
+            const input = frame.locator("input")
+            yield* input.focus()
+            const x = yield* page.keyboard.hold("x")
+            yield* page.locator("#outer").focus()
+            yield* x.release
+            yield* input.focus()
+            // Were `x` still down in the iframe, this press would arrive as a repeat
+            yield* page.keyboard.press("x")
+            yield* Expect.toHaveText(frame.locator("p"), "x x").pipe(Deadline.within("3 seconds"))
+          }),
+        timeout
+      )
 
       // WebKit's keys into a frame of the page's site inside a cross-site one aren't Strider's to route
       if (name !== "WebKit") {
-        it.effect("types page.keyboard's keys into an iframe of the page's site inside a cross-site one", () =>
-          Effect.gen(function*() {
-            const { crossSite, origin } = yield* site
-            const middle = `<iframe src="${fixtureUrl(origin, keyLog)}"></iframe>`
-            const page = yield* SharedContext.newPage
-            yield* page.goto(fixtureUrl(origin, `<iframe src="${fixtureUrl(crossSite, middle)}"></iframe>`), {
-              waitUntil: "load"
-            })
-            const outer = page.frame(page.locator("iframe"))
-            const frame = outer.frame(outer.locator("iframe"))
-            yield* frame.locator("input").press("a")
-            yield* page.keyboard.press("c")
-            yield* Expect.toHaveText(frame.locator("p"), "a c").pipe(Deadline.within("3 seconds"))
-          }), timeout)
+        it.effect(
+          "types page.keyboard's keys into an iframe of the page's site inside a cross-site one",
+          () =>
+            Effect.gen(function*() {
+              const { crossSite, origin } = yield* site
+              const middle = `<iframe src="${fixtureUrl(origin, keyLog)}"></iframe>`
+              const page = yield* SharedContext.newPage
+              yield* page.goto(fixtureUrl(origin, `<iframe src="${fixtureUrl(crossSite, middle)}"></iframe>`), {
+                waitUntil: "load"
+              })
+              const outer = page.frame(page.locator("iframe"))
+              const frame = outer.frame(outer.locator("iframe"))
+              yield* frame.locator("input").press("a")
+              yield* page.keyboard.press("c")
+              yield* Expect.toHaveText(frame.locator("p"), "a c").pipe(Deadline.within("3 seconds"))
+            }),
+          timeout
+        )
       }
 
       for (const where of ["same-site", "cross-site"] as const) {

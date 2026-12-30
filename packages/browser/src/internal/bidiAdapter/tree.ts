@@ -469,7 +469,7 @@ export const removeNavigable = (
     state.mouseCapture.delete(navigable.id)
     state.touchCapture.delete(navigable.id)
     state.pointerIn.delete(navigable.id)
-    state.modifiersIn.delete(navigable.id)
+    state.keysIn.delete(navigable.id)
     if (navigable.document !== undefined) {
       navigable.document.emittedLogs.console.clear()
       navigable.document.emittedLogs.javascript.clear()
@@ -556,7 +556,7 @@ export const commit = (
   cancelRestoration(navigable)
   // The page's new document may be in a browsing context of its own, which holds no key. A frame's context keeps its
   // keys across its documents
-  if (navigable.parent === undefined) doubt(state.modifiersIn.get(navigable.id)?.get(navigable.bidi))
+  if (navigable.parent === undefined) doubt(state.keysIn.get(navigable.id)?.get(navigable.bidi))
   navigable.restorationAmbiguous = false
   navigable.navigationAmbiguous = false
   const old = navigable.document
@@ -1145,7 +1145,7 @@ export const restoreWithFrames = (
         state.buffer.run(() => {
           // A restored page brings back the browsing contexts it was cached with, its frames' too, holding the keys
           // they had then
-          for (const held of state.modifiersIn.get(navigable.id)?.values() ?? []) doubt(held, true)
+          for (const held of state.keysIn.get(navigable.id)?.values() ?? []) doubt(held, true)
           commit((held, ended) => addFrames(state, navigable, tree, held, ended))
         })
       )

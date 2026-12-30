@@ -150,6 +150,27 @@ const crossSiteFrame = Effect.fnUntraced(function*(
   return { state, page, frame }
 })
 
+/** Answers a lookup of the focus in a context where nothing is focused. */
+const unfocused = (
+  command: { readonly method: string; readonly params: any },
+  event: (method: string, params: unknown) => Effect.Effect<void>
+): Effect.Effect<unknown> => {
+  if (command.method !== "script.evaluate") return Effect.succeed({ type: "success", result: { type: "null" } })
+  const { context, sandbox } = command.params.target
+  const realm = `utility-${context}`
+  return Effect.as(
+    event("script.realmCreated", {
+      realm,
+      origin: "null",
+      context,
+      type: "window",
+      userContext: "default",
+      sandbox
+    }),
+    { type: "success", realm, result: { type: "undefined" } }
+  )
+}
+
 describe("BiDi input into a frame of another site", () => {
   // As recorded from Firefox 158.0 for a click whose `mousedown` navigates the frame to the page's site: the frame
   // gets the press, its navigation starts, its realm is replaced, and then the whole command is refused. The frame
@@ -244,6 +265,7 @@ describe("BiDi input's modifiers in each context", () => {
     const sent: Array<string> = []
     const { frame, page, state } = yield* crossSiteFrame((command, event) =>
       Effect.suspend(() => {
+        if (command.method !== "input.performActions") return unfocused(command, event)
         const actions = described(command.params)
         sent.push(...actions)
         return reply(actions, event) ?? Effect.succeed({})
@@ -948,7 +970,7 @@ const dispatching = Effect.fnUntraced(function*(
   const { frame, page, state } = yield* crossSiteFrame((command, event) =>
     Effect.gen(function*() {
       emit = event
-      if (command.method !== "input.performActions") return {}
+      if (command.method !== "input.performActions") return yield* unfocused(command, event)
       const source = command.params.actions[0]
       const performed = {
         context: command.params.context,

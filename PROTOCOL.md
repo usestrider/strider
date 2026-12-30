@@ -158,14 +158,23 @@ interface ErrorMatcher {
   element; for a frame its caller names, those contexts and their origins come from the frame's path, as for input
   that names no frame they come from the hit test. Firefox keeps
   held keys by the context a command names, and takes a pointer or key event's modifiers from that context's keys, not
-  from any flags. So the BiDi adapter records the modifiers it last left in each context, and before it sends input to
-  one, presses or releases there the difference from the events' flags; a modifier whose command failed or was
-  interrupted is released before it is pressed. As a dispatch ends, a modifier its last event no longer holds is
-  released in every live context of the page that may have it; a context that refuses the release keeps it in doubt. A
+  from any flags. So the BiDi adapter records the keys it last sent each context (a key other than a modifier only while
+  it may be down, its value redacted), and before it sends input to one, presses or releases there the difference
+  between its modifiers and the events' flags; a modifier whose command failed or was interrupted is released before it
+  is pressed. As a dispatch ends, a modifier its last event no longer holds, and any other key it released, is released
+  in every live context of the page that may have it; a context that refuses the release keeps it in doubt. So a key
+  held while the focus moves to another process is released where it was pressed: that document hears the `keyup`, where
+  Chromium sends it to the newly focused one, as Firefox ignores the release of a key that isn't down in the context
+  named. A
   cross-site frame therefore hears a `keydown` for a modifier held on the page, which Chromium doesn't send it. A
   locator's keys for a frame don't go by the path its pointer input takes, which a key has none of: they go to the
   outermost context of the frame's site reached through the frame's own parents, and Firefox gives them to the focused
   element of that context's process. So a frame of the page's site inside a cross-site one gets its keys in its own
+  context. Keys that name no frame, the page's own and a locator's on an element of the page, go where the focus is:
+  Firefox gives a key only to the focused element of the named context's process, so on a page that holds a cross-site
+  frame the adapter follows the focused element down, frame by frame, until a context that holds no cross-site frame,
+  and sends the keys to the outermost context of that one's site. Where a document on the way is replaced or its frame
+  removed, it starts again from the page. A page with no cross-site frame costs no call, its keys going to its own
   context. A page's new document may be in a browsing context of its own, holding no key, while BiDi's id for it stays
   the same: Firefox does that when it keeps the page left for the back/forward cache, and a restore brings the old
   context back, its frames' too, with the keys they had. So once a page commits a new document, a modifier recorded
