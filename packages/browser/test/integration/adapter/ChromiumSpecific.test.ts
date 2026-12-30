@@ -1973,67 +1973,91 @@ describe("Chromium adapter, CDP only", () => {
           }).pipe(Effect.provide(recordingDrags(order)))
         }), timeout)
 
-      it.effect(
-        "ends a drag announced after release in a cross-site iframe before the next key",
-        () =>
-          Effect.gen(function*() {
-            const served = yield* site
-            const backend = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
-              const { transport } = yield* ChromiumLauncher.launch({ startupWindow: true, executablePath: executable })
-              let announcement: string | undefined
-              let released = false
-              // Deliver Chromium's real announcement only once the release is written.
-              return yield* CdpAdapter.connect({
-                ...transport,
-                send: (message) =>
-                  Effect.suspend(() => {
-                    const wire = JSON.parse(message)
-                    if (wire.method === "Input.dispatchMouseEvent" && wire.params.type === "mouseReleased") {
-                      released = true
+      for (const after of ["release", "another press"] as const) {
+        it.effect(
+          `ends a cross-site iframe drag announced after ${after} before the next key`,
+          () =>
+            Effect.gen(function*() {
+              const served = yield* site
+              const backend = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
+                const { transport } = yield* ChromiumLauncher.launch({
+                  startupWindow: true,
+                  executablePath: executable
+                })
+                let announcement: string | undefined
+                let released = false
+                let deliver = false
+                // The new press on the parent has made no held move, so the only drag is still the iframe's.
+                return yield* CdpAdapter.connect({
+                  ...transport,
+                  send: (message) =>
+                    Effect.suspend(() => {
+                      const wire = JSON.parse(message)
+                      if (
+                        !released && wire.method === "Input.dispatchMouseEvent" && wire.params.type === "mouseReleased"
+                      ) {
+                        released = true
+                        deliver = after === "release"
+                      } else if (
+                        released && wire.method === "Input.dispatchMouseEvent" && wire.params.type === "mousePressed"
+                      ) {
+                        deliver = true
+                      }
+                      return transport.send(message)
+                    }),
+                  messages: transport.messages.pipe(Stream.flatMap((message) => {
+                    if (!deliver && JSON.parse(message).method === "Input.dragIntercepted") {
+                      announcement = message
+                      return Stream.empty
                     }
-                    return transport.send(message)
-                  }),
-                messages: transport.messages.pipe(Stream.flatMap((message) => {
-                  if (!released && JSON.parse(message).method === "Input.dragIntercepted") {
-                    announcement = message
-                    return Stream.empty
-                  }
-                  if (released && announcement !== undefined) {
-                    const late = announcement
-                    announcement = undefined
-                    return Stream.make(late, message)
-                  }
-                  return Stream.succeed(message)
-                }))
-              }, { sink, ownership: "launched" })
-            }))
-            yield* Effect.gen(function*() {
-              const page = yield* Browser.newPage()
-              const fixture = (origin: string, html: string) => `${origin}/fixture?html=${encodeURIComponent(html)}`
-              // This listener precedes the adapter's watcher, so it cannot confirm the drag before the release.
-              const child = fixture(
-                served.crossSite,
-                "<script>addEventListener('dragstart',e=>{e.dataTransfer.setData('text/plain','x');" +
-                  "e.stopImmediatePropagation()},true);ondragend=()=>document.title+='end';" +
-                  "onkeyup=e=>document.title+=e.code</script>" +
-                  "<div id='source' draggable='true' style='position:absolute;left:10px;top:10px;width:40px;height:40px'>Source</div>"
-              )
-              yield* page.goto(
-                fixture(
-                  served.origin,
-                  `<iframe style="margin:30px;width:300px;height:200px" src="${child}"></iframe>` +
-                    "<div id='target' style='position:absolute;left:500px;top:50px;width:80px;height:80px'>Target</div>"
-                ),
-                { waitUntil: "load" }
-              )
-              const frame = page.frame(page.locator("iframe"))
-              yield* frame.locator("#source").dragTo(page.locator("#target"), { steps: 1 })
-              yield* page.keyboard.press("x")
-              assert.strictEqual(yield* (yield* frame.resolve).evaluateInMainWorld(() => document.title), "endKeyX")
-            }).pipe(Effect.provide(backend))
-          }),
-        timeout
-      )
+                    if (deliver && announcement !== undefined) {
+                      const late = announcement
+                      announcement = undefined
+                      return Stream.make(late, message)
+                    }
+                    return Stream.succeed(message)
+                  }))
+                }, { sink, ownership: "launched" })
+              }))
+              yield* Effect.gen(function*() {
+                const page = yield* Browser.newPage()
+                const fixture = (origin: string, html: string) => `${origin}/fixture?html=${encodeURIComponent(html)}`
+                // This listener precedes the adapter's watcher, so it cannot confirm the drag before the release.
+                const child = fixture(
+                  served.crossSite,
+                  "<script>addEventListener('dragstart',e=>{e.dataTransfer.setData('text/plain','x');" +
+                    "e.stopImmediatePropagation()},true);ondragend=()=>document.title+='end';" +
+                    "onkeyup=e=>document.title+=e.code</script>" +
+                    "<div id='source' draggable='true' style='position:absolute;left:10px;top:10px;width:40px;height:40px'>Source</div>"
+                )
+                yield* page.goto(
+                  fixture(
+                    served.origin,
+                    "<script>onkeyup=e=>document.title+=e.code;ondragover=e=>e.preventDefault();" +
+                      "ondrop=e=>{e.preventDefault();document.title+='drop'}</script>" +
+                      `<iframe style="margin:30px;width:300px;height:200px" src="${child}"></iframe>` +
+                      "<div id='target' style='position:absolute;left:500px;top:50px;width:80px;height:80px'>Target</div>"
+                  ),
+                  { waitUntil: "load" }
+                )
+                const frame = page.frame(page.locator("iframe"))
+                yield* frame.locator("#source").dragTo(page.locator("#target"), { steps: 1 })
+                if (after === "another press") {
+                  yield* page.mouse.move({ x: 400, y: 120 })
+                  yield* Effect.scoped(Effect.gen(function*() {
+                    const button = yield* page.mouse.hold("left")
+                    yield* button.release
+                  }))
+                }
+                yield* page.keyboard.press("x")
+                const inner = yield* (yield* frame.resolve).evaluateInMainWorld(() => document.title)
+                // A second press may move focus to the parent.
+                assert.strictEqual(after === "release" ? inner : inner + (yield* page.title), "endKeyX")
+              }).pipe(Effect.provide(backend))
+            }),
+          timeout
+        )
+      }
 
       it.effect("ends a drag whose Escape was cut short during dragleave", () =>
         Effect.gen(function*() {
