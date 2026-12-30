@@ -623,7 +623,7 @@ export interface HandleEntry {
  */
 export const doubt = (held: Input.ContextKeys | undefined, all = false): void => {
   for (const [slot, { state, value }] of held ?? []) {
-    if (all || state === "down") held!.set(slot, { value, state: "unknown" })
+    if (typeof slot === "string" && (all || state === "down")) held!.set(slot, { value, state: "unknown" })
   }
 }
 

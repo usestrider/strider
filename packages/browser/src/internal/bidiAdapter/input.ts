@@ -274,36 +274,50 @@ const focusedFrame = Effect.fnUntraced(function*(state: State, document: Documen
   const focused = yield* focusedElement(state, document.id, { _tag: "Isolated", name: "__strider_utility__" })
   if (Option.isNone(focused) || !frameElements.has(focused.value.localName)) return undefined
   const frame = yield* contentFrame(state, focused.value.node)
-  if (Option.isNone(frame)) return undefined
-  // A frame that has gone since it was named is looked for again
-  return state.navigablesById.get(frame.value) ??
-    (yield* Effect.fail(Kit.gone({ _tag: "Document", id: document.id }, new L1Target.DocumentReplaced({}))))
+  return Option.isNone(frame) ? undefined : state.navigablesById.get(frame.value)
 })
 
 /**
  * Where the keys go that name no frame. Firefox gives a key to the focused element of the named context's process, and
  * a frame of another site is in another one, so a page holding such a frame (`crossesSite`) has its focus followed
- * down, until a context that holds none. Where a document on the way is replaced or its frame removed, the search
- * starts again from the page, so a key pressed during a navigation is still sent. A page with no such frame costs no
- * call.
+ * down, until a context that holds none, or whose focused element holds no frame. Where a lookup finds what it asked
+ * gone, the search starts again from the page if the document asked has been replaced or its frame removed, and ends
+ * where it is otherwise. It also starts again if the context it found has been removed by the time it ends, as nothing
+ * has been sent. A page with no cross-site frame costs no call.
  */
 const focusedContext = Effect.fnUntraced(function*(state: State, page: NavigableEntry) {
   let at = page
-  while (crossesSite(at) && at.document !== undefined) {
-    const next: NavigableEntry | "again" | undefined = yield* focusedFrame(state, at.document).pipe(
-      // A frame can go before its sandbox is made, which is the same as its going later
-      reportingGone(state, page, at === page, at.document.id),
-      Effect.catch((error) =>
-        error.reason._tag === "Gone" && error.reason.target._tag !== "Page"
-          ? Effect.succeed("again" as const)
-          : Effect.fail(error)
+  while (true) {
+    while (crossesSite(at) && at.document !== undefined) {
+      const document: DocumentEntry = at.document
+      const next: NavigableEntry | "again" | undefined = yield* focusedFrame(state, document).pipe(
+        // A frame can go before its sandbox is made, which is the same as its going later
+        reportingGone(state, page, at === page, document.id),
+        Effect.catch((error) => {
+          if (error.reason._tag !== "Gone" || error.reason.target._tag === "Page") return Effect.fail(error)
+          const changed = at.removed || at.document !== document
+          return Effect.succeed(changed && !page.removed ? "again" as const : undefined)
+        })
       )
-    )
-    if (next === undefined) break
-    at = next === "again" ? page : next
+      if (next === undefined) break
+      at = next === "again" ? page : next
+    }
+    const found = keyContext(at)
+    if (!found.removed || found === page) return found
+    at = page
   }
-  return keyContext(at)
 })
+
+/** How many cross-document navigations each context of a page's tree has started. */
+const startsIn = (page: NavigableEntry) => {
+  const starts = new Map<NavigableEntry, number>()
+  const walk = (navigable: NavigableEntry) => {
+    starts.set(navigable, navigable.crossDocumentStarts)
+    navigable.children.forEach(walk)
+  }
+  walk(page)
+  return starts
+}
 
 /** The origin of a context's document; one at `about:` has its parent's, as `about:blank` and `srcdoc` do. */
 const originOf = (navigable: NavigableEntry): string | undefined => {
@@ -460,11 +474,33 @@ const slotOf = (held: ContextKeys, value: Redacted.Redacted<string>) => {
 }
 
 /**
+ * The actions with each key released before it is first pressed, where the context's record of it is in doubt: it may
+ * still be down, and pressing it again would arrive as a repeat. Actions that release it first are left as they are.
+ */
+const releasingDoubted = (
+  held: ContextKeys | undefined,
+  actions: ReadonlyArray<Input.KeySourceAction>
+): Array<Input.KeySourceAction> => {
+  const seen = new Set<string>()
+  return actions.flatMap((action): Array<Input.KeySourceAction> => {
+    if (held === undefined || action.type === "pause") return [action]
+    const text = Redacted.value(action.value)
+    if (seen.has(text)) return [action]
+    seen.add(text)
+    const kept = action.type === "keyDown" ? held.get(slotOf(held, action.value)) : undefined
+    return kept?.state === "unknown" ? [{ type: "keyUp", value: kept.value }, action] : [action]
+  })
+}
+
+/**
  * Sends one source's actions to a context, keeping the record of the keys that context holds: Firefox keeps them by
  * the context a command names. A modifier stays recorded once it is up, for its side; any other key leaves the record.
  */
-const perform = (state: State, to: NavigableEntry, action: Input.SourceActions) =>
+const perform = (state: State, to: NavigableEntry, source: Input.SourceActions) =>
   Effect.suspend(() => {
+    const action = source.type === "key"
+      ? { ...source, actions: releasingDoubted(state.keysIn.get(to.page.id)?.get(to.bidi), source.actions) }
+      : source
     const command = state.send(Input.performActions({ context: to.bidi, actions: [action] }))
     const changes = action.type !== "key" ?
       [] :
@@ -533,8 +569,8 @@ const releasedKeys = (events: ReadonlyArray<Adapter.InputEvent>): ReadonlySet<st
 /**
  * Releases, in every context of a page that may still have it, each modifier the input's last event no longer holds,
  * so releasing the page's hold releases it in its frames too, and each other key the input released, which is down
- * where it was pressed, wherever the focus is now. A context that refuses keeps its record as unknown, for the next
- * input to it to set right.
+ * where it was pressed, wherever the focus is now. A context that refuses keeps its record as unknown: the next input
+ * to it releases such a modifier it doesn't hold, and releases such a key before pressing it.
  */
 const releaseUnheld = Effect.fnUntraced(function*(
   state: State,
@@ -581,11 +617,14 @@ export const dispatchInput = Effect.fnUntraced(
     // Firefox doesn't deliver page coordinates into a cross-site frame, so pointer input aimed inside a frame goes to
     // the outermost context of the frame's site (`delivered`), at the point mapped into it
     const named = namedTarget(state, navigable.page, frame)
-    // Keys that name no frame go where the focus is, looked up before anything is sent
-    const typed = events.some((event) => event._tag === "Key")
+    // Keys that name no frame go where the focus is, looked up before anything is sent. Input that only releases keys
+    // needs no lookup: each is released where it is down (`releaseUnheld`)
+    const lookingUp = frame === undefined && events.some((event) => event._tag === "Key" && event.type === "down")
+    // A lookup takes time, so the input starts with it, as does the watch for a navigation (`navigatedAway`)
+    const startsAtLookup = lookingUp && crossesSite(navigable.page) ? startsIn(navigable.page) : undefined
     const keysTo = frame !== undefined
       ? keyContext(state.navigablesById.get(frame.frame) ?? navigable.page)
-      : typed
+      : lookingUp
       ? yield* focusedContext(state, navigable.page).pipe(Effect.mapError(Adapter.unsent))
       : navigable.page
     let sent = named
@@ -774,7 +813,10 @@ export const dispatchInput = Effect.fnUntraced(
     // since the input began, in the context the input went to or in one above it, and not known to have left the
     // document in place, as a download does
     const startsBefore = new Map(
-      sources.flatMap((source) => contextsAbove(source.navigable)).map((each) => [each, each.crossDocumentStarts])
+      sources.flatMap((source) => contextsAbove(source.navigable)).map((each) => [
+        each,
+        startsAtLookup === undefined ? each.crossDocumentStarts : startsAtLookup.get(each) ?? 0
+      ])
     )
     const navigatedAway = (error: Protocol.ProtocolError, to: NavigableEntry) =>
       error.reason._tag === "Rejected" && error.reason.reason === "Unrecognized" &&
@@ -858,6 +900,12 @@ export const dispatchInput = Effect.fnUntraced(
         Effect.catch((error) => {
           if (
             error.reason._tag === "Rejected" && error.reason.reason === "NoSuchFrame" && to.removed &&
+            to.parent !== undefined && !removedBefore.has(to)
+          ) return Effect.as(ranUntilRemoved(state, source), false)
+          // Keys sent to the frame the focus was found in went with it, whatever the refusal says, as when a
+          // navigation pending before the lookup removes it
+          if (
+            frame === undefined && source.type === "key" && error.reason._tag === "Rejected" && to.removed &&
             to.parent !== undefined && !removedBefore.has(to)
           ) return Effect.as(ranUntilRemoved(state, source), false)
           // Firefox refuses actions for a page that closed before it took them, as a press whose handler closes

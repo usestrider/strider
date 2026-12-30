@@ -903,25 +903,23 @@ export const childFrames = (name: string, backend: Layer.Layer<Browser.Browser, 
         timeout
       )
 
-      if (name === "Firefox") {
-        it.effect(
-          "accepts keys while the page navigates away from a focused cross-site iframe",
-          () =>
-            Effect.gen(function*() {
-              const { crossSite, origin } = yield* site
-              const page = yield* SharedContext.newPage
-              const src = fixtureUrl(crossSite, keyLog)
-              yield* page.goto(fixtureUrl(origin, `<iframe src="${src}"></iframe>`), { waitUntil: "load" })
-              yield* page.frame(page.locator("iframe")).locator("input").focus()
-              const navigation = yield* Effect.forkChild(page.goto(fixtureUrl(origin, "<p>next</p>"), {
-                waitUntil: "load"
-              }))
-              yield* page.keyboard.press("x")
-              yield* Fiber.join(navigation)
-            }),
-          timeout
-        )
-      }
+      it.effect(
+        "accepts keys while the page navigates away from a focused cross-site iframe",
+        () =>
+          Effect.gen(function*() {
+            const { crossSite, origin } = yield* site
+            const page = yield* SharedContext.newPage
+            const src = fixtureUrl(crossSite, keyLog)
+            yield* page.goto(fixtureUrl(origin, `<iframe src="${src}"></iframe>`), { waitUntil: "load" })
+            yield* page.frame(page.locator("iframe")).locator("input").focus()
+            const navigation = yield* Effect.forkChild(page.goto(fixtureUrl(origin, "<p>next</p>"), {
+              waitUntil: "load"
+            }))
+            yield* page.keyboard.press("x")
+            yield* Fiber.join(navigation)
+          }),
+        timeout
+      )
 
       if (name !== "WebKit") {
         it.effect(

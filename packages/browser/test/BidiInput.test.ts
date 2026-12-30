@@ -657,6 +657,17 @@ const refusedLookup = (reason: "NoSuchFrame" | "NoSuchObject" | "Unrecognized") 
     })
   )
 
+const refusedKeys = Effect.fail(
+  new Protocol.ProtocolError({
+    reason: new Protocol.Rejected({
+      method: "input.performActions",
+      reason: "Unrecognized",
+      code: "unknown error",
+      description: ""
+    })
+  })
+)
+
 describe("BiDi keys that name no frame", () => {
   it.effect("sends a page with no cross-site frame its keys and nothing else", () =>
     Effect.gen(function*() {
@@ -787,6 +798,78 @@ describe("BiDi keys that name no frame", () => {
       focus.page = "frame"
       yield* onPage(pressed)
       assert.deepStrictEqual(sent.slice(-3), ["frame keyUp a", "frame keyDown a", "frame keyUp a"])
+    }))
+
+  it.effect("look again when the frame found is removed before the lookup returns", () =>
+    Effect.gen(function*() {
+      const { focus, onPage, sent, state } = yield* focusScene((context, event) => {
+        if (context !== "frame") return undefined
+        focus.page = undefined
+        return Effect.as(event("browsingContext.contextDestroyed", destroyed("frame", "page")), {
+          type: "success",
+          result: { type: "node", sharedId: "focused-frame", value: { localName: "input" } }
+        })
+      })
+      yield* nest(state, focus)
+      yield* onPage(pressed)
+      assert.deepStrictEqual(sent, ["page keyDown a", "page keyUp a"])
+    }))
+
+  it.effect("went with a frame a pending navigation removed, whatever refuses them", () =>
+    Effect.gen(function*() {
+      let remove: Effect.Effect<void> = Effect.void
+      const { onPage, sent, state } = yield* focusScene(undefined, (actions) =>
+        actions[0] === "frame keyDown a"
+          ? Effect.andThen(remove, refusedKeys)
+          : undefined)
+      remove = Effect.sync(() => {
+        Tree.removeNavigable(state, state.navigables.get("frame")!, new L1Target.PageClosed({ by: "script" }), "test")
+      })
+      yield* onPage(pressed)
+      // Not sent again: only the release goes to the page
+      assert.deepStrictEqual(sent, ["frame keyDown a", "frame keyUp a", "page keyUp a"])
+    }))
+
+  it.effect("are cut short by a navigation that started during the lookup", () =>
+    Effect.gen(function*() {
+      let refuse = true
+      const { onPage, sent } = yield* focusScene((_, event) =>
+        Effect.as(
+          event("browsingContext.navigationStarted", {
+            context: "frame",
+            navigation: "next",
+            timestamp: 0,
+            url: "http://localhost/next"
+          }),
+          { type: "success", result: { type: "node", sharedId: "focused-page", value: { localName: "iframe" } } }
+        ), () => {
+        if (!refuse) return undefined
+        refuse = false
+        return refusedKeys
+      })
+      yield* onPage(pressed)
+      assert.deepStrictEqual(sent, ["frame keyDown a", "frame keyUp a", "frame keyUp a"])
+    }))
+
+  it.effect("release keys with no lookup", () =>
+    Effect.gen(function*() {
+      let lookups = 0
+      const { onPage } = yield* focusScene(() => {
+        lookups++
+        return undefined
+      })
+      yield* onPage([keyEvent("down", "x")])
+      lookups = 0
+      yield* onPage([keyEvent("up", "x")])
+      assert.strictEqual(lookups, 0)
+    }))
+
+  it.effect("repeat a held key pressed again", () =>
+    Effect.gen(function*() {
+      const { onPage, sent } = yield* focusScene()
+      yield* onPage([keyEvent("down", "x")])
+      yield* onPage([keyEvent("down", "x")])
+      assert.deepStrictEqual(sent, ["frame keyDown x", "frame keyDown x"])
     }))
 
   it.effect("release a key an interrupted press in a frame left down", () =>
