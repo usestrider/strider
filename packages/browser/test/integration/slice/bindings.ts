@@ -433,8 +433,12 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
               check()
             })
           )
-          // A navigation in the same iframe after the move pauses its requests once too
-          yield* page.evaluateInMainWorld(() => fetch("/moved-continued?after").then((r) => r.text()))
+          // Well after the move, when only the page's own session intercepts, the iframe's requests are routed still
+          yield* page.frame(page.locator("iframe")).evaluateInMainWorld(() =>
+            new Promise<void>((resolve) =>
+              setTimeout(() => resolve(fetch("/moved-continued?after").then(() => {})), 500)
+            )
+          )
           yield* other.evaluateInMainWorld(() => fetch("/moved-continued?other-after").then((r) => r.text()))
           const paths = ["away", "away-img", "home", "home-img", "during", "after", "other-after"]
             .map((tag) => `/moved-continued?${tag}`).sort()
