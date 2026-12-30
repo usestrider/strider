@@ -87,7 +87,6 @@ export const emitResponse = (state: State, request: RequestEntry, response: Netw
   })
 }
 
-/** Reports readiness after publishing the relevant subresource responses already reported by CDP. */
 /** `document.open()` starts the document loading again, and it reports its lifecycle anew. */
 export const documentOpened = (state: State, document: DocumentEntry) => {
   document.generation++
@@ -100,6 +99,7 @@ export const documentOpened = (state: State, document: DocumentEntry) => {
 export const furtherThan = (readiness: DocumentEntry["readiness"], than: "loading" | "interactive"): boolean =>
   readiness === "complete" || (readiness === "interactive" && than === "loading")
 
+/** Reports readiness after publishing the relevant subresource responses already reported by CDP. */
 export const reportReadiness = (
   state: State,
   document: DocumentEntry,

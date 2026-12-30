@@ -1582,22 +1582,25 @@ const snapshot = Effect.fnUntraced(function*(
       Log.enable().pipe(on),
       Option.isSome(verdicts) ? verdicts.value.pipe(on, Effect.ignore) : Effect.void
     ], { concurrency: "unbounded", discard: true })
-    // What was just replayed says `load` of a document reopened since, so a target that is running is asked. One
-    // paused before its first document has nothing to reopen, and wouldn't answer
-    const running = paused || page === undefined || (target.kind !== "page" && target.kind !== "iframe")
-      ? undefined
-      : yield* readRunning(state, target, tree.result.frameTree)
     // A declaration can already be waiting on a `setAutoAttach` of its own, which this one would answer early
-    yield* autoAttachLock(target).withPermits(1)(autoAttach.pipe(on))
-    const failure = yield* (
-      page === undefined
-        ? Effect.void
-        : configure
-        ? configureTarget(state, target, page)
-        : replay
-        ? reconcileTarget(state, target, page)
-        : Effect.void
-    ).pipe(Effect.flip, Effect.option)
+    const set = autoAttachLock(target).withPermits(1)(autoAttach.pipe(on)).pipe(
+      Effect.andThen(
+        (page === undefined
+          ? Effect.void
+          : configure
+          ? configureTarget(state, target, page)
+          : replay
+          ? reconcileTarget(state, target, page)
+          : Effect.void).pipe(Effect.flip, Effect.option)
+      )
+    )
+    // What was just replayed says `load` of a document reopened since, so a target that is running is asked. One
+    // paused before its first document has nothing to reopen, and wouldn't answer. It is asked alongside the rest,
+    // so the frames auto-attach brings don't wait for the answer
+    const asked = paused || page === undefined || (target.kind !== "page" && target.kind !== "iframe")
+      ? Effect.succeed(undefined)
+      : readRunning(state, target, tree.result.frameTree)
+    const [running, failure] = yield* Effect.all([asked, set], { concurrency: "unbounded" })
     return { ...tree, failure, running }
   })
   const initialized = Effect.gen(function*() {

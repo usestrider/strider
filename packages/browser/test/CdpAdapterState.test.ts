@@ -25850,4 +25850,78 @@ describe("CDP readiness of a document already running", () => {
       yield* h.state.buffer.flush
       assert.deepStrictEqual(h.reported(), ["interactive", "complete", "opened"])
     }).pipe(Effect.scoped))
+  /** The session kept for a cached iframe, set up once the iframe was or wasn't restored. */
+  const keptSetup = Effect.fnUntraced(function*(restored: boolean) {
+    const sent: Array<string> = []
+    const answer = (method: string) => {
+      sent.push(method)
+      return method === "Page.getFrameTree"
+        ? { result: { frameTree: { frame: { ...documentFrame("C1"), id: "child" } } }, received: 1 }
+        : method === "Runtime.evaluate"
+        ? { result: { result: { type: "string", value: "loading" } }, received: 10 }
+        : { result: method === "Page.createIsolatedWorld" ? { executionContextId: 7 } : {}, received: 1 }
+    }
+    const kept = {
+      ...session,
+      key: "K",
+      send: (command: Protocol.Command<string, unknown, unknown>) => Effect.succeed(answer(command.method).result),
+      sendSequenced: (command: Protocol.Command<string, unknown, unknown>) => Effect.succeed(answer(command.method)),
+      start: (command: Protocol.Command<string, unknown, unknown>) =>
+        Effect.succeed(Effect.succeed(answer(command.method)))
+    } as unknown as ProtocolClient.Session
+    const { facts, page, state, target: parent } = yield* withPage()
+    let work: Effect.Effect<ProtocolClient.Synced, unknown> | undefined
+    Object.assign(state, {
+      control: {
+        ...control,
+        session: () => kept,
+        sync: (_: ProtocolClient.Session, sync: typeof work) => {
+          work = sync
+        }
+      }
+    })
+    state.keptFrames.set("child", {
+      page,
+      targetId: "child",
+      parentFrameId: "T1",
+      loaderId: "L1",
+      asked: true,
+      restored
+    })
+    Targets.register(Kit.handlers<State.Event>()).apply("Target.attachedToTarget", {
+      sessionId: "K",
+      waitingForDebugger: false,
+      targetInfo: {
+        targetId: "child",
+        type: "iframe",
+        title: "",
+        url: address,
+        attached: true,
+        parentFrameId: "T1"
+      }
+    }, { state, target: parent, received: 1 })
+    yield* Effect.scoped(Effect.flatMap(work!, (synced) => synced.apply))
+    return { facts, page, sent, state, target: state.targets.get(kept)! }
+  })
+
+  it.effect("keeps a restored iframe loading that reopened before its kept session was set up", () =>
+    Effect.gen(function*() {
+      const { facts, state, target } = yield* keptSetup(true)
+      const handlers = Navigation.register(Kit.handlers<State.Event>())
+      for (const [name, received] of [["DOMContentLoaded", 2], ["load", 3]] as const) {
+        target.event.received = received
+        handlers.apply("Page.lifecycleEvent", { frameId: "child", loaderId: "C1", name, timestamp: 0 }, target.event)
+      }
+      yield* state.buffer.flush
+      assert.strictEqual(state.frames.get("child")?.document?.loaderId, "C1")
+      assert.deepStrictEqual(facts.filter((fact) => fact._tag === "DocumentReadiness"), [])
+    }).pipe(Effect.scoped))
+
+  it.effect("runs no script in an iframe that is still cached", () =>
+    Effect.gen(function*() {
+      const { sent } = yield* keptSetup(false)
+      assert.include(sent, "Page.getFrameTree")
+      assert.notInclude(sent, "Page.createIsolatedWorld")
+      assert.notInclude(sent, "Runtime.evaluate")
+    }).pipe(Effect.scoped))
 })
