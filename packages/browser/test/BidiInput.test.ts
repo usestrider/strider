@@ -635,6 +635,27 @@ describe("BiDi input that navigates the document it goes to", () => {
       assert.strictEqual(Option.getOrUndefined(Exit.findErrorOption(exit))?.reason._tag, "Gone")
     }))
 
+  it.effect("reports the page gone if the page closes and the connection drops during release", () =>
+    Effect.gen(function*() {
+      const { exit } = yield* dispatching("page", click, (performed, event) =>
+        Effect.gen(function*() {
+          if (pressing(performed)) {
+            yield* event("browsingContext.navigationStarted", navigationStarted("page"))
+            return failure
+          }
+          yield* event("browsingContext.contextDestroyed", {
+            context: "page",
+            url: "http://127.0.0.1/next",
+            userContext: "default",
+            originalOpener: null,
+            parent: null,
+            children: []
+          })
+          return new Protocol.ProtocolError({ reason: new Protocol.SessionEnded({ why: "connectionLost" }) })
+        }))
+      assert.strictEqual(Option.getOrUndefined(Exit.findErrorOption(exit))?.reason._tag, "Gone")
+    }))
+
   it.effect("fails where a release is refused for another reason", () =>
     Effect.gen(function*() {
       const { exit } = yield* dispatching("page", click, (performed, event) =>
