@@ -23569,6 +23569,11 @@ describe("CDP frames of a page the back/forward cache restores", () => {
         if (command.method === "Target.setAutoAttach" && command.sessionId === "outer") {
           yield* attachIframe("inner", "outer", "outer")
         }
+        // Each session in a renderer of its own
+        if (command.method === "Runtime.getIsolateId") {
+          yield* reply({ id: command.sessionId })
+          continue
+        }
         if (command.method === "Runtime.evaluate") {
           yield* reply({ result: { type: "number", value: 0 } })
           continue
@@ -23967,6 +23972,23 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       })
     ))
 
+  it.live("turns focus emulation on in a cached iframe only once it is restored", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* cached(h)
+        const release = yield* Scope.make()
+        yield* h.adapter.declare({ _tag: "Browser" } as any, {
+          _tag: "Override",
+          override: { _tag: "FocusEmulation", enabled: true }
+        }).pipe(Scope.provide(release))
+        yield* h.settle
+        assert.notInclude(to(h, "kept-child"), "Emulation.setFocusEmulationEnabled")
+        yield* goBack(h)
+        assert.include(to(h, "kept-child"), "Emulation.setFocusEmulationEnabled")
+        yield* Scope.close(release, Exit.void)
+      })
+    ))
+
   it.live("sets up the restored iframe's new session when the attach fails", () =>
     run((h) =>
       Effect.gen(function*() {
@@ -24001,6 +24023,47 @@ describe("CDP frames of a page the back/forward cache restores", () => {
         yield* cached(h)
         yield* detach(h, "kept-child")
         assert.strictEqual(attaches(h).length, 1)
+      })
+    ))
+
+  it.live("lists an iframe inside a restored one again each time the page goes back", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        const attach = (sessionId: string, targetId: string, parentFrameId: string, parent: string) =>
+          h.emit("Target.attachedToTarget", {
+            sessionId,
+            waitingForDebugger: false,
+            targetInfo: { targetId, type: "iframe", title: "", url: child, attached: true, parentFrameId }
+          }, parent)
+        const leaving = h.emit("Page.frameStartedNavigating", {
+          frameId: "T1",
+          loaderId: "L2",
+          url,
+          navigationType: "differentDocument"
+        })
+        const left = h.emit("Page.frameNavigated", { frame: frameInfo("T1", "L2", url), type: "Navigation" })
+        const back = h.leaveAndReturn.pipe(Effect.andThen(h.restore), Effect.andThen(h.settle))
+        const both = ["https://inner.test/", "https://outer.test/"]
+        yield* h.attachIframe("outer", "T1")
+        yield* h.settle
+        yield* leaving
+        yield* detach(h, "inner", "outer")
+        yield* detach(h, "outer")
+        yield* left
+        yield* h.settle
+        // Chromium attaches the outer one anew, and the inner one on the outer one's kept session
+        yield* attach("again-outer", "outer", "T1", "P")
+        yield* attach("again-inner", "inner", "outer", "kept-outer")
+        yield* back
+        assert.deepStrictEqual(h.frames(), both)
+        // Only the session attached on the page's is detached as the page is left again
+        yield* leaving
+        yield* detach(h, "again-outer")
+        yield* left
+        yield* h.settle
+        yield* attach("third-outer", "outer", "T1", "P")
+        yield* back
+        assert.deepStrictEqual(h.frames(), both)
       })
     ))
 

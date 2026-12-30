@@ -40,6 +40,7 @@ import * as SetupWait from "../setupWait.ts"
 import * as Urls from "../urls.ts"
 import * as WorldNames from "../worldNames.ts"
 import {
+  applyMissedFocus,
   carryIntercepts,
   configureDedicatedWorker,
   configureTarget,
@@ -562,6 +563,7 @@ const adopt = (state: State, kept: KeptFrame): boolean => {
     }
   }
   for (const context of Array.from(target.contexts?.values() ?? [])) context.fold()
+  state.buffer.later(Effect.forkIn(applyMissedFocus(state, target), state.cleanupScope))
   return true
 }
 
@@ -585,6 +587,11 @@ const adoptKept = (state: State, page: PageEntry, loaderId: string | undefined) 
 const cacheAgain = (state: State, kept: KeptFrame) => {
   const target = kept.target
   if (target === undefined || target.ended || target.cached === true) return
+  // An iframe inside this one was left with it. Its idle session is a child of this one's kept session, which Chromium
+  // doesn't detach as the page is left, so it has no signal of its own
+  for (const inside of state.keptFrames.values()) {
+    if (inside.page === kept.page && inside.parentFrameId === kept.targetId) cacheAgain(state, inside)
+  }
   const frame = target.frame
   if (frame !== undefined && !frame.removed && frame.parent !== undefined && frame.owner === target) {
     frame.owner = frame.parent.owner

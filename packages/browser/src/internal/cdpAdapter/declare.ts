@@ -314,15 +314,32 @@ export const sharesMainRenderer = (target: TargetEntry): Effect.Effect<boolean, 
  * frame's document, can crash the renderer (fixed in Chromium by commit fa7ae2505fff).
  */
 const emulateFocus = (target: TargetEntry, enabled: boolean, on: Send) =>
-  target.cached === true ?
-    Effect.void :
-    Effect.flatMap(sharesMainRenderer(target), (shared) => {
+  Effect.suspend(() => {
+    // It dispatches focus events in the document, which evicts a page from the back/forward cache, so it waits for
+    // the restore (`applyMissedFocus`)
+    if (target.cached === true) {
+      ;(target.missedOverrides ??= new Set()).add("FocusEmulation")
+      return Effect.void
+    }
+    return Effect.flatMap(sharesMainRenderer(target), (shared) => {
       if (shared) return Effect.void
       const switchedOn = target.switchedOn ??= new Set()
       if (enabled) switchedOn.add("FocusEmulation")
       else switchedOn.delete("FocusEmulation")
       return Emulation.setFocusEmulationEnabled({ enabled }).pipe(on)
     })
+  })
+
+/** Sends a restored iframe the focus emulation its session was asked for while its document was cached. */
+export const applyMissedFocus = (state: State, target: TargetEntry): Effect.Effect<void> =>
+  withOverrides(
+    target,
+    Effect.suspend(() =>
+      target.missedOverrides?.delete("FocusEmulation") === true
+        ? applyOverride(state, target, "FocusEmulation", state.registry.overrides(placement(target.page!)))
+        : Effect.void
+    )
+  ).pipe(Effect.ignore)
 
 type Kind = Adapter.Override["_tag"]
 
