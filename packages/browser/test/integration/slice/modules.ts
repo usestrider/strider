@@ -797,6 +797,35 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
           }))
         }), timeout)
 
+      if (name === "Chromium") {
+        it.effect("restores a cross-site frame's console messages from pageshow once", () =>
+          Effect.gen(function*() {
+            const { origin, crossSite } = yield* site
+            const page = yield* SharedContext.newPage
+            const frame = fixtureUrl(
+              crossSite,
+              `<script>onpageshow = (event) => {
+                if (event.persisted) {
+                  console.log("shown")
+                  parent.postMessage("shown", "*")
+                }
+              }</script>`
+            )
+            yield* page.goto(
+              fixtureUrl(
+                origin,
+                `<script>onmessage = (event) => document.body.append(event.data)</script><iframe src="${frame}"></iframe>`
+              ),
+              { waitUntil: "load" }
+            )
+            yield* page.goto(`${origin}/empty.html`)
+            assert.strictEqual(Option.getOrThrow(yield* page.back())._tag, "Restored")
+            yield* Expect.toSatisfy(page.locator("body"), (body) => body.textContent === "shown")
+            const history = yield* ConsoleMessage.history(page, { text: "shown" })
+            assert.lengthOf(history.entries, 1)
+          }))
+      }
+
       it.effect(
         "keeps ready console subscriptions across document replacement and releases their scope",
         () =>
@@ -3542,6 +3571,9 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
               const restored = workers.find((worker) => worker.url === inner.url)!
               assert.notStrictEqual(restored.realm, inner.realm)
               assert.strictEqual(yield* restored.evaluate(() => Reflect.get(self, "count")), 42)
+
+              yield* page.goto(`${origin}/empty.html`)
+              assert.deepStrictEqual((yield* page.workers).map((worker) => worker.url), [])
             }),
           timeout
         )
