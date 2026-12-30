@@ -4070,6 +4070,42 @@ export const declarations = (
           )
         }), timeout)
 
+      it.effect("keeps scripts off in a busy iframe after another iframe of its site is removed", () =>
+        Effect.gen(function*() {
+          if (!(yield* supports("isolatedWorlds"))) {
+            return
+          }
+          if (!(yield* supports("emulation.javaScript.disabled"))) {
+            return
+          }
+          const { crossSite, origin } = yield* site
+          const context = yield* Browser.newContext()
+          yield* context.emulate({ javaScript: "disabled" })
+          const page = yield* context.newPage
+          const child = fixtureUrl(crossSite, "<p>child</p>")
+          yield* page.goto(fixtureUrl(origin, framedAt("first", child) + framedAt("second", child)))
+          assert.isFalse((yield* frameReading(page, "#second")).scripts)
+          // The request signals that the surviving frame is already running the evaluation.
+          const entered = yield* Deferred.make<void>()
+          yield* page.route(`${crossSite}/json*`, () =>
+            Deferred.succeed(entered, undefined).pipe(Effect.andThen(Route.continue)))
+          const busy = yield* page.frame(page.locator("#second")).locator("body").evaluate(() => {
+            void fetch("/json")
+            const end = performance.now() + 1000
+            while (performance.now() < end) {
+              // Keep the renderer's main thread occupied through the other frame's removal.
+            }
+          }).pipe(Effect.forkScoped)
+          yield* Deferred.await(entered).pipe(Effect.timeout("5 seconds"))
+          yield* removeFrame(page, "#first")
+          yield* Fiber.join(busy)
+          yield* settles(
+            Effect.map(frameReading(page, "#second"), (reading) =>
+              reading.scripts),
+            false
+          )
+        }), timeout)
+
       // The page's site nested in another: the inner frame shares the page's renderer
       it.effect("keeps emulation in the page after an iframe holding one of its own site is removed", () =>
         Effect.gen(function*() {
