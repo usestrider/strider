@@ -57,8 +57,9 @@ import * as HostBridge from "./hostBridge.ts"
 import * as Input from "./input.ts"
 import { frameDocument, targetKind } from "./mapping.ts"
 import { handOver } from "./network.ts"
-import { mayMissExtraInfo, releaseHeld, reportReadiness } from "./responses.ts"
+import { documentOpened, furtherThan, mayMissExtraInfo, releaseHeld, reportReadiness } from "./responses.ts"
 import {
+  type AttachedReadiness,
   autoAttachLock,
   closingOf,
   closingReason,
@@ -1125,7 +1126,11 @@ export const lost = (state: State, session: ProtocolClient.Session) => {
   }
   target?.prefetchRedirects?.clear()
   if (target?.kind === "page" && target.page !== undefined) {
-    state.control.sync(session, snapshot(state, target, target.page, false, false).pipe(Effect.scoped), crash)
+    state.control.sync(
+      session,
+      snapshot(state, target, target.page, false, false).pipe(Effect.scoped),
+      dialogsOrCrash
+    )
   } else {
     state.control.sync(session, Effect.succeed({ through: 0, apply: Effect.void }))
   }
@@ -1187,6 +1192,56 @@ interface InitialSnapshot {
   readonly result: Page.GetFrameTreeResult | undefined
   readonly received: number
   readonly failure: Option.Option<Protocol.ProtocolError>
+  /** The documents of the tree that answered they haven't loaded. */
+  readonly running?: ReadonlyArray<RunningDocument> | undefined
+}
+
+interface RunningDocument extends AttachedReadiness {
+  readonly frameId: string
+  readonly loaderId: string
+}
+
+/**
+ * Asks each document of a running target's tree how far it has loaded, in a world of Strider's, since a page can
+ * redefine `document.readyState` in its own. A read that fails says nothing.
+ */
+const readRunning = (
+  state: State,
+  target: TargetEntry,
+  tree: Page.FrameTree
+): Effect.Effect<ReadonlyArray<RunningDocument>> => {
+  const read = Effect.fnUntraced(function*(frame: Page.Frame) {
+    const { executionContextId } = yield* Page.createIsolatedWorld({
+      frameId: frame.id,
+      worldName: WorldNames.wire(state.worlds, "__strider_readiness")
+    }).pipe(Protocol.on(target.session))
+    const { received, result } = yield* target.session.sendSequenced(Runtime.evaluate({
+      expression: "document.readyState",
+      contextId: executionContextId,
+      returnByValue: true
+    }))
+    const readyState = result.result.value
+    return readyState === "loading" || readyState === "interactive"
+      ? [{ frameId: frame.id, loaderId: frame.loaderId, readyState, received } satisfies RunningDocument]
+      : []
+  })
+  const frames = (node: Page.FrameTree): Array<Page.Frame> => [node.frame, ...(node.childFrames ?? []).flatMap(frames)]
+  return Effect.forEach(frames(tree), (frame) => read(frame).pipe(Effect.orElseSucceed(() => [])), {
+    concurrency: "unbounded"
+  }).pipe(Effect.map((documents) => documents.flat()))
+}
+
+/**
+ * Holds each document back to what it answered. One the model has further along was reopened in events the session
+ * lost, so it starts over.
+ */
+const holdRunning = (state: State, running: ReadonlyArray<RunningDocument>) => {
+  for (const { frameId, loaderId, readyState, received } of running) {
+    const document = state.frames.get(frameId)?.document
+    if (document === undefined || document.loaderId !== loaderId) continue
+    if (furtherThan(document.readiness, readyState)) documentOpened(state, document)
+    document.attachedReadiness = { readyState, received }
+  }
 }
 
 /**
@@ -1490,7 +1545,12 @@ const snapshot = Effect.fnUntraced(function*(
       ], { concurrency: "unbounded" })
       const failure = Option.orElse(writeFailure, () => declarationFailure)
       if (configure && page !== undefined && Option.isNone(failure)) target.configured = true
-      return { ...snapshot, failure }
+      // A kept session's iframe restored before its setup was over has run since, and may have reopened its document.
+      // One still cached isn't asked: running script in it would evict it
+      const running = target.kept !== undefined && target.cached !== true && snapshot.result !== undefined
+        ? yield* readRunning(state, target, snapshot.result.frameTree)
+        : undefined
+      return { ...snapshot, failure, running }
     }
   )
   const unstaged = Effect.gen(function*(): Effect.fn.Return<InitialSnapshot, Protocol.ProtocolError, Scope.Scope> {
@@ -1525,6 +1585,11 @@ const snapshot = Effect.fnUntraced(function*(
       Log.enable().pipe(on),
       Option.isSome(verdicts) ? verdicts.value.pipe(on, Effect.ignore) : Effect.void
     ], { concurrency: "unbounded", discard: true })
+    // What was just replayed says `load` of a document reopened since, so a target that is running is asked. One
+    // paused before its first document has nothing to reopen, and wouldn't answer
+    const running = paused || page === undefined || (target.kind !== "page" && target.kind !== "iframe")
+      ? undefined
+      : yield* readRunning(state, target, tree.result.frameTree)
     // A declaration can already be waiting on a `setAutoAttach` of its own, which this one would answer early
     yield* autoAttachLock(target).withPermits(1)(autoAttach.pipe(on))
     const failure = yield* (
@@ -1536,7 +1601,7 @@ const snapshot = Effect.fnUntraced(function*(
         ? reconcileTarget(state, target, page)
         : Effect.void
     ).pipe(Effect.flip, Effect.option)
-    return { ...tree, failure }
+    return { ...tree, failure, running }
   })
   const initialized = Effect.gen(function*() {
     const scope = yield* Effect.scope
@@ -1553,7 +1618,7 @@ const snapshot = Effect.fnUntraced(function*(
         : Effect.fail(error)
     )
   )
-  const { result, received, failure } = yield* initialized
+  const { result, received, failure, running } = yield* initialized
   return {
     through: received,
     apply: Effect.suspend(() => {
@@ -1579,6 +1644,7 @@ const snapshot = Effect.fnUntraced(function*(
         target.orphans = undefined
       }
       installTree(state, target, result.frameTree, adopted, received)
+      if (running !== undefined) holdRunning(state, running)
       if (resynced !== undefined) {
         // After the tree, whose commit of a new document keeps the frames that document added
         for (const child of state.navigables.get(resynced.id)?.children ?? []) child.incoming = false

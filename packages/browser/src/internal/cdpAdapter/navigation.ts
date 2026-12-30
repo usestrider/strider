@@ -23,7 +23,7 @@ import { frameMoved, handBackIntercepts } from "./declare.ts"
 import { frameDocument, isSameDocument, navigationKind, type ReloadKind } from "./mapping.ts"
 import * as Moving from "./moving.ts"
 import { emptyErrorStatus, endLeftDocument } from "./network.ts"
-import { reportReadiness } from "./responses.ts"
+import { documentOpened, furtherThan, reportReadiness } from "./responses.ts"
 import {
   canRestore,
   type Deferrable,
@@ -369,11 +369,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         return keepUnlisted(params, event, opened, { frame: params.frame.id, restarts: true })
       }
       if (keepForCommit(frame, params, event, opened)) return
-      document.generation++
-      // `document.open()` starts the document loading again, and it reports its lifecycle anew
-      document.readiness = undefined
-      document.pendingReadiness = undefined
-      state.buffer.emit({ _tag: "DocumentOpened", document: document.id, generation: document.generation })
+      documentOpened(state, document)
     })
     .on(Page.lifecycleEvent, function lifecycle(params, event) {
       const { state } = event
@@ -397,6 +393,11 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       // `Page.setLifecycleEventsEnabled` replays the events a document already had, so a resync reports a loaded
       // document's `DOMContentLoaded` again: a fact that doesn't move the document forward is dropped
       if (readiness === undefined || document.readiness === "complete" || document.readiness === readiness) return
+      // One from before `document.readyState` was read goes no further than the answer
+      const attached = document.attachedReadiness
+      if (attached !== undefined && event.received < attached.received && furtherThan(readiness, attached.readyState)) {
+        return
+      }
       document.readiness = readiness
       reportReadiness(state, document, readiness)
     })

@@ -3296,7 +3296,10 @@ const sentHeaders = Effect.fnUntraced(
           continue
         }
         if (
-          command.method === "Page.getLayoutMetrics" || command.method === "Page.createIsolatedWorld" ||
+          command.method === "Page.getLayoutMetrics" ||
+          // Attaching reads the running document in a world of its own, which the case does not prepare a capture in
+          (command.method === "Page.createIsolatedWorld" &&
+            !String(command.params?.worldName).includes("__strider_readiness")) ||
           (command.method === "Runtime.callFunctionOn" && command.params?.uniqueContextId === "capture-utility") ||
           (command.method === "Emulation.setDefaultBackgroundColorOverride" && command.params?.color === undefined)
         ) {
@@ -5830,7 +5833,14 @@ describe("Chromium video writer lifetime", () => {
       // No realm has been announced. Navigation can replace it while the page session survives.
       const preparation = yield* Queue.take(h.preparation)
       assert.strictEqual(preparation.method, "Page.getLayoutMetrics")
-      assert.notInclude(h.commands.map((command) => command.method), "Page.createIsolatedWorld")
+      // Past the world the attach read the running document in
+      assert.deepStrictEqual(
+        h.commands.filter((command) =>
+          command.method === "Page.createIsolatedWorld" &&
+          !String(command.params?.worldName).includes("__strider_readiness")
+        ),
+        []
+      )
     }).pipe(onTestClock))
 
   it.effect("keeps idle images until the recording scope closes", () =>

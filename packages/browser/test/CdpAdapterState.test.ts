@@ -2654,6 +2654,13 @@ describe("CDP iframe snapshot lifetime", () => {
         const child = {
           ...session,
           key: "child",
+          sendSequenced: (command: Protocol.Command<string, unknown, unknown>) =>
+            Effect.succeed({
+              result: command.method === "Page.getFrameTree"
+                ? { frameTree: { frame: { id: "child", loaderId: "child-loader" } } }
+                : { result: { type: "undefined" } },
+              received: 0
+            }),
           start: () =>
             Deferred.succeed(writing, undefined).pipe(
               Effect.andThen(Deferred.await(written)),
@@ -2713,6 +2720,7 @@ describe("CDP iframe snapshot lifetime", () => {
         sendSequenced: () =>
           Effect.succeed({
             result: {
+              result: { type: "undefined" },
               frameTree: {
                 frame: {
                   id: "child",

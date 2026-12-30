@@ -185,6 +185,12 @@ export interface KeptFrame {
   restored?: boolean | undefined
 }
 
+export interface AttachedReadiness {
+  readonly readyState: "loading" | "interactive"
+  /** The wire sequence of the answer. */
+  readonly received: number
+}
+
 export interface TargetEntry {
   /** Whether this iframe target's document may be in the back/forward cache: the model has no frame for it. */
   cached?: boolean | undefined
@@ -534,6 +540,11 @@ export interface DocumentEntry {
   generation: number
   /** How far the document has loaded, as its lifecycle events reported; `document.open()` starts it over. */
   readiness: "interactive" | "complete" | undefined
+  /**
+   * What `document.readyState` answered as a session attached to the running document. Lifecycle events received before
+   * the answer count no further than it, since Chromium repeats a reopened document's earlier `load`.
+   */
+  attachedReadiness?: AttachedReadiness | undefined
   /** Subresource responses still awaiting headers at each milestone, including descendants for load. */
   pendingReadiness?:
     | Array<{

@@ -119,7 +119,7 @@ describe("Chromium connected frames", () => {
         const first = yield* connect(endpoint)
         const loaded = yield* first.newPage()
         const url = fixtureUrl(origin, "<p>main</p>")
-        yield* loaded.goto(url)
+        yield* loaded.goto(url, { waitUntil: "load" })
 
         // Reopening the page drops its frames, so it writes the frames the case then reopens
         yield* loaded.evaluateInMainWorld((html) => {
