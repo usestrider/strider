@@ -184,6 +184,8 @@ const errorNavigation = (
 const restoring = Effect.fnUntraced(function*(options?: {
   /** An update of the page's history Firefox reports before its replacement main realm, and before the reply. */
   readonly update?: "historyUpdated" | "fragmentNavigated"
+  /** A concurrent traversal on another page, answered after its ordinary commit. */
+  readonly otherTraversal?: Effect.Effect<void>
 }) {
   const observed = yield* Deferred.make<void>()
   const asked = yield* Deferred.make<void>()
@@ -196,8 +198,11 @@ const restoring = Effect.fnUntraced(function*(options?: {
   })
   const root = {
     key: undefined,
-    send: (command: { method: string; params: { expression?: string } }) =>
-      Effect.succeed(
+    send: (command: { method: string; params: { expression?: string; context?: string } }) => {
+      if (command.method === "browsingContext.traverseHistory" && command.params.context === "C2") {
+        return options?.otherTraversal ?? Effect.void
+      }
+      return Effect.succeed(
         command.method === "script.evaluate"
           ? {
             type: "success",
@@ -212,7 +217,8 @@ const restoring = Effect.fnUntraced(function*(options?: {
             }
           }
           : {}
-      ),
+      )
+    },
     sendSequenced: (command: { method: string; params: { context?: string } }) =>
       command.method === "browsingContext.getTree"
         ? Effect.andThen(Deferred.succeed(asked, undefined), Deferred.await(tree))
@@ -302,6 +308,115 @@ const restoring = Effect.fnUntraced(function*(options?: {
 })
 
 describe("BidiAdapter state", () => {
+  it.effect("does not replay a restored frame's earlier URL when another page finishes traversing", () =>
+    Effect.gen(function*() {
+      const reply = yield* Deferred.make<void>()
+      const restore = yield* restoring({ otherTraversal: Deferred.await(reply) })
+      yield* restore.asked
+      const { event, state } = restore
+      const other = Tree.addNavigable(state, {
+        context: "C2" as BrowsingContext.BrowsingContext,
+        userContext: "default",
+        originalOpener: null,
+        url: "about:blank"
+      }, false)!
+      yield* event("script.realmCreated", { type: "window", context: other.bidi, realm: "R3", origin: "null" }, 5)
+      const traversal = yield* Effect.forkChild(Navigation.traverse(state, other.id, -1))
+      yield* Effect.yieldNow
+      const navigation = { context: other.bidi, navigation: "second", url: "http://second.example/", timestamp: 2 }
+      yield* event("browsingContext.navigationStarted", navigation, 6)
+      yield* event("script.realmDestroyed", { realm: "R3" }, 7)
+      // Both pages are traversing and neither has F1 yet.
+      const frame = restore.info("F1", "C1")
+      yield* event("browsingContext.historyUpdated", { context: frame.context, url: frame.url, timestamp: 3 }, 8)
+      yield* restore.answer([frame])
+      yield* restore.restored
+      const url = "http://past.example/later"
+      yield* event("browsingContext.historyUpdated", { context: frame.context, url, timestamp: 4 }, 11)
+      assert.strictEqual(state.navigables.get(frame.context)?.document?.url, url)
+      // The second page gets an ordinary commit. Its held events must not undo the first page's change.
+      yield* event("browsingContext.navigationCommitted", { ...navigation, timestamp: 5 }, 12)
+      yield* Deferred.succeed(reply, undefined)
+      yield* Fiber.join(traversal)
+      yield* event("browsingContext.load", { ...navigation, timestamp: 6 }, 13)
+      assert.strictEqual(state.navigables.get(frame.context)?.document?.url, url)
+    }))
+
+  it.effect("reports a prompt from a frame created by pageshow before the page's restored realm arrives", () =>
+    Effect.gen(function*() {
+      const reply = yield* Deferred.make<void>()
+      const { facts, page, realm, state } = yield* withPage({
+        "browsingContext.traverseHistory": Deferred.await(reply)
+      })
+      const handlers = Kit.handlers<State.Event>()
+      Contexts.register(handlers)
+      Navigation.register(handlers)
+      Evaluation.register(handlers)
+      Obligations.register(handlers)
+      const event = (method: string, params: unknown, received: number) =>
+        handlers.apply(method, params, { state, received })
+      const traversal = yield* Effect.forkChild(Navigation.traverse(state, page.id, -1))
+      yield* Effect.yieldNow
+      event("browsingContext.navigationStarted", {
+        context: page.bidi,
+        navigation: "restore",
+        url: "http://past.example/",
+        timestamp: 1
+      }, 1)
+      event("script.realmDestroyed", { realm: realm.bidi }, 2)
+      // A persisted pageshow appends a blank iframe and calls its contentWindow.alert().
+      const frame = { context: "F1", url: "about:blank", userContext: "default" }
+      event("browsingContext.contextCreated", {
+        ...frame,
+        parent: page.bidi,
+        clientWindow: "window",
+        children: null,
+        originalOpener: null
+      }, 3)
+      event("script.realmCreated", {
+        context: frame.context,
+        type: "window",
+        origin: "http://past.example",
+        realm: "RF"
+      }, 4)
+      event("browsingContext.domContentLoaded", { ...frame, navigation: null, timestamp: 2 }, 5)
+      event("browsingContext.load", { ...frame, navigation: null, timestamp: 3 }, 6)
+      yield* Deferred.succeed(reply, undefined)
+      yield* Fiber.join(traversal)
+      event("browsingContext.userPromptOpened", {
+        context: frame.context,
+        type: "alert",
+        handler: "ignore",
+        message: "back",
+        userContext: "default"
+      }, 8)
+      yield* state.buffer.flush
+      // Firefox won't announce the page's realm until someone answers the prompt.
+      assert(
+        facts.some((fact) =>
+          fact._tag === "ObligationOpened" && fact.subject._tag === "Prompt" && fact.subject.page === page.id &&
+          fact.subject.message === "back"
+        ),
+        "the page received no prompt"
+      )
+    }))
+
+  it.effect("identifies the restored document when pageshow replaces its URL with one visited earlier", () =>
+    Effect.gen(function*() {
+      const restore = yield* restoring({ update: "historyUpdated" })
+      const url = "http://past.example/#after"
+      // A different document previously occupied the URL that replaceState has just chosen.
+      restore.page.past.set(url, restore.state.ids.document())
+      yield* restore.asked
+      yield* restore.answer([], url)
+      yield* restore.restored
+      const committed = restore.facts.find((fact) =>
+        fact._tag === "DocumentCommitted" && fact.document === restore.page.document!.id
+      )
+      assert(committed?._tag === "DocumentCommitted" && committed.createdBy._tag === "Restored")
+      assert.strictEqual(committed.createdBy.from, restore.document.id)
+    }))
+
   for (const update of ["historyUpdated", "fragmentNavigated"] as const) {
     it.effect(`applies a restored page's ${update} from before the reply to the restored document`, () =>
       Effect.gen(function*() {

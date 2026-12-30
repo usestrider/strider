@@ -8342,5 +8342,23 @@ document.getElementById("form").addEventListener("submit", (event) => {
             })
           }
         }), timeout)
+
+      // Firefox announces the original URL on a restore, before redirects and the page's own history updates.
+      if (name === "Firefox") {
+        it.effect("recognizes a restore after a redirect when pageshow replaces the URL", () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { origin } = yield* site
+            const page = yield* SharedContext.newPage
+            const first = fixtureUrl(
+              origin,
+              "<script>addEventListener(\"pageshow\", e => { if (e.persisted) history.replaceState(null, \"\", \"/after\") })</script>"
+            )
+            yield* page.goto(`${origin}/redirect-to?to=${encodeURIComponent(first)}`, { waitUntil: "load" })
+            yield* page.goto(fixtureUrl(origin, "second"), { waitUntil: "load" })
+            const navigation = Option.getOrThrow(yield* page.back())
+            assert.strictEqual(yield* page.url, `${origin}/after`)
+            assert.strictEqual(navigation._tag, "Restored")
+          })), timeout)
+      }
     })
   })
