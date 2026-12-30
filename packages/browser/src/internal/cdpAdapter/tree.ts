@@ -326,7 +326,7 @@ export const endPage = (state: State, page: PageEntry, reason: L1Target.CloseRea
   state.touchCapture.delete(page.id)
   state.pressedIn.delete(page.id)
   state.pressedOn.delete(page.id)
-  state.lastPress.delete(page.id)
+  state.heldMove.delete(page.id)
   state.pressedAt.delete(page.id)
   state.heldOver.delete(page.id)
   state.pointerOn.delete(page.id)

@@ -1910,19 +1910,44 @@ describe("CDP input into an iframe that goes away", () => {
       assert.strictEqual(sent.at(-1), "page mouseMoved")
     }).pipe(Effect.scoped))
 
-  /** A page whose held press went to the iframe, with the drag Chromium then announced. */
-  const dragFromFrame = Effect.fnUntraced(function*() {
+  /** A page whose press went to the iframe and moved there, and what announces the drag Chromium started. */
+  const movedInFrame = Effect.fnUntraced(function*() {
     const harness = yield* setup("never", "stays")
     const { dispatch, page, state } = harness
-    yield* dispatch([mouse("down", 1)], true)
-    CdpInput.register(Kit.handlers<State.Event>()).apply(
-      "Input.dragIntercepted",
-      { data: { items: [], dragOperationsMask: 1 } },
-      { state, target: page.target, received: 1 }
-    )
+    yield* dispatch([mouse("down", 1), mouse("move", 1)], true)
+    const handlers = CdpInput.register(Kit.handlers<State.Event>())
+    const announce = () =>
+      handlers.apply("Input.dragIntercepted", { data: { items: [], dragOperationsMask: 1 } }, {
+        state,
+        target: page.target,
+        received: 1
+      })
     const press = () => CdpInput.dispatchInput(state, page.id, Input.type(Input.make(), "x", "us")!)
-    return { ...harness, press }
+    return { ...harness, announce, press }
   })
+
+  /** The same, with the drag announced while its press is held. */
+  const dragFromFrame = Effect.fnUntraced(function*() {
+    const harness = yield* movedInFrame()
+    harness.announce()
+    return harness
+  })
+
+  /** What the iframe was sent before the drag went on record. */
+  const moved = ["child mousePressed", "page Input.setInterceptDrags", "child mouseMoved"]
+
+  it.effect("cancels a drag where its held move went when it is announced after another press", () =>
+    Effect.gen(function*() {
+      const { announce, dispatch, page, sent, state } = yield* movedInFrame()
+      yield* dispatch([mouse("up", 0)], true)
+      const send = (event: Adapter.InputEvent) => CdpInput.dispatchInput(state, page.id, [event], undefined, [])
+      yield* send(mouse("down", 1))
+      announce()
+      const before = sent.length
+      yield* send(mouse("up", 0))
+      assert.deepStrictEqual(sent.slice(before), ["child dragCancel", "page mouseReleased"])
+      assert.isFalse(state.drags.has(page.id))
+    }).pipe(Effect.scoped))
 
   it.effect("cancels a drag where its press went once that iframe loads another document", () =>
     Effect.gen(function*() {
@@ -1940,7 +1965,7 @@ describe("CDP input into an iframe that goes away", () => {
       load("next")
       yield* state.buffer.flush
       yield* press()
-      assert.deepStrictEqual(sent, ["child mousePressed", "child dragCancel", "page keyDown", "page keyUp"])
+      assert.deepStrictEqual(sent, [...moved, "child dragCancel", "page keyDown", "page keyUp"])
       assert.isFalse(state.drags.has(page.id))
     }).pipe(Effect.scoped))
 
@@ -1950,7 +1975,7 @@ describe("CDP input into an iframe that goes away", () => {
       Targets.ended(state, child.session, new Protocol.SessionEnded({ why: "detached" }))
       assert.isFalse(state.drags.has(page.id))
       yield* press()
-      assert.deepStrictEqual(sent, ["child mousePressed", "page keyDown", "page keyUp"])
+      assert.deepStrictEqual(sent, [...moved, "page keyDown", "page keyUp"])
     }).pipe(Effect.scoped))
 
   it.effect("drops with the owed release of a drag cut short while entering its target", () =>

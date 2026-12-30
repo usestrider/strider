@@ -62,9 +62,11 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     // Chromium hands an intercepted drag to the client, which finishes it with drag events
     if (target?.page !== undefined && !target.page.ended) {
       const pageId = target.page.id
-      const stale = (state.heldButtons.get(pageId) ?? 0) === 0
+      // Only a held move starts a drag, so it is that move's press, and no later one, whose release can finish it
+      const press = state.heldMove.get(pageId)
+      const stale = (state.heldButtons.get(pageId) ?? 0) === 0 ||
+        (press?.id !== undefined && press.id !== state.pressedAt.get(pageId)?.id)
       const pending = state.pendingDrag.get(pageId)
-      const press = state.lastPress.get(pageId)
       if (pending !== undefined) {
         if (pending.holding !== undefined) {
           pending.holding.push({ data: params.data, press, entered: false, at: undefined, stale })
@@ -1195,7 +1197,6 @@ export const dispatchInput = Effect.fnUntraced(
                 if (holder === undefined) {
                   state.pressedIn.set(page.id, hit === undefined ? [] : [hit])
                   state.pressedOn.set(page.id, sent)
-                  state.lastPress.set(page.id, sent)
                 }
               } else {
                 // The frame the press itself went to, not the gesture's destination
@@ -1204,7 +1205,6 @@ export const dispatchInput = Effect.fnUntraced(
                 // routes input sent on the page's session by its point alone, so a held move or a release out of an
                 // out-of-process frame that got the press goes on that frame's session, in its coordinates
                 state.pressedOn.set(page.id, source ?? sent)
-                state.lastPress.set(page.id, source ?? sent)
               }
             }
             // A press whose frame's session has since detached, or whose renderer has crashed, holds the pointer no
@@ -1327,6 +1327,7 @@ export const dispatchInput = Effect.fnUntraced(
               if (priorPending !== undefined && heldAnnouncements !== undefined) {
                 priorPending.holding = heldAnnouncements
               }
+              state.heldMove.set(page.id, { ...captured, id: press?.id })
               yield* unlessGone(
                 landing,
                 (onWritten) => write([mouseCommand(event, captured)], captured.target.session, false, onWritten)

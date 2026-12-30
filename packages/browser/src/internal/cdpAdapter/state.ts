@@ -987,12 +987,12 @@ export interface DragEntry {
   readonly data: Input.DragData
   /** The target whose document started the drag, once known. */
   source?: TargetEntry | undefined
-  /** Where the page's last press went when Chromium announced it, which is the press that started it. */
+  /** Where the press of the page's last held move went when Chromium announced it: the press that started it. */
   readonly press?: PointerTarget | undefined
   entered: boolean
   /** Where its last drag event went, on the session it went on, in that session's coordinates. */
   at: { readonly target: TargetEntry; readonly x: number; readonly y: number } | undefined
-  /** Announced after the gesture that started it was released (QUIRKS.md, Q88). */
+  /** Announced after the press that started it was released (QUIRKS.md, Q88). */
   readonly stale: boolean
   /**
    * `Escape` is canceling it, or its press is lost while the press's session lives: until Chromium answers its
@@ -1198,10 +1198,11 @@ export interface State extends Kit.Ending {
     PointerTarget
   >
   /**
-   * Where each page's last press went, until the next press or the page ends. A drag Chromium announces takes it, as
-   * its release may be answered, and `pressedOn` forgotten, before the announcement comes.
+   * Where each page's last held move went, and the `pressedAt` id of its press, until the next held move or the page
+   * ends. A drag Chromium announces takes it, as only a held move starts one, and its press may be released, and
+   * another made, before the announcement comes.
    */
-  readonly lastPress: Map<L1Target.NavigableId, PointerTarget>
+  readonly heldMove: Map<L1Target.NavigableId, PointerTarget & { readonly id: number | undefined }>
   /**
    * Where each page's primary mouse button was pressed, in the page's viewport coordinates, until the primary button
    * is released or the page ends: used once per press to watch closed shadow roots enclosing the press point before
@@ -1340,7 +1341,7 @@ export const make = (options: {
     heldOver: new Map(),
     pressedIn: new Map(),
     pressedOn: new Map(),
-    lastPress: new Map(),
+    heldMove: new Map(),
     pressedAt: new Map(),
     pressSequence: 0,
     pointerOn: new Map(),
