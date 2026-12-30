@@ -18,6 +18,7 @@ import {
   JSHandle,
   Locator,
   Page,
+  PageNavigation,
   Pixels,
   Popup,
   Route,
@@ -7933,6 +7934,41 @@ document.getElementById("form").addEventListener("submit", (event) => {
               assert.strictEqual((yield* page.frames).children.length, 4)
               yield* readsInner
               yield* readsLate
+            }))
+          }), timeout)
+      }
+
+      if (name === "Chromium") {
+        it.effect("reports history changes across restored frames in the order pageshow made them", () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const inner = fixtureUrl(origin, "<p>inner</p>")
+            const outer = fixtureUrl(origin, `<iframe src="${inner}"></iframe><iframe src="${inner}"></iframe>`)
+            const framed = fixtureUrl(
+              origin,
+              `<iframe src="${outer}"></iframe><script>addEventListener("pageshow", event => {` +
+                `if (!event.persisted) return;` +
+                `frames[0].frames[0].history.replaceState(null, "", "/first");` +
+                `frames[0].history.replaceState(null, "", "/second");` +
+                `frames[0].frames[0].history.replaceState(null, "", "/third");` +
+                `frames[0].frames[1].history.replaceState(null, "", "/fourth");` +
+                `frames[0].document.querySelectorAll("iframe")[1].remove();` +
+                `})</script>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(framed, { waitUntil: "load" })
+              yield* page.goto(fixtureUrl(origin, "away"), { waitUntil: "load" })
+              assert.strictEqual(Option.getOrThrow(yield* page.back({ waitUntil: "load" }))._tag, "Restored")
+              const history = yield* PageNavigation.history(page, { frames: "all" })
+              assert.deepStrictEqual(
+                history.entries.filter((entry) =>
+                  entry._tag === "SameDocument"
+                ).map((entry) =>
+                  entry.url
+                ),
+                [`${origin}/first`, `${origin}/second`, `${origin}/third`, `${origin}/fourth`]
+              )
             }))
           }), timeout)
       }
