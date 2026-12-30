@@ -560,7 +560,10 @@ const focusScene = Effect.fnUntraced(function*(
     context: string,
     event: (method: string, params: unknown) => Effect.Effect<void>
   ) => Effect.Effect<unknown, Protocol.ProtocolError> | undefined = () => undefined,
-  perform: (actions: Array<string>) => Effect.Effect<unknown, Protocol.ProtocolError> | undefined = () => undefined
+  perform: (actions: Array<string>) => Effect.Effect<unknown, Protocol.ProtocolError> | undefined = () => undefined,
+  content: (
+    event: (method: string, params: unknown) => Effect.Effect<void>
+  ) => Effect.Effect<unknown, Protocol.ProtocolError> | undefined = () => undefined
 ) {
   const sent: Array<string> = []
   const focus: Record<string, string | undefined> = { page: "frame" }
@@ -590,7 +593,8 @@ const focusScene = Effect.fnUntraced(function*(
           const context = params.target.context ?? contexts.get(params.target.realm)!
           const held = focus[context]
           if (params.target.context !== undefined) {
-            return Effect.succeed({ type: "success", result: { type: "window", value: { context: held } } })
+            return content(event) ??
+              Effect.succeed({ type: "success", result: { type: "window", value: { context: held } } })
           }
           return lookup(context, event) ?? Effect.succeed({
             type: "success",
@@ -721,6 +725,33 @@ describe("BiDi keys that name no frame", () => {
       })
       yield* onPage(pressed)
       assert.deepStrictEqual(sent, ["inner keyDown a", "inner keyUp a"])
+    }))
+
+  // As recorded from Firefox 158.0 for a page that navigates between the two calls: the second runs in the new
+  // document, which doesn't know the element, and is answered before the navigation's commit
+  it.effect("go to the page where it navigates between the focused element and its frame", () =>
+    Effect.gen(function*() {
+      let first = true
+      const { focus, onPage, sent } = yield* focusScene(undefined, undefined, (event) => {
+        if (!first) return undefined
+        first = false
+        focus.page = undefined
+        return event("script.realmDestroyed", { realm: "utility-1" }).pipe(
+          Effect.andThen(event("browsingContext.contextDestroyed", destroyed("frame", "page"))),
+          Effect.andThen(Effect.fail(
+            new Protocol.ProtocolError({
+              reason: new Protocol.Rejected({
+                method: "script.callFunction",
+                reason: "NoSuchNode",
+                code: "no such node",
+                description: ""
+              })
+            })
+          ))
+        )
+      })
+      yield* onPage(pressed)
+      assert.deepStrictEqual(sent, ["page keyDown a", "page keyUp a"])
     }))
 
   it.effect("report invalid key actions even if the iframe has since been removed", () =>

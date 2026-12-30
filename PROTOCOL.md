@@ -175,9 +175,11 @@ interface ErrorMatcher {
   they press a key:
   Firefox gives a key only to the focused element of the named context's process, so on a page that holds a cross-site
   frame the adapter follows the focused element down, frame by frame, until a context that holds no cross-site frame or
-  whose focused element holds no frame, and sends the keys to the outermost context of that one's site. Where a lookup
-  finds what it asked gone, it starts again from the page if that document has been replaced, its frame removed, or the
-  realm the lookup ran in has ended, and otherwise fails with the lookup's error, nothing sent. The answer may be out of
+  whose focused element holds no frame, and sends the keys to the outermost context of that one's site. Whatever a
+  lookup is refused with, it starts again from the page if, since the document was asked, it was replaced, its frame
+  removed, or one of its realms ended, as a navigation between two of a lookup's calls is refused in more ways than can
+  be listed. Otherwise it fails with the lookup's error, nothing sent; a page that is gone, a missed deadline, and a
+  lost connection fail at once. The answer may be out of
   date by the time the keys are sent: a context already removed
   when the search ends is searched for again, nothing having been sent; a navigation that starts from the search on
   explains a refusal, as one that starts during the input does; and keys a context that has been removed by then refuses
