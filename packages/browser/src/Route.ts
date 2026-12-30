@@ -469,7 +469,9 @@ export interface ResponseChange {
  * headers the browser sends that hop. The headers the change leaves alone follow the browser's redirect rules: a
  * POST that a 303 turns into a GET drops its body's headers, unless the change set one. A route that matches a later
  * hop sees the change and changes on top of it. While a request carries a change, its page pauses every request,
- * until the request finishes or fails, the page closes, or Strider's bounded request history lets it go.
+ * until the request finishes or fails, the page closes, or Strider's bounded request history lets it go. On Chromium,
+ * where the request is one of the first an iframe's document makes as the iframe moves from another site to the
+ * page's own, every page pauses every request until that request is answered or ends.
  *
  * **Gotchas**
  *

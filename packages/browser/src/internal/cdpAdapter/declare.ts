@@ -1341,7 +1341,8 @@ const writeIntercepts = Effect.fnUntraced(function*(
  * credentials and still awaits its final response headers, so each later hop can carry the change, or have its
  * challenge cancelled, whatever its URL, and goes back to the declared patterns once none does (for credentials,
  * at `Network.responseReceived`, failure, or target end). Only a page that changed a request's headers or answered
- * a challenge pays for it, and only while that window lasts.
+ * a challenge pays for it, and only while that window lasts, except for a moving iframe's first request, whose
+ * redirects only the browser's session pauses: every page pays until it is answered (`Moving`).
  */
 export const carryIntercepts = (state: State, target: TargetEntry) =>
   target.kind === "worker" || target.page === undefined || (rendererGone(target) && target.kind !== "iframe")
