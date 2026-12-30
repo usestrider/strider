@@ -1494,6 +1494,8 @@ export function engine(
     hasFocus: method(Document.prototype, "hasFocus"),
     createRange: method(Document.prototype, "createRange"),
     rangeSelectNodeContents: method(Range.prototype, "selectNodeContents"),
+    rangeSetStart: method(Range.prototype, "setStart"),
+    rangeSetEnd: method(Range.prototype, "setEnd"),
     rangeGetClientRects: method(Range.prototype, "getClientRects"),
     getElementById: method(Document.prototype, "getElementById"),
     elementFromPoint: method(Document.prototype, "elementFromPoint"),
@@ -4756,7 +4758,8 @@ export function engine(
    * layout `content-visibility: auto` skips. Firefox and WebKit have no such sign, so there a rule is seen where
    * the letter differs from the block in one of the listed inherited properties. One that changes none of them,
    * such as one that sets only a margin, background, float, border, underline, or `initial-letter`, isn't seen,
-   * nor is one that gives the letter nothing new, as `bold` on a bold heading does.
+   * nor is one that gives the letter nothing new, as `bold` on a bold heading does. WebKit computes an outer
+   * block's rule for some nested blocks it doesn't reach, so there the answer may be about that rule.
    */
   const styledFirstLetter = (style: CSSStyleDeclaration, letter: CSSStyleDeclaration): boolean =>
     chromium
@@ -4765,73 +4768,27 @@ export function engine(
         letter.getPropertyValue(property) !== style.getPropertyValue(property)
       )
 
-  /**
-   * The inherited properties whose value from one rule can differ between two blocks: a relative one, or
-   * `currentcolor`, computes on each.
-   */
-  const FIRST_LETTER_PER_BLOCK = new Set([
-    "font-weight",
-    "letter-spacing",
-    "line-height",
-    "text-shadow",
-    "word-spacing",
-    "-webkit-text-fill-color",
-    "-webkit-text-stroke-color",
-    "-webkit-text-stroke-width"
-  ])
-
-  /**
-   * Whether a block around has a `::first-letter` that could give a block of `style` the letter style `letter`.
-   * Where the letter's `text-transform` isn't the block's, that is one of the same transform, other than the block
-   * around's own. Where it is, a rule may not show on the block around, as one that repeats its values doesn't, so
-   * any block around counts unless the letter has a value its rule couldn't have given: one that differs from both
-   * the block's and the outer letter's. Properties that compute on each block are passed over, and so is
-   * `font-size` where the outer letter's isn't its block's, as a relative size isn't.
-   */
-  const outerFirstLetterHas = (block: Element, style: CSSStyleDeclaration, letter: CSSStyleDeclaration): boolean => {
-    const transforms = letter.textTransform !== style.textTransform
+  /** Whether a block around has a `::first-letter` of this `text-transform`, other than that block's own. */
+  const outerFirstLetterHas = (block: Element, transform: string): boolean => {
     for (let box = flatParent(block); box !== null; box = flatParent(box)) {
-      const around = getComputedStyle(box)
-      if (around.display === "contents") continue
-      const meets = elementFirstLetterBox(box, around.display)
+      const style = getComputedStyle(box)
+      if (style.display === "contents") continue
+      const meets = elementFirstLetterBox(box, style.display)
       if (meets === "inline") continue
       if (meets === "apart") return false
-      const outer = getComputedStyle(box, "::first-letter")
-      if (
-        transforms
-          ? outer.textTransform === letter.textTransform && outer.textTransform !== around.textTransform
-          : (outer.textTransform === letter.textTransform || outer.textTransform === around.textTransform) &&
-            !FIRST_LETTER_INHERITED.some((property) => {
-              if (FIRST_LETTER_PER_BLOCK.has(property)) return false
-              const value = letter.getPropertyValue(property)
-              const given = outer.getPropertyValue(property)
-              return value !== style.getPropertyValue(property) && value !== given &&
-                (property !== "font-size" || given === around.getPropertyValue(property))
-            })
-      ) return true
+      const outer = getComputedStyle(box, "::first-letter").textTransform
+      if (outer === transform && outer !== style.textTransform) return true
       if (meets === "own") return false
     }
     return false
   }
 
   /**
-   * Whether the `::first-letter` WebKit computes for a block can be an outer block's. WebKit gives a block with no
-   * such rule the one of a block around it wherever the block comes first in its parent, without asking whether
-   * that parent comes first in turn, and computed style doesn't say whose it is. It can be an outer one's where
-   * `outerFirstLetterHas` says so. WebKit stops giving a block the outer one where text comes before it among its
-   * siblings, or an element whose computed `display` can have a first letter, floated and positioned ones included.
-   * With no such sibling to tell them apart, this misses a block's own rule of the same `text-transform` as an
-   * outer block's rule and not the block's own, and one that keeps its block's and changes only properties that
-   * compute on each block, only gives values an outer block's letter has, or changes only the font size where an
-   * outer rule changes it too. Its letter is then read only if an outer one reaches it.
+   * Whether a block comes first in its parent as WebKit counts it to give the block an outer one's `::first-letter`:
+   * no text comes before it among its siblings, nor an element whose computed `display` can have a first letter,
+   * floated and positioned ones included.
    */
-  const canBeOuterFirstLetter = (
-    block: Element,
-    style: CSSStyleDeclaration,
-    letter: CSSStyleDeclaration
-  ): boolean => {
-    // Asked first: the walk over the siblings grows with their number, and each block of a row would make it
-    if (!outerFirstLetterHas(block, style, letter)) return false
+  const comesFirst = (block: Element): boolean => {
     for (let sibling = previousFlatSibling(block); sibling !== null; sibling = previousFlatSibling(sibling)) {
       if (isText(sibling)) {
         if (!blank(dom.nodeValue(sibling) ?? "")) return false
@@ -4845,13 +4802,58 @@ export function engine(
   }
 
   /**
+   * Whether the `::first-letter` WebKit computes for a block, whose `text-transform` isn't the block's, can be an
+   * outer block's. WebKit gives a block with no such rule the one of a block around it wherever the block
+   * `comesFirst`, without asking whether its parent comes first in turn, and computed style doesn't say whose it
+   * is. It can be an outer one's where `outerFirstLetterHas` says so. This misses a block's own rule of the same
+   * `text-transform` as an outer block's rule and not the block's own, where the block comes first. Its letter is
+   * then read as the rule styles it only if an outer one reaches it.
+   */
+  const canBeOuterFirstLetter = (block: Element, transform: string): boolean =>
+    // Asked first: the walk over the siblings grows with their number, and each block of a row would make it
+    outerFirstLetterHas(block, transform) && comesFirst(block)
+
+  /**
+   * Whether layout draws the first letter of a text node apart from the text after it, which WebKit does only where
+   * some `::first-letter` rule reaches the letter: the two sides of the split then have rects of their own, side by
+   * side on one line. A line that breaks right after the letter gives two rects with or without a rule, so it
+   * doesn't count.
+   */
+  const drawnApart = (node: Text): boolean => {
+    const text = dom.nodeValue(node) ?? ""
+    const length = firstLetterLength(text)
+    if (length === 0 || length === text.length) return false
+    const range = dom.createRange(document)
+    dom.rangeSetStart(range, node, length - 1)
+    dom.rangeSetEnd(range, node, length + 1)
+    const rects = rectsOf(dom.rangeGetClientRects(range))
+    if (rects.length < 2) return false
+    const first = rects[0]!
+    const last = rects[rects.length - 1]!
+    // Whether the middle of either rect lies inside the other along an axis
+    const share = (from: "left" | "top", to: "right" | "bottom"): boolean => {
+      const inside = (one: DOMRect, other: DOMRect): boolean => {
+        const middle = (one[from] + one[to]) / 2
+        return middle > other[from] && middle < other[to]
+      }
+      return inside(first, last) || inside(last, first)
+    }
+    const x = share("left", "right")
+    const y = share("top", "bottom")
+    const parent = nodeParent(node)
+    return parent !== null && /^(vertical|sideways)/.test(getComputedStyle(parent).writingMode) ? x && !y : y && !x
+  }
+
+  /**
    * How the first letter of a text node, or of an element's `::before` or `::after`, is cased, by the innermost
    * block container it is first in that has a `::first-letter` rule: the rule's style where its `text-transform`
    * isn't the block's own; `"apart"` where it is, so the letter keeps the text's transform but is mapped apart from
    * the rest; or `undefined` for no rule. A block whose letter has the block's `text-transform` is looked at for
    * other properties of a rule only where that can change the name: where an outer block's transform would pass it,
    * or, with `apart`, where mapping the letter apart from the rest gives different text. `styledFirstLetter` says
-   * which rules are seen: on Firefox and WebKit, only those that change a listed inherited property.
+   * which rules are seen: on Firefox and WebKit, only those that change a listed inherited property. With `apart`,
+   * WebKit's computed style can't say whose rule it is in a block that `comesFirst`, so there the rule counts only
+   * where the letter is `drawnApart`, which isn't asked of `::before` or `::after` text.
    */
   const firstLetterStyle = (
     node: Node,
@@ -4861,9 +4863,7 @@ export function engine(
   ): CSSStyleDeclaration | "apart" | undefined => {
     let element: Element
     // The blocks passed whose `::first-letter` has their own `text-transform`, innermost first
-    const passed: Array<readonly [Element, CSSStyleDeclaration, CSSStyleDeclaration]> = []
-    const ruled = ([block, style, letter]: (typeof passed)[number]): boolean =>
-      styledFirstLetter(style, letter) && !(webkit && canBeOuterFirstLetter(block, style, letter))
+    const passed: Array<readonly [CSSStyleDeclaration, CSSStyleDeclaration]> = []
     // Whether the walk has yet to read the `::before` of the element it is at
     let before = true
     // Whether the box the walk climbs from is an in-flow block, which only boxless content may come before
@@ -4902,10 +4902,14 @@ export function engine(
         if (meets !== "inline") {
           const letter = getComputedStyle(element, "::first-letter")
           if (letter.textTransform === style.textTransform) {
-            if (!apart) passed.push([element, style, letter])
-            else if (ruled([element, style, letter])) return "apart"
-          } else if (!(webkit && canBeOuterFirstLetter(element, style, letter))) {
-            return passed.some(ruled) ? "apart" : letter
+            if (!apart) passed.push([style, letter])
+            else if (
+              styledFirstLetter(style, letter) &&
+              (!webkit || !comesFirst(element) || (isText(node) && drawnApart(node)))
+            ) return "apart"
+          } else if (!(webkit && canBeOuterFirstLetter(element, letter.textTransform))) {
+            // An outer transform applies only past blocks that come first, so WebKit's rule for one reaches the letter
+            return passed.some(([own, its]) => styledFirstLetter(own, its)) ? "apart" : letter
           }
         }
         if (
