@@ -1573,7 +1573,7 @@ describe("CDP input into an iframe that goes away", () => {
       }).pipe(Effect.scoped))
   }
 
-  it.effect("fails a Shift-click whose iframe's session ends under its release on a page that lives", () =>
+  it.effect("fails a Shift-click whose release ends the session of an iframe the model lost track of", () =>
     Effect.gen(function*() {
       const { dispatch } = yield* setup("mouseReleased", "unmodelled")
       const events = Input.click(Input.make(), { x: 10, y: 10 }, "left", 1, ["Shift"])
