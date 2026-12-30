@@ -23219,6 +23219,27 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       })
     ))
 
+  it.live("keeps the realm of a frame a resync during a traversal lists", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        h.trees.current = tree(node("same"))
+        yield* h.leaveAndReturn
+        yield* h.emit("Runtime.executionContextCreated", context(1, "same"))
+        yield* h.emit("Runtime.executionContextCreated", context(2, "T1"))
+        // The resync leaves Runtime enabled, so Chromium doesn't announce the contexts again
+        yield* resync(h)
+        yield* h.emit("Runtime.consoleAPICalled", {
+          type: "log",
+          args: [{ type: "string", value: "shown" }],
+          executionContextId: 1,
+          timestamp: 0
+        })
+        yield* h.settle
+        assert.deepStrictEqual(h.frames(), [`${url}same`])
+        assert.deepStrictEqual(h.messages(), ["shown"])
+      })
+    ))
+
   it.live("attaches a held cross-site frame once a resync during a traversal has the tree", () =>
     run((h) =>
       Effect.gen(function*() {
