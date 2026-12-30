@@ -25312,3 +25312,135 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       assert.isTrue(facts.some((fact) => fact._tag === "DocumentOpened"))
     }).pipe(Effect.scoped))
 })
+
+describe("CDP readiness of a document already running", () => {
+  const address = "https://running.test/"
+  const documentFrame = (loaderId: string) => ({
+    id: "T1",
+    loaderId,
+    url: address,
+    securityOrigin: "https://running.test",
+    mimeType: "text/html"
+  })
+  /** The tree's reply is received at 1, and `document.readyState`'s at 10. */
+  const attached = Effect.fnUntraced(function*(first: string | undefined) {
+    const answer = { current: first }
+    const replying = {
+      ...session,
+      send: (command: Protocol.Command<string, unknown, unknown>) =>
+        Effect.succeed(command.method === "Page.createIsolatedWorld" ? { executionContextId: 7 } : {}),
+      start: () => Effect.succeed(Effect.succeed({ result: {}, received: 0 })),
+      sendSequenced(command: Protocol.Command<string, unknown, unknown>) {
+        if (command.method === "Page.getFrameTree") {
+          return Effect.succeed({ result: { frameTree: { frame: documentFrame("L1") } }, received: 1 })
+        }
+        return answer.current === undefined
+          ? Effect.fail(crashedReply)
+          : Effect.succeed({ result: { result: { type: "string", value: answer.current } }, received: 10 })
+      }
+    } as unknown as ProtocolClient.Session
+    const { facts, page, state, target } = yield* withPage(replying)
+    Object.assign(target, { page })
+    state.targets.set(replying, target)
+    const handlers = Navigation.register(Kit.handlers<State.Event>())
+    const emit = Effect.fnUntraced(function*(method: string, params: object, received: number) {
+      target.event.received = received
+      handlers.apply(method, params, target.event)
+      yield* state.buffer.flush
+    })
+    const lifecycle = (name: string, received: number, loaderId = "L1") =>
+      emit("Page.lifecycleEvent", { frameId: "T1", loaderId, name, timestamp: 0 }, received)
+    const initialize = Effect.gen(function*() {
+      yield* (yield* page.context.gate(state, target, page, false, true)).apply
+    }).pipe(Effect.scoped)
+    const reported = () =>
+      facts.flatMap((fact) =>
+        fact._tag === "DocumentReadiness" ? [fact.readiness] : fact._tag === "DocumentOpened" ? ["opened"] : []
+      )
+    return { answer, emit, initialize, lifecycle, page, reported, state, target, replying }
+  })
+  /** What Chromium repeats as lifecycle events are enabled, between the two replies. */
+  const replay = (h: Effect.Success<ReturnType<typeof attached>>) =>
+    h.lifecycle("DOMContentLoaded", 2).pipe(Effect.andThen(h.lifecycle("load", 3)))
+
+  it.effect("keeps a reopened document loading until its new load", () =>
+    Effect.gen(function*() {
+      const h = yield* attached("loading")
+      yield* h.initialize
+      yield* replay(h)
+      assert.deepStrictEqual(h.reported(), [])
+      yield* h.lifecycle("DOMContentLoaded", 11)
+      yield* h.lifecycle("load", 12)
+      assert.deepStrictEqual(h.reported(), ["interactive", "complete"])
+    }).pipe(Effect.scoped))
+
+  it.effect("counts an earlier load no further than an interactive document", () =>
+    Effect.gen(function*() {
+      const h = yield* attached("interactive")
+      yield* h.initialize
+      yield* replay(h)
+      assert.deepStrictEqual(h.reported(), ["interactive"])
+      yield* h.lifecycle("load", 11)
+      assert.deepStrictEqual(h.reported(), ["interactive", "complete"])
+    }).pipe(Effect.scoped))
+
+  it.effect("counts a load received before a complete answer", () =>
+    Effect.gen(function*() {
+      const h = yield* attached("complete")
+      yield* h.initialize
+      yield* h.lifecycle("load", 3)
+      assert.deepStrictEqual(h.reported(), ["complete"])
+    }).pipe(Effect.scoped))
+
+  it.effect("reports nothing from an answer ahead of the events of a loading document", () =>
+    Effect.gen(function*() {
+      const h = yield* attached("interactive")
+      yield* h.initialize
+      assert.deepStrictEqual(h.reported(), [])
+      yield* h.lifecycle("DOMContentLoaded", 11)
+      yield* h.lifecycle("load", 12)
+      assert.deepStrictEqual(h.reported(), ["interactive", "complete"])
+    }).pipe(Effect.scoped))
+
+  it.effect("makes a page ready whose readiness can't be read", () =>
+    Effect.gen(function*() {
+      const h = yield* attached(undefined)
+      yield* h.initialize
+      yield* replay(h)
+      assert.deepStrictEqual(h.reported(), ["interactive", "complete"])
+      assert.isTrue(Deferred.isDoneUnsafe(h.page.ready))
+    }).pipe(Effect.scoped))
+
+  it.effect("leaves a document committed before the answer to its own events", () =>
+    Effect.gen(function*() {
+      const h = yield* attached("loading")
+      yield* h.initialize
+      yield* h.emit("Page.frameNavigated", { frame: documentFrame("L2"), type: "Navigation" }, 4)
+      yield* h.lifecycle("load", 5, "L2")
+      assert.deepStrictEqual(h.reported(), ["complete"])
+    }).pipe(Effect.scoped))
+
+  it.effect("starts a document over that reopened in events a session lost", () =>
+    Effect.gen(function*() {
+      const h = yield* attached("complete")
+      yield* h.initialize
+      yield* replay(h)
+      let resync: Effect.Effect<ProtocolClient.Synced, unknown> | undefined
+      let foldsNow: ((method: string) => boolean) | undefined
+      Object.assign(h.state, {
+        control: {
+          ...control,
+          sync: (_: ProtocolClient.Session, work: typeof resync, now?: typeof foldsNow) => {
+            resync = work
+            foldsNow = now
+          }
+        }
+      })
+      h.answer.current = "loading"
+      Targets.lost(h.state, h.replying)
+      assert.isTrue(foldsNow?.("Page.javascriptDialogOpening"), "a dialog holds back the read")
+      yield* Effect.scoped(Effect.flatMap(resync!, (synced) => synced.apply))
+      yield* h.state.buffer.flush
+      assert.deepStrictEqual(h.reported(), ["interactive", "complete", "opened"])
+    }).pipe(Effect.scoped))
+})
