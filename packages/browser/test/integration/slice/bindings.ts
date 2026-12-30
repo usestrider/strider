@@ -1,11 +1,12 @@
 /** Host bindings through the public API, one case per rule, on every backend. */
 import { assert, describe, layer } from "@effect/vitest"
-import { Binding, Browser, Expect, Popup, Reason } from "@usestrider/browser"
+import { Binding, Browser, Expect, Popup, Reason, Route } from "@usestrider/browser"
 import type { Page } from "@usestrider/browser"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
+import * as HttpServerResponse from "effect/http/HttpServerResponse"
 import type * as Layer from "effect/Layer"
 import * as Schema from "effect/Schema"
 import * as Scope from "effect/Scope"
@@ -331,6 +332,117 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
           yield* page.getByRole("link", { name: "Open popup" }).click()
           const popup = yield* opened
           yield* Expect.toHaveText(popup.locator("#out"), "resolved 5")
+        })))
+
+      it.effect("routes a cross-site iframe's requests from the first once it moves to the page's own site", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const { crossSite, origin } = yield* site
+          const page = yield* (yield* Browser.newContext()).newPage
+          if (yield* supports("emulation.extraHTTPHeaders")) {
+            yield* page.emulate({ extraHTTPHeaders: { "x-moved": "page" } })
+          }
+          if (yield* supports("emulation.userAgent")) yield* page.emulate({ userAgent: "moved-ua" })
+          yield* page.exposeBinding("add", numbers, ([a, b]) => Effect.succeed(a + b))
+          yield* page.route("**/moved-routed*", () =>
+            Route.fulfill(HttpServerResponse.text(
+              `<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>`,
+              { contentType: "image/svg+xml" }
+            )))
+          const document = `<script>
+            const say = (kind, value) => top.postMessage({ host: location.hostname, kind, value }, "*")
+            const routed = (kind) => fetch("/moved-routed?" + kind).then((r) => r.text())
+              .then((t) => say(kind, t.startsWith("<svg")))
+            routed("first")
+            setTimeout(() => routed("later"), 500)
+            fetch("/headers").then((r) => r.json())
+              .then((h) => say("headers", [h["x-moved"] ?? null, h["user-agent"] === "moved-ua"]))
+            window.add?.(2, 3).then((v) => say("binding", v))
+          </script><img src="/moved-routed?img" onload="say('img', true)" onerror="say('img', false)">`
+          /** What the iframe's document on `host` said, once it has said all five things. */
+          const said = (host: string) =>
+            page.evaluateInMainWorld(
+              (host) =>
+                new Promise<Record<string, unknown>>((resolve) => {
+                  const check = () => {
+                    const got = (window as any).got.filter((message: any) => message.host === host)
+                    if (got.length < 5) return void setTimeout(check, 20)
+                    resolve(Object.fromEntries(got.map((message: any) => [message.kind, message.value])))
+                  }
+                  check()
+                }),
+              host
+            )
+          const expected = {
+            first: true,
+            later: true,
+            img: true,
+            binding: 5,
+            headers: [
+              (yield* supports("emulation.extraHTTPHeaders")) ? "page" : null,
+              yield* supports("emulation.userAgent")
+            ]
+          }
+          yield* page.goto(
+            fixtureUrl(
+              origin,
+              `<script>window.got = []; onmessage = (e) => got.push(e.data)</script>` +
+                `<iframe src="${fixtureUrl(crossSite, document)}"></iframe>`
+            ),
+            { waitUntil: "load" }
+          )
+          assert.deepStrictEqual(yield* said(new URL(crossSite).hostname), expected)
+          yield* page.evaluateInMainWorld((url) => {
+            ;(window as any).document.querySelector("iframe").src = url
+          }, fixtureUrl(origin, document))
+          assert.deepStrictEqual(yield* said(new URL(origin).hostname), expected)
+        })))
+
+      it.effect("runs a continuing route once per request while an iframe moves to the page's own site", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const { crossSite, origin, served } = yield* site
+          const handled: Array<string> = []
+          const count = (intercepted: Route.Intercepted<"request">) => {
+            const url = new URL(intercepted.request.url)
+            handled.push(url.pathname + url.search)
+            return Route.continue
+          }
+          const page = yield* (yield* Browser.newContext()).newPage
+          yield* page.route("**/moved-continued*", count)
+          const other = yield* (yield* Browser.newContext()).newPage
+          yield* other.route("**/moved-continued*", count)
+          yield* other.goto(fixtureUrl(origin, "<p>other</p>"))
+          const fetching = (tag: string) => `fetch("/moved-continued?${tag}").then((r) => r.text())`
+          const document = (tag: string) =>
+            `<script>${fetching(tag)}.then(() => top.postMessage("${tag}", "*"))</script>` +
+            `<img src="/moved-continued?${tag}-img">`
+          yield* page.goto(
+            fixtureUrl(
+              origin,
+              `<script>window.got = []; onmessage = (e) => got.push(e.data)</script>` +
+                `<iframe src="${fixtureUrl(crossSite, document("away"))}"></iframe>`
+            ),
+            { waitUntil: "load" }
+          )
+          yield* page.evaluateInMainWorld((url) => {
+            ;(window as any).document.querySelector("iframe").src = url
+          }, fixtureUrl(origin, document("home")))
+          yield* other.evaluateInMainWorld(() => fetch("/moved-continued?during").then((r) => r.text()))
+          yield* page.evaluateInMainWorld(() =>
+            new Promise<void>((resolve) => {
+              const check = () => (window as any).got.includes("home") ? resolve() : void setTimeout(check, 20)
+              check()
+            })
+          )
+          // A navigation in the same iframe after the move pauses its requests once too
+          yield* page.evaluateInMainWorld(() => fetch("/moved-continued?after").then((r) => r.text()))
+          yield* other.evaluateInMainWorld(() => fetch("/moved-continued?other-after").then((r) => r.text()))
+          const paths = ["away", "away-img", "home", "home-img", "during", "after", "other-after"]
+            .map((tag) => `/moved-continued?${tag}`).sort()
+          assert.deepStrictEqual(handled.slice().sort(), paths)
+          assert.deepStrictEqual(
+            served.map((request) => request.path).filter((path) => path.startsWith("/moved-continued")).sort(),
+            paths
+          )
         })))
 
       it.effect("refuses a name the page or its context already exposes", () =>

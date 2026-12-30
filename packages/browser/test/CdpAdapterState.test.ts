@@ -8790,6 +8790,104 @@ describe("CDP adopted out-of-process frames", () => {
     }).pipe(Effect.scoped))
 })
 
+describe("CDP iframes handed back to their page's session", () => {
+  const settle = Effect.forEach(Array.from({ length: 20 }), () => Effect.yieldNow, { discard: true })
+  const setup = Effect.fnUntraced(function*() {
+    const sent: Array<string> = []
+    const recording = (key: string) =>
+      ({
+        ...session,
+        key,
+        send: (command: Protocol.Command<string, unknown, unknown>) =>
+          Effect.sync(() => {
+            if (command.method.startsWith("Fetch.")) sent.push(`${key} ${command.method}`)
+            return {}
+          })
+      }) as unknown as ProtocolClient.Session
+    const fixture = yield* withPage(recording("page"))
+    let next = recording("child")
+    const state = { ...fixture.state, control: { ...control, session: () => next } }
+    const targets = Targets.register(Kit.handlers<State.Event>())
+    const navigation = Navigation.register(Kit.handlers<State.Event>())
+    const attach = (targetId: string, parentFrameId: string, on: State.TargetEntry) => {
+      next = recording(targetId)
+      targets.apply("Target.attachedToTarget", {
+        sessionId: targetId,
+        waitingForDebugger: false,
+        targetInfo: {
+          targetId,
+          type: "iframe",
+          title: "",
+          url: "https://child.test/",
+          attached: true,
+          parentFrameId
+        }
+      }, { state, target: on, received: 0 })
+      return state.targets.get(next)!
+    }
+    const commits = (frame: string, parentId: string, on: State.TargetEntry) =>
+      navigation.apply("Page.frameNavigated", {
+        frame: {
+          id: frame,
+          parentId,
+          loaderId: `${frame}-2`,
+          url: "https://page.test/",
+          securityOrigin: "https://page.test",
+          mimeType: "text/html"
+        },
+        type: "Navigation"
+      }, { state, target: on, received: 1 })
+    const route = Declare.declare(state, { _tag: "Page", page: fixture.page.id }, {
+      _tag: "Intercept",
+      patterns: ["https://page.test/*"],
+      phases: ["request"]
+    })
+    const detach = (target: State.TargetEntry) =>
+      Effect.sync(() => Targets.ended(state, target.session, new Protocol.SessionEnded({ why: "detached" }))).pipe(
+        Effect.andThen(state.buffer.flush),
+        Effect.andThen(settle)
+      )
+    const delivered = state.buffer.flush.pipe(Effect.andThen(settle))
+    return { state, sent, page: fixture.target, attach, commits, route, detach, delivered }
+  })
+
+  it.effect("sends the page's interception again once the iframe's new document commits", () =>
+    Effect.gen(function*() {
+      const harness = yield* setup()
+      yield* harness.route
+      const child = harness.attach("child", "T1", harness.page)
+      harness.sent.length = 0
+      yield* harness.detach(child)
+      assert.deepStrictEqual(harness.sent, [])
+      harness.commits("child", "T1", harness.page)
+      yield* harness.delivered
+      assert.deepStrictEqual(harness.sent, ["page Fetch.enable"])
+    }).pipe(Effect.scoped))
+
+  it.effect("sends it on the parent's session where the parent is an iframe of its own", () =>
+    Effect.gen(function*() {
+      const harness = yield* setup()
+      yield* harness.route
+      const parent = harness.attach("parent", "T1", harness.page)
+      const child = harness.attach("child", "parent", parent)
+      harness.sent.length = 0
+      yield* harness.detach(child)
+      harness.commits("child", "parent", parent)
+      yield* harness.delivered
+      assert.deepStrictEqual(harness.sent, ["parent Fetch.enable"])
+    }).pipe(Effect.scoped))
+
+  it.effect("sends nothing where the page has no route", () =>
+    Effect.gen(function*() {
+      const harness = yield* setup()
+      const child = harness.attach("child", "T1", harness.page)
+      yield* harness.detach(child)
+      harness.commits("child", "T1", harness.page)
+      yield* harness.delivered
+      assert.deepStrictEqual(harness.sent, [])
+    }).pipe(Effect.scoped))
+})
+
 describe("CDP viewport diagnostics", () => {
   it.effect("creates no execution world, so no realm appears in the adapter", () =>
     Effect.gen(function*() {
