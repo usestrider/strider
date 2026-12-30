@@ -5,6 +5,7 @@
 import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
 import * as Redacted from "effect/Redacted"
+import type * as Scope from "effect/Scope"
 import * as BrowsingContext from "../../bidi-protocol/BrowsingContext.ts"
 import * as Input from "../../bidi-protocol/Input.ts"
 import * as Script from "../../bidi-protocol/Script.ts"
@@ -22,6 +23,7 @@ import * as Evaluation from "./evaluation.ts"
 import * as Geometry from "./geometry.ts"
 import { buttons, keyValue } from "./mapping.ts"
 import {
+  certainEnd,
   closingOf,
   closingReason,
   type DocumentEntry,
@@ -535,6 +537,8 @@ export const dispatchInput = Effect.fnUntraced(
     }
     // Consecutive events of one kind to one context go in one source of actions, in order
     const sources: Array<Building> = []
+    // A touch's end by the source of its touch down, the two written together
+    const touchEnds = new Map<Building, Building>()
     // The event each source starts with, whose modifiers its context is given before it is sent
     const startedBy = new Map<Building, Adapter.InputEvent>()
     let current: Adapter.InputEvent
@@ -666,11 +670,15 @@ export const dispatchInput = Effect.fnUntraced(
             else state.touchCapture.set(navigable.page.id, sent)
           }
           const last = sources.at(-1)
-          // The touch's end goes in a command of its own. Firefox answers one once the page has handled what it
-          // sent, so the answer to the touch down says the touch landed, whatever becomes of the page after
+          // The touch's end goes in a command of its own, written with the touch down's. Firefox answers each once
+          // the page has handled it, so the answer to the touch down says the touch landed, whatever becomes of the
+          // page after
           const ends = (event.type === "end" || event.type === "cancel") && last?.type === "pointer" &&
             last.actions.some((each) => each.type === "pointerDown")
           const actions = pointer("strider-touch", sent.navigable, ends)
+          if (ends && last.id === "strider-touch" && last.navigable === sent.navigable) {
+            touchEnds.set(last, sources.at(-1)!)
+          }
           for (const point of event.points) {
             if ((event.type === "move" || event.type === "start") && inside(point.x, point.y)) {
               actions.push({ type: "pointerMove", ...Matrix.local(sent, point.x, point.y) })
@@ -713,10 +721,14 @@ export const dispatchInput = Effect.fnUntraced(
     // Sends one action that a cut-short gesture still owes. Firefox keeps what is held by the context a command
     // names, so this goes to the context that took the input; one that is gone took what it held with it. Firefox
     // marks a button or key down or up before it dispatches the event, so a navigation's rejection leaves it so
-    const settle = Effect.fnUntraced(function*(to: NavigableEntry, source: Building) {
+    const settle = Effect.fnUntraced(function*(
+      to: NavigableEntry,
+      source: Building,
+      reply?: Effect.Effect<unknown, Protocol.ProtocolError>
+    ) {
       if (to.removed) return
       const { navigable: _, ...action } = source
-      yield* perform(state, to, action).pipe(
+      yield* (reply ?? perform(state, to, action)).pipe(
         Effect.catch((error) => {
           if (navigatedAway(error, to)) return Effect.void
           if (error.reason._tag === "Rejected" && error.reason.reason === "NoSuchFrame") {
@@ -756,14 +768,30 @@ export const dispatchInput = Effect.fnUntraced(
     // Set once the gesture has landed: its touch down, or all of its pointer input, was answered
     let landed = false
     const lastPointer = sources.findLast((source) => source.type === "pointer" && source.actions.length > 0)
+    // The replies to the commands written ahead of their turn
+    const written = new Map<Building, Effect.Effect<unknown, Protocol.ProtocolError>>()
+    // Writes a tap's two commands before either is answered, so that no interruption or deadline leaves the touch
+    // down: Firefox runs them in order, a refused first one doesn't stop the second, and it ignores a touch up where
+    // nothing is down. Their replies are waited for in turn, and abandoned with `scope`
+    const writeAhead = (sources: ReadonlyArray<Building>, scope: Scope.Scope) =>
+      Effect.uninterruptible(Effect.forEach(sources, (source) => {
+        const { navigable: to, ...action } = source
+        return state.root().start(Input.performActions({ context: to.bidi, actions: [action] }), scope).pipe(
+          Effect.catch((error) => Effect.succeed(Effect.fail(error))),
+          Effect.map((reply) => written.set(source, reply))
+        )
+      }, { discard: true }))
     const sendSources = Effect.gen(function*() {
+      const scope = yield* Effect.scope
       for (const source of sources) {
         const { navigable: to, ...action } = source
         if (action.actions.length === 0) continue
         // Once cut short, only the keys are still sent
-        if (!to.removed && (!cut || source.type === "key")) yield* giveModifiers(source)
+        if (!written.has(source) && !to.removed && (!cut || source.type === "key")) yield* giveModifiers(source)
         if (cut) {
-          yield* settleSource(source, false)
+          const reply = written.get(source)
+          if (reply !== undefined) yield* settle(to, source, reply)
+          else yield* settleSource(source, false)
           continue
         }
         if (to.removed && !removedBefore.has(to)) {
@@ -777,7 +805,9 @@ export const dispatchInput = Effect.fnUntraced(
             pressedIn.set(each.button, to)
           }
         }
-        const outcome = yield* perform(state, to, action).pipe(
+        const end = touchEnds.get(source)
+        if (end !== undefined) yield* writeAhead([source, end], scope)
+        const outcome = yield* (written.get(source) ?? perform(state, to, action)).pipe(
           Effect.as("answered" as const),
           Effect.catch((error) => {
             if (
@@ -815,19 +845,25 @@ export const dispatchInput = Effect.fnUntraced(
     // Once the gesture has landed, the page's end completes it, whichever step meets that end: what is left to send,
     // such as a touch's end or a modifier's release, has nowhere to go
     return yield* sendSources.pipe(
-      Effect.catch((error) =>
-        landed && (error.reason._tag === "Gone" || navigable.page.removed ||
-            closingReason(state, navigable.page) !== undefined)
-          ? Effect.void
-          : Effect.fail(error)
-      )
+      Effect.scoped,
+      Effect.catch((error) => {
+        if (!landed) return Effect.fail(error)
+        if (error.reason._tag === "Gone" || navigable.page.removed) return Effect.void
+        return Effect.flatMap(
+          certainEnd(state, navigable.page),
+          (certain) => certain === undefined ? Effect.fail(error) : Effect.void
+        )
+      })
     )
   }
 )
 
-/** Fails where the page is closing or gone. */
+/** Fails where the page is gone or certain to close. A close that its page can still refuse isn't certain. */
 const stillOpen = (state: State, page: NavigableEntry) =>
-  page.removed || closingReason(state, page) !== undefined ? Effect.fail(pageGone(state, page)) : Effect.void
+  Effect.flatMap(
+    certainEnd(state, page),
+    (certain) => page.removed || certain !== undefined ? Effect.fail(pageGone(state, page)) : Effect.void
+  )
 
 /** A page that closed under its input, as gone: for the reason it ended or is closing, and by script where none is known. */
 const pageGone = (state: State, page: NavigableEntry) =>
@@ -838,7 +874,7 @@ const pageGone = (state: State, page: NavigableEntry) =>
 
 /**
  * Settles a source whose frame was removed while its input ran, as input delivered until then. A page that is
- * closing, or gone, ends it with the page's reason. Otherwise the buttons and keys the source releases are released
+ * gone, or certain to close, ends it with the page's reason. Otherwise the buttons and keys the source releases are released
  * on the page, where the pointer is. Firefox 158.0 keeps what is held by the context a command names, not by page,
  * so a discarded frame takes its buttons and keys with it, and this release of what the page doesn't hold
  * dispatches nothing.
@@ -848,10 +884,7 @@ const ranUntilRemoved = Effect.fnUntraced(function*(
   source: Building
 ) {
   const page = source.navigable.page
-  const closing = closingReason(state, page)
-  if (page.removed || closing !== undefined) {
-    return yield* Effect.fail(pageGone(state, page))
-  }
+  yield* stillOpen(state, page)
   if (source.type === "wheel") return
   const releases = source.type === "pointer"
     ? new Set(source.actions.flatMap((action) => action.type === "pointerUp" ? [action.button] : []))

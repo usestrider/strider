@@ -1450,37 +1450,37 @@ the browser refused because its page had already gone (Firefox's `NoSuchFrame`, 
 release was written) fails with `TargetGone` and the page's reason. Chromium never answers a release whose page it
 closes, so a release written before the page's session ended counts as delivered. Firefox runs a command's actions one
 at a time and refuses the whole command where the page closed partway, in the same words as for a page already gone. So
-a touch's end goes in a command of its own, at the cost of one round trip a tap: the answer to the touch down says the
-touch landed. Once it has, or once all of a click's pointer input is answered, the page's end completes the action,
-whichever later step meets it: the touch's end, a held modifier's release, or what a removed iframe leaves to send.
-Rejected: completing whenever the page closed during a command, which would report a tap on a page that closed by
-itself before the touch; and a report from the guard for every press, which would add a message to every click.
-Firefox answers a call into a page
-after reporting that the page closed, and stock WebKit's answer can be read after the page's end, so text inserted by
-such a call is delivered when that answer says it went in, never because the page closed: an insertion that Strider's
-guard stopped isn't delivered, and an answer that misses its deadline is the action's `Timeout`. A page canceling
-`beforeinput` is its answer to text that reached it, so that `fill` is delivered, whether the page stays open or closes.
-A guarded fill (one of an element other than an input or textarea in a `designMode` document, where Strider's guard
-checks the focus and selection) whose text the browser inserts is delivered unless a guard reports that it stopped it,
-from the event itself in the target's document or an ancestor's, since a canceled insertion sends nothing else to go by.
-The Delete key, which `clear` and an empty `fill` press, is judged so on Chromium only: on Firefox and stock WebKit the
-guard must also have seen it go in, by its `input` or its release, since a page that its handler closes can have
-answered for both keys all the same. A call that applies the action in the page without input, as clearing a date field
-does, is waited for the same way. A guarded insertion that was stopped while its page has begun to close (read from the
-browser's own `window.closed` getter—where the engine shares the page's world, kept before page scripts run on
-bootstrapped documents, and on initial documents snapshotted after page scripts either verified native or borrowed from
-a same-origin top window or opener, never calling a page-defined getter) is settled by the page's end, since the guard
-can answer first; one whose text reached the page completes without waiting for the page to end. Delivery is each input
-call's own: an action of several, as `pressSequentially` is, completes only once the last was taken, and fails when its
-page closes with characters still to send. The actions that complete this way are those that send input and return
-nothing: `click`, `dblclick`, `tap`, `hover`, `dragTo`, `check`, `uncheck`, `fill`, `clear`, `press`, and
-`pressSequentially`. `selectOption` returns the values it selected, which went with the page, so it fails with
-`TargetGone`. Rejected: failing every action whose page ends while it runs, which made a click that closes its own popup
-fail always on Firefox and now and then on Chromium, though the browser had taken all of its input; treating any session
-end during a gesture as delivered, which would report a press the page closed before as a completed click; counting a
-canceled `beforeinput` as undelivered, which made the outcome depend on the browser and the kind of field; and
-permanently wrapping `window.open` in WebKit's bootstrap script, which mutates a page-visible global and still misses
-unbootstrapped openers and adopted pages.
+a touch's end goes in a command of its own, written with the touch down's before either is answered: the answer to the
+touch down says the touch landed, and no interruption or deadline leaves the touch down. Once it has, or once all of a
+click's pointer input is answered, the page's certain end completes the action, whichever later step meets it: the
+touch's end, a held modifier's release, or what a removed iframe leaves to send. A close that the page's `beforeunload`
+prompt can still refuse isn't certain. Rejected: completing whenever the page closed during a command, which would
+report a tap on a page that closed by itself before the touch; and a report from the guard for every press, which would
+add a message to every click. Firefox answers a call into a page after reporting that the page closed, and stock
+WebKit's answer can be read after the page's end, so text inserted by such a call is delivered when that answer says it
+went in, never because the page closed: an insertion that Strider's guard stopped isn't delivered, and an answer that
+misses its deadline is the action's `Timeout`. A page canceling `beforeinput` is its answer to text that reached it, so
+that `fill` is delivered, whether the page stays open or closes. A guarded fill (one of an element other than an input
+or textarea in a `designMode` document, where Strider's guard checks the focus and selection) whose text the browser
+inserts is delivered unless a guard reports that it stopped it, from the event itself in the target's document or an
+ancestor's, since a canceled insertion sends nothing else to go by. The Delete key, which `clear` and an empty `fill`
+press, is judged so on Chromium only: on Firefox and stock WebKit the guard must also have seen it go in, by its `input`
+or its release, since a page that its handler closes can have answered for both keys all the same. A call that applies
+the action in the page without input, as clearing a date field does, is waited for the same way. A guarded insertion
+that was stopped while its page has begun to close (read from the browser's own `window.closed` getter—where the engine
+shares the page's world, kept before page scripts run on bootstrapped documents, and on initial documents snapshotted
+after page scripts either verified native or borrowed from a same-origin top window or opener, never calling a
+page-defined getter) is settled by the page's end, since the guard can answer first; one whose text reached the page
+completes without waiting for the page to end. Delivery is each input call's own: an action of several, as
+`pressSequentially` is, completes only once the last was taken, and fails when its page closes with characters still to
+send. The actions that complete this way are those that send input and return nothing: `click`, `dblclick`, `tap`,
+`hover`, `dragTo`, `check`, `uncheck`, `fill`, `clear`, `press`, and `pressSequentially`. `selectOption` returns the
+values it selected, which went with the page, so it fails with `TargetGone`. Rejected: failing every action whose page
+ends while it runs, which made a click that closes its own popup fail always on Firefox and now and then on Chromium,
+though the browser had taken all of its input; treating any session end during a gesture as delivered, which would
+report a press the page closed before as a completed click; counting a canceled `beforeinput` as undelivered, which made
+the outcome depend on the browser and the kind of field; and permanently wrapping `window.open` in WebKit's bootstrap
+script, which mutates a page-visible global and still misses unbootstrapped openers and adopted pages.
 
 ## Validation observation during toolkit clicks
 
