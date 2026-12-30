@@ -1494,8 +1494,6 @@ export function engine(
     hasFocus: method(Document.prototype, "hasFocus"),
     createRange: method(Document.prototype, "createRange"),
     rangeSelectNodeContents: method(Range.prototype, "selectNodeContents"),
-    rangeSetStart: method(Range.prototype, "setStart"),
-    rangeSetEnd: method(Range.prototype, "setEnd"),
     rangeGetClientRects: method(Range.prototype, "getClientRects"),
     getElementById: method(Document.prototype, "getElementById"),
     elementFromPoint: method(Document.prototype, "elementFromPoint"),
@@ -4813,35 +4811,24 @@ export function engine(
     // Asked first: the walk over the siblings grows with their number, and each block of a row would make it
     outerFirstLetterHas(block, transform) && comesFirst(block)
 
+  /** A text in its `text-transform`: its first letter mapped apart from the rest, and all of it mapped at once. */
+  type Cased = readonly [split: string, whole: string]
+
   /**
-   * Whether layout draws the first letter of a text node apart from the text after it, which WebKit does only where
-   * some `::first-letter` rule reaches the letter: the two sides of the split then have rects of their own, side by
-   * side on one line. A line that breaks right after the letter gives two rects with or without a rule, so it
-   * doesn't count.
+   * Whether WebKit renders a text node as `split`, its first letter's case changed apart from the rest's, and not as
+   * `whole`, its case changed at once, which it does only where some `::first-letter` rule reaches the letter. The
+   * `innerText` of its parent has the case as rendered. It can't say where the text isn't visible, is directly in a
+   * shadow root or is itself slotted, nor where an underscore or `@` ends the language's primary subtag, as in
+   * `el_GR`, whose case mapping WebKit doesn't apply.
    */
-  const drawnApart = (node: Text): boolean => {
-    const text = dom.nodeValue(node) ?? ""
-    const length = firstLetterLength(text)
-    if (length === 0 || length === text.length) return false
-    const range = dom.createRange(document)
-    dom.rangeSetStart(range, node, length - 1)
-    dom.rangeSetEnd(range, node, length + 1)
-    const rects = rectsOf(dom.rangeGetClientRects(range))
-    if (rects.length < 2) return false
-    const first = rects[0]!
-    const last = rects[rects.length - 1]!
-    // Whether the middle of either rect lies inside the other along an axis
-    const share = (from: "left" | "top", to: "right" | "bottom"): boolean => {
-      const inside = (one: DOMRect, other: DOMRect): boolean => {
-        const middle = (one[from] + one[to]) / 2
-        return middle > other[from] && middle < other[to]
-      }
-      return inside(first, last) || inside(last, first)
-    }
-    const x = share("left", "right")
-    const y = share("top", "bottom")
+  const casedApart = (node: Text, [split, whole]: Cased): boolean => {
     const parent = nodeParent(node)
-    return parent !== null && /^(vertical|sideways)/.test(getComputedStyle(parent).writingMode) ? x && !y : y && !x
+    if (
+      parent === null || !isHTMLElement(parent) || getComputedStyle(parent).visibility !== "visible" ||
+      /^[a-z]+[_@]/i.test(languageOf(parent))
+    ) return false
+    const rendered = collapse(dom.innerText(parent))
+    return rendered.includes(collapse(split)) && !rendered.includes(collapse(whole))
   }
 
   /**
@@ -4853,13 +4840,14 @@ export function engine(
    * or, with `apart`, where mapping the letter apart from the rest gives different text. `styledFirstLetter` says
    * which rules are seen: on Firefox and WebKit, only those that change a listed inherited property. With `apart`,
    * WebKit's computed style can't say whose rule it is in a block that `comesFirst`, so there the rule counts only
-   * where the letter is `drawnApart`, which isn't asked of `::before` or `::after` text.
+   * where the letter is `casedApart`: its parent's `innerText` shows it changed case apart from the rest. That isn't
+   * asked of `::before` or `::after` text.
    */
   const firstLetterStyle = (
     node: Node,
     pseudo?: "::before" | "::after",
     known?: CSSStyleDeclaration,
-    apart = false
+    apart?: Cased
   ): CSSStyleDeclaration | "apart" | undefined => {
     let element: Element
     // The blocks passed whose `::first-letter` has their own `text-transform`, innermost first
@@ -4902,10 +4890,10 @@ export function engine(
         if (meets !== "inline") {
           const letter = getComputedStyle(element, "::first-letter")
           if (letter.textTransform === style.textTransform) {
-            if (!apart) passed.push([style, letter])
+            if (apart === undefined) passed.push([style, letter])
             else if (
               styledFirstLetter(style, letter) &&
-              (!webkit || !comesFirst(element) || (isText(node) && drawnApart(node)))
+              (!webkit || !comesFirst(element) || (isText(node) && casedApart(node, apart)))
             ) return "apart"
           } else if (!(webkit && canBeOuterFirstLetter(element, letter.textTransform))) {
             // An outer transform applies only past blocks that come first, so WebKit's rule for one reaches the letter
@@ -4932,13 +4920,13 @@ export function engine(
   const firstLetters = new Map<Node, Map<string, ReturnType<typeof firstLetterStyle>>>()
   const cachedFirstLetterStyle = (
     node: Node,
-    apart: boolean,
+    apart: Cased | undefined,
     pseudo?: "::before" | "::after",
     parentStyle?: CSSStyleDeclaration
   ): ReturnType<typeof firstLetterStyle> => {
     let found = firstLetters.get(node)
     if (found === undefined) firstLetters.set(node, found = new Map())
-    const key = `${apart}${pseudo}`
+    const key = `${apart !== undefined}${pseudo}`
     if (found.has(key)) return found.get(key)
     const letter = firstLetterStyle(node, pseudo, parentStyle, apart)
     found.set(key, letter)
@@ -4981,14 +4969,14 @@ export function engine(
     element: Element,
     style: CSSStyleDeclaration,
     before: () => string,
-    firstLetter: (apart: boolean) => ReturnType<typeof firstLetterStyle>,
+    firstLetter: (apart?: Cased) => ReturnType<typeof firstLetterStyle>,
     runs?: () => ReadonlyMap<number, string>
   ): string => {
     if (text === "") return text
     const transform = caseTransform(style)
     // A newline kept ahead of the letter ends the first line, which leaves the block without a first letter
     const length = preservesNewlines(style) && firstLetterSpaces(text).includes("\n") ? 0 : firstLetterLength(text)
-    let letter = length === 0 ? undefined : firstLetter(false)
+    let letter = length === 0 ? undefined : firstLetter()
     if ((transform === undefined && letter === undefined) || !laidOut(element)) return text
     const cased = (part: string, as: ReturnType<typeof caseTransform>, previous: () => string): string => {
       if (part === "" || as === undefined) return part
@@ -5024,8 +5012,9 @@ export function engine(
       casedRuns(0, head, as, preceding) + casedRuns(length, text.slice(length), transform, () => head[length - 1]!)
     if (letter === undefined) {
       const whole = casedRuns(0, text, transform, preceding)
-      if (length === 0 || split(transform) === whole) return whole
-      letter = firstLetter(true)
+      const parted = length === 0 ? whole : split(transform)
+      if (parted === whole) return whole
+      letter = firstLetter([parted, whole])
       if (letter === undefined) return whole
     }
     // Only white space, which a first letter passes over, is ahead of it up to `spaces`, and the letter itself

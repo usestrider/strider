@@ -6182,6 +6182,10 @@ i::before {
 <div class="color">x<section><h2 data-t class="u">ή&rlm;τα</h2></section></div>
 <div class="color">x<section><h2 data-t class="u" style="width: 1px; word-break: break-all; transform: rotate(90deg)">ήτα</h2></section></div>
 <div class="color">x<section><h2 data-t class="u" style="width: 1px; word-break: break-all; text-indent: 30px; line-height: .25">ήτα</h2></section></div>
+<div><h2 data-t class="u color" style="width: 1px; word-break: break-all">ήτα</h2></div>
+<div class="color" lang="el_GR">x<section><h2 data-t class="u">ήτα</h2></section></div>
+<div class="color">x<section><h2 id="unseen" class="u" style="visibility: hidden">ήτα<b lang="en" style="visibility: visible"> Ήτα</b></h2></section></div>
+<button data-t aria-labelledby="unseen"></button>
 </div>`
             )
             assert.deepStrictEqual(namesOf(yield* send(marked)), [
@@ -6219,7 +6223,13 @@ i::before {
               // A bidi boundary and separate lines can also give side-by-side rects
               "Η\u200fΤΑ",
               "ΗΤΑ",
-              "ΗΤΑ"
+              "ΗΤΑ",
+              // A line break after a letter its own rule reaches
+              "ΉΤΑ",
+              // WebKit doesn't take this tag for Greek, so it renders the whole word as the split one
+              "ΗΤΑ",
+              // Hidden text, beside shown text that reads as its split
+              "ΗΤΑ ΉΤΑ"
             ])
           }), timeout)
 
