@@ -46,6 +46,7 @@ import * as HeaderFields from "../src/internal/headerFields.ts"
 import * as Input from "../src/internal/input.ts"
 import * as Keys from "../src/internal/keys.ts"
 import type * as Launch from "../src/internal/launch.ts"
+import * as Matrix from "../src/internal/matrix.ts"
 import * as ProtocolClient from "../src/internal/protocolClient.ts"
 import * as Readable from "../src/internal/readable.ts"
 import type * as Page from "../src/Page.ts"
@@ -9034,7 +9035,7 @@ describe("CDP popup attachment", () => {
     return { adapter, browser, commands, withheld, attach, attachIframe, viewports, added, frameIds }
   })
 
-  const assertLost = (result: Exit.Exit<unknown, Adapter.AdapterError>, expected: string) => {
+  const assertLost = (result: Exit.Exit<unknown, Adapter.AdapterError>, expected: "ConnectionLost") => {
     assert.isTrue(Exit.isFailure(result), "the input succeeded")
     const error = Option.getOrThrow(Exit.findErrorOption(result))
     assert.strictEqual(error.reason._tag === "Gone" && error.reason.reason._tag, expected, error.message)
@@ -9108,7 +9109,7 @@ describe("CDP popup attachment", () => {
         const acting = yield* adapter.dispatchInput(
           page,
           Input.click(Input.make(), point, "left", 1, []),
-          { frame, path: [{ frame, matrix: [1, 0, 0, 0, 1, 0] }] },
+          { frame, matrix: Matrix.translation(0, 0), path: [{ frame, matrix: Matrix.translation(0, 0) }] },
           [frame]
         ).pipe(Effect.exit, Effect.forkScoped)
         yield* drain

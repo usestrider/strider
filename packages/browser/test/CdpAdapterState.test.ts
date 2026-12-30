@@ -1439,7 +1439,7 @@ describe("CDP input into an iframe that goes away", () => {
   for (
     const [title, why, answer] of [
       ["fails a tap whose frame crashes with both touches unanswered", "crashed", "Protocol"],
-      ["fails a tap whose connection is lost with both touches unanswered", "connectionLost", "Protocol"],
+      ["fails a tap whose connection is lost with both touches unanswered", "connectionLost", "ConnectionLost"],
       // The guard says whether the touch landed
       ["leaves a tap to the guard where its iframe goes with both touches unanswered", "detached", { presses: 1 }]
     ] as const
@@ -1478,9 +1478,9 @@ describe("CDP input into an iframe that goes away", () => {
         }
         yield* Deferred.succeed(over, undefined)
         const exit = yield* Fiber.join(running)
-        if (answer === "Protocol") {
+        if (typeof answer === "string") {
           const error = yield* Effect.flip(exit)
-          assert.strictEqual(error.reason._tag, answer)
+          assert.strictEqual(error.reason._tag === "Gone" ? error.reason.reason._tag : error.reason._tag, answer)
         } else assert.deepStrictEqual(yield* exit, answer)
         assert.deepStrictEqual(sent, ["child touchStart", "child touchEnd"])
         assert.deepStrictEqual(owedAfter(Input.make(), events), [])
@@ -11940,11 +11940,6 @@ describe("CdpAdapter headers of a document response", () => {
           const second: ProtocolClient.Session = {
             ...session,
             key: "S2" as Protocol.SessionKey,
-            // A key's release is sent alone, not ordered, so it ends the same way either way
-            send: ((command: Protocol.Command<string, unknown, void>) =>
-              (command.params as { readonly type?: string }).type === "keyUp"
-                ? second.sendOrdered([command])
-                : session.send(command)) as ProtocolClient.Session["send"],
             sendOrdered: (commands, onWritten) => {
               const terminal = commands.some((command) => {
                 const type = (command.params as { readonly type?: string }).type
@@ -11957,6 +11952,13 @@ describe("CdpAdapter headers of a document response", () => {
               )
             }
           }
+          // A key's release is sent alone, not ordered, so it ends the same way either way
+          Object.assign(second, {
+            send: (command: Protocol.Command<string, unknown, void>) =>
+              (command.params as { readonly type?: string }).type === "keyUp"
+                ? second.sendOrdered([command])
+                : session.send(command)
+          })
           const state = { ...fixture.state, control: { ...control, session: () => second } }
           Targets.register(Kit.handlers<State.Event>()).apply("Target.attachedToTarget", {
             sessionId: second.key,
@@ -11997,11 +11999,6 @@ describe("CdpAdapter headers of a document response", () => {
         const second: ProtocolClient.Session = {
           ...session,
           key: "S2" as Protocol.SessionKey,
-          // A key's release is sent alone, not ordered, so it ends the same way either way
-          send: ((command: Protocol.Command<string, unknown, void>) =>
-            (command.params as { readonly type?: string }).type === "keyUp"
-              ? second.sendOrdered([command])
-              : session.send(command)) as ProtocolClient.Session["send"],
           sendOrdered: (commands, onWritten) => {
             const terminal = commands.some((command) => {
               const type = (command.params as { readonly type?: string }).type
@@ -12014,6 +12011,13 @@ describe("CdpAdapter headers of a document response", () => {
               )
           }
         }
+        // A key's release is sent alone, not ordered, so it ends the same way either way
+        Object.assign(second, {
+          send: (command: Protocol.Command<string, unknown, void>) =>
+            (command.params as { readonly type?: string }).type === "keyUp"
+              ? second.sendOrdered([command])
+              : session.send(command)
+        })
         const state = { ...fixture.state, control: { ...control, session: () => second } }
         Targets.register(Kit.handlers<State.Event>()).apply("Target.attachedToTarget", {
           sessionId: second.key,
