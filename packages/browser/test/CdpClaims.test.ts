@@ -61,6 +61,7 @@ const harness = Effect.fnUntraced(
     const probing = { silent: false }
     // What a claim sends the context's pages again, and how many probe sessions had closed by then
     let detached = 0
+    const media = yield* Deferred.make<number>()
     const restores: Array<number> = []
     const later = buffer.later
     Object.assign(buffer, {
@@ -127,6 +128,10 @@ const harness = Effect.fnUntraced(
           }
           yield* reply({})
           break
+        case "Emulation.setEmulatedMedia":
+          yield* Deferred.succeed(media, detached)
+          yield* reply({})
+          break
         case "Target.detachFromTarget":
           detached++
           yield* reply({})
@@ -144,6 +149,7 @@ const harness = Effect.fnUntraced(
       waiting,
       published,
       restores,
+      media,
       probing,
       claims: Claims.make(state, "browser", Effect.succeed(identity))
     }
@@ -214,6 +220,22 @@ describe("CDP claim discovery", () => {
         assert.strictEqual(identity.value.tab, "subject")
       })))
   }
+
+  it.live("restores print after a claim without another event on the page connection", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const h = yield* harness()
+      Object.assign(h.page.target, { page: h.page, renderer: "main", session: h.state.root() })
+      Object.assign(h.state, {
+        targets: new Map([[h.page.targetId, h.page.target]]),
+        registry: {
+          overrides: () => new Map([["Media", { _tag: "Media", media: Option.some("print"), features: {} }]])
+        }
+      })
+      yield* h.claims.page(h.id)
+      // No navigation, evaluation or other traffic flushes the main connection after the probe detaches.
+      const after = yield* Deferred.await(h.media).pipe(Effect.timeoutOption("200 millis"))
+      assert.deepStrictEqual(after, Option.some(1))
+    })))
 
   it.live("sends a context's pages their settings once, after every probe of a claim has closed", () =>
     Effect.scoped(Effect.gen(function*() {
