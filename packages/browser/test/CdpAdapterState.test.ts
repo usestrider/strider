@@ -23560,7 +23560,7 @@ describe("CDP frames of a page the back/forward cache restores", () => {
           } else if (command.sessionId === "inner" && trees.held) {
             yield* Queue.offer(reads, command.id)
           } else {
-            const id = command.sessionId!.replace(/^(kept|again|third)-/, "")
+            const id = command.sessionId!.replace("kept-", "")
             yield* reply({ frameTree: node(id, `https://${id}.test/`) })
           }
           continue
@@ -23568,10 +23568,6 @@ describe("CDP frames of a page the back/forward cache restores", () => {
         // Chromium attaches the frames inside an out-of-process one when its session asks for them
         if (command.method === "Target.setAutoAttach" && command.sessionId === "outer") {
           yield* attachIframe("inner", "outer", "outer")
-        }
-        if (command.method === "Runtime.evaluate") {
-          yield* reply({ result: { type: "number", value: 0 } })
-          continue
         }
         yield* reply(
           command.method === "Browser.getVersion"
@@ -23887,12 +23883,6 @@ describe("CDP frames of a page the back/forward cache restores", () => {
   const attaches = (h: Harness) => h.sent.filter((command) => command.method === "Target.attachToTarget")
   /** The page, with a cross-site iframe, navigates away, which caches it. */
   const leave = Effect.fnUntraced(function*(h: Harness, session = "child") {
-    yield* h.emit("Page.frameStartedNavigating", {
-      frameId: "T1",
-      loaderId: "L2",
-      url,
-      navigationType: "differentDocument"
-    })
     yield* detach(h, session)
     yield* h.emit("Page.frameNavigated", { frame: frameInfo("T1", "L2", url), type: "Navigation" })
     yield* h.settle
@@ -23903,7 +23893,7 @@ describe("CDP frames of a page the back/forward cache restores", () => {
     yield* leave(h)
   })
   /** The page goes back, and Chromium attaches the iframe again before the commit. */
-  const goBack = Effect.fnUntraced(function*(h: Harness, auto = "again-child") {
+  const goBack = Effect.fnUntraced(function*(h: Harness, auto = "again") {
     yield* h.leaveAndReturn
     yield* h.emit("Target.attachedToTarget", {
       sessionId: auto,
@@ -23956,12 +23946,12 @@ describe("CDP frames of a page the back/forward cache restores", () => {
         assert.deepStrictEqual(h.frames(), [child])
         assert.strictEqual(h.realms(), realms + 2)
         // The session Chromium attached anew is left alone, so nothing is reported twice
-        assert.deepStrictEqual(to(h, "again-child"), [])
+        assert.deepStrictEqual(to(h, "again"), [])
         // The kept session isn't detached as the page is left again: the idle one is
-        yield* leave(h, "again-child")
+        yield* leave(h, "again")
         assert.strictEqual(attaches(h).length, 1)
         assert.deepStrictEqual(h.frames(), [])
-        yield* goBack(h, "third-child")
+        yield* goBack(h, "third")
         assert.deepStrictEqual(h.frames(), [child])
         assert.strictEqual(h.realms(), realms + 4)
       })
@@ -23973,7 +23963,7 @@ describe("CDP frames of a page the back/forward cache restores", () => {
         h.attaching.mode = "refuse"
         yield* cached(h)
         yield* goBack(h)
-        assert.include(to(h, "again-child"), "Runtime.enable")
+        assert.include(to(h, "again"), "Runtime.enable")
         assert.deepStrictEqual(h.frames(), [child])
       })
     ))
@@ -24009,12 +23999,6 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       Effect.gen(function*() {
         yield* h.attachIframe("outer", "T1")
         yield* h.settle
-        yield* h.emit("Page.frameStartedNavigating", {
-          frameId: "T1",
-          loaderId: "L2",
-          url,
-          navigationType: "differentDocument"
-        })
         yield* detach(h, "inner", "outer")
         yield* detach(h, "outer")
         yield* h.emit("Page.frameNavigated", { frame: frameInfo("T1", "L2", url), type: "Navigation" })

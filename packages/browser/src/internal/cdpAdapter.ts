@@ -349,8 +349,7 @@ const fold = (state: State.State): ProtocolClient.Fold => ({
     }),
   ended: (session, reason) =>
     Effect.suspend(() => {
-      // A restored iframe's idle session says by ending that its page was left again (`Targets.ended`)
-      if (state.sideSessions.delete(session) && !state.idleSessions.has(session)) {
+      if (state.sideSessions.delete(session)) {
         for (const target of state.targets.values()) {
           if (target.bodyMirror === session) {
             target.bodyMirror = undefined
