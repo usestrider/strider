@@ -1096,6 +1096,70 @@ describe("BiDi input that closes its page", () => {
       }))
   }
 
+  /**
+   * Answers for an iframe removed as it takes the action `removes`, under a page that closes as the next release
+   * reaches it.
+   */
+  const removedThenClosed = (removes: string) => {
+    let removed = false
+    return (performed: Performed, event: (method: string, params: unknown) => Effect.Effect<void>) =>
+      Effect.gen(function*() {
+        if (removed) {
+          if (!performed.actions.some((action) => action === "pointerUp" || action === "keyUp")) return
+          yield* event("browsingContext.contextDestroyed", destroyed)
+          return refused
+        }
+        const at = performed.actions.indexOf(removes)
+        if (performed.context !== "frame" || at < 0) return
+        removed = true
+        yield* event("browsingContext.contextDestroyed", {
+          ...destroyed,
+          context: "frame",
+          parent: "page",
+          url: "http://localhost/"
+        })
+        return at < performed.actions.length - 1 ? refused : undefined
+      })
+  }
+
+  for (
+    const [name, events, lands] of [
+      ["tap", tap, "pointerDown"],
+      ["tap with a modifier", shiftTap, "pointerDown"],
+      ["click with a modifier", shiftClick, "pointerUp"]
+    ] as const
+  ) {
+    it.effect(`completes a ${name} that removes its iframe before the page closes`, () =>
+      Effect.gen(function*() {
+        const { exit, sent } = yield* dispatching("frame", events, removedThenClosed(lands))
+        succeeded(exit)
+        assert.strictEqual(sent.at(-1)?.context, "page")
+      }))
+  }
+
+  it.effect("fails as gone where the iframe was removed before the touch landed and the page closed", () =>
+    Effect.gen(function*() {
+      const { exit } = yield* dispatching("frame", tap, removedThenClosed("pointerMove"))
+      gone(exit)
+    }))
+
+  it.effect("completes a tap whose page closes while its cut-short touch is released", () =>
+    Effect.gen(function*() {
+      let releases = 0
+      const { exit, sent } = yield* dispatching("page", tap, (performed, event) =>
+        Effect.gen(function*() {
+          if (pressing(performed)) return
+          if (releases++ === 0) {
+            yield* event("browsingContext.navigationStarted", navigationStarted("page"))
+            return failure
+          }
+          yield* event("browsingContext.contextDestroyed", destroyed)
+          return refused
+        }))
+      succeeded(exit)
+      assert.strictEqual(sent.length, 3)
+    }))
+
   it.effect("fails a click whose press closes the page, leaving its release unsent", () =>
     Effect.gen(function*() {
       const { exit } = yield* dispatching("page", shiftClick, closingAfter((action) => action === "pointerDown"))
