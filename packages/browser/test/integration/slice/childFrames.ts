@@ -673,7 +673,10 @@ export const childFrames = (name: string, backend: Layer.Layer<Browser.Browser, 
           Effect.gen(function*() {
             if (!(yield* supports("input.touch"))) return
             const { crossSite, origin } = yield* site
-            const next = fixtureUrl(to === "cross" ? crossSite : origin, "<p>next</p>")
+            const next = fixtureUrl(
+              to === "cross" ? crossSite : origin,
+              "<p>next</p><script>window.touched=false;addEventListener('touchstart',()=>{window.touched=true})</script>"
+            )
             const page = yield* SharedContext.newPage
             yield* page.goto(
               fixtureUrl(
@@ -685,6 +688,9 @@ export const childFrames = (name: string, backend: Layer.Layer<Browser.Browser, 
             )
             yield* page.locator("button").tap().pipe(Deadline.within("3 seconds"))
             yield* page.getByText("next").pipe(Expect.toBeVisible)
+            // The new document gets the next tap's touch events too
+            yield* page.getByText("next").tap().pipe(Deadline.within("3 seconds"))
+            assert.isTrue(yield* page.evaluateInMainWorld(() => (window as unknown as { touched: boolean }).touched))
           }), timeout)
       }
 
