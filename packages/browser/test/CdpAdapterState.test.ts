@@ -48,6 +48,7 @@ import * as Handoff from "../src/internal/handoff.ts"
 import * as HeaderFields from "../src/internal/headerFields.ts"
 import * as Ingestion from "../src/internal/ingestion.ts"
 import * as Input from "../src/internal/input.ts"
+import * as Keys from "../src/internal/keys.ts"
 import * as Matrix from "../src/internal/matrix.ts"
 import type * as Model from "../src/internal/model.ts"
 import * as Groups from "../src/internal/objectGroups.ts"
@@ -57,6 +58,7 @@ import * as ProtocolClient from "../src/internal/protocolClient.ts"
 import * as Retired from "../src/internal/retired.ts"
 import type * as Runtime from "../src/internal/runtime.ts"
 import * as Serialization from "../src/internal/serialization.ts"
+import type * as Keyboard from "../src/Keyboard.ts"
 import * as Request from "../src/NetworkRequest.ts"
 import type * as Page from "../src/Page.ts"
 import * as Protocol from "../src/protocol/Protocol.ts"
@@ -1306,6 +1308,34 @@ describe("CDP input into an iframe that goes away", () => {
       assertCleared(state, page)
     }).pipe(Effect.scoped))
 
+  it.effect("ends a lone held move whose session ends under it", () =>
+    Effect.gen(function*() {
+      const { state, page, child, dispatch } = yield* setup("mouseMoved", "removed")
+      state.heldButtons.set(page.id, 1)
+      state.pressedOn.set(page.id, { target: child, x: 0, y: 0 })
+      assert.deepStrictEqual(yield* dispatch([mouse("move", 1)], false), { presses: 0 })
+      assertCleared(state, page)
+    }).pipe(Effect.scoped))
+
+  it.effect("fails a lone held move as the page gone where the page's session ends under it", () =>
+    Effect.gen(function*() {
+      const { state, page } = yield* setup("never", "stays")
+      state.heldButtons.set(page.id, 1)
+      // Written, and the page detaches before Chromium answers. `sendOrdered` writes through `send`
+      const answer = page.target.session.send.bind(page.target.session)
+      Object.assign(page.target.session, {
+        send: (command: Protocol.Command<string, unknown, unknown>) =>
+          Effect.suspend(() => {
+            if (command.method !== "Input.dispatchMouseEvent") return answer(command)
+            const reason = new Protocol.SessionEnded({ why: "detached" })
+            Targets.ended(state, page.target.session, reason)
+            return Effect.fail(new Protocol.ProtocolError({ reason }))
+          })
+      })
+      const error = yield* Effect.flip(CdpInput.dispatchInput(state, page.id, [mouse("move", 1)]))
+      assert.strictEqual(error.reason._tag, "Gone")
+    }).pipe(Effect.scoped))
+
   it.effect("ends a touch whose session ends under its end", () =>
     Effect.gen(function*() {
       const { state, page, sent, dispatch } = yield* setup("touchEnd", "removed")
@@ -1493,6 +1523,63 @@ describe("CDP input into an iframe that goes away", () => {
     Input.uncertain(input, "the gesture didn't finish", events)
     return Option.match(input.broken, { onNone: () => [], onSome: (broken) => broken.release })
   }
+
+  for (
+    const [title, endsAt, events] of [
+      ["click", "mouseReleased", () => Input.click(Input.make(), { x: 10, y: 10 }, "left", 1, ["Shift"])],
+      ["tap", "touchEnd", () => Input.tap(Input.make(), { x: 10, y: 10 }, ["Shift"])]
+    ] as const
+  ) {
+    it.effect(`releases Shift on the page where the iframe goes under a ${title}'s last event`, () =>
+      Effect.gen(function*() {
+        const { dispatch, sent } = yield* setup(endsAt, "removed")
+        yield* dispatch(events(), true)
+        assert.deepStrictEqual(sent.slice(-2), [`child ${endsAt}`, "page keyUp"])
+      }).pipe(Effect.scoped))
+
+    it.effect(`completes a ${title} with Shift where the page closes with the iframe under its last event`, () =>
+      Effect.gen(function*() {
+        const { dispatch, sent } = yield* setup(endsAt, "removed", false)
+        yield* dispatch(events(), true)
+        assert.strictEqual(sent.at(-1), `child ${endsAt}`)
+      }).pipe(Effect.scoped))
+  }
+
+  for (
+    const [title, reply] of [
+      ["is busy", "never"],
+      ["closes afterwards", false]
+    ] as const
+  ) {
+    it.effect(`reports the iframe crash under a Shift-click's release even when the page ${title}`, () =>
+      Effect.gen(function*() {
+        const { dispatch, waiting, state, page } = yield* setup("mouseReleased", "crashes", reply)
+        const input = Input.make()
+        const events = Input.click(input, { x: 10, y: 10 }, "left", 1, ["Shift"])
+        // A renderer crash fails pending commands but leaves the iframe's session open.
+        const outcome = yield* Effect.raceFirst(
+          Effect.match(dispatch(events, true), {
+            onFailure: ({ reason }) =>
+              reason._tag === "Protocol" && reason.error.reason._tag === "SessionEnded"
+                ? reason.error.reason.why
+                : reason._tag,
+            onSuccess: () => "completed"
+          }),
+          Deferred.await(waiting).pipe(Effect.as("waiting on the page"))
+        )
+        assert.strictEqual(outcome, "crashed")
+        assertCleared(state, page)
+        assert.deepStrictEqual(owedAfter(input, events), [releaseShift])
+      }).pipe(Effect.scoped))
+  }
+
+  it.effect("fails a Shift-click whose release ends the session of an iframe the model lost track of", () =>
+    Effect.gen(function*() {
+      const { dispatch } = yield* setup("mouseReleased", "unmodelled")
+      const events = Input.click(Input.make(), { x: 10, y: 10 }, "left", 1, ["Shift"])
+      const error = yield* Effect.flip(dispatch(events, true))
+      assert.strictEqual(error.reason._tag === "Protocol" && error.reason.error.reason._tag, "SessionEnded")
+    }).pipe(Effect.scoped))
 
   it.effect("owes nothing after a gesture whose frame ended completes", () =>
     Effect.gen(function*() {
@@ -2581,6 +2668,184 @@ describe("CDP input into an iframe that goes away", () => {
       page.closing = new Target.PageClosed({ by: "command" })
       const error = yield* Effect.flip(dispatch(click, true))
       assert.strictEqual(error.reason._tag, "Protocol")
+    }).pipe(Effect.scoped))
+})
+
+describe("CDP input with modifiers that closes its page", () => {
+  const point = { x: 10, y: 10 }
+  type Gesture = (input: Input.State, modifiers: ReadonlyArray<Keyboard.Modifier>) => Array<Adapter.InputEvent>
+  const tap: Gesture = (input, modifiers) => Input.tap(input, point, modifiers)
+  const click: Gesture = (input, modifiers) => Input.click(input, point, "left", 1, modifiers)
+  const dblclick: Gesture = (input, modifiers) => Input.click(input, point, "left", 2, modifiers)
+  const hover: Gesture = (input, modifiers) => Input.move(input, point, 1, modifiers)
+  const dragTo: Gesture = (input, modifiers) => Input.drag(input, point, { x: 20, y: 20 }, 1, modifiers)
+  const enter: Gesture = (input, modifiers) => Input.press(input, Keys.definition("Enter")!, modifiers)
+
+  /**
+   * A page whose session ends at the `nth` command named `at`: "under" it, once written and never answered, or
+   * "after" its answer, before anything else is written. With `startHeld`, a touch's start is answered only by that
+   * end.
+   */
+  const setup = Effect.fnUntraced(function*(
+    at: string,
+    when: "under" | "after" | "unanswered" | "crashed",
+    nth = 1,
+    startHeld = false
+  ) {
+    // Whether the page was asked whether it is still there
+    let asked = false
+    let crash: () => void = () => {}
+    const sent: Array<string> = []
+    const ended = Deferred.makeUnsafe<never, Protocol.ProtocolError>()
+    const failure = new Protocol.ProtocolError({ reason: new Protocol.SessionEnded({ why: "detached" }) })
+    let close: () => void = () => {}
+    let closed = false
+    let seen = 0
+    const wire = {
+      ...session,
+      sendOrdered(
+        this: ProtocolClient.Session,
+        commands: ReadonlyArray<Protocol.Command<string, unknown, void>>,
+        onWritten?: (() => void) | undefined
+      ) {
+        return Effect.suspend(() => {
+          if (closed) return Effect.fail(failure)
+          onWritten?.()
+          return Effect.forEach(commands, (command) => this.send(command), { discard: true })
+        })
+      },
+      send: (command: Protocol.Command<string, unknown, unknown>) =>
+        Effect.suspend(() => {
+          if (command.method === "Runtime.evaluate") asked = true
+          if (closed) return Effect.fail(failure)
+          if (!command.method.startsWith("Input.dispatch")) return Effect.succeed({})
+          const name = (command.params as { readonly type: string }).type
+          sent.push(name)
+          if (name === at && ++seen === nth) {
+            if (when === "unanswered") {
+              return Effect.fail(
+                new Protocol.ProtocolError({
+                  reason: new Protocol.NoReply({ method: command.method, timeout: Duration.millis(350) })
+                })
+              )
+            }
+            if (when === "crashed") {
+              crash()
+              return Effect.fail(crashedReply)
+            }
+            close()
+            return when === "under" ? Effect.fail(failure) : Effect.succeed({})
+          }
+          return startHeld && name === "touchStart" ? Deferred.await(ended) : Effect.succeed({})
+        })
+    } as unknown as ProtocolClient.Session
+    const { page, state, target } = yield* withPage(wire)
+    Object.assign(target, { page })
+    state.targets.set(wire, target)
+    close = () => {
+      closed = true
+      Targets.ended(state, wire, failure.reason as Protocol.SessionEnded)
+      Deferred.doneUnsafe(ended, Effect.fail(failure))
+    }
+    const handlers = Targets.register(Kit.handlers<State.Event>())
+    crash = () => handlers.apply("Inspector.targetCrashed", {}, { state, target, received: 1 })
+    const send = (events: ReadonlyArray<Adapter.InputEvent>) => CdpInput.dispatchInput(state, page.id, events)
+    return { sent, send, close, asked: () => asked }
+  })
+
+  const shiftHeld = () => {
+    const input = Input.make()
+    input.keys.push(Keys.modifier("Shift"))
+    return input
+  }
+
+  for (
+    const [title, gesture, at, nth] of [
+      ["a tap whose end is never answered", tap, "touchEnd", 1],
+      ["a click whose release is never answered", click, "mouseReleased", 1],
+      ["a double-click whose second release is never answered", dblclick, "mouseReleased", 2],
+      ["a hover whose move is never answered", hover, "mouseMoved", 1],
+      ["a key press whose keyup is never answered", enter, "keyUp", 1]
+    ] as const
+  ) {
+    it.effect(`completes ${title} as the page closes, with Shift`, () =>
+      Effect.gen(function*() {
+        const { send, sent } = yield* setup(at, "under", nth)
+        yield* send(gesture(Input.make(), ["Shift"]))
+        // The page is gone, so nothing releases Shift
+        assert.strictEqual(sent.at(-1), at)
+      }).pipe(Effect.scoped))
+  }
+
+  for (
+    const [title, gesture, at, nth] of [
+      ["click", click, "mouseReleased", 1],
+      ["double-click", dblclick, "mouseReleased", 2],
+      ["hover", hover, "mouseMoved", 1],
+      ["drag", dragTo, "mouseReleased", 1]
+    ] as const
+  ) {
+    it.effect(`completes a ${title} whose page closes before Shift's release is written`, () =>
+      Effect.gen(function*() {
+        const { send, sent } = yield* setup(at, "after", nth)
+        yield* send(gesture(Input.make(), ["Shift"]))
+        assert.strictEqual(sent.at(-1), at)
+      }).pipe(Effect.scoped))
+
+    it.effect(`completes a ${title} whose page closes while Shift's release waits for its answer`, () =>
+      Effect.gen(function*() {
+        const { send, sent } = yield* setup("keyUp", "under")
+        yield* send(gesture(Input.make(), ["Shift"]))
+        assert.strictEqual(sent.at(-1), "keyUp")
+      }).pipe(Effect.scoped))
+  }
+
+  it.effect("completes a click that lifts Shift where the page closes before it is pressed again", () =>
+    Effect.gen(function*() {
+      const { send, sent } = yield* setup("mouseReleased", "after")
+      yield* send(click(shiftHeld(), []))
+      assert.deepStrictEqual(sent, ["keyUp", "mouseMoved", "mousePressed", "mouseReleased"])
+    }).pipe(Effect.scoped))
+
+  for (
+    const [title, gesture, at, when, nth] of [
+      ["the first event", click, "keyDown", "under", 1],
+      ["a click's release is written", click, "mousePressed", "after", 1],
+      ["the second click of a double-click", dblclick, "mouseReleased", "after", 1],
+      ["a touch end is written", tap, "touchStart", "under", 1]
+    ] as const
+  ) {
+    it.effect(`fails as the page gone where it closes before ${title}`, () =>
+      Effect.gen(function*() {
+        const { close, send } = yield* setup(at === "keyDown" ? "never" : at, when, nth)
+        if (at === "keyDown") close()
+        const error = yield* Effect.flip(send(gesture(Input.make(), ["Shift"])))
+        assert.strictEqual(error.reason._tag, "Gone")
+      }).pipe(Effect.scoped))
+  }
+
+  it.effect("completes a click whose page crashes before Shift's release is answered, without asking it", () =>
+    Effect.gen(function*() {
+      const { asked, send } = yield* setup("keyUp", "crashed")
+      yield* send(click(Input.make(), ["Shift"]))
+      // A crashed page answers no call
+      assert.isFalse(asked())
+    }).pipe(Effect.scoped))
+
+  it.effect("fails a click whose Shift release times out after it landed, without asking the page", () =>
+    Effect.gen(function*() {
+      const { asked, send } = yield* setup("keyUp", "unanswered")
+      const error = yield* Effect.flip(send(click(Input.make(), ["Shift"])))
+      assert.strictEqual(error.reason._tag === "Protocol" && error.reason.error.reason._tag, "NoReply")
+      assert.isFalse(asked())
+    }).pipe(Effect.scoped))
+
+  it.effect("fails a tap as the page gone where its end is written and its start never answered", () =>
+    Effect.gen(function*() {
+      const { send, sent } = yield* setup("touchEnd", "under", 1, true)
+      const error = yield* Effect.flip(send(tap(Input.make(), ["Shift"])))
+      assert.strictEqual(error.reason._tag, "Gone")
+      assert.strictEqual(sent.at(-1), "touchEnd")
     }).pipe(Effect.scoped))
 })
 
