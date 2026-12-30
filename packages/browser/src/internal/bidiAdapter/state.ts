@@ -98,6 +98,14 @@ export interface NavigableEntry extends Kit.NavigableNode<NavigableEntry> {
     readonly arrived: (realm: RealmEntry) => void
     /** Only events received before this reply may claim the same-document traversal. */
     readonly sameDocumentThrough?: number | undefined
+    /** What the restored page's document reported before it was committed. */
+    readonly held: Array<HeldEvent>
+    /** The page's frames created since the browser replaced its document, which the restored document keeps. */
+    readonly created: Set<NavigableEntry>
+    /** The frames that ended during the restore, which a tree read before then may still list. */
+    readonly destroyed: Set<string>
+    /** Releases what is held, as the restoration ends without committing it. */
+    readonly release: () => void
     /** Set when the traversal's own navigation ended in the same document. */
     keptDocument?: boolean | undefined
   } | undefined
@@ -155,8 +163,10 @@ export interface NavigableEntry extends Kit.NavigableNode<NavigableEntry> {
   readonly earlyDocumentRequests: Map<string, { readonly request: RequestEntry; readonly urls: Set<string> }>
   /** Cross-document navigations started on it, counted, so an answer asked before one knows it may be stale. */
   crossDocumentStarts: number
-  /** The documents it had, by URL: what a restore from the back/forward cache restores. */
+  /** The documents it had, by last URL: what a restore from the back/forward cache restores. */
   readonly past: Map<string, L1Target.DocumentId>
+  /** The same documents by the URL their navigation started at, before redirects and the page's own updates. */
+  readonly started: Map<string, L1Target.DocumentId>
   /**
    * For a new top-level tab whose scripts-off switch is being confirmed: done once the confirmation has decided, and
    * a defect naming the switch when it found scripts on. `createPage` waits on it.
@@ -211,6 +221,8 @@ export interface DocumentEntry {
   readonly id: L1Target.DocumentId
   readonly navigable: NavigableEntry
   url: string
+  /** The URL its navigation started at. */
+  readonly startUrl: string
   generation: number
   /** The navigation that created it, whose readiness events are this document's. */
   navigation: string | undefined
@@ -312,6 +324,13 @@ export const heldBy = (request: RequestEntry): HeldCommand | undefined => {
     if (held.request === request) return held
   }
   return undefined
+}
+
+/** An event held while a page is restored (`restoredEvents.ts`). */
+export interface HeldEvent {
+  readonly method: string
+  readonly params: unknown
+  readonly received: number | undefined
 }
 
 /**
@@ -583,6 +602,12 @@ export interface State extends Kit.Ending {
   readonly worlds: WorldNames.WorldNames
   readonly buffer: Kit.FactBuffer
   readonly control: ProtocolClient.FoldControl
+  /** What ended restorations held, still to apply. */
+  readonly releasedEvents: Array<HeldEvent>
+  /** Events about contexts not held, received while a page is restored: any page restored may own them. */
+  readonly unknownEvents: Array<HeldEvent>
+  /** Set while held events are applied, which are not held again. */
+  replaying: boolean
   /** The connection's one session, once the client is made: the fold never needs it. */
   readonly root: () => ProtocolClient.Session
   /** Sends a command on the session. */
@@ -766,6 +791,9 @@ export const make = (options: {
     realmsById: new Map(),
     realmAliases: new Map(),
     regainedIds: new Map(),
+    releasedEvents: [],
+    unknownEvents: [],
+    replaying: false,
     displacedRealms: new Map(),
     workerPages: new Map(),
     realmEnds: new Set(),

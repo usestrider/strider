@@ -27,6 +27,7 @@ import * as Capture from "./capture.ts"
 import * as Cleanup from "./cleanup.ts"
 import { applyCache, applyKind, recoverScripts, recoverViewport } from "./declare.ts"
 import * as Preloads from "./preloads.ts"
+import * as RestoredEvents from "./restoredEvents.ts"
 import {
   addCloseRequest,
   closeLock,
@@ -76,6 +77,7 @@ const settlePreloads = (state: State) => {
 }
 
 export const register = (handlers: Kit.Handlers<Event>) => {
+  RestoredEvents.register((state, method, params, received) => handlers.apply(method, params, { state, received }))
   Preloads.register(
     (state, method, params, received) => handlers.apply(method, params, { state, received }),
     (state, frame) => {
@@ -90,12 +92,15 @@ export const register = (handlers: Kit.Handlers<Event>) => {
   return handlers
     // A context that may be Firefox's hidden new-tab preload is held, its events recorded, until a tree settles it,
     // as only the tree tells a preload from a tab (`preloads.ts`). Strider's own blank tabs are held first
-    .guard((method, params, { received, state }) =>
-      !(method === "browsingContext.contextCreated" &&
-        Windows.hidden(state, (params as BrowsingContext.Info).context)) &&
-      !(method === "browsingContext.contextCreated" && Windows.holds(state, params as BrowsingContext.Info)) &&
-      Preloads.claim(state, method, params, received, () => state.buffer.later(settlePreloads(state)))
-    )
+    .guard((method, params, { received, state }) => {
+      // What an ended restoration held goes first
+      RestoredEvents.drain(state)
+      return !(method === "browsingContext.contextCreated" &&
+            Windows.hidden(state, (params as BrowsingContext.Info).context)) &&
+          !(method === "browsingContext.contextCreated" && Windows.holds(state, params as BrowsingContext.Info)) &&
+          Preloads.claim(state, method, params, received, () => state.buffer.later(settlePreloads(state))) ||
+        RestoredEvents.hold(state, method, params, received)
+    })
     .on(BrowsingContext.contextCreated, (params, { received, state }) => {
       if (Windows.hidden(state, params.context)) return
       // It may be a blank tab whose creation hasn't answered: held until it does
@@ -105,6 +110,7 @@ export const register = (handlers: Kit.Handlers<Event>) => {
       }
       const known = state.navigables.has(params.context)
       const navigable = addNavigable(state, params, state.adopting)
+      if (!known && navigable !== undefined) RestoredEvents.frameAdded(navigable)
       // A page the session's cache setting doesn't suit, as one in a context without routes while another
       // context's bypass the cache, gets its own once the fold has delivered it
       if (!known && navigable !== undefined && navigable.parent === undefined) {
@@ -122,6 +128,7 @@ export const register = (handlers: Kit.Handlers<Event>) => {
         Windows.unpark(state, params.context)
         return
       }
+      if (navigable.parent !== undefined) RestoredEvents.frameEnded(navigable)
       // A recording of the page is stopped, which still finishes its file once the page is gone
       if (navigable.parent === undefined) Capture.pageEnded(state, params.context)
       removeNavigable(
