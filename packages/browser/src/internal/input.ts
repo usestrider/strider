@@ -90,9 +90,12 @@ const owedRelease = (
   ...(holder === undefined ? {} : { holder })
 })
 
-/** What the page is owed for an event that failed to release, if it releases or presses anything. */
+/**
+ * What the page is owed for the events of a release that failed, each one that releases or presses anything. Those
+ * the browser accepted, and those {@link answered} counts as done, are owed nothing.
+ */
 export const owing = (events: ReadonlyArray<Adapter.InputEvent>): Array<Owed> =>
-  events.flatMap((event): Array<Owed> =>
+  events.slice(isAcknowledged(events) ? events.length : eventsAnswered.get(events)).flatMap((event): Array<Owed> =>
     event._tag === "Key"
       ? [{ _tag: "Key", type: event.type, key: event.key, code: event.code }]
       : event._tag === "Mouse" && event.type === "up" && event.button !== "none"
@@ -278,8 +281,12 @@ export const restore = <E>(
     )
   })
 
-/** A release that failed: what the page is owed is kept, and the release is added after it. */
+/**
+ * A release that failed: what the page is owed is kept, and the release is added after it. Where nothing is owed,
+ * the page's input isn't broken.
+ */
 export const owe = (state: State, description: string, release: ReadonlyArray<Owed>): void => {
+  if (release.length === 0) return
   state.broken = Option.isSome(state.broken)
     ? Option.some({ ...state.broken.value, release: [...state.broken.value.release, ...release] })
     : Option.some({ description, release })
@@ -334,8 +341,8 @@ const eventsAnswered = new WeakMap<ReadonlyArray<Adapter.InputEvent>, number>()
 
 /**
  * Records that the browser answered the first `count` of `events`, or that the adapter counts them as done: what they
- * released is owed no release again. The one sent and not answered may or may not have run. An adapter that says
- * nothing is taken to have had no answer to any of them.
+ * released is owed no release again, after a gesture or a held input's release. The one sent and not answered may or
+ * may not have run. An adapter that says nothing is taken to have had no answer to any of them.
  */
 export const answered = (events: ReadonlyArray<Adapter.InputEvent>, count: number): void => {
   eventsAnswered.set(events, count)
@@ -414,7 +421,7 @@ const recordUnsettled = (
   handover: Handover | undefined
 ): void => {
   if (handover?.owed !== undefined) {
-    if (handover.owed.length > 0) owe(state, description, handover.owed)
+    owe(state, description, handover.owed)
     return
   }
   const sent = eventsReached.get(events) ?? events.length
