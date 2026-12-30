@@ -14,121 +14,147 @@ import type { PageEntry, State } from "../src/internal/cdpAdapter/state.ts"
 import type * as ProtocolClient from "../src/internal/protocolClient.ts"
 import { makeBrowser } from "./utils/FakeBrowser.ts"
 
-const harness = Effect.fnUntraced(function*(sibling?: "closing" | "empty", dropped?: "connection" | "subscription") {
-  const wire = yield* makeBrowser
-  const client = yield* CdpConnection.make(wire.transport)
-  const subscriptionScope = yield* Scope.fork(yield* Effect.scope)
-  const identity = {
-    ...client,
-    session: (id: Parameters<typeof client.session>[0]) =>
-      client.session(id).pipe(Effect.map((session) => ({
-        ...session,
-        subscribe: ((...args: Parameters<typeof session.subscribe>) =>
-          session.subscribe(...args).pipe(Scope.provide(subscriptionScope))) as unknown as typeof session.subscribe
-      })))
-  }
-  const ids = Kit.makeIds()
-  const id = ids.navigable()
-  const page = {
-    id,
-    targetId: "subject-page",
-    ended: false,
-    ready: Deferred.makeUnsafe(),
-    treeRead: Deferred.makeUnsafe(),
-    rendererChecked: Deferred.makeUnsafe()
-  } as PageEntry
-  Deferred.doneUnsafe(page.ready, Effect.void)
-  Deferred.doneUnsafe(page.treeRead, Effect.void)
-  const pages = new Map([[id, page]])
-  const published = new Set<string>()
-  const waiting = yield* Deferred.make<void>()
-  const buffer = yield* Kit.makeFactBuffer((fact) =>
-    Effect.sync(() => {
-      if (fact._tag === "PageAdded") published.add(fact.page)
-    })
-  )
-  buffer.connect({ run: (effect) => effect } as ProtocolClient.FoldControl)
-  const waitFor = buffer.waitFor
-  Object.assign(buffer, {
-    waitFor: <A>(check: () => A | undefined) =>
-      Deferred.succeed(waiting, undefined).pipe(Effect.andThen(waitFor(check)))
-  })
-  const state = { ids, pages, buffer, root: () => client.browser } as unknown as State
-  const info = (targetId: string, type: string) => ({
-    targetId,
-    type,
-    title: "",
-    url: "https://same.example/",
-    attached: false,
-    browserContextId: "context"
-  })
-  yield* Effect.forever(Effect.gen(function*() {
-    const command = yield* wire.next
-    const reply = (result: object) =>
-      wire.receive({
-        id: command.id,
-        result,
-        ...(command.sessionId === undefined ? {} : { sessionId: command.sessionId })
-      })
-    switch (command.method) {
-      case "Target.getTargets":
-        yield* reply({
-          targetInfos: [
-            ...(sibling === undefined ? [] : [info("sibling", "tab")]),
-            info("subject", "tab"),
-            info("subject-page", "page")
-          ]
-        })
-        break
-      case "Target.attachToTarget": {
-        const target = String(command.params?.targetId)
-        if (target === "sibling" && sibling === "closing") {
-          yield* wire.receive({ id: command.id, error: { code: -32602, message: "No target with given id found" } })
-          break
-        }
-        const sessionId = `tab-${target}`
-        yield* wire.receive({
-          method: "Target.attachedToTarget",
-          params: { sessionId, targetInfo: info(target, "tab"), waitingForDebugger: false }
-        })
-        yield* reply({ sessionId })
-        break
-      }
-      case "Target.setAutoAttach":
-        if (dropped) {
-          yield* reply({})
-          yield* wire.delivered
-          if (dropped === "connection") yield* wire.lose("identity connection dropped with a live tab")
-          else yield* Scope.close(subscriptionScope, Exit.void)
-          break
-        }
-        if (command.sessionId === "tab-subject") {
-          yield* wire.receive({
-            sessionId: command.sessionId,
-            method: "Target.attachedToTarget",
-            params: { sessionId: "active-page", targetInfo: info("subject-page", "page"), waitingForDebugger: false }
-          })
-        }
-        yield* reply({})
-        break
-      case "Target.detachFromTarget":
-        yield* reply({})
-        break
-      default:
-        return yield* Effect.die(new Error(`Unexpected ${command.method}`))
+const harness = Effect.fnUntraced(
+  function*(sibling?: "closing" | "empty", dropped?: "connection" | "subscription", emptyTabs = 0) {
+    const wire = yield* makeBrowser
+    const client = yield* CdpConnection.make(wire.transport)
+    const subscriptionScope = yield* Scope.fork(yield* Effect.scope)
+    const identity = {
+      ...client,
+      session: (id: Parameters<typeof client.session>[0]) =>
+        client.session(id).pipe(Effect.map((session) => ({
+          ...session,
+          subscribe: ((...args: Parameters<typeof session.subscribe>) =>
+            session.subscribe(...args).pipe(Scope.provide(subscriptionScope))) as unknown as typeof session.subscribe
+        })))
     }
-  })).pipe(Effect.forkChild)
-  return {
-    state,
-    id,
-    page,
-    pages,
-    buffer,
-    waiting,
-    published,
-    claims: Claims.make(state, "browser", Effect.succeed(identity))
+    const ids = Kit.makeIds()
+    const id = ids.navigable()
+    const page = {
+      id,
+      targetId: "subject-page",
+      ended: false,
+      context: { browserContextId: "context" },
+      target: { kind: "page" },
+      ready: Deferred.makeUnsafe(),
+      treeRead: Deferred.makeUnsafe(),
+      rendererChecked: Deferred.makeUnsafe()
+    } as PageEntry
+    Deferred.doneUnsafe(page.ready, Effect.void)
+    Deferred.doneUnsafe(page.treeRead, Effect.void)
+    const pages = new Map([[id, page]])
+    const published = new Set<string>()
+    const waiting = yield* Deferred.make<void>()
+    const buffer = yield* Kit.makeFactBuffer((fact) =>
+      Effect.sync(() => {
+        if (fact._tag === "PageAdded") published.add(fact.page)
+      })
+    )
+    buffer.connect({ run: (effect) => effect } as ProtocolClient.FoldControl)
+    const waitFor = buffer.waitFor
+    Object.assign(buffer, {
+      waitFor: <A>(check: () => A | undefined) =>
+        Deferred.succeed(waiting, undefined).pipe(Effect.andThen(waitFor(check)))
+    })
+    const state = { ids, pages, buffer, root: () => client.browser } as unknown as State
+    // Whether the page's own tab names no page, so a claim waits
+    const probing = { silent: false }
+    // What a claim sends the context's pages again, and how many probe sessions had closed by then
+    let detached = 0
+    const media = yield* Deferred.make<number>()
+    const restores: Array<number> = []
+    const start = buffer.start
+    Object.assign(buffer, {
+      start: (...args: Parameters<typeof start>) => {
+        restores.push(detached)
+        return start(...args)
+      }
+    })
+    const info = (targetId: string, type: string) => ({
+      targetId,
+      type,
+      title: "",
+      url: "https://same.example/",
+      attached: false,
+      browserContextId: "context"
+    })
+    yield* Effect.forever(Effect.gen(function*() {
+      const command = yield* wire.next
+      const reply = (result: object) =>
+        wire.receive({
+          id: command.id,
+          result,
+          ...(command.sessionId === undefined ? {} : { sessionId: command.sessionId })
+        })
+      switch (command.method) {
+        case "Target.getTargets":
+          yield* reply({
+            targetInfos: [
+              ...(sibling === undefined ? [] : [info("sibling", "tab")]),
+              ...Array.from({ length: emptyTabs }, (_, at) => info(`empty-${at}`, "tab")),
+              info("subject", "tab"),
+              info("subject-page", "page")
+            ]
+          })
+          break
+        case "Target.attachToTarget": {
+          const target = String(command.params?.targetId)
+          if (target === "sibling" && sibling === "closing") {
+            yield* wire.receive({ id: command.id, error: { code: -32602, message: "No target with given id found" } })
+            break
+          }
+          const sessionId = `tab-${target}`
+          yield* wire.receive({
+            method: "Target.attachedToTarget",
+            params: { sessionId, targetInfo: info(target, "tab"), waitingForDebugger: false }
+          })
+          yield* reply({ sessionId })
+          break
+        }
+        case "Target.setAutoAttach":
+          if (dropped) {
+            yield* reply({})
+            yield* wire.delivered
+            if (dropped === "connection") yield* wire.lose("identity connection dropped with a live tab")
+            else yield* Scope.close(subscriptionScope, Exit.void)
+            break
+          }
+          if (command.sessionId === "tab-subject" && !probing.silent) {
+            yield* wire.receive({
+              sessionId: command.sessionId,
+              method: "Target.attachedToTarget",
+              params: { sessionId: "active-page", targetInfo: info("subject-page", "page"), waitingForDebugger: false }
+            })
+          }
+          yield* reply({})
+          break
+        case "Emulation.setEmulatedMedia":
+          yield* Deferred.succeed(media, detached)
+          yield* reply({})
+          break
+        case "Target.detachFromTarget":
+          detached++
+          yield* reply({})
+          break
+        default:
+          return yield* Effect.die(new Error(`Unexpected ${command.method}`))
+      }
+    })).pipe(Effect.forkChild)
+    return {
+      state,
+      id,
+      page,
+      pages,
+      buffer,
+      waiting,
+      published,
+      restores,
+      media,
+      probing,
+      claims: Claims.make(state, "browser", Effect.succeed(identity))
+    }
   }
-})
+)
 
 describe("CDP claim discovery", () => {
   it.live("does not report Gone when the identity stream ends for a live tab", () =>
@@ -194,4 +220,37 @@ describe("CDP claim discovery", () => {
         assert.strictEqual(identity.value.tab, "subject")
       })))
   }
+
+  it.live("restores print after a claim without another event on the page connection", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const h = yield* harness()
+      Object.assign(h.page.target, { page: h.page, renderer: "main", session: h.state.root() })
+      Object.assign(h.state, {
+        targets: new Map([[h.page.targetId, h.page.target]]),
+        registry: {
+          overrides: () => new Map([["Media", { _tag: "Media", media: Option.some("print"), features: {} }]])
+        }
+      })
+      yield* h.claims.page(h.id)
+      // No navigation, evaluation or other traffic flushes the main connection after the probe detaches.
+      const after = yield* Deferred.await(h.media).pipe(Effect.timeoutOption("200 millis"))
+      assert.deepStrictEqual(after, Option.some(1))
+    })))
+
+  it.live("sends a context's pages their settings once, after every probe of a claim has closed", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const h = yield* harness(undefined, undefined, 5)
+      yield* h.claims.page(h.id)
+      assert.deepStrictEqual(h.restores, [6])
+    })))
+
+  it.live("sends a context's pages their settings once where a claim is interrupted", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const h = yield* harness(undefined, undefined, 5)
+      // No tab names the page, so the claim waits until it's interrupted
+      h.probing.silent = true
+      const claimed = yield* h.claims.page(h.id).pipe(Effect.timeoutOption("200 millis"))
+      assert.isTrue(Option.isNone(claimed))
+      assert.deepStrictEqual(h.restores, [6])
+    })))
 })

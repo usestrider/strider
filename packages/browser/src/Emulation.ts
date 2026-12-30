@@ -465,7 +465,8 @@ export interface Emulation {
   /**
    * Whether the page's scripts run, from its next document. `"disabled"` is the capability
    * `emulation.javaScript.disabled`, which Chromium supports, and Firefox when launched with
-   * `Firefox.LaunchOptions.allowSystemAccess`.
+   * `Firefox.LaunchOptions.allowSystemAccess`. On Chromium, a script can run for a moment where a frame or page
+   * that shared a renderer has just gone away.
    */
   readonly javaScript?: "enabled" | "disabled" | undefined
   /**

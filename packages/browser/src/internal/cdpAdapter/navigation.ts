@@ -195,12 +195,18 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       const { state, target, received } = event
       if (target === undefined) return
       const f = params.frame
-      if (target.kind === "iframe" && target.frame?.frameId === f.id) {
+      // The main frame's renderer matters only once a setting that renderers share applies to it
+      if (
+        (target.kind === "iframe" && target.frame?.frameId === f.id) ||
+        (target.kind === "page" && f.parentId === undefined)
+      ) {
         const left = target.origin
         target.origin = f.securityOrigin
         // Chromium may report every opaque origin, as a sandboxed document's, as the same string
-        if (left !== undefined && (left !== f.securityOrigin || left === "://" || left === "null")) {
-          state.buffer.later(frameMoved(state, target, ["FocusEmulation"]))
+        const changed = left !== f.securityOrigin || left === "://" || left === "null"
+        if (changed) target.moves = (target.moves ?? 0) + 1
+        if (changed && (target.kind === "iframe" ? left !== undefined : target.rendererAsked === true)) {
+          state.buffer.later(frameMoved(state, target))
         }
       }
       const snapshot = frameDocument(f)

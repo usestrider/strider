@@ -32,6 +32,7 @@ import {
 import * as Cause from "effect/Cause"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
+import * as Equal from "effect/Equal"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as FetchHttpClient from "effect/http/FetchHttpClient"
@@ -43,6 +44,7 @@ import type * as Layer from "effect/Layer"
 import * as Logger from "effect/Logger"
 import * as Option from "effect/Option"
 import * as Redacted from "effect/Redacted"
+import * as Schedule from "effect/Schedule"
 import * as Schema from "effect/Schema"
 import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
@@ -143,6 +145,99 @@ const crossSiteFrame = Effect.fnUntraced(function*(
     }))
   }))
 })
+
+/** What an element's document reports of the emulation in force, and whether its inline handlers run. */
+const emulationReading = (element: Element) => {
+  const probe = document.createElement("div")
+  probe.setAttribute("onclick", "this.title = 'ran'")
+  element.append(probe)
+  probe.click()
+  probe.remove()
+  return {
+    scripts: probe.title === "ran",
+    touchPoints: navigator.maxTouchPoints,
+    offset: new Date().getTimezoneOffset(),
+    locale: new Intl.NumberFormat().resolvedOptions().locale,
+    print: matchMedia("print").matches,
+    reducedMotion: matchMedia("(prefers-reduced-motion: reduce)").matches,
+    dark: matchMedia("(prefers-color-scheme: dark)").matches,
+    online: navigator.onLine
+  }
+}
+
+type Reading = ReturnType<typeof emulationReading>
+
+/**
+ * The emulation a backend can declare before a load, with what a document then reports. Offline is declared once the
+ * documents have loaded (`goOffline`).
+ */
+const emulationSettings = Effect.gen(function*() {
+  const javaScript = yield* supports("emulation.javaScript.disabled")
+  const touch = yield* supports("emulation.touch")
+  const timezone = yield* supports("emulation.timezone")
+  const locale = yield* supports("emulation.locale")
+  const type = yield* supports("emulation.media.type")
+  const reducedMotion = yield* supports("emulation.media.reducedMotion")
+  const colorScheme = yield* supports("emulation.media.colorScheme")
+  const settings: Parameters<Page.Page["emulate"]>[0] = {
+    ...(touch ? { touch: true } : {}),
+    ...(timezone ? { timezone: "Asia/Tokyo" } : {}),
+    ...(locale ? { locale: "fr-FR" } : {}),
+    ...(type || reducedMotion || colorScheme
+      ? {
+        media: {
+          ...(type ? { type: "print" as const } : {}),
+          ...(reducedMotion ? { reducedMotion: "reduce" as const } : {}),
+          ...(colorScheme ? { colorScheme: "dark" as const } : {})
+        }
+      }
+      : {})
+  }
+  const expected: Partial<Reading> = {
+    ...(touch ? { touchPoints: 5 } : {}),
+    ...(timezone ? { offset: -540 } : {}),
+    ...(locale ? { locale: "fr-FR" } : {}),
+    ...(type ? { print: true } : {}),
+    ...(reducedMotion ? { reducedMotion: true } : {}),
+    ...(colorScheme ? { dark: true } : {})
+  }
+  return { settings, expected, javaScript }
+})
+
+const goOffline = Effect.fnUntraced(function*(context: UserContext.UserContext, expected: Partial<Reading>) {
+  if (!(yield* supports("emulation.network.offline"))) return expected
+  yield* context.emulate({ network: "offline" })
+  return { ...expected, online: false }
+})
+
+/** The settings of a reading that were declared. */
+const declared = (reading: Reading, expected: Partial<Reading>) =>
+  Object.fromEntries(Object.keys(expected).map((key) => [key, reading[key as keyof Reading]]))
+
+const pageReading = (page: Page.Page) => page.locator("body").evaluate(emulationReading)
+
+const frameReading = (page: Page.Page, frame: string) =>
+  page.frame(page.locator(frame)).locator("body").evaluate(emulationReading)
+
+/** Removes one of the page's iframes, and waits until the page no longer holds its frame. */
+const removeFrame = Effect.fnUntraced(function*(page: Page.Page, frame: string) {
+  const held = (yield* page.frames).children.length
+  yield* page.locator(frame).evaluate((element) => element.remove())
+  yield* page.frames.waitFor((tree) => tree.children.length === held - 1)
+})
+
+/** Reads until the reading is the one expected, for up to five seconds: what a renderer reset is sent after. */
+const settles = <A, E, R>(read: Effect.Effect<A, E, R>, expected: A) =>
+  read.pipe(
+    Effect.repeat({
+      until: (value) => Equal.equals(value, expected),
+      schedule: Schedule.spaced("50 millis"),
+      times: 100
+    }),
+    Effect.tap((value) => Effect.sync(() => assert.deepStrictEqual(value, expected)))
+  )
+
+const framedAt = (id: string, url: string) => `<iframe id="${id}" src="${url}"></iframe>`
 
 const json = (value: unknown) => HttpServerResponse.jsonUnsafe(value)
 
@@ -3926,6 +4021,328 @@ export const declarations = (
             }
           }))
         }), timeout)
+
+      // ── Emulation in frames that share a renderer ──
+      // These read documents with `locator.evaluate`, which needs isolated worlds
+
+      it.effect("keeps emulation in an iframe after another iframe of its site is removed", () =>
+        Effect.gen(function*() {
+          if (!(yield* supports("isolatedWorlds"))) {
+            return
+          }
+          const { crossSite, origin } = yield* site
+          const { expected: before, settings } = yield* emulationSettings
+          const context = yield* Browser.newContext()
+          yield* context.emulate(settings)
+          const page = yield* context.newPage
+          const child = fixtureUrl(crossSite, "<p>child</p>")
+          yield* page.goto(fixtureUrl(origin, framedAt("first", child) + framedAt("second", child)))
+          const expected = yield* goOffline(context, before)
+          assert.deepStrictEqual(declared(yield* frameReading(page, "#second"), expected), expected)
+          yield* removeFrame(page, "#first")
+          yield* settles(
+            Effect.map(frameReading(page, "#second"), (reading) =>
+              declared(reading, expected)),
+            expected
+          )
+        }), timeout)
+
+      it.effect("keeps scripts off in a busy iframe after another iframe of its site is removed", () =>
+        Effect.gen(function*() {
+          if (!(yield* supports("isolatedWorlds"))) {
+            return
+          }
+          if (!(yield* supports("emulation.javaScript.disabled"))) {
+            return
+          }
+          const { crossSite, origin } = yield* site
+          const context = yield* Browser.newContext()
+          yield* context.emulate({ javaScript: "disabled" })
+          const page = yield* context.newPage
+          const child = fixtureUrl(crossSite, "<p>child</p>")
+          yield* page.goto(fixtureUrl(origin, framedAt("first", child) + framedAt("second", child)))
+          assert.isFalse((yield* frameReading(page, "#second")).scripts)
+          // The request signals that the surviving frame is already running the evaluation.
+          const entered = yield* Deferred.make<void>()
+          yield* page.route(`${crossSite}/json*`, () =>
+            Deferred.succeed(entered, undefined).pipe(Effect.andThen(Route.continue)))
+          const busy = yield* page.frame(page.locator("#second")).locator("body").evaluate(() => {
+            void fetch("/json")
+            const end = performance.now() + 1000
+            while (performance.now() < end) {
+              // Keep the renderer's main thread occupied through the other frame's removal.
+            }
+          }).pipe(Effect.forkScoped)
+          yield* Deferred.await(entered).pipe(Effect.timeout("5 seconds"))
+          yield* removeFrame(page, "#first")
+          yield* Fiber.join(busy)
+          yield* settles(
+            Effect.map(frameReading(page, "#second"), (reading) =>
+              reading.scripts),
+            false
+          )
+        }), timeout)
+
+      // The page's site nested in another: the inner frame shares the page's renderer
+      it.effect("keeps emulation in the page after an iframe holding one of its own site is removed", () =>
+        Effect.gen(function*() {
+          if (!(yield* supports("isolatedWorlds"))) {
+            return
+          }
+          const { crossSite, origin } = yield* site
+          const { expected: before, javaScript, settings } = yield* emulationSettings
+          // Without a locale, which the inner frame is refused, ending its setup before the other settings
+          const { locale: _, ...rest } = settings
+          const { locale: __, ...others } = before
+          const context = yield* Browser.newContext()
+          yield* context.emulate({ ...rest, ...(javaScript ? { javaScript: "disabled" as const } : {}) })
+          const page = yield* context.newPage
+          const inner = framedAt("inner", fixtureUrl(origin, "<p>inner</p>"))
+          yield* page.goto(fixtureUrl(origin, framedAt("outer", fixtureUrl(crossSite, inner))))
+          const outer = page.frame(page.locator("#outer"))
+          yield* outer.frame(outer.locator("#inner")).locator("p").pipe(Expect.toHaveText("inner"))
+          const expected = yield* goOffline(context, { ...others, ...(javaScript ? { scripts: false } : {}) })
+          assert.deepStrictEqual(declared(yield* pageReading(page), expected), expected)
+          yield* removeFrame(page, "#outer")
+          yield* settles(
+            Effect.map(pageReading(page), (reading) =>
+              declared(reading, expected)),
+            expected
+          )
+        }), timeout)
+
+      it.effect("keeps the emulated position in the page after a cross-site iframe is removed", () =>
+        Effect.gen(function*() {
+          if (!(yield* supports("isolatedWorlds"))) {
+            return
+          }
+          if (!(yield* supports("emulation.geolocation")) || !(yield* supports("permissions"))) {
+            return
+          }
+          const { crossSite, origin } = yield* site
+          const context = yield* Browser.newContext()
+          yield* context.grant(["geolocation"], { origin })
+          yield* context.emulate({ geolocation: { latitude: 51.5, longitude: -0.1 } })
+          const page = yield* context.newPage
+          yield* page.goto(fixtureUrl(origin, framedAt("only", fixtureUrl(crossSite, "<p>child</p>"))))
+          const position = page.locator("body").evaluate(() =>
+            new Promise<string>((resolve) =>
+              navigator.geolocation.getCurrentPosition(
+                ({ coords }) =>
+                  resolve(`${coords.latitude},${coords.longitude}`),
+                (error) =>
+                  resolve(`error ${error.code}`),
+                { timeout: 3000 }
+              )
+            )
+          )
+          assert.strictEqual(yield* position, "51.5,-0.1")
+          yield* removeFrame(page, "#only")
+          assert.strictEqual(yield* position, "51.5,-0.1")
+        }), timeout)
+
+      it.effect(
+        "gives a second page's iframe of a first's site every setting, and keeps them as the first closes",
+        () =>
+          Effect.gen(function*() {
+            if (!(yield* supports("isolatedWorlds"))) {
+              return
+            }
+            const { crossSite, origin } = yield* site
+            const { expected: before, javaScript, settings } = yield* emulationSettings
+            const context = yield* Browser.newContext()
+            yield* context.emulate({ ...settings, ...(javaScript ? { javaScript: "disabled" as const } : {}) })
+            const all = { ...before, ...(javaScript ? { scripts: false } : {}) }
+            const html = fixtureUrl(origin, framedAt("child", fixtureUrl(crossSite, "<p>child</p>")))
+            const first = yield* context.newPage
+            yield* first.goto(html)
+            assert.deepStrictEqual(declared(yield* frameReading(first, "#child"), all), all)
+            const second = yield* context.newPage
+            yield* second.goto(html)
+            assert.deepStrictEqual(declared(yield* frameReading(second, "#child"), all), all)
+            // What a renderer process holds, which the second page's frame has from the first's
+            const held: Partial<Reading> = {
+              ...(before.offset === undefined ? {} : { offset: before.offset }),
+              ...(before.locale === undefined ? {} : { locale: before.locale })
+            }
+            const expected = yield* goOffline(context, held)
+            assert.deepStrictEqual(declared(yield* frameReading(second, "#child"), expected), expected)
+            yield* first.close()
+            yield* settles(
+              Effect.map(frameReading(second, "#child"), (reading) =>
+                declared(reading, expected)),
+              expected
+            )
+          }),
+        timeout
+      )
+
+      it.effect("keeps the second page's iframe locale and time zone when the first page releases them", () =>
+        Effect.gen(function*() {
+          if (!(yield* supports("isolatedWorlds")) || !(yield* supports("emulation.locale"))) {
+            return
+          }
+          const { crossSite, origin } = yield* site
+          const timezone = yield* supports("emulation.timezone")
+          const settings = { locale: "fr-FR", ...(timezone ? { timezone: "Asia/Tokyo" } : {}) }
+          const expected = { locale: "fr-FR", ...(timezone ? { offset: -540 } : {}) }
+          const context = yield* Browser.newContext()
+          const html = fixtureUrl(origin, framedAt("child", fixtureUrl(crossSite, "<p>child</p>")))
+          const first = yield* context.newPage
+          const second = yield* context.newPage
+          yield* first.goto(html)
+          yield* frameReading(first, "#child")
+          yield* second.goto(html)
+          yield* frameReading(second, "#child")
+          const scope = yield* Effect.scope
+          const read = Effect.map(frameReading(second, "#child"), (reading) =>
+            declared(reading, expected))
+          yield* Effect.scoped(Effect.gen(function*() {
+            yield* first.emulate(settings)
+            yield* second.emulate(settings).pipe(Scope.provide(scope))
+            assert.deepStrictEqual(yield* read, expected)
+          }))
+          yield* settles(read, expected)
+        }), timeout)
+
+      it.effect("keeps a locale and time zone in an iframe that was refused them after it goes to a third site", () =>
+        Effect.gen(function*() {
+          if (!(yield* supports("isolatedWorlds")) || !(yield* supports("emulation.locale"))) {
+            return
+          }
+          const { crossSite, origin } = yield* site
+          const { expected, settings } = yield* emulationSettings
+          const held: Partial<Reading> = {
+            ...(expected.offset === undefined ? {} : { offset: expected.offset }),
+            locale: "fr-FR"
+          }
+          const context = yield* Browser.newContext()
+          yield* context.emulate(settings)
+          const html = fixtureUrl(origin, framedAt("child", fixtureUrl(crossSite, "<p>child</p>")))
+          const first = yield* context.newPage
+          yield* first.goto(html)
+          assert.deepStrictEqual(declared(yield* frameReading(first, "#child"), held), held)
+          const second = yield* context.newPage
+          yield* second.goto(html)
+          // Let the document commit so the frame keeps its session as it moves.
+          assert.deepStrictEqual(declared(yield* frameReading(second, "#child"), held), held)
+          const third = fixtureUrl(crossSite.replace("localhost", "third.localhost"), "<p>third</p>")
+          yield* second.locator("#child").evaluate((element, url) =>
+            element.setAttribute("src", url), third)
+          yield* second.frame(second.locator("#child")).locator("p").pipe(Expect.toHaveText("third"))
+          yield* settles(
+            Effect.map(frameReading(second, "#child"), (reading) =>
+              declared(reading, held)),
+            held
+          )
+        }), timeout)
+
+      it.effect("declares, changes, and releases a locale on a page with two iframes of one site", () =>
+        Effect.gen(function*() {
+          if (!(yield* supports("isolatedWorlds"))) {
+            return
+          }
+          if (!(yield* supports("emulation.locale"))) {
+            return
+          }
+          const { crossSite, origin } = yield* site
+          const context = yield* Browser.newContext()
+          const page = yield* context.newPage
+          const child = fixtureUrl(crossSite, "<p>child</p>")
+          yield* page.goto(fixtureUrl(origin, framedAt("first", child) + framedAt("second", child)))
+          const locales = Effect.all([pageReading(page), frameReading(page, "#first"), frameReading(page, "#second")])
+            .pipe(Effect.map((readings) =>
+              readings.map((reading) =>
+                reading.locale
+              )
+            ))
+          yield* Effect.scoped(Effect.gen(function*() {
+            yield* page.emulate({ locale: "fr-FR" })
+            assert.deepStrictEqual(yield* locales, ["fr-FR", "fr-FR", "fr-FR"])
+            yield* Effect.scoped(Effect.gen(function*() {
+              yield* page.emulate({ locale: "de-DE" })
+              assert.deepStrictEqual(yield* locales, ["de-DE", "de-DE", "de-DE"])
+            }))
+            assert.deepStrictEqual(yield* locales, ["fr-FR", "fr-FR", "fr-FR"])
+          }))
+          // Only that neither declared locale is left: Firefox reports another than before the first until a new load
+          for (const left of yield* locales) {
+            assert.notInclude(["fr-FR", "de-DE"], left)
+          }
+        }), timeout)
+
+      it.effect("keeps media and offline emulation after a subscription that read response bodies ends", () =>
+        Effect.gen(function*() {
+          if (!(yield* supports("isolatedWorlds"))) {
+            return
+          }
+          const type = yield* supports("emulation.media.type")
+          const offline = yield* supports("emulation.network.offline")
+          if (!type && !offline) {
+            return
+          }
+          const { origin } = yield* site
+          const context = yield* Browser.newContext()
+          const page = yield* context.newPage
+          yield* page.goto(fixtureUrl(origin, "<p>page</p>"), { waitUntil: "load" })
+          // Chromium reads a context's bodies on a second session once a service worker is in it
+          yield* page.evaluateInMainWorld(async () => {
+            await navigator.serviceWorker.register("/sw.js")
+            await navigator.serviceWorker.ready
+          })
+          yield* page.emulate({
+            ...(type ? { media: { type: "print" as const } } : {}),
+            ...(offline ? { network: "offline" as const } : {})
+          })
+          const expected = { ...(type ? { print: true } : {}), ...(offline ? { online: false } : {}) }
+          assert.deepStrictEqual(declared(yield* pageReading(page), expected), expected)
+          yield* Effect.scoped(Effect.asVoid(
+            NetworkResponse.next(page, {
+              url: `${origin}/never`,
+              body: (message) =>
+                message.text
+            })
+          ))
+          yield* settles(
+            Effect.map(pageReading(page), (reading) =>
+              declared(reading, expected)),
+            expected
+          )
+        }), timeout)
+
+      for (const leaves of ["closes", "goes to another site"] as const) {
+        it.effect(`keeps a popup's locale and time zone after its opener ${leaves}`, () =>
+          Effect.gen(function*() {
+            if (!(yield* supports("isolatedWorlds")) || !(yield* supports("popups.opener"))) {
+              return
+            }
+            const { crossSite, origin } = yield* site
+            const { expected, settings } = yield* emulationSettings
+            const context = yield* Browser.newContext()
+            yield* context.emulate(settings)
+            const opener = yield* context.newPage
+            const target = fixtureUrl(origin, "<h1>Popup</h1>")
+            yield* opener.goto(
+              fixtureUrl(origin, `<button onclick="window.open('${target}')">Open popup</button>`)
+            )
+            const opened = yield* Popup.next(opener)
+            yield* opener.getByRole("button", { name: "Open popup" }).click()
+            const popup = yield* opened
+            yield* popup.getByRole("heading").pipe(Expect.toHaveText("Popup"))
+            assert.deepStrictEqual(declared(yield* pageReading(popup), expected), expected)
+            // What a renderer process holds, which the popup has from its opener's session
+            const held: Partial<Reading> = {
+              ...(expected.offset === undefined ? {} : { offset: expected.offset }),
+              ...(expected.locale === undefined ? {} : { locale: expected.locale })
+            }
+            yield* leaves === "closes" ? opener.close() : opener.goto(fixtureUrl(crossSite, "<p>away</p>"))
+            yield* settles(
+              Effect.map(pageReading(popup), (reading) =>
+                declared(reading, held)),
+              held
+            )
+          }), timeout)
+      }
 
       // ── Declarations on a page with a cross-site iframe ──
 

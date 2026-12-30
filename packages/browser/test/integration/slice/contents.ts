@@ -12,6 +12,7 @@ import {
   CookieJar,
   Deadline,
   Diagnostics,
+  Dialog,
   Expect,
   FileInput,
   JSHandle,
@@ -7831,7 +7832,7 @@ document.getElementById("form").addEventListener("submit", (event) => {
         }), timeout)
 
       // Stock WebKit refuses history traversal
-      if (name === "Chromium") {
+      if (name !== "WebKit") {
         it.effect("lists a restored page's frames, nested ones too, as back() and forward() return", () =>
           Effect.gen(function*() {
             const { crossSite, origin } = yield* site
@@ -7847,8 +7848,11 @@ document.getElementById("form").addEventListener("submit", (event) => {
                 `addEventListener("pageshow", (event) => {` +
                 `if (!event.persisted) return;` +
                 `history.replaceState(null, "", url + "&shown=" + ++shown);` +
+                // The second restore raises an alert from a frame it has only just appended
+                `if (shown === 2) { const alerting = document.createElement("iframe");` +
+                `document.body.append(alerting); alerting.contentWindow.alert("restored"); alerting.remove() }` +
                 `if (document.getElementById("late")) return;` +
-                // An iframe with no src has its document at once, and Chromium announces its realm only now
+                // An iframe with no src has its document at once, and its realm is announced only now
                 `const blank = document.createElement("iframe"); blank.id = "blank"; document.body.append(blank);` +
                 `blank.contentDocument.body.innerHTML = "<p>written</p>";` +
                 `const frame = document.createElement("iframe"); frame.id = "late";` +
@@ -7857,8 +7861,15 @@ document.getElementById("form").addEventListener("submit", (event) => {
             )
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* SharedContext.newPage
+              const alerts: Array<string> = []
+              yield* Dialog.handle(page, (dialog) =>
+                Effect.suspend(() => {
+                  alerts.push(dialog.message)
+                  return Dialog.acceptAll(dialog)
+                }))
               const readsInner = Effect.gen(function*() {
                 const tree = yield* page.frames
+                // A frame the restored page creates is known before the kept ones are listed, so they are found by URL
                 const same = tree.children.find((child) =>
                   child.url === sameSite
                 )
@@ -7916,6 +7927,7 @@ document.getElementById("form").addEventListener("submit", (event) => {
               yield* page.goto(fixtureUrl(origin, "last"), { waitUntil: "load" })
               yield* restores(page.back())
               assert.strictEqual(yield* page.url, `${framed}&shown=2`)
+              assert.deepStrictEqual(alerts, ["restored"])
               assert.strictEqual((yield* page.frames).children.length, 4)
               yield* readsInner
               yield* readsLate
@@ -8364,5 +8376,23 @@ document.getElementById("form").addEventListener("submit", (event) => {
             })
           }
         }), timeout)
+
+      // Firefox announces the original URL on a restore, before redirects and the page's own history updates.
+      if (name === "Firefox") {
+        it.effect("recognizes a restore after a redirect when pageshow replaces the URL", () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { origin } = yield* site
+            const page = yield* SharedContext.newPage
+            const first = fixtureUrl(
+              origin,
+              "<script>addEventListener(\"pageshow\", e => { if (e.persisted) history.replaceState(null, \"\", \"/after\") })</script>"
+            )
+            yield* page.goto(`${origin}/redirect-to?to=${encodeURIComponent(first)}`, { waitUntil: "load" })
+            yield* page.goto(fixtureUrl(origin, "second"), { waitUntil: "load" })
+            const navigation = Option.getOrThrow(yield* page.back())
+            assert.strictEqual(yield* page.url, `${origin}/after`)
+            assert.strictEqual(navigation._tag, "Restored")
+          })), timeout)
+      }
     })
   })
