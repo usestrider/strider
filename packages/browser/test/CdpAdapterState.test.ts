@@ -23295,6 +23295,38 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       ))
   }
 
+  for (const end of ["closes", "crashes"] as const) {
+    it.live(`reports a committed restore before the page ${end} during the frame read`, () =>
+      run((h) =>
+        Effect.gen(function*() {
+          h.trees.held = true
+          yield* h.leaveAndReturn
+          yield* h.restore
+          yield* h.pendingRead
+          if (end === "closes") {
+            yield* h.browser.receive({
+              method: "Target.detachedFromTarget",
+              params: { sessionId: "P", targetId: "T1" }
+            })
+          } else {
+            yield* h.emit("Inspector.targetCrashed", {})
+          }
+          yield* h.settle
+          // Once the page has gone, the navigation can no longer reach PageNavigation.next or history.
+          assert.deepStrictEqual(
+            h.facts.flatMap((fact) =>
+              fact._tag === "NavigationEnded"
+                ? [fact.outcome._tag]
+                : fact._tag === "NavigableRemoved"
+                ? ["removed"]
+                : []
+            ),
+            ["Restored", "removed"]
+          )
+        })
+      ))
+  }
+
   it.live("reports the restore with no frames when the tree can't be read", () =>
     run((h) =>
       Effect.gen(function*() {
