@@ -1869,6 +1869,47 @@ describe("CDP input into an iframe that goes away", () => {
       assert.isFalse(state.drags.has(page.id))
     }).pipe(Effect.scoped))
 
+  it.effect("sends a plain move after the source iframe goes during an interrupted release's dragEnter", () =>
+    Effect.gen(function*() {
+      const { child, frame, page, sent, state, waiting } = yield* setup(
+        "never",
+        "stays",
+        true,
+        undefined,
+        "page dragEnter"
+      )
+      const input = Input.make()
+      const send = (events: ReadonlyArray<Adapter.InputEvent>) => CdpInput.dispatchInput(state, page.id, events)
+      const handlers = CdpInput.register(Kit.handlers<State.Event>())
+      const original = child.session.send
+      // A capture listener stopped dragstart before the watcher saw it. Chromium announces the drag on the page
+      // during the only held move, so it is the release that sends dragEnter.
+      Object.assign(child.session, {
+        send: (command: Protocol.Command<string, unknown, unknown>) =>
+          original(command).pipe(Effect.tap(() =>
+            Effect.sync(() => {
+              const params = command.params as { readonly type?: string; readonly buttons?: number }
+              if (params.type !== "mouseMoved" || params.buttons !== 1) return
+              handlers.apply("Input.dragIntercepted", { data: { items: [], dragOperationsMask: 1 } }, {
+                state,
+                target: page.target,
+                received: 1
+              })
+            })
+          ))
+      })
+      const drag = Input.drag(input, { x: 150, y: 10 }, { x: 50, y: 10 }, 1)
+      const running = yield* Effect.forkChild(send(drag))
+      yield* Deferred.await(waiting)
+      Tree.removeFrame(state, frame, new Target.FrameDetached({}), "test")
+      yield* state.buffer.flush
+      yield* Fiber.interrupt(running)
+      Input.uncertain(input, "release interrupted", drag)
+      yield* Input.recover(input, send)
+      yield* send([mouse("move", 0)])
+      assert.strictEqual(sent.at(-1), "page mouseMoved")
+    }).pipe(Effect.scoped))
+
   it.effect("drops with the owed release of a drag cut short while entering its target", () =>
     Effect.gen(function*() {
       const { page, sent, state, waiting } = yield* setup("never", "stays", true, undefined, "page dragEnter")
