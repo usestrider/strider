@@ -9579,6 +9579,14 @@ const sent = (
   })
 })
 
+/** Flushes what was folded, and lets a restore's report, which waits for the restored frames, be emitted. */
+const flushRestore = Effect.fnUntraced(function*(state: State.State) {
+  for (let turn = 0; turn < 20; turn++) {
+    yield* state.buffer.flush
+    yield* Effect.yieldNow
+  }
+})
+
 describe("CDP history traversal correlation", () => {
   for (
     const terminal of [
@@ -9621,7 +9629,7 @@ describe("CDP history traversal correlation", () => {
         const replacement = frame.navigations.get("replacement")!
         const outcomes = () =>
           facts.flatMap((fact) => fact._tag === "NavigationEnded" && fact.navigation === expected ? [fact.outcome] : [])
-        yield* state.buffer.flush
+        yield* flushRestore(state)
         assert.deepStrictEqual(outcomes(), [])
         assert.strictEqual(state.navigations.get("traversal")?.id, expected)
         const abort = () =>
@@ -9633,13 +9641,13 @@ describe("CDP history traversal correlation", () => {
           })
         if (terminal === "restore") {
           commit("cached", historyUrl, "BackForwardCacheRestore")
-          yield* state.buffer.flush
+          yield* flushRestore(state)
           assert.deepStrictEqual(outcomes().map((outcome) => outcome._tag), ["Restored"])
           assert.strictEqual(state.navigations.get("replacement"), replacement)
         }
         if (terminal === "traversal abort") {
           abort()
-          yield* state.buffer.flush
+          yield* flushRestore(state)
           assert.deepStrictEqual(outcomes(), [{ _tag: "Superseded", by: replacement.id }])
         }
         if (terminal === "frame detach") {
@@ -9659,14 +9667,14 @@ describe("CDP history traversal correlation", () => {
             url,
             navigationType: "differentDocument"
           })
-          yield* state.buffer.flush
+          yield* flushRestore(state)
           assert.deepStrictEqual(outcomes(), [])
           commit("final", url)
         } else {
           commit("replacement", replacementUrl)
         }
         abort()
-        yield* state.buffer.flush
+        yield* flushRestore(state)
         assert.deepStrictEqual(
           outcomes().map((outcome) => outcome._tag),
           terminal === "restore"
@@ -10206,7 +10214,7 @@ describe("CDP history traversals to one URL", () => {
       assert.deepStrictEqual(sentEntries, [13, 17])
       context("second-realm", 4)
       commit("second", url, "BackForwardCacheRestore")
-      yield* state.buffer.flush
+      yield* flushRestore(state)
       assert.deepStrictEqual(outcomes(back), [{ _tag: "Superseded", by: forward }])
       assert.deepStrictEqual(outcomes(forward), [{ _tag: "Restored", document: frame.document!.id }])
       assert.isEmpty(frame.navigations)
@@ -10220,12 +10228,12 @@ describe("CDP history traversals to one URL", () => {
       assert.deepStrictEqual(sentEntries, [13])
       commit("first", url, "BackForwardCacheRestore")
       const first = frame.document!.id
-      yield* state.buffer.flush
+      yield* flushRestore(state)
       assert.deepStrictEqual(outcomes(back), [{ _tag: "Restored", document: first }])
       assert.deepStrictEqual(outcomes(forward), [])
       context("second-realm", 4)
       commit("second", url, "BackForwardCacheRestore")
-      yield* state.buffer.flush
+      yield* flushRestore(state)
       assert.deepStrictEqual(outcomes(back), [{ _tag: "Restored", document: first }])
       assert.deepStrictEqual(outcomes(forward), [{ _tag: "Restored", document: frame.document!.id }])
       assert.isEmpty(frame.navigations)
@@ -10278,12 +10286,12 @@ describe("CDP history restores whose context names another traversal", () => {
       context("one-realm", 2)
       commit("one", one, "BackForwardCacheRestore")
       const restoredOne = frame.document!.id
-      yield* state.buffer.flush
+      yield* flushRestore(state)
       assert.deepStrictEqual(outcomes(back), [{ _tag: "Restored", document: restoredOne }])
       assert.deepStrictEqual(outcomes(forward), [])
       context("two-realm", 4)
       commit("two", two, "BackForwardCacheRestore")
-      yield* state.buffer.flush
+      yield* flushRestore(state)
       assert.deepStrictEqual(outcomes(forward), [{ _tag: "Restored", document: frame.document!.id }])
       const realmDocuments = facts.flatMap((fact) =>
         fact._tag === "RealmAdded" && fact.kind._tag === "Window" ? [fact.kind.document] : []
@@ -22952,6 +22960,7 @@ describe("CDP frames of a page the back/forward cache restores", () => {
     const reads = yield* Queue.unbounded<number>()
     const trees: { current: Tree; held: boolean } = { current: tree(), held: false }
     const emit = (method: string, params: object, sessionId = "P") => browser.receive({ method, params, sessionId })
+    let restored = false
     yield* Effect.gen(function*() {
       while (true) {
         const command = yield* browser.next
@@ -22964,6 +22973,20 @@ describe("CDP frames of a page the back/forward cache restores", () => {
             yield* reply({ frameTree: node(command.sessionId!, `https://${command.sessionId}.test/`) })
           }
           continue
+        }
+        // Asked again after a restore, Chromium repeats the load of every document
+        if (command.method === "Page.setLifecycleEventsEnabled" && command.sessionId === "P" && restored) {
+          for (const node of trees.current.childFrames ?? []) {
+            const { id, loaderId } = node.frame as { readonly id: string; readonly loaderId: string }
+            for (const frameId of [id, "T1"]) {
+              yield* emit("Page.lifecycleEvent", {
+                frameId,
+                loaderId: frameId === "T1" ? "L1" : loaderId,
+                name: "load",
+                timestamp: 0
+              })
+            }
+          }
         }
         yield* reply(
           command.method === "Browser.getVersion"
@@ -23014,9 +23037,9 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       })
       yield* emit("Runtime.executionContextsCleared", {})
     })
-    const restore = emit("Page.frameNavigated", {
-      frame: frameInfo("T1", "L1", url),
-      type: "BackForwardCacheRestore"
+    const restore = Effect.suspend(() => {
+      restored = true
+      return emit("Page.frameNavigated", { frame: frameInfo("T1", "L1", url), type: "BackForwardCacheRestore" })
     })
     const attachIframe = (frameId: string, parentFrameId: string) =>
       emit("Target.attachedToTarget", {
@@ -23067,10 +23090,12 @@ describe("CDP frames of a page the back/forward cache restores", () => {
     }
   })
 
-  const run = <A, E>(test: (h: Effect.Success<ReturnType<typeof harness>>) => Effect.Effect<A, E>) =>
-    Effect.gen(function*() {
+  const run = Effect.fnUntraced(
+    function*<A, E>(test: (h: Effect.Success<ReturnType<typeof harness>>) => Effect.Effect<A, E>) {
       yield* test(yield* harness())
-    }).pipe(Effect.scoped)
+    },
+    Effect.scoped
+  )
 
   it.live("lists a same-site frame, with its realm, as the restore is reported", () =>
     run((h) =>
@@ -23084,6 +23109,8 @@ describe("CDP frames of a page the back/forward cache restores", () => {
         assert.deepStrictEqual(h.ended(), ["Restored"])
         assert.deepStrictEqual(h.frames(), [`${url}same`])
         assert.strictEqual(h.realms(), 2)
+        // The frame is loaded again, and the page's own load isn't reported anew
+        assert.strictEqual(h.facts.filter((fact) => fact._tag === "DocumentReadiness").length, 1)
       })
     ))
 
@@ -23144,7 +23171,8 @@ describe("CDP frames of a page the back/forward cache restores", () => {
         yield* h.emit("Page.frameAttached", { frameId: "last", parentFrameId: "T1" })
         yield* h.emit("Page.frameNavigated", { frame: { ...frameInfo("early", "L3", `${url}again`), parentId: "T1" } })
         yield* h.settle
-        assert.deepStrictEqual(h.ended(), ["Restored"])
+        // The frame navigated after the reply reports its own commit
+        assert.deepStrictEqual(h.ended(), ["Restored", "Committed"])
         assert.deepStrictEqual(h.frames(), ["about:blank", `${url}added`, `${url}again`, `${url}moved`])
       })
     ))

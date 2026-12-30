@@ -26,7 +26,6 @@ import * as ProtocolClient from "../protocolClient.ts"
 import * as Proxy from "../proxy.ts"
 import * as Urls from "../urls.ts"
 import { applyDownloads, restoreContext } from "./declare.ts"
-import { whileSwapping } from "./navigation.ts"
 import * as Responses from "./responses.ts"
 import {
   addCloseRequest,
@@ -52,6 +51,7 @@ import {
   type State,
   type TargetEntry
 } from "./state.ts"
+import { whileSwapping } from "./swapping.ts"
 import { endNavigation } from "./tree.ts"
 
 // ── Events ────────────────────────────────────────────────────────────────────────────────────────────────

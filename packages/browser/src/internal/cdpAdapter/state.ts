@@ -101,6 +101,11 @@ export const contextLock = (context: ContextEntry) => context.lifecycleLock ??= 
 export type TargetKind = "page" | "iframe" | "worker" | "service_worker" | "shared_worker" | "other"
 
 export interface TargetEntry {
+  /**
+   * While a restore may be under way, what arrived for contexts of frames the model doesn't have, in order: Chromium
+   * announces a restored frame only by its contexts, before the restore commits.
+   */
+  orphans?: Array<Orphan> | undefined
   event: DispatchContext
   /** An out-of-process iframe's, once a button event has gone to it: what {@link loseButton} marks gone. */
   holder?: Gestures.Holder | undefined
@@ -320,6 +325,10 @@ export interface PressedAt {
 }
 
 export interface PageEntry {
+  /** Set while a restored document's frames are being read from the browser. */
+  restoring?: Deferred.Deferred<void> | undefined
+  /** Out-of-process frames attached while a restore may be under way, each to be attached once it is over. */
+  heldAttaches?: Array<() => void> | undefined
   readonly id: L1Target.NavigableId
   readonly targetId: string
   readonly context: ContextEntry
@@ -622,6 +631,24 @@ export interface NavigationEntry extends Kit.NavigationNode {
 
 export const canRestore = (navigation: NavigationEntry): boolean =>
   navigation.traversal && !navigation.sameDocument && !navigation.announced && navigation.failed === undefined
+
+/**
+ * Whether the page may be restoring a document from the back/forward cache: a traversal to another document is in
+ * flight, or one committed as a restore and the restored frames aren't read yet.
+ */
+export const restorePending = (state: State, page: PageEntry): boolean =>
+  page.restoring !== undefined ||
+  Array.from(state.navigables.get(page.id)?.navigations.values() ?? []).some((navigation) =>
+    navigation.traversal && !navigation.sameDocument && !navigation.ended
+  )
+
+/** An event of an execution context whose frame the model doesn't have yet. */
+export interface Orphan {
+  readonly contextId: number
+  readonly uniqueId: string | undefined
+  /** Folds the event again. */
+  readonly fold: () => void
+}
 
 export interface BeforeUnloadAttempt {
   readonly initiator: FrameEntry | undefined

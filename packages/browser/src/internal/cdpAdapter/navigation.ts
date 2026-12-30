@@ -24,6 +24,7 @@ import { emptyErrorStatus, endLeftDocument } from "./network.ts"
 import { reportReadiness } from "./responses.ts"
 import {
   canRestore,
+  type DocumentEntry,
   type Event,
   frameById,
   type FrameEntry,
@@ -31,9 +32,11 @@ import {
   type NavigationEntry,
   pageOf,
   placement,
-  type State
+  type State,
+  type TargetEntry
 } from "./state.ts"
-import { restoreWorkers } from "./targets.ts"
+import { whileSwapping } from "./swapping.ts"
+import { restoreFrames, restoreWorkers } from "./targets.ts"
 import {
   addFrame,
   commit,
@@ -64,6 +67,12 @@ const restoredTraversal = (frame: FrameEntry, url: string, mainContextUniqueId: 
   return candidates.length === 1 && (mainContextUniqueId === undefined || fallback?.incomingMainContext === undefined)
     ? fallback
     : undefined
+}
+
+/** What the end of a restore waits for: the restored document's frames, then its workers. */
+const afterRestore = (state: State, target: TargetEntry, document: DocumentEntry): Effect.Effect<void> | undefined => {
+  const workers = Effect.suspend(() => restoreWorkers(state, target, document) ?? Effect.void)
+  return document.frame.parent === undefined ? restoreFrames(state, target, document, workers) : workers
 }
 
 export const register = (handlers: Kit.Handlers<Event>) =>
@@ -206,7 +215,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           : { _tag: "Committed", document: document.id, response: Option.fromUndefinedOr(navigation.documentHop) },
         "cdp:Page.frameNavigated",
         received,
-        restored ? restoreWorkers(state, target, document) : undefined
+        restored ? afterRestore(state, target, document) : undefined
       )
     })
     .on(Page.navigatedWithinDocument, (params, { state, received }) => {
@@ -276,18 +285,6 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     })
 
 // ── Operations ────────────────────────────────────────────────────────────────────────────────────────────
-
-// Chromium says a page isn't attached for a moment while it swaps documents, as just after a navigation commits
-// (recorded 2026-10-20); a command refused for that never ran, so it is sent again as the refusal comes back, with
-// no delay of ours: the browser's answers pace it. After a commit the moment is a fraction of a millisecond; a
-// back/forward-cache restore's is longer (QUIRKS.md, Q6)
-export const whileSwapping = <A>(effect: Effect.Effect<A, Protocol.ProtocolError>) =>
-  effect.pipe(Effect.retry({
-    while: (error) =>
-      error.reason._tag === "Rejected" && error.reason.reason === "Unrecognized" &&
-      error.reason.description === "Not attached to an active page",
-    times: 10_000
-  }))
 
 /** CDP's names for the `Referrer-Policy` header's policies. */
 const referrerPolicies: Record<L2Page.ReferrerPolicy, Page.ReferrerPolicy> = {

@@ -21,6 +21,7 @@
 import * as Cause from "effect/Cause"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
+import * as Fiber from "effect/Fiber"
 import * as Option from "effect/Option"
 import * as Scope from "effect/Scope"
 import * as Debugger from "../../cdp/Debugger.ts"
@@ -77,6 +78,7 @@ import {
   placement,
   rendererGone,
   requestScope,
+  restorePending,
   settlePendingLoss,
   settleWithoutWorkers,
   sizesOf,
@@ -85,6 +87,7 @@ import {
   type WindowSize,
   type WorkerGate
 } from "./state.ts"
+import { whileSwapping } from "./swapping.ts"
 import {
   addFrame,
   beforeUnloadRendererEnding,
@@ -93,6 +96,7 @@ import {
   endNavigation,
   endPage,
   newFrame,
+  releaseAfterTraversal,
   removeRealm
 } from "./tree.ts"
 
@@ -162,10 +166,11 @@ const attached = (
   state: State,
   parent: TargetEntry | undefined,
   params: Target.AttachedToTargetParams,
-  received: number
+  received: number,
+  held?: ProtocolClient.Session
 ) => {
   const key = params.sessionId as string as Protocol.SessionKey
-  const session = state.control.session(key)
+  const session = held ?? state.control.session(key)
   if (session === undefined) return
   const info = params.targetInfo
   const kind = targetKind(info.type)
@@ -241,6 +246,17 @@ const attached = (
       return
     }
     case "iframe": {
+      // A restore brings out-of-process frames back before it commits, under a page whose document is about to be
+      // replaced and frames the model doesn't have yet. The session stays held until the restore is over
+      const restoring = parent?.page
+      if (held === undefined && restoring !== undefined && !params.waitingForDebugger) {
+        if (restorePending(state, restoring)) {
+          ;(restoring.heldAttaches ??= []).push(() => {
+            if (state.control.received(key) === session) attached(state, parent, params, received, session)
+          })
+          return
+        }
+      }
       const known = state.frames.get(info.targetId)
       // Chromium leaves an out-of-process frame out of its parent's frame tree, so a client that attached after
       // the frame was added has seen no event for it: the frame is added under the parent its target names
@@ -891,6 +907,96 @@ export const restoreWorkers = (
     })
   return Effect.raceFirst(visit(target), state.buffer.waitFor(() => left() ? true : undefined)).pipe(Effect.asVoid)
 }
+
+/**
+ * Reads a restored document's frames. Chromium announces only the page's own commit: a same-site frame comes back
+ * with its execution contexts alone, and the frame tree, which leaves out out-of-process frames, is what names it.
+ * Those attach before the commit, and are attached once the tree's frames are in. The effect returned ends once the
+ * frames are listed and `then` has run, or without waiting for either once a dialog opens, which holds the tree's reply
+ * back, or the document is left.
+ */
+export const restoreFrames = (
+  state: State,
+  target: TargetEntry,
+  document: DocumentEntry,
+  then: Effect.Effect<void>
+): Effect.Effect<void> => {
+  const frame = document.frame
+  const page = frame.page
+  const read = Deferred.makeUnsafe<void>()
+  page.restoring = read
+  const left = () => frame.removed || frame.document !== document
+  const over = () => {
+    if (page.restoring === read) {
+      page.restoring = undefined
+      releaseAfterTraversal(state, page)
+    }
+  }
+  const unread: ProtocolClient.Synced = { through: 0, apply: Effect.void }
+  state.control.sync(
+    target.session,
+    Effect.gen(function*() {
+      const on = target.session
+      const { received, result } = yield* whileSwapping(on.sendSequenced(Page.getFrameTree()))
+      const tree = result.frameTree
+      // A page that has loaded another document since folds what it held, that commit among it
+      if (tree.frame.loaderId !== document.loaderId) return unread
+      // Chromium doesn't repeat a restored frame's lifecycle events unless asked
+      if (tree.childFrames !== undefined && tree.childFrames.length > 0) {
+        yield* whileSwapping(
+          Page.setLifecycleEventsEnabled({ enabled: true }).pipe(Protocol.on(on))
+        )
+      }
+      return {
+        through: received,
+        apply: Effect.suspend(() => {
+          if (left() || target.ended) return Effect.void
+          // The page's own load isn't a new one, so the replay of its events reports nothing
+          document.readiness = "complete"
+          installTree(state, target, tree, true, received)
+          for (const orphan of target.orphans?.splice(0) ?? []) orphan.fold()
+          over()
+          return state.buffer.flush
+        })
+      } satisfies ProtocolClient.Synced
+    }).pipe(
+      // A read that fails leaves the restore with no same-site frames; it doesn't end the page's session
+      Effect.catchCause((cause) => Cause.hasInterruptsOnly(cause) ? Effect.failCause(cause) : Effect.succeed(unread))
+    ),
+    (method) => !frameStructure.has(method)
+  )
+  // Runs once the snapshot is applied, or the sync is over without one
+  const listed = state.control.settled(target.session).pipe(
+    Effect.andThen(state.buffer.run(over)),
+    Effect.andThen(Effect.suspend(() =>
+      Effect.forEach(
+        Array.from(state.targets.values()).filter((child) => child.kind === "iframe" && child.page === page),
+        (child) => state.control.settled(child.session),
+        { concurrency: "unbounded", discard: true }
+      )
+    )),
+    Effect.andThen(then)
+  )
+  const stopped = () =>
+    left() || Array.from(state.obligations.values()).some((each) => each._tag === "Prompt" && each.target.page === page)
+      ? true
+      : undefined
+  // Stopping the wait leaves the work running, so the frames are still listed once the tree comes
+  return Effect.forkIn(listed, state.cleanupScope).pipe(
+    Effect.flatMap((fiber) => Effect.raceFirst(Fiber.await(fiber), state.buffer.waitFor(stopped))),
+    Effect.asVoid
+  )
+}
+
+/** The events a frame tree accounts for. */
+const frameStructure: ReadonlySet<string> = new Set([
+  Page.frameAttached.method,
+  Page.frameDetached.method,
+  Page.frameNavigated.method,
+  Page.navigatedWithinDocument.method,
+  Page.documentOpened.method,
+  Page.lifecycleEvent.method
+])
 
 const snapshot = Effect.fnUntraced(function*(
   state: State,

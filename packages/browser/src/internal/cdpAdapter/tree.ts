@@ -33,6 +33,7 @@ import {
   type PageEntry,
   type RealmEntry,
   removeCloseRequest,
+  restorePending,
   retireFrame,
   settlePendingLoss,
   type State,
@@ -67,6 +68,13 @@ const forgetNavigation = (state: State, navigation: NavigationEntry) => {
   const { frame, loaderId } = navigation
   if (frame.navigations.get(loaderId) === navigation) frame.navigations.delete(loaderId)
   if (state.navigations.get(loaderId) === navigation) state.navigations.delete(loaderId)
+}
+
+/** Once no restore may be under way, attaches the frames held for one and drops what waited for restored frames. */
+export const releaseAfterTraversal = (state: State, page: PageEntry): void => {
+  if (restorePending(state, page)) return
+  page.target.orphans = undefined
+  for (const attach of page.heldAttaches?.splice(0) ?? []) attach()
 }
 
 export const endNavigation = (
@@ -104,6 +112,7 @@ export const endNavigation = (
       ? undefined
       : (fact) => state.buffer.later(beforeReport.pipe(Effect.andThen(state.buffer.run(() => state.buffer.emit(fact)))))
   )
+  releaseAfterTraversal(state, frame.page)
   // Realms held for a document the traversal didn't produce belong to the one that stayed
   if (frame.document !== undefined && !Array.from(frame.navigations.values()).some((pending) => pending.traversal)) {
     adoptPending(state, frame, frame.document)

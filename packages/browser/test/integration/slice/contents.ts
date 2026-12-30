@@ -7830,6 +7830,83 @@ document.getElementById("form").addEventListener("submit", (event) => {
           }))
         }), timeout)
 
+      // Stock WebKit refuses history traversal
+      if (name === "Chromium") {
+        it.effect("lists a restored page's frames, nested ones too, as back() and forward() return", () =>
+          Effect.gen(function*() {
+            const { crossSite, origin } = yield* site
+            const inner = fixtureUrl(crossSite, "<p>inner</p>")
+            const sameSite = fixtureUrl(origin, `<iframe id="inner" src="${inner}"></iframe>`)
+            const direct = fixtureUrl(crossSite, "<p>direct</p>")
+            // A restore changes its history entry, counting the restores, and adds a frame of its own, once
+            const late = fixtureUrl(origin, "<p>late</p>")
+            const framed = fixtureUrl(
+              origin,
+              `<iframe id="outer" src="${sameSite}"></iframe><iframe id="direct" src="${direct}"></iframe><script>let shown = 0; const url = location.href;` +
+                `addEventListener("pageshow", (event) => {` +
+                `if (!event.persisted) return;` +
+                `history.replaceState(null, "", url + "&shown=" + ++shown);` +
+                `if (document.getElementById("late")) return;` +
+                `const frame = document.createElement("iframe"); frame.id = "late";` +
+                `frame.src = ${JSON.stringify(late)}; frame.onload = () => { frame.dataset.loaded = "" };` +
+                `document.body.append(frame) })</script>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              const readsInner = Effect.gen(function*() {
+                const tree = yield* page.frames
+                const same = tree.children.find((child) =>
+                  child.url === sameSite
+                )
+                assert.isDefined(tree.children.find((child) =>
+                  child.url === direct
+                ))
+                const nested = same?.children[0]
+                assert.strictEqual(nested?.url, inner)
+                const frame = yield* page.frameById(nested!.id)
+                yield* page.frame(page.locator("#direct")).locator("p").pipe(Expect.toHaveText("direct"))
+                const outer = page.frame(page.locator("#outer"))
+                yield* outer.frame(outer.locator("#inner")).locator("p").pipe(Expect.toHaveText("inner"))
+                assert.strictEqual(
+                  yield* frame.evaluate(() => document.querySelector("p")!.textContent),
+                  "inner"
+                )
+              })
+              const readsLate = Effect.gen(function*() {
+                yield* page.frames.waitFor((tree) =>
+                  tree.children.length === 3 && tree.children.some((child) => child.url === late)
+                )
+                yield* page.frame(page.locator("#late")).locator("p").pipe(Expect.toHaveText("late"))
+                // The page is kept when left only once this frame has loaded too
+                yield* page.locator("#late[data-loaded]").pipe(Expect.toHaveCount(1))
+              })
+              const restores = Effect.fnUntraced(
+                function*(traversal: ReturnType<typeof page.back>) {
+                  assert.strictEqual(Option.getOrThrow(yield* traversal)._tag, "Restored")
+                }
+              )
+              // A page must have loaded before it's left, or the browser doesn't keep it to restore
+              yield* page.goto(fixtureUrl(origin, "first"), { waitUntil: "load" })
+              yield* page.goto(framed, { waitUntil: "load" })
+              yield* page.frames.waitFor((tree) =>
+                tree.children.length === 2 && tree.children.some((child) => child.children[0]?.url === inner)
+              )
+              yield* readsInner
+              yield* restores(page.back())
+              yield* restores(page.forward())
+              assert.strictEqual(yield* page.url, `${framed}&shown=1`)
+              yield* readsInner
+              yield* readsLate
+              yield* page.goto(fixtureUrl(origin, "last"), { waitUntil: "load" })
+              yield* restores(page.back())
+              assert.strictEqual(yield* page.url, `${framed}&shown=2`)
+              assert.strictEqual((yield* page.frames).children.length, 3)
+              yield* readsInner
+              yield* readsLate
+            }))
+          }), timeout)
+      }
+
       it.effect("shows the frame tree", () =>
         Effect.gen(function*() {
           const { crossSite, origin } = yield* site
