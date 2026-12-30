@@ -809,9 +809,15 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
                 const page = yield* SharedContext.newPage
                 // With a route, the page has something to keep for its cached iframe
                 if (routed) yield* page.route("**/unused", () => Route.continue)
+                const noImages = `<meta http-equiv="Content-Security-Policy" content="img-src 'none'">`
+                const texts = ConsoleMessage.history(page).pipe(
+                  Effect.map((history) =>
+                    history.entries.map((each) => /blocked-\w+/.exec(each.text)?.[0] ?? each.text)
+                  )
+                )
                 const frame = fixtureUrl(
                   crossSite,
-                  `<script>console.log("early"); let round = 0
+                  `${noImages}<body><script>console.log("early"); new Image().src = "/blocked-first"; let round = 0
                   onpagehide = () => console.log("hidden" + ++round)
                   onpageshow = (event) => {
                     if (!event.persisted) return
@@ -826,7 +832,7 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
                   ),
                   { waitUntil: "load" }
                 )
-                const expected = ["early"]
+                const expected = ["early", "blocked-first"]
                 for (const round of [1, 2]) {
                   yield* page.goto(`${origin}/empty.html`)
                   assert.strictEqual(Option.getOrThrow(yield* page.back())._tag, "Restored")
@@ -836,9 +842,15 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
                     "shown".repeat(round)
                   )
                   expected.push(`hidden${round}`, `shown${round}`)
-                  const history = yield* ConsoleMessage.history(page)
-                  assert.deepStrictEqual(history.entries.map((each) => each.text), expected)
+                  assert.deepStrictEqual(yield* texts, expected)
                 }
+                // Another document of the iframe's, for which Chromium sends what it logged again
+                const later = yield* ConsoleMessage.next(page, { text: /blocked-later/ })
+                yield* page.evaluateInMainWorld((src: string) => {
+                  document.querySelector("iframe")!.src = src
+                }, fixtureUrl(crossSite, `${noImages}<body><script>new Image().src = "/blocked-later"</script>`))
+                yield* later
+                assert.deepStrictEqual(yield* texts, [...expected, "blocked-later"])
               })
           )
         }

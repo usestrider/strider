@@ -24141,18 +24141,20 @@ describe("CDP frames of a page the back/forward cache restores", () => {
    * The restored page leaves again in its `pageshow`, so the session Chromium attached to the iframe on restore ends
    * while it is still held. `held` runs in between.
    */
-  const cutShort = Effect.fnUntraced(function*(h: Harness, held: Effect.Effect<unknown> = Effect.void) {
-    yield* h.attachIframe("child", "T1")
-    yield* h.settle
-    yield* leave(h)
-    h.trees.held = true
-    yield* goBack(h)
-    assert.deepStrictEqual(to(h, "again-child"), [])
-    yield* held
-    yield* leave(h, "again-child")
-    yield* h.answerTree
-    h.trees.held = false
-  })
+  const cutShort = Effect.fnUntraced(
+    function*(h: Harness, held: Effect.Effect<unknown, never, Scope.Scope> = Effect.void) {
+      yield* h.attachIframe("child", "T1")
+      yield* h.settle
+      yield* leave(h)
+      h.trees.held = true
+      yield* goBack(h)
+      assert.deepStrictEqual(to(h, "again-child"), [])
+      yield* held
+      yield* leave(h, "again-child")
+      yield* h.answerTree
+      h.trees.held = false
+    }
+  )
 
   for (const added of ["after its session ends", "while its session is held"] as const) {
     it.live(`covers a cached iframe whose restore was cut short, the route added ${added}`, () =>

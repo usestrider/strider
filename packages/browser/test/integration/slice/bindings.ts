@@ -289,6 +289,44 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
               )
             }
           }).pipe(Effect.scoped))
+
+        it.effect("routes what a cross-site iframe does once a restore of it was cut short", () =>
+          Effect.gen(function*() {
+            const { crossSite, origin } = yield* site
+            const page = yield* newPage
+            const child = fixtureUrl(
+              crossSite,
+              `<script>
+                let shown = 0
+                addEventListener("pageshow", (event) => {
+                  if (!event.persisted) return
+                  const n = ++shown
+                  fetch("/routed").then(async (response) => top.postMessage(n + " " + await response.text(), "*"))
+                })</script>`
+            )
+            const left = fixtureUrl(origin, "left")
+            yield* page.goto(
+              fixtureUrl(
+                origin,
+                `<script>
+                  onmessage = (e) => document.body.append(Object.assign(document.createElement("li"), { textContent: e.data }))
+                  let once = true
+                  onpageshow = (e) => { if (e.persisted && once) { once = false; location.href = ${
+                  JSON.stringify(left)
+                } } }
+                </script><iframe src="${child}"></iframe>`
+              ),
+              { waitUntil: "load" }
+            )
+            yield* page.goto(fixtureUrl(origin, "other"), { waitUntil: "load" })
+            // The restored page leaves again as it shows
+            yield* page.evaluateInMainWorld(() => history.back())
+            yield* Expect.toHaveURL(page, left)
+            yield* page.route("**/routed", () => Route.fulfill(HttpServerResponse.text("fulfilled")))
+            assert.strictEqual(Option.getOrThrow(yield* page.back())._tag, "Restored")
+            // The first restore's request, unrouted, may have been answered before the page left
+            yield* Expect.toHaveText(page.locator("li").filter({ hasText: /^2 / }), "2 fulfilled")
+          }).pipe(Effect.scoped))
       }
 
       it.effect("reaches a document that was already open", () =>
