@@ -18380,6 +18380,28 @@ describe("Firefox history traversal whose reply times out", () => {
       assert.strictEqual((yield* outcome(id))._tag, "SameDocument")
     }))
 
+  it.effect("reports a popup's last history update before it closes during back()", () =>
+    Effect.gen(function*() {
+      const sent = yield* Deferred.make<void>()
+      const { facts, page, state } = yield* withPage({
+        "browsingContext.traverseHistory": Effect.andThen(Deferred.succeed(sent, undefined), Effect.never)
+      })
+      const handlers = Kit.handlers<State.Event>()
+      Contexts.register(handlers)
+      Navigation.register(handlers)
+      const fiber = yield* Effect.forkChild(Navigation.traverse(state, page.id, -1))
+      yield* Deferred.await(sent)
+      // The popup calls replaceState and window.close() in the same task before Firefox answers.
+      const params = { context: page.bidi, url: replaced("edited") }
+      handlers.apply("browsingContext.historyUpdated", { ...params, timestamp: 1 }, { state, received: 1 })
+      handlers.apply("browsingContext.contextDestroyed", { ...params, children: [] }, { state, received: 2 })
+      yield* Fiber.interrupt(fiber)
+      yield* state.buffer.flush
+      const removed = facts.findIndex((fact) => fact._tag === "NavigableRemoved")
+      assert.isAtLeast(removed, 0)
+      assert.deepStrictEqual(updates(facts.slice(0, removed)).map(([url]) => url), [params.url])
+    }))
+
   for (const ending of ["rejected", "interrupted"] as const) {
     it.effect(`leaves a held update to the page when the traversal is ${ending}`, () =>
       Effect.gen(function*() {
