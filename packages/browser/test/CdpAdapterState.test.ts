@@ -2847,6 +2847,77 @@ describe("CDP input with modifiers that closes its page", () => {
       assert.strictEqual(error.reason._tag, "Gone")
       assert.strictEqual(sent.at(-1), "touchEnd")
     }).pipe(Effect.scoped))
+
+  for (const modifiers of [[], ["Shift"]] as const) {
+    const held = modifiers.length === 0 ? "" : ", with Shift"
+    for (
+      const [title, when] of [
+        ["under its key down", "under"],
+        ["before its release is written", "after"]
+      ] as const
+    ) {
+      it.effect(`completes a key press whose page closes ${title}${held}`, () =>
+        Effect.gen(function*() {
+          const { send, sent } = yield* setup("keyDown", when)
+          yield* send(enter(Input.make(), modifiers))
+          assert.strictEqual(sent.at(-1), "keyDown")
+        }).pipe(Effect.scoped))
+    }
+  }
+
+  it.effect("completes a character typed with AltGraph whose page closes under its key down", () =>
+    Effect.gen(function*() {
+      const { send, sent } = yield* setup("keyDown", "under")
+      yield* send(Input.type(Input.make(), "@", "de")!)
+      assert.deepStrictEqual(sent, ["rawKeyDown", "keyDown"])
+    }).pipe(Effect.scoped))
+
+  for (
+    const [title, events, expected] of [
+      ["Shift's own key down, before Enter's", () => enter(Input.make(), ["Shift"]), ["rawKeyDown"]],
+      ["the first stroke of a character that takes two", () => Input.type(Input.make(), "é", "de")!, ["rawKeyDown"]]
+    ] as const
+  ) {
+    it.effect(`fails as the page gone where it closes under ${title}`, () =>
+      Effect.gen(function*() {
+        const { send, sent } = yield* setup("rawKeyDown", "under")
+        const error = yield* Effect.flip(send(events()))
+        assert.strictEqual(error.reason._tag, "Gone")
+        assert.deepStrictEqual(sent, expected)
+      }).pipe(Effect.scoped))
+  }
+
+  it.effect("fails a key press as the page gone where it closes before its key down is written", () =>
+    Effect.gen(function*() {
+      const { close, send, sent } = yield* setup("never", "under")
+      close()
+      const error = yield* Effect.flip(send(enter(Input.make(), [])))
+      assert.strictEqual(error.reason._tag, "Gone")
+      assert.deepStrictEqual(sent, [])
+    }).pipe(Effect.scoped))
+
+  it.effect("completes a release sent alone whose page closes under it", () =>
+    Effect.gen(function*() {
+      const { send, sent } = yield* setup("keyUp", "under")
+      yield* send([Input.keyUp(Input.make(), Keys.definition("Enter")!)])
+      assert.deepStrictEqual(sent, ["keyUp"])
+    }).pipe(Effect.scoped))
+
+  it.effect("fails a key press whose key down times out while its page lives", () =>
+    Effect.gen(function*() {
+      const { send, sent } = yield* setup("keyDown", "unanswered")
+      const error = yield* Effect.flip(send(enter(Input.make(), [])))
+      assert.strictEqual(error.reason._tag === "Protocol" && error.reason.error.reason._tag, "NoReply")
+      assert.deepStrictEqual(sent, ["keyDown"])
+    }).pipe(Effect.scoped))
+
+  it.effect("completes a key press whose page crashes under its key down, without asking it", () =>
+    Effect.gen(function*() {
+      const { asked, send, sent } = yield* setup("keyDown", "crashed")
+      yield* send(enter(Input.make(), []))
+      assert.deepStrictEqual(sent, ["keyDown"])
+      assert.isFalse(asked())
+    }).pipe(Effect.scoped))
 })
 
 describe("CDP iframe crash lifetime", () => {
