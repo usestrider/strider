@@ -23515,11 +23515,12 @@ describe("CDP frames of a page the back/forward cache restores", () => {
     const attaching: {
       mode: "attach" | "refuse" | "hold"
       answer: Array<Effect.Effect<void>>
-      /** A message `Runtime.enable` replays on a kept session, which the session before it reported. */
-      replayed?: string
+      /** What a session replays before its reply to an enabling command, by `session method`. */
+      replays: Record<string, ReadonlyArray<readonly [string, object]>>
     } = {
       mode: "attach",
-      answer: []
+      answer: [],
+      replays: {}
     }
     const emit = (method: string, params: object, sessionId = "P") => browser.receive({ method, params, sessionId })
     const info = (targetId: string, type: string, extra: object = {}) => ({
@@ -23541,13 +23542,8 @@ describe("CDP frames of a page the back/forward cache restores", () => {
         const command = yield* browser.next
         const reply = (result: object) => browser.receive({ id: command.id, sessionId: command.sessionId, result })
         sent.push({ method: command.method, sessionId: command.sessionId, params: command.params })
-        if (command.method === "Runtime.enable" && command.sessionId === "kept-child" && attaching.replayed) {
-          yield* emit("Runtime.consoleAPICalled", {
-            type: "log",
-            args: [{ type: "string", value: attaching.replayed }],
-            executionContextId: 7,
-            timestamp: 0
-          }, command.sessionId)
+        for (const [method, params] of attaching.replays[`${command.sessionId} ${command.method}`] ?? []) {
+          yield* emit(method, params, command.sessionId)
         }
         if (command.method === "Target.attachToTarget") {
           const targetId = (command.params as { targetId: string }).targetId
@@ -24064,23 +24060,109 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       })
     ))
 
-  it.live("reports once what a cached iframe's session hears before the restore", () =>
+  const consoled = (text: string, timestamp: number) =>
+    [
+      "Runtime.consoleAPICalled",
+      { type: "log", args: [{ type: "string", value: text }], executionContextId: 7, timestamp }
+    ] as const
+  const threw = (text: string, timestamp: number) =>
+    [
+      "Runtime.exceptionThrown",
+      {
+        timestamp,
+        exceptionDetails: { exceptionId: timestamp, text, lineNumber: 0, columnNumber: 0, executionContextId: 7 }
+      }
+    ] as const
+  const entry = (text: string, timestamp: number) =>
+    ["Log.entryAdded", { entry: { source: "network", level: "error", text, timestamp } }] as const
+  const created = ["Runtime.executionContextCreated", context(7, "child")] as const
+  const hear = (h: Harness, session: string, ...events: ReadonlyArray<readonly [string, object]>) =>
+    Effect.forEach(events, ([method, params]) => h.emit(method, params, session), { discard: true }).pipe(
+      Effect.andThen(h.settle)
+    )
+  const thrown = (h: Harness) =>
+    h.facts.flatMap((fact) => fact._tag === "UncaughtException" ? [fact.exception.message] : [])
+  /** The iframe, whose session has reported what `events` say, is cached. */
+  const reportedThenLeft = Effect.fnUntraced(function*(
+    h: Harness,
+    declared: boolean,
+    ...events: ReadonlyArray<readonly [string, object]>
+  ) {
+    if (declared) yield* route(h)
+    yield* h.attachIframe("child", "T1")
+    yield* h.settle
+    yield* hear(h, "child", created, ...events)
+    yield* leave(h)
+  })
+
+  for (const declared of [true, false]) {
+    const session = declared ? "kept-child" : "again-child"
+    it.live(`reports once what the session before reported, ${declared ? "with" : "without"} a route`, () =>
+      run((h) =>
+        Effect.gen(function*() {
+          // The second was logged in the same millisecond, after the session had gone
+          h.attaching.replays[`${session} Runtime.enable`] = [
+            created,
+            consoled("early", 5),
+            consoled("hidden", 5),
+            threw("Uncaught early", 6),
+            threw("Uncaught hidden", 7)
+          ]
+          h.attaching.replays[`${session} Log.enable`] = [entry("blocked", 3), entry("unloaded", 4)]
+          yield* reportedThenLeft(h, declared, consoled("early", 5), threw("Uncaught early", 6), entry("blocked", 3))
+          yield* goBack(h)
+          if (declared) yield* hear(h, session, consoled("shown", 8))
+          assert.deepStrictEqual(
+            h.messages().filter((text) => text !== "blocked" && text !== "unloaded"),
+            declared ? ["early", "hidden", "shown"] : ["early", "hidden"]
+          )
+          assert.deepStrictEqual(
+            h.messages().filter((text) => text === "blocked" || text === "unloaded"),
+            ["blocked", "unloaded"]
+          )
+          assert.deepStrictEqual(thrown(h), ["early", "hidden"])
+        })
+      ))
+  }
+
+  it.live("reports what a cached iframe's session hears before the restore", () =>
     run((h) =>
       Effect.gen(function*() {
-        h.attaching.replayed = "earlier"
-        yield* cached(h)
-        const say = (text: string) =>
-          h.emit("Runtime.consoleAPICalled", {
-            type: "log",
-            args: [{ type: "string", value: text }],
-            executionContextId: 7,
-            timestamp: 1
-          }, "kept-child")
-        yield* h.emit("Runtime.executionContextCreated", context(7, "child"), "kept-child")
-        yield* say("shown")
-        yield* h.settle
+        yield* reportedThenLeft(h, true)
+        yield* hear(h, "kept-child", created, consoled("shown", 8), threw("Uncaught shown", 9))
+        assert.deepStrictEqual(h.messages(), [])
         yield* goBack(h)
         assert.deepStrictEqual(h.messages(), ["shown"])
+        assert.deepStrictEqual(thrown(h), ["shown"])
+      })
+    ))
+
+  it.live("reports what was logged as the page showed when the restore beats the attach", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        h.attaching.mode = "hold"
+        h.attaching.replays["again-child Runtime.enable"] = [created, consoled("early", 5), consoled("shown", 8)]
+        yield* reportedThenLeft(h, true, consoled("early", 5))
+        yield* goBack(h)
+        assert.deepStrictEqual(h.messages(), ["early", "shown"])
+      })
+    ))
+
+  it.live("keeps the session it asked for as the iframe's own when the declaring call is interrupted", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        h.attaching.mode = "hold"
+        yield* h.attachIframe("child", "T1")
+        yield* h.settle
+        yield* leave(h)
+        const declaring = yield* route(h).pipe(Effect.forkScoped)
+        yield* h.settle
+        yield* Fiber.interrupt(declaring)
+        yield* h.attaching.answer[0]!
+        yield* h.settle
+        // Its end says the iframe is gone, not that its page was left
+        yield* detach(h, "kept-child")
+        assert.strictEqual(attaches(h).length, 1)
       })
     ))
 

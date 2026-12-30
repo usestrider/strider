@@ -798,34 +798,50 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
         }), timeout)
 
       if (name === "Chromium") {
-        it.effect("restores a cross-site frame's console messages from pageshow once", () =>
-          Effect.gen(function*() {
-            const { origin, crossSite } = yield* site
-            const page = yield* SharedContext.newPage
-            // A route, so the page has something to keep for its cached iframe
-            yield* page.route("**/unused", () => Route.continue)
-            const frame = fixtureUrl(
-              crossSite,
-              `<script>onpageshow = (event) => {
-                if (event.persisted) {
-                  console.log("shown")
-                  parent.postMessage("shown", "*")
+        for (const routed of [true, false]) {
+          it.effect(
+            `reports a cross-site frame's console messages once across restores, ${
+              routed ? "with" : "without"
+            } a route`,
+            () =>
+              Effect.gen(function*() {
+                const { origin, crossSite } = yield* site
+                const page = yield* SharedContext.newPage
+                // With a route, the page has something to keep for its cached iframe
+                if (routed) yield* page.route("**/unused", () => Route.continue)
+                const frame = fixtureUrl(
+                  crossSite,
+                  `<script>console.log("early"); let round = 0
+                  onpagehide = () => console.log("hidden" + ++round)
+                  onpageshow = (event) => {
+                    if (!event.persisted) return
+                    console.log("shown" + round)
+                    parent.postMessage("shown", "*")
+                  }</script>`
+                )
+                yield* page.goto(
+                  fixtureUrl(
+                    origin,
+                    `<script>onmessage = (event) => document.body.append(event.data)</script><iframe src="${frame}"></iframe>`
+                  ),
+                  { waitUntil: "load" }
+                )
+                const expected = ["early"]
+                for (const round of [1, 2]) {
+                  yield* page.goto(`${origin}/empty.html`)
+                  assert.strictEqual(Option.getOrThrow(yield* page.back())._tag, "Restored")
+                  yield* Expect.toSatisfy(
+                    page.locator("body"),
+                    (body, text: string) => body.textContent === text,
+                    "shown".repeat(round)
+                  )
+                  expected.push(`hidden${round}`, `shown${round}`)
+                  const history = yield* ConsoleMessage.history(page)
+                  assert.deepStrictEqual(history.entries.map((each) => each.text), expected)
                 }
-              }</script>`
-            )
-            yield* page.goto(
-              fixtureUrl(
-                origin,
-                `<script>onmessage = (event) => document.body.append(event.data)</script><iframe src="${frame}"></iframe>`
-              ),
-              { waitUntil: "load" }
-            )
-            yield* page.goto(`${origin}/empty.html`)
-            assert.strictEqual(Option.getOrThrow(yield* page.back())._tag, "Restored")
-            yield* Expect.toSatisfy(page.locator("body"), (body) => body.textContent === "shown")
-            const history = yield* ConsoleMessage.history(page, { text: "shown" })
-            assert.lengthOf(history.entries, 1)
-          }))
+              })
+          )
+        }
       }
 
       it.effect(
