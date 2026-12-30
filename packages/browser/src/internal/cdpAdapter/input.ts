@@ -901,6 +901,10 @@ const isAccessKey = (state: State, { key, modifiers }: Extract<Adapter.InputEven
  * `Escape` was cut short, the drag's press was lost, or the drag was announced after its release, the call sends it
  * first, and again after looking up the frame under a point, as the drag can be announced meanwhile.
  *
+ * A gesture's own input is delivered once its last event, what comes before its modifiers are put back, is answered,
+ * or is written and its session then ends; a tap's start must have been answered too. From then on the page going
+ * completes the call, whichever later step finds it gone. Before that, the call fails with the page gone.
+ *
  * A mouse, wheel, or touch command for a frame whose renderer has crashed isn't written: the call fails as where a
  * command waiting on the crash does, and owes no release of what that frame held.
  */
@@ -954,36 +958,47 @@ export const dispatchInput = Effect.fnUntraced(
         error.reason._tag === "SessionEnded" && session === page.target.session
           ? Kit.gone({ _tag: "Page", id: page.id }, pageEnd(state, page, error))
           : Kit.protocolError(error))
-    // The call's last command was written, and its session then ended: the page took it, and its handler ended the
-    // session, as a release whose handler closes the page does. Chromium never replies to such a command, so the
-    // write is the evidence it was delivered
-    let lastWritten = false
+    // The gesture's own last event: what follows it only puts its modifiers back
+    const finalEvent = events.findLast((event) => !Gestures.restores(event))
+    // The gesture's last event was answered, or was written and its session then ended: the page took it, and its
+    // handler ended the session, as a release whose handler closes the page does. Chromium never replies to such a
+    // command, so the write is the evidence it was delivered. From then on the page's end is the input's outcome
+    let delivered = false
     let terminal = false
     const write = <M extends string, P>(
       commands: readonly [Protocol.Command<M, P, void>, ...ReadonlyArray<Protocol.Command<M, P, void>>],
       session: ProtocolClient.Session,
-      last: boolean,
+      event: Adapter.InputEvent,
       onWritten?: (() => void) | undefined
-    ) =>
-      last
-        ? session.sendOrdered(commands, () => {
-          lastWritten = true
-          onWritten?.()
-        }).pipe(
-          Effect.catchIf(
-            (error) => lastWritten && error.reason._tag === "SessionEnded",
-            () =>
-              Effect.sync(() => {
-                terminal = true
-              })
-          ),
-          protocol(session)
-        )
-        : protocol(session)(
+    ) => {
+      if (event !== finalEvent) {
+        return protocol(session)(
           commands.length === 1 && onWritten === undefined
             ? Protocol.on(commands[0], session)
             : session.sendOrdered(commands, onWritten)
         )
+      }
+      let written = false
+      return session.sendOrdered(commands, () => {
+        written = true
+        onWritten?.()
+      }).pipe(
+        Effect.tapError((error) =>
+          Effect.sync(() => {
+            delivered ||= written && error.reason._tag === "SessionEnded"
+          })
+        ),
+        // Where keys follow, they say whether the page is still there to put them back on
+        Effect.catchIf(
+          () => delivered && event === events.at(-1),
+          () =>
+            Effect.sync(() => {
+              terminal = true
+            })
+        ),
+        protocol(session)
+      )
+    }
     const onPageSession = Protocol.on(page.target.session)
     const click = Gestures.singleClick(events)
     if (
@@ -1225,7 +1240,7 @@ export const dispatchInput = Effect.fnUntraced(
       on: Aimed,
       start: Protocol.Command<M, P, void>,
       end: Protocol.Command<M, P, void>,
-      last: boolean,
+      endEvent: Adapter.InputEvent,
       onStartAnswered: () => void,
       onEnd: () => void
     ) =>
@@ -1250,9 +1265,9 @@ export const dispatchInput = Effect.fnUntraced(
           if (failed !== undefined && Exit.isFailure(failed)) return yield* failed
           onEnd()
           // Both ways of sending finish the write whatever interrupts, where `write` sends one command that isn't the
-          // call's last with a write that can be interrupted
-          const ending = yield* (last
-            ? write([end], on.target.session, true)
+          // gesture's last with a write that can be interrupted
+          const ending = yield* (endEvent === finalEvent
+            ? write([end], on.target.session, endEvent)
             : on.target.session.sendOrdered([end]).pipe(protocol(on.target.session))).pipe(
               pointerCommand(on.target),
               Effect.interruptible,
@@ -1265,7 +1280,7 @@ export const dispatchInput = Effect.fnUntraced(
         // The end's write says nothing of a start that was never answered, so the tap fails with the start
         Effect.tapError(() =>
           Effect.sync(() => {
-            terminal = false
+            if (!pressed) delivered = terminal = false
           })
         )
       )
@@ -1277,7 +1292,6 @@ export const dispatchInput = Effect.fnUntraced(
         if (only !== undefined && event._tag !== only) continue
         written ||= event !== events[0]
         yield* finishCancel(state, page).pipe(Effect.mapError((error) => written ? error : Adapter.unsent(error)))
-        const last = event === events.at(-1)
         switch (event._tag) {
           case "Mouse": {
             // A held press keeps input that names no frame, as one that names its frame keeps it below; an
@@ -1364,7 +1378,7 @@ export const dispatchInput = Effect.fnUntraced(
                 write(
                   [mouseCommand(event, to)],
                   to.target.session,
-                  last,
+                  event,
                   onPress ?? onWritten
                 )).pipe(pointerCommand(to.target))
               // Only once answered, counted as sent, or written to a page it closed: until then the release may be owed,
@@ -1446,7 +1460,7 @@ export const dispatchInput = Effect.fnUntraced(
               state.heldMove.set(page.id, { ...captured, id: press?.id })
               yield* unlessGone(
                 landing,
-                (onWritten) => write([mouseCommand(event, captured)], captured.target.session, false, onWritten)
+                (onWritten) => write([mouseCommand(event, captured)], captured.target.session, event, onWritten)
               ).pipe(
                 pointerCommand(captured.target),
                 // A page's session ending is the page gone, and a frame's is the protocol's error
@@ -1573,7 +1587,7 @@ export const dispatchInput = Effect.fnUntraced(
                 modifiers: modifierBits(event.modifiers)
               })],
               sent.target.session,
-              last
+              event
             ).pipe(pointerCommand(sent.target))
             break
           case "Key": {
@@ -1645,7 +1659,7 @@ export const dispatchInput = Effect.fnUntraced(
                   ]
                   : [keyEvent],
                 page.target.session,
-                last,
+                event,
                 onWritten
               )
             )
@@ -1654,7 +1668,7 @@ export const dispatchInput = Effect.fnUntraced(
           }
           case "InsertText":
             yield* unlessFrameGone((onWritten) =>
-              write([Input.insertText({ text: Redacted.make(event.text) })], page.target.session, last, onWritten)
+              write([Input.insertText({ text: Redacted.make(event.text) })], page.target.session, event, onWritten)
             )
             break
           case "Touch": {
@@ -1674,7 +1688,7 @@ export const dispatchInput = Effect.fnUntraced(
                 sent,
                 touchCommand(event, sent),
                 touchCommand(next, sent),
-                next === events.at(-1),
+                next,
                 () => {
                   pressed = true
                   Gestures.answered(events, start + 1)
@@ -1690,7 +1704,7 @@ export const dispatchInput = Effect.fnUntraced(
             yield* write(
               [touchCommand(event, sent)],
               sent.target.session,
-              last,
+              event,
               event.type === "start" ? pressWritten : undefined
             ).pipe(pointerCommand(sent.target))
             pressed ||= event.type === "start"
@@ -1699,20 +1713,30 @@ export const dispatchInput = Effect.fnUntraced(
         }
         // Answered, counted as sent with its iframe gone, or handled with nothing to send
         Gestures.answered(events, current + 1)
+        delivered ||= events[current] === finalEvent
       }
     })
-    const frameEnded = yield* gesture(0).pipe(
-      Effect.as(false),
+    let frameEnded = false
+    yield* gesture(0).pipe(
       Effect.catch(Effect.fnUntraced(function*(error) {
         const detached = failedOn !== undefined &&
           (yield* frameDetached(state, page, failedOn, error, events, keys))
         // With no guard to say what landed, only a gesture that had begun can count as sent
-        if (detached && (guarded === true || pressed) && (yield* pageAnswers(page))) return true
-        return yield* Effect.fail(error)
+        if (!detached || (guarded !== true && !pressed) || !(yield* pageAnswers(page))) {
+          return yield* Effect.fail(error)
+        }
+        frameEnded = true
+        // The keys that follow go to the page, which still holds what the gesture pressed or lifted around it
+        yield* gesture(current + 1, "Key")
+      })),
+      // Once the gesture is delivered, the page going ends the call, whichever later step finds it gone
+      Effect.catch(Effect.fnUntraced(function*(error) {
+        const gone = delivered &&
+          (page.ended || !(yield* pageAnswers(page).pipe(Effect.orElseSucceed(() => true))))
+        if (!gone) return yield* Effect.fail(error)
+        terminal = true
       }))
     )
-    // The keys that follow go to the page, which still holds what the gesture pressed or lifted around it
-    if (frameEnded) yield* gesture(current + 1, "Key")
     if (events.length > 0 && !terminal && !page.ended) {
       yield* waitInputDelivered(state, "Input.dispatchInput", events)
     }
