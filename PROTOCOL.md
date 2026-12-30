@@ -129,7 +129,7 @@ interface ErrorMatcher {
   out-of-process frame below the session no call. The adapter keeps what the last held move found, with its point,
   until the release is written or the pressed iframe loses the button, across calls, since `page.mouse` sends the release in a later one. A release asks the
   page nothing: at that point, and while that frame is there, it's watched as the move was, and otherwise it waits for
-  its answer. This works around Chromium. From a touch's start
+  its answer. This works around Chromium. A touch command waits for the page to draw before Chromium forwards it, and one that is waiting when a navigation replaces the page can be dropped, never answered; after that, the page has been seen to get no more `touchstart` or `touchend`. So where one call starts a touch and ends it, as a tap does, the end is written as soon as the start is, without waiting for the start's answer and with nothing interrupting between the two writes, and each command is then answered on its own. This works around Chromium too. From a touch's start
   until its end, touch input that names no frame goes on the session the start went on, until that session or context
   ends, or its renderer crashes; a wheel goes by its
   point. Firefox doesn't deliver page coordinates into a cross-site frame, so the BiDi adapter does the same on a

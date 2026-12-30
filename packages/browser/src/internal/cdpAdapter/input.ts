@@ -7,6 +7,7 @@
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
+import * as Fiber from "effect/Fiber"
 import * as Option from "effect/Option"
 import * as Redacted from "effect/Redacted"
 import * as DOM from "../../cdp/DOM.ts"
@@ -958,6 +959,16 @@ export const dispatchInput = Effect.fnUntraced(
     // write is the evidence it was delivered
     let lastWritten = false
     let terminal = false
+    // A command's session ending after the call's last command was written says nothing was lost
+    const delivered = <R>(effect: Effect.Effect<void, Protocol.ProtocolError, R>) =>
+      Effect.catchIf(
+        effect,
+        (error) => lastWritten && error.reason._tag === "SessionEnded",
+        () =>
+          Effect.sync(() => {
+            terminal = true
+          })
+      )
     const write = <M extends string, P>(
       commands: readonly [Protocol.Command<M, P, void>, ...ReadonlyArray<Protocol.Command<M, P, void>>],
       session: ProtocolClient.Session,
@@ -968,16 +979,7 @@ export const dispatchInput = Effect.fnUntraced(
         ? session.sendOrdered(commands, () => {
           lastWritten = true
           onWritten?.()
-        }).pipe(
-          Effect.catchIf(
-            (error) => lastWritten && error.reason._tag === "SessionEnded",
-            () =>
-              Effect.sync(() => {
-                terminal = true
-              })
-          ),
-          protocol(session)
-        )
+        }).pipe(delivered, protocol(session))
         : protocol(session)(
           commands.length === 1 && onWritten === undefined
             ? Protocol.on(commands[0], session)
@@ -1156,7 +1158,60 @@ export const dispatchInput = Effect.fnUntraced(
           )
         )
       })
-    // From here each event is answered before the next is sent, so what was done is known too
+    const touchCommand = (event: Extract<Adapter.InputEvent, { readonly _tag: "Touch" }>, on: Aimed) =>
+      Input.dispatchTouchEvent({
+        type: event.type === "start"
+          ? "touchStart"
+          : event.type === "move"
+          ? "touchMove"
+          : event.type === "end"
+          ? "touchEnd"
+          : "touchCancel",
+        touchPoints: event.points.map((point) => ({ ...Matrix.local(on, point.x, point.y), id: point.id })),
+        modifiers: modifierBits(event.modifiers)
+      })
+    // Chromium waits for the page to draw before it forwards a touch, and can drop one that is waiting, unanswered,
+    // when a navigation replaces the page. So a tap's end is written as soon as its start is, before the page has seen
+    // the touch, and each is then answered on its own. Nothing interrupts between the two writes, which would leave
+    // the touch down. This works around Chromium
+    const tapTouch = <M extends string, P>(
+      on: Aimed,
+      start: Protocol.Command<M, P, void>,
+      end: Protocol.Command<M, P, void>,
+      last: boolean,
+      onStartAnswered: () => void,
+      onEnd: () => void
+    ) =>
+      Effect.uninterruptibleMask((restore) =>
+        Effect.gen(function*() {
+          const startOut = Deferred.makeUnsafe<void, Adapter.AdapterError>()
+          const starting = yield* on.target.session.sendOrdered([start], () => {
+            pressWritten()
+            Deferred.doneUnsafe(startOut, Effect.void)
+          }).pipe(
+            delivered,
+            protocol(on.target.session),
+            pointerCommand(on.target),
+            Effect.tap(() => Effect.sync(onStartAnswered)),
+            // A start that fails unwritten fails the wait for its write
+            Effect.onError((cause) => Deferred.failCause(startOut, cause)),
+            Effect.interruptible,
+            Effect.forkScoped({ startImmediately: true })
+          )
+          yield* Deferred.await(startOut)
+          // One written and failed already leaves no touch to end
+          const failed = starting.pollUnsafe()
+          if (failed !== undefined && Exit.isFailure(failed)) return yield* failed
+          onEnd()
+          const ending = yield* write([end], on.target.session, last).pipe(
+            pointerCommand(on.target),
+            Effect.interruptible,
+            Effect.forkScoped({ startImmediately: true })
+          )
+          yield* restore(Fiber.join(starting).pipe(Effect.andThen(Fiber.join(ending))))
+        })
+      ).pipe(Effect.scoped)
+    // From here each event is answered before the next is sent, except a tap's end, so what was done is known too
     Gestures.answered(events, 0)
     const gesture = Effect.fnUntraced(function*(from: number, only?: "Key") {
       for (current = from; current < events.length; current++) {
@@ -1539,7 +1594,7 @@ export const dispatchInput = Effect.fnUntraced(
           case "InsertText":
             yield* write([Input.insertText({ text: Redacted.make(event.text) })], page.target.session, last)
             break
-          case "Touch":
+          case "Touch": {
             if (frameless) {
               const first = event.points[0]
               sent = captured(state, state.touchCapture, page.id) ??
@@ -1549,24 +1604,35 @@ export const dispatchInput = Effect.fnUntraced(
             }
             // A touch that moves or ends was started by a call before this one, or by an event of this one
             pressed ||= event.type !== "start"
+            const next = events[current + 1]
+            if (event.type === "start" && next?._tag === "Touch" && next.type === "end") {
+              const start = current
+              yield* tapTouch(
+                sent,
+                touchCommand(event, sent),
+                touchCommand(next, sent),
+                next === events.at(-1),
+                () => {
+                  pressed = true
+                  Gestures.answered(events, start + 1)
+                },
+                () => {
+                  // The loop goes on after the end, which counts as answered below
+                  current++
+                  if (frameless) state.touchCapture.delete(page.id)
+                }
+              )
+              break
+            }
             yield* write(
-              [Input.dispatchTouchEvent({
-                type: event.type === "start"
-                  ? "touchStart"
-                  : event.type === "move"
-                  ? "touchMove"
-                  : event.type === "end"
-                  ? "touchEnd"
-                  : "touchCancel",
-                touchPoints: event.points.map((point) => ({ ...Matrix.local(sent, point.x, point.y), id: point.id })),
-                modifiers: modifierBits(event.modifiers)
-              })],
+              [touchCommand(event, sent)],
               sent.target.session,
               last,
               event.type === "start" ? pressWritten : undefined
             ).pipe(pointerCommand(sent.target))
             pressed ||= event.type === "start"
             break
+          }
         }
         // Answered, counted as sent with its iframe gone, or handled with nothing to send
         Gestures.answered(events, current + 1)

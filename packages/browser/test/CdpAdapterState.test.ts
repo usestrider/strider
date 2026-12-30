@@ -1293,6 +1293,81 @@ describe("CDP input into an iframe that goes away", () => {
       assert.isFalse(state.touchCapture.has(page.id))
     }).pipe(Effect.scoped))
 
+  const tap: ReadonlyArray<Adapter.InputEvent> = [
+    { _tag: "Touch", type: "start", points: [{ id: 1, x: 10, y: 10 }], modifiers },
+    { _tag: "Touch", type: "end", points: [], modifiers }
+  ]
+
+  it.effect("writes a touch end while its start is still unanswered", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const { sent, dispatch, waiting } = yield* setup("never", "stays", true, undefined, "child touchStart")
+        const running = yield* Effect.forkChild(dispatch(tap, false))
+        yield* Deferred.await(waiting)
+        yield* drain
+        assert.deepStrictEqual(sent, ["child touchStart", "child touchEnd"])
+        assert.isUndefined(running.pollUnsafe())
+        yield* Fiber.interrupt(running)
+      }).pipe(Effect.scoped)
+    ))
+
+  it.effect("writes a touch end where the gesture is interrupted while its start is being written", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const { sent, child, dispatch } = yield* setup("never", "stays")
+        const writing = Deferred.makeUnsafe<void>()
+        const written = Deferred.makeUnsafe<void>()
+        const childSession = child.session as ProtocolClient.Session
+        const original = childSession.sendOrdered
+        // The start's write takes a while. As in the client, nothing interrupts it, and `onWritten` follows it
+        Object.assign(childSession, {
+          sendOrdered: (
+            commands: ReadonlyArray<Protocol.Command<string, unknown, void>>,
+            onWritten?: (() => void) | undefined
+          ) =>
+            (commands[0]!.params as { readonly type?: string }).type !== "touchStart"
+              ? original.call(childSession, commands, onWritten)
+              : Effect.uninterruptible(
+                Deferred.succeed(writing, undefined).pipe(
+                  Effect.andThen(Deferred.await(written)),
+                  Effect.andThen(childSession.send(commands[0]!)),
+                  Effect.andThen(Effect.sync(() => onWritten?.()))
+                )
+              )
+        })
+        const running = yield* Effect.forkChild(dispatch(tap, false))
+        yield* Deferred.await(writing)
+        const interrupting = yield* Effect.forkChild(Fiber.interrupt(running))
+        yield* drain
+        Object.assign(childSession, { sendOrdered: original })
+        yield* Deferred.succeed(written, undefined)
+        yield* Fiber.join(interrupting)
+        assert.deepStrictEqual(sent, ["child touchStart", "child touchEnd"])
+      }).pipe(Effect.scoped)
+    ))
+
+  it.effect("completes a tap whose page takes its end and then loses the start's reply", () =>
+    Effect.gen(function*() {
+      const { sent, child, dispatch } = yield* setup("never", "stays")
+      const ended = Deferred.makeUnsafe<void>()
+      const childSession = child.session as ProtocolClient.Session
+      const original = childSession.send
+      Object.assign(childSession, {
+        send: (command: Protocol.Command<string, unknown, unknown>) =>
+          original(command).pipe(Effect.andThen((reply) => {
+            const { type } = command.params as { readonly type?: string }
+            if (type === "touchEnd") return Deferred.succeed(ended, undefined).pipe(Effect.as(reply))
+            return type === "touchStart"
+              ? Deferred.await(ended).pipe(Effect.andThen(Effect.fail(
+                new Protocol.ProtocolError({ reason: new Protocol.SessionEnded({ why: "detached" }) })
+              )))
+              : Effect.succeed(reply)
+          }))
+      })
+      assert.isUndefined(yield* dispatch(tap, false))
+      assert.deepStrictEqual(sent, ["child touchStart", "child touchEnd"])
+    }).pipe(Effect.scoped))
+
   for (
     const [title, endsAt, goes, guarded] of [
       ["fails unguarded input whose press was never answered", "mousePressed", "removed", false],
