@@ -176,6 +176,40 @@ describe("a navigation's progress", () => {
     evidence: "cdp:Network.loadingFailed"
   }
 
+  it.effect("keeps where a traversal was going after its iframe moves on twice and its document is gone", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const { attach, sink } = yield* Model.make()
+      const fake = yield* Fake.connect([], {
+        info: new Browser.Info(Fake.info),
+        capabilities: new Browser.CapabilitySet({ entries: Fake.capabilities })
+      })(sink)
+      const later = (name: string): Adapter.Fact => ({
+        ...started(name as PageNavigation.Id, frame),
+        url: `https://example.test/${name}` as Url.Url,
+        initiatedAs: "crossDocument"
+      })
+      const model = yield* attach({
+        ...fake,
+        traverse: () =>
+          Effect.forEach([
+            started(navigation, frame),
+            {
+              _tag: "NavigationEnded",
+              navigation,
+              outcome: { _tag: "Committed", document: "replaced" as Target.DocumentId, response: Option.none() },
+              evidence: "bidi:browsingContext.navigationCommitted"
+            } satisfies Adapter.Fact,
+            later("second"),
+            later("third")
+          ], sink, { discard: true }).pipe(Effect.as(Option.some(navigation)))
+      })
+      const browser = yield* BrowserImpl.make(model)
+      const tab = yield* browser.newPage()
+      yield* sink({ _tag: "FrameAdded", frame, page: tab.id, parent: tab.id })
+      const back = Option.getOrThrow(yield* tab.back())
+      assert.strictEqual(back.url, url)
+    })).pipe(Effect.provideServiceEffect(BrowserClock.CurrentClock, Effect.map(Clock.Clock, BrowserClock.fromClock))))
+
   /**
    * A page with an iframe, whose `back()` the adapter answers after `replied`'s facts, and then the rest of the
    * browser's facts once the caller waits.
