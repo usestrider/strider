@@ -583,7 +583,7 @@ export const commit = (
   }
   state.documents.set(document.id, document)
   navigable.document = document
-  navigable.page.losses++
+  if (old !== undefined) navigable.page.losses++
   state.buffer.emit({
     _tag: "DocumentCommitted",
     document: document.id,
