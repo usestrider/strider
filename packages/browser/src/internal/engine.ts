@@ -4766,9 +4766,27 @@ export function engine(
       )
 
   /**
-   * Whether a block around has a `::first-letter` rule that could give a block of `style` the letter style
-   * `letter`: one of the same `text-transform`, other than the block around's own. Where the letter keeps the
-   * transform of the block it is computed for, any rule of that transform that `styledFirstLetter` sees counts.
+   * The inherited properties whose value from one rule can differ between two blocks: a relative one, or
+   * `currentcolor`, computes on each.
+   */
+  const FIRST_LETTER_PER_BLOCK = new Set([
+    "font-weight",
+    "letter-spacing",
+    "line-height",
+    "text-shadow",
+    "word-spacing",
+    "-webkit-text-fill-color",
+    "-webkit-text-stroke-color",
+    "-webkit-text-stroke-width"
+  ])
+
+  /**
+   * Whether a block around has a `::first-letter` that could give a block of `style` the letter style `letter`.
+   * Where the letter's `text-transform` isn't the block's, that is one of the same transform, other than the block
+   * around's own. Where it is, a rule may not show on the block around, as one that repeats its values doesn't, so
+   * any block around counts unless the letter has a value its rule couldn't have given: one that differs from both
+   * the block's and the outer letter's. Properties that compute on each block are passed over, and so is
+   * `font-size` where the outer letter's isn't its block's, as a relative size isn't.
    */
   const outerFirstLetterHas = (block: Element, style: CSSStyleDeclaration, letter: CSSStyleDeclaration): boolean => {
     const transforms = letter.textTransform !== style.textTransform
@@ -4780,8 +4798,16 @@ export function engine(
       if (meets === "apart") return false
       const outer = getComputedStyle(box, "::first-letter")
       if (
-        outer.textTransform === letter.textTransform &&
-        (transforms ? outer.textTransform !== around.textTransform : styledFirstLetter(around, outer))
+        transforms
+          ? outer.textTransform === letter.textTransform && outer.textTransform !== around.textTransform
+          : (outer.textTransform === letter.textTransform || outer.textTransform === around.textTransform) &&
+            !FIRST_LETTER_INHERITED.some((property) => {
+              if (FIRST_LETTER_PER_BLOCK.has(property)) return false
+              const value = letter.getPropertyValue(property)
+              const given = outer.getPropertyValue(property)
+              return value !== style.getPropertyValue(property) && value !== given &&
+                (property !== "font-size" || given === around.getPropertyValue(property))
+            })
       ) return true
       if (meets === "own") return false
     }
@@ -4791,13 +4817,13 @@ export function engine(
   /**
    * Whether the `::first-letter` WebKit computes for a block can be an outer block's. WebKit gives a block with no
    * such rule the one of a block around it wherever the block comes first in its parent, without asking whether
-   * that parent comes first in turn, and computed style doesn't say whose it is. It can be an outer one's when a
-   * block around has a `::first-letter` rule that could give it (`outerFirstLetterHas`). WebKit stops giving a
-   * block the outer one where text comes before it among its siblings, or an element whose computed `display` can
-   * have a first letter, floated and positioned ones included. This misses a block with its own rule of the same
-   * `text-transform` as an outer rule, with no such sibling to tell them apart, whose letter is then read only if
-   * the outer one reaches it. An outer rule that keeps its block's transform and sets only values that block has
-   * isn't seen there, so where an inner block's values differ, its copy of that rule is taken for the block's own.
+   * that parent comes first in turn, and computed style doesn't say whose it is. It can be an outer one's where
+   * `outerFirstLetterHas` says so. WebKit stops giving a block the outer one where text comes before it among its
+   * siblings, or an element whose computed `display` can have a first letter, floated and positioned ones included.
+   * With no such sibling to tell them apart, this misses a block's own rule of the same `text-transform` as an
+   * outer block's rule and not the block's own, and one that keeps its block's and changes only properties that
+   * compute on each block, only gives values an outer block's letter has, or changes only the font size where an
+   * outer rule changes it too. Its letter is then read only if an outer one reaches it.
    */
   const canBeOuterFirstLetter = (
     block: Element,
