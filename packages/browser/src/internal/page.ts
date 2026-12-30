@@ -456,7 +456,9 @@ export const navigateIn = <E>(
         })
       ))
     )
-    if (outcome._tag === "FrameRemoved" || (yield* Navigated.left(model, target.entry, frame, outcome))) return yield* detached
+    if (outcome._tag === "FrameRemoved" || (yield* Navigated.left(model, target.entry, frame, outcome))) {
+      return yield* detached
+    }
     const result = yield* Navigation.settle(
       model,
       operation,

@@ -10041,7 +10041,11 @@ describe("CDP traversals that move only an iframe", () => {
         navigationType: "historyApi"
       })
       yield* state.buffer.flush
-      assert.deepStrictEqual(outcomes(back), [{ _tag: "SameDocument", document: child.document!.id, via: "historyApi" }])
+      assert.deepStrictEqual(outcomes(back), [{
+        _tag: "SameDocument",
+        document: child.document!.id,
+        via: "historyApi"
+      }])
     }).pipe(Effect.scoped))
 
   it.effect("keeps the traversal from an iframe's own navigations before and after it", () =>

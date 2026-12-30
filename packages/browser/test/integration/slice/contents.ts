@@ -7979,13 +7979,18 @@ document.getElementById("form").addEventListener("submit", (event) => {
             yield* frame.goto(fixtureUrl(origin, "second"), { waitUntil: "load" })
             // Holds the traversal's request until the scope closes
             const asked = yield* Deferred.make<void>()
-            yield* page.route(first, () => Deferred.succeed(asked, undefined).pipe(Effect.andThen(Effect.never)))
+            yield* page.route(first, () =>
+              Deferred.succeed(asked, undefined).pipe(Effect.andThen(Effect.never)))
             const back = yield* Effect.forkChild(Effect.flip(page.back()))
             yield* Deferred.await(asked)
-            yield* page.evaluate(() => document.querySelector("iframe")!.remove())
+            yield* page.evaluate(() =>
+              document.querySelector("iframe")!.remove()
+            )
             const error = yield* Fiber.join(back)
             assert.strictEqual(error._tag, "TargetGone")
-            if (error._tag === "TargetGone") assert.deepStrictEqual(error.target, { _tag: "Frame", id: frame.id })
+            if (error._tag === "TargetGone") {
+              assert.deepStrictEqual(error.target, { _tag: "Frame", id: frame.id })
+            }
           })), timeout)
       }
 
@@ -8010,7 +8015,9 @@ document.getElementById("form").addEventListener("submit", (event) => {
             yield* page.evaluateInMainWorld(() =>
               document.getElementById("a")!.remove()
             )
-            yield* page.frames.waitFor((tree) => tree.children.length === 0)
+            yield* page.frames.waitFor((tree) =>
+              tree.children.length === 0
+            )
           }))
         }), timeout)
 
@@ -8038,7 +8045,9 @@ document.getElementById("form").addEventListener("submit", (event) => {
             const unnamedFrame = page.frame(page.locator("iframe:not([name]):not([id])"))
             yield* unnamedFrame.locator("p").pipe(Expect.toHaveText("dos"))
             const before = yield* page.frames.waitFor((tree) =>
-              tree.children.length === 3 && tree.children.every((frame) => frame.url !== "about:blank")
+              tree.children.length === 3 && tree.children.every((frame) =>
+                frame.url !== "about:blank"
+              )
             )
             // A frame's window.name, set by its own script, before its next navigation
             const frame = yield* unnamedFrame.resolve
@@ -8260,7 +8269,9 @@ document.getElementById("form").addEventListener("submit", (event) => {
             )
             if (yield* supports("isolatedWorlds")) {
               assert.strictEqual(
-                yield* frame.evaluate(() => Reflect.get(window, "innerGlobal") ?? null),
+                yield* frame.evaluate(() =>
+                  Reflect.get(window, "innerGlobal") ?? null
+                ),
                 null
               )
               assert.strictEqual(
