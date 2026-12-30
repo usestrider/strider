@@ -6211,9 +6211,13 @@ x<div><h2 data-t>hello</h2></div>
             )
             assert(styled._tag === "Value")
             const both = namesOf(yield* send(marked))
+            const visible = yield* call("() => { document.head.style.cssText = \"display: block; margin: 1px\" }", [])
+            assert(visible._tag === "Value")
+            const displayed = namesOf(yield* send(marked))
             const removed = yield* call("() => document.head.remove()", [])
             assert(removed._tag === "Value")
             assert.deepStrictEqual([both, namesOf(yield* send(marked))], [["Hello", "ΗΤΑ"], ["Hello", "ΗΤΑ"]])
+            assert.deepStrictEqual(displayed, ["Hello", "ΗΤΑ"])
           }), timeout)
 
         it.effect("a name from content reads a block's first letter in its ::first-letter text-transform", () =>
