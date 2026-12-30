@@ -505,6 +505,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           Carried.paused(state, owner, state.root(), params)
           paused(state, owner, params, false, false, state.root())
         } else {
+          Carried.passed(state, state.root(), params)
           state.buffer.later(
             Fetch.continueRequest({ requestId: params.requestId }).pipe(Protocol.on(state.root()))
           )
@@ -903,10 +904,19 @@ const decide = (
       // Each later hop of the chain carries the change, so every request pauses until the chain ends, whatever
       // its URL: a pattern can't say which URL a redirect goes to
       const networkId = obligation.networkId
+      // The page can have let go of it while the route was deciding
+      const reported = state.requests.get(requestKey(obligation.target, networkId))
+      const current = reported?.frame?.document?.loaderId
+      const left = current !== undefined && reported?.document !== undefined && current !== reported.document.loaderId
       const entry: CarriedChange = {
         target: obligation.target,
         change,
-        pause: { session: obligation.through ?? obligation.target.session, requestId: obligation.requestId }
+        pause: { session: obligation.through ?? obligation.target.session, requestId: obligation.requestId },
+        letGo: reported !== undefined && Deferred.isDoneUnsafe(reported.finished)
+          ? "aborted"
+          : left
+          ? "committed"
+          : undefined
       }
       state.carried.set(networkId, entry)
       // Before the request is continued, so the browser's session pauses its redirect too

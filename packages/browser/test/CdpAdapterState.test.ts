@@ -33,6 +33,7 @@ import * as Declare from "../src/internal/cdpAdapter/declare.ts"
 import * as Evaluation from "../src/internal/cdpAdapter/evaluation.ts"
 import * as Geometry from "../src/internal/cdpAdapter/geometry.ts"
 import * as CdpInput from "../src/internal/cdpAdapter/input.ts"
+import * as Moving from "../src/internal/cdpAdapter/moving.ts"
 import * as Navigation from "../src/internal/cdpAdapter/navigation.ts"
 import * as Network from "../src/internal/cdpAdapter/network.ts"
 import * as Obligations from "../src/internal/cdpAdapter/obligations.ts"
@@ -19215,7 +19216,7 @@ describe("CDP carried header lifetime", () => {
       patterns: [`${origin}/carry`],
       phases: ["request"]
     })
-    const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+    const handlers = Navigation.register(Obligations.register(Network.register(Kit.handlers<State.Event>())))
     const event = { state, target, received: 0 }
     const settle = Effect.gen(function*() {
       for (let turn = 0; turn < 10; turn++) {
@@ -19245,14 +19246,35 @@ describe("CDP carried header lifetime", () => {
         }, event)
         return settle
       })
-    handlers.apply("Network.requestWillBeSent", { ...sent(`${origin}/carry`), requestId: "R" }, event)
-    yield* pause("job-1.0", `${origin}/carry`, "R")
-    yield* Obligations.resolve(state, [...state.obligations.keys()][0]!, {
-      _tag: "Continue",
-      overrides: Option.some({ headers: { "x-carry": "1" } })
+    /** A request the route continues with the header. */
+    const change = Effect.fnUntraced(function*(id: string, networkId: string) {
+      handlers.apply("Network.requestWillBeSent", { ...sent(`${origin}/carry`), requestId: networkId }, event)
+      yield* pause(id, `${origin}/carry`, networkId)
+      const held = [...state.obligations.values()].find((entry) =>
+        entry._tag === "PausedRequest" && entry.requestId === id
+      )!
+      yield* Obligations.resolve(state, held.id, {
+        _tag: "Continue",
+        overrides: Option.some({ headers: { "x-carry": "1" } })
+      })
     })
+    /** The frame commits another document, with no report of what it leaves behind. */
+    const commit = Effect.suspend(() => {
+      handlers.apply("Page.frameNavigated", {
+        frame: { id: "T1", loaderId: "second", url: origin, securityOrigin: origin, mimeType: "text/html" },
+        type: "Navigation"
+      }, event)
+      return settle
+    })
+    /** The frame moves, and the browser's session waits for the request's redirects. */
+    const moving = Effect.suspend(() => {
+      state.moves.set("T1", { target, page, done: true, loader: "moved", waiting: new Map([["R", "T1"]]) })
+      Moving.sync(state)
+      return settle
+    })
+    yield* change("job-1.0", "R")
     assert.isTrue(target.catchesAllRequests)
-    return { asked, fail, jobs, pause, state, target }
+    return { asked, change, commit, fail, jobs, moving, page, pause, state, target, wire }
   })
 
   it.effect("drops an aborted request's change where the browser no longer has the request", () =>
@@ -19300,13 +19322,91 @@ describe("CDP carried header lifetime", () => {
       assert.strictEqual(state.carried.size, 1)
     }).pipe(Effect.scoped))
 
-  it.effect("drops the change of a request that ended with no report, at a later pause", () =>
+  it.effect("drops the change of a request that ended with no report, at a pause after a commit", () =>
     Effect.gen(function*() {
-      const { jobs, pause, state, target } = yield* continued()
+      const { commit, jobs, pause, state, target } = yield* continued()
       jobs.clear()
+      yield* commit
       yield* pause("job-2.0", `${origin}/unrelated`, "other")
       assert.strictEqual(state.carried.size, 0)
       assert.isFalse(target.catchesAllRequests)
+    }).pipe(Effect.scoped))
+
+  it.effect("marks a change made after its document was replaced, while the route decided", () =>
+    Effect.gen(function*() {
+      const { asked, change, commit, pause, state } = yield* continued()
+      yield* commit
+      yield* change("job-2.0", "late")
+      yield* pause("job-3.0", `${origin}/unrelated`, "other")
+      assert.include(asked, "job-2.0")
+      assert.isFalse(state.carried.has("late"))
+    }).pipe(Effect.scoped))
+
+  it.effect("doesn't ask about changed requests in flight with no abort or commit", () =>
+    Effect.gen(function*() {
+      const { asked, change, pause, state } = yield* continued()
+      yield* change("job-2.0", "second-request")
+      yield* change("job-3.0", "third-request")
+      yield* pause("job-4.0", `${origin}/unrelated`, "other")
+      assert.strictEqual(state.carried.size, 3)
+      assert.deepStrictEqual(asked, [])
+    }).pipe(Effect.scoped))
+
+  it.effect("asks at a pause the browser's session passes on, without taking it for the request's hop", () =>
+    Effect.gen(function*() {
+      const { asked, fail, jobs, state, wire } = yield* continued()
+      yield* fail(true)
+      jobs.clear()
+      asked.length = 0
+      const handlers = Obligations.register(Kit.handlers<State.Event>())
+      handlers.apply("Fetch.requestPaused", {
+        requestId: "job-9.0",
+        networkId: "elsewhere",
+        frameId: "other-page",
+        resourceType: "Fetch",
+        request: sent(`${origin}/elsewhere`).request
+      }, { state, target: undefined, received: 0 })
+      assert.strictEqual(state.carried.get("R")?.pause?.session, wire)
+      assert.strictEqual(state.carried.get("R")?.pause?.requestId, "job-1.0")
+      for (let turn = 0; turn < 10; turn++) {
+        yield* state.buffer.flush
+        yield* Effect.yieldNow
+      }
+      assert.deepStrictEqual(asked, ["job-1.0", "job-1.1"])
+      assert.strictEqual(state.carried.size, 0)
+    }).pipe(Effect.scoped))
+
+  it.effect("keeps the browser's session intercepting a moving iframe's aborted request until it is let go", () =>
+    Effect.gen(function*() {
+      const { fail, jobs, moving, pause, state } = yield* continued()
+      yield* moving
+      yield* fail(true)
+      assert.strictEqual(state.browserIntercepts, JSON.stringify(["*"]))
+      jobs.clear()
+      yield* pause("job-2.0", `${origin}/unrelated`, "other")
+      assert.strictEqual(state.moves.size, 0)
+      assert.strictEqual(state.browserIntercepts, "")
+    }).pipe(Effect.scoped))
+
+  it.effect("stops a moving iframe's wait for an aborted request as the target that carried it ends", () =>
+    Effect.gen(function*() {
+      const { fail, moving, page, state, target } = yield* continued()
+      const frame = Tree.addFrame(state, "child", state.frames.get("T1")!, target)
+      const childWire = { ...session, key: "child" } as unknown as ProtocolClient.Session
+      const child: State.TargetEntry = { ...target, kind: "iframe", targetId: "child", session: childWire, frame, page }
+      frame.owner = child
+      state.targets.set(childWire, child)
+      state.targetsById.set("child", child)
+      state.carried.set("R", { ...state.carried.get("R")!, target: child })
+      yield* moving
+      yield* fail(true)
+      assert.strictEqual(state.browserIntercepts, JSON.stringify(["*"]))
+      Targets.register(Kit.handlers<State.Event>())
+        .apply("Inspector.targetCrashed", {}, { state, target: child, received: 1 })
+      yield* state.buffer.flush
+      assert.strictEqual(state.carried.size, 0)
+      assert.strictEqual(state.moves.size, 0)
+      assert.strictEqual(state.browserIntercepts, "")
     }).pipe(Effect.scoped))
 
   it.effect("drops the change at a failure that isn't an abort, without asking", () =>

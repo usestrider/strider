@@ -404,8 +404,6 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
         "carries a header change to the redirect of a keepalive fetch whose document is replaced",
         () =>
           Effect.scoped(Effect.gen(function*() {
-            // Stock WebKit pauses only a redirect's first hop, so no change carries there
-            if (name === "webkit-stock") return
             const { hold, origin, requested, served } = yield* site
             const page = yield* (yield* Browser.newContext()).newPage
             yield* page.route(
@@ -430,12 +428,17 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
                 frame.src = url
               }), fixtureUrl(origin, "<p>second</p>"))
             // Chromium reports the fetch failed as its document goes, and goes on with it
-            if (name === "chromium") yield* failed
+            if (name === "Chromium") yield* failed
             yield* release
             yield* requested("/landed")
             const seen = served.filter((r) => r.path === "/redirect?kept" || r.path === "/landed")
               .map((r) => [r.path, r.headers["x-changed"] ?? null])
-            assert.deepStrictEqual(seen, [["/redirect?kept", "yes"], ["/landed", "yes"]])
+            // A backend that pauses only a redirect's first hop is held to that one
+            if (yield* fullySupports("interception.redirects")) {
+              assert.deepStrictEqual(seen, [["/redirect?kept", "yes"], ["/landed", "yes"]])
+            } else {
+              assert.deepStrictEqual(seen[0], ["/redirect?kept", "yes"])
+            }
           })),
         timeout
       )

@@ -1361,8 +1361,9 @@ const writeIntercepts = Effect.fnUntraced(function*(
  * challenge cancelled, whatever its URL, and goes back to the declared patterns once none does (for credentials,
  * at `Network.responseReceived`, failure, or target end). Only a page that changed a request's headers or answered
  * a challenge pays for it, and only while that window lasts, except for a moving iframe's first request, whose
- * redirects only the browser's session pauses: every page pays until it is answered (`Moving`). A change whose request
- * ends with no report to the page lasts until a later pause finds Chromium without the request (`carried.ts`).
+ * redirects only the browser's session pauses: every page pays until it is answered (`Moving`). A change whose page
+ * aborted the request, or committed another document, lasts until a later pause finds Chromium without it
+ * (`carried.ts`).
  */
 export const carryIntercepts = (state: State, target: TargetEntry) =>
   target.kind === "worker" || target.page === undefined || (rendererGone(target) && target.kind !== "iframe")

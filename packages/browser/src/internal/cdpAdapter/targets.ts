@@ -798,7 +798,7 @@ const dropTargetState = (
   for (const [key, carried] of state.carried) {
     if (carried.target === target) {
       state.carried.delete(key)
-      if (carried.aborted === true) Moving.failed(state, key)
+      if (carried.letGo === "aborted") Moving.failed(state, key)
       droppedCarried = true
     }
   }

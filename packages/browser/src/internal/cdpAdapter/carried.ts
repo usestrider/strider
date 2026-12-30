@@ -2,8 +2,9 @@
  * The header changes a route made that each later hop of a request's redirects carries (`State.carried`), and when one
  * ends. The page's `Network.loadingFailed` isn't the end of a request it aborted: Chromium's browser process goes on
  * with a `keepalive` fetch whose document is replaced, removed, or aborts it, and pauses its redirects. A page that
- * navigates reports nothing at all. So no event says in every case that a request is over, and Chromium is asked
- * whether it still has one: as the page reports it aborted, and as later requests pause.
+ * navigates reports nothing at all. So no event says in every case that a request is over. A change is marked where
+ * its page may have let go of the request, as it reports it aborted or commits another document, and Chromium is
+ * asked whether it still has a marked one: as the page reports the abort, and as later requests pause.
  */
 import * as Effect from "effect/Effect"
 import * as Fetch from "../../cdp/Fetch.ts"
@@ -79,12 +80,23 @@ export const aborted = (state: State, networkId: string) => {
   const entry = state.carried.get(networkId)
   if (entry === undefined) return
   if (entry.pause === undefined) return drop(state, networkId)
-  entry.aborted = true
+  entry.letGo = "aborted"
   ask(state, networkId, entry)
 }
 
 /**
- * A request paused: notes the hop a carried change is at, and asks about each other change this pause is still
+ * A frame committed the document `loaderId` on `target`. The page reports no end for a request it leaves behind as it
+ * navigates, so each change on the target but that document's own request's is marked. Marking one whose request
+ * goes on is harmless: Chromium says it has it.
+ */
+export const committed = (state: State, target: TargetEntry, loaderId: string) => {
+  for (const [networkId, entry] of state.carried) {
+    if (entry.target === target && networkId !== loaderId) entry.letGo ??= "committed"
+  }
+}
+
+/**
+ * A request paused: notes the hop a carried change is at, and asks about each other marked change this pause is still
  * intercepted for.
  */
 export const paused = (
@@ -95,6 +107,21 @@ export const paused = (
 ) => {
   for (const [networkId, entry] of state.carried) {
     if (networkId === params.networkId) entry.pause = { session, requestId: params.requestId }
-    else if (entry.target === target || entry.pause?.session === session) ask(state, networkId, entry)
+    else if (entry.letGo !== undefined && (entry.target === target || entry.pause?.session === session)) {
+      ask(state, networkId, entry)
+    }
+  }
+}
+
+/**
+ * A pause on the browser's `session` of a request that is continued as it is, another page's or one its own session
+ * paused already: asks about each marked change paused on that session. It notes no hop, as this can be a second
+ * pause of a request.
+ */
+export const passed = (state: State, session: ProtocolClient.Session, params: Fetch.RequestPausedParams) => {
+  for (const [networkId, entry] of state.carried) {
+    if (entry.letGo !== undefined && entry.pause?.session === session && networkId !== params.networkId) {
+      ask(state, networkId, entry)
+    }
   }
 }

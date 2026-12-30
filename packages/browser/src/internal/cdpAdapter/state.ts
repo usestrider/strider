@@ -1181,8 +1181,11 @@ export interface CarriedChange {
   readonly change: Kit.HeaderChange
   /** The current hop's pause: its `Fetch` id, and the session that paused it. */
   pause?: { readonly session: ProtocolClient.Session; readonly requestId: string }
-  /** Set once the page reports the request aborted, which Chromium can go on with (`carried.ts`). */
-  aborted?: boolean
+  /**
+   * Set where the page may have let go of the request: it reported it aborted, which Chromium can go on with, or it
+   * committed another document. Chromium is asked whether it still has one so marked (`carried.ts`).
+   */
+  letGo?: "aborted" | "committed" | undefined
   /** Set while Chromium is asked whether it still has the request. */
   asking?: boolean
 }

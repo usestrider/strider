@@ -19,6 +19,7 @@ import * as L1Target from "../../Target.ts"
 import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Urls from "../urls.ts"
+import * as Carried from "./carried.ts"
 import { frameMoved, handBackIntercepts } from "./declare.ts"
 import { frameDocument, isSameDocument, navigationKind, type ReloadKind } from "./mapping.ts"
 import * as Moving from "./moving.ts"
@@ -217,6 +218,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       const { state, target, received } = event
       if (target === undefined) return
       const f = params.frame
+      Carried.committed(state, target, f.loaderId)
       // The main frame's renderer matters only once a setting that renderers share applies to it
       if (
         (target.kind === "iframe" && target.frame?.frameId === f.id) ||
