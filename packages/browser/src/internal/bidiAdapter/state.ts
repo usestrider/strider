@@ -98,10 +98,16 @@ export interface NavigableEntry extends Kit.NavigableNode<NavigableEntry> {
   restoring: {
     readonly navigation: PageNavigation.Id
     readonly arrived: (realm: RealmEntry) => void
-    /** Only events received before this reply may claim the same-document traversal. */
+    /** A successful traversal claims a held history update only if it was received before this reply. */
     readonly sameDocumentThrough?: number | undefined
-    /** Firefox stopped waiting for the traversal before it was done, so later events may still claim it. */
+    /** Set once the reply has settled the history updates held for it. */
+    readonly answered?: boolean | undefined
+    /** Firefox stopped waiting for the traversal before it was done, so later updates may still be its own. */
     readonly timedOut?: boolean | undefined
+    /** Takes a history update that may be the traversal's: holds it, or judges it by its URL after a `timeout`. */
+    readonly offer?: ((update: HistoryUpdate) => void) | undefined
+    /** Applies the held updates to the current document as the page's own. */
+    readonly disown?: (() => void) | undefined
     /** What the restored page's document reported before it was committed. */
     readonly held: Array<HeldEvent>
     /** The page's frames created since the browser replaced its document, which the restored document keeps. */
@@ -227,6 +233,8 @@ export interface DocumentEntry {
   readonly id: L1Target.DocumentId
   readonly navigable: NavigableEntry
   url: string
+  /** Every URL it has had: the one it committed at, and each update's. */
+  readonly urls: Set<string>
   /** The URL its navigation started at. */
   readonly startUrl: string
   generation: number
@@ -330,6 +338,14 @@ export const heldBy = (request: RequestEntry): HeldCommand | undefined => {
     if (held.request === request) return held
   }
   return undefined
+}
+
+/** A `historyUpdated` or `fragmentNavigated` as received. */
+export interface HistoryUpdate {
+  readonly bidi: string | null
+  readonly url: string
+  readonly via: "fragment" | "historyApi"
+  readonly received: number | undefined
 }
 
 /** An event held while a page is restored (`restoredEvents.ts`). */

@@ -469,9 +469,12 @@ describe("BidiAdapter state", () => {
     }))
 
   for (const update of ["historyUpdated", "fragmentNavigated"] as const) {
-    it.effect(`applies a same-document traversal's ${update} at once`, () =>
+    it.effect(`applies a same-document traversal's ${update} once the traversal is answered`, () =>
       Effect.gen(function*() {
-        const { page, document, state } = yield* withPage({ "browsingContext.traverseHistory": Effect.never })
+        const reply = yield* Deferred.make<object>()
+        const { page, document, state } = yield* withPage({
+          "browsingContext.traverseHistory": Deferred.await(reply)
+        })
         const handlers = Kit.handlers<State.Event>()
         Contexts.register(handlers)
         Navigation.register(handlers)
@@ -479,8 +482,11 @@ describe("BidiAdapter state", () => {
         yield* Effect.yieldNow
         const url = "about:blank#earlier"
         handlers.apply(`browsingContext.${update}`, { context: page.bidi, url, timestamp: 1 }, { state, received: 1 })
+        // Nothing says yet whether the traversal or the page made it
+        assert.notStrictEqual(document.url, url)
+        yield* Deferred.succeed(reply, {})
+        yield* Fiber.join(fiber)
         assert.strictEqual(document.url, url)
-        yield* Fiber.interrupt(fiber)
       }))
   }
 
@@ -18243,6 +18249,11 @@ describe("Firefox history traversal whose reply times out", () => {
     Effect.gen(function*() {
       // A busy document processed the traversal only after Firefox stopped polling the index.
       const { back, ended, events, facts, state } = yield* world(() => timedOut)
+      // The document has had the URL being gone back to
+      events.apply("browsingContext.historyUpdated", { url, timestamp: 0 })
+      events.apply("browsingContext.historyUpdated", { url: `${url}before`, timestamp: 1 })
+      yield* state.buffer.flush
+      facts.length = 0
       const id = yield* back
       events.apply("browsingContext.historyUpdated", { url, timestamp: 2 })
       events.apply("browsingContext.historyUpdated", { url: `${url}after`, timestamp: 3 })
@@ -18253,6 +18264,120 @@ describe("Firefox history traversal whose reply times out", () => {
       assert.strictEqual(ends[0]!.outcome._tag, "SameDocument")
       assert.lengthOf(ended(id), 1)
     }))
+
+  const replaced = (path: string) => `${url}${path}`
+  /** The URL updates reported so far, each with the navigation it ended. */
+  const updates = (facts: ReadonlyArray<Adapter.Fact>) =>
+    facts.flatMap((fact) => fact._tag === "DocumentUrlChanged" ? [[fact.url, fact.navigation] as const] : [])
+
+  for (const reply of ["a successful", "a timeout"] as const) {
+    for (const next of ["before", "after"] as const) {
+      // Uncached: Firefox starts and commits the traversal. `after` is possible only for a timeout reply
+      if (reply === "a successful" && next === "after") continue
+      it.effect(`leaves an update to the page when the traversal starts ${next} ${reply} reply`, () =>
+        Effect.gen(function*() {
+          const start = (events: Events) => {
+            events.navigation("navigationStarted", "back")
+            events.navigation("navigationCommitted", "back")
+          }
+          const { back, events, facts, document, outcome, state } = yield* world((events) => {
+            events.apply("browsingContext.historyUpdated", { url: replaced("new"), timestamp: 1 })
+            if (next === "before") start(events)
+            return reply === "a timeout" ? timedOut : Effect.succeed({})
+          })
+          const id = yield* back
+          if (next === "after") start(events)
+          assert.strictEqual((yield* outcome(id))._tag, "Committed")
+          const [update] = updates(facts)
+          assert.strictEqual(update?.[0], replaced("new"))
+          assert.notStrictEqual(update?.[1], id)
+          assert(
+            facts.findIndex((fact) => fact._tag === "DocumentUrlChanged" && fact.document === document.id) <
+              facts.findIndex((fact) => fact._tag === "NavigationStarted" && fact.navigation === id),
+            "applied to the document being left, before the start"
+          )
+          yield* state.buffer.flush
+        }))
+    }
+
+    it.effect(`leaves an update to the page when its main realm is replaced before ${reply} reply`, () =>
+      Effect.gen(function*() {
+        const { back, facts, outcome, document } = yield* world((events) => {
+          events.apply("browsingContext.historyUpdated", { url: replaced("new"), timestamp: 1 })
+          events.restore()
+          return reply === "a timeout" ? timedOut : Effect.succeed({})
+        })
+        const id = yield* back
+        assert.strictEqual((yield* outcome(id))._tag, "Restored")
+        const [update] = updates(facts)
+        assert.strictEqual(update?.[0], replaced("new"))
+        assert.notStrictEqual(update?.[1], id)
+        assert(facts.some((fact) => fact._tag === "DocumentUrlChanged" && fact.document === document.id))
+      }))
+  }
+
+  it.effect("gives a traversal the first update held before a successful reply, and the page the rest", () =>
+    Effect.gen(function*() {
+      const { back, facts, page, outcome } = yield* world((events) => {
+        events.apply("browsingContext.historyUpdated", { url: replaced("first"), timestamp: 1 })
+        events.apply("browsingContext.historyUpdated", { url: replaced("second"), timestamp: 2 })
+        return Effect.succeed({})
+      })
+      const id = yield* back
+      assert.strictEqual((yield* outcome(id))._tag, "SameDocument")
+      const [first, second] = updates(facts)
+      assert.strictEqual(first?.[1], id)
+      assert.notStrictEqual(second?.[1], id)
+      assert.strictEqual(page.document!.url, replaced("second"))
+    }))
+
+  for (const when of ["held before", "arriving after"] as const) {
+    it.effect(`gives a traversal the update ${when} a timeout reply whose URL the document has had`, () =>
+      Effect.gen(function*() {
+        const send = (events: Events) => {
+          // New to the document, showing now, then one it had
+          events.apply("browsingContext.historyUpdated", { url: replaced("new"), timestamp: 2 })
+          events.apply("browsingContext.historyUpdated", { url: replaced("new"), timestamp: 3 })
+          events.apply("browsingContext.historyUpdated", { url: replaced("had"), timestamp: 4 })
+        }
+        const { back, events, facts, page, outcome, state } = yield* world((events) => {
+          if (when === "held before") send(events)
+          return timedOut
+        })
+        events.apply("browsingContext.historyUpdated", { url: replaced("had"), timestamp: 0 })
+        events.apply("browsingContext.historyUpdated", { url, timestamp: 1 })
+        yield* state.buffer.flush
+        facts.length = 0
+        const id = yield* back
+        if (when === "arriving after") send(events)
+        assert.strictEqual((yield* outcome(id))._tag, "SameDocument")
+        assert.deepStrictEqual(updates(facts).map(([, navigation]) => navigation === id), [false, false, true])
+        assert.strictEqual(page.document!.url, replaced("had"))
+        assert.isUndefined(page.restoring)
+      }))
+  }
+
+  for (const ending of ["rejected", "interrupted"] as const) {
+    it.effect(`leaves a held update to the page when the traversal is ${ending}`, () =>
+      Effect.gen(function*() {
+        const sent = yield* Deferred.make<void>()
+        const { facts, page, state } = yield* world((events) => {
+          events.apply("browsingContext.historyUpdated", { url: replaced("new"), timestamp: 1 })
+          return ending === "rejected"
+            ? failure("unknown error", "no")
+            : Effect.andThen(Deferred.succeed(sent, undefined), Effect.never)
+        })
+        const fiber = yield* Effect.forkChild(Navigation.traverse(state, page.id, -1))
+        if (ending === "interrupted") {
+          yield* Deferred.await(sent)
+          assert.lengthOf(updates(facts), 0)
+          yield* Fiber.interrupt(fiber)
+        } else yield* Fiber.await(fiber)
+        yield* state.buffer.flush
+        assert.lengthOf(updates(facts), 1)
+        assert.strictEqual(page.document!.url, replaced("new"))
+      }))
+  }
 
   it.effect("returns a navigation announced only after the reply", () =>
     Effect.gen(function*() {

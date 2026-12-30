@@ -29,6 +29,7 @@ import {
   type Event,
   type HeldCommand,
   type HeldEvent,
+  type HistoryUpdate,
   navigableById,
   type NavigableEntry,
   navigableOf,
@@ -56,41 +57,17 @@ import {
 
 // ── Events ────────────────────────────────────────────────────────────────────────────────────────────────
 
-const sameDocument = (
+/** Reports an update of the current document's URL, as `expected`'s navigation or, with null, the page's own. */
+const updateDocument = (
   state: State,
-  context: string,
-  bidi: string | null,
-  url: string,
-  via: "fragment" | "historyApi",
-  received?: number
+  navigable: NavigableEntry,
+  { bidi, url, via }: HistoryUpdate,
+  expected: Kit.Expected | null,
+  /** Whether a traversal still to be heard from stays in place, as for an update known to be the page's own. */
+  keeps = false
 ) => {
-  const navigable = navigableOf(state, context)
-  const document = navigable?.document
-  if (navigable === undefined || document === undefined) return
-  const known = bidi === null ? undefined : state.navigations.get(bidi)
-  const bound = bidi === null ? undefined : navigable.commandNavigations.get(bidi)
-  let expected: Kit.Expected | null = null
-  // startNavigation consumes an exact reply binding itself. Only claim by URL when neither
-  // live nor reply identity owns this event, so one observation cannot take two reservations.
-  if (known === undefined && bound === undefined) {
-    let index = navigable.expected.list.findIndex((expected) => Kit.normalize(expected.url) === Kit.normalize(url))
-    // Traversal reservations have no destination URL. Only the surviving, unambiguous
-    // traversal owner can claim them, while its command is in flight or after Firefox stopped waiting for it; never
-    // take an older command.
-    if (
-      index < 0 && !navigable.restorationAmbiguous && navigable.restoring !== undefined &&
-      (navigable.restoring.timedOut ||
-        (navigable.traversalCommands.has(navigable.restoring.navigation) &&
-          (received === undefined || navigable.restoring.sameDocumentThrough === undefined ||
-            received < navigable.restoring.sameDocumentThrough)))
-    ) {
-      index = navigable.expected.list.findIndex((expected) =>
-        expected.id === navigable.restoring!.navigation && expected.initiatedAs === "traversal"
-      )
-    }
-    if (index >= 0) expected = navigable.expected.list.splice(index, 1)[0]!
-  }
-  const navigation = known ??
+  const document = navigable.document!
+  const navigation = (bidi === null ? undefined : state.navigations.get(bidi)) ??
     startNavigation(
       state,
       navigable,
@@ -98,9 +75,11 @@ const sameDocument = (
       url,
       via,
       true,
-      expected
+      expected,
+      keeps
     )
   document.url = url
+  document.urls.add(url)
   state.buffer.emit({
     _tag: "DocumentUrlChanged",
     document: document.id,
@@ -114,6 +93,43 @@ const sameDocument = (
     { _tag: "SameDocument", document: document.id, via },
     `bidi:browsingContext.${via === "fragment" ? "fragmentNavigated" : "historyUpdated"}`
   )
+}
+
+const sameDocument = (
+  state: State,
+  context: string,
+  bidi: string | null,
+  url: string,
+  via: "fragment" | "historyApi",
+  received?: number
+) => {
+  const navigable = navigableOf(state, context)
+  if (navigable === undefined || navigable.document === undefined) return
+  const update: HistoryUpdate = { bidi, url, via, received }
+  const known = bidi === null ? undefined : state.navigations.get(bidi)
+  const bound = bidi === null ? undefined : navigable.commandNavigations.get(bidi)
+  let expected: Kit.Expected | null = null
+  // startNavigation consumes an exact reply binding itself. Only claim by URL when neither
+  // live nor reply identity owns this event, so one observation cannot take two reservations.
+  if (known === undefined && bound === undefined) {
+    const index = navigable.expected.list.findIndex((expected) => Kit.normalize(expected.url) === Kit.normalize(url))
+    if (index >= 0) expected = navigable.expected.list.splice(index, 1)[0]!
+    else {
+      // Traversal reservations have no destination URL, and the event doesn't say whether the traversal or the page
+      // made it. The surviving, unambiguous traversal that hasn't been announced settles that
+      const restoring = navigable.restorationAmbiguous ? undefined : navigable.restoring
+      if (
+        restoring !== undefined && (!restoring.answered || restoring.timedOut) &&
+        navigable.expected.list.some((expected) =>
+          expected.id === restoring.navigation && expected.initiatedAs === "traversal"
+        )
+      ) {
+        restoring.offer?.(update)
+        return
+      }
+    }
+  }
+  updateDocument(state, navigable, update, expected)
 }
 
 const readiness = (
@@ -569,6 +585,9 @@ const started = (state: State, navigable: NavigableEntry, params: BrowsingContex
     state.navigations.set(params.navigation, previous)
     return
   }
+  // A start that comes before the traversal's updates have been claimed shows they were the page's own, made on the
+  // document being left
+  if (!closes) navigable.restoring?.disown?.()
   const navigation = startNavigation(
     state,
     navigable,
@@ -1011,15 +1030,59 @@ export const traverse = Effect.fnUntraced(function*(state: State, id: L1Target.N
     )
   }
   const pendingRealm = () => navigable.pendingRealms.find((pending) => !pending.ended && pending.world._tag === "Main")
+  // History updates that may be the traversal's or the page's own, until something shows which
+  const unclaimed: Array<HistoryUpdate> = []
+  const claim = (update: HistoryUpdate) => {
+    const index = navigable.expected.list.findIndex((expected) => expected.id === navigation)
+    updateDocument(state, navigable, update, navigable.expected.list.splice(index, 1)[0]!)
+  }
+  const disown = () => {
+    if (navigable.removed || navigable.document === undefined) return
+    for (const update of unclaimed.splice(0)) updateDocument(state, navigable, update, null, true)
+  }
+  // After a `timeout` reply only a URL this document has had, and isn't showing, can be the traversal's: a
+  // same-document traversal goes to an entry this document made
+  const judge = (update: HistoryUpdate) => {
+    const document = navigable.document!
+    if (document.urls.has(update.url) && document.url !== update.url) claim(update)
+    else updateDocument(state, navigable, update, null, true)
+  }
+  /** Settles what was held once the command is answered. */
+  const answer = () => {
+    restoration.answered = true
+    if (navigable.document === undefined || RestoredEvents.replaced(navigable.document)) return disown()
+    if (restoration.timedOut) {
+      // A claim ends the restoration, which disowns the rest
+      while (unclaimed.length > 0) judge(unclaimed.shift()!)
+      return
+    }
+    const [first] = unclaimed
+    const through = restoration.sameDocumentThrough
+    if (first === undefined) return
+    if (first.received === undefined || through === undefined || first.received < through) claim(unclaimed.shift()!)
+    // All came after a successful reply, so they are the page's own and no traversal is left to hear from
+    else for (const update of unclaimed.splice(0)) updateDocument(state, navigable, update, null)
+  }
   const restoration = {
     navigation,
     sameDocumentThrough: undefined as number | undefined,
+    answered: false,
     timedOut: false,
+    offer: (update: HistoryUpdate) => {
+      // A replaced document's updates are held for the restore (`restoredEvents.ts`) before they reach this
+      if (RestoredEvents.replaced(navigable.document!)) claim(update)
+      else if (restoration.answered) judge(update)
+      else unclaimed.push(update)
+    },
+    disown,
     keptDocument: false,
     held: [] as Array<HeldEvent>,
     created: new Set<NavigableEntry>(),
     destroyed: new Set<string>(),
-    release: () => RestoredEvents.release(state, restoration.held),
+    release: () => {
+      disown()
+      RestoredEvents.release(state, restoration.held)
+    },
     arrived: (realm: RealmEntry) => {
       if (replied) state.buffer.later(complete(realm))
     }
@@ -1057,6 +1120,7 @@ export const traverse = Effect.fnUntraced(function*(state: State, id: L1Target.N
       }
       const index = navigable.expected.list.findIndex((expected) => expected.id === navigation)
       if (index < 0) return
+      disown()
       const [taken] = navigable.expected.list.splice(index, 1)
       const started = startNavigation(state, navigable, `restored:${navigation}`, href, "traversal", false, taken)
       restore(started, realm, href, addFrames)
@@ -1095,8 +1159,8 @@ export const traverse = Effect.fnUntraced(function*(state: State, id: L1Target.N
             })
             : Effect.fail(error)
         ),
-        // Replies bypass the fold worker. Keep ownership until earlier observations are folded,
-        // but fence it at receipt so events received later cannot claim it while the drain waits.
+        // Replies bypass the fold worker. Keep ownership until earlier observations are folded, and note
+        // where the reply came: once it has succeeded, a history update received after it isn't the traversal's.
         Effect.provideService(ProtocolClient.ReplyReceived, (received) => {
           restoration.sameDocumentThrough = received
         }),
@@ -1120,6 +1184,7 @@ export const traverse = Effect.fnUntraced(function*(state: State, id: L1Target.N
     }
     let realm: RealmEntry | undefined
     yield* state.buffer.run(() => {
+      if (navigable.restoring === restoration && !ambiguous && !navigable.removed) answer()
       if (navigable.restoring !== restoration) {
         if (restoration.keptDocument && !navigable.removed) {
           regainWindow(state, navigable)

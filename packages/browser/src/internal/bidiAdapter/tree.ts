@@ -558,6 +558,7 @@ export const commit = (
     id: state.ids.document(),
     navigable,
     url,
+    urls: new Set([url]),
     startUrl: (navigation === undefined ? undefined : state.navigations.get(navigation)?.url) ?? url,
     generation: 0,
     navigation,
@@ -842,13 +843,16 @@ export const startNavigation = (
   sameDocument: boolean,
   /** A command's expectation, already taken; null means no match, undefined takes one here. */
   taken?: { readonly id: PageNavigation.Id; readonly initiatedAs: Adapter.InitiatedAs } | null,
-  /** A close's own start: it takes no command's place, and ends nothing a command waits for. */
-  closes?: boolean
+  /**
+   * Leaves a pending traversal in place: a close's own start, which takes no command's place and ends nothing a
+   * command waits for, or an update known to be the page's own.
+   */
+  keeps?: boolean
 ): NavigationEntry => {
   const bound = navigable.commandNavigations.get(bidi)
   navigable.commandNavigations.delete(bidi)
   const expected = bound ?? (taken === undefined ? Kit.take(navigable.expected, url) : taken)
-  if (!closes && navigable.restoring?.navigation !== expected?.id) cancelRestoration(navigable)
+  if (!keeps && navigable.restoring?.navigation !== expected?.id) cancelRestoration(navigable)
   const initiatedAs = expected?.initiatedAs ?? type
   const navigation: NavigationEntry = {
     id: expected?.id ?? state.ids.navigation(),
