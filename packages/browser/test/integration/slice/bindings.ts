@@ -1,6 +1,6 @@
 /** Host bindings through the public API, one case per rule, on every backend. */
 import { assert, describe, layer } from "@effect/vitest"
-import { Binding, Browser, Expect, Popup, Reason, Route } from "@usestrider/browser"
+import { Binding, Browser, Expect, NetworkRequestEnd, Popup, Reason, Route } from "@usestrider/browser"
 import type { Page } from "@usestrider/browser"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
@@ -399,6 +399,46 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
           assert.strictEqual(yield* page.evaluateInMainWorld(() => typeof (window as any).wait), "undefined")
           yield* registration.remove
         }).pipe(Effect.scoped))
+
+      it.effect(
+        "carries a header change to the redirect of a keepalive fetch whose document is replaced",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            // Stock WebKit pauses only a redirect's first hop, so no change carries there
+            if (name === "webkit-stock") return
+            const { hold, origin, requested, served } = yield* site
+            const page = yield* (yield* Browser.newContext()).newPage
+            yield* page.route(
+              "**/redirect?kept",
+              () => Route.continueWith(HttpClientRequest.setHeader("x-changed", "yes"))
+            )
+            const release = yield* hold("/redirect?kept")
+            const first = `<script>fetch("/redirect?kept", { keepalive: true })</script>`
+            yield* page.goto(
+              fixtureUrl(
+                origin,
+                `<iframe src="${fixtureUrl(origin, first).replaceAll("&", "&amp;")}"></iframe>`
+              ),
+              { waitUntil: "load" }
+            )
+            yield* requested("/redirect?kept")
+            const failed = yield* NetworkRequestEnd.next(page, { url: `${origin}/redirect?kept`, end: "failed" })
+            yield* page.evaluateInMainWorld((url) =>
+              new Promise<void>((resolve) => {
+                const frame = (window as any).document.querySelector("iframe")
+                frame.onload = () => resolve()
+                frame.src = url
+              }), fixtureUrl(origin, "<p>second</p>"))
+            // Chromium reports the fetch failed as its document goes, and goes on with it
+            if (name === "chromium") yield* failed
+            yield* release
+            yield* requested("/landed")
+            const seen = served.filter((r) => r.path === "/redirect?kept" || r.path === "/landed")
+              .map((r) => [r.path, r.headers["x-changed"] ?? null])
+            assert.deepStrictEqual(seen, [["/redirect?kept", "yes"], ["/landed", "yes"]])
+          })),
+        timeout
+      )
 
       it.effect("routes a cross-site iframe's requests from the first once it moves to the page's own site", () =>
         Effect.scoped(Effect.gen(function*() {
