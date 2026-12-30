@@ -349,7 +349,8 @@ const fold = (state: State.State): ProtocolClient.Fold => ({
     }),
   ended: (session, reason) =>
     Effect.suspend(() => {
-      if (state.sideSessions.delete(session)) {
+      // A restored iframe's idle session says by ending that its page was left again (`Targets.ended`)
+      if (state.sideSessions.delete(session) && !state.idleSessions.has(session)) {
         for (const target of state.targets.values()) {
           if (target.bodyMirror === session) {
             target.bodyMirror = undefined
@@ -484,10 +485,11 @@ export const connect = Effect.fnUntraced(
         }
       })
       yield* Declare.applyDownloads(state, defaultEntry).pipe(Effect.ignore)
-      // The native targets of released service workers and cached dedicated workers can outlive their sessions.
+      // The native targets of released service workers, cached dedicated workers, and cached iframes can outlive their
+      // sessions.
       yield* Target.setDiscoverTargets({
         discover: true,
-        filter: [{ type: "service_worker" }, { type: "worker" }, { exclude: true }]
+        filter: [{ type: "service_worker" }, { type: "worker" }, { type: "iframe" }, { exclude: true }]
       })
         .pipe(
           Protocol.on(root),
@@ -594,7 +596,9 @@ export const connect = Effect.fnUntraced(
       closingPages: (wait) => {
         state.closingWait = wait
       },
-      declare: (scope, declaration) => Declare.declare(state, scope, declaration),
+      declare: (scope, declaration) =>
+        // A cached iframe left alone may now have something to keep
+        Declare.declare(state, scope, declaration).pipe(Effect.tap(() => Targets.attachCached(state))),
       captureGuard: { run: (page, effect) => Capture.guard(state, page, effect) },
       screenshot: (page, options) => Capture.screenshot(state, page, options),
       pdf: (page, options) => Capture.pdf(state, page, options),

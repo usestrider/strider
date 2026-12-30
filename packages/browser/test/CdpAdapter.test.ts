@@ -122,6 +122,39 @@ describe("CDP page resynchronization", () => {
     ))
 })
 
+describe("CDP target discovery", () => {
+  // A cross-site iframe the back/forward cache holds with no session is told of as evicted by its target's end alone
+  it.effect("discovers iframe targets, whose ends tell of evictions", () =>
+    withProtocolScheduler(() =>
+      Effect.gen(function*() {
+        const browser = yield* makeBrowser
+        const discovered = yield* Deferred.make<unknown>()
+        yield* Effect.gen(function*() {
+          while (true) {
+            const command = yield* browser.next
+            if (command.method === "Target.setDiscoverTargets") {
+              yield* Deferred.succeed(discovered, command.params?.filter)
+            }
+            const result = command.method === "Browser.getVersion"
+              ? {
+                protocolVersion: "1.3",
+                product: "Chrome/155.0.8059.79",
+                revision: "test",
+                userAgent: "HeadlessChrome",
+                jsVersion: "test"
+              }
+              : command.method === "Target.getBrowserContexts"
+              ? { browserContextIds: [] }
+              : {}
+            yield* browser.receive({ id: command.id, sessionId: command.sessionId, result })
+          }
+        }).pipe(Effect.forkScoped)
+        yield* CdpAdapter.connect(browser.transport, { ownership: "attached", sink: () => Effect.void })
+        assert.deepInclude(yield* Deferred.await(discovered) as Effect.Effect<Array<unknown>>, { type: "iframe" })
+      }).pipe(Effect.scoped)
+    ))
+})
+
 describe("CDP iframe session ending during its sync", () => {
   for (const answered of [false, true]) {
     const when = answered ? " whose replies arrive with its detach" : " whose replies never come"
@@ -8865,9 +8898,10 @@ describe("CDP popup attachment", () => {
       "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/155.0.0.0 Safari/537.36"
   ) {
     const browser = yield* makeBrowser
+    const withheld = new Set<string>()
     const commands: Array<Sent> = []
     const added: Array<Extract<Adapter.Fact, { readonly _tag: "PageAdded" }>> = []
-    const ready = yield* Queue.unbounded<string>()
+    const ready = yield* Queue.unbounded<Target.NavigableId>()
     const frames = new Map<string, { readonly id: string; readonly parentId?: string | undefined }>()
     const resumed = new Map<string, Deferred.Deferred<void>>()
     const reply = (command: Sent, result: object = {}) =>
@@ -8876,6 +8910,7 @@ describe("CDP popup attachment", () => {
       while (true) {
         const command = yield* browser.next
         commands.push(command)
+        if (withheld.has(command.method)) continue
         const targetId = typeof command.params?.targetId === "string" ? command.params.targetId : undefined
         if (command.method === "Browser.getWindowForTarget" && (targetId === undefined || !(targetId in windows))) {
           yield* browser.receive({
@@ -8988,8 +9023,68 @@ describe("CDP popup attachment", () => {
       commands.filter((command) =>
         command.sessionId === sessionId && command.method === "Emulation.setDeviceMetricsOverride"
       ).map((command) => command.params)
-    return { adapter, browser, commands, attach, attachIframe, viewports, added }
+    return { adapter, browser, commands, withheld, attach, attachIframe, viewports, added }
   })
+
+  for (const end of ["closes", "crashes", "disconnects"] as const) {
+    it.effect(`preserves the unanswered key's failure when an iframe detaches and the page ${end}`, () =>
+      withProtocolScheduler((drain) =>
+        Effect.gen(function*() {
+          const { adapter, attach, attachIframe, browser, commands, withheld } = yield* popupHarness("attached", {})
+          const page = yield* attach("S1", "T1", false)
+          yield* attachIframe("S1", "S2", "F1", "T1")
+          yield* drain
+          withheld.add("Input.dispatchKeyEvent")
+          withheld.add("Runtime.evaluate")
+          commands.length = 0
+          const key = {
+            _tag: "Key",
+            key: "a",
+            code: "KeyA",
+            text: Option.none<string>(),
+            modifiers: { alt: false, control: false, meta: false, shift: false },
+            autoRepeat: false
+          } as const
+          // Only a non-final key fails on session loss. A written final key can itself close the page.
+          const pressing = yield* adapter.dispatchInput(page, [
+            { ...key, type: "down" },
+            { ...key, type: "up" }
+          ]).pipe(Effect.flip, Effect.forkScoped)
+          yield* drain
+          assert.isTrue(commands.some((c) => c.method === "Input.dispatchKeyEvent"))
+          yield* browser.receive({
+            sessionId: "S1",
+            method: "Target.detachedFromTarget",
+            params: { sessionId: "S2", targetId: "F1" }
+          })
+          yield* drain
+          const probe = commands.find((c) => c.sessionId === "S1" && c.method === "Runtime.evaluate")
+          assert.isDefined(probe)
+          if (end === "closes") {
+            // The page can reject the evaluation before its session ends. That is no answer to the key.
+            yield* browser.receive({
+              id: probe!.id,
+              sessionId: "S1",
+              error: { code: -32000, message: "Execution context was destroyed." }
+            })
+            yield* drain
+          }
+          assert.isUndefined(pressing.pollUnsafe())
+          assert.lengthOf(commands.filter((c) => c.method === "Input.dispatchKeyEvent"), 1)
+          if (end === "disconnects") {
+            yield* browser.lose("test disconnect")
+          } else if (end === "crashes") {
+            yield* browser.receive({ method: "Inspector.targetCrashed", sessionId: "S1", params: {} })
+          } else {
+            yield* browser.receive({ method: "Target.detachedFromTarget", params: { sessionId: "S1", targetId: "T1" } })
+          }
+          yield* drain
+          const error = yield* Fiber.join(pressing)
+          assert.strictEqual(error.reason._tag, "Gone")
+          assert.lengthOf(commands.filter((c) => c.method === "Input.dispatchKeyEvent"), 1)
+        }).pipe(Effect.scoped)
+      ))
+  }
 
   it.effect("reports the crashed opener's page id when the popup attaches after its session ends", () =>
     withProtocolScheduler((drain) =>

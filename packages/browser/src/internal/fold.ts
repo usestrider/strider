@@ -1385,7 +1385,9 @@ export const make = Effect.fnUntraced(function*(options: {
             reported(fact.navigable, fact.navigation, fact.url)
           }
           if (Option.isSome(page)) {
-            navigation(fact.navigation).navigable = fact.navigable
+            const entry = navigation(fact.navigation)
+            entry.navigable = fact.navigable
+            entry.url = fact.url
             started.set(fact.navigation, {
               navigation: fact.navigation,
               page: page.value,
@@ -1633,6 +1635,10 @@ export const make = Effect.fnUntraced(function*(options: {
               }
               yield* update(document.state, (state) => ({ ...state, readiness: "complete" as const }))
             }
+          }
+          if ("document" in fact.outcome) {
+            const document = documents.get(fact.outcome.document)
+            if (document !== undefined) navigation(fact.navigation).endedUrl = (yield* document.state.get).url
           }
           // The event first, then the outcome: `goto` returns once the outcome is latched, and a `next` its caller
           // subscribes then must not see the navigation `goto` made

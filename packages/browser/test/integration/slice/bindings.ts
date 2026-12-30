@@ -9,6 +9,7 @@ import * as Fiber from "effect/Fiber"
 import * as HttpClientRequest from "effect/http/HttpClientRequest"
 import * as HttpServerResponse from "effect/http/HttpServerResponse"
 import type * as Layer from "effect/Layer"
+import * as Option from "effect/Option"
 import * as Schema from "effect/Schema"
 import * as Scope from "effect/Scope"
 import { site } from "../adapter/harness.ts"
@@ -241,6 +242,115 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
           assert.notStrictEqual(frames[0], page.id)
           assert.strictEqual(yield* outcome(page, "add", [1, 1]), "resolved 2")
         }).pipe(Effect.scoped))
+
+      // Firefox also restores the page, but leaves the iframe's requests in `pageshow` unrouted and loses its binding
+      // calls. WebKit refuses `page.back()`.
+      if (name === "Chromium") {
+        it.effect("serves what a restored page's cross-site iframes do as they show", () =>
+          Effect.gen(function*() {
+            const { crossSite, origin } = yield* site
+            const page = yield* newPage
+            yield* page.exposeBinding("add", numbers, ([a, b]) => Effect.succeed(a + b))
+            yield* page.route(
+              "**/routed",
+              (route) => Route.fulfill(HttpServerResponse.text(`fulfilled ${route.request.headers["x-probe"]}`))
+            )
+            yield* page.emulate({ extraHTTPHeaders: { "x-probe": "header" } })
+            const shows = (frame: string) =>
+              `<script>
+                const tell = (text) => top.postMessage("${frame} " + text, "*")
+                addEventListener("pageshow", (event) => {
+                  if (!event.persisted) return
+                  add(2, 3).then((sum) => tell("add " + sum))
+                  fetch("/routed").then(async (response) => tell(await response.text()))
+                })</script>`
+            // The inner iframe is cross-site to the outer one, which holds it
+            const inner = fixtureUrl(origin, shows("inner"))
+            const outer = fixtureUrl(crossSite, `${shows("outer")}<iframe src="${inner}"></iframe>`)
+            yield* page.goto(
+              fixtureUrl(
+                origin,
+                `<script>onmessage = (e) => document.body.append(Object.assign(document.createElement("li"), { textContent: e.data }))</script><iframe src="${outer}"></iframe>`
+              ),
+              { waitUntil: "load" }
+            )
+            const body = page.locator("body")
+            const round = ["inner add 5", "inner fulfilled header", "outer add 5", "outer fulfilled header"]
+            for (const times of [1, 2]) {
+              yield* page.goto(fixtureUrl(origin, "other"), { waitUntil: "load" })
+              assert.strictEqual(Option.getOrThrow(yield* page.back())._tag, "Restored")
+              yield* Expect.toSatisfy(
+                body,
+                (body, count: number) => body.querySelectorAll("li").length >= count,
+                round.length * times
+              )
+              assert.deepStrictEqual(
+                yield* page.evaluate(() => Array.from(document.querySelectorAll("li"), (li) => li.textContent).sort()),
+                round.flatMap((each) => Array.from({ length: times }, () => each))
+              )
+            }
+            // A restored iframe that moves to the page's own site is routed from its first request on
+            const moved = fixtureUrl(
+              origin,
+              `<script>
+                const ask = async (n) => top.postMessage(n + " " + await (await fetch("/routed")).text(), "*")
+                ask("first")
+                setTimeout(() => ask("later"), 500)</script>`
+            )
+            yield* page.evaluate((url) => {
+              document.querySelector("iframe")!.src = url
+            }, moved)
+            yield* Expect.toSatisfy(
+              body,
+              (body, count: number) => body.querySelectorAll("li").length >= count,
+              round.length * 2 + 2
+            )
+            assert.deepStrictEqual(
+              yield* page.evaluate(() =>
+                Array.from(document.querySelectorAll("li"), (li) => li.textContent).slice(8).sort()
+              ),
+              ["first fulfilled header", "later fulfilled header"]
+            )
+          }).pipe(Effect.scoped))
+
+        it.effect("routes what a cross-site iframe does once a restore of it was cut short", () =>
+          Effect.gen(function*() {
+            const { crossSite, origin } = yield* site
+            const page = yield* newPage
+            const child = fixtureUrl(
+              crossSite,
+              `<script>
+                let shown = 0
+                addEventListener("pageshow", (event) => {
+                  if (!event.persisted) return
+                  const n = ++shown
+                  fetch("/routed").then(async (response) => top.postMessage(n + " " + await response.text(), "*"))
+                })</script>`
+            )
+            const left = fixtureUrl(origin, "left")
+            yield* page.goto(
+              fixtureUrl(
+                origin,
+                `<script>
+                  onmessage = (e) => document.body.append(Object.assign(document.createElement("li"), { textContent: e.data }))
+                  let once = true
+                  onpageshow = (e) => { if (e.persisted && once) { once = false; location.href = ${
+                  JSON.stringify(left)
+                } } }
+                </script><iframe src="${child}"></iframe>`
+              ),
+              { waitUntil: "load" }
+            )
+            yield* page.goto(fixtureUrl(origin, "other"), { waitUntil: "load" })
+            // The restored page leaves again as it shows
+            yield* page.evaluateInMainWorld(() => history.back())
+            yield* Expect.toHaveURL(page, left)
+            yield* page.route("**/routed", () => Route.fulfill(HttpServerResponse.text("fulfilled")))
+            assert.strictEqual(Option.getOrThrow(yield* page.back())._tag, "Restored")
+            // The first restore's request, unrouted, may have been answered before the page left
+            yield* Expect.toHaveText(page.locator("li").filter({ hasText: /^2 / }), "2 fulfilled")
+          }).pipe(Effect.scoped))
+      }
 
       it.effect("reaches a document that was already open", () =>
         Effect.gen(function*() {

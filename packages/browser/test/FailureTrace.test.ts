@@ -1108,6 +1108,21 @@ describe("pointer recipient capture", () => {
     expect(records.map((record) => record.kind)).toEqual(["pointer-capture-installed", "pointer-capture-installed"])
   })
 
+  it("runs the capture script at once only in an iframe it hasn't instrumented", () => {
+    const { tap, injected } = harness()
+    for (const [sessionId, type] of [["s1", "iframe"], ["s2", "iframe"], ["s3", "page"], ["s4", "page"]]) {
+      tap.receive(JSON.stringify({
+        method: "Target.attachedToTarget",
+        params: { sessionId, targetInfo: { targetId: `t-${type}`, type, url: "" } }
+      }))
+    }
+    expect(injected.flatMap((command) =>
+      command.method === "Page.addScriptToEvaluateOnNewDocument"
+        ? [[command.sessionId, command.params.runImmediately]]
+        : []
+    )).toEqual([["s1", true], ["s2", false], ["s3", true], ["s4", true]])
+  })
+
   it("records a rejected install", () => {
     const { tap, injected, records } = harness()
     tap.receive(attached("s1", "page"))

@@ -21,6 +21,7 @@
 import * as Cause from "effect/Cause"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
+import * as Fiber from "effect/Fiber"
 import * as Option from "effect/Option"
 import * as Scope from "effect/Scope"
 import * as Debugger from "../../cdp/Debugger.ts"
@@ -35,11 +36,13 @@ import * as Target from "../../cdp/Target.ts"
 import * as Protocol from "../../protocol/Protocol.ts"
 import * as L1Target from "../../Target.ts"
 import * as Kit from "../adapterKit.ts"
+import * as Declarations from "../declarations.ts"
 import type * as ProtocolClient from "../protocolClient.ts"
 import * as SetupWait from "../setupWait.ts"
 import * as Urls from "../urls.ts"
 import * as WorldNames from "../worldNames.ts"
 import {
+  applyMissedFocus,
   carryIntercepts,
   configureDedicatedWorker,
   configureTarget,
@@ -72,6 +75,8 @@ import {
   type Event,
   forgetWorker,
   type FrameEntry,
+  inheritReported,
+  type KeptFrame,
   loseButton,
   markRequestEventGap,
   type PageEntry,
@@ -248,6 +253,14 @@ const attached = (
       return
     }
     case "iframe": {
+      const kept = state.keptFrames.get(info.targetId)
+      if (kept !== undefined) {
+        if (params.waitingForDebugger) newRenderer(state, kept)
+        // The session asked for, too late to be of use: left idle until its reply detaches it
+        else if (kept.superseded === true) return idle(state, session, received)
+        else if (kept.asked !== true) kept.arrived = session
+        else return attachedKept(state, kept, parent, info, session, received)
+      }
       // A restore brings out-of-process frames back before it commits, under a page whose document is about to be
       // replaced and frames the model doesn't have yet. The session stays held until the restore is over
       const restoring = parent?.page
@@ -268,7 +281,14 @@ const attached = (
       const created = newTarget(state, kind, info, session, known?.page ?? parentFrame?.page ?? parentPage, known)
       const frame = known ??
         (parentFrame === undefined ? undefined : addFrame(state, info.targetId, parentFrame, created))
-      const target = { ...created, frame, attachedBy: parent }
+      const under = created.page === undefined ? undefined : state.navigables.get(created.page.id)?.document?.loaderId
+      const target = { ...created, frame, attachedBy: parent, under }
+      // Chromium's own attach of a restored iframe that was left alone
+      const remembered = state.keptFrames.get(info.targetId)
+      if (remembered !== undefined && remembered.arrived !== undefined) {
+        state.keptFrames.delete(info.targetId)
+        inheritReported(target, remembered.reported)
+      }
       target.event.target = target
       state.targets.set(session, target)
       state.targetsById.set(info.targetId, target)
@@ -427,6 +447,283 @@ const attached = (
   }
 }
 
+/**
+ * Attaches to a cross-site iframe again as soon as its session is detached, which is how Chromium leaves it as its
+ * page goes into the back/forward cache. The attach fails for an iframe that is gone or moved into its parent's
+ * process. Nothing waits on it: the page may go back by itself.
+ */
+const keep = (state: State, target: TargetEntry) => {
+  const page = target.page
+  if (page === undefined || page.ended || page.closing !== undefined || page.target.ended) return
+  // Only an iframe whose page is being left, or has been, can be in the cache
+  if (!isLeft(state, page, target.under)) return
+  const kept: KeptFrame = {
+    page,
+    targetId: target.targetId,
+    parentFrameId: target.frame?.parent?.frameId,
+    loaderId: target.under,
+    reported: target.reported
+  }
+  state.keptFrames.set(target.targetId, kept)
+  if (hasKeepsakes(state, page)) state.buffer.later(Effect.forkIn(ask(state, kept), state.cleanupScope))
+}
+
+/**
+ * Whether a page has a route, a binding, an init script, or an override in force, which its cached iframes need on a
+ * session of their own to have them as they're restored. A viewport is the page's alone, and focus emulation, which
+ * every context declares, is only ever written at the restore.
+ */
+const hasKeepsakes = (state: State, page: PageEntry): boolean => {
+  const where = placement(page)
+  return state.registry.all().some(({ declaration, scope }) =>
+    Declarations.covers(scope, where) && (
+      declaration._tag === "Intercept" || declaration._tag === "InitScript" ||
+      (declaration._tag === "Override" && declaration.override._tag !== "Viewport" &&
+        declaration.override._tag !== "FocusEmulation")
+    )
+  )
+}
+
+const ask = (state: State, kept: KeptFrame): Effect.Effect<void> => {
+  kept.asked = true
+  // On the page's session, which outlives that of an iframe cached along with this one
+  const on = Protocol.on(kept.page.target.session)
+  return Target.attachToTarget({ targetId: kept.targetId as Target.TargetID, flatten: true }).pipe(
+    on,
+    Effect.matchEffect({
+      onFailure: () =>
+        state.control.run(Effect.sync(() => {
+          if (kept.session === undefined && state.keptFrames.get(kept.targetId) === kept) {
+            state.keptFrames.delete(kept.targetId)
+          }
+        })),
+      onSuccess: ({ sessionId }) =>
+        state.control.run(Effect.suspend(() => {
+          kept.explicit = sessionId
+          if (kept.superseded === true) {
+            if (state.keptFrames.get(kept.targetId) === kept) state.keptFrames.delete(kept.targetId)
+            detach(state, kept, sessionId)
+          } else if (kept.idle?.key === kept.explicit) detachSurplus(state, kept)
+          return state.buffer.flush
+        }))
+    })
+  )
+}
+
+/**
+ * Attaches to the cached iframes that were left alone and now have something to keep, as after a route is added while
+ * their page is cached. Ends once their setup is written, so a `back()` after it is covered.
+ */
+export const attachCached = (state: State): Effect.Effect<void> =>
+  Effect.suspend(() => {
+    const waiting = Array.from(state.keptFrames.values()).filter((kept) =>
+      kept.asked !== true && kept.arrived === undefined && !kept.page.ended && !kept.page.target.ended &&
+      isLeft(state, kept.page, kept.loaderId) &&
+      hasKeepsakes(state, kept.page)
+    )
+    return Effect.forEach(
+      waiting,
+      // Apart from the caller: one interrupted once the attach is sent would leave the session unrecognized
+      (kept) =>
+        ask(state, kept).pipe(
+          Effect.andThen(
+            Effect.suspend(() => kept.target === undefined ? Effect.void : state.control.settled(kept.target.session))
+          ),
+          Effect.forkIn(state.cleanupScope),
+          Effect.flatMap(Fiber.join)
+        ),
+      { concurrency: "unbounded", discard: true }
+    )
+  })
+
+/** Whether the page shows another document than the one of `loaderId`, or is on its way to one. */
+const isLeft = (state: State, page: PageEntry, loaderId: string | undefined): boolean => {
+  const main = state.navigables.get(page.id)
+  return main !== undefined && (main.document?.loaderId !== loaderId ||
+    Array.from(main.navigations.values()).some((navigation) => !navigation.sameDocument && !navigation.ended))
+}
+
+const detach = (state: State, kept: KeptFrame, sessionId: Target.SessionID) =>
+  state.buffer.later(
+    Target.detachFromTarget({ sessionId }).pipe(Protocol.on(kept.page.target.session), Effect.ignore)
+  )
+
+/**
+ * A kept iframe attaches held for the debugger: it has moved to a new renderer, and is set up as a new one. A session
+ * asked for and not yet attached is detached once it is, and one already set up goes now.
+ */
+const newRenderer = (state: State, kept: KeptFrame) => {
+  if (kept.asked === true && kept.session === undefined && kept.explicit === undefined) {
+    kept.superseded = true
+    return
+  }
+  state.keptFrames.delete(kept.targetId)
+  const target = kept.target
+  if (target === undefined || target.ended) return
+  const sessionId = target.session.key as string as Target.SessionID
+  // As the session asked for, so its end doesn't ask for another
+  kept.explicit = sessionId
+  endTarget(state, target, new Protocol.SessionEnded({ why: "detached" }))
+  detach(state, kept, sessionId)
+}
+
+/** Lets a session be that nothing is to be done on. */
+const idle = (state: State, session: ProtocolClient.Session, received: number) => {
+  state.sideSessions.add(session)
+  state.control.sync(session, Effect.succeed({ through: received, apply: Effect.void }))
+}
+
+/** The session asked for came second: it is never detached as the page is left, so it can't say when. */
+const detachSurplus = (state: State, kept: KeptFrame) => {
+  const session = kept.idle
+  if (session === undefined) return
+  kept.idle = undefined
+  state.idleSessions.delete(session)
+  detach(state, kept, session.key as string as Target.SessionID)
+}
+
+/**
+ * The first session of a kept iframe is set up as the iframe's, with everything written at once and nothing that runs
+ * script in the document, which would evict a cached page. A second is left idle: two enabled sessions would each
+ * report the same binding call.
+ */
+const attachedKept = (
+  state: State,
+  kept: KeptFrame,
+  parent: TargetEntry | undefined,
+  info: Target.TargetInfo,
+  session: ProtocolClient.Session,
+  received: number
+) => {
+  if (kept.session !== undefined) {
+    kept.idle = session
+    state.idleSessions.set(session, kept)
+    idle(state, session, received)
+    if (kept.explicit === session.key) detachSurplus(state, kept)
+    return
+  }
+  kept.session = session
+  const target: TargetEntry = {
+    ...newTarget(state, "iframe", info, session, kept.page, undefined),
+    attachedBy: parent,
+    under: kept.loaderId,
+    cached: true,
+    kept,
+    contexts: new Map()
+  }
+  target.event.target = target
+  kept.target = target
+  inheritReported(target, kept.reported)
+  state.targets.set(session, target)
+  state.targetsById.set(info.targetId, target)
+  state.control.sync(
+    session,
+    snapshot(state, target, kept.page, false, true, true, Effect.void, true).pipe(Effect.scoped),
+    initialProgressOrCrash
+  )
+  if (kept.restored === true) adopt(state, kept)
+}
+
+/** Lists a restored iframe again, on the session kept for it. */
+const adopt = (state: State, kept: KeptFrame): boolean => {
+  const target = kept.target
+  if (target === undefined) {
+    kept.restored = true
+    return false
+  }
+  if (target.cached !== true || target.ended || kept.page.ended) return false
+  let frame = state.frames.get(kept.targetId)
+  if (frame === undefined) {
+    const parent = kept.parentFrameId === undefined ? undefined : state.frames.get(kept.parentFrameId)
+    if (parent === undefined) return false
+    frame = addFrame(state, kept.targetId, parent, target)
+  }
+  frame.owner = target
+  frame.handedBack = undefined
+  Object.assign(target, { cached: false, frame })
+  handOver(state, frame)
+  // A tree still being read is installed by the session's sync, as any frame's is
+  if (kept.tree !== undefined) {
+    installTree(state, target, kept.tree.frameTree, true, kept.tree.received)
+    // A document that was cached had loaded
+    for (const each of state.frames.values()) {
+      if (each.owner !== target || each.document === undefined || each.document.readiness === "complete") continue
+      each.document.readiness = "complete"
+      reportReadiness(state, each.document, "complete")
+    }
+  }
+  for (const context of Array.from(target.contexts?.values() ?? [])) context.fold()
+  for (const event of target.heard?.splice(0) ?? []) event.fold()
+  state.buffer.later(Effect.forkIn(applyMissedFocus(state, target), state.cleanupScope))
+  return true
+}
+
+/** Lists the iframes kept for a restored document, an outer one before those inside it. */
+const adoptKept = (state: State, page: PageEntry, loaderId: string | undefined) => {
+  const waiting = new Set(
+    Array.from(state.keptFrames.values()).filter((kept) => kept.page === page && kept.loaderId === loaderId)
+  )
+  let progressed = true
+  while (progressed) {
+    progressed = false
+    for (const kept of waiting) {
+      if (!adopt(state, kept)) continue
+      waiting.delete(kept)
+      progressed = true
+    }
+  }
+}
+
+/**
+ * Ends the workers attached under a target whose document is cached again, the innermost first. Each is still
+ * remembered as its document's, so the next restore attaches it anew.
+ */
+const endWorkers = (state: State, parent: TargetEntry) => {
+  for (const worker of Array.from(state.targets.values())) {
+    if (worker.kind !== "worker" || worker.attachedBy !== parent) continue
+    endWorkers(state, worker)
+    const owner = state.workerOwners.get(worker.targetId as Target.TargetID)
+    const sessionId = worker.session.key as string as Target.SessionID
+    endTarget(state, worker, new Protocol.SessionEnded({ why: "detached" }))
+    if (owner !== undefined) state.workerOwners.set(worker.targetId as Target.TargetID, owner)
+    state.buffer.later(Target.detachFromTarget({ sessionId }).pipe(Protocol.on(parent.session), Effect.ignore))
+  }
+}
+
+/** A restored iframe's page was left again, which the kept session, still attached, isn't told. */
+const cacheAgain = (state: State, kept: KeptFrame) => {
+  const target = kept.target
+  if (target === undefined || target.ended || target.cached === true) return
+  // An iframe inside this one was left with it. Its idle session is a child of this one's kept session, which Chromium
+  // doesn't detach as the page is left, so it has no signal of its own
+  for (const inside of state.keptFrames.values()) {
+    if (inside.page === kept.page && inside.parentFrameId === kept.targetId) cacheAgain(state, inside)
+  }
+  endWorkers(state, target)
+  dropInput(state, target)
+  const frame = target.frame
+  if (frame !== undefined && !frame.removed && frame.parent !== undefined && frame.owner === target) {
+    frame.owner = frame.parent.owner
+    // It may be moving to that renderer instead, which the idle session's detach doesn't tell apart (`adopt` unmarks
+    // a frame that was cached)
+    frame.handedBack = true
+    handOver(state, frame)
+  }
+  Object.assign(target, { cached: true, frame: undefined })
+  kept.restored = false
+  kept.idle = undefined
+  kept.tree = undefined
+  const read = target.session.sendSequenced(Page.getFrameTree()).pipe(
+    Effect.flatMap(({ received, result }) =>
+      state.control.run(Effect.sync(() => {
+        kept.tree = { frameTree: result.frameTree, received }
+      }))
+    ),
+    Effect.ignore
+  )
+  state.buffer.later(Effect.forkIn(read, state.cleanupScope))
+}
+
 /** Ends a dedicated worker's hold on evaluations in its realm (allocated in `attached`). */
 const release = (target: TargetEntry): void => {
   if (target.scriptLoaded === undefined) return
@@ -443,25 +740,8 @@ const interceptsWritten = (target: TargetEntry): void => {
   if (target.interceptsWritten !== undefined) Deferred.doneUnsafe(target.interceptsWritten, Effect.void)
 }
 
-/**
- * Drops per-target network, pause, auth, carried-header, drag, and input capture/pointer state, ends non-page
- * obligations for `target`, and returns an out-of-process frame to its parent. Returns whether any carried
- * redirect-header or credential-attempt hold on `target` was dropped, together with any other live targets whose
- * credential-attempt holds were dropped and need their interception reconciled.
- */
-const dropTargetState = (
-  state: State,
-  target: TargetEntry,
-  evidence: string
-): { readonly droppedOwnHold: boolean; readonly surviving: ReadonlySet<TargetEntry> } => {
-  // Its requests' `ExtraInfo` and ends can't come now: their held responses go with the headers they have
-  releaseHeld(
-    state,
-    (request) => request.target === target || request.responder === target || requestScope(request.target) === target
-  )
-  target.prefetchRedirects?.clear()
-  target.proxyAuth?.clear()
-  target.unroutedAuthPauses?.clear()
+/** Drops the input a target holds: a lost button, and its capture, drag, and hover state. */
+const dropInput = (state: State, target: TargetEntry) => {
   loseButton(state, target)
   // Drop input capture, drag, and hover state before returning frame ownership to the parent so `each.owner === target` matches
   if (target.page !== undefined) {
@@ -488,6 +768,28 @@ const dropTargetState = (
     const pendingDrag = state.pendingDrag.get(pageId)
     if (pendingDrag?.source === target) pendingDrag.dead = true
   }
+}
+
+/**
+ * Drops per-target network, pause, auth, carried-header, drag, and input capture/pointer state, ends non-page
+ * obligations for `target`, and returns an out-of-process frame to its parent. Returns whether any carried
+ * redirect-header or credential-attempt hold on `target` was dropped, together with any other live targets whose
+ * credential-attempt holds were dropped and need their interception reconciled.
+ */
+const dropTargetState = (
+  state: State,
+  target: TargetEntry,
+  evidence: string
+): { readonly droppedOwnHold: boolean; readonly surviving: ReadonlySet<TargetEntry> } => {
+  // Its requests' `ExtraInfo` and ends can't come now: their held responses go with the headers they have
+  releaseHeld(
+    state,
+    (request) => request.target === target || request.responder === target || requestScope(request.target) === target
+  )
+  target.prefetchRedirects?.clear()
+  target.proxyAuth?.clear()
+  target.unroutedAuthPauses?.clear()
+  dropInput(state, target)
   let droppedCarried = false
   for (const [key, carried] of state.carried) {
     if (carried.target === target) {
@@ -671,10 +973,31 @@ const reloaded = (state: State, target: TargetEntry) => {
   )
 }
 
+/**
+ * A restore cut short: the page was left again while the session Chromium attached to its iframe was still held, so
+ * the iframe is cached again. Something to keep on it may have been declared while it was held.
+ */
+const leftHeld = (state: State, session: ProtocolClient.Session) => {
+  for (const kept of state.keptFrames.values()) {
+    if (kept.arrived !== session) continue
+    kept.arrived = undefined
+    if (isLeft(state, kept.page, kept.loaderId) && hasKeepsakes(state, kept.page)) {
+      state.buffer.later(Effect.forkIn(ask(state, kept), state.cleanupScope))
+    }
+  }
+}
+
 /** A session ended: its target's realms end, and a page's session takes the page with it. */
 export const ended = (state: State, session: ProtocolClient.Session, reason: Protocol.SessionEnded) => {
+  const idle = state.idleSessions.get(session)
+  if (idle !== undefined) {
+    state.idleSessions.delete(session)
+    if (idle.idle === session && reason.why === "detached") cacheAgain(state, idle)
+    return
+  }
   const target = state.targets.get(session)
   if (target === undefined) {
+    leftHeld(state, session)
     // The browser's session ended: so did every service worker Strider let go of
     if (session.key === undefined) {
       for (const worker of Array.from(state.releasedWorkers.values())) workerDestroyed(state, worker, Kit.closed(state))
@@ -702,6 +1025,20 @@ const endTarget = (state: State, target: TargetEntry, reason: Protocol.SessionEn
   state.buffer.later(restoreSettings(state, target))
   if (state.targetsById.get(target.targetId) === target) state.targetsById.delete(target.targetId)
   if (target.kind === "worker") settleWithoutWorkers(state, target)
+  if (target.kind === "page") {
+    for (const kept of state.keptFrames.values()) {
+      if (kept.page === target.page) state.keptFrames.delete(kept.targetId)
+    }
+  }
+  if (target.kind === "iframe") {
+    if (target.kept !== undefined && state.keptFrames.get(target.targetId) === target.kept) {
+      state.keptFrames.delete(target.targetId)
+    }
+    // The session asked for stays through the cache, so its detach says the iframe is gone
+    if (reason.why === "detached" && (target.kept === undefined || target.kept.explicit !== session.key)) {
+      keep(state, target)
+    }
+  }
   // A service worker Strider let go of runs until Chromium ends it, which `Target.targetDestroyed` reports
   if (target.released === true && reason.why === "detached") {
     state.releasedWorkers.set(target.targetId, target)
@@ -904,7 +1241,7 @@ export const restoreWorkers = (
         return
       }
       const children = Array.from(state.targets.values()).filter((child) =>
-        child.attachedBy === target
+        child.attachedBy === target && child.cached !== true
       )
       yield* Effect.forEach(children, visit, { concurrency: "unbounded", discard: true })
     })
@@ -974,6 +1311,7 @@ export const restoreFrames = (
       for (const each of node.childFrames ?? []) list(each, child)
     }
     for (const each of tree.childFrames ?? []) list(each, frame)
+    adoptKept(state, page, document.loaderId)
     // Across frames, in the order the changes happened. One about a frame that is never listed does nothing
     for (const event of events) {
       if (!dropped.has(event)) event.fold()
@@ -1002,7 +1340,7 @@ export const restoreFrames = (
   const settled = new Set<TargetEntry>()
   const attachedSettled: Effect.Effect<void> = Effect.suspend(() => {
     const waiting = Array.from(state.targets.values()).filter((child) =>
-      child.kind === "iframe" && child.page === page && !settled.has(child)
+      child.kind === "iframe" && child.page === page && child.cached !== true && !settled.has(child)
     )
     if (waiting.length === 0) return Effect.void
     return Effect.forEach(waiting, (child) => {
@@ -1222,6 +1560,11 @@ const snapshot = Effect.fnUntraced(function*(
         result === undefined || target.ended || (gone !== undefined && Deferred.isDoneUnsafe(gone)) ||
         (target.kind === "page" && page?.ended)
       ) return state.buffer.flush
+      // A cached document's frames are listed only once it is restored (`adopt`)
+      if (target.cached === true && target.kept !== undefined) {
+        target.kept.tree = { frameTree: result.frameTree, received }
+        return state.buffer.flush
+      }
       // A resync during a traversal ends the incoming document's lead, since the commit that would may be among what
       // was lost. The tree covers the `Page` events kept for it, but not the contexts of frames it lists: the resync
       // leaves `Runtime` enabled, so Chromium doesn't announce them again
@@ -1628,6 +1971,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     // Discovery also ends native targets whose sessions ended earlier.
     .on(Target.targetDestroyed, (params, { state }) => {
       state.workerOwners.delete(params.targetId)
+      // A cached iframe evicted with no session of Strider's on it is told of here alone
+      if (!state.targetsById.has(params.targetId)) state.keptFrames.delete(params.targetId)
       const released = state.releasedWorkers.get(params.targetId)
       if (released !== undefined) {
         workerDestroyed(state, released, state.browserEnd ?? new L1Target.RealmDestroyed({}))
