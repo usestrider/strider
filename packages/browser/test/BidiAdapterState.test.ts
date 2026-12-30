@@ -18647,11 +18647,11 @@ describe("BidiAdapter traversal that moves an iframe", () => {
   const first = "http://a.example/first"
   const second = "http://a.example/second"
 
-  const rejected = (code: string) =>
+  const rejected = (code: string, method = "browsingContext.traverseHistory") =>
     Effect.fail(
       new Protocol.ProtocolError({
         reason: new Protocol.Rejected({
-          method: "browsingContext.traverseHistory",
+          method,
           reason: "Unrecognized",
           code,
           description: code
@@ -18662,6 +18662,16 @@ describe("BidiAdapter traversal that moves an iframe", () => {
   /** A page with iframes, each of which has gone from `first` to `second`. */
   const framed = Effect.fnUntraced(function*(contexts: ReadonlyArray<string> = ["F1"]) {
     const replies: Array<Deferred.Deferred<void, Protocol.ProtocolError>> = []
+    let reads: Effect.Effect<void, Protocol.ProtocolError> = Effect.void
+    // Firefox resolves a context target against the document current when it runs the expression.
+    const holdReads = (error?: string) => {
+      const gate = Deferred.makeUnsafe<void>()
+      reads = Effect.andThen(
+        Deferred.await(gate),
+        error === undefined ? Effect.void : rejected(error, "script.evaluate")
+      )
+      return Deferred.succeed(gate, undefined)
+    }
     const types = new Map<string, string>()
     const root = {
       key: undefined,
@@ -18672,10 +18682,11 @@ describe("BidiAdapter traversal that moves an iframe", () => {
           return Deferred.await(reply)
         }
         if (command.method !== "script.evaluate") return Effect.succeed({})
-        const value = command.params.expression!.includes("getEntriesByType")
-          ? types.get(command.params.target!.context!)!
-          : "loading"
-        return Effect.succeed({ type: "success", realm: "R", result: { type: "string", value } })
+        const reading = command.params.expression!.includes("getEntriesByType")
+        return Effect.map(reading ? reads : Effect.void, () => {
+          const value = reading ? types.get(command.params.target!.context!)! : "loading"
+          return { type: "success", realm: "R", result: { type: "string", value } }
+        })
       },
       drainObserved: Effect.void
     } as unknown as ProtocolClient.Session
@@ -18798,6 +18809,7 @@ describe("BidiAdapter traversal that moves an iframe", () => {
       request,
       addFrame,
       frameInfo,
+      holdReads,
       traverse,
       answer,
       startedIn,
@@ -18807,6 +18819,93 @@ describe("BidiAdapter traversal that moves an iframe", () => {
       again
     }
   })
+
+  it.effect("does not credit an iframe reload with the next document's history traversal", () =>
+    Effect.gen(function*() {
+      const world = yield* framed()
+      const fiber = yield* world.traverse
+      const resume = world.holdReads()
+      yield* world.start("F1", "reload", second)
+      yield* world.commit("F1", "reload", second, "reload")
+      yield* world.start("F1", "back", first)
+      yield* world.commit("F1", "back", first)
+      yield* world.answer("success")
+      yield* resume
+      assert.strictEqual(yield* world.result(fiber), world.startedIn("F1"))
+    }))
+
+  it.effect("ignores an iframe traversal that started before the command and committed during it", () =>
+    Effect.gen(function*() {
+      const world = yield* framed(["F1", "F2"])
+      yield* world.start("F1", "previous", first)
+      const fiber = yield* world.traverse
+      yield* world.commit("F1", "previous", first)
+      yield* world.start("F2", "back", first)
+      yield* world.commit("F2", "back", first)
+      yield* world.answer("success")
+      assert.strictEqual(yield* world.result(fiber), world.startedIn("F2"))
+    }))
+
+  it.effect("returns the traversal when its iframe immediately replaces the document before the type read", () =>
+    Effect.gen(function*() {
+      const world = yield* framed()
+      const fiber = yield* world.traverse
+      const resume = world.holdReads()
+      yield* world.start("F1", "back", first)
+      const back = world.startedIn("F1")
+      yield* world.commit("F1", "back", first)
+      yield* world.failed("F1", "back", first)
+      const later = "http://a.example/later"
+      yield* world.start("F1", "replace", later)
+      yield* world.commit("F1", "replace", later, "navigate")
+      yield* world.answer("success")
+      yield* resume
+      assert.strictEqual(yield* world.result(fiber), back)
+    }))
+
+  it.effect("returns the iframe traversal when its new document removes the iframe before the type read", () =>
+    Effect.gen(function*() {
+      const world = yield* framed()
+      const fiber = yield* world.traverse
+      const resume = world.holdReads("no such frame")
+      yield* world.start("F1", "back", first)
+      const back = world.startedIn("F1")
+      yield* world.commit("F1", "back", first)
+      yield* world.event("browsingContext.contextDestroyed", world.frameInfo("F1"))
+      yield* world.failed("F1", "back", first)
+      yield* world.answer("success")
+      yield* resume
+      assert.strictEqual(yield* world.result(fiber), back)
+    }))
+
+  it.effect("applies a held replaceState before the page's own history traversal with an iframe present", () =>
+    Effect.gen(function*() {
+      const world = yield* framed()
+      yield* world.history("C1", first)
+      yield* world.history("C1", second)
+      const fiber = yield* world.traverse
+      const reserved = world.page.expected.list[0]!.id
+      yield* world.history("C1", second + "?scroll")
+      yield* world.history("C1", first)
+      yield* world.answer("success")
+      assert.strictEqual(yield* world.result(fiber), reserved)
+      assert.strictEqual(world.page.document!.url, first)
+    }))
+
+  it.effect("does not take a sibling's dismissed prompt for a traversal that starts after the timeout reply", () =>
+    Effect.gen(function*() {
+      const world = yield* framed(["F1", "F2"])
+      const fiber = yield* world.traverse
+      const prompt = { context: "F1", type: "beforeunload", userContext: "default" }
+      yield* world.event("browsingContext.userPromptOpened", { ...prompt, handler: "ignore", message: "" })
+      yield* world.start("F1", "other", "")
+      yield* world.event("browsingContext.userPromptClosed", { ...prompt, accepted: false })
+      yield* world.failed("F1", "other", "")
+      yield* world.answer("timeout")
+      yield* world.start("F2", "back", first)
+      yield* world.commit("F2", "back", first)
+      assert.strictEqual(yield* world.result(fiber), world.startedIn("F2"))
+    }))
 
   for (const reply of ["success", "timeout"] as const) {
     it.effect(`returns the navigation of the iframe that went back, with a ${reply} reply`, () =>
