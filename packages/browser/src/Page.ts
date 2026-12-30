@@ -1908,6 +1908,9 @@ export interface Page extends ReadonlyPage {
    * page's script starts as that dialog returns, such as a `fetch` right after `alert`. Requests that start later
    * are routed.
    *
+   * On Chromium, when an iframe from another site navigates to a `srcdoc`, `blob:`, or `about:blank` document of the
+   * page's own site, the requests that document makes as it starts can miss the page's routes. Later ones are routed.
+   *
    * Cross-origin CORS preflights (`OPTIONS`) differ by browser. On Chromium, a matching request-phase route pauses
    * the `OPTIONS` preflight before the request it precedes; on Firefox, it pauses the request first and pauses the
    * `OPTIONS` preflight only after the request is continued (fulfilling the request skips the preflight); on both, a

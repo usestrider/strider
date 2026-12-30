@@ -378,6 +378,9 @@ export interface UserContext extends ObservedUserContext {
    * page's script starts as that dialog returns, such as a `fetch` right after `alert`. Requests that start later
    * are routed.
    *
+   * On Chromium, when an iframe from another site navigates to a `srcdoc`, `blob:`, or `about:blank` document of the
+   * page's own site, the requests that document makes as it starts can miss the route; later ones are routed.
+   *
    * On Chromium, the cache setting is confirmed before this returns, except on a page a navigation is under way
    * in or a dialog is open on: there it is sent before this returns, and the page has it from the dialog's close,
    * or shortly after the new document commits. A route added while a page is navigating may not keep that new

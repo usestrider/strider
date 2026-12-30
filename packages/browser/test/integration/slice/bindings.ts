@@ -6,13 +6,14 @@ import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
+import * as HttpClientRequest from "effect/http/HttpClientRequest"
 import * as HttpServerResponse from "effect/http/HttpServerResponse"
 import type * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import * as Schema from "effect/Schema"
 import * as Scope from "effect/Scope"
 import { site } from "../adapter/harness.ts"
-import { supports } from "./capabilities.ts"
+import { fullySupports, supports } from "./capabilities.ts"
 import * as SharedContext from "./sharedContext.ts"
 import { newPage } from "./sharedContext.ts"
 
@@ -288,6 +289,28 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
                 round.flatMap((each) => Array.from({ length: times }, () => each))
               )
             }
+            // A restored iframe that moves to the page's own site is routed from its first request on
+            const moved = fixtureUrl(
+              origin,
+              `<script>
+                const ask = async (n) => top.postMessage(n + " " + await (await fetch("/routed")).text(), "*")
+                ask("first")
+                setTimeout(() => ask("later"), 500)</script>`
+            )
+            yield* page.evaluate((url) => {
+              document.querySelector("iframe")!.src = url
+            }, moved)
+            yield* Expect.toSatisfy(
+              body,
+              (body, count: number) => body.querySelectorAll("li").length >= count,
+              round.length * 2 + 2
+            )
+            assert.deepStrictEqual(
+              yield* page.evaluate(() =>
+                Array.from(document.querySelectorAll("li"), (li) => li.textContent).slice(8).sort()
+              ),
+              ["first fulfilled header", "later fulfilled header"]
+            )
           }).pipe(Effect.scoped))
 
         it.effect("routes what a cross-site iframe does once a restore of it was cut short", () =>
@@ -376,6 +399,151 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
           assert.strictEqual(yield* page.evaluateInMainWorld(() => typeof (window as any).wait), "undefined")
           yield* registration.remove
         }).pipe(Effect.scoped))
+
+      it.effect("routes a cross-site iframe's requests from the first once it moves to the page's own site", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const { crossSite, origin, served } = yield* site
+          const page = yield* newPage
+          if (yield* supports("emulation.extraHTTPHeaders")) {
+            yield* page.emulate({ extraHTTPHeaders: { "x-moved": "page" } })
+          }
+          if (yield* supports("emulation.userAgent")) yield* page.emulate({ userAgent: "moved-ua" })
+          yield* page.exposeBinding("add", numbers, ([a, b]) => Effect.succeed(a + b))
+          yield* page.route("**/moved-routed*", () =>
+            Route.fulfill(HttpServerResponse.text(
+              `<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>`,
+              { contentType: "image/svg+xml" }
+            )))
+          // Redirected to a URL no route matches, where the header is carried all the same
+          yield* page.route(
+            "**/redirect?carried",
+            () => Route.continueWith(HttpClientRequest.setHeader("x-carried", "moved"))
+          )
+          const document = `<script>
+            const say = (kind, value) => top.postMessage({ host: location.hostname, kind, value }, "*")
+            const routed = (kind) => fetch("/moved-routed?" + kind).then((r) => r.text())
+              .then((t) => say(kind, t.startsWith("<svg")))
+            routed("first")
+            setTimeout(() => routed("later"), 500)
+            fetch("/redirect?carried").then(() => say("redirected", true))
+            fetch("/headers").then((r) => r.json())
+              .then((h) => say("headers", [h["x-moved"] ?? null, h["user-agent"] === "moved-ua"]))
+            window.add?.(2, 3).then((v) => say("binding", v))
+          </script><img src="/moved-routed?img" onload="say('img', true)" onerror="say('img', false)">`
+          /** What the iframe's document on `host` said, once it has said all six things. */
+          const said = (host: string) =>
+            page.evaluateInMainWorld(
+              (host) =>
+                new Promise<Record<string, unknown>>((resolve) => {
+                  const check = () => {
+                    const got = (window as any).got.filter((message: any) => message.host === host)
+                    if (got.length < 6) return void setTimeout(check, 20)
+                    resolve(Object.fromEntries(got.map((message: any) => [message.kind, message.value])))
+                  }
+                  check()
+                }),
+              host
+            )
+          const expected = {
+            first: true,
+            later: true,
+            img: true,
+            binding: 5,
+            redirected: true,
+            headers: [
+              (yield* supports("emulation.extraHTTPHeaders")) ? "page" : null,
+              yield* supports("emulation.userAgent")
+            ]
+          }
+          yield* page.goto(
+            fixtureUrl(
+              origin,
+              `<script>window.got = []; onmessage = (e) => got.push(e.data)</script>` +
+                `<iframe src="${fixtureUrl(crossSite, document)}"></iframe>`
+            ),
+            { waitUntil: "load" }
+          )
+          assert.deepStrictEqual(yield* said(new URL(crossSite).hostname), expected)
+          yield* page.evaluateInMainWorld((url) => {
+            ;(window as any).document.querySelector("iframe").src = url
+          }, fixtureUrl(origin, document))
+          assert.deepStrictEqual(yield* said(new URL(origin).hostname), expected)
+          // Both documents' redirects reached the server with the route's header
+          assert.strictEqual(
+            served.filter((request) => request.path === "/landed" && request.headers["x-carried"] === "moved").length,
+            2
+          )
+        })))
+
+      it.effect("runs a continuing route once per request while an iframe moves to the page's own site", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const { crossSite, hold, origin, served } = yield* site
+          const handled: Array<string> = []
+          const count = (intercepted: Route.Intercepted<"request">) => {
+            const url = new URL(intercepted.request.url)
+            handled.push(url.pathname + url.search)
+            return Route.continue
+          }
+          const page = yield* newPage
+          yield* page.route("**/moved-continued*", count)
+          yield* page.route("**/landed", count)
+          const other = yield* (yield* Browser.newContext()).newPage
+          yield* other.route("**/moved-continued*", count)
+          yield* other.goto(fixtureUrl(origin, "<p>other</p>"), { waitUntil: "load" })
+          const fetching = (tag: string) => `fetch("/moved-continued?${tag}").then((r) => r.text())`
+          // The moved document also asks for a URL no route matches, which redirects to one a route does
+          const redirected = `fetch("/redirect?moved").then(() => top.postMessage("landed", "*"))`
+          const document = (tag: string) =>
+            `<script>${fetching(tag)}.then(() => top.postMessage("${tag}", "*"));` +
+            `${tag === "home" ? redirected : ""}</script>` +
+            `<img src="/moved-continued?${tag}-img">`
+          yield* page.goto(
+            fixtureUrl(
+              origin,
+              `<script>window.got = []; onmessage = (e) => got.push(e.data)</script>` +
+                `<iframe src="${fixtureUrl(crossSite, document("away"))}"></iframe>`
+            ),
+            { waitUntil: "load" }
+          )
+          const redirect = yield* hold("/redirect?moved")
+          yield* page.evaluateInMainWorld((url) => {
+            ;(window as any).document.querySelector("iframe").src = url
+          }, fixtureUrl(origin, document("home")))
+          yield* other.evaluateInMainWorld(() => fetch("/moved-continued?during").then((r) => r.text()))
+          const heard = (message: string) =>
+            page.evaluateInMainWorld(
+              (message) =>
+                new Promise<void>((resolve) => {
+                  const check = () => (window as any).got.includes(message) ? resolve() : void setTimeout(check, 20)
+                  check()
+                }),
+              message
+            )
+          yield* heard("home")
+          // Redirected only once the iframe's document has loaded under the page's own interception
+          yield* page.evaluateInMainWorld(() => new Promise<void>((resolve) => setTimeout(resolve, 500)))
+          yield* redirect
+          yield* heard("landed")
+          // Well after the move, when only the page's own session intercepts, the iframe's requests are routed still
+          yield* page.evaluateInMainWorld(() =>
+            new Promise<void>((resolve) =>
+              setTimeout(() => {
+                const frame = (window as any).document.querySelector("iframe").contentWindow as Window
+                resolve(frame.fetch("/moved-continued?after").then(() => {}))
+              }, 500)
+            )
+          )
+          yield* other.evaluateInMainWorld(() => fetch("/moved-continued?other-after").then((r) => r.text()))
+          const paths = ["away", "away-img", "home", "home-img", "during", "after", "other-after"]
+            .map((tag) => `/moved-continued?${tag}`).sort()
+          // Where only a redirect's first hop pauses, no route sees the one the moved document is redirected to
+          const landed = (yield* fullySupports("interception.redirects")) ? ["/landed"] : []
+          assert.deepStrictEqual(handled.slice().sort(), [...landed, ...paths])
+          assert.deepStrictEqual(
+            served.map((request) => request.path).filter((path) => path.startsWith("/moved-continued")).sort(),
+            paths
+          )
+        })))
     })
 
     layer(backend, { excludeTestServices: true, timeout })((it) => {
