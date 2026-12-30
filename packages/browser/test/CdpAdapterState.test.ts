@@ -23567,6 +23567,63 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       })
     ))
 
+  const replaced = (frameId: string, path: string) => ({
+    frameId,
+    url: `${url}${path}`,
+    navigationType: "historyApi"
+  })
+
+  it.live("reports history changes across a restored frame and its child in the order received", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        h.trees.current = tree(node("same", `${url}second`, node("child", `${url}third`)))
+        yield* h.leaveAndReturn
+        yield* h.emit("Page.navigatedWithinDocument", replaced("child", "first"))
+        yield* h.emit("Page.navigatedWithinDocument", replaced("same", "second"))
+        yield* h.emit("Page.navigatedWithinDocument", replaced("child", "third"))
+        yield* h.restore
+        yield* h.settle
+        assert.deepStrictEqual(
+          h.facts.flatMap((fact) => fact._tag === "DocumentUrlChanged" ? [fact.url] : []),
+          [`${url}first`, `${url}second`, `${url}third`]
+        )
+      })
+    ))
+
+  it.live("reports the navigation of a frame added inside a restored one and removed before the reply", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        h.trees.current = tree(node("same", `${url}after`))
+        yield* h.leaveAndReturn
+        yield* h.restore
+        yield* h.emit("Page.navigatedWithinDocument", replaced("same", "before"))
+        yield* h.emit("Page.frameAttached", { frameId: "added", parentFrameId: "same" })
+        yield* h.emit("Page.frameNavigated", { frame: { ...frameInfo("added", "L2"), parentId: "same" } })
+        yield* h.emit("Page.frameDetached", { frameId: "added", reason: "remove" })
+        yield* h.emit("Page.navigatedWithinDocument", replaced("same", "after"))
+        yield* h.settle
+        assert.deepStrictEqual(h.ended(), ["Restored", "SameDocument", "Committed", "SameDocument"])
+        assert.deepStrictEqual(h.frames(), [`${url}after`])
+      })
+    ))
+
+  it.live("reports both documents a restored nested frame commits before the tree's reply", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        const commit = (loaderId: string, path: string) => ({
+          frame: { ...frameInfo("child", loaderId, `${url}${path}`), parentId: "same" }
+        })
+        h.trees.current = tree(node("same", undefined, { frame: frameInfo("child", "L3", `${url}two`) }))
+        yield* h.leaveAndReturn
+        yield* h.emit("Page.frameNavigated", commit("L2", "one"))
+        yield* h.emit("Page.frameNavigated", commit("L3", "two"))
+        yield* h.restore
+        yield* h.settle
+        assert.deepStrictEqual(h.ended(), ["Restored", "Committed", "Committed"])
+        assert.deepStrictEqual(h.frames(), [`${url}same`, `${url}two`])
+      })
+    ))
+
   it.live("reports what a restored child logged in pageshow, after its realm", () =>
     run((h) =>
       Effect.gen(function*() {
