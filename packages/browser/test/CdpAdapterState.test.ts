@@ -9144,6 +9144,28 @@ describe("CDP iframes handed back to their page's session", () => {
       assert.deepStrictEqual(harness.browserSent(), ["browser Fetch.enable", "browser Fetch.disable"])
     }).pipe(Effect.scoped))
 
+  it.effect("forgets a fulfilled request while a moved iframe's first request is still unanswered", () =>
+    Effect.gen(function*() {
+      const harness = yield* reportedThenMoved("https://elsewhere.test/start")
+      // The page now intercepts the iframe. A request it fulfills never pauses again on the browser's session.
+      const url = "https://page.test/first"
+      harness.reports("later", url)
+      harness.pauses("later", url, "child", harness.page)
+      yield* harness.delivered
+      const opened = harness.facts.findLast((fact) => fact._tag === "ObligationOpened")!
+      yield* Obligations.resolve(harness.state, opened.obligation, {
+        _tag: "Fulfill",
+        status: 200,
+        headers: {},
+        body: new Uint8Array()
+      })
+      harness.responds("later")
+      harness.finishes("later")
+      yield* harness.delivered
+      assert.notInclude(harness.browserSent(), "browser Fetch.disable")
+      assert.isFalse(harness.state.ownPauses.has("later"))
+    }).pipe(Effect.scoped))
+
   it.effect("pauses every request on the browser's session while a redirect there carries a changed header", () =>
     Effect.gen(function*() {
       const harness = yield* reportedThenMoved("https://page.test/first")
