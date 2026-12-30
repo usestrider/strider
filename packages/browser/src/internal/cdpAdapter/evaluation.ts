@@ -419,8 +419,13 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     })
     // What the browser itself writes to the console, such as a CSP violation, a blocked or failed load, or a
     // deprecation. An entry names no execution context, so it belongs to its worker or else to its page
-    .on(Log.entryAdded, (params, { state, target }) => {
+    .on(Log.entryAdded, function added(params, event) {
+      const { state, target } = event
       if (target === undefined) return
+      if (target.cached === true) {
+        ;(target.heard ??= []).push(deferred(params, event, added))
+        return
+      }
       const entry = params.entry
       if (entry.args !== undefined && entry.args.length > 0) {
         const on = Protocol.on(target.session)

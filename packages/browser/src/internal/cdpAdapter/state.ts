@@ -192,7 +192,7 @@ export interface TargetEntry {
   reported?: Reported | undefined
   /** What the sessions before this one reported, which `Runtime.enable` replays to it. */
   before?: Reported | undefined
-  /** Console calls and exceptions of a cached document, to fold once its contexts have realms again. */
+  /** Console calls, exceptions, and `Log` entries of a cached document, to fold once it is restored. */
   heard?: Array<Deferrable> | undefined
   /** For an out-of-process frame: the loader of the page's document it attached under. */
   readonly under?: string | undefined
