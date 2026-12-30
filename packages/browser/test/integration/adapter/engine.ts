@@ -6128,11 +6128,25 @@ i::before {
 
         it.effect("names use the case and word boundaries of rendered text runs", () =>
           Effect.gen(function*() {
-            const { send } = yield* open(
+            const { adapter, send } = yield* open(
               backend,
               `<style>
 .c { text-transform: capitalize }
 #alternative::before { content: "hel" / "hi " }
+.color::first-letter { color: green }
+.u { text-transform: uppercase }
+.l { text-transform: lowercase }
+.eta::before { content: "ήτα" }
+.super::first-letter { font-variant-position: super }
+.bold::first-letter { font-weight: bold }
+.big, .big::first-letter { font-size: 20px }
+.big h2, .tall h2 { font-size: 30px }
+.tall { font-size: 20px; line-height: 40px }
+.tall::first-letter { line-height: 2 }
+.tint::first-letter { color: var(--cap, green) }
+.face::first-letter { font-family: var(--family, serif) }
+.line { font-size: 20px; line-height: 20px }
+.line::first-letter { font-size: 1lh }
 </style>
 <button data-t class="c">one<div>two</div>three</button>
 <button data-t class="c">one<span style="display:inline-block">two</span>three</button>
@@ -6145,7 +6159,27 @@ i::before {
 <button data-t lang="el" style="text-transform:uppercase">μάιος</button>
 <button data-t lang="el" style="text-transform:uppercase">ήτα ή</button>
 <button data-t lang="az" style="text-transform:uppercase">i</button>
-<button data-t lang="lt" style="text-transform:lowercase">Ì</button>`
+<button data-t lang="lt" style="text-transform:lowercase">Ì</button>
+<div lang="el">
+<h2 data-t class="u color">ήτα</h2>
+<h2 data-t class="u color">άι</h2>
+<h2 data-t class="u color eta"></h2>
+<h2 data-t class="u super">ήτα</h2>
+<h2 data-t class="l color">ΟΣ</h2>
+<div class="u color"><h2 data-t>ήτα</h2></div>
+<div class="u color">x<section><h2 data-t>ήτα</h2></section></div>
+</div>
+<button data-t class="c color">l'eau</button>
+<h2 data-t class="u bold" lang="el">ήτα</h2>
+<div lang="el">
+<div class="color">x<section><h2 data-t class="u">ήτα</h2></section></div>
+<div class="u big">x<section><h2 data-t>ήτα</h2></section></div>
+<div class="u tall">x<section><h2 data-t>ήτα</h2></section></div>
+<div class="tint">x<section><h2 data-t class="u" style="--cap: orange">ήτα</h2></section></div>
+<div class="face">x<section><h2 data-t class="u" style="--family: monospace">ήτα</h2></section></div>
+<div class="line">x<section><h2 data-t class="u" style="line-height: 45px">ήτα</h2></section></div>
+<div class="color" style="width: 1px; word-break: break-all">x<section><h2 data-t class="u">ήτα</h2></section></div>
+</div>`
             )
             assert.deepStrictEqual(namesOf(yield* send(marked)), [
               "One Two Three",
@@ -6158,8 +6192,59 @@ i::before {
               "ΜΑΪΟΣ",
               "ΗΤΑ Ή",
               "İ",
-              "i\u0307\u0300"
+              "i\u0307\u0300",
+              "ΉΤΑ",
+              "ΑΙ",
+              "ΉΤΑ",
+              "ΉΤΑ",
+              "οσ",
+              "ΉΤΑ",
+              "ΗΤΑ",
+              "L'Eau",
+              // An h2 is bold already: Firefox and WebKit can't see a rule that gives the letter nothing new
+              adapter.info.protocol === "cdp" ? "ΉΤΑ" : "ΗΤΑ",
+              // Outer rules that don't reach the h2, though WebKit computes them for its letter
+              "ΗΤΑ",
+              "ΗΤΑ",
+              "ΗΤΑ",
+              // The same outer rule computes to different values on the two blocks
+              "ΗΤΑ",
+              "ΗΤΑ",
+              "ΗΤΑ",
+              // A line break right after the letter is not a rule drawing it apart
+              "ΗΤΑ"
             ])
+          }), timeout)
+
+        it.effect("a rule on the root's first letter does not make later headings look styled", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(
+              backend,
+              `<style>
+html::first-letter { margin: 4px }
+div::first-letter { text-transform: uppercase }
+</style>
+x<div><h2 data-t>hello</h2></div>
+<h2 data-t lang="el" style="text-transform: uppercase">ήτα</h2>`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["Hello", "ΗΤΑ"])
+            const styled = yield* call(
+              `() => {
+                const style = document.querySelector("style")
+                document.body.append(style)
+                style.sheet.insertRule("head::first-letter { margin: 4px }")
+              }`,
+              []
+            )
+            assert(styled._tag === "Value")
+            const both = namesOf(yield* send(marked))
+            const visible = yield* call("() => { document.head.style.cssText = \"display: block; margin: 1px\" }", [])
+            assert(visible._tag === "Value")
+            const displayed = namesOf(yield* send(marked))
+            const removed = yield* call("() => document.head.remove()", [])
+            assert(removed._tag === "Value")
+            assert.deepStrictEqual([both, namesOf(yield* send(marked))], [["Hello", "ΗΤΑ"], ["Hello", "ΗΤΑ"]])
+            assert.deepStrictEqual(displayed, ["Hello", "ΗΤΑ"])
           }), timeout)
 
         it.effect("a name from content reads a block's first letter in its ::first-letter text-transform", () =>
@@ -6171,6 +6256,16 @@ i::before {
 .f::first-letter, .g::first-letter { text-transform: uppercase }
 .cn { text-transform: capitalize }
 .plain::first-letter, .cn::first-letter { text-transform: none }
+.upper::first-letter { text-transform: uppercase }
+.color::first-letter { color: green }
+.same, .same::first-letter { font-size: 20px }
+.same::first-letter { text-transform: uppercase }
+.same h2 { font-size: 30px }
+.relative { font-size: 20px; line-height: 40px }
+.relative::first-letter { text-transform: uppercase; line-height: 2 }
+.relative h2 { font-size: 30px }
+.center::first-letter { background-position: center }
+.styled { color: red; margin: 4px; background: yellow; text-decoration: underline }
 .word::before { content: "aBC " }
 .quote::before { content: "“" }
 .empty::before { content: "" }
@@ -6241,7 +6336,14 @@ i::before {
 <h2 data-t class="f"><ruby>hELLO</ruby></h2>
 <h2 data-t class="f"><ruby><rb>hELLO</rb></ruby></h2>
 <button data-t class="f">x</button>
-<button data-t class="f"><b>h</b>ELLO</button>`
+<button data-t class="f"><b>h</b>ELLO</button>
+<div class="upper"><h2 data-t class="color">hello</h2></div>
+<div class="upper"><section class="color"><h2 data-t>hello</h2></section></div>
+<div class="upper"><h2 data-t class="styled">hello</h2></div>
+<div class="same">x<section><h2 data-t>hello</h2></section></div>
+<div class="relative">x<section><h2 data-t>hello</h2></section></div>
+<div class="upper"><h2 data-t class="center">hello</h2></div>
+<div class="upper"><h2 data-t class="plain">hello</h2></div>`
             )
             assert.deepStrictEqual(namesOf(yield* send(marked)), [
               "Hello",
@@ -6306,7 +6408,16 @@ i::before {
               "Hello",
               // Chromium leaves a first letter that is all of its text node out of these two
               "X",
-              "Hello"
+              "Hello",
+              "hello",
+              "hello",
+              "Hello",
+              "hello",
+              "hello",
+              // A rule that changes no inherited property, which Firefox and WebKit can't see
+              adapter.info.protocol === "cdp" ? "hello" : "Hello",
+              // A rule that gives the letter nothing new, which Firefox and WebKit can't see
+              adapter.info.protocol === "cdp" ? "hello" : "Hello"
             ])
           }), timeout)
 
