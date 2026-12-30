@@ -980,8 +980,8 @@ export interface HandleEntry {
 }
 
 /**
- * An HTML drag Chromium started and the adapter intercepted, until it is dropped, canceled, or its source renderer
- * ends.
+ * An HTML drag Chromium started and the adapter intercepted, until its drop is sent, Chromium has answered its
+ * cancellation, or its source renderer ends.
  */
 export interface DragEntry {
   readonly data: Input.DragData
@@ -992,6 +992,8 @@ export interface DragEntry {
   at: { readonly target: TargetEntry; readonly x: number; readonly y: number } | undefined
   /** Announced after the gesture that started it was released (QUIRKS.md, Q88). */
   readonly stale: boolean
+  /** `Escape` is canceling it: until Chromium answers its `dragCancel`, it is owed one before the next input. */
+  canceling?: boolean | undefined
 }
 
 /**
@@ -1162,8 +1164,8 @@ export interface State extends Kit.Ending {
   readonly groups: Groups.Groups
   readonly connections: Map<string, NetworkConnection.Id>
   /**
-   * HTML drags Chromium started and the adapter intercepted, by page, until they are dropped, canceled, their source
-   * renderer ends, or the page ends.
+   * HTML drags Chromium started and the adapter intercepted, by page, until their drop is sent, Chromium has
+   * answered their cancellation, their source renderer ends, or the page ends.
    */
   readonly drags: Map<L1Target.NavigableId, DragEntry>
   /**

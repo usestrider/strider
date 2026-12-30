@@ -7,8 +7,8 @@ import * as NodeSocket from "@effect/platform-node/NodeSocket"
 import { assert, describe, layer } from "@effect/vitest"
 import {
   Browser,
-  ConsoleMessage,
   BrowserWorker,
+  ConsoleMessage,
   Deadline,
   Dialog,
   Expect,

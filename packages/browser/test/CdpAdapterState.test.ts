@@ -1768,9 +1768,16 @@ describe("CDP input into an iframe that goes away", () => {
       yield* send([Input.buttonUp(input, "left")])
       input.buttons.delete("left")
       yield* Input.recover(input, send)
-      assert.deepStrictEqual(sent, ["page mousePressed", "page dragOver", "page dragCancel", "page mouseReleased"])
+      // The cancellation that was not answered is finished before the release
+      assert.deepStrictEqual(sent, [
+        "page mousePressed",
+        "page dragOver",
+        "page dragCancel",
+        "page dragCancel",
+        "page mouseReleased"
+      ])
       yield* send(Input.type(input, "Escape", "us")!)
-      assert.deepStrictEqual(sent.slice(4), ["page rawKeyDown", "page keyUp"])
+      assert.deepStrictEqual(sent.slice(5), ["page rawKeyDown", "page keyUp"])
     }).pipe(Effect.scoped))
 
   it.effect("cancels a drag whose Escape was cut short before the next key", () =>
@@ -1822,7 +1829,7 @@ describe("CDP input into an iframe that goes away", () => {
       const release = yield* Effect.forkChild(send(events))
       yield* Deferred.await(waiting)
       yield* Fiber.interrupt(release)
-      Input.uncertain(input, "release interrupted", events)
+      Input.owe(input, "release interrupted", Input.owing(events))
       yield* Input.recover(input, send)
       assert.deepStrictEqual(sent, ["page mousePressed", "page dragEnter", "page drop"])
       assert.isFalse(state.drags.has(page.id))
