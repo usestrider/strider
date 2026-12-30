@@ -22960,7 +22960,6 @@ describe("CDP frames of a page the back/forward cache restores", () => {
     const reads = yield* Queue.unbounded<number>()
     const trees: { current: Tree; held: boolean } = { current: tree(), held: false }
     const emit = (method: string, params: object, sessionId = "P") => browser.receive({ method, params, sessionId })
-    let restored = false
     const info = (targetId: string, type: string, extra: object = {}) => ({
       targetId,
       type,
@@ -22994,20 +22993,6 @@ describe("CDP frames of a page the back/forward cache restores", () => {
         if (command.method === "Target.setAutoAttach" && command.sessionId === "outer") {
           yield* attachIframe("inner", "outer", "outer")
         }
-        // Asked again after a restore, Chromium repeats the load of every document
-        if (command.method === "Page.setLifecycleEventsEnabled" && command.sessionId === "P" && restored) {
-          for (const node of trees.current.childFrames ?? []) {
-            const { id, loaderId } = node.frame as { readonly id: string; readonly loaderId: string }
-            for (const frameId of [id, "T1"]) {
-              yield* emit("Page.lifecycleEvent", {
-                frameId,
-                loaderId: frameId === "T1" ? "L1" : loaderId,
-                name: "load",
-                timestamp: 0
-              })
-            }
-          }
-        }
         yield* reply(
           command.method === "Browser.getVersion"
             ? {
@@ -23023,7 +23008,7 @@ describe("CDP frames of a page the back/forward cache restores", () => {
         )
       }
     }).pipe(Effect.forkScoped)
-    yield* CdpAdapter.connect(browser.transport, {
+    const adapter = yield* CdpAdapter.connect(browser.transport, {
       ownership: "attached",
       sink: (fact) => Effect.sync(() => void facts.push(fact))
     })
@@ -23049,9 +23034,9 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       })
       yield* emit("Runtime.executionContextsCleared", {})
     })
-    const restore = Effect.suspend(() => {
-      restored = true
-      return emit("Page.frameNavigated", { frame: frameInfo("T1", "L1", url), type: "BackForwardCacheRestore" })
+    const restore = emit("Page.frameNavigated", {
+      frame: frameInfo("T1", "L1", url),
+      type: "BackForwardCacheRestore"
     })
     const pendingRead = Queue.take(reads)
     const answerTree = Effect.gen(function*() {
@@ -23083,7 +23068,15 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       )
     const realms = () => facts.filter((fact) => fact._tag === "RealmAdded").length
     const messages = () => facts.flatMap((fact) => fact._tag === "ConsoleMessage" ? [fact.message.text] : [])
+    /** The read a restore's caller waits on for its frames and workers. */
+    const listing = Effect.suspend(() => {
+      const outcomes = facts.flatMap((fact) =>
+        fact._tag === "NavigationEnded" && fact.outcome._tag === "Restored" ? [fact.outcome] : []
+      )
+      return adapter.restored(outcomes[0]!.document)
+    })
     return {
+      listing,
       browser,
       facts,
       trees,
@@ -23120,7 +23113,7 @@ describe("CDP frames of a page the back/forward cache restores", () => {
         assert.deepStrictEqual(h.ended(), ["Restored"])
         assert.deepStrictEqual(h.frames(), [`${url}same`])
         assert.strictEqual(h.realms(), 2)
-        // The frame is loaded again, and the page's own load isn't reported anew
+        // The restored frame is loaded, and the page's own load isn't reported anew
         assert.strictEqual(h.facts.filter((fact) => fact._tag === "DocumentReadiness").length, 1)
       })
     ))
@@ -23134,15 +23127,73 @@ describe("CDP frames of a page the back/forward cache restores", () => {
         yield* h.attachIframe("outer", "T1")
         yield* h.restore
         yield* h.answerTree
-        assert.deepStrictEqual(h.ended(), [], "the inner frame isn't set up yet")
+        const listed = yield* h.listing.pipe(Effect.forkScoped)
+        yield* h.settle
+        assert.isUndefined(listed.pollUnsafe(), "the inner frame isn't set up yet")
         yield* h.browser.receive({
           id: yield* h.pendingRead,
           sessionId: "inner",
           result: { frameTree: node("inner", "https://inner.test/") }
         })
-        yield* h.settle
-        assert.deepStrictEqual(h.ended(), ["Restored"])
+        yield* Fiber.join(listed)
         assert.deepStrictEqual(h.frames(), ["https://inner.test/", "https://outer.test/"])
+      })
+    ))
+
+  it.live("reports a restore with workers before a later history change", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        const worker = { targetId: "W", type: "worker", title: "", url: `${url}worker.js`, attached: true }
+        yield* h.emit("Target.attachedToTarget", { sessionId: "W", waitingForDebugger: false, targetInfo: worker })
+        yield* h.settle
+        yield* h.emit("Target.detachedFromTarget", { sessionId: "W", targetId: "W" })
+        yield* h.leaveAndReturn
+        yield* h.restore
+        yield* h.emit("Page.navigatedWithinDocument", {
+          frameId: "T1",
+          url: `${url}#later`,
+          navigationType: "historyApi"
+        })
+        yield* h.settle
+        assert.deepStrictEqual(h.ended(), ["Restored", "SameDocument"])
+      })
+    ))
+
+  it.live("keeps a frame added before an ordinary commit of the traversal", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* h.leaveAndReturn
+        yield* h.emit("Page.frameAttached", { frameId: "early", parentFrameId: "T1" })
+        yield* h.emit("Page.frameNavigated", { frame: frameInfo("T1", "traversal", url), type: "Navigation" })
+        yield* h.settle
+        assert.deepStrictEqual(h.frames(), ["about:blank"])
+        assert.isFalse(h.facts.some((fact) => fact._tag === "NavigableRemoved"))
+      })
+    ))
+
+  it.live("keeps a reopened page with a frame loading until its own load", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        h.trees.current = tree(node("same"))
+        yield* h.leaveAndReturn
+        yield* h.emit("Page.documentOpened", { frame: frameInfo("T1", "L1", url) })
+        yield* h.restore
+        yield* h.settle
+        const of = (page: boolean) => {
+          const documents = new Set(
+            h.facts.flatMap((fact) =>
+              fact._tag === "DocumentCommitted" && (fact.url === url) === page ? [fact.document] : []
+            )
+          )
+          return h.facts.flatMap((fact) =>
+            fact._tag === "DocumentReadiness" && documents.has(fact.document) ? [fact.readiness] : []
+          )
+        }
+        assert.deepStrictEqual(of(true), [])
+        assert.deepStrictEqual(of(false), ["complete"])
+        yield* h.emit("Page.lifecycleEvent", { frameId: "T1", loaderId: "L1", name: "load", timestamp: 0 })
+        yield* h.settle
+        assert.deepStrictEqual(of(true), ["complete"])
       })
     ))
 
@@ -23335,7 +23386,9 @@ describe("CDP frames of a page the back/forward cache restores", () => {
         yield* h.attachIframe("direct", "T1")
         yield* h.restore
         yield* h.settle
-        assert.deepStrictEqual(h.ended(), [])
+        const listed = yield* h.listing.pipe(Effect.forkScoped)
+        yield* h.settle
+        assert.isUndefined(listed.pollUnsafe())
         h.trees.held = false
         yield* h.browser.receive({
           id: yield* h.pendingRead,
@@ -23343,7 +23396,7 @@ describe("CDP frames of a page the back/forward cache restores", () => {
           error: { code: -32000, message: "no tree" }
         })
         yield* h.settle
-        assert.deepStrictEqual(h.ended(), ["Restored"])
+        yield* Fiber.join(listed)
         assert.deepStrictEqual(h.frames(), ["https://direct.test/"])
       })
     ))
@@ -23364,7 +23417,7 @@ describe("CDP frames of a page the back/forward cache restores", () => {
           defaultPrompt: ""
         })
         yield* h.settle
-        assert.deepStrictEqual(h.ended(), ["Restored"])
+        yield* h.listing
         assert.deepStrictEqual(h.frames(), [])
         yield* h.answerTree
         assert.deepStrictEqual(h.frames(), [`${url}same`])
