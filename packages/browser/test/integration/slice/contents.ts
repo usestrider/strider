@@ -7909,6 +7909,8 @@ document.getElementById("form").addEventListener("submit", (event) => {
               const restores = Effect.fnUntraced(
                 function*(traversal: ReturnType<typeof page.back>) {
                   assert.strictEqual(Option.getOrThrow(yield* traversal)._tag, "Restored")
+                  const status = yield* page.status
+                  assert.strictEqual(status._tag === "Open" ? status.document.readiness : status._tag, "complete")
                 }
               )
               // A page must have loaded before it's left, or the browser doesn't keep it to restore

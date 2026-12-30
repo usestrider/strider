@@ -23266,6 +23266,27 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       })
     ))
 
+  it.live("reports a nested frame's pageshow navigation as committed, once", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        const next = { frame: frameInfo("nested", "L2", `${url}next`) }
+        h.trees.current = tree(node("same", undefined, next))
+        yield* h.leaveAndReturn
+        // Before the tree's reply, about a frame whose parent isn't listed yet
+        yield* h.emit("Page.frameStartedNavigating", {
+          frameId: "nested",
+          loaderId: "L2",
+          url: `${url}next`,
+          navigationType: "differentDocument"
+        })
+        yield* h.emit("Page.frameNavigated", { frame: { ...next.frame, parentId: "same" } })
+        yield* h.restore
+        yield* h.settle
+        assert.deepStrictEqual(h.frames(), [`${url}next`, `${url}same`])
+        assert.deepStrictEqual(h.ended(), ["Restored", "Committed"])
+      })
+    ))
+
   it.live("reports a restored frame's pageshow history change even when the tree already shows its URL", () =>
     run((h) =>
       Effect.gen(function*() {
