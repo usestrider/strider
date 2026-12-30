@@ -24708,7 +24708,68 @@ describe("CDP frames of a page the back/forward cache restores", () => {
         yield* hear(h, "kept-child", entry("blocked", 3))
         assert.deepStrictEqual(h.messages(), ["blocked"])
         yield* goBack(h)
-        assert.deepStrictEqual(h.messages(), ["blocked", "blocked"])
+        assert.deepStrictEqual(h.messages(), ["blocked"])
+      })
+    ))
+
+  const cleared = ["Runtime.executionContextsCleared", {}] as const
+  /** An iframe's session that hears `events`. */
+  const attachedAndHeard = Effect.fnUntraced(function*(
+    h: Harness,
+    ...events: ReadonlyArray<readonly [string, object]>
+  ) {
+    yield* h.attachIframe("child", "T1")
+    yield* h.settle
+    yield* hear(h, "child", created, ...events)
+  })
+
+  it.live("reports two messages of one time and content once each, however often they're replayed", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        const both = [consoled("said", 5), threw("Uncaught thrown", 6), entry("blocked", 7)]
+        const twice = [...both, ...both]
+        yield* attachedAndHeard(h, ...twice, cleared, created, ...twice, cleared, created, ...twice)
+        assert.deepStrictEqual(h.messages(), ["said", "blocked", "said", "blocked"])
+        assert.deepStrictEqual(thrown(h), ["thrown", "thrown"])
+      })
+    ))
+
+  it.live("reports a browser message first sent in a later replay, older than ones reported", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* attachedAndHeard(h, entry("later", 5), cleared, created, entry("earlier", 3), entry("later", 5))
+        assert.deepStrictEqual(h.messages(), ["later", "earlier"])
+      })
+    ))
+
+  it.live("doesn't report Chromium's note of the entries its full store no longer shows", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        const note = entry("1 log entries are not shown.", 0)
+        yield* attachedAndHeard(h, entry("first", 1), entry("second", 2))
+        yield* hear(h, "child", cleared, created, note, entry("second", 2), entry("third", 3))
+        assert.deepStrictEqual(h.messages(), ["first", "second", "third"])
+      })
+    ))
+
+  it.live("reports once what two replays a cached iframe's session holds say", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* reportedThenLeft(h, true, entry("blocked", 3))
+        yield* hear(h, "kept-child", created, entry("blocked", 3), cleared, created, entry("blocked", 3))
+        yield* goBack(h)
+        assert.deepStrictEqual(h.messages(), ["blocked"])
+      })
+    ))
+
+  it.live("remembers the last 10,000 messages of a kind, and repeats an older one", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        const all = Array.from({ length: 10_001 }, (_, i) => consoled(`${i}`, i + 1))
+        yield* attachedAndHeard(h, ...all)
+        while (h.messages().length < all.length) yield* h.settle
+        yield* hear(h, "child", cleared, created, all[10_000]!, all[0]!)
+        assert.deepStrictEqual(h.messages().slice(10_000), ["10000", "0"])
       })
     ))
 

@@ -798,6 +798,120 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
         }), timeout)
 
       if (name === "Chromium") {
+        /** A document that causes a browser message, logs, and leaves a rejection unhandled, each naming it. */
+        const reporting = (at: string, name: string, body = "") =>
+          fixtureUrl(
+            at,
+            `<meta http-equiv="Content-Security-Policy" content="img-src 'none'"><body><script>
+            new Image().src = "/blocked-${name}"
+            console.log("say-${name}")
+            Promise.reject(new Error("thrown-${name}"))
+            onpageshow = (event) => { if (event.persisted) new Image().src = "/blocked-shown${name}" }
+            </script>${body}`
+          )
+        const holding = (src: string) =>
+          `<iframe src="${src.replaceAll("&", "&amp;").replaceAll("\"", "&quot;")}"></iframe>`
+        /** What the page's console and uncaught exceptions say of those documents, in no order. */
+        const heard = Effect.fnUntraced(function*(page: Page.Page) {
+          const messages = (yield* ConsoleMessage.history(page)).entries.map((entry) => entry.text)
+          const thrown = (yield* UncaughtException.history(page)).entries.map((entry) => entry.message)
+          return [...messages, ...thrown].flatMap((text) => text.match(/(blocked|say|thrown)-\w+/)?.[0] ?? []).sort()
+        })
+        /** Waits, once run, for a document's browser message and for its rejection, which Chromium reports last. */
+        const arriving = Effect.fnUntraced(function*(page: Page.Page, name: string) {
+          const blocked = yield* ConsoleMessage.next(page, { text: new RegExp("blocked-" + name) })
+          const thrown = yield* UncaughtException.next(page, { message: "thrown-" + name })
+          return Effect.andThen(blocked, thrown)
+        })
+        const each = (names: ReadonlyArray<string>) =>
+          names.flatMap((name) => [`blocked-${name}`, `say-${name}`, `thrown-${name}`])
+
+        it.effect("reports a cross-site iframe's browser message once across its documents and a sibling", () =>
+          Effect.gen(function*() {
+            const { origin, crossSite } = yield* site
+            const page = yield* SharedContext.newPage
+            const first = yield* arriving(page, "first")
+            yield* page.goto(fixtureUrl(origin, holding(reporting(crossSite, "first"))), { waitUntil: "load" })
+            yield* first
+            for (const name of ["second", "third"]) {
+              const logged = yield* arriving(page, name)
+              yield* page.evaluateInMainWorld((src: string) => {
+                document.querySelector("iframe")!.src = src
+              }, reporting(crossSite, name))
+              yield* logged
+            }
+            const logged = yield* arriving(page, "sibling")
+            yield* page.evaluateInMainWorld((src: string) => {
+              document.body.append(Object.assign(document.createElement("iframe"), { src }))
+            }, reporting(crossSite, "sibling"))
+            yield* logged
+            assert.deepStrictEqual(yield* heard(page), each(["first", "second", "sibling", "third"]).sort())
+          }))
+
+        it.effect("reports what restored documents and their iframes said once across back() and forward()", () =>
+          Effect.gen(function*() {
+            const { origin, crossSite } = yield* site
+            const page = yield* SharedContext.newPage
+            // The inner iframe is of the page's own site, so its session is told what the page's is
+            const nested = fixtureUrl(crossSite, holding(reporting(origin, "inner")))
+            const names = ["inner", "main", "next"]
+            const shown: Array<string> = []
+            const restored = Effect.fnUntraced(function*(
+              traverse: typeof page.back,
+              documents: ReadonlyArray<string>
+            ) {
+              // A browser message of the restored document's own comes after those Chromium sends again
+              const waits = yield* Effect.forEach(
+                documents,
+                (name) => ConsoleMessage.next(page, { text: new RegExp("blocked-shown" + name) })
+              )
+              assert.strictEqual(Option.getOrThrow(yield* traverse())._tag, "Restored")
+              yield* Effect.all(waits)
+              shown.push(...documents.map((name) => `blocked-shown${name}`))
+              assert.deepStrictEqual(yield* heard(page), [...each(names), ...shown].sort())
+            })
+            const loaded = yield* Effect.forEach(["inner", "main"], (name) => arriving(page, name))
+            yield* page.goto(reporting(origin, "main", holding(nested)), { waitUntil: "load" })
+            yield* Effect.all(loaded)
+            const next = yield* arriving(page, "next")
+            yield* page.goto(reporting(origin, "next"), { waitUntil: "load" })
+            yield* next
+            yield* restored(page.back, ["inner", "main"])
+            yield* restored(page.forward, ["next"])
+          }).pipe(Effect.scoped))
+
+        it.effect("reports a cross-site iframe's browser warning first sent in a later replay", () =>
+          Effect.gen(function*() {
+            const { origin, crossSite } = yield* site
+            const page = yield* SharedContext.newPage
+            const first = fixtureUrl(
+              crossSite,
+              `<meta http-equiv="Content-Security-Policy" content="script-src 'nonce-YWJj'">
+              <script nonce="YWJj">
+                onpagehide = () => document.head.append(Object.assign(document.createElement("script"), { text: "void 1" }))
+              </script>`
+            )
+            yield* page.goto(fixtureUrl(origin, `<iframe src="${first}"></iframe>`), { waitUntil: "load" })
+            // Chromium first sends the pagehide warning as the third document loads, with a timestamp
+            // earlier than the second document's blocked image.
+            for (const name of ["second", "third"]) {
+              const logged = yield* ConsoleMessage.next(page, { text: new RegExp("blocked-" + name) })
+              yield* page.evaluateInMainWorld(
+                (src: string) => {
+                  document.querySelector("iframe")!.src = src
+                },
+                fixtureUrl(
+                  crossSite,
+                  `<meta http-equiv="Content-Security-Policy" content="img-src 'none'">
+                <script>new Image().src = "/blocked-${name}"</script>`
+                )
+              )
+              yield* logged
+            }
+            const history = yield* ConsoleMessage.history(page)
+            assert.lengthOf(history.entries.filter((entry) => entry.text.includes("Executing inline script")), 1)
+          }))
+
         for (const routed of [true, false]) {
           it.effect(
             `reports a cross-site frame's console messages once across restores, ${
