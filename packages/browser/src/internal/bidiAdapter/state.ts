@@ -81,6 +81,8 @@ export interface NavigableEntry extends Kit.NavigableNode<NavigableEntry> {
   closeRequested: L1Target.PageClosed | undefined
   /** Active `runBeforeUnload` close requests in arrival order, with `closeRequested` kept synced to `[0]`. */
   closeRequests?: Array<L1Target.PageClosed> | undefined
+  /** The commands' navigations still to start as the first of those closes was requested. */
+  closeAfter?: ReadonlySet<PageNavigation.Id> | undefined
   document: DocumentEntry | undefined
   /**
    * Realms held off `document.realms`: replacement main realms and their sandboxes awaiting the next commit,
@@ -96,8 +98,16 @@ export interface NavigableEntry extends Kit.NavigableNode<NavigableEntry> {
   restoring: {
     readonly navigation: PageNavigation.Id
     readonly arrived: (realm: RealmEntry) => void
-    /** Only events received before this reply may claim the same-document traversal. */
+    /** A successful traversal claims a held history update only if it was received before this reply. */
     readonly sameDocumentThrough?: number | undefined
+    /** Set once the reply has settled the history updates held for it. */
+    readonly answered?: boolean | undefined
+    /** Firefox stopped waiting for the traversal before it was done, so later updates may still be its own. */
+    readonly timedOut?: boolean | undefined
+    /** Takes a history update that may be the traversal's: holds it, or judges it by its URL after a `timeout`. */
+    readonly offer?: ((update: HistoryUpdate) => void) | undefined
+    /** Applies the held updates to the current document as the page's own. */
+    readonly disown?: (() => void) | undefined
     /** What the restored page's document reported before it was committed. */
     readonly held: Array<HeldEvent>
     /** The page's frames created since the browser replaced its document, which the restored document keeps. */
@@ -166,9 +176,9 @@ export interface NavigableEntry extends Kit.NavigableNode<NavigableEntry> {
   /** Which of those, by their count, ended leaving its document in place. */
   readonly keptStarts: Set<number>
   /** The documents it had, by last URL: what a restore from the back/forward cache restores. */
-  readonly past: Map<string, L1Target.DocumentId>
+  readonly past: Map<string, PastDocument>
   /** The same documents by the URL their navigation started at, before redirects and the page's own updates. */
-  readonly started: Map<string, L1Target.DocumentId>
+  readonly started: Map<string, PastDocument>
   /**
    * For a new top-level tab whose scripts-off switch is being confirmed: done once the confirmation has decided, and
    * a defect naming the switch when it found scripts on. `createPage` waits on it.
@@ -219,10 +229,22 @@ export interface EmittedLogEntry {
   count: number
 }
 
+/** A document a navigable had: what one restoring it takes over. */
+export interface PastDocument {
+  readonly id: L1Target.DocumentId
+  /** Every URL it had. */
+  readonly urls: ReadonlySet<string>
+}
+
 export interface DocumentEntry {
   readonly id: L1Target.DocumentId
   readonly navigable: NavigableEntry
   url: string
+  /**
+   * Every URL it has had: the one it committed at, each update's, and for a restored document those of the document
+   * it restores. A restored document never seen before has none from before.
+   */
+  readonly urls: Set<string>
   /** The URL its navigation started at. */
   readonly startUrl: string
   generation: number
@@ -326,6 +348,14 @@ export const heldBy = (request: RequestEntry): HeldCommand | undefined => {
     if (held.request === request) return held
   }
   return undefined
+}
+
+/** A `historyUpdated` or `fragmentNavigated` as received. */
+export interface HistoryUpdate {
+  readonly bidi: string | null
+  readonly url: string
+  readonly via: "fragment" | "historyApi"
+  readonly received: number | undefined
 }
 
 /** An event held while a page is restored (`restoredEvents.ts`). */
@@ -537,6 +567,10 @@ export type ObligationEntry =
     readonly prompt: Dialog.PromptId
     readonly context: BrowsingContext.BrowsingContext
     readonly beforeUnload: boolean
+    /** A close that runs `beforeunload` raised it, rather than a navigation. */
+    readonly closes: boolean
+    /** The navigation announced while it was the newest `beforeunload` prompt open on its page. */
+    navigation?: NavigationEntry | undefined
   }
   | {
     readonly _tag: "FileChooser"
@@ -994,6 +1028,7 @@ export const closeLock = (navigable: NavigableEntry) => navigable.closeLock ??= 
 /** Records an active `runBeforeUnload` close request, keeping the earliest active request in `closeRequested`. */
 export const addCloseRequest = (navigable: NavigableEntry, request: L1Target.PageClosed): void => {
   const requests = navigable.closeRequests ??= []
+  if (requests.length === 0) navigable.closeAfter = new Set(navigable.expected.list.map((expected) => expected.id))
   requests.push(request)
   navigable.closeRequested = requests[0]
 }
