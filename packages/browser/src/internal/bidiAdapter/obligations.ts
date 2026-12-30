@@ -427,7 +427,11 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           if (navigable !== undefined) {
             clearCloseRequests(navigable.page)
             // Staying ends a traversal the prompt holds. Firefox reports its failure before or after the answer
-            if (obligation.navigation?.traversal) {
+            // In an iframe the prompt is linked to a navigation only while a traversal of the page watches it, and
+            // staying ends whatever it holds there
+            if (
+              obligation.navigation !== undefined && (obligation.navigation.traversal || navigable.page !== navigable)
+            ) {
               endNavigation(
                 state,
                 obligation.navigation,

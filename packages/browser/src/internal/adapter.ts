@@ -1418,7 +1418,11 @@ export interface AdapterConnection {
     page: Target.NavigableId,
     options: ReloadOptions
   ) => Effect.Effect<PageNavigation.Id, AdapterError>
-  /** Moves through history by `delta` entries; `None` when there is no such entry. */
+  /**
+   * Moves through history by `delta` entries; `None` when there is no such entry. Where the entry moves only an
+   * iframe, the navigation is the iframe's. A backend that learns which only from what the frames do, as BiDi does,
+   * returns once it can tell, so the caller's deadline bounds this call too.
+   */
   readonly traverse: (
     page: Target.NavigableId,
     delta: number,

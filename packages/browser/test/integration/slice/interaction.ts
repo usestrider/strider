@@ -10446,14 +10446,16 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
 
       it.effect("double-clicks, hovers, taps, and holds modifiers where the backend can", () =>
         Effect.gen(function*() {
+          // The hover writes apart from the rest: a tap leaves the mouse on #h, and Chromium hovers it again a frame
+          // later, which would overwrite the tap's text
           const { url } = yield* fixture(() =>
             `<button id="d" ondblclick="${
               say("'double'")
-            }">Twice</button><div id="h" style="width:100px;height:40px" onmouseover="${
-              say("'hovered'")
-            }">Hover</div><button id="t">Touch</button><script>document.getElementById('t').addEventListener('touchstart', (event) => { ${
+            }">Twice</button><div id="h" style="width:100px;height:40px" onmouseover="document.getElementById('over').textContent = 'hovered'">Hover</div><button id="t">Touch</button><script>document.getElementById('t').addEventListener('touchstart', (event) => { ${
               say("'touched'")
-            } })</script><button id="m" onclick="${say("'shift ' + event.shiftKey")}">Modified</button>${out}`
+            } })</script><button id="m" onclick="${
+              say("'shift ' + event.shiftKey")
+            }">Modified</button>${out}<p id="over"></p>`
           )
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* newPage

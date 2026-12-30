@@ -16,6 +16,8 @@ import type { Record } from "./failureTrace.ts"
 
 const binding = "__striderPointerRecipient"
 const world = "strider-pointer-recipients"
+// `mouseover` shows a hover that comes back by itself. No touch event is listed: a listener for one can change how
+// Chromium delivers touches
 const types = [
   "pointerdown",
   "pointerup",
@@ -23,6 +25,7 @@ const types = [
   "mousedown",
   "mouseup",
   "mousemove",
+  "mouseover",
   "click"
 ]
 const limit = 256
@@ -99,6 +102,10 @@ export const pointerTap = (trace: Record): Tap => {
           }
           const { sessionId, targetInfo } = event.params
           if (tap.inject !== undefined && (targetInfo.type === "page" || targetInfo.type === "iframe")) {
+            // Another session on an iframe already instrumented: the iframe may be in the back/forward cache, where
+            // running the script would evict its page, and a restored one still has the first listeners
+            const again = targetInfo.type === "iframe" &&
+              Array.from(sessions.values()).some((each) => each.targetId === targetInfo.targetId)
             sessions.set(sessionId, { targetId: targetInfo.targetId, type: targetInfo.type, url: targetInfo.url })
             if (process.env.STRIDER_POINTER_CAPTURE === "0") {
               trace("pointer-capture-disabled", { sessionId, ...sessions.get(sessionId) })
@@ -108,7 +115,7 @@ export const pointerTap = (trace: Record): Tap => {
             command(tap, sessionId, "Page.addScriptToEvaluateOnNewDocument", {
               source: script,
               worldName: world,
-              runImmediately: true
+              runImmediately: !again
             })
             trace("pointer-capture-installed", { sessionId, ...sessions.get(sessionId) })
           }

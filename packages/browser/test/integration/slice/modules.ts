@@ -797,6 +797,55 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
           }))
         }), timeout)
 
+      if (name === "Chromium") {
+        for (const routed of [true, false]) {
+          it.effect(
+            `reports a cross-site frame's console messages once across restores, ${
+              routed ? "with" : "without"
+            } a route`,
+            () =>
+              Effect.gen(function*() {
+                const { origin, crossSite } = yield* site
+                const page = yield* SharedContext.newPage
+                // With a route, the page has something to keep for its cached iframe
+                if (routed) yield* page.route("**/unused", () => Route.continue)
+                const texts = ConsoleMessage.history(page).pipe(
+                  Effect.map((history) => history.entries.map((each) => each.text))
+                )
+                const frame = fixtureUrl(
+                  crossSite,
+                  `<body><script>console.log("early"); let round = 0
+                  onpagehide = () => console.log("hidden" + ++round)
+                  onpageshow = (event) => {
+                    if (!event.persisted) return
+                    console.log("shown" + round)
+                    parent.postMessage("shown", "*")
+                  }</script>`
+                )
+                yield* page.goto(
+                  fixtureUrl(
+                    origin,
+                    `<script>onmessage = (event) => document.body.append(event.data)</script><iframe src="${frame}"></iframe>`
+                  ),
+                  { waitUntil: "load" }
+                )
+                const expected = ["early"]
+                for (const round of [1, 2]) {
+                  yield* page.goto(`${origin}/empty.html`)
+                  assert.strictEqual(Option.getOrThrow(yield* page.back())._tag, "Restored")
+                  yield* Expect.toSatisfy(
+                    page.locator("body"),
+                    (body, text: string) => body.textContent === text,
+                    "shown".repeat(round)
+                  )
+                  expected.push(`hidden${round}`, `shown${round}`)
+                  assert.deepStrictEqual(yield* texts, expected)
+                }
+              })
+          )
+        }
+      }
+
       it.effect(
         "keeps ready console subscriptions across document replacement and releases their scope",
         () =>
@@ -3526,6 +3575,7 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
             Effect.gen(function*() {
               const { origin, crossSite } = yield* site
               const page = yield* SharedContext.newPage
+              yield* page.route("**/unused", () => Route.continue)
               const outerStarted = yield* BrowserWorker.next(page, { url: `${crossSite}/nesting-worker.js` })
               const innerStarted = yield* BrowserWorker.next(page, { url: `${crossSite}/worker.js` })
               const frame = fixtureUrl(crossSite, "<script>window.worker = new Worker('/nesting-worker.js')</script>")
@@ -3542,6 +3592,9 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
               const restored = workers.find((worker) => worker.url === inner.url)!
               assert.notStrictEqual(restored.realm, inner.realm)
               assert.strictEqual(yield* restored.evaluate(() => Reflect.get(self, "count")), 42)
+
+              yield* page.goto(`${origin}/empty.html`)
+              assert.deepStrictEqual((yield* page.workers).map((worker) => worker.url), [])
             }),
           timeout
         )

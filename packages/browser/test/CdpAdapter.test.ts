@@ -122,6 +122,39 @@ describe("CDP page resynchronization", () => {
     ))
 })
 
+describe("CDP target discovery", () => {
+  // A cross-site iframe the back/forward cache holds with no session is told of as evicted by its target's end alone
+  it.effect("discovers iframe targets, whose ends tell of evictions", () =>
+    withProtocolScheduler(() =>
+      Effect.gen(function*() {
+        const browser = yield* makeBrowser
+        const discovered = yield* Deferred.make<unknown>()
+        yield* Effect.gen(function*() {
+          while (true) {
+            const command = yield* browser.next
+            if (command.method === "Target.setDiscoverTargets") {
+              yield* Deferred.succeed(discovered, command.params?.filter)
+            }
+            const result = command.method === "Browser.getVersion"
+              ? {
+                protocolVersion: "1.3",
+                product: "Chrome/155.0.8059.79",
+                revision: "test",
+                userAgent: "HeadlessChrome",
+                jsVersion: "test"
+              }
+              : command.method === "Target.getBrowserContexts"
+              ? { browserContextIds: [] }
+              : {}
+            yield* browser.receive({ id: command.id, sessionId: command.sessionId, result })
+          }
+        }).pipe(Effect.forkScoped)
+        yield* CdpAdapter.connect(browser.transport, { ownership: "attached", sink: () => Effect.void })
+        assert.deepInclude(yield* Deferred.await(discovered) as Effect.Effect<Array<unknown>>, { type: "iframe" })
+      }).pipe(Effect.scoped)
+    ))
+})
+
 describe("CDP iframe session ending during its sync", () => {
   for (const answered of [false, true]) {
     const when = answered ? " whose replies arrive with its detach" : " whose replies never come"

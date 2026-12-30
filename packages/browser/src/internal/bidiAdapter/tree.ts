@@ -147,10 +147,12 @@ export const cancelRestoration = (navigable: NavigableEntry) => {
  * it, since a failed navigation's error page may still commit.
  */
 const finishRestoration = (navigable: NavigableEntry) => {
-  if (navigable.restoring === undefined) return
-  navigable.restoring.release()
-  navigable.restoring.keptDocument = true
-  Kit.unexpect(navigable.expected, navigable.restoring.navigation)
+  const restoring = navigable.restoring
+  if (restoring === undefined) return
+  // Releasing it resumes a traversal waiting on an iframe, which may give up the record itself
+  restoring.release()
+  restoring.keptDocument = true
+  Kit.unexpect(navigable.expected, restoring.navigation)
   navigable.restoring = undefined
 }
 
@@ -237,6 +239,7 @@ export const removeRealm = (state: State, realm: RealmEntry, reason: L1Target.Cl
   let wasPending = false
   Kit.removeRealm(state.buffer, realm, reason, (realm) => {
     removed = true
+    if (realm.navigable !== undefined) realm.navigable.page.losses++
     realm.heldRegain.clear()
     realm.regainedLogDedupe.clear()
     for (const worker of Array.from(realm.workers)) removeRealm(state, worker, reason)
@@ -433,6 +436,7 @@ export const removeNavigable = (
   // Updates a pending traversal holds are the page's own, applied while it is still there to report them
   navigable.restoring?.disown?.()
   return Kit.removeNavigable(state.buffer, navigable, reason, evidence, (navigable, reason) => {
+    navigable.page.losses++
     cancelRestoration(navigable)
     state.cache.reloads.delete(navigable.bidi)
     if (navigable.page === navigable) Carry.dropPage(state, navigable.bidi)
@@ -469,7 +473,7 @@ export const removeNavigable = (
     state.mouseCapture.delete(navigable.id)
     state.touchCapture.delete(navigable.id)
     state.pointerIn.delete(navigable.id)
-    state.modifiersIn.delete(navigable.id)
+    state.keysIn.delete(navigable.id)
     if (navigable.document !== undefined) {
       navigable.document.emittedLogs.console.clear()
       navigable.document.emittedLogs.javascript.clear()
@@ -556,7 +560,7 @@ export const commit = (
   cancelRestoration(navigable)
   // The page's new document may be in a browsing context of its own, which holds no key. A frame's context keeps its
   // keys across its documents
-  if (navigable.parent === undefined) doubt(state.modifiersIn.get(navigable.id)?.get(navigable.bidi))
+  if (navigable.parent === undefined) doubt(state.keysIn.get(navigable.id)?.get(navigable.bidi))
   navigable.restorationAmbiguous = false
   navigable.navigationAmbiguous = false
   const old = navigable.document
@@ -581,6 +585,7 @@ export const commit = (
   }
   state.documents.set(document.id, document)
   navigable.document = document
+  if (old !== undefined) navigable.page.losses++
   state.buffer.emit({
     _tag: "DocumentCommitted",
     document: document.id,
@@ -624,6 +629,8 @@ export const commit = (
 export const addWindowRealm = (state: State, realm: RealmEntry, document: DocumentEntry) => {
   realm.heldRegain.clear()
   document.realms.add(realm)
+  const { navigable } = document
+  if (navigable.page !== navigable) navigable.page.restoring?.frames?.attached(realm.bidi, document.id)
   if (realm.world._tag === "Main") document.hadMainRealm = true
   state.buffer.announce(realm, {
     _tag: "RealmAdded",
@@ -878,6 +885,7 @@ export const startNavigation = (
     status: undefined,
     ended: false
   }
+  if (!sameDocument && navigable.page !== navigable) navigable.page.restoring?.frames?.started(navigation)
   // It takes the document request Firefox sent before starting it, under another navigation's identity
   const held = expected === null || expected === undefined ? undefined : navigable.heldCommands.get(expected.id)
   if (held !== undefined) {
@@ -1008,6 +1016,7 @@ export const addNavigable = (state: State, info: {
     earlyDocumentRequests: new Map(),
     crossDocumentStarts: 0,
     keptStarts: new Set(),
+    losses: 0,
     removed: false
   }
   state.navigables.set(info.context, navigable)
@@ -1145,7 +1154,7 @@ export const restoreWithFrames = (
         state.buffer.run(() => {
           // A restored page brings back the browsing contexts it was cached with, its frames' too, holding the keys
           // they had then
-          for (const held of state.modifiersIn.get(navigable.id)?.values() ?? []) doubt(held, true)
+          for (const held of state.keysIn.get(navigable.id)?.values() ?? []) doubt(held, true)
           commit((held, ended) => addFrames(state, navigable, tree, held, ended))
         })
       )

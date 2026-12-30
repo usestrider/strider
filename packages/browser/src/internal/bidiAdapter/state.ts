@@ -18,7 +18,6 @@ import type * as Network from "../../bidi-protocol/Network.ts"
 import type * as Script from "../../bidi-protocol/Script.ts"
 import type * as Dialog from "../../Dialog.ts"
 import type * as Download from "../../Download.ts"
-import type * as Keyboard from "../../Keyboard.ts"
 import type * as NetworkRequest from "../../NetworkRequest.ts"
 import * as NetworkResponse from "../../NetworkResponse.ts"
 import type * as PageNavigation from "../../PageNavigation.ts"
@@ -35,6 +34,7 @@ import * as SetupWait from "../setupWait.ts"
 import * as WorldNames from "../worldNames.ts"
 import * as Carry from "./carry.ts"
 import type * as Input from "./input.ts"
+import type * as SubframeTraversal from "./subframeTraversal.ts"
 import * as SystemAccess from "./systemAccess.ts"
 
 // ── Entries ───────────────────────────────────────────────────────────────────────────────────────────────
@@ -109,6 +109,8 @@ export interface NavigableEntry extends Kit.NavigableNode<NavigableEntry> {
     readonly offer?: ((update: HistoryUpdate) => void) | undefined
     /** Applies the held updates to the current document as the page's own. */
     readonly disown?: (() => void) | undefined
+    /** What the page's iframes do meanwhile, where it had any as the command was sent. */
+    readonly frames?: SubframeTraversal.Watch | undefined
     /** What the restored page's document reported before it was committed. */
     readonly held: Array<HeldEvent>
     /** The page's frames created since the browser replaced its document, which the restored document keeps. */
@@ -176,6 +178,8 @@ export interface NavigableEntry extends Kit.NavigableNode<NavigableEntry> {
   crossDocumentStarts: number
   /** Which of those, by their count, ended leaving its document in place. */
   readonly keptStarts: Set<number>
+  /** On a page, how many documents, frames, and realms of its tree have gone. */
+  losses: number
   /** The documents it had, by last URL: what a restore from the back/forward cache restores. */
   readonly past: Map<string, PastDocument>
   /** The same documents by the URL their navigation started at, before redirects and the page's own updates. */
@@ -622,9 +626,9 @@ export interface HandleEntry {
  * Puts in doubt what a context is recorded to hold, where Firefox may hold other keys than the record says: the
  * modifiers recorded as down, or with `all`, every one recorded.
  */
-export const doubt = (held: Map<Keyboard.Modifier, Input.Modifier> | undefined, all = false): void => {
-  for (const [name, { state, value }] of held ?? []) {
-    if (all || state === "down") held!.set(name, { value, state: "unknown" })
+export const doubt = (held: Input.ContextKeys | undefined, all = false): void => {
+  for (const [slot, { state, value }] of held ?? []) {
+    if (typeof slot === "string" && (all || state === "down")) held!.set(slot, { value, state: "unknown" })
   }
 }
 
@@ -681,11 +685,12 @@ export interface State extends Kit.Ending {
    */
   readonly pointerIn: Map<L1Target.NavigableId, NavigableEntry>
   /**
-   * The modifiers each context was last sent down, by page and by the context's BiDi id, which Firefox keeps by the
-   * context a command names, so input gives a context those its events carry (`dispatchInput`). Kept until the page
-   * ends: a frame restored with its page from the back/forward cache brings back the keys it had.
+   * The keys each context was last sent, by page and by the context's BiDi id, which Firefox keeps by the context a
+   * command names, so input gives a context the modifiers its events carry, and releases a key where it is down
+   * (`dispatchInput`). A key other than a modifier is kept only while it may be down. Kept until the page ends: a frame
+   * restored with its page from the back/forward cache brings back the keys it had.
    */
-  readonly modifiersIn: Map<L1Target.NavigableId, Map<string, Map<Keyboard.Modifier, Input.Modifier>>>
+  readonly keysIn: Map<L1Target.NavigableId, Map<string, Input.ContextKeys>>
   readonly navigablesById: Map<L1Target.NavigableId, NavigableEntry>
   /**
    * Navigable ids given out before their navigable is known: an attached browser can list a popup before the page
@@ -839,7 +844,7 @@ export const make = (options: {
     mouseCapture: new Map(),
     touchCapture: new Map(),
     pointerIn: new Map(),
-    modifiersIn: new Map(),
+    keysIn: new Map(),
     endedPages: new Map(),
     documents: new Map(),
     captures: new Set(),

@@ -4,7 +4,8 @@
  * state of their own: the CDP adapter never sent the buttons held, and WebKit's forgot them between calls. One
  * exception is which side of a modifier is held, which an event's flags don't say: stock WebKit's adapter keeps
  * the modifier keys a page holds by code, since each of Automation's states names the keys held. The other is the
- * BiDi adapter's record of the modifiers it left in each browsing context, since Firefox keeps held keys by context.
+ * BiDi adapter's record of the keys it left in each browsing context, the modifiers and any other key that may be
+ * down, since Firefox keeps held keys by context.
  *
  * Modifiers are keys. A gesture that names no modifiers carries the ones held. One that names a list has exactly
  * those: in the same dispatch, it releases the held modifier keys the list leaves out and presses the listed ones not
