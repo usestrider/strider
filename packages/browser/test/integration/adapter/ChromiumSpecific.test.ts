@@ -8,6 +8,7 @@ import { assert, describe, layer } from "@effect/vitest"
 import {
   Browser,
   BrowserWorker,
+  ConsoleMessage,
   Deadline,
   Dialog,
   Expect,
@@ -1969,6 +1970,101 @@ describe("Chromium adapter, CDP only", () => {
               "keydown",
               "keyup"
             ])
+          }).pipe(Effect.provide(recordingDrags(order)))
+        }), timeout)
+
+      it.effect(
+        "ends a drag announced after release in a cross-site iframe before the next key",
+        () =>
+          Effect.gen(function*() {
+            const served = yield* site
+            const backend = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
+              const { transport } = yield* ChromiumLauncher.launch({ startupWindow: true, executablePath: executable })
+              let announcement: string | undefined
+              let released = false
+              // Deliver Chromium's real announcement only once the release is written.
+              return yield* CdpAdapter.connect({
+                ...transport,
+                send: (message) =>
+                  Effect.suspend(() => {
+                    const wire = JSON.parse(message)
+                    if (wire.method === "Input.dispatchMouseEvent" && wire.params.type === "mouseReleased") {
+                      released = true
+                    }
+                    return transport.send(message)
+                  }),
+                messages: transport.messages.pipe(Stream.flatMap((message) => {
+                  if (!released && JSON.parse(message).method === "Input.dragIntercepted") {
+                    announcement = message
+                    return Stream.empty
+                  }
+                  if (released && announcement !== undefined) {
+                    const late = announcement
+                    announcement = undefined
+                    return Stream.make(late, message)
+                  }
+                  return Stream.succeed(message)
+                }))
+              }, { sink, ownership: "launched" })
+            }))
+            yield* Effect.gen(function*() {
+              const page = yield* Browser.newPage()
+              const fixture = (origin: string, html: string) => `${origin}/fixture?html=${encodeURIComponent(html)}`
+              // This listener precedes the adapter's watcher, so it cannot confirm the drag before the release.
+              const child = fixture(
+                served.crossSite,
+                "<script>addEventListener('dragstart',e=>{e.dataTransfer.setData('text/plain','x');" +
+                  "e.stopImmediatePropagation()},true);ondragend=()=>document.title+='end';" +
+                  "onkeyup=e=>document.title+=e.code</script>" +
+                  "<div id='source' draggable='true' style='position:absolute;left:10px;top:10px;width:40px;height:40px'>Source</div>"
+              )
+              yield* page.goto(
+                fixture(
+                  served.origin,
+                  `<iframe style="margin:30px;width:300px;height:200px" src="${child}"></iframe>` +
+                    "<div id='target' style='position:absolute;left:500px;top:50px;width:80px;height:80px'>Target</div>"
+                ),
+                { waitUntil: "load" }
+              )
+              const frame = page.frame(page.locator("iframe"))
+              yield* frame.locator("#source").dragTo(page.locator("#target"), { steps: 1 })
+              yield* page.keyboard.press("x")
+              assert.strictEqual(yield* (yield* frame.resolve).evaluateInMainWorld(() => document.title), "endKeyX")
+            }).pipe(Effect.provide(backend))
+          }),
+        timeout
+      )
+
+      it.effect("ends a drag whose Escape was cut short during dragleave", () =>
+        Effect.gen(function*() {
+          const served = yield* site
+          const order: Array<string> = []
+          yield* Effect.gen(function*() {
+            const page = yield* Browser.newPage()
+            // The handler stays busy, so that the Escape waiting for its answer is cut short during it
+            const fixture = dragFixture +
+              "<script>window.order=[];for(const t of ['keydown','keyup','mouseup','dragend'])" +
+              "addEventListener(t,(e)=>order.push(t+(e.code||'')),true);" +
+              "target.addEventListener('dragleave',()=>{order.push('dragleave');console.log('busy');" +
+              "const end=performance.now()+700;while(performance.now()<end){}},{once:true})</script>"
+            yield* page.goto(`${served.origin}/fixture?html=${encodeURIComponent(fixture)}`, { waitUntil: "load" })
+            yield* page.locator("#source").hover()
+            yield* Effect.scoped(Effect.gen(function*() {
+              const mouse = yield* page.mouse.hold("left")
+              yield* page.locator("#target").hover()
+              const escape = yield* Effect.forkChild(page.keyboard.press("Escape"))
+              yield* ConsoleMessage.history(page).pipe(
+                Effect.repeat({ until: (log) => log.entries.some((message) => message.text === "busy") })
+              )
+              yield* Fiber.interrupt(escape)
+              yield* mouse.release
+            }))
+            yield* page.keyboard.press("x")
+            assert.deepStrictEqual(
+              yield* page.evaluateInMainWorld(() => (window as any).order),
+              ["dragleave", "dragend", "mouseup", "keydownKeyX", "keyupKeyX"],
+              order.join(", ")
+            )
           }).pipe(Effect.provide(recordingDrags(order)))
         }), timeout)
 

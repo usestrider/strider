@@ -62,11 +62,14 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     // Chromium hands an intercepted drag to the client, which finishes it with drag events
     if (target?.page !== undefined && !target.page.ended) {
       const pageId = target.page.id
-      const stale = (state.heldButtons.get(pageId) ?? 0) === 0
+      // Only a held move starts a drag, so it is that move's press, and no later one, whose release can finish it
+      const press = state.heldMove.get(pageId)
+      const stale = (state.heldButtons.get(pageId) ?? 0) === 0 ||
+        (press?.id !== undefined && press.id !== state.pressedAt.get(pageId)?.id)
       const pending = state.pendingDrag.get(pageId)
       if (pending !== undefined) {
         if (pending.holding !== undefined) {
-          pending.holding.push({ data: params.data, entered: false, at: undefined, stale })
+          pending.holding.push({ data: params.data, press, entered: false, at: undefined, stale })
           return
         }
         state.pendingDrag.delete(pageId)
@@ -74,6 +77,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       }
       state.drags.set(pageId, {
         data: params.data,
+        press,
         ...(pending === undefined ? {} : { source: pending.source }),
         entered: false,
         at: undefined,
@@ -135,19 +139,52 @@ const dragEvents = Effect.fnUntraced(function*(
         modifiers: modifierBits(event.modifiers)
       }).pipe(Protocol.on(sent.target.session))
     )
-  if (event.type === "up") {
-    state.drags.delete(page.id)
-    if (event.buttons === 0) releasePress(state, page)
-  }
   drag.at = { target: sent.target, ...Matrix.local(sent, event.x, event.y) }
   if (!drag.entered) {
     drag.entered = true
     yield* dragEvent("dragEnter")
     if (event.type !== "up") return
   }
-  // Once the drop is sent, the drag has used up the release, whether or not the drop is answered
-  if (event.type === "up") dropping?.()
+  // Once the drop is sent, the drag has used up the release, whether or not the drop is answered. Until then both stay
+  // on record, so that a release cut short while entering the target still owes the drop
+  if (event.type === "up") {
+    state.drags.delete(page.id)
+    if (event.buttons === 0) releasePress(state, page)
+    dropping?.()
+  }
   yield* dragEvent(event.type === "up" ? "drop" : "dragOver")
+})
+
+/**
+ * Where a drag's `dragCancel` goes: where its last drag event went, or else its source, or else where its press went,
+ * while one of them lives.
+ */
+const cancelPoint = (state: State, drag: DragEntry): DragEntry["at"] => {
+  const live = (target: TargetEntry) => state.targets.get(target.session) === target && !rendererGone(target)
+  if (drag.at !== undefined && live(drag.at.target)) return drag.at
+  const target = [drag.source, drag.press?.target].find((each) => each !== undefined && live(each))
+  return target === undefined ? undefined : { target, x: -1, y: -1 }
+}
+
+const dragCancel = (drag: DragEntry, at: NonNullable<DragEntry["at"]>) =>
+  Input.dispatchDragEvent({ type: "dragCancel", x: at.x, y: at.y, data: drag.data }).pipe(
+    Protocol.on(at.target.session)
+  )
+
+/**
+ * Cancels, before the next input, a drag that none may continue: one whose `Escape` was cut short, one whose press was
+ * lost, or one announced after its gesture's release (QUIRKS.md, Q88). Chromium drops input while it is dragging, and
+ * input written behind the `dragCancel` can overtake it, so the answer is waited for, and the drag stays on record until
+ * it comes: with none in time, the input fails. A refusal, or a session that has ended, leaves nothing to cancel.
+ */
+const finishCancel = Effect.fnUntraced(function*(state: State, page: PageEntry) {
+  const drag = state.drags.get(page.id)
+  if (drag === undefined || (drag.canceling !== true && !drag.stale)) return
+  const at = cancelPoint(state, drag) ?? { target: page.target, x: -1, y: -1 }
+  yield* dragCancel(drag, at).pipe(
+    Effect.catch((error) => error.reason._tag === "NoReply" ? Effect.fail(Kit.protocolError(error)) : Effect.void)
+  )
+  if (state.drags.get(page.id) === drag) state.drags.delete(page.id)
 })
 
 /** Forgets where a page's press went, once every button is released. */
@@ -859,6 +896,10 @@ const isAccessKey = (state: State, { key, modifiers }: Extract<Adapter.InputEven
  * command's session costs no call. A release looks up nothing: at the point of the last held move it takes the frame
  * that move found, while that frame is there, and otherwise waits for its answer.
  *
+ * No input follows a drag that is to be canceled until Chromium has answered its `dragCancel`: where an earlier call's
+ * `Escape` was cut short, the drag's press was lost, or the drag was announced after its release, the call sends it
+ * first, and again after looking up the frame under a point, as the drag can be announced meanwhile.
+ *
  * A mouse, wheel, or touch command for a frame whose renderer has crashed isn't written: the call fails as where a
  * command waiting on the crash does, and owes no release of what that frame held.
  */
@@ -896,7 +937,9 @@ export const dispatchInput = Effect.fnUntraced(
       aimed !== undefined && aimed.x === x && aimed.y === y
         ? Effect.succeed(aimed.sent)
         : framelessSession(state, page, x, y).pipe(
-          // A lookup before the call's first event is written fails with nothing sent
+          // A drag announced while the page answered the lookup is canceled before the event it would have taken
+          Effect.tap(() => finishCancel(state, page)),
+          // A lookup or a cancellation before the call's first event is written fails with nothing sent
           Effect.mapError((error) => written ? error : Adapter.unsent(error)),
           Effect.map((found) => {
             aimed = { x, y, sent: found }
@@ -940,7 +983,6 @@ export const dispatchInput = Effect.fnUntraced(
             ? Protocol.on(commands[0], session)
             : session.sendOrdered(commands, onWritten)
         )
-    const on = <M extends string, P, A>(command: Protocol.Command<M, P, A>) => Protocol.on(command, sent.target.session)
     const onPageSession = Protocol.on(page.target.session)
     const click = Gestures.singleClick(events)
     if (
@@ -1121,6 +1163,7 @@ export const dispatchInput = Effect.fnUntraced(
         const event = events[current]!
         if (only !== undefined && event._tag !== only) continue
         written ||= event !== events[0]
+        yield* finishCancel(state, page).pipe(Effect.mapError((error) => written ? error : Adapter.unsent(error)))
         const last = event === events.at(-1)
         switch (event._tag) {
           case "Mouse": {
@@ -1147,20 +1190,6 @@ export const dispatchInput = Effect.fnUntraced(
             }
             if (event.type !== "down") hold()
             if (event.type === "down" && previousButtons === 0) state.heldOver.delete(page.id)
-            const announced = state.drags.get(page.id)
-            if (announced?.stale === true) {
-              // A drag Chromium announced after its gesture's release belongs to no gesture: it is canceled before
-              // this one, which would otherwise continue it (QUIRKS.md, Q88)
-              state.drags.delete(page.id)
-              yield* Input.dispatchDragEvent({
-                type: "dragCancel",
-                ...Matrix.local(sent, event.x, event.y),
-                data: announced.data
-              }).pipe(
-                on,
-                Effect.ignore
-              )
-            }
             if (event.type === "down" && previousButtons === 0) state.pendingDrag.delete(page.id)
             const onPress = event.type !== "down" ? undefined : () => {
               pressWritten()
@@ -1301,6 +1330,7 @@ export const dispatchInput = Effect.fnUntraced(
               if (priorPending !== undefined && heldAnnouncements !== undefined) {
                 priorPending.holding = heldAnnouncements
               }
+              state.heldMove.set(page.id, { ...captured, id: press?.id })
               yield* unlessGone(
                 landing,
                 (onWritten) => write([mouseCommand(event, captured)], captured.target.session, false, onWritten)
@@ -1438,11 +1468,7 @@ export const dispatchInput = Effect.fnUntraced(
             if (event.key === "Escape" && event.type === "down") state.escapeCanceled.delete(page.id)
             const drag = state.drags.get(page.id)
             if (event.key === "Escape" && event.type === "down" && drag !== undefined) {
-              const live = (target: TargetEntry) =>
-                state.targets.get(target.session) === target && !rendererGone(target)
-              const at = drag.at !== undefined && live(drag.at.target) ? drag.at : undefined
-              const cancel = at ??
-                (drag.source !== undefined && live(drag.source) ? { target: drag.source, x: -1, y: -1 } : undefined)
+              const cancel = cancelPoint(state, drag)
               if (cancel !== undefined) {
                 // Escape cancels an intercepted drag, which the page sees end without a drop, and like a drag of
                 // Chromium's own, the page gets no key event while it lasts; the release after it is a mouse release.
@@ -1450,20 +1476,17 @@ export const dispatchInput = Effect.fnUntraced(
                 // fired only `dragover`: a `dragOver` outside the viewport first takes it off the target, which sees
                 // `dragleave`, and the source then sees `dragend`. When the hovered target crashed while the source
                 // stays live, `at` is gone and `dragCancel` goes directly to the live source.
-                state.drags.delete(page.id)
+                drag.canceling = true
                 state.escapeCanceled.add(page.id)
-                if (at !== undefined) {
-                  yield* protocol(at.target.session)(
+                if (cancel === drag.at) {
+                  yield* protocol(cancel.target.session)(
                     Input.dispatchDragEvent({ type: "dragOver", x: -1, y: -1, data: drag.data }).pipe(
-                      Protocol.on(at.target.session)
+                      Protocol.on(cancel.target.session)
                     )
                   )
                 }
-                yield* protocol(cancel.target.session)(
-                  Input.dispatchDragEvent({ type: "dragCancel", x: cancel.x, y: cancel.y, data: drag.data }).pipe(
-                    Protocol.on(cancel.target.session)
-                  )
-                )
+                yield* protocol(cancel.target.session)(dragCancel(drag, cancel))
+                if (state.drags.get(page.id) === drag) state.drags.delete(page.id)
                 break
               }
             }

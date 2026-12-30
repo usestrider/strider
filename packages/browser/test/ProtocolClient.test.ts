@@ -2168,7 +2168,7 @@ describe("ProtocolClient", () => {
       const parentFrame = { page, owner: parentTarget, parent: rootFrame }
       const frames = new Map<string, unknown>([["T-S1", rootFrame], ["T-S2", parentFrame]])
       const buffer = yield* Kit.makeFactBuffer(() => Effect.void)
-      const state = { ids: {}, buffer, pages: new Map([[id, page]]), frames } as unknown as CdpState
+      const state = { ids: {}, buffer, pages: new Map([[id, page]]), frames, drags: new Map() } as unknown as CdpState
       addNested = () =>
         frames.set("T-S3", {
           page,
