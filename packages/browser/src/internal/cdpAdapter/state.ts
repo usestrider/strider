@@ -141,7 +141,10 @@ export const reportedBefore = (
   const text = JSON.stringify(content)
   const of = kind === "entry" ? "" : target.targetId
   const key = `${of} ${at} ${text.length} ${Hash.string(text)}`
-  if (target.hearAfreshAfter !== undefined && received > target.hearAfreshAfter) replaying(target)
+  if (target.hearAfreshAfter !== undefined && received > target.hearAfreshAfter) {
+    target.hearAfreshAfter = undefined
+    replaying(target)
+  }
   const hearing = target.hearing ??= {}
   const nth = (hearing[kind]?.get(key) ?? 0) + 1
   tallied(hearing, kind, key, nth)
@@ -154,7 +157,6 @@ export const reportedBefore = (
 /** Chromium is about to send a session what it keeps from the start, so its copies are counted afresh. */
 export const replaying = (target: TargetEntry) => {
   target.hearing = undefined
-  target.hearAfreshAfter = undefined
 }
 
 /**
