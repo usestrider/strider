@@ -864,7 +864,6 @@ export const register = (handlers: Kit.Handlers<Event>) => {
     .on(Network.requestServedFromCache, (params, event) => {
       const { state, target } = event
       if (target === undefined) return
-      Moving.answered(state, params.requestId)
       if (awaited(Network.requestServedFromCache.method, params.requestId, params, event)) return
       const request = state.requests.get(requestKey(target, params.requestId))
       // Its response comes next, and doesn't say it came from the cache (recorded)

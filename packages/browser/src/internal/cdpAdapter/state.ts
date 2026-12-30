@@ -1216,8 +1216,6 @@ export interface State extends Kit.Ending {
   readonly moves: Map<string, Move>
   /** The network ids paused on a page's or frame's session while a move is open. */
   readonly ownPauses: Set<string>
-  /** The network ids paused, answered, or ended while a move is open. */
-  readonly seenRequests: Set<string>
   /** The patterns last sent to the browser's session, `""` for none. */
   browserIntercepts: string
   /**
@@ -1412,7 +1410,6 @@ export const make = (options: {
     unreported: new Map(),
     moves: new Map(),
     ownPauses: new Set(),
-    seenRequests: new Set(),
     browserIntercepts: "",
     undecidedPauses: new Map(),
     routeFailed: new Set(),

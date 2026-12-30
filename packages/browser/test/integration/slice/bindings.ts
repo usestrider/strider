@@ -6,6 +6,7 @@ import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
+import * as HttpClientRequest from "effect/http/HttpClientRequest"
 import * as HttpServerResponse from "effect/http/HttpServerResponse"
 import type * as Layer from "effect/Layer"
 import * as Schema from "effect/Schema"
@@ -336,7 +337,7 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
 
       it.effect("routes a cross-site iframe's requests from the first once it moves to the page's own site", () =>
         Effect.scoped(Effect.gen(function*() {
-          const { crossSite, origin } = yield* site
+          const { crossSite, origin, served } = yield* site
           const page = yield* (yield* Browser.newContext()).newPage
           if (yield* supports("emulation.extraHTTPHeaders")) {
             yield* page.emulate({ extraHTTPHeaders: { "x-moved": "page" } })
@@ -348,12 +349,18 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
               `<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>`,
               { contentType: "image/svg+xml" }
             )))
+          // Redirected to a URL no route matches, where the header is carried all the same
+          yield* page.route(
+            "**/redirect?carried",
+            () => Route.continueWith(HttpClientRequest.setHeader("x-carried", "moved"))
+          )
           const document = `<script>
             const say = (kind, value) => top.postMessage({ host: location.hostname, kind, value }, "*")
             const routed = (kind) => fetch("/moved-routed?" + kind).then((r) => r.text())
               .then((t) => say(kind, t.startsWith("<svg")))
             routed("first")
             setTimeout(() => routed("later"), 500)
+            fetch("/redirect?carried").then(() => say("redirected", true))
             fetch("/headers").then((r) => r.json())
               .then((h) => say("headers", [h["x-moved"] ?? null, h["user-agent"] === "moved-ua"]))
             window.add?.(2, 3).then((v) => say("binding", v))
@@ -365,7 +372,7 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
                 new Promise<Record<string, unknown>>((resolve) => {
                   const check = () => {
                     const got = (window as any).got.filter((message: any) => message.host === host)
-                    if (got.length < 5) return void setTimeout(check, 20)
+                    if (got.length < 6) return void setTimeout(check, 20)
                     resolve(Object.fromEntries(got.map((message: any) => [message.kind, message.value])))
                   }
                   check()
@@ -377,6 +384,7 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
             later: true,
             img: true,
             binding: 5,
+            redirected: true,
             headers: [
               (yield* supports("emulation.extraHTTPHeaders")) ? "page" : null,
               yield* supports("emulation.userAgent")
@@ -395,6 +403,11 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
             ;(window as any).document.querySelector("iframe").src = url
           }, fixtureUrl(origin, document))
           assert.deepStrictEqual(yield* said(new URL(origin).hostname), expected)
+          // Both documents' redirects reached the server with the route's header
+          assert.strictEqual(
+            served.filter((request) => request.path === "/landed" && request.headers["x-carried"] === "moved").length,
+            2
+          )
         })))
 
       it.effect("runs a continuing route once per request while an iframe moves to the page's own site", () =>

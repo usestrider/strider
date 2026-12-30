@@ -900,6 +900,8 @@ const decide = (
       const networkId = obligation.networkId
       const entry = { target: obligation.target, change }
       state.carried.set(networkId, entry)
+      // Before the request is continued, so the browser's session pauses its redirect too
+      if (obligation.through !== undefined) Moving.sync(state)
       // A record whose patterns couldn't be installed is rolled back
       return withContinuedUrl(
         carryIntercepts(state, obligation.target).pipe(
