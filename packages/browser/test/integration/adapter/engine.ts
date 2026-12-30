@@ -6128,7 +6128,7 @@ i::before {
 
         it.effect("names use the case and word boundaries of rendered text runs", () =>
           Effect.gen(function*() {
-            const { send } = yield* open(
+            const { adapter, send } = yield* open(
               backend,
               `<style>
 .c { text-transform: capitalize }
@@ -6138,6 +6138,7 @@ i::before {
 .l { text-transform: lowercase }
 .eta::before { content: "ήτα" }
 .super::first-letter { font-variant-position: super }
+.bold::first-letter { font-weight: bold }
 </style>
 <button data-t class="c">one<div>two</div>three</button>
 <button data-t class="c">one<span style="display:inline-block">two</span>three</button>
@@ -6160,7 +6161,8 @@ i::before {
 <div class="u color"><h2 data-t>ήτα</h2></div>
 <div class="u color">x<section><h2 data-t>ήτα</h2></section></div>
 </div>
-<button data-t class="c color">l'eau</button>`
+<button data-t class="c color">l'eau</button>
+<h2 data-t class="u bold" lang="el">ήτα</h2>`
             )
             assert.deepStrictEqual(namesOf(yield* send(marked)), [
               "One Two Three",
@@ -6181,7 +6183,9 @@ i::before {
               "οσ",
               "ΉΤΑ",
               "ΗΤΑ",
-              "L'Eau"
+              "L'Eau",
+              // An h2 is bold already: Firefox and WebKit can't see a rule that gives the letter nothing new
+              adapter.info.protocol === "cdp" ? "ΉΤΑ" : "ΗΤΑ"
             ])
           }), timeout)
 
@@ -6280,7 +6284,8 @@ i::before {
 <div class="upper"><h2 data-t class="styled">hello</h2></div>
 <div class="same">x<section><h2 data-t>hello</h2></section></div>
 <div class="relative">x<section><h2 data-t>hello</h2></section></div>
-<div class="upper"><h2 data-t class="center">hello</h2></div>`
+<div class="upper"><h2 data-t class="center">hello</h2></div>
+<div class="upper"><h2 data-t class="plain">hello</h2></div>`
             )
             assert.deepStrictEqual(namesOf(yield* send(marked)), [
               "Hello",
@@ -6351,7 +6356,9 @@ i::before {
               "Hello",
               "hello",
               "hello",
-              "hello"
+              "hello",
+              // A rule that gives the letter nothing new, which Firefox and WebKit can't see
+              adapter.info.protocol === "cdp" ? "hello" : "Hello"
             ])
           }), timeout)
 

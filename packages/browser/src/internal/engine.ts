@@ -4709,6 +4709,9 @@ export function engine(
     return true
   }
 
+  // The table box that renders its contents is a caption's on Chromium alone
+  const chromium = renderedTableBox === "table-caption"
+
   /** The inherited properties a `::first-letter` can take, which one with no rule has from its block. */
   const FIRST_LETTER_INHERITED = [
     "color",
@@ -4722,8 +4725,10 @@ export function engine(
     "font-variant-east-asian",
     "font-variant-ligatures",
     "font-variant-numeric",
+    "font-variant-position",
     "font-feature-settings",
     "font-kerning",
+    "font-optical-sizing",
     "font-variation-settings",
     "letter-spacing",
     "line-height",
@@ -4736,51 +4741,35 @@ export function engine(
   ]
 
   /**
-   * The other properties a `::first-letter` can take, each with its value with no rule. A browser that lacks one
-   * reads it as `""`.
+   * Whether some rule styles a block's `::first-letter`, of the style `letter`, where the block's own is `style`.
+   * Chromium computes a `transform-origin` of `50% 50%` only for a letter with no rule. Firefox and WebKit have no
+   * such sign, so a property is changed by a rule where the letter differs from the block in an inherited one, or
+   * in any from both the block and the root element's letter, which gives the values with no rule. Colors other
+   * than the text's and the background's follow the text's, so they aren't compared. There a rule that gives the
+   * letter nothing new, as `bold` on a bold heading does, or whose change the root's letter has too, isn't seen.
    */
-  const FIRST_LETTER_INITIAL: ReadonlyArray<readonly [property: string, initial: string]> = [
-    ["float", "none"],
-    ["vertical-align", "baseline"],
-    ["initial-letter", "normal"],
-    ["-webkit-initial-letter", "normal"],
-    ["background-color", "rgba(0, 0, 0, 0)"],
-    ["background-image", "none"],
-    ["box-shadow", "none"],
-    ["text-decoration-line", "none"],
-    ...["top", "right", "bottom", "left"].flatMap((side): Array<readonly [string, string]> => [
-      [`margin-${side}`, "0px"],
-      [`padding-${side}`, "0px"],
-      [`border-${side}-style`, "none"]
-    ]),
-    ...["top-left", "top-right", "bottom-right", "bottom-left"].map((corner) =>
-      [`border-${corner}-radius`, "0px"] as const
-    )
-  ]
-
-  /**
-   * The properties in which a block's `::first-letter` style, `letter`, differs from what the block alone, of
-   * `style`, would give it: none, where no rule styles it. Computed style can't tell a rule that gives the letter
-   * nothing new, as `bold` on a bold heading does, from no rule.
-   */
-  const firstLetterChanges = (style: CSSStyleDeclaration, letter: CSSStyleDeclaration): Array<string> => [
-    ...FIRST_LETTER_INHERITED.filter((property) =>
-      letter.getPropertyValue(property) !== style.getPropertyValue(property)
-    ),
-    ...FIRST_LETTER_INITIAL.flatMap(([property, initial]) => {
+  const styledFirstLetter = (style: CSSStyleDeclaration, letter: CSSStyleDeclaration): boolean => {
+    if (chromium) return letter.transformOrigin !== "50% 50%"
+    if (
+      FIRST_LETTER_INHERITED.some((property) => letter.getPropertyValue(property) !== style.getPropertyValue(property))
+    ) return true
+    const root = getComputedStyle(dom.documentElement(document)!, "::first-letter")
+    for (let index = 0; index < letter.length; index++) {
+      const property = letter[index]!
+      if (property.endsWith("-color") && property !== "background-color") continue
       const value = letter.getPropertyValue(property)
-      return value !== "" && value !== initial ? [property] : []
-    })
-  ]
+      if (value !== style.getPropertyValue(property) && value !== root.getPropertyValue(property)) return true
+    }
+    return false
+  }
 
   /**
    * Whether a block around has a `::first-letter` rule that could give a block of `style` the letter style
-   * `letter`: one of the same `text-transform` that changes every property `letter` does, or gives the outer
-   * letter the same value, as where the outer block already has it. Values of the properties both change aren't
-   * compared, since a relative one, such as `3em`, computes to each block's own.
+   * `letter`: one of the same `text-transform`, other than the block around's own. Where the letter keeps the
+   * transform of the block it is computed for, that rule may change anything else.
    */
   const outerFirstLetterHas = (block: Element, style: CSSStyleDeclaration, letter: CSSStyleDeclaration): boolean => {
-    let changes: Array<string> | undefined
+    const transforms = letter.textTransform !== style.textTransform
     for (let box = flatParent(block); box !== null; box = flatParent(box)) {
       const around = getComputedStyle(box)
       if (around.display === "contents") continue
@@ -4788,16 +4777,10 @@ export function engine(
       if (meets === "inline") continue
       if (meets === "apart") return false
       const outer = getComputedStyle(box, "::first-letter")
-      if (outer.textTransform === letter.textTransform) {
-        const outerChanges = firstLetterChanges(around, outer)
-        changes ??= firstLetterChanges(style, letter)
-        if (
-          outerChanges.length > 0 && changes.every((property) =>
-            outerChanges.includes(property) ||
-            outer.getPropertyValue(property) === letter.getPropertyValue(property)
-          )
-        ) return true
-      }
+      if (
+        outer.textTransform === letter.textTransform &&
+        (transforms ? outer.textTransform !== around.textTransform : styledFirstLetter(around, outer))
+      ) return true
       if (meets === "own") return false
     }
     return false
@@ -4810,8 +4793,8 @@ export function engine(
    * block around has a `::first-letter` rule that could give it (`outerFirstLetterHas`). WebKit stops giving a
    * block the outer one where text comes before it among its siblings, or an element whose computed `display` can
    * have a first letter, floated and positioned ones included. This misses a block with its own rule of the same
-   * transform as an outer one, changing only what that one changes or gives the same value, with no such sibling
-   * to tell them apart, whose letter is then read only if the outer one reaches it.
+   * `text-transform` as an outer rule, with no such sibling to tell them apart, whose letter is then read only if
+   * the outer one reaches it.
    */
   const canBeOuterFirstLetter = (
     block: Element,
@@ -4838,8 +4821,8 @@ export function engine(
    * isn't the block's own; `"apart"` where it is, so the letter keeps the text's transform but is mapped apart from
    * the rest; or `undefined` for no rule. A block whose letter has the block's `text-transform` is looked at for
    * other properties of a rule only where that can change the name: where an outer block's transform would pass it,
-   * or, with `apart`, where mapping the letter apart from the rest gives different text. A rule that gives the
-   * letter nothing new is not seen.
+   * or, with `apart`, where mapping the letter apart from the rest gives different text. `styledFirstLetter` says
+   * which rules are seen.
    */
   const firstLetterStyle = (
     node: Node,
@@ -4851,7 +4834,7 @@ export function engine(
     // The blocks passed whose `::first-letter` has their own `text-transform`, innermost first
     const passed: Array<readonly [Element, CSSStyleDeclaration, CSSStyleDeclaration]> = []
     const ruled = ([block, style, letter]: (typeof passed)[number]): boolean =>
-      firstLetterChanges(style, letter).length > 0 && !(webkit && canBeOuterFirstLetter(block, style, letter))
+      styledFirstLetter(style, letter) && !(webkit && canBeOuterFirstLetter(block, style, letter))
     // Whether the walk has yet to read the `::before` of the element it is at
     let before = true
     // Whether the box the walk climbs from is an in-flow block, which only boxless content may come before
