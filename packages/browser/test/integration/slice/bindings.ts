@@ -403,6 +403,22 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
           }).pipe(Effect.scoped))
       }
 
+      it.effect("closing a binding's scope during installation leaves no function on the page", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* newPage
+          yield* page.goto(fixtureUrl(origin, "one"), { waitUntil: "load" })
+          const scope = yield* Scope.make()
+          const installing = yield* page.exposeBinding("late", numbers, ([a, b]) => Effect.succeed(a + b)).pipe(
+            Scope.provide(scope),
+            Effect.exit,
+            Effect.forkChild({ startImmediately: true })
+          )
+          yield* Scope.close(scope, Exit.void)
+          yield* Fiber.join(installing)
+          assert.strictEqual(yield* page.evaluateInMainWorld(() => typeof (window as any).late), "undefined")
+        }).pipe(Effect.scoped))
+
       // WebKit refuses `page.back()`.
       if (name !== "WebKit") {
         it.effect("a restored page and its iframes get a binding added while the page was cached", () =>
