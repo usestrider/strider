@@ -106,8 +106,7 @@ pages of one context that declare different process-wide values can share a rend
 popup refused the locale also runs its first scripts without it on another site, since Chromium restores only what a
 session held and Strider hears of the move after the document commits. Where a frame leaves before it has said which
 renderer it was in, scripts are disabled again in the page's other frames, which lets them run for a moment rather than
-leaving them on. Disabling them again waits for a command the renderer's main thread answers, since Chromium resets on
-that thread and takes the disabling ahead of it.
+leaving them on.
 Firefox's pages are windows, since a background tab there renders about once a second and reports itself hidden, and
 building a window is the heaviest work its main process does while a new page's first commands wait on it. So a
 closed page's window is kept for the next page in any user context, which opens as a tab in front of a blank tab the
