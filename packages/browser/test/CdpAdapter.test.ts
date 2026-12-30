@@ -12688,6 +12688,8 @@ describe("CDP settings that frames of a renderer share", () => {
       const browser = yield* makeBrowser
       const commands: Array<Sent> = []
       let hold = false
+      let holdSibling = false
+      const moved = new Map<string, string>()
       let pending: Sent | undefined
       const index = (sessionId: string | undefined) => Number(sessionId?.slice(1) ?? 0)
       yield* Effect.gen(function*() {
@@ -12698,6 +12700,7 @@ describe("CDP settings that frames of a renderer share", () => {
             pending = command
             continue
           }
+          if (holdSibling && command.sessionId === "S3" && command.method === "Runtime.getIsolateId") continue
           const frameId = `T${index(command.sessionId)}`
           const result = command.method === "Browser.getVersion"
             ? {
@@ -12710,7 +12713,7 @@ describe("CDP settings that frames of a renderer share", () => {
             : command.method === "Target.getBrowserContexts"
             ? { browserContextIds: [] }
             : command.method === "Runtime.getIsolateId"
-            ? { id: renderers[index(command.sessionId) - 1] }
+            ? { id: moved.get(command.sessionId!) ?? renderers[index(command.sessionId) - 1] }
             : command.method === "Page.getFrameTree"
             ? {
               frameTree: {
@@ -12787,7 +12790,13 @@ describe("CDP settings that frames of a renderer share", () => {
         yield* browser.delivered
         yield* drain
       })
-      return { commands, detach, move, moveAgain, since }
+      const moveWhileSiblingBusy = Effect.gen(function*() {
+        yield* navigate("first")
+        holdSibling = true
+        moved.set("S2", "next")
+        yield* navigate("next")
+      })
+      return { commands, detach, move, moveAgain, moveWhileSiblingBusy, since }
     }
   )
 
@@ -12811,6 +12820,21 @@ describe("CDP settings that frames of a renderer share", () => {
         })
       ))
   }
+
+  it.effect("send a moved frame its locale while a frame it left hasn't answered", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const { moveWhileSiblingBusy, since } = yield* framed(drain, ["main", "first", "first"], [
+          ...settings,
+          { _tag: "Locale", locale: "fr-FR" }
+        ])
+        const sent = () =>
+          since().filter((command) => command.sessionId === "S2" && command.method === "Emulation.setLocaleOverride")
+        const before = sent().length
+        yield* moveWhileSiblingBusy
+        assert.strictEqual(sent().length, before + 1)
+      })
+    ))
 
   it.effect("are sent again to one target of the renderer a frame's session ended in", () =>
     withProtocolScheduler((drain) =>

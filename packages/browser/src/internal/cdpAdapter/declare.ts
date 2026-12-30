@@ -555,9 +555,10 @@ export const frameMoved = (state: State, target: TargetEntry) => {
   return Effect.andThen(
     readRenderer(target).pipe(Effect.ignore),
     Effect.suspend(() =>
+      // At once: the reset waits on the frames left behind, which may be busy or show a dialog
       left !== undefined && target.renderer === left ? focus : Effect.all(
         [focus, reset, sendAgain(state, target, ["Locale", "TimeZone"])],
-        { discard: true }
+        { concurrency: "unbounded", discard: true }
       )
     )
   )
