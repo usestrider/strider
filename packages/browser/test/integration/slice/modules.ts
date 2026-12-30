@@ -802,6 +802,8 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
           Effect.gen(function*() {
             const { origin, crossSite } = yield* site
             const page = yield* SharedContext.newPage
+            // A route, so the page has something to keep for its cached iframe
+            yield* page.route("**/unused", () => Route.continue)
             const frame = fixtureUrl(
               crossSite,
               `<script>onpageshow = (event) => {
@@ -3555,6 +3557,7 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
             Effect.gen(function*() {
               const { origin, crossSite } = yield* site
               const page = yield* SharedContext.newPage
+              yield* page.route("**/unused", () => Route.continue)
               const outerStarted = yield* BrowserWorker.next(page, { url: `${crossSite}/nesting-worker.js` })
               const innerStarted = yield* BrowserWorker.next(page, { url: `${crossSite}/worker.js` })
               const frame = fixtureUrl(crossSite, "<script>window.worker = new Worker('/nesting-worker.js')</script>")
