@@ -1308,6 +1308,34 @@ describe("CDP input into an iframe that goes away", () => {
       assertCleared(state, page)
     }).pipe(Effect.scoped))
 
+  it.effect("ends a lone held move whose session ends under it", () =>
+    Effect.gen(function*() {
+      const { state, page, child, dispatch } = yield* setup("mouseMoved", "removed")
+      state.heldButtons.set(page.id, 1)
+      state.pressedOn.set(page.id, { target: child, x: 0, y: 0 })
+      assert.deepStrictEqual(yield* dispatch([mouse("move", 1)], false), { presses: 0 })
+      assertCleared(state, page)
+    }).pipe(Effect.scoped))
+
+  it.effect("fails a lone held move as the page gone where the page's session ends under it", () =>
+    Effect.gen(function*() {
+      const { state, page } = yield* setup("never", "stays")
+      state.heldButtons.set(page.id, 1)
+      // Written, and the page detaches before Chromium answers. `sendOrdered` writes through `send`
+      const answer = page.target.session.send.bind(page.target.session)
+      Object.assign(page.target.session, {
+        send: (command: Protocol.Command<string, unknown, unknown>) =>
+          Effect.suspend(() => {
+            if (command.method !== "Input.dispatchMouseEvent") return answer(command)
+            const reason = new Protocol.SessionEnded({ why: "detached" })
+            Targets.ended(state, page.target.session, reason)
+            return Effect.fail(new Protocol.ProtocolError({ reason }))
+          })
+      })
+      const error = yield* Effect.flip(CdpInput.dispatchInput(state, page.id, [mouse("move", 1)]))
+      assert.strictEqual(error.reason._tag, "Gone")
+    }).pipe(Effect.scoped))
+
   it.effect("ends a touch whose session ends under its end", () =>
     Effect.gen(function*() {
       const { state, page, sent, dispatch } = yield* setup("touchEnd", "removed")
