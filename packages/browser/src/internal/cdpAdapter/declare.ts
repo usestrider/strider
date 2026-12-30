@@ -1201,7 +1201,8 @@ const writeIntercepts = Effect.fnUntraced(function*(
       ...(holdsWorkerScripts
         ? [{ urlPattern: "*", resourceType: "Other" as const, requestStage: "Request" as const }]
         : []),
-      ...(challenges
+      // An iframe's own document request is paused too, so a move to its parent's renderer is seen coming (`Moving`)
+      ...(challenges || (target.kind === "iframe" && intercepts.request.length > 0 && !everyRequest)
         ? [{ urlPattern: "*", resourceType: "Document" as const, requestStage: "Request" as const }]
         : []),
       ...intercepts.response.map((urlPattern) => ({ urlPattern, requestStage: "Response" as const }))

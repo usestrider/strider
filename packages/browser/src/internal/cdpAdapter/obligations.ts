@@ -26,6 +26,7 @@ import * as Urls from "../urls.ts"
 import { carryIntercepts } from "./declare.ts"
 import * as Input from "./input.ts"
 import { failReasons, fetchHeaders, postData, resourceTypes } from "./mapping.ts"
+import * as Moving from "./moving.ts"
 import {
   type Answer,
   type Attribution,
@@ -283,14 +284,16 @@ const paused = (
   target: TargetEntry,
   params: Fetch.RequestPausedParams,
   decided = false,
-  widened = false
+  widened = false,
+  through?: ProtocolClient.Session
 ): void => {
+  const session = through ?? target.session
   if (onlyForWorkerScripts(state, target, params)) {
     if (!Urls.answeredLocally(params.request.url)) {
       ;(target.unroutedAuthPauses ??= new Map()).set(params.requestId, params.networkId)
     }
     // Not a request a route wants, so no route, event or attribution sees it
-    state.buffer.later(Fetch.continueRequest({ requestId: params.requestId }).pipe(Protocol.on(target.session)))
+    state.buffer.later(Fetch.continueRequest({ requestId: params.requestId }).pipe(Protocol.on(session)))
     return
   }
   const unreported = params.networkId === undefined
@@ -299,7 +302,7 @@ const paused = (
   if (Urls.answeredLocally(params.request.url) || unreported !== undefined) {
     // Not a request of the page's, so no route sees it, nor its authentication challenge
     unreported?.add(requestKey(target, params.requestId))
-    const on = Protocol.on(target.session)
+    const on = Protocol.on(session)
     state.buffer.later(
       params.responseStatusCode !== undefined || params.responseErrorReason !== undefined
         ? Fetch.continueResponse({ requestId: params.requestId }).pipe(on)
@@ -317,7 +320,7 @@ const paused = (
     state.undecidedPauses.set(key, {
       target,
       reason: "icon",
-      resume: () => paused(state, target, params, true, fromCatchAll)
+      resume: () => paused(state, target, params, true, fromCatchAll, through)
     })
     return
   }
@@ -366,7 +369,7 @@ const paused = (
     state.undecidedPauses.set(key, {
       target,
       reason: "worker",
-      resume: () => paused(state, target, params, true, fromCatchAll)
+      resume: () => paused(state, target, params, true, fromCatchAll, through)
     })
     return
   }
@@ -406,7 +409,7 @@ const paused = (
     : undefined
   const carried = carriedEntry?.target === target ? carriedEntry.change : undefined
   if (!wanted) {
-    const on = Protocol.on(target.session)
+    const on = Protocol.on(session)
     state.buffer.later(
       phase === "request"
         ? Fetch.continueRequest({
@@ -424,6 +427,7 @@ const paused = (
     _tag: "PausedRequest",
     id: obligation,
     target,
+    through,
     requestId: params.requestId,
     phase,
     method: params.request.method,
@@ -491,7 +495,15 @@ const paused = (
 export const register = (handlers: Kit.Handlers<Event>) =>
   handlers
     .on(Fetch.requestPaused, (params, { state, target }) => {
-      if (target === undefined) return
+      if (target === undefined) {
+        const owner = Moving.movedTo(state, params)
+        if (owner !== undefined) return paused(state, owner, params, false, false, state.root())
+        state.buffer.later(
+          Fetch.continueRequest({ requestId: params.requestId }).pipe(Protocol.on(state.root()))
+        )
+        return
+      }
+      Moving.ownPause(state, target, params)
       const held = heldFor(state, target, params)
       if (held === undefined) return paused(state, target, params)
       const fromCatchAll = hasCatchAll(state, target) ||
@@ -838,7 +850,7 @@ const decide = (
   obligation: Extract<ObligationEntry, { _tag: "PausedRequest" }>,
   given: Adapter.Decision
 ): Effect.Effect<void, Protocol.ProtocolError> => {
-  const on = Protocol.on(obligation.target.session)
+  const on = Protocol.on(obligation.through ?? obligation.target.session)
   const requestId = obligation.requestId as Fetch.RequestId
   // Chromium delivers a fulfilled body to the page as content, whatever its headers' Content-Encoding says
   const decision = ContentCoding.forPage(given, true)
@@ -1070,7 +1082,8 @@ const notHeld = (error: Protocol.ProtocolError) =>
 export const resolve = Effect.fnUntraced(
   function*(state: State, id: Adapter.ObligationId, decision: Adapter.Decision) {
     const obligation = yield* obligationOf(state, id)
-    const on = Protocol.on(obligation.target.session)
+    const through = obligation._tag === "PausedRequest" ? obligation.through : undefined
+    const on = Protocol.on(through ?? obligation.target.session)
     switch (obligation._tag) {
       case "PausedRequest": {
         obligation.resolving = true
@@ -1098,7 +1111,9 @@ export const resolve = Effect.fnUntraced(
         if (decision._tag === "Fail" && obligation.networkId !== undefined) {
           dropPendingEntry(state, requestKey(obligation.target, obligation.networkId), obligation.attribution)
         }
-        if (!state.obligations.delete(id)) return yield* Effect.fail(Kit.ended({ _tag: "Obligation", id }))
+        const deleted = state.obligations.delete(id)
+        if (obligation.through !== undefined) Moving.sync(state)
+        if (!deleted) return yield* Effect.fail(Kit.ended({ _tag: "Obligation", id }))
         yield* state.buffer.run(() =>
           state.buffer.emit({ _tag: "ObligationEnded", obligation: id, reason: "resolved", evidence: "cdp:Fetch" })
         )

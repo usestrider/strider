@@ -21,6 +21,7 @@ import * as Kit from "../adapterKit.ts"
 import * as Urls from "../urls.ts"
 import { frameMoved, handBackIntercepts } from "./declare.ts"
 import { frameDocument, isSameDocument, navigationKind, type ReloadKind } from "./mapping.ts"
+import * as Moving from "./moving.ts"
 import { emptyErrorStatus, endLeftDocument } from "./network.ts"
 import { reportReadiness } from "./responses.ts"
 import {
@@ -161,6 +162,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       if (params.reason === "swap") return
       if (frame === undefined) return keepUnlisted(params, event, detached, { frame: params.frameId })
       removeFrame(state, frame, new L1Target.FrameDetached({}), "cdp:Page.frameDetached", received)
+      Moving.sync(state)
     })
     .on(Page.frameStartedNavigating, function started(params, event) {
       const { state, received } = event
@@ -189,6 +191,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       const { state, received } = event
       const frame = state.frames.get(params.frameId)
       if (frame === undefined) return keepUnlisted(params, event, stopped, { frame: params.frameId })
+      if (event.target !== undefined) Moving.stopped(state, event.target, params.frameId)
       // A frame stops loading once no navigation request is left on it, so one a newer navigation replaced has
       // already ended. A document request aborted before any response, as for a URL whose scheme the browser
       // won't load, then ended its navigation. A download is decided from a response, so it isn't one of these.
@@ -239,8 +242,15 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       // with that session. The parent's reaches only a document committed before the command
       if (frame.handedBack === true && target === frame.parent?.owner) {
         frame.handedBack = undefined
-        state.buffer.later(handBackIntercepts(state, target, frame.page))
+        const moved = frame
+        state.buffer.later(
+          handBackIntercepts(state, target, frame.page).pipe(
+            Effect.ensuring(Effect.sync(() => Moving.settled(state, moved.frameId)))
+          )
+        )
       }
+      // A frame that committed in a session of its own moved nowhere the parent's session has to reach
+      if (target.kind === "iframe" && target.frame?.frameId === f.id) Moving.stayed(state, f.id)
       // The page's commit ends the incoming document's lead
       const incoming = frame.parent === undefined ? frame.page.incoming : undefined
       if (incoming !== undefined) frame.page.incoming = undefined

@@ -35,6 +35,7 @@ import type * as Timing from "../requestTiming.ts"
 import * as Retired from "../retired.ts"
 import * as SetupWait from "../setupWait.ts"
 import * as WorldNames from "../worldNames.ts"
+import type { Move } from "./moving.ts"
 
 // ── Entries ───────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -977,6 +978,8 @@ export type ObligationEntry =
     readonly _tag: "PausedRequest"
     readonly id: Adapter.ObligationId
     readonly target: TargetEntry
+    /** The browser's session, where it paused the request in the target's place (`Moving`). */
+    readonly through?: ProtocolClient.Session | undefined
     readonly requestId: string
     readonly phase: "request" | "response" | "auth"
     /** The request's method: a response to a `HEAD` has no body to read. */
@@ -1209,6 +1212,12 @@ export interface State extends Kit.Ending {
    * it names; a few hundred at most.
    */
   readonly unreported: Map<string, Set<string>>
+  /** The iframes whose requests the browser's session intercepts while they may move, by frame id (`Moving`). */
+  readonly moves: Map<string, Move>
+  /** The network ids paused on a page's or frame's session while a move is open. */
+  readonly ownPauses: Set<string>
+  /** The patterns last sent to the browser's session, `""` for none. */
+  browserIntercepts: string
   /**
    * Pauses waiting for the matching `Network` event, keyed as that event will be. The event distinguishes the
    * browser's own site icon request and identifies a dedicated worker's request paused on its page or frame.
@@ -1393,6 +1402,9 @@ export const make = (options: {
     lostWhilePending: new Set(),
     webSocketUrls: new Map(),
     unreported: new Map(),
+    moves: new Map(),
+    ownPauses: new Set(),
+    browserIntercepts: "",
     undecidedPauses: new Map(),
     routeFailed: new Set(),
     carried: new Map(),

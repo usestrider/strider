@@ -8792,22 +8792,26 @@ describe("CDP adopted out-of-process frames", () => {
 
 describe("CDP iframes handed back to their page's session", () => {
   const settle = Effect.forEach(Array.from({ length: 20 }), () => Effect.yieldNow, { discard: true })
-  const setup = Effect.fnUntraced(function*() {
+  const setup = Effect.fnUntraced(function*(options?: { readonly browserRefuses: boolean }) {
     const sent: Array<string> = []
     const recording = (key: string) =>
       ({
         ...session,
         key,
         send: (command: Protocol.Command<string, unknown, unknown>) =>
-          Effect.sync(() => {
+          Effect.suspend(() => {
             if (command.method.startsWith("Fetch.")) sent.push(`${key} ${command.method}`)
-            return {}
+            return key === "browser" && options?.browserRefuses === true
+              ? Effect.fail(crashedReply)
+              : Effect.succeed({})
           })
       }) as unknown as ProtocolClient.Session
+    const browser = recording("browser")
     const fixture = yield* withPage(recording("page"))
     let next = recording("child")
-    const state = { ...fixture.state, control: { ...control, session: () => next } }
+    const state = { ...fixture.state, control: { ...control, session: () => next }, root: () => browser }
     const targets = Targets.register(Kit.handlers<State.Event>())
+    const obligations = Obligations.register(Kit.handlers<State.Event>())
     const navigation = Navigation.register(Kit.handlers<State.Event>())
     const attach = (targetId: string, parentFrameId: string, on: State.TargetEntry) => {
       next = recording(targetId)
@@ -8837,6 +8841,25 @@ describe("CDP iframes handed back to their page's session", () => {
         },
         type: "Navigation"
       }, { state, target: on, received: 1 })
+    /** A request pausing on a target's session, or on the browser's with no target. */
+    const pauses = (
+      id: string,
+      url: string,
+      frameId: string,
+      target: State.TargetEntry | undefined,
+      resourceType = "Fetch"
+    ) =>
+      obligations.apply("Fetch.requestPaused", {
+        requestId: `${target === undefined ? "browser" : "own"}-${id}`,
+        networkId: id,
+        frameId,
+        resourceType,
+        request: { url, method: "GET", headers: {}, initialPriority: "High", referrerPolicy: "no-referrer" }
+      }, { state, target, received: 1 })
+    const loaded = (frameId: string, target: State.TargetEntry) =>
+      navigation.apply("Page.frameStoppedLoading", { frameId }, { state, target, received: 1 })
+    const gone = (frameId: string, target: State.TargetEntry) =>
+      navigation.apply("Page.frameDetached", { frameId, reason: "remove" }, { state, target, received: 1 })
     const route = Declare.declare(state, { _tag: "Page", page: fixture.page.id }, {
       _tag: "Intercept",
       patterns: ["https://page.test/*"],
@@ -8848,8 +8871,45 @@ describe("CDP iframes handed back to their page's session", () => {
         Effect.andThen(settle)
       )
     const delivered = state.buffer.flush.pipe(Effect.andThen(settle))
-    return { state, sent, page: fixture.target, attach, commits, route, detach, delivered }
+    /** A routed page whose cross-site iframe's document request has just paused. */
+    const moving = Effect.gen(function*() {
+      yield* route
+      const child = attach("child", "T1", fixture.target)
+      sent.length = 0
+      pauses("document", "https://page.test/", "child", child, "Document")
+      yield* delivered
+      return child
+    })
+    const browserSent = () => sent.filter((command) => command.startsWith("browser "))
+    /** Continues the request paused last, as a route with nothing to say does. */
+    const answer = Effect.suspend(() => {
+      const opened = fixture.facts.findLast((fact) => fact._tag === "ObligationOpened")!
+      return Obligations.resolve(state, opened.obligation, { _tag: "Continue", overrides: Option.none() })
+    }).pipe(Effect.andThen(delivered))
+    return {
+      state,
+      sent,
+      browserSent,
+      facts: fixture.facts,
+      page: fixture.target,
+      attach,
+      commits,
+      route,
+      detach,
+      delivered,
+      pauses,
+      loaded,
+      gone,
+      moving,
+      answer
+    }
   })
+  /** The iframe joins its page's renderer and commits there. */
+  const joins = (harness: Effect.Success<ReturnType<typeof setup>>, child: State.TargetEntry) =>
+    harness.detach(child).pipe(
+      Effect.andThen(Effect.sync(() => harness.commits("child", "T1", harness.page))),
+      Effect.andThen(harness.delivered)
+    )
 
   it.effect("sends the page's interception again once the iframe's new document commits", () =>
     Effect.gen(function*() {
@@ -8885,6 +8945,108 @@ describe("CDP iframes handed back to their page's session", () => {
       harness.commits("child", "T1", harness.page)
       yield* harness.delivered
       assert.deepStrictEqual(harness.sent, [])
+    }).pipe(Effect.scoped))
+  it.effect("intercepts on the browser's session before continuing a cross-site iframe's document request", () =>
+    Effect.gen(function*() {
+      const harness = yield* setup()
+      yield* harness.moving
+      yield* harness.answer
+      assert.deepStrictEqual(harness.sent, ["browser Fetch.enable", "child Fetch.continueRequest"])
+    }).pipe(Effect.scoped))
+
+  it.effect("leaves the browser's session alone for a page with no route", () =>
+    Effect.gen(function*() {
+      const harness = yield* setup()
+      const child = harness.attach("child", "T1", harness.page)
+      harness.pauses("document", "https://page.test/", "child", child, "Document")
+      yield* harness.delivered
+      assert.deepStrictEqual(harness.browserSent(), [])
+    }).pipe(Effect.scoped))
+
+  it.effect("stops once the iframe commits in its own session", () =>
+    Effect.gen(function*() {
+      const harness = yield* setup()
+      const child = yield* harness.moving
+      harness.commits("child", "T1", child)
+      yield* harness.delivered
+      assert.deepStrictEqual(harness.browserSent(), ["browser Fetch.enable", "browser Fetch.disable"])
+    }).pipe(Effect.scoped))
+
+  it.effect("stops once the iframe's navigation ends with nothing committed, or the frame goes", () =>
+    Effect.gen(function*() {
+      for (const end of ["loaded", "gone"] as const) {
+        const harness = yield* setup()
+        const child = yield* harness.moving
+        harness[end]("child", end === "loaded" ? child : harness.page)
+        yield* harness.delivered
+        assert.deepStrictEqual(harness.browserSent(), ["browser Fetch.enable", "browser Fetch.disable"], end)
+      }
+    }).pipe(Effect.scoped))
+
+  it.effect("stops after a move once the page intercepts the document and it has loaded", () =>
+    Effect.gen(function*() {
+      const harness = yield* setup()
+      const child = yield* harness.moving
+      yield* joins(harness, child)
+      assert.deepStrictEqual(harness.browserSent(), ["browser Fetch.enable"])
+      harness.loaded("child", harness.page)
+      yield* harness.delivered
+      assert.deepStrictEqual(harness.browserSent(), ["browser Fetch.enable", "browser Fetch.disable"])
+    }).pipe(Effect.scoped))
+
+  it.effect("continues at once another frame's request, and one already paused on its own session", () =>
+    Effect.gen(function*() {
+      const harness = yield* setup()
+      const child = yield* harness.moving
+      harness.pauses("old", "https://page.test/old", "child", child)
+      yield* harness.delivered
+      yield* joins(harness, child)
+      harness.sent.length = 0
+      harness.pauses("old", "https://page.test/old", "child", undefined)
+      harness.pauses("other", "https://page.test/other", "T1", undefined)
+      yield* harness.delivered
+      assert.deepStrictEqual(harness.sent, ["browser Fetch.continueRequest", "browser Fetch.continueRequest"])
+    }).pipe(Effect.scoped))
+
+  it.effect("routes the moved document's request, and stays enabled while it is held", () =>
+    Effect.gen(function*() {
+      const harness = yield* setup()
+      const child = yield* harness.moving
+      yield* harness.detach(child)
+      harness.pauses("first", "https://page.test/first", "child", undefined)
+      yield* harness.delivered
+      harness.commits("child", "T1", harness.page)
+      harness.loaded("child", harness.page)
+      yield* harness.delivered
+      assert.deepStrictEqual(harness.browserSent(), ["browser Fetch.enable"])
+      yield* harness.answer
+      assert.deepStrictEqual(harness.browserSent(), [
+        "browser Fetch.enable",
+        "browser Fetch.continueRequest",
+        "browser Fetch.disable"
+      ])
+    }).pipe(Effect.scoped))
+
+  it.effect("disables the browser's session where the page's route is removed mid-move", () =>
+    Effect.gen(function*() {
+      const harness = yield* setup()
+      const scope = yield* Scope.make()
+      yield* harness.route.pipe(Scope.provide(scope))
+      const child = harness.attach("child", "T1", harness.page)
+      harness.sent.length = 0
+      harness.pauses("document", "https://page.test/", "child", child, "Document")
+      yield* harness.delivered
+      yield* Scope.close(scope, Exit.void)
+      yield* joins(harness, child)
+      assert.deepStrictEqual(harness.browserSent(), ["browser Fetch.enable", "browser Fetch.disable"])
+    }).pipe(Effect.scoped))
+
+  it.effect("carries on where the browser refuses to intercept", () =>
+    Effect.gen(function*() {
+      const harness = yield* setup({ browserRefuses: true })
+      yield* harness.moving
+      yield* harness.answer
+      assert.deepStrictEqual(harness.sent, ["browser Fetch.enable", "child Fetch.continueRequest"])
     }).pipe(Effect.scoped))
 })
 
