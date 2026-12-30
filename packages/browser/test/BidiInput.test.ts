@@ -1190,27 +1190,67 @@ describe("BiDi input that closes its page", () => {
       assert.strictEqual(error?.reason._tag, "Protocol")
     }))
 
-  it.effect("has written the touch up when a tap with an unanswered touch down is interrupted", () =>
+  /** A tap into an open page, not yet dispatched, and each command's actions as they are sent. */
+  const tapping = Effect.fnUntraced(function*(
+    events: ReadonlyArray<object>,
+    answer: (actions: ReadonlyArray<string>) => Effect.Effect<unknown, Protocol.ProtocolError>
+  ) {
+    const sent: Array<ReadonlyArray<string>> = []
+    const { page, state } = yield* crossSiteFrame((command) =>
+      Effect.suspend(() => {
+        const actions = command.params.actions[0].actions.map((action: { type: string }) => action.type)
+        sent.push(actions)
+        return answer(actions)
+      })
+    )
+    const dispatch = dispatchInput(state, page.id, events as ReadonlyArray<Adapter.InputEvent>, undefined, [page.id])
+    return { dispatch, sent }
+  })
+
+  const lifted = [["pointerMove", "pointerDown"], ["pointerUp"]]
+
+  it.effect("sends one touch up for a tap", () =>
     Effect.gen(function*() {
-      const sent: Array<ReadonlyArray<string>> = []
+      const { dispatch, sent } = yield* tapping(tap, () => Effect.succeed({}))
+      yield* dispatch
+      assert.deepStrictEqual(sent, lifted)
+    }))
+
+  it.effect("writes the touch up when a tap is interrupted with its touch down unanswered", () =>
+    Effect.gen(function*() {
       const written = yield* Deferred.make<void>()
-      const { page, state } = yield* crossSiteFrame((command) =>
-        Effect.suspend(() => {
-          const actions = command.params.actions[0].actions.map((action: { type: string }) => action.type)
-          sent.push(actions)
-          return actions.includes("pointerUp") ? Deferred.succeed(written, undefined) : Effect.never
-        })
-      )
-      const dispatch = yield* dispatchInput(
-        state,
-        page.id,
-        tap as unknown as ReadonlyArray<Adapter.InputEvent>,
-        undefined,
-        [page.id]
-      ).pipe(Effect.forkChild)
+      const { dispatch, sent } = yield* tapping(tap, (actions) =>
+        actions.includes("pointerDown")
+          ? Deferred.succeed(written, undefined).pipe(Effect.andThen(Effect.never))
+          : Effect.succeed({}))
+      const fiber = yield* Effect.forkChild(dispatch)
       yield* Deferred.await(written)
-      yield* Fiber.interrupt(dispatch)
-      assert.deepStrictEqual(sent, [["pointerMove", "pointerDown"], ["pointerUp"]])
+      yield* Fiber.interrupt(fiber)
+      assert.deepStrictEqual(sent, lifted)
+    }))
+
+  // The touch's end holds a modifier the touch down didn't, so the key goes between the two, once the touch down is
+  // answered
+  it.effect("writes the touch up when a tap is interrupted as its touch down's answer arrives", () =>
+    Effect.gen(function*() {
+      const { dispatch, sent } = yield* tapping(
+        [touch("start", noModifiers), touch("end", shiftHeld)],
+        (actions) => actions.includes("keyDown") ? Effect.interrupt : Effect.succeed({})
+      )
+      const exit = yield* Effect.exit(dispatch)
+      assert.isTrue(Exit.hasInterrupts(exit))
+      assert.deepStrictEqual(sent, [["pointerMove", "pointerDown"], ["keyDown"], ["pointerUp"]])
+    }))
+
+  it.effect("writes the touch up when a touch down is refused and the page stays", () =>
+    Effect.gen(function*() {
+      const { dispatch, sent } = yield* tapping(
+        tap,
+        (actions) => actions.includes("pointerDown") ? Effect.fail(failure) : Effect.succeed({})
+      )
+      const error = Option.getOrUndefined(Exit.findErrorOption(yield* Effect.exit(dispatch)))
+      assert.strictEqual(error?.reason._tag, "Protocol")
+      assert.deepStrictEqual(sent, lifted)
     }))
 
   /** Dispatches into a page asked to close, which its `beforeunload` prompt can still refuse. */
