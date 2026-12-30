@@ -127,6 +127,15 @@ export const inheritReported = (target: TargetEntry, reported: Reported | undefi
 }
 
 /**
+ * Chromium sends an out-of-process frame's session every `Log` entry it stored again for each document the frame loads,
+ * as its contexts are cleared, so what was reported is dropped from that replay too.
+ */
+export const logReplays = (target: TargetEntry) => {
+  const mark = target.kind === "iframe" ? target.reported?.log : undefined
+  if (mark !== undefined) (target.before ??= {}).log = { ...mark }
+}
+
+/**
  * Whether a session before this one reported a message, which is then not reported again. Otherwise it's recorded as
  * reported. Chromium's timestamps can tie, so those at the latest one are counted.
  */
@@ -167,8 +176,11 @@ export interface KeptFrame {
   idle?: ProtocolClient.Session | undefined
   /** Whether Strider has asked for a session on it: only where its page has something to keep on it. */
   asked?: boolean | undefined
-  /** Whether Chromium attached the iframe on restore where Strider hadn't asked. */
-  arrived?: boolean | undefined
+  /**
+   * The session Chromium attached the iframe with on restore, where Strider hadn't asked. One that ends while its
+   * attach is still held leaves the iframe cached again.
+   */
+  arrived?: ProtocolClient.Session | undefined
   /** What the iframe's session had reported as it was detached. */
   reported?: Reported | undefined
   /** Whether the iframe attached anew, held for the debugger, before the session asked for did. */

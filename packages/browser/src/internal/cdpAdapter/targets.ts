@@ -258,7 +258,7 @@ const attached = (
         if (params.waitingForDebugger) newRenderer(state, kept)
         // The session asked for, too late to be of use: left idle until its reply detaches it
         else if (kept.superseded === true) return idle(state, session, received)
-        else if (kept.asked !== true) kept.arrived = true
+        else if (kept.asked !== true) kept.arrived = session
         else return attachedKept(state, kept, parent, info, session, received)
       }
       // A restore brings out-of-process frames back before it commits, under a page whose document is about to be
@@ -285,7 +285,7 @@ const attached = (
       const target = { ...created, frame, attachedBy: parent, under }
       // Chromium's own attach of a restored iframe that was left alone
       const remembered = state.keptFrames.get(info.targetId)
-      if (remembered !== undefined && remembered.arrived === true) {
+      if (remembered !== undefined && remembered.arrived !== undefined) {
         state.keptFrames.delete(info.targetId)
         inheritReported(target, remembered.reported)
       }
@@ -517,7 +517,7 @@ const ask = (state: State, kept: KeptFrame): Effect.Effect<void> => {
 export const attachCached = (state: State): Effect.Effect<void> =>
   Effect.suspend(() => {
     const waiting = Array.from(state.keptFrames.values()).filter((kept) =>
-      kept.asked !== true && kept.arrived !== true && !kept.page.ended && !kept.page.target.ended &&
+      kept.asked !== true && kept.arrived === undefined && !kept.page.ended && !kept.page.target.ended &&
       isLeft(state, kept.page, kept.loaderId) &&
       hasKeepsakes(state, kept.page)
     )
@@ -968,6 +968,20 @@ const reloaded = (state: State, target: TargetEntry) => {
   )
 }
 
+/**
+ * A restore cut short: the page was left again while the session Chromium attached to its iframe was still held, so
+ * the iframe is cached again. Something to keep on it may have been declared while it was held.
+ */
+const leftHeld = (state: State, session: ProtocolClient.Session) => {
+  for (const kept of state.keptFrames.values()) {
+    if (kept.arrived !== session) continue
+    kept.arrived = undefined
+    if (isLeft(state, kept.page, kept.loaderId) && hasKeepsakes(state, kept.page)) {
+      state.buffer.later(Effect.forkIn(ask(state, kept), state.cleanupScope))
+    }
+  }
+}
+
 /** A session ended: its target's realms end, and a page's session takes the page with it. */
 export const ended = (state: State, session: ProtocolClient.Session, reason: Protocol.SessionEnded) => {
   const idle = state.idleSessions.get(session)
@@ -978,6 +992,7 @@ export const ended = (state: State, session: ProtocolClient.Session, reason: Pro
   }
   const target = state.targets.get(session)
   if (target === undefined) {
+    leftHeld(state, session)
     // The browser's session ended: so did every service worker Strider let go of
     if (session.key === undefined) {
       for (const worker of Array.from(state.releasedWorkers.values())) workerDestroyed(state, worker, Kit.closed(state))
