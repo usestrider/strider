@@ -399,7 +399,7 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
 
       it.effect("runs a continuing route once per request while an iframe moves to the page's own site", () =>
         Effect.scoped(Effect.gen(function*() {
-          const { crossSite, origin, served } = yield* site
+          const { crossSite, hold, origin, served } = yield* site
           const handled: Array<string> = []
           const count = (intercepted: Route.Intercepted<"request">) => {
             const url = new URL(intercepted.request.url)
@@ -408,12 +408,16 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
           }
           const page = yield* (yield* Browser.newContext()).newPage
           yield* page.route("**/moved-continued*", count)
+          yield* page.route("**/landed", count)
           const other = yield* (yield* Browser.newContext()).newPage
           yield* other.route("**/moved-continued*", count)
           yield* other.goto(fixtureUrl(origin, "<p>other</p>"), { waitUntil: "load" })
           const fetching = (tag: string) => `fetch("/moved-continued?${tag}").then((r) => r.text())`
+          // The moved document also asks for a URL no route matches, which redirects to one a route does
+          const redirected = `fetch("/redirect?moved").then(() => top.postMessage("landed", "*"))`
           const document = (tag: string) =>
-            `<script>${fetching(tag)}.then(() => top.postMessage("${tag}", "*"))</script>` +
+            `<script>${fetching(tag)}.then(() => top.postMessage("${tag}", "*"));` +
+            `${tag === "home" ? redirected : ""}</script>` +
             `<img src="/moved-continued?${tag}-img">`
           yield* page.goto(
             fixtureUrl(
@@ -423,16 +427,25 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
             ),
             { waitUntil: "load" }
           )
+          const redirect = yield* hold("/redirect?moved")
           yield* page.evaluateInMainWorld((url) => {
             ;(window as any).document.querySelector("iframe").src = url
           }, fixtureUrl(origin, document("home")))
           yield* other.evaluateInMainWorld(() => fetch("/moved-continued?during").then((r) => r.text()))
-          yield* page.evaluateInMainWorld(() =>
-            new Promise<void>((resolve) => {
-              const check = () => (window as any).got.includes("home") ? resolve() : void setTimeout(check, 20)
-              check()
-            })
-          )
+          const heard = (message: string) =>
+            page.evaluateInMainWorld(
+              (message) =>
+                new Promise<void>((resolve) => {
+                  const check = () => (window as any).got.includes(message) ? resolve() : void setTimeout(check, 20)
+                  check()
+                }),
+              message
+            )
+          yield* heard("home")
+          // Redirected only once the iframe's document has loaded under the page's own interception
+          yield* page.evaluateInMainWorld(() => new Promise<void>((resolve) => setTimeout(resolve, 500)))
+          yield* redirect
+          yield* heard("landed")
           // Well after the move, when only the page's own session intercepts, the iframe's requests are routed still
           yield* page.evaluateInMainWorld(() =>
             new Promise<void>((resolve) =>
@@ -445,7 +458,7 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
           yield* other.evaluateInMainWorld(() => fetch("/moved-continued?other-after").then((r) => r.text()))
           const paths = ["away", "away-img", "home", "home-img", "during", "after", "other-after"]
             .map((tag) => `/moved-continued?${tag}`).sort()
-          assert.deepStrictEqual(handled.slice().sort(), paths)
+          assert.deepStrictEqual(handled.slice().sort(), ["/landed", ...paths])
           assert.deepStrictEqual(
             served.map((request) => request.path).filter((path) => path.startsWith("/moved-continued")).sort(),
             paths

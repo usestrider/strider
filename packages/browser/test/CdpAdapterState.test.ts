@@ -8878,7 +8878,7 @@ describe("CDP iframes handed back to their page's session", () => {
         }, { state, target, received: 1 })
       const network = Network.register(Kit.handlers<State.Event>())
       /** A request the page's session reports the iframe's new document making. */
-      const reports = (id: string, url: string) =>
+      const reports = (id: string, url: string, redirectResponse?: unknown) =>
         network.apply("Network.requestWillBeSent", {
           requestId: id,
           loaderId: "document",
@@ -8889,7 +8889,31 @@ describe("CDP iframes handed back to their page's session", () => {
           wallTime: 1,
           initiator: { type: "script" },
           redirectHasExtraInfo: false,
+          ...(redirectResponse === undefined ? {} : { redirectResponse }),
           request: { url, method: "GET", headers: {}, initialPriority: "High", referrerPolicy: "no-referrer" }
+        }, { state, target: fixture.target, received: 1 })
+      const response = (url: string, status: number) => ({
+        url,
+        status,
+        statusText: "",
+        headers: {},
+        mimeType: "text/plain",
+        charset: "",
+        connectionReused: false,
+        connectionId: 0,
+        encodedDataLength: 0,
+        securityState: "secure"
+      })
+      const redirects = (id: string, url: string) => reports(id, url, response("https://page.test/first", 302))
+      const responds = (id: string) =>
+        network.apply("Network.responseReceived", {
+          requestId: id,
+          loaderId: "document",
+          timestamp: 2,
+          type: "Fetch",
+          frameId: "child",
+          hasExtraInfo: false,
+          response: response("https://page.test/first", 200)
         }, { state, target: fixture.target, received: 1 })
       const finishes = (id: string) =>
         network.apply("Network.loadingFinished", { requestId: id, timestamp: 2, encodedDataLength: 0 }, {
@@ -8922,6 +8946,14 @@ describe("CDP iframes handed back to their page's session", () => {
         return child
       })
       const browserSent = () => sent.filter((command) => command.startsWith("browser "))
+      /** Continues the request paused last with a header the route added. */
+      const changesHeader = Effect.suspend(() => {
+        const opened = fixture.facts.findLast((fact) => fact._tag === "ObligationOpened")!
+        return Obligations.resolve(state, opened.obligation, {
+          _tag: "Continue",
+          overrides: Option.some({ headers: { "x-carry": "1" } })
+        })
+      }).pipe(Effect.andThen(delivered))
       /** Continues the request paused last, as a route with nothing to say does. */
       const answer = Effect.suspend(() => {
         const opened = fixture.facts.findLast((fact) => fact._tag === "ObligationOpened")!
@@ -8949,6 +8981,9 @@ describe("CDP iframes handed back to their page's session", () => {
         gone,
         reports,
         finishes,
+        redirects,
+        responds,
+        changesHeader,
         moving,
         answer
       }
@@ -9054,35 +9089,73 @@ describe("CDP iframes handed back to their page's session", () => {
       assert.deepStrictEqual(harness.browserSent(), ["browser Fetch.enable", "browser Fetch.disable"])
     }).pipe(Effect.scoped))
 
-  it.effect("waits for the pause of a request reported before the page intercepted the document", () =>
+  /** The moved document's first request is reported, and the page's session then intercepts the document. */
+  const reportedThenMoved = Effect.fnUntraced(function*(url: string) {
+    const harness = yield* setup()
+    const child = yield* harness.moving
+    yield* harness.detach(child)
+    harness.reports("first", url)
+    harness.commits("child", "T1", harness.page)
+    yield* harness.delivered
+    return harness
+  })
+
+  it.effect("waits for the response of a routed request reported before the page intercepted the document", () =>
     Effect.gen(function*() {
-      const harness = yield* setup()
-      const child = yield* harness.moving
-      yield* harness.detach(child)
-      harness.reports("first", "https://page.test/first")
-      harness.reports("other", "https://elsewhere.test/")
-      harness.commits("child", "T1", harness.page)
-      yield* harness.delivered
-      assert.deepStrictEqual(harness.browserSent(), ["browser Fetch.enable"])
+      const harness = yield* reportedThenMoved("https://page.test/first")
       harness.pauses("first", "https://page.test/first", "child", undefined)
       yield* harness.delivered
       yield* harness.answer
-      harness.finishes("first")
+      // Its redirect is another hop, not its answer
+      harness.redirects("first", "https://page.test/target")
       yield* harness.delivered
-      assert.deepStrictEqual(harness.browserSent().at(-1), "browser Fetch.disable")
+      assert.notInclude(harness.browserSent(), "browser Fetch.disable")
+      harness.responds("first")
+      yield* harness.delivered
+      assert.strictEqual(harness.browserSent().at(-1), "browser Fetch.disable")
     }).pipe(Effect.scoped))
 
-  it.effect("stops waiting for a request that ends without pausing", () =>
+  it.effect("waits for a request no route matches, which a redirect may take to one", () =>
     Effect.gen(function*() {
-      const harness = yield* setup()
-      const child = yield* harness.moving
-      yield* harness.detach(child)
-      harness.reports("cached", "https://page.test/cached")
-      harness.commits("child", "T1", harness.page)
+      const harness = yield* reportedThenMoved("https://elsewhere.test/start")
+      harness.redirects("first", "https://page.test/target")
       yield* harness.delivered
-      harness.finishes("cached")
+      assert.deepStrictEqual(harness.browserSent(), ["browser Fetch.enable"])
+      harness.finishes("first")
       yield* harness.delivered
       assert.deepStrictEqual(harness.browserSent(), ["browser Fetch.enable", "browser Fetch.disable"])
+    }).pipe(Effect.scoped))
+
+  it.effect("stops waiting for a request once it ends, matching no route", () =>
+    Effect.gen(function*() {
+      const harness = yield* reportedThenMoved("https://elsewhere.test/")
+      assert.deepStrictEqual(harness.browserSent(), ["browser Fetch.enable"])
+      harness.finishes("first")
+      yield* harness.delivered
+      assert.deepStrictEqual(harness.browserSent(), ["browser Fetch.enable", "browser Fetch.disable"])
+    }).pipe(Effect.scoped))
+
+  it.effect("stops waiting for a request never answered once its frame goes", () =>
+    Effect.gen(function*() {
+      const harness = yield* reportedThenMoved("https://page.test/first")
+      assert.deepStrictEqual(harness.browserSent(), ["browser Fetch.enable"])
+      harness.gone("child", harness.page)
+      yield* harness.delivered
+      assert.deepStrictEqual(harness.browserSent(), ["browser Fetch.enable", "browser Fetch.disable"])
+    }).pipe(Effect.scoped))
+
+  it.effect("pauses every request on the browser's session while a redirect there carries a changed header", () =>
+    Effect.gen(function*() {
+      const harness = yield* reportedThenMoved("https://page.test/first")
+      harness.pauses("first", "https://page.test/first", "child", undefined)
+      yield* harness.delivered
+      harness.sent.length = 0
+      yield* harness.changesHeader
+      // Sent again with a catch-all before the request is continued
+      assert.deepStrictEqual(harness.browserSent(), ["browser Fetch.enable", "browser Fetch.continueRequest"])
+      harness.responds("first")
+      yield* harness.delivered
+      assert.strictEqual(harness.browserSent().at(-1), "browser Fetch.disable")
     }).pipe(Effect.scoped))
 
   it.effect("disables the browser's session where the page closes mid-move, holding a request or not", () =>
