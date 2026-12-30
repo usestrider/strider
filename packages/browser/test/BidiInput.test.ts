@@ -38,7 +38,7 @@ const recording = () => {
     mouseCapture: new Map(),
     touchCapture: new Map(),
     pointerIn: new Map(),
-    modifiersIn: new Map(),
+    keysIn: new Map(),
     send: (command: { readonly params: unknown }) => Effect.sync(() => void sent.push(command.params))
   } as unknown as State
   return { id, sent, state }
@@ -528,6 +528,221 @@ const holding = (
 }
 
 const holds = { nodes: [{ sharedId: "node-1" }] }
+
+/**
+ * The page and frame of `crossSiteFrame`, their focus kept as `focus`: by context, the frame its focused element
+ * holds, or nothing where that element is a field. `lookup` may answer a focus lookup in a context itself.
+ */
+const focusScene = Effect.fnUntraced(function*(
+  lookup: (
+    context: string,
+    event: (method: string, params: unknown) => Effect.Effect<void>
+  ) => Effect.Effect<unknown, Protocol.ProtocolError> | undefined = () => undefined,
+  perform: (actions: Array<string>) => Effect.Effect<unknown, Protocol.ProtocolError> | undefined = () => undefined
+) {
+  const sent: Array<string> = []
+  const focus: Record<string, string | undefined> = { page: "frame" }
+  let realms = 0
+  const contexts = new Map<string, string>()
+  const { frame, page, state } = yield* crossSiteFrame((command, event) =>
+    Effect.suspend(() => {
+      const { params } = command
+      switch (command.method) {
+        case "script.evaluate": {
+          const context = params.target.context
+          const realm = `utility-${++realms}`
+          contexts.set(realm, context)
+          return Effect.as(
+            event("script.realmCreated", {
+              realm,
+              origin: "null",
+              context,
+              type: "window",
+              userContext: "default",
+              sandbox: params.target.sandbox
+            }),
+            { type: "success", realm, result: { type: "undefined" } }
+          )
+        }
+        case "script.callFunction": {
+          const context = params.target.context ?? contexts.get(params.target.realm)!
+          const held = focus[context]
+          if (params.target.context !== undefined) {
+            return Effect.succeed({ type: "success", result: { type: "window", value: { context: held } } })
+          }
+          return lookup(context, event) ?? Effect.succeed({
+            type: "success",
+            result: {
+              type: "node",
+              sharedId: `focused-${context}`,
+              value: { localName: held === undefined ? "input" : "iframe" }
+            }
+          })
+        }
+        default: {
+          const actions: Array<string> = params.actions.flatMap((source: any) =>
+            source.actions.map((action: any) =>
+              `${params.context} ${action.type} ${Redacted.value(action.value as Redacted.Redacted<string>)}`
+            )
+          )
+          sent.push(...actions)
+          return perform(actions) ?? Effect.succeed({})
+        }
+      }
+    })
+  )
+  const onPage = (events: ReadonlyArray<Adapter.InputEvent>) => dispatchInput(state, page.id, events)
+  const inFrame = (events: ReadonlyArray<Adapter.InputEvent>) => {
+    const matrix = Matrix.translation(10, 10)
+    return dispatchInput(state, page.id, events, { frame: frame.id, matrix, path: [{ frame: frame.id, matrix }] })
+  }
+  /** The keys other than modifiers that the record holds, in any context. */
+  const recorded = () =>
+    Array.from(state.keysIn.get(page.id)?.values() ?? []).flatMap((held) => Array.from(held.values()))
+  return { sent, focus, onPage, inFrame, recorded, state, page }
+})
+
+const keyEvent = (type: "down" | "up", name: string) =>
+  ({ _tag: "Key", type, key: name, code: "KeyA", modifiers: noModifiers }) as unknown as Adapter.InputEvent
+const pressed = [keyEvent("down", "a"), keyEvent("up", "a")]
+
+/** Adds a frame of the page's site inside the cross-site one, focused there. */
+const nest = (state: State, focus: Record<string, string | undefined>) =>
+  Effect.sync(() => {
+    Tree.addNavigable(state, {
+      context: "inner" as never,
+      parent: "frame" as never,
+      userContext: "default",
+      originalOpener: null,
+      url: "http://127.0.0.1/inner"
+    }, false)
+    focus.frame = "inner"
+  })
+
+const destroyed = (context: string, parent: string) => ({
+  context,
+  parent,
+  userContext: "default",
+  originalOpener: null,
+  url: "http://localhost/",
+  children: null
+})
+
+const refusedLookup = (reason: "NoSuchFrame" | "NoSuchObject" | "Unrecognized") =>
+  Effect.fail(
+    new Protocol.ProtocolError({
+      reason: new Protocol.Rejected({ method: "script.callFunction", reason, code: "unknown error", description: "" })
+    })
+  )
+
+describe("BiDi keys that name no frame", () => {
+  it.effect("sends a page with no cross-site frame its keys and nothing else", () =>
+    Effect.gen(function*() {
+      const { id, sent, state } = recording()
+      yield* dispatchInput(state, id, pressed)
+      assert.deepStrictEqual(sent, [{
+        context: "context-1",
+        actions: [{
+          type: "key",
+          id: "strider-keyboard",
+          actions: [{ type: "keyDown", value: Redacted.make("a") }, { type: "keyUp", value: Redacted.make("a") }]
+        }]
+      }])
+    }))
+
+  it.effect("go to the focused element's frame", () =>
+    Effect.gen(function*() {
+      const { onPage, recorded, sent } = yield* focusScene()
+      yield* onPage(pressed)
+      assert.deepStrictEqual(sent, ["frame keyDown a", "frame keyUp a"])
+      // A key that is up leaves the record, as its text may be a password's
+      assert.deepStrictEqual(recorded(), [])
+    }))
+
+  it.effect("go to the page where the focus is on the page itself", () =>
+    Effect.gen(function*() {
+      const { focus, onPage, sent } = yield* focusScene()
+      focus.page = undefined
+      yield* onPage(pressed)
+      assert.deepStrictEqual(sent, ["page keyDown a", "page keyUp a"])
+    }))
+
+  it.effect("start again from the page when a frame on the way is removed", () =>
+    Effect.gen(function*() {
+      const { focus, onPage, sent, state } = yield* focusScene((context, event) => {
+        if (context !== "frame") return undefined
+        focus.page = undefined
+        return event("browsingContext.contextDestroyed", destroyed("frame", "page")).pipe(
+          Effect.andThen(refusedLookup("NoSuchFrame"))
+        )
+      })
+      yield* nest(state, focus)
+      yield* onPage(pressed)
+      assert.deepStrictEqual(sent, ["page keyDown a", "page keyUp a"])
+    }))
+
+  it.effect("start again from the page when a document on the way is replaced", () =>
+    Effect.gen(function*() {
+      let replace = true
+      let replaced: Effect.Effect<void> = Effect.void
+      const { focus, onPage, sent, state } = yield* focusScene((context) => {
+        if (context !== "frame" || !replace) return undefined
+        replace = false
+        return Effect.andThen(replaced, refusedLookup("NoSuchObject"))
+      })
+      yield* nest(state, focus)
+      replaced = Effect.sync(() => {
+        Tree.commit(
+          state,
+          state.navigables.get("frame")!,
+          "http://localhost/next",
+          "http://localhost",
+          { _tag: "Navigation", navigation: "next" as never },
+          undefined,
+          "test"
+        )
+      })
+      yield* onPage(pressed)
+      assert.deepStrictEqual(sent, ["inner keyDown a", "inner keyUp a"])
+    }))
+
+  it.effect("are not sent when the lookup fails for another reason", () =>
+    Effect.gen(function*() {
+      const { onPage, sent } = yield* focusScene(() => refusedLookup("Unrecognized"))
+      const error = yield* Effect.flip(onPage(pressed))
+      assert.isTrue(error._tag === "AdapterError" && error.unsent === true)
+      assert.deepStrictEqual(sent, [])
+    }))
+
+  it.effect("release a held key where it is down, the focus having moved", () =>
+    Effect.gen(function*() {
+      const { focus, onPage, recorded, sent } = yield* focusScene()
+      yield* onPage([keyEvent("down", "x")])
+      focus.page = undefined
+      yield* onPage([keyEvent("up", "x")])
+      assert.deepStrictEqual(sent, ["frame keyDown x", "page keyUp x", "frame keyUp x"])
+      assert.deepStrictEqual(recorded(), [])
+    }))
+
+  it.effect("release a key an interrupted press in a frame left down", () =>
+    Effect.gen(function*() {
+      const started = yield* Deferred.make<void>()
+      let hang = true
+      const { focus, inFrame, onPage, recorded, sent } = yield* focusScene(undefined, () => {
+        if (!hang) return undefined
+        hang = false
+        return Deferred.succeed(started, void 0).pipe(Effect.andThen(Effect.never))
+      })
+      const fiber = yield* Effect.forkChild(inFrame(pressed))
+      yield* Deferred.await(started)
+      yield* Fiber.interrupt(fiber)
+      focus.page = undefined
+      sent.length = 0
+      yield* onPage([keyEvent("up", "a")])
+      assert.deepStrictEqual(sent, ["page keyUp a", "frame keyUp a"])
+      assert.deepStrictEqual(recorded(), [])
+    }))
+})
 
 describe("BiDi contentFrame of an object", () => {
   it.effect("skips a child that has gone", () =>
