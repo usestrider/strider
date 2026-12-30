@@ -1,6 +1,6 @@
 /** `Page.back` and `Page.forward` where the history entry moves only iframes, whose navigation they return. */
 import { assert } from "@effect/vitest"
-import { Deadline, Expect } from "@usestrider/browser"
+import { Deadline, Dialog, Expect, Page, Route } from "@usestrider/browser"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Fiber from "effect/Fiber"
@@ -17,8 +17,8 @@ export const subframeHistory = <R>(
   backend: string,
   it: ReturnType<typeof SharedContext.guard<R>>
 ) => {
-  // Firefox's traversal of an iframe isn't followed yet, and stock WebKit refuses history traversal
-  if (backend !== "Chromium") return
+  // Stock WebKit refuses history traversal
+  if (backend === "WebKit") return
 
   it.effect(
     "back() returns the iframe navigation when only the iframe goes back, and so does forward()",
@@ -79,10 +79,12 @@ export const subframeHistory = <R>(
         yield* second.locator("body").pipe(Expect.toHaveText("second"))
         yield* first.locator("button").click()
         yield* first.locator("body").pipe(Expect.toHaveText("replaced"))
-        const frame = yield* first.resolve
+        // Firefox moves only the iframe that followed the link; Chromium takes both back
+        const both = backend === "Chromium"
+        const frame = yield* (both ? first : second).resolve
         const back = Option.getOrThrow(yield* page.back().pipe(Deadline.within("4 seconds")))
         assert.strictEqual(back.frame, frame.id)
-        yield* first.locator("button").pipe(Expect.toHaveText("replace"))
+        yield* first.locator("body").pipe(Expect.toHaveText(both ? "replace" : "replaced"))
         yield* second.locator("a").pipe(Expect.toHaveText("Next"))
       })),
     timeout
@@ -157,4 +159,50 @@ export const subframeHistory = <R>(
         assert.deepStrictEqual(error.target, { _tag: "Frame", id: frame.id })
       }
     })), timeout)
+
+  it.effect("back() waits for an iframe whose server is slow", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const { origin } = yield* site
+      const page = yield* newPage
+      const first = fixtureUrl(origin, "first")
+      yield* page.goto(fixtureUrl(origin, `<iframe src="${first}"></iframe>`), { waitUntil: "load" })
+      const child = page.frame(page.locator("iframe"))
+      const frame = yield* child.resolve
+      yield* frame.goto(fixtureUrl(origin, "second"), { waitUntil: "load" })
+      yield* page.route(
+        first,
+        () => Effect.andThen(Effect.sleep("1500 millis"), Route.continue)
+      )
+      const back = Option.getOrThrow(yield* page.back().pipe(Deadline.within("8 seconds")))
+      assert.strictEqual(back.frame, frame.id)
+      assert.strictEqual(back.url, first)
+      yield* child.locator("body").pipe(Expect.toHaveText("first"))
+    })), timeout)
+
+  it.effect(
+    "back() fails as canceled when an iframe's beforeunload prompt is dismissed",
+    () =>
+      Effect.scoped(Effect.gen(function*() {
+        const { origin } = yield* site
+        const page = yield* newPage
+        const second = fixtureUrl(
+          origin,
+          "<button onclick=\"window.addEventListener('beforeunload', (event) => event.preventDefault())\">Edit</button>"
+        )
+        yield* page.goto(fixtureUrl(origin, `<iframe src="${fixtureUrl(origin, "first")}"></iframe>`), {
+          waitUntil: "load"
+        })
+        const child = page.frame(page.locator("iframe"))
+        const frame = yield* child.resolve
+        yield* frame.goto(second, { waitUntil: "load" })
+        // A prompt is shown only where the user has acted
+        yield* child.locator("button").click()
+        yield* Dialog.handle(page, Dialog.dismissAll)
+        const canceled = yield* page.back().pipe(Deadline.within("8 seconds"), Effect.flip)
+        assert(Page.isPageError(canceled) && canceled.reason._tag === "NavigationCanceled", String(canceled))
+        assert.strictEqual(canceled.reason.why, "beforeunload")
+        yield* child.locator("button").pipe(Expect.toHaveText("Edit"))
+      })),
+    timeout
+  )
 }
