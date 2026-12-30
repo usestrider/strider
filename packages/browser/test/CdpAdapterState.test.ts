@@ -24782,7 +24782,9 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       })
     ))
 
-  for (const when of ["before the crash", "as Runtime is turned off"]) {
+  for (
+    const when of ["before the crash", "as Runtime is turned off", "in a document loaded as Runtime is turned off"]
+  ) {
     it.live(`reports once what a crashed iframe that reloads said ${when}`, () =>
       run((h) =>
         Effect.gen(function*() {
@@ -24792,7 +24794,11 @@ describe("CDP frames of a page the back/forward cache restores", () => {
           yield* h.emit("Inspector.targetCrashed", {}, "child")
           yield* h.settle
           const early = [consoled("early", 5), threw("Uncaught early", 6)]
-          h.attaching.replays["child Runtime.disable"] = when === "before the crash" ? [] : early
+          h.attaching.replays["child Runtime.disable"] = when === "before the crash"
+            ? []
+            : when === "as Runtime is turned off"
+            ? early
+            : [cleared, created, ...early]
           h.attaching.replays["child Runtime.enable"] = [created, ...early]
           yield* hear(h, "child", ["Inspector.targetReloadedAfterCrash", {}], cleared, created)
           yield* h.settle
