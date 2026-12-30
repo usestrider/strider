@@ -193,6 +193,15 @@ subscription with [`body`](/docs/events/network#decoding-bodies) collects it. A 
 collected by reading its body as it finishes loading, so a navigation that commits within that moment still drops it.
 A popup's initial document, when a service worker serves it, has no body.
 
+**Frames of one site can share emulation.** Chromium holds some settings for a whole renderer process, or for a
+page's part of it, and resets them as a frame or page that shares it goes away. Strider then sends them again. A
+script that runs in between sees the browser's own values, and runs even where JavaScript is disabled. Pages of one
+context that declare different locales, time zones, CPU slowdowns, or network conditions on themselves can share a
+renderer through their frames, where only one value applies.
+
+**A frame or popup can start a new site without the locale.** One that shared a renderer already emulating the locale
+can run the first scripts of a document on another site without it, and gets it just after.
+
 **A challenge no route answers fails the navigation.** A navigation to a page behind HTTP authentication fails with
 `net::ERR_INVALID_AUTH_CREDENTIALS`, and a `fetch`, an image, or a script behind it waits on Chromium's own prompt
 until it times out. An [`auth` route](/docs/events/routes#http-authentication) on its URL answers it. A context created

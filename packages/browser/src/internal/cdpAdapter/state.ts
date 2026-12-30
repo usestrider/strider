@@ -158,8 +158,14 @@ export interface TargetEntry {
   folderWatchInstalled?: boolean | undefined
   /** For an out-of-process frame: the origin of the document its session last committed. */
   origin?: string | undefined
+  /** How many committed documents may have moved this page or frame to another renderer. */
+  moves?: number | undefined
   /** Override kinds this target's session has switched on that Chromium keeps per renderer (`declare.ts`). */
   switchedOn?: Set<Adapter.Override["_tag"]> | undefined
+  /** The isolate of the renderer a page or frame runs in, read once a setting that renderers share applies to it. */
+  renderer?: string | undefined
+  /** Whether `renderer` has been asked for. Without an answer, the target may still hold such a setting. */
+  rendererAsked?: boolean | undefined
   /** Override kinds added, updated, or released while this target's renderer was gone. */
   missedOverrides?: Set<Adapter.Override["_tag"]> | undefined
   /** Whether init scripts were added or released while this target's renderer was gone. */
