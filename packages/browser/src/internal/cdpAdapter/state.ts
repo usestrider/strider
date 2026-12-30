@@ -327,6 +327,11 @@ export interface PressedAt {
 export interface PageEntry {
   /** Set while a restored document's frames are being read from the browser. */
   restoring?: Restoring | undefined
+  /**
+   * Set from the moment a traversal's incoming document takes over the session, which its contexts being cleared
+   * marks, until the page's commit.
+   */
+  incoming?: Incoming | undefined
   /** Out-of-process frames attached while a restore may be under way, each to be attached once it is over. */
   heldAttaches?: Array<() => void> | undefined
   readonly id: L1Target.NavigableId
@@ -380,8 +385,8 @@ export interface PageEntry {
 }
 
 export interface FrameEntry extends Kit.NavigableNode<FrameEntry> {
-  /** Reports the end of a navigation that is still waiting to be reported. */
-  unreported?: (() => void) | undefined
+  /** Set on a frame the incoming document added before its commit, which that commit keeps. */
+  incoming?: boolean | undefined
   readonly frameId: string
   readonly page: PageEntry
   /** The session that owns the frame now: its page's, or its own when out of process. */
@@ -408,6 +413,8 @@ export interface FrameEntry extends Kit.NavigableNode<FrameEntry> {
 }
 
 export interface DocumentEntry {
+  /** Set on a restored document, and done once its frames and workers are listed. */
+  restored?: Deferred.Deferred<void> | undefined
   readonly id: L1Target.DocumentId
   readonly frame: FrameEntry
   loaderId: string | undefined
@@ -639,7 +646,10 @@ export const canRestore = (navigation: NavigationEntry): boolean =>
  * flight, or one committed as a restore and the restored frames aren't read yet.
  */
 export const restorePending = (state: State, page: PageEntry): boolean =>
-  page.restoring !== undefined ||
+  page.restoring !== undefined || traversing(state, page)
+
+/** Whether a traversal of the page to another document is in flight. */
+export const traversing = (state: State, page: PageEntry): boolean =>
   Array.from(state.navigables.get(page.id)?.navigations.values() ?? []).some((navigation) =>
     navigation.traversal && !navigation.sameDocument && !navigation.ended
   )
@@ -649,10 +659,20 @@ export interface Restoring {
   readonly unlisted: Array<Deferrable>
 }
 
+/** What a traversal's incoming document says before the page's commit. */
+export interface Incoming extends Restoring {
+  /** The page's own events, which are about the incoming document, to fold once it is committed. */
+  readonly kept: Array<Deferrable>
+}
+
 /** An event kept to be folded once the frames are listed, with its receive sequence. */
 export interface Deferrable {
   readonly received: number
   readonly fold: () => void
+  /** The frame whose load a lifecycle event or `document.open()` is about. */
+  readonly loads?: string | undefined
+  /** Whether it starts that frame's load again. */
+  readonly restarts?: boolean | undefined
 }
 
 /** An event of an execution context whose frame the model doesn't have yet. */
@@ -1927,7 +1947,12 @@ export const loseButton = (state: State, target: TargetEntry) => {
 }
 
 /** Folds an event again later, as it was received. */
-export const deferred = <P>(params: P, event: Event, handler: (params: P, event: Event) => void): Deferrable => {
+export const deferred = <P>(
+  params: P,
+  event: Event,
+  handler: (params: P, event: Event) => void,
+  load?: Pick<Deferrable, "loads" | "restarts">
+): Deferrable => {
   const received = event.received
-  return { received, fold: () => handler(params, { ...event, received }) }
+  return { ...load, received, fold: () => handler(params, { ...event, received }) }
 }

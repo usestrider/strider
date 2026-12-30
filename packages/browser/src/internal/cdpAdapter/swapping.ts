@@ -1,3 +1,6 @@
+/**
+ * Chromium's refusal of a command while a page swaps documents, shared by the commands that are sent again.
+ */
 import * as Effect from "effect/Effect"
 import type * as Protocol from "../../protocol/Protocol.ts"
 

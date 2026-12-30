@@ -1422,6 +1422,13 @@ export interface AdapterConnection {
     options?: NavigationOutcomeOptions
   ) => Effect.Effect<Option.Option<PageNavigation.Id>, AdapterError>
 
+  /**
+   * Waits until what a restore from the back/forward cache brought back with `document`, its frames and workers, is
+   * listed: at once when the document is left, its page ends, or a dialog is open, and where the backend lists them
+   * as the restore is reported.
+   */
+  readonly restored: (document: Target.DocumentId) => Effect.Effect<void, AdapterError>
+
   // Realms
   /**
    * The realm of a document's world, created for an isolated world that doesn't exist yet. The main world's is

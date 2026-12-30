@@ -1006,6 +1006,11 @@ export interface ObservedPage extends Pipeable.Pipeable, Equal.Equal, Inspectabl
   /**
    * The frame tree.
    *
+   * **Details**
+   *
+   * On Chromium, a back/forward cache restore lists the restored document's frames by the time the traversal returns.
+   * While a dialog is open the traversal doesn't wait for them, and they are listed once the dialog is handled.
+   *
    * **Example** (Listing the URLs of the page's iframes)
    *
    * ```ts import.meta.vitest

@@ -50,7 +50,8 @@ import {
   rendererGone,
   restorePending,
   type State,
-  type TargetEntry
+  type TargetEntry,
+  traversing
 } from "./state.ts"
 import { addRealm, removeRealm } from "./tree.ts"
 
@@ -342,6 +343,9 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     // A worker's realm goes too: a service worker started again on its session clears it before its new one
     .on(Runtime.executionContextsCleared, (_params, { state, target }) => {
       if (target !== undefined) target.orphans = undefined
+      // With a traversal in flight, what follows on the page's session is the incoming document's
+      const page = target?.kind === "page" ? target.page : undefined
+      if (page !== undefined && traversing(state, page)) page.incoming ??= { kept: [], unlisted: [] }
       for (const realm of Array.from(state.realms.values())) {
         if (realm.target === target) {
           removeRealm(state, realm, realmEnd(state, realm))

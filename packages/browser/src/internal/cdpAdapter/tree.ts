@@ -74,6 +74,13 @@ const forgetNavigation = (state: State, navigation: NavigationEntry) => {
 export const releaseAfterTraversal = (state: State, page: PageEntry): void => {
   if (restorePending(state, page)) return
   page.target.orphans = undefined
+  // A traversal that ended without a commit left the document it was to replace, which what was kept is then about
+  const incoming = page.incoming
+  if (incoming !== undefined) {
+    page.incoming = undefined
+    for (const child of state.navigables.get(page.id)?.children ?? []) child.incoming = false
+    for (const event of incoming.kept) event.fold()
+  }
   for (const attach of page.heldAttaches?.splice(0) ?? []) attach()
 }
 
@@ -82,8 +89,7 @@ export const endNavigation = (
   navigation: NavigationEntry,
   outcome: Adapter.NavigationOutcome,
   evidence: string,
-  received: number,
-  beforeReport?: Effect.Effect<void>
+  received: number
 ) => {
   if (navigation.ended) return
   const frame = navigation.frame
@@ -107,18 +113,7 @@ export const endNavigation = (
       }
       holdForDocument(state, navigation)
       forgetNavigation(state, navigation)
-    },
-    beforeReport === undefined
-      ? undefined
-      : (fact) => {
-        const report = () => {
-          if (frame.unreported !== report) return
-          frame.unreported = undefined
-          state.buffer.emit(fact)
-        }
-        frame.unreported = report
-        state.buffer.later(beforeReport.pipe(Effect.andThen(state.buffer.run(report))))
-      }
+    }
   )
   releaseAfterTraversal(state, frame.page)
   // Realms held for a document the traversal didn't produce belong to the one that stayed
@@ -373,14 +368,16 @@ export const commit = (
   evidence: string,
   received?: number | undefined
 ): DocumentEntry => {
-  // A restore still waiting to be reported ended before this document, so it's reported before it
-  frame.unreported?.()
   holdForDocument(state, navigation)
   const old = frame.document
   // Releasing descendant responses during removal must not publish readiness for the document being replaced.
   if (old !== undefined) old.pendingReadiness = undefined
   // Children of the document being replaced end with it: CDP doesn't say so (probe 8)
   for (const child of Array.from(frame.children)) {
+    if (child.incoming) {
+      child.incoming = false
+      continue
+    }
     removeFrame(state, child, new L1Target.FrameDetached({}), "cdp: the parent's document was replaced", received)
   }
   // An out-of-process frame that keeps its session as it loads another document keeps no button across it

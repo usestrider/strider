@@ -215,6 +215,7 @@ export const connect = Effect.fnUntraced(
         "navigation.traverse",
         "stock WebKit's inspector reports a traversal under the old document's URL, with no realm (QUIRKS.md, Q215)"
       ),
+      restored: () => Effect.void,
       realm: (document, world) => Evaluation.realmFor(state, document, world),
       settled: (id) => Evaluation.settled(state, id),
       evaluate: (realm, call) => Evaluation.evaluate(state, realm, call),

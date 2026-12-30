@@ -7848,6 +7848,9 @@ document.getElementById("form").addEventListener("submit", (event) => {
                 `if (!event.persisted) return;` +
                 `history.replaceState(null, "", url + "&shown=" + ++shown);` +
                 `if (document.getElementById("late")) return;` +
+                // An iframe with no src has its document at once, and Chromium announces its realm only now
+                `const blank = document.createElement("iframe"); blank.id = "blank"; document.body.append(blank);` +
+                `blank.contentDocument.body.innerHTML = "<p>written</p>";` +
                 `const frame = document.createElement("iframe"); frame.id = "late";` +
                 `frame.src = ${JSON.stringify(late)}; frame.onload = () => { frame.dataset.loaded = "" };` +
                 `document.body.append(frame) })</script>`
@@ -7880,7 +7883,13 @@ document.getElementById("form").addEventListener("submit", (event) => {
               })
               const readsLate = Effect.gen(function*() {
                 yield* page.frames.waitFor((tree) =>
-                  tree.children.length === 3 && tree.children.some((child) => child.url === late)
+                  tree.children.length === 4 && tree.children.some((child) => child.url === late)
+                )
+                const blank = (yield* page.frames).children.find((child) => child.url === "about:blank")
+                const written = yield* page.frameById(blank!.id)
+                assert.strictEqual(
+                  yield* written.evaluateInMainWorld(() => document.querySelector("p")!.textContent),
+                  "written"
                 )
                 yield* page.frame(page.locator("#late")).locator("p").pipe(Expect.toHaveText("late"))
                 // The page is kept when left only once this frame has loaded too
@@ -7907,7 +7916,7 @@ document.getElementById("form").addEventListener("submit", (event) => {
               yield* page.goto(fixtureUrl(origin, "last"), { waitUntil: "load" })
               yield* restores(page.back())
               assert.strictEqual(yield* page.url, `${framed}&shown=2`)
-              assert.strictEqual((yield* page.frames).children.length, 3)
+              assert.strictEqual((yield* page.frames).children.length, 4)
               yield* readsInner
               yield* readsLate
             }))

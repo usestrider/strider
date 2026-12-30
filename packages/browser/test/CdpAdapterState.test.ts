@@ -23095,7 +23095,7 @@ describe("CDP frames of a page the back/forward cache restores", () => {
   })
 
   const run = Effect.fnUntraced(
-    function*<A, E>(test: (h: Effect.Success<ReturnType<typeof harness>>) => Effect.Effect<A, E>) {
+    function*<A, E>(test: (h: Effect.Success<ReturnType<typeof harness>>) => Effect.Effect<A, E, Scope.Scope>) {
       yield* test(yield* harness())
     },
     Effect.scoped

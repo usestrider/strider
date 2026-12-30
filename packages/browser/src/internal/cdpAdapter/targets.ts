@@ -21,7 +21,6 @@
 import * as Cause from "effect/Cause"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
-import * as Fiber from "effect/Fiber"
 import * as Option from "effect/Option"
 import * as Scope from "effect/Scope"
 import * as Debugger from "../../cdp/Debugger.ts"
@@ -54,7 +53,7 @@ import * as HostBridge from "./hostBridge.ts"
 import * as Input from "./input.ts"
 import { frameDocument, targetKind } from "./mapping.ts"
 import { handOver } from "./network.ts"
-import { mayMissExtraInfo, releaseHeld } from "./responses.ts"
+import { mayMissExtraInfo, releaseHeld, reportReadiness } from "./responses.ts"
 import {
   autoAttachLock,
   closingOf,
@@ -62,6 +61,7 @@ import {
   ContextEntry,
   type ContextGate,
   credentialsScope,
+  type Deferrable,
   type DispatchContext,
   dispatchContext,
   type DocumentEntry,
@@ -912,35 +912,36 @@ export const restoreWorkers = (
 /**
  * Reads a restored document's frames. Chromium announces only the page's own commit: a same-site frame comes back
  * with its execution contexts alone, and the frame tree, which leaves out out-of-process frames, is what names it.
- * Those attach before the commit, and are attached once the tree's frames are in. Events fold in order meanwhile,
- * and those about a frame not yet listed that came after the tree's reply are folded again over the tree. The effect
- * returned ends once the frames are listed, those attached inside them included, and `then` has run, or without waiting for either once a dialog opens, which holds the tree's reply back, or
- * the document is left.
+ * Those attach before the commit, and are attached once the tree's frames are in. Events fold in order meanwhile, and
+ * those about a frame not yet listed that came after the tree's reply, `unlisted` since the incoming document took
+ * over among them, are folded again over the tree. The effect returned ends once the frames are listed, those
+ * attached inside them included.
  */
 export const restoreFrames = (
   state: State,
   target: TargetEntry,
   document: DocumentEntry,
-  then: Effect.Effect<void>
+  unlisted: ReadonlyArray<Deferrable>
 ): Effect.Effect<void> => {
   const frame = document.frame
   const page = frame.page
-  const restoring: Restoring = { unlisted: [] }
+  const restoring: Restoring = { unlisted: [...unlisted] }
   page.restoring = restoring
-  const left = () => frame.removed || frame.document !== document
   const over = () => {
     if (page.restoring === restoring) {
       page.restoring = undefined
       releaseAfterTraversal(state, page)
     }
   }
-  const on = Protocol.on(target.session)
   const install = (tree: Page.FrameTree, received: number) => {
+    const events = restoring.unlisted.splice(0)
+    // A frame that has started a load since is where its own events say; any other was cached, so it has loaded
+    const reloading = new Set(events.filter((event) => event.restarts).map((event) => event.loads))
     const visit = (node: Page.FrameTree, parent: FrameEntry) => {
       let child = state.frames.get(node.frame.id)
       if (child === undefined) {
         child = addFrame(state, node.frame.id, parent, target)
-        commit(
+        const added = commit(
           state,
           child,
           frameDocument(node.frame),
@@ -949,34 +950,34 @@ export const restoreFrames = (
           "cdp:Page.getFrameTree",
           received
         )
+        if (!reloading.has(node.frame.id)) {
+          added.readiness = "complete"
+          reportReadiness(state, added, "complete")
+        }
         // One listed already by its own events, at another document, has that document's frames, not the tree's
       } else if (child.document?.loaderId !== node.frame.loaderId) return
       for (const each of node.childFrames ?? []) visit(each, child)
     }
     for (const each of tree.childFrames ?? []) visit(each, frame)
-    // The tree shows what came before its reply. What arrived for contexts shows nowhere in it
-    const events = [
-      ...restoring.unlisted.splice(0).filter((event) => event.received > received),
+    // The tree shows what came before its reply, but a load. What arrived for contexts shows nowhere in it
+    const again = [
+      ...events.filter((event) => event.received > received || reloading.has(event.loads)),
       ...(target.orphans?.splice(0) ?? [])
     ]
-    for (const event of events.sort((a, b) => a.received - b.received)) event.fold()
+    for (const event of again.sort((a, b) => a.received - b.received)) event.fold()
   }
   const read = whileSwapping(target.session.sendSequenced(Page.getFrameTree())).pipe(
-    Effect.flatMap(({ received, result }) => {
-      const tree = result.frameTree
-      const listed = state.control.run(Effect.suspend(() => {
-        if (left() || target.ended || tree.frame.loaderId !== document.loaderId) return Effect.void
-        // The page's own load isn't a new one, so the replay of its events below reports nothing
-        document.readiness = "complete"
+    Effect.flatMap(({ received, result }) =>
+      state.control.run(Effect.suspend(() => {
+        const tree = result.frameTree
+        if (
+          frame.removed || frame.document !== document || target.ended || tree.frame.loaderId !== document.loaderId
+        ) return Effect.void
         install(tree, received)
         over()
         return state.buffer.flush
       }))
-      // Chromium doesn't repeat a restored frame's lifecycle events unless asked
-      return tree.childFrames === undefined || tree.childFrames.length === 0
-        ? listed
-        : listed.pipe(Effect.andThen(Page.setLifecycleEventsEnabled({ enabled: true }).pipe(on)))
-    }),
+    ),
     // A read that fails leaves the restore with no same-site frames
     Effect.ignore,
     Effect.ensuring(state.control.run(Effect.suspend(() => {
@@ -996,16 +997,7 @@ export const restoreFrames = (
       return state.control.settled(child.session)
     }, { concurrency: "unbounded", discard: true }).pipe(Effect.andThen(attachedSettled))
   })
-  const listed = read.pipe(Effect.andThen(attachedSettled), Effect.andThen(then))
-  const stopped = () =>
-    left() || Array.from(state.obligations.values()).some((each) => each._tag === "Prompt" && each.target.page === page)
-      ? true
-      : undefined
-  // Stopping the wait leaves the work running, so the frames are still listed once the tree comes
-  return Effect.forkIn(listed, state.cleanupScope).pipe(
-    Effect.flatMap((fiber) => Effect.raceFirst(Fiber.await(fiber), state.buffer.waitFor(stopped))),
-    Effect.asVoid
-  )
+  return read.pipe(Effect.andThen(attachedSettled))
 }
 
 const snapshot = Effect.fnUntraced(function*(
