@@ -381,6 +381,28 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
           assert.strictEqual(yield* outcome(page, "add", [4, 5]), "resolved 9")
         }).pipe(Effect.scoped))
 
+      if (name === "Firefox") {
+        it.effect("a restored page still hides a WebSocket route's channel", () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const page = yield* newPage
+            const route = yield* page.routeWebSocket("**/ws", () => Effect.never, {
+              implementation: "script",
+              timing: "bestEffort"
+            })
+            yield* page.goto(fixtureUrl(origin, "one"), { waitUntil: "load" })
+            const channels = page.evaluateInMainWorld(() =>
+              Object.getOwnPropertyNames(window).filter((key) => key.startsWith("__strider_ws_")).length
+            )
+            assert.strictEqual(yield* channels, 0)
+            yield* leaveFromPage(page, fixtureUrl(origin, "other"))
+            assert.strictEqual(Option.getOrThrow(yield* page.back())._tag, "Restored")
+            const restored = yield* channels
+            yield* route.remove
+            assert.deepStrictEqual([restored, yield* channels], [0, 0])
+          }).pipe(Effect.scoped))
+      }
+
       // WebKit refuses `page.back()`.
       if (name !== "WebKit") {
         it.effect("a restored page and its iframes get a binding added while the page was cached", () =>
@@ -439,8 +461,11 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
               return "called"
             })
             yield* Deferred.await(started)
+            // The page's Number is itself a binding when the restored document drops its old bindings.
+            const number = yield* page.exposeBinding("Number", numbers, ([a]) => Effect.succeed(a))
             yield* leaveFromPage(page, fixtureUrl(origin, "other"))
             yield* registration.remove
+            yield* number.remove
             // One that came and went while the page was cached leaves nothing in it
             const passing = yield* page.exposeBinding("passing", numbers, ([a]) => Effect.succeed(a))
             yield* passing.remove
@@ -460,6 +485,20 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
             const removed = `undefined, call rejected Binding "wait" was removed, 0 held`
             // The page, its same-site iframe and its cross-site iframe
             assert.deepStrictEqual(got, [removed, removed, removed])
+          }).pipe(Effect.scoped))
+
+        it.effect("a page global that cannot be replaced leaves other bindings available on restore", () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const page = yield* newPage
+            const html = "<script>Object.defineProperty(window, \"existing\", { value: 42 })</script>"
+            yield* page.goto(fixtureUrl(origin, html), { waitUntil: "load" })
+            yield* leaveFromPage(page, fixtureUrl(origin, "other"))
+            yield* page.exposeBinding("existing", numbers, ([a]) => Effect.succeed(a))
+            yield* page.exposeBinding("add", numbers, ([a, b]) => Effect.succeed(a + b))
+            assert.strictEqual(Option.getOrThrow(yield* page.back())._tag, "Restored")
+            assert.strictEqual(yield* page.evaluateInMainWorld(() => typeof (window as any).add), "function")
+            assert.strictEqual(yield* outcome(page, "add", [2, 3]), "resolved 5")
           }).pipe(Effect.scoped))
 
         it.effect("a restored page gets a context's binding exposed again under its name while cached", () =>
