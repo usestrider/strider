@@ -4174,6 +4174,66 @@ export const declarations = (
           )
         }), timeout)
 
+      it.effect("keeps the second page's iframe locale and time zone when the first page releases them", () =>
+        Effect.gen(function*() {
+          if (!(yield* supports("isolatedWorlds")) || !(yield* supports("emulation.locale"))) {
+            return
+          }
+          const { crossSite, origin } = yield* site
+          const timezone = yield* supports("emulation.timezone")
+          const settings = { locale: "fr-FR", ...(timezone ? { timezone: "Asia/Tokyo" } : {}) }
+          const expected = { locale: "fr-FR", ...(timezone ? { offset: -540 } : {}) }
+          const context = yield* Browser.newContext()
+          const html = fixtureUrl(origin, framedAt("child", fixtureUrl(crossSite, "<p>child</p>")))
+          const first = yield* context.newPage
+          const second = yield* context.newPage
+          yield* first.goto(html)
+          yield* frameReading(first, "#child")
+          yield* second.goto(html)
+          yield* frameReading(second, "#child")
+          const scope = yield* Effect.scope
+          const read = Effect.map(frameReading(second, "#child"), (reading) =>
+            declared(reading, expected))
+          yield* Effect.scoped(Effect.gen(function*() {
+            yield* first.emulate(settings)
+            yield* second.emulate(settings).pipe(Scope.provide(scope))
+            assert.deepStrictEqual(yield* read, expected)
+          }))
+          yield* settles(read, expected)
+        }), timeout)
+
+      it.effect("keeps a locale and time zone in an iframe that was refused them after it goes to a third site", () =>
+        Effect.gen(function*() {
+          if (!(yield* supports("isolatedWorlds")) || !(yield* supports("emulation.locale"))) {
+            return
+          }
+          const { crossSite, origin } = yield* site
+          const { expected, settings } = yield* emulationSettings
+          const held: Partial<Reading> = {
+            ...(expected.offset === undefined ? {} : { offset: expected.offset }),
+            locale: "fr-FR"
+          }
+          const context = yield* Browser.newContext()
+          yield* context.emulate(settings)
+          const html = fixtureUrl(origin, framedAt("child", fixtureUrl(crossSite, "<p>child</p>")))
+          const first = yield* context.newPage
+          yield* first.goto(html)
+          assert.deepStrictEqual(declared(yield* frameReading(first, "#child"), held), held)
+          const second = yield* context.newPage
+          yield* second.goto(html)
+          // Let the document commit so the frame keeps its session as it moves.
+          assert.deepStrictEqual(declared(yield* frameReading(second, "#child"), held), held)
+          const third = fixtureUrl(crossSite.replace("localhost", "third.localhost"), "<p>third</p>")
+          yield* second.locator("#child").evaluate((element, url) =>
+            element.setAttribute("src", url), third)
+          yield* second.frame(second.locator("#child")).locator("p").pipe(Expect.toHaveText("third"))
+          yield* settles(
+            Effect.map(frameReading(second, "#child"), (reading) =>
+              declared(reading, held)),
+            held
+          )
+        }), timeout)
+
       it.effect("declares, changes, and releases a locale on a page with two iframes of one site", () =>
         Effect.gen(function*() {
           if (!(yield* supports("isolatedWorlds"))) {
