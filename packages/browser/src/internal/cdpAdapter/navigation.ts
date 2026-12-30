@@ -66,6 +66,23 @@ const restoredTraversal = (frame: FrameEntry, url: string, mainContextUniqueId: 
     : undefined
 }
 
+/**
+ * A traversal that moves only a subframe is announced on that frame, so the page's waiting one moves there. It goes
+ * to an entry at the page's current URL, and no start of the main frame has taken it. The frame must have loaded a
+ * document: Chromium calls the first load of each frame in a page just gone back to a history navigation too.
+ */
+const moveTraversal = (state: State, frame: FrameEntry, url: string) => {
+  const main = state.navigables.get(frame.page.id)
+  if (main?.document === undefined || frame.document === undefined || frame.document.initialBlank) return
+  const at = Kit.normalize(main.document.url)
+  const index = main.expected.list.findIndex((expected) =>
+    expected.initiatedAs === "traversal" && Kit.normalize(expected.url) === at
+  )
+  if (index < 0) return
+  const [expected] = main.expected.list.splice(index, 1)
+  frame.expected.list.push({ ...expected!, url })
+}
+
 export const register = (handlers: Kit.Handlers<Event>) =>
   handlers
     .on(Page.frameAttached, (params, { state, target }) => {
@@ -91,12 +108,14 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       const frame = state.frames.get(params.frameId)
       if (frame === undefined) return
       if (frame.beforeUnload !== undefined) finishBeforeUnload(state, frame.beforeUnload, received)
+      const kind = navigationKind(params.navigationType)
+      if (frame.parent !== undefined && kind === "traversal") moveTraversal(state, frame, params.url)
       const navigation = startNavigation(
         state,
         frame,
         params.loaderId,
         params.url,
-        navigationKind(params.navigationType),
+        kind,
         isSameDocument(params.navigationType),
         received
       )

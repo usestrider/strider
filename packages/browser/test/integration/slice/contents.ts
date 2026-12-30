@@ -7926,7 +7926,10 @@ document.getElementById("form").addEventListener("submit", (event) => {
               origin,
               "<script>setTimeout(() => location.replace(location.href.split('&n=')[0] + '&n=' + Math.random()), 5)</script>"
             )
-            const parent = fixtureUrl(origin, `<iframe id="a" src="${first}"></iframe><iframe src="${replacing}"></iframe>`)
+            // As the browser spells it
+            const parent = new URL(
+              fixtureUrl(origin, `<iframe id="a" src="${first}"></iframe><iframe src="${replacing}"></iframe>`)
+            ).href
             yield* page.goto(parent, { waitUntil: "load" })
             const child = page.frame(page.locator("#a"))
             yield* child.locator("a").click()
@@ -7947,10 +7950,11 @@ document.getElementById("form").addEventListener("submit", (event) => {
           Effect.scoped(Effect.gen(function*() {
             const { crossSite, origin } = yield* site
             const page = yield* SharedContext.newPage
-            const first = fixtureUrl(
+            // As the browser spells it
+            const first = new URL(fixtureUrl(
               crossSite,
               "<button onclick=\"history.pushState(null, '', location.href + '&pushed'); this.textContent = 'pushed'\">push</button>"
-            )
+            )).href
             const parent = fixtureUrl(origin, `<iframe src="${first}"></iframe>`)
             yield* page.goto(parent, { waitUntil: "load" })
             const child = page.frame(page.locator("iframe"))
@@ -7962,6 +7966,26 @@ document.getElementById("form").addEventListener("submit", (event) => {
             assert.strictEqual(back.frame, frame.id)
             assert.strictEqual(back.url, first)
             assert.strictEqual(yield* page.url, parent)
+          })), timeout)
+
+        it.effect("back() fails when the iframe it moves is removed first", () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { origin } = yield* site
+            const page = yield* SharedContext.newPage
+            const first = fixtureUrl(origin, "first")
+            yield* page.goto(fixtureUrl(origin, `<iframe src="${first}"></iframe>`), { waitUntil: "load" })
+            const child = page.frame(page.locator("iframe"))
+            const frame = yield* child.resolve
+            yield* frame.goto(fixtureUrl(origin, "second"), { waitUntil: "load" })
+            // Holds the traversal's request until the scope closes
+            const asked = yield* Deferred.make<void>()
+            yield* page.route(first, () => Deferred.succeed(asked, undefined).pipe(Effect.andThen(Effect.never)))
+            const back = yield* Effect.forkChild(Effect.flip(page.back()))
+            yield* Deferred.await(asked)
+            yield* page.evaluate(() => document.querySelector("iframe")!.remove())
+            const error = yield* Fiber.join(back)
+            assert.strictEqual(error._tag, "TargetGone")
+            if (error._tag === "TargetGone") assert.deepStrictEqual(error.target, { _tag: "Frame", id: frame.id })
           })), timeout)
       }
 

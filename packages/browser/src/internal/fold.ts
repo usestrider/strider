@@ -700,7 +700,11 @@ export const make = Effect.fnUntraced(function*(options: {
     const kept = heldEntries.get(id)
     if (kept !== undefined) return kept
     return Option.getOrElse(navigations.get(id), () => {
-      const entry: Model.NavigationEntry = { id, outcome: Deferred.makeUnsafe<Adapter.NavigationOutcome>() }
+      const entry: Model.NavigationEntry = {
+        id,
+        outcome: Deferred.makeUnsafe<Adapter.NavigationOutcome>(),
+        removed: Deferred.makeUnsafe<void>()
+      }
       if (holds.has(id)) heldEntries.set(id, entry)
       else navigations.set(id, entry)
       return entry
@@ -757,6 +761,7 @@ export const make = Effect.fnUntraced(function*(options: {
     for (const start of started.values()) {
       if (start.page !== page || !gone.has(start.frame)) continue
       started.delete(start.navigation)
+      Deferred.doneUnsafe(navigation(start.navigation).removed, Effect.void)
       publish(
         ownerOfPage(Option.some(page)),
         {
@@ -1368,6 +1373,7 @@ export const make = Effect.fnUntraced(function*(options: {
             reported(fact.navigable, fact.navigation, fact.url)
           }
           if (Option.isSome(page)) {
+            navigation(fact.navigation).navigable = fact.navigable
             started.set(fact.navigation, {
               navigation: fact.navigation,
               page: page.value,

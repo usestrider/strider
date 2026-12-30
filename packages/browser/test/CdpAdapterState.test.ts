@@ -9979,6 +9979,131 @@ describe("CDP history traversal correlation", () => {
   }
 })
 
+describe("CDP traversals that move only an iframe", () => {
+  const url = `${origin}/parent`
+  /** A page at `url` with an iframe, gone back to an entry at `entryUrl`. */
+  const harness = Effect.fnUntraced(function*(options?: { entryUrl?: string; loaded?: boolean }) {
+    const entryUrl = options?.entryUrl ?? url
+    const protocolSession = {
+      ...session,
+      send: (command: Protocol.Command<string, unknown, unknown>) =>
+        Effect.succeed(
+          command.method === "Page.getNavigationHistory"
+            ? { currentIndex: 1, entries: [{ id: 1, url: entryUrl }, { id: 2, url }] }
+            : {}
+        )
+    } as ProtocolClient.Session
+    const { facts, page, state, target } = yield* withPage(protocolSession)
+    Object.assign(target, { page })
+    const handlers = Navigation.register(Network.register(Obligations.register(Kit.handlers<State.Event>())))
+    const apply = (method: string, params: object) => handlers.apply(method, params, { state, target, received: 0 })
+    const commit = (frameId: string, loaderId: string, at: string) =>
+      apply("Page.frameNavigated", {
+        frame: { id: frameId, loaderId, url: at, securityOrigin: origin, mimeType: "text/html" },
+        type: "Navigation"
+      })
+    commit("T1", "parent", url)
+    apply("Page.frameAttached", { frameId: "child", parentFrameId: "T1" })
+    if (options?.loaded !== false) commit("child", "child-second", `${origin}/second`)
+    const main = state.frames.get("T1")!
+    const child = state.frames.get("child")!
+    const back = Option.getOrThrow(yield* Navigation.traverse(state, page.id, -1))
+    const start = (frameId: string, loaderId: string, navigationType = "historyDifferentDocument") => {
+      const at = frameId === "T1" ? entryUrl : `${origin}/${loaderId}`
+      apply("Page.frameStartedNavigating", { frameId, loaderId, url: at, navigationType })
+      return state.frames.get(frameId)!.navigations.get(loaderId)!.id
+    }
+    const outcomes = (navigation: unknown) =>
+      facts.flatMap((fact) => fact._tag === "NavigationEnded" && fact.navigation === navigation ? [fact.outcome] : [])
+    return { apply, back, child, commit, facts, main, outcomes, start, state }
+  })
+
+  it.effect("follows the traversal onto the iframe", () =>
+    Effect.gen(function*() {
+      const { back, child, commit, outcomes, start, state } = yield* harness()
+      assert.strictEqual(start("child", "first"), back)
+      commit("child", "first", `${origin}/first`)
+      yield* state.buffer.flush
+      assert.deepStrictEqual(outcomes(back), [{
+        _tag: "Committed",
+        document: child.document!.id,
+        response: Option.none()
+      }])
+    }).pipe(Effect.scoped))
+
+  it.effect("follows a same-document traversal onto the iframe", () =>
+    Effect.gen(function*() {
+      const { apply, back, child, outcomes, start, state } = yield* harness()
+      assert.strictEqual(start("child", "pushed", "historySameDocument"), back)
+      apply("Page.navigatedWithinDocument", {
+        frameId: "child",
+        url: `${origin}/pushed`,
+        navigationType: "historyApi"
+      })
+      yield* state.buffer.flush
+      assert.deepStrictEqual(outcomes(back), [{ _tag: "SameDocument", document: child.document!.id, via: "historyApi" }])
+    }).pipe(Effect.scoped))
+
+  it.effect("keeps the traversal from an iframe's own navigations before and after it", () =>
+    Effect.gen(function*() {
+      const { back, start } = yield* harness()
+      assert.notStrictEqual(start("child", "replace", "differentDocument"), back)
+      assert.strictEqual(start("child", "first"), back)
+      assert.notStrictEqual(start("child", "reload", "reload"), back)
+    }).pipe(Effect.scoped))
+
+  it.effect("leaves the traversal with the main frame once it has started there", () =>
+    Effect.gen(function*() {
+      const { back, start } = yield* harness()
+      assert.strictEqual(start("T1", "main"), back)
+      assert.notStrictEqual(start("child", "first"), back)
+    }).pipe(Effect.scoped))
+
+  it.effect("leaves a traversal to another page URL for the main frame", () =>
+    Effect.gen(function*() {
+      const { back, start } = yield* harness({ entryUrl: `${origin}/earlier` })
+      assert.notStrictEqual(start("child", "first"), back)
+      assert.strictEqual(start("T1", "main"), back)
+    }).pipe(Effect.scoped))
+
+  it.effect("doesn't take an iframe's first load for the traversal", () =>
+    Effect.gen(function*() {
+      const { back, start } = yield* harness({ loaded: false })
+      assert.notStrictEqual(start("child", "first"), back)
+    }).pipe(Effect.scoped))
+
+  it.effect("removes the iframe's traversal with the iframe, with no outcome of its own", () =>
+    Effect.gen(function*() {
+      const { apply, back, child, facts, outcomes, start, state } = yield* harness()
+      start("child", "first")
+      apply("Page.frameDetached", { frameId: "child", reason: "remove" })
+      yield* state.buffer.flush
+      assert.isTrue(facts.some((fact) => fact._tag === "NavigableRemoved" && fact.navigable === child.id))
+      assert.deepStrictEqual(outcomes(back), [])
+      assert.isEmpty(state.navigations)
+    }).pipe(Effect.scoped))
+
+  it.effect("cancels the iframe's traversal when its beforeunload prompt is dismissed", () =>
+    Effect.gen(function*() {
+      const { apply, back, outcomes, start, state } = yield* harness()
+      start("child", "first")
+      apply("Page.javascriptDialogOpening", {
+        frameId: "child",
+        url,
+        type: "beforeunload",
+        message: "",
+        hasBrowserHandler: true
+      })
+      const prompt = [...state.obligations.values()].find((obligation) => obligation._tag === "Prompt")!
+      apply("Page.javascriptDialogClosed", { frameId: "child", result: false, userInput: "" })
+      apply("Page.frameStoppedLoading", { frameId: "child" })
+      yield* state.buffer.flush
+      yield* Deferred.await(prompt.beforeUnload!.confirmation)
+      yield* state.buffer.flush
+      assert.deepStrictEqual(outcomes(back), [{ _tag: "Canceled", reason: "beforeunload" }])
+    }).pipe(Effect.scoped))
+})
+
 describe("CDP Page.navigate correlation", () => {
   const navigationHarness = Effect.fnUntraced(function*() {
     const commands = yield* Queue.unbounded<{

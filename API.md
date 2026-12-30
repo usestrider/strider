@@ -500,6 +500,7 @@ interface Page extends ReadonlyPage {
     // default "load"; document.open/write/close replaces the DOM, preserving URL, history and document identity
   reload(options?: ReloadOptions | undefined): Effect<PageNavigation.PageNavigation, PageError>   // waitUntil, bypassCache
   back(options?: TraverseOptions | undefined): Effect<Option<PageNavigation.PageNavigation>, PageError>   // None: no history entry
+    // on Chromium, where the entry moves only an iframe, the navigation is the iframe's (its `frame`)
   forward(options?: TraverseOptions | undefined): Effect<Option<PageNavigation.PageNavigation>, PageError>
   evaluateInMainWorld<Args extends ReadonlyArray<unknown>, A>(   // the page's own world; needs control
     fn: (...args: Args) => A | Promise<A>, ...args: Args

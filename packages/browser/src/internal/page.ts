@@ -428,26 +428,41 @@ export const navigateIn = <E>(
     record.markConfirmed()
     // Awaiting it holds what the model keeps of it; the hold is released with this scope, interrupted or not
     const navigation = yield* Effect.acquireRelease(model.navigation(started.value), () => model.forget(started.value))
-    const outcome = yield* record.bound(Deferred.await(navigation.outcome), () => stageOf(started.value))
+    // A page's traversal can move only a frame of it, whose removal ends the wait with no outcome
+    const frameRemoved = Deferred.await(navigation.removed).pipe(
+      Effect.andThen(Effect.suspend(() =>
+        navigation.navigable === target.navigable
+          ? Effect.never
+          : Effect.succeed<Model.NavigationOutcome>({ _tag: "FrameRemoved" })
+      ))
+    )
+    const outcome = yield* record.bound(
+      Effect.raceFirst(Deferred.await(navigation.outcome), frameRemoved),
+      () => stageOf(started.value)
+    )
+    const frame = navigation.navigable ?? target.navigable
     // Where it ended: the document's URL, which a same-document navigation set, or where it was going
     const document = "document" in outcome ? model.document(outcome.document) : Option.none()
     const at = Option.isSome(document)
       ? (yield* document.value.state.get).url
       : Option.getOrElse(url, () => Urls.reported(""))
-    const detached = Effect.fail(
-      new Target.TargetGone({
-        target: { _tag: "Frame", id: target.navigable },
-        reason: new Target.FrameDetached({}),
-        diagnostics: Operation.diagnostics(id)
-      })
+    // A page that ended took its frames with it, and says why itself
+    const detached = (frame === target.navigable ? Effect.void : target.check).pipe(
+      Effect.andThen(Effect.fail(
+        new Target.TargetGone({
+          target: { _tag: "Frame", id: frame },
+          reason: new Target.FrameDetached({}),
+          diagnostics: Operation.diagnostics(id)
+        })
+      ))
     )
-    if (yield* Navigated.left(model, target.entry, target.navigable, outcome)) return yield* detached
+    if (outcome._tag === "FrameRemoved" || (yield* Navigated.left(model, target.entry, frame, outcome))) return yield* detached
     const result = yield* Navigation.settle(
       model,
       operation,
       started.value,
       target.entry.id,
-      target.navigable,
+      frame,
       url,
       at,
       outcome,
