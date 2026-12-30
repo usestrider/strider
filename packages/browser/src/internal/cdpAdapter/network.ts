@@ -981,7 +981,7 @@ export const register = (handlers: Kit.Handlers<Event>) => {
     .on(Network.loadingFailed, (params, event) => {
       const { received, state, target } = event
       if (target === undefined) return
-      Moving.answered(state, params.requestId)
+      Moving.failed(state, params.requestId)
       if (awaited(Network.loadingFailed.method, params.requestId, params, event)) return
       // A request the browser blocks itself, as by a content security policy or as mixed content, has an empty
       // `errorText` and its cause in `blockedReason` (`csp`, `mixed-content`, …)

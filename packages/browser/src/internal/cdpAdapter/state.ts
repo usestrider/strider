@@ -1216,7 +1216,8 @@ export interface State extends Kit.Ending {
   readonly moves: Map<string, Move>
   /**
    * The requests of moving frames that a page's or frame's session paused, by network id, each with its frame's id,
-   * until the browser's session pauses them too or they are answered or end.
+   * until the browser's session pauses them too, they are answered or finish, their frame or its move goes, or the
+   * request history drops them (`retire`). A failure keeps them: it can be reported before that pause.
    */
   readonly ownPauses: Map<string, string>
   /** The patterns last sent to the browser's session, `""` for none. */
@@ -1397,6 +1398,7 @@ export const make = (options: {
       // A response still waiting for its headers goes with the ones it has
       options.release(state, request)
       requests.delete(key)
+      state.ownPauses.delete(request.requestId)
       for (let hop = 0; hop <= request.redirects; hop++) hops.delete(state.ids.hop(request.id, hop))
     }),
     pendingAttribution: new Map(),

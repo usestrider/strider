@@ -111,10 +111,19 @@ export const reported = (state: State, params: Network.RequestWillBeSentParams):
   if (!Urls.answeredLocally(params.request.url)) move.waiting.set(params.requestId, params.frameId)
 }
 
-/** A request answered or ended, which no redirect follows. */
+/** A request answered or finished, which no redirect follows and which is past the browser's session's pause. */
 export const answered = (state: State, requestId: string): void => {
   if (state.moves.size === 0) return
   state.ownPauses.delete(requestId)
+  failed(state, requestId)
+}
+
+/**
+ * A request reported failed, which no redirect follows. The report can be of a renderer's abort that comes before the
+ * browser's session pauses the request, so its pause on its own session stays remembered.
+ */
+export const failed = (state: State, requestId: string): void => {
+  if (state.moves.size === 0) return
   for (const move of state.moves.values()) move.waiting.delete(requestId)
   sync(state)
 }
