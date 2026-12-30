@@ -9048,7 +9048,7 @@ describe("CDP popup attachment", () => {
           // Only a non-final key fails on session loss. A written final key can itself close the page.
           const pressing = yield* adapter.dispatchInput(page, [
             { ...key, type: "down" },
-            { ...key, type: "up" }
+            { ...key, type: "down", key: "b", code: "KeyB" }
           ]).pipe(Effect.flip, Effect.forkScoped)
           yield* drain
           assert.isTrue(commands.some((c) => c.method === "Input.dispatchKeyEvent"))
