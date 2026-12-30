@@ -129,7 +129,14 @@ interface ErrorMatcher {
   out-of-process frame below the session no call. The adapter keeps what the last held move found, with its point,
   until the release is written or the pressed iframe loses the button, across calls, since `page.mouse` sends the release in a later one. A release asks the
   page nothing: at that point, and while that frame is there, it's watched as the move was, and otherwise it waits for
-  its answer. This works around Chromium. A touch command waits for the page to draw before Chromium forwards it, and one that is waiting when a navigation replaces the page can be dropped, never answered; after that, the page has been seen to get no more `touchstart` or `touchend`. So where one call starts a touch and ends it, as a tap does, the end is written as soon as the start is, without waiting for the start's answer, and no interruption or deadline leaves the end unwritten once the start is written, and each command is then answered on its own. This works around Chromium too. From a touch's start
+  its answer. This works around Chromium. Key events and inserted text go on the page's session, and Chromium passes
+  them to the widget that has the focus, an out-of-process frame's among them, and never answers one if that widget
+  goes before it handles it (its `InputHandler` answers what is pending only for the session whose own frame changes).
+  So where the page has out-of-process frames when one is written, and one of them is then removed, loads another
+  document, ends, or crashes, the adapter asks the page and each of those frames to evaluate a constant. A renderer
+  answers only after what it was already doing, so once all have, the key or text was handled or dropped, and it counts
+  as sent. A page that has ended or is closing by then fails the command as it would have, and a frame stuck elsewhere
+  leaves it waiting for the deadline. This works around Chromium too. A touch command waits for the page to draw before Chromium forwards it, and one that is waiting when a navigation replaces the page can be dropped, never answered; after that, the page has been seen to get no more `touchstart` or `touchend`. So where one call starts a touch and ends it, as a tap does, the end is written as soon as the start is, without waiting for the start's answer, and no interruption or deadline leaves the end unwritten once the start is written, and each command is then answered on its own. This works around Chromium too. From a touch's start
   until its end, touch input that names no frame goes on the session the start went on, until that session or context
   ends, or its renderer crashes; a wheel goes by its
   point. Firefox doesn't deliver page coordinates into a cross-site frame, so the BiDi adapter does the same on a
