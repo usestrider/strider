@@ -1600,6 +1600,22 @@ export const make = Effect.fnUntraced(function*(options: {
           if (Option.isSome(reached)) {
             reached.value.ended = { document: endedWith(fact.outcome, reached.value.ended), outcome: fact.outcome._tag }
           }
+          // A restored document had loaded before it was left, and its load isn't reported again. One that has
+          // started a new load since, as `document.open()` does, is where its own events say
+          if (fact.outcome._tag === "Restored") {
+            const restored = fact.outcome.document
+            const document = documents.get(restored)
+            if (document !== undefined && (yield* document.state.get).generation === 0) {
+              const page = pages.get(document.navigable)
+              if (page !== undefined) {
+                yield* updateOpen(page, (open) =>
+                  open.document.id === restored
+                    ? { ...open, document: { ...open.document, readiness: "complete" } }
+                    : open)
+              }
+              yield* update(document.state, (state) => ({ ...state, readiness: "complete" as const }))
+            }
+          }
           // The event first, then the outcome: `goto` returns once the outcome is latched, and a `next` its caller
           // subscribes then must not see the navigation `goto` made
           if (!awaitingErrorPage.has(fact.navigation)) yield* stopNavigating(fact.navigation)
