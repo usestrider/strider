@@ -855,6 +855,9 @@ export interface NavigateOptions extends NavigationOutcomeOptions {
   readonly referrerPolicy: Option.Option<Page.ReferrerPolicy>
 }
 
+/** The decision that answers a request with a response of its own. */
+export type Fulfillment = Extract<Decision, { readonly _tag: "Fulfill" }>
+
 /** A decision for an obligation. */
 export type Decision =
   | {

@@ -79,6 +79,7 @@ import type * as Reason from "../Reason.ts"
 import type * as Target from "../Target.ts"
 import type * as Adapter from "./adapter.ts"
 import * as BrowserClock from "./browserClock.ts"
+import * as ContentCoding from "./contentCoding.ts"
 import * as Events from "./events.ts"
 import type * as Handles from "./handles.ts"
 import type * as HarLog from "./harLog.ts"
@@ -283,9 +284,16 @@ export const start = (
       }
       const response = (yield* hop.state.get).response
       if (
-        settings.content !== "omit" && end._tag === "Finished" && Option.isSome(response) &&
-        hasBody(response.value.status) && settings.skipResponses?.includes(recorded.request.resourceType) !== true
+        settings.content !== "omit" && Option.isSome(response) && hasBody(response.value.status) &&
+        settings.skipResponses?.includes(recorded.request.resourceType) !== true
       ) {
+        // A route's body, however the hop ended: the browser doesn't always keep it, and the page cancels some loads
+        if (Option.isSome(hop.fulfilled)) {
+          const bytes = ContentCoding.contentOf(hop.fulfilled.value)
+          if (bytes.length <= responseBodyLimit) recorded.body = Option.some(bytes)
+          return
+        }
+        if (end._tag !== "Finished") return
         const sizeKnown = Option.isSome(end.bodyBytes)
         if (sizeKnown && end.bodyBytes.value > responseBodyLimit) return
         recorded.body = yield* runtime.model.adapter.responseBody(recorded.request.hop).pipe(

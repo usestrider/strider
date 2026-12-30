@@ -90,3 +90,13 @@ export const forPage = (decision: Adapter.Decision, failable: boolean): Adapter.
       return failable ? { _tag: "Fail", error: "failed" } : decision
   }
 }
+
+/**
+ * The content the page reads of a fulfilled response: its body decoded by the decision's own status and headers, as
+ * the backends deliver it. A body that doesn't decode is as given. Each call returns a copy of its own.
+ */
+export const contentOf = (fulfillment: Adapter.Fulfillment): Uint8Array => {
+  const sent = forPage(fulfillment, false)
+  // Not `slice`, which shares a Node `Buffer`'s bytes
+  return new Uint8Array(sent._tag === "Fulfill" ? sent.body : fulfillment.body)
+}

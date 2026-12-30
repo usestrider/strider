@@ -30,6 +30,7 @@ import * as Access from "./access.ts"
 import type * as Adapter from "./adapter.ts"
 import * as BaseUrl from "./baseUrl.ts"
 import * as BrowserClock from "./browserClock.ts"
+import * as ContentCoding from "./contentCoding.ts"
 import * as EventModule from "./eventModule.ts"
 import * as Events from "./events.ts"
 import * as Filters from "./filters.ts"
@@ -264,10 +265,10 @@ const bodyChunks = (
   return Stream.suspend(() => {
     // A route's body, read from what the route sent, as `bodyBytes` reads it
     if (Option.isSome(hop.fulfilled)) {
-      const bytes = hop.fulfilled.value
+      const bytes = ContentCoding.contentOf(hop.fulfilled.value)
       return bytes.length > limit
         ? Stream.fail(unavailable(url, "overLimit", `The body is ${bytes.length} bytes, over BodyLimit's ${limit}`))
-        : Stream.succeed(bytes.slice())
+        : Stream.succeed(bytes)
     }
     let read = 0
     return chunks(response.hop).pipe(
@@ -313,8 +314,8 @@ const bodyBytes = Effect.fnUntraced(function*(
   // A route's body, read from what the route sent, however the hop ended: the browser doesn't always keep a body
   // it was handed, and the page cancels some loads answered with an error status, as a stylesheet's
   if (Option.isSome(hop.fulfilled)) {
-    const bytes = hop.fulfilled.value
-    return bytes.length > limit ? yield* overLimit(bytes.length) : bytes.slice()
+    const bytes = ContentCoding.contentOf(hop.fulfilled.value)
+    return bytes.length > limit ? yield* overLimit(bytes.length) : bytes
   }
   const end = ended.value
   if (end._tag === "Failed") {
