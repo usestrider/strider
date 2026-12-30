@@ -22,6 +22,7 @@ import type * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import * as Protocol from "../../../src/protocol/Protocol.ts"
 import { site } from "../adapter/harness.ts"
+import { supports } from "./capabilities.ts"
 import * as SharedContext from "./sharedContext.ts"
 
 const timeout = 60_000
@@ -672,6 +673,65 @@ export const childFrames = (name: string, backend: Layer.Layer<Browser.Browser, 
               const error = yield* Effect.flip(button.click({ clickCount: 100 }).pipe(Deadline.within("3 seconds")))
               assert.strictEqual(error._tag, "LocatorError")
               assert.strictEqual((yield* opened.closed)._tag, "PageClosed")
+            }),
+          timeout
+        )
+      }
+
+      for (const to of ["cross", "same"] as const) {
+        it.effect(`completes a tap whose touchstart navigates the page ${to}-site`, () =>
+          Effect.gen(function*() {
+            if (!(yield* supports("input.touch"))) return
+            const { crossSite, origin } = yield* site
+            const next = fixtureUrl(
+              to === "cross" ? crossSite : origin,
+              "<p>next</p><script>window.touched=false;addEventListener('touchstart',()=>{window.touched=true})</script>"
+            )
+            const page = yield* SharedContext.newPage
+            yield* page.goto(
+              fixtureUrl(
+                origin,
+                "<button style='position:fixed;inset:0;width:100%;height:100%'>in</button>" +
+                  `<script>addEventListener("touchstart",()=>{location.href="${next}"})</script>`
+              ),
+              { waitUntil: "load" }
+            )
+            yield* page.locator("button").tap().pipe(Deadline.within("3 seconds"))
+            yield* page.getByText("next").pipe(Expect.toBeVisible)
+            // The new document gets the next tap's touch events too
+            yield* page.getByText("next").tap().pipe(Deadline.within("3 seconds"))
+            assert.isTrue(yield* page.evaluateInMainWorld(() => (window as unknown as { touched: boolean }).touched))
+          }), timeout)
+      }
+
+      for (const navigated of ["iframe", "top page"] as const) {
+        it.effect(
+          `completes a tap whose touchstart in a cross-site iframe navigates the ${navigated}`,
+          () =>
+            Effect.gen(function*() {
+              if (!(yield* supports("input.touch"))) return
+              const { crossSite, origin } = yield* site
+              const next = fixtureUrl(navigated === "iframe" ? crossSite : origin, "<p>next</p>")
+              // A cross-site frame may navigate the top page without a user activation only where its sandbox says so
+              const inner = "<button style='position:fixed;inset:0;width:100%;height:100%'>in</button>" +
+                `<script>addEventListener("touchstart",()=>{${
+                  navigated === "iframe" ? "location" : "top.location"
+                }.href="${next}"})</script>`
+              const page = yield* SharedContext.newPage
+              yield* page.goto(
+                fixtureUrl(
+                  origin,
+                  "<iframe sandbox='allow-scripts allow-same-origin allow-top-navigation' " +
+                    "style='position:fixed;inset:0;width:100%;height:100%;border:0'" +
+                    ` src="${escaped(fixtureUrl(crossSite, inner))}"></iframe>`
+                ),
+                { waitUntil: "load" }
+              )
+              const frame = page.frame(page.locator("iframe"))
+              yield* frame.locator("button").tap().pipe(Deadline.within("3 seconds"))
+              yield* (navigated === "iframe" ? frame.getByText("next") : page.getByText("next")).pipe(
+                Expect.toBeVisible
+              )
             }),
           timeout
         )

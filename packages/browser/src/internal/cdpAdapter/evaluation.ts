@@ -35,6 +35,8 @@ import {
   canRestore,
   closingOf,
   contextKey,
+  type Deferrable,
+  deferred,
   documentOf,
   type Event,
   frameById,
@@ -46,7 +48,10 @@ import {
   type RealmEntry,
   realmOf,
   rendererGone,
-  type State
+  restorePending,
+  type State,
+  type TargetEntry,
+  traversing
 } from "./state.ts"
 import { addRealm, removeRealm } from "./tree.ts"
 
@@ -246,6 +251,16 @@ export const contextCreated = (params: Runtime.ExecutionContextCreatedParams, { 
   }
   const frame = frameOf(state, auxData.frameId)
   const document = frame?.document
+  if (frame === undefined && auxData.frameId !== undefined && target.page !== undefined) {
+    if (restorePending(state, target.page)) {
+      ;(target.orphans ??= []).push({
+        ...deferred(params, target.event, contextCreated),
+        contextId: context.id as number,
+        uniqueId: context.uniqueId
+      })
+    }
+    return
+  }
   if (frame === undefined || document === undefined) return
   // Another connection's world is its own, not this one's
   const name = auxData.isDefault === true ? undefined : WorldNames.logical(state.worlds, context.name)
@@ -284,6 +299,13 @@ export const contextCreated = (params: Runtime.ExecutionContextCreatedParams, { 
   })
 }
 
+/** Keeps an event of a context whose frame the model doesn't have yet, to fold once the context has its realm. */
+const orphaned = (target: TargetEntry, contextId: number, event: Deferrable): boolean => {
+  if (!target.orphans?.some((orphan) => orphan.contextId === contextId)) return false
+  target.orphans.push({ ...event, contextId, uniqueId: undefined })
+  return true
+}
+
 /** The categories of the `Log.entryAdded` sources that name one; the application cache's count as `storage`. */
 const logCategories: Readonly<Record<string, ConsoleMessage.Category>> = {
   network: "network",
@@ -308,27 +330,45 @@ const categoryOf = (entry: Log.LogEntry): ConsoleMessage.Category =>
     ? logCategories[entry.source]!
     : "other"
 
+function contextDestroyed(params: Runtime.ExecutionContextDestroyedParams, event: Event): void {
+  const { state, target } = event
+  if (target === undefined || params.executionContextUniqueId === undefined) return
+  // A context whose creation is still kept may have logged, which takes its realm to report: its end is kept too, and
+  // ends the realm in its turn
+  const kept = target.orphans?.find((orphan) => orphan.uniqueId === params.executionContextUniqueId)
+  if (kept !== undefined) {
+    orphaned(target, kept.contextId, deferred(params, event, contextDestroyed))
+    return
+  }
+  const realm = state.realmsByUnique.get(params.executionContextUniqueId)
+  // Chromium destroys a closing page's realms before its session ends, and they end with the page
+  if (realm !== undefined) removeRealm(state, realm, realmEnd(state, realm))
+}
+
 export const register = (handlers: Kit.Handlers<Event>) =>
   handlers
     .on(Runtime.executionContextCreated, contextCreated)
-    .on(Runtime.executionContextDestroyed, (params, { state, target }) => {
-      if (target === undefined || params.executionContextUniqueId === undefined) return
-      const realm = state.realmsByUnique.get(params.executionContextUniqueId)
-      // Chromium destroys a closing page's realms before its session ends, and they end with the page
-      if (realm !== undefined) removeRealm(state, realm, realmEnd(state, realm))
-    })
+    .on(Runtime.executionContextDestroyed, contextDestroyed)
     // A worker's realm goes too: a service worker started again on its session clears it before its new one
     .on(Runtime.executionContextsCleared, (_params, { state, target }) => {
+      if (target !== undefined) target.orphans = undefined
+      // With a traversal in flight, what follows on the page's session is the incoming document's
+      const page = target?.kind === "page" ? target.page : undefined
+      if (page !== undefined && traversing(state, page)) page.incoming ??= { kept: [], unlisted: [] }
       for (const realm of Array.from(state.realms.values())) {
         if (realm.target === target) {
           removeRealm(state, realm, realmEnd(state, realm))
         }
       }
     })
-    .on(Runtime.consoleAPICalled, (params, { state, target }) => {
+    .on(Runtime.consoleAPICalled, function called(params, event) {
+      const { state, target } = event
       if (target === undefined) return
       const realm = state.realmsByContext.get(contextKey(target, params.executionContextId as number))
-      if (realm === undefined) return
+      if (realm === undefined) {
+        orphaned(target, params.executionContextId as number, deferred(params, event, called))
+        return
+      }
       const stackTrace = Kit.stackFrames(params.stackTrace?.callFrames, 0)
       // Only where a subscriber asked for them does a message keep its arguments, each object as a handle: a
       // service or shared worker's messages where its context's subscriber did
@@ -414,9 +454,12 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       if (realm === undefined) state.buffer.emit(fact)
       else state.buffer.emitFrom(realm, fact)
     })
-    .on(Runtime.exceptionThrown, (params, { state, target }) => {
+    .on(Runtime.exceptionThrown, function thrownIn(params, event) {
+      const { state, target } = event
       if (target === undefined) return
       const details = params.exceptionDetails
+      const contextId = details.executionContextId as number | undefined
+      if (contextId !== undefined && orphaned(target, contextId, deferred(params, event, thrownIn))) return
       const realm = details.executionContextId === undefined
         ? target.realm
         : state.realmsByContext.get(contextKey(target, details.executionContextId as number))

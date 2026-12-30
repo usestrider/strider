@@ -5,6 +5,7 @@
  * reply identifies the navigation by frame and loader, independently of the order of reply and events.
  * URL-based matching also checks the announced navigation kind, including whether a reload bypasses the cache.
  */
+import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Option from "effect/Option"
@@ -24,6 +25,9 @@ import { emptyErrorStatus, endLeftDocument } from "./network.ts"
 import { reportReadiness } from "./responses.ts"
 import {
   canRestore,
+  type Deferrable,
+  deferred,
+  type DocumentEntry,
   type Event,
   frameById,
   type FrameEntry,
@@ -31,9 +35,11 @@ import {
   type NavigationEntry,
   pageOf,
   placement,
-  type State
+  type State,
+  type TargetEntry
 } from "./state.ts"
-import { restoreWorkers } from "./targets.ts"
+import { whileSwapping } from "./swapping.ts"
+import { restoreFrames, restoreWorkers } from "./targets.ts"
 import {
   addFrame,
   commit,
@@ -66,13 +72,63 @@ const restoredTraversal = (frame: FrameEntry, url: string, mainContextUniqueId: 
     : undefined
 }
 
+/** Lists a restored document's frames and then its workers, which `restored` waits for. */
+const listRestored = (
+  state: State,
+  target: TargetEntry,
+  document: DocumentEntry,
+  unlisted: ReadonlyArray<Deferrable>
+): void => {
+  const done = Deferred.makeUnsafe<void>()
+  document.restored = done
+  const work = restoreFrames(state, target, document, unlisted).pipe(
+    Effect.andThen(Effect.suspend(() => restoreWorkers(state, target, document) ?? Effect.void)),
+    Effect.ensuring(Deferred.succeed(done, undefined))
+  )
+  state.buffer.later(Effect.forkIn(work, state.cleanupScope))
+}
+
+const keepUnlisted = <P>(
+  params: P,
+  event: Event,
+  handler: (params: P, event: Event) => void,
+  about?: Pick<Deferrable, "frame" | "commits" | "restarts" | "attaches">
+): void => {
+  const page = event.target?.page
+  const unlisted = (page?.restoring ?? page?.incoming)?.unlisted
+  unlisted?.push(deferred(params, event, handler, about))
+}
+
+/**
+ * Keeps an event about the page's own document that came from the incoming document of a traversal, to fold once it
+ * is committed. Whether it was.
+ */
+const keepForCommit = <P>(
+  frame: FrameEntry,
+  params: P,
+  event: Event,
+  handler: (params: P, event: Event) => void
+): boolean => {
+  const incoming = frame.parent === undefined ? frame.page.incoming : undefined
+  incoming?.kept.push(deferred(params, event, handler))
+  return incoming !== undefined
+}
+
+/** Adds a frame, marking one the incoming document of a traversal added under the page, which its commit keeps. */
+const attachFrame = (state: State, frameId: string, parent: FrameEntry, target: TargetEntry): FrameEntry => {
+  const frame = addFrame(state, frameId, parent, target)
+  if (parent.parent === undefined && parent.page.incoming !== undefined) frame.incoming = true
+  return frame
+}
+
 export const register = (handlers: Kit.Handlers<Event>) =>
   handlers
-    .on(Page.frameAttached, (params, { state, target }) => {
+    .on(Page.frameAttached, function attached(params, event) {
+      const { state, target } = event
       if (target === undefined || state.frames.has(params.frameId)) return
       const parent = state.frames.get(params.parentFrameId)
-      if (parent === undefined) return
-      const frame = addFrame(state, params.frameId, parent, target)
+      if (parent === undefined) return keepUnlisted(params, event, attached, { frame: params.frameId, attaches: true })
+      const frame = attachFrame(state, params.frameId, parent, target)
       commit(
         state,
         frame,
@@ -82,14 +138,17 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         "cdp:Page.frameAttached"
       )
     })
-    .on(Page.frameDetached, (params, { state, received }) => {
+    .on(Page.frameDetached, function detached(params, event) {
+      const { state, received } = event
       const frame = state.frames.get(params.frameId)
-      if (frame === undefined || params.reason === "swap") return
+      if (params.reason === "swap") return
+      if (frame === undefined) return keepUnlisted(params, event, detached, { frame: params.frameId })
       removeFrame(state, frame, new L1Target.FrameDetached({}), "cdp:Page.frameDetached", received)
     })
-    .on(Page.frameStartedNavigating, (params, { state, received }) => {
+    .on(Page.frameStartedNavigating, function started(params, event) {
+      const { state, received } = event
       const frame = state.frames.get(params.frameId)
-      if (frame === undefined) return
+      if (frame === undefined) return keepUnlisted(params, event, started, { frame: params.frameId })
       if (frame.beforeUnload !== undefined) finishBeforeUnload(state, frame.beforeUnload, received)
       const navigation = startNavigation(
         state,
@@ -107,9 +166,10 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         navigation.beforeUnload = "open"
       }
     })
-    .on(Page.frameStoppedLoading, (params, { state, received }) => {
+    .on(Page.frameStoppedLoading, function stopped(params, event) {
+      const { state, received } = event
       const frame = state.frames.get(params.frameId)
-      if (frame === undefined) return
+      if (frame === undefined) return keepUnlisted(params, event, stopped, { frame: params.frameId })
       // A frame stops loading once no navigation request is left on it, so one a newer navigation replaced has
       // already ended. A document request aborted before any response, as for a URL whose scheme the browser
       // won't load, then ended its navigation. A download is decided from a response, so it isn't one of these.
@@ -131,7 +191,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         )
       }
     })
-    .on(Page.frameNavigated, (params, { state, target, received }) => {
+    .on(Page.frameNavigated, function navigated(params, event) {
+      const { state, target, received } = event
       if (target === undefined) return
       const f = params.frame
       // The main frame's renderer matters only once a setting that renderers share applies to it
@@ -152,8 +213,14 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       let frame = state.frames.get(f.id)
       if (frame === undefined) {
         const parent = frameOf(state, f.parentId)
-        if (parent === undefined) return
-        frame = addFrame(state, f.id, parent, target)
+        if (parent === undefined) return keepUnlisted(params, event, navigated, { frame: f.id, commits: f.loaderId })
+        frame = attachFrame(state, f.id, parent, target)
+      }
+      // The page's commit ends the incoming document's lead
+      const incoming = frame.parent === undefined ? frame.page.incoming : undefined
+      if (incoming !== undefined) frame.page.incoming = undefined
+      const foldKept = () => {
+        for (const kept of incoming?.kept ?? []) kept.fold()
       }
       // The document the frame leaves takes its unfinished load with it
       const left = frame.document?.loaderId
@@ -173,6 +240,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           "cdp:Page.frameNavigated",
           received
         )
+        foldKept()
         return
       }
       const restored = params.type === "BackForwardCacheRestore"
@@ -202,6 +270,10 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         "cdp:Page.frameNavigated",
         received
       )
+      // A document is cached only once it has loaded. Set before what it says since, as of `document.open()`, folds
+      if (restored) document.readiness = "complete"
+      // Started before the traversal ends, which would otherwise take the restore to be over
+      if (restored && frame.parent === undefined) listRestored(state, target, document, incoming?.unlisted ?? [])
       endNavigation(
         state,
         navigation,
@@ -211,14 +283,18 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           ? { _tag: "Restored", document: document.id }
           : { _tag: "Committed", document: document.id, response: Option.fromUndefinedOr(navigation.documentHop) },
         "cdp:Page.frameNavigated",
-        received,
-        restored ? restoreWorkers(state, target, document) : undefined
+        received
       )
+      foldKept()
     })
-    .on(Page.navigatedWithinDocument, (params, { state, received }) => {
+    .on(Page.navigatedWithinDocument, function moved(params, event) {
+      const { state, received } = event
       const frame = state.frames.get(params.frameId)
       const document = frame?.document
-      if (frame === undefined || document === undefined) return
+      if (frame === undefined || document === undefined) {
+        return keepUnlisted(params, event, moved, { frame: params.frameId })
+      }
+      if (keepForCommit(frame, params, event, moved)) return
       const via = params.navigationType === "fragment" ? "fragment" : "historyApi"
       let navigation = [...frame.navigations.values()].find((navigation) =>
         navigation.sameDocument && Kit.normalize(navigation.url) === Kit.normalize(params.url)
@@ -250,19 +326,28 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         received
       )
     })
-    .on(Page.documentOpened, (params, { state }) => {
-      const document = state.frames.get(params.frame.id)?.document
-      if (document === undefined) return
+    .on(Page.documentOpened, function opened(params, event) {
+      const { state } = event
+      const frame = state.frames.get(params.frame.id)
+      const document = frame?.document
+      if (frame === undefined || document === undefined) {
+        return keepUnlisted(params, event, opened, { frame: params.frame.id, restarts: true })
+      }
+      if (keepForCommit(frame, params, event, opened)) return
       document.generation++
       // `document.open()` starts the document loading again, and it reports its lifecycle anew
       document.readiness = undefined
       document.pendingReadiness = undefined
       state.buffer.emit({ _tag: "DocumentOpened", document: document.id, generation: document.generation })
     })
-    .on(Page.lifecycleEvent, (params, { state }) => {
+    .on(Page.lifecycleEvent, function lifecycle(params, event) {
+      const { state } = event
       const frame = state.frames.get(params.frameId)
       const document = frame?.document
-      if (document === undefined) return
+      if (frame === undefined || document === undefined) {
+        return keepUnlisted(params, event, lifecycle, { frame: params.frameId, restarts: params.name === "init" })
+      }
+      if (keepForCommit(frame, params, event, lifecycle)) return
       if (document.loaderId?.startsWith("initial:") && params.name === "init") {
         state.documentsByLoader.delete(document.loaderId)
         document.loaderId = params.loaderId
@@ -282,18 +367,6 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     })
 
 // ── Operations ────────────────────────────────────────────────────────────────────────────────────────────
-
-// Chromium says a page isn't attached for a moment while it swaps documents, as just after a navigation commits
-// (recorded 2026-10-20); a command refused for that never ran, so it is sent again as the refusal comes back, with
-// no delay of ours: the browser's answers pace it. After a commit the moment is a fraction of a millisecond; a
-// back/forward-cache restore's is longer (QUIRKS.md, Q6)
-export const whileSwapping = <A>(effect: Effect.Effect<A, Protocol.ProtocolError>) =>
-  effect.pipe(Effect.retry({
-    while: (error) =>
-      error.reason._tag === "Rejected" && error.reason.reason === "Unrecognized" &&
-      error.reason.description === "Not attached to an active page",
-    times: 10_000
-  }))
 
 /** CDP's names for the `Referrer-Policy` header's policies. */
 const referrerPolicies: Record<L2Page.ReferrerPolicy, Page.ReferrerPolicy> = {
@@ -559,3 +632,23 @@ export const traverse = Effect.fnUntraced(function*(
   )
   return Option.some(navigation)
 })
+
+/**
+ * Waits until a restored document's frames and workers are listed, or until the document is left, its page ends, or a
+ * dialog is open, which holds back the browser's answer.
+ */
+export const restored = (state: State, id: L1Target.DocumentId): Effect.Effect<void> =>
+  Effect.suspend(() => {
+    for (const page of state.pages.values()) {
+      const frame = state.navigables.get(page.id)
+      const document = frame?.document
+      if (frame === undefined || document?.id !== id || document.restored === undefined) continue
+      const stopped = () =>
+        frame.removed || frame.document !== document ||
+          Array.from(state.obligations.values()).some((each) => each._tag === "Prompt" && each.target.page === page)
+          ? true
+          : undefined
+      return Effect.raceFirst(Deferred.await(document.restored), state.buffer.waitFor(stopped)).pipe(Effect.asVoid)
+    }
+    return Effect.void
+  })
