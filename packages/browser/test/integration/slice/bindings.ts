@@ -289,56 +289,11 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
           assert.strictEqual(yield* page.evaluateInMainWorld(() => typeof (window as any).wait), "undefined")
           yield* registration.remove
         }).pipe(Effect.scoped))
-    })
-
-    layer(backend, { excludeTestServices: true, timeout })((it) => {
-      it.effect("removes page and context bindings when their control grant ends", () =>
-        Effect.scoped(Effect.gen(function*() {
-          const browser = yield* Browser.Browser
-          const first = (yield* browser.defaultContext.pages)[0]!
-          const grantScope = yield* Scope.fork(yield* Effect.scope)
-          const page = yield* first.control.pipe(Scope.provide(grantScope))
-          const context = yield* browser.defaultContext.control.pipe(Scope.provide(grantScope))
-          // The registration scope deliberately outlives the access grant.
-          yield* page.exposeBinding("pageOwned", numbers, ([a, b]) => Effect.succeed(a + b))
-          yield* context.exposeBinding("contextOwned", numbers, ([a, b]) => Effect.succeed(a + b))
-          assert.strictEqual(yield* outcome(page, "pageOwned", [1, 2]), "resolved 3")
-          assert.strictEqual(yield* outcome(page, "contextOwned", [1, 2]), "resolved 3")
-          yield* Scope.close(grantScope, Exit.void)
-          const again = yield* first.control
-          assert.deepStrictEqual(
-            yield* again.evaluateInMainWorld(
-              () => [typeof (window as any).pageOwned, typeof (window as any).contextOwned]
-            ),
-            ["undefined", "undefined"]
-          )
-        })))
-
-      it.effect("a context binding is there before the page's scripts, in popups and in cross-site frames", () =>
-        Effect.scoped(Effect.gen(function*() {
-          const { crossSite, origin } = yield* site
-          const context = yield* Browser.newContext()
-          yield* context.exposeBinding("add", numbers, ([a, b]) => Effect.succeed(a + b))
-          const page = yield* context.newPage
-          yield* page.goto(fixtureUrl(
-            origin,
-            `${calling("add")}<a target="_blank" href="${fixtureUrl(origin, calling("add"))}">Open popup</a>` +
-              `<iframe src="${fixtureUrl(crossSite, calling("add"))}"></iframe>`
-          ))
-          yield* Expect.toHaveText(page.locator("#out"), "resolved 5")
-          yield* Expect.toHaveText(page.frame(page.locator("iframe")).locator("#out"), "resolved 5")
-          // Stock WebKit reports a popup as the browser's page, not its opener's, so there is no popup to read.
-          if (!(yield* supports("popups.opener"))) return
-          const opened = yield* Popup.next(page)
-          yield* page.getByRole("link", { name: "Open popup" }).click()
-          const popup = yield* opened
-          yield* Expect.toHaveText(popup.locator("#out"), "resolved 5")
-        })))
 
       it.effect("routes a cross-site iframe's requests from the first once it moves to the page's own site", () =>
         Effect.scoped(Effect.gen(function*() {
           const { crossSite, origin, served } = yield* site
-          const page = yield* (yield* Browser.newContext()).newPage
+          const page = yield* newPage
           if (yield* supports("emulation.extraHTTPHeaders")) {
             yield* page.emulate({ extraHTTPHeaders: { "x-moved": "page" } })
           }
@@ -419,7 +374,7 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
             handled.push(url.pathname + url.search)
             return Route.continue
           }
-          const page = yield* (yield* Browser.newContext()).newPage
+          const page = yield* newPage
           yield* page.route("**/moved-continued*", count)
           yield* page.route("**/landed", count)
           const other = yield* (yield* Browser.newContext()).newPage
@@ -478,6 +433,51 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
             served.map((request) => request.path).filter((path) => path.startsWith("/moved-continued")).sort(),
             paths
           )
+        })))
+    })
+
+    layer(backend, { excludeTestServices: true, timeout })((it) => {
+      it.effect("removes page and context bindings when their control grant ends", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const browser = yield* Browser.Browser
+          const first = (yield* browser.defaultContext.pages)[0]!
+          const grantScope = yield* Scope.fork(yield* Effect.scope)
+          const page = yield* first.control.pipe(Scope.provide(grantScope))
+          const context = yield* browser.defaultContext.control.pipe(Scope.provide(grantScope))
+          // The registration scope deliberately outlives the access grant.
+          yield* page.exposeBinding("pageOwned", numbers, ([a, b]) => Effect.succeed(a + b))
+          yield* context.exposeBinding("contextOwned", numbers, ([a, b]) => Effect.succeed(a + b))
+          assert.strictEqual(yield* outcome(page, "pageOwned", [1, 2]), "resolved 3")
+          assert.strictEqual(yield* outcome(page, "contextOwned", [1, 2]), "resolved 3")
+          yield* Scope.close(grantScope, Exit.void)
+          const again = yield* first.control
+          assert.deepStrictEqual(
+            yield* again.evaluateInMainWorld(
+              () => [typeof (window as any).pageOwned, typeof (window as any).contextOwned]
+            ),
+            ["undefined", "undefined"]
+          )
+        })))
+
+      it.effect("a context binding is there before the page's scripts, in popups and in cross-site frames", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const { crossSite, origin } = yield* site
+          const context = yield* Browser.newContext()
+          yield* context.exposeBinding("add", numbers, ([a, b]) => Effect.succeed(a + b))
+          const page = yield* context.newPage
+          yield* page.goto(fixtureUrl(
+            origin,
+            `${calling("add")}<a target="_blank" href="${fixtureUrl(origin, calling("add"))}">Open popup</a>` +
+              `<iframe src="${fixtureUrl(crossSite, calling("add"))}"></iframe>`
+          ))
+          yield* Expect.toHaveText(page.locator("#out"), "resolved 5")
+          yield* Expect.toHaveText(page.frame(page.locator("iframe")).locator("#out"), "resolved 5")
+          // Stock WebKit reports a popup as the browser's page, not its opener's, so there is no popup to read.
+          if (!(yield* supports("popups.opener"))) return
+          const opened = yield* Popup.next(page)
+          yield* page.getByRole("link", { name: "Open popup" }).click()
+          const popup = yield* opened
+          yield* Expect.toHaveText(popup.locator("#out"), "resolved 5")
         })))
 
       it.effect("refuses a name the page or its context already exposes", () =>
