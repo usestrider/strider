@@ -6797,9 +6797,11 @@ export function engine(
     isHTML(element, "textarea") ||
     (isHTML(element, "input") && TYPED.has(element.type))
 
-  const DATE_TYPES = new Set(["date", "datetime-local", "month", "week", "time"])
+  // Lists to spread and sets to look in: spreading a set as the engine loads fails on a page that removed `Set`
+  const DATE_TYPES = ["date", "datetime-local", "month", "week", "time"]
+  const DATES = new Set(DATE_TYPES)
   const dateInput = (element: Element): element is HTMLInputElement =>
-    isHTML(element, "input") && DATE_TYPES.has(element.type)
+    isHTML(element, "input") && DATES.has(element.type)
 
   const SET = new Set([...DATE_TYPES, "color", "range"])
 
