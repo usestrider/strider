@@ -97,10 +97,11 @@ const frameRectRefused = Effect.fnUntraced(function*(read: Effect.Effect<unknown
 })
 
 /**
- * Leaves `page` by a navigation the page starts itself, and waits for `url` to load. Firefox can load again, rather
- * than restore, a page left by `goto`, even a loaded, idle one: the page's process reports the new load's request
- * before it says that the request is the new load, and if the response arrives in between, Firefox takes the request
- * for the old page's own and doesn't keep the page.
+ * Leaves `page` by a navigation the page starts itself, and waits for `url` to load. Firefox before 161 can load
+ * again, rather than restore, a page left by `goto`, even a loaded, idle one: the page's process reports the new
+ * load's request before it says that the request is the new load, and if the response arrives in between, Firefox
+ * takes the request for the old page's own and doesn't keep the page
+ * (https://bugzilla.mozilla.org/show_bug.cgi?id=2083897).
  */
 const leaveFromPage = Effect.fnUntraced(function*(page: Page.Page, url: string) {
   const loaded = yield* PageNavigation.next(page, { url, waitUntil: "load" })
@@ -7930,8 +7931,8 @@ document.getElementById("form").addEventListener("submit", (event) => {
                   assert.strictEqual(status._tag === "Open" ? status.document.readiness : status._tag, "complete")
                 }
               )
-              // A page must have loaded before it's left, or the browser doesn't keep it to restore. On Firefox that
-              // isn't enough after a `goto`, so the pages left here for later restores leave by themselves
+              // A page must have loaded before it's left, or the browser doesn't keep it to restore. On Firefox before
+              // 161 that isn't enough after a `goto`, so the pages left here for later restores leave by themselves
               yield* page.goto(fixtureUrl(origin, "first"), { waitUntil: "load" })
               yield* leaveFromPage(page, framed)
               yield* page.frames.waitFor((tree) =>

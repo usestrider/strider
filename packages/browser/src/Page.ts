@@ -1688,8 +1688,9 @@ export interface Page extends ReadonlyPage {
    *
    * **Details**
    *
-   * The browser decides whether the page is restored as it was left (`Restored`) or loaded again (`Committed`), so
-   * handle both. Firefox sometimes loads again a page left by `goto`, even one that had finished loading.
+   * When the earlier entry is another document, the browser decides whether it is restored as it was left (`Restored`)
+   * or loaded again (`Committed`), so handle both. Firefox before 161 sometimes loads again a page left by `goto`,
+   * even one that had finished loading.
    *
    * On Chromium, dismissing a `beforeunload` prompt that holds the traversal fails with
    * `NavigationCanceled` and `why: "beforeunload"`. The current history entry and document stay active.
@@ -1716,8 +1717,9 @@ export interface Page extends ReadonlyPage {
    *
    * **Details**
    *
-   * The browser decides whether the page is restored as it was left (`Restored`) or loaded again (`Committed`), so
-   * handle both. Firefox sometimes loads again a page left by `goto`, even one that had finished loading.
+   * When the next entry is another document, the browser decides whether it is restored as it was left (`Restored`)
+   * or loaded again (`Committed`), so handle both. Firefox before 161 sometimes loads again a page left by `goto`,
+   * even one that had finished loading.
    *
    * On Chromium, dismissing a `beforeunload` prompt that holds the traversal fails with
    * `NavigationCanceled` and `why: "beforeunload"`. The current history entry and document stay active.
