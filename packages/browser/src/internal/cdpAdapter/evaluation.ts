@@ -330,16 +330,25 @@ const categoryOf = (entry: Log.LogEntry): ConsoleMessage.Category =>
     ? logCategories[entry.source]!
     : "other"
 
+function contextDestroyed(params: Runtime.ExecutionContextDestroyedParams, event: Event): void {
+  const { state, target } = event
+  if (target === undefined || params.executionContextUniqueId === undefined) return
+  // A context whose creation is still kept may have logged, which takes its realm to report: its end is kept too, and
+  // ends the realm in its turn
+  const kept = target.orphans?.find((orphan) => orphan.uniqueId === params.executionContextUniqueId)
+  if (kept !== undefined) {
+    orphaned(target, kept.contextId, deferred(params, event, contextDestroyed))
+    return
+  }
+  const realm = state.realmsByUnique.get(params.executionContextUniqueId)
+  // Chromium destroys a closing page's realms before its session ends, and they end with the page
+  if (realm !== undefined) removeRealm(state, realm, realmEnd(state, realm))
+}
+
 export const register = (handlers: Kit.Handlers<Event>) =>
   handlers
     .on(Runtime.executionContextCreated, contextCreated)
-    .on(Runtime.executionContextDestroyed, (params, { state, target }) => {
-      if (target === undefined || params.executionContextUniqueId === undefined) return
-      target.orphans = target.orphans?.filter((orphan) => orphan.uniqueId !== params.executionContextUniqueId)
-      const realm = state.realmsByUnique.get(params.executionContextUniqueId)
-      // Chromium destroys a closing page's realms before its session ends, and they end with the page
-      if (realm !== undefined) removeRealm(state, realm, realmEnd(state, realm))
-    })
+    .on(Runtime.executionContextDestroyed, contextDestroyed)
     // A worker's realm goes too: a service worker started again on its session clears it before its new one
     .on(Runtime.executionContextsCleared, (_params, { state, target }) => {
       if (target !== undefined) target.orphans = undefined

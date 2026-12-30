@@ -23681,7 +23681,7 @@ describe("CDP frames of a page the back/forward cache restores", () => {
   it.live("reports what a cached nested frame logged before it navigated, after the tree was asked for", () =>
     run((h) =>
       Effect.gen(function*() {
-        h.trees.current = tree(node("same", undefined, { frame: frameInfo("child", "L2", `${url}next`) }))
+        h.trees.current = tree(node("same", undefined, { frame: frameInfo("child", "L2", `${url}cached`) }))
         h.trees.held = true
         yield* h.leaveAndReturn
         yield* h.restore
@@ -23690,11 +23690,12 @@ describe("CDP frames of a page the back/forward cache restores", () => {
         yield* h.emit("Runtime.consoleAPICalled", logged(1, "cached"))
         yield* h.emit("Runtime.executionContextDestroyed", destroyed(1))
         yield* h.emit("Page.frameNavigated", {
-          frame: { ...frameInfo("child", "L2", `${url}next`), parentId: "same" }
+          frame: { ...frameInfo("child", "L3", `${url}next`), parentId: "same" }
         })
         yield* h.emit("Runtime.executionContextCreated", context(2, "child"))
         yield* h.answerTree
         assert.deepStrictEqual(h.messages(), ["cached"])
+        assert.deepStrictEqual(h.frames(), [`${url}next`, `${url}same`])
         assert.strictEqual(liveRealms(h.facts), 1)
       })
     ))
