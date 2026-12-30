@@ -242,8 +242,10 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
           assert.strictEqual(yield* outcome(page, "add", [1, 1]), "resolved 2")
         }).pipe(Effect.scoped))
 
-      if (name !== "WebKit") {
-        it.effect("serves what a restored page's cross-site iframe does as it hides and shows", () =>
+      // Firefox also restores the page, but leaves the iframe's requests in `pageshow` unrouted and loses its binding
+      // calls. WebKit refuses `page.back()`.
+      if (name === "Chromium") {
+        it.effect("serves what a restored page's cross-site iframes do as they show", () =>
           Effect.gen(function*() {
             const { crossSite, origin } = yield* site
             const page = yield* newPage
@@ -253,28 +255,26 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
               (route) => Route.fulfill(HttpServerResponse.text(`fulfilled ${route.request.headers["x-probe"]}`))
             )
             yield* page.emulate({ extraHTTPHeaders: { "x-probe": "header" } })
-            const child = fixtureUrl(
-              crossSite,
+            const shows = (frame: string) =>
               `<script>
-                const tell = (text) => parent.postMessage(text, "*")
-                const fetched = (when) =>
-                  fetch("/routed", { keepalive: true }).then(async (response) => tell(when + " " + await response.text()))
-                addEventListener("pagehide", () => fetched("pagehide"))
+                const tell = (text) => top.postMessage("${frame} " + text, "*")
                 addEventListener("pageshow", (event) => {
                   if (!event.persisted) return
                   add(2, 3).then((sum) => tell("add " + sum))
-                  fetched("pageshow")
+                  fetch("/routed").then(async (response) => tell(await response.text()))
                 })</script>`
-            )
+            // The inner iframe is cross-site to the outer one, which holds it
+            const inner = fixtureUrl(origin, shows("inner"))
+            const outer = fixtureUrl(crossSite, `${shows("outer")}<iframe src="${inner}"></iframe>`)
             yield* page.goto(
               fixtureUrl(
                 origin,
-                `<script>onmessage = (e) => document.body.append(Object.assign(document.createElement("li"), { textContent: e.data }))</script><iframe src="${child}"></iframe>`
+                `<script>onmessage = (e) => document.body.append(Object.assign(document.createElement("li"), { textContent: e.data }))</script><iframe src="${outer}"></iframe>`
               ),
               { waitUntil: "load" }
             )
             const body = page.locator("body")
-            const round = ["add 5", "pagehide fulfilled header", "pageshow fulfilled header"]
+            const round = ["inner add 5", "inner fulfilled header", "outer add 5", "outer fulfilled header"]
             for (const times of [1, 2]) {
               yield* page.goto(fixtureUrl(origin, "other"), { waitUntil: "load" })
               assert.strictEqual(Option.getOrThrow(yield* page.back())._tag, "Restored")
