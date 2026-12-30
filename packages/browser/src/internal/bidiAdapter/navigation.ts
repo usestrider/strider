@@ -97,12 +97,16 @@ const updateDocument = (
   )
 }
 
-/** Asks a committed iframe document how it was navigated to, in Strider's own world. */
+/**
+ * Asks a committed iframe document how it was navigated to, in Strider's own world. The command names the context, so
+ * whichever document is there by then answers: the answer counts only if its realm is the committed document's.
+ */
 const readNavigationType = (
   state: State,
   navigable: NavigableEntry,
   frames: SubframeTraversal.Watch,
-  navigation: NavigationEntry
+  navigation: NavigationEntry,
+  document: L1Target.DocumentId
 ) =>
   state.send(Script.evaluate({
     expression: "performance.getEntriesByType('navigation')[0]?.type",
@@ -110,11 +114,15 @@ const readNavigationType = (
     awaitPromise: false,
     resultOwnership: "none"
   })).pipe(
+    // The realm that answered is announced before the reply
+    Effect.tap(() => state.root().drainObserved),
     Effect.map((result) =>
-      result.type === "success" && result.result.type === "string" ? result.result.value : undefined
+      result.type === "success" && result.result.type === "string"
+        ? { realm: result.realm, type: result.result.value }
+        : undefined
     ),
     Effect.orElseSucceed(() => undefined),
-    Effect.flatMap((type) => state.buffer.run(() => frames.read(navigation, type)))
+    Effect.flatMap((answer) => state.buffer.run(() => frames.read(navigation, document, answer)))
   )
 
 const sameDocument = (
@@ -273,7 +281,7 @@ const committed = (state: State, navigable: NavigableEntry, params: BrowsingCont
   if (navigable.page !== navigable) {
     const frames = navigable.page.restoring?.frames
     if (frames?.committed(navigation) === true) {
-      state.buffer.later(readNavigationType(state, navigable, frames, navigation))
+      state.buffer.later(readNavigationType(state, navigable, frames, navigation, document.id))
     }
   }
   document.navigationStarts = new Map(navigation.starts)
@@ -1199,7 +1207,10 @@ export const traverse = Effect.fnUntraced(function*(state: State, id: L1Target.N
       if (restoration.timedOut) return answer()
       // One that returns to a URL the page's document has had is the page's, whatever an iframe did
       const index = unclaimed.findIndex((update) => passes(update) && beforeReply(update))
-      if (index >= 0) claim(unclaimed.splice(index, 1)[0]!)
+      if (index < 0) return
+      // Those received before it are the page's own, applied first, as received
+      for (const update of unclaimed.splice(0, index)) updateDocument(state, navigable, update, null, true)
+      claim(unclaimed.shift()!)
     })
     const verdict = () =>
       claimed() ? "none" as const : frames.verdict(restoration.timedOut, unclaimed.some(beforeReply))

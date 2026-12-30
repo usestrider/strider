@@ -621,6 +621,8 @@ export const commit = (
 export const addWindowRealm = (state: State, realm: RealmEntry, document: DocumentEntry) => {
   realm.heldRegain.clear()
   document.realms.add(realm)
+  const { navigable } = document
+  if (navigable.page !== navigable) navigable.page.restoring?.frames?.attached(realm.bidi, document.id)
   if (realm.world._tag === "Main") document.hadMainRealm = true
   state.buffer.announce(realm, {
     _tag: "RealmAdded",

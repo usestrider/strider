@@ -2,8 +2,10 @@
  * Which iframe a pending history traversal moved. Firefox announces such a traversal on the iframe, under an
  * identity of its own, so while the page's frame announces nothing, this notes what each iframe does. A new document
  * says itself whether history made it. Some traversals commit none: a dismissed `beforeunload` prompt, a failed
- * request, a `204`, or a removed iframe.
+ * request, a `204`, or a removed iframe, and a document can be replaced or removed before it answers.
  */
+import type * as Script from "../../bidi-protocol/Script.ts"
+import type * as L1Target from "../../Target.ts"
 import type { NavigableEntry, NavigationEntry } from "./state.ts"
 
 interface Candidate {
@@ -11,6 +13,8 @@ interface Candidate {
   /** Whether it was going to a URL its iframe has had, or had none, as one a prompt holds. */
   readonly returns: boolean
   committed: boolean
+  /** Whether its document was replaced or removed before it said. */
+  unanswered: boolean
   /** Whether history made what it shows, once it says. */
   back: boolean | undefined
 }
@@ -22,9 +26,19 @@ export interface Watch {
   readonly started: (navigation: NavigationEntry) => void
   /** An update of an iframe's URL, before its document takes it. */
   readonly updated: (navigation: NavigationEntry, url: string) => void
-  /** A commit in an iframe. True where its document's navigation type is wanted, to be given to `read`. */
+  /** A realm joining an iframe's document: what tells which document an answer is from. */
+  readonly attached: (realm: Script.Realm, document: L1Target.DocumentId) => void
+  /**
+   * A commit in an iframe. True where its document's navigation type is wanted, to be given to `read`: only for a
+   * navigation whose start was seen since the command, a commit with none seen starting one as it is folded.
+   */
   readonly committed: (navigation: NavigationEntry) => boolean
-  readonly read: (navigation: NavigationEntry, type: string | undefined) => void
+  /** The navigation type `document` was asked for, with the realm that answered; undefined where none did. */
+  readonly read: (
+    navigation: NavigationEntry,
+    document: L1Target.DocumentId,
+    answer: { readonly realm: Script.Realm; readonly type: string } | undefined
+  ) => void
   /** Notes the reply: after a successful one, only what had started by then is waited for. */
   readonly replied: () => void
   /**
@@ -48,6 +62,7 @@ export const make = (
   /** In the order they started. */
   const candidates: Array<Candidate> = []
   let awaited: ReadonlyArray<Candidate> = []
+  const realms = new Map<Script.Realm, L1Target.DocumentId>()
   const find = (navigation: NavigationEntry) => candidates.find((each) => each.navigation === navigation)
   const note = (navigation: NavigationEntry) => {
     const frame = navigation.navigable
@@ -59,6 +74,7 @@ export const make = (
         navigation,
         returns: url === "" || frame.document?.urls.has(url) === true || frame.past.has(url) || frame.started.has(url),
         committed: false,
+        unanswered: false,
         back: undefined
       }
       candidates.push(candidate)
@@ -68,6 +84,7 @@ export const make = (
   const status = (candidate: Candidate): Status => {
     if (candidate.back !== undefined) return candidate.back ? "back" : "other"
     const { navigation } = candidate
+    if (candidate.unanswered) return "ended"
     if (candidate.committed) return "undecided"
     if (!navigation.ended && !navigation.navigable.removed) return "undecided"
     // One its iframe replaced with another says nothing
@@ -83,15 +100,19 @@ export const make = (
       // A same-document traversal goes to an entry this document made
       if (candidate !== undefined) candidate.back = document.urls.has(url) && document.url !== url
     },
+    attached: (realm, document) => void realms.set(realm, document),
     committed: (navigation) => {
-      const candidate = note(navigation)
+      const candidate = find(navigation)
       if (candidate === undefined || candidate.back !== undefined) return false
       candidate.committed = true
       return true
     },
-    read: (navigation, type) => {
+    read: (navigation, document, answer) => {
       const candidate = find(navigation)
-      if (candidate !== undefined) candidate.back = type === "back_forward"
+      if (candidate === undefined) return
+      // Another document's answer says nothing of this one, and no answer isn't a "no"
+      if (answer === undefined || realms.get(answer.realm) !== document) candidate.unanswered = true
+      else candidate.back = answer.type === "back_forward"
     },
     replied: () => {
       awaited = candidates.slice()
