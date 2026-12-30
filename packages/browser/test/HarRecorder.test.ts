@@ -76,6 +76,7 @@ interface HarnessOptions {
   readonly evaluate?: Adapter.AdapterConnection["evaluate"]
   readonly realm?: Adapter.AdapterConnection["realm"]
   readonly responseBody?: Adapter.AdapterConnection["responseBody"]
+  readonly fulfilledContent?: Adapter.AdapterConnection["fulfilledContent"]
 }
 
 const withFakeBrowser = Effect.fnUntraced(function*(
@@ -112,6 +113,7 @@ const withFakeBrowser = Effect.fnUntraced(function*(
       Effect.map((fake): Adapter.AdapterConnection => ({
         ...fake,
         responseBody: options.responseBody ?? fake.responseBody,
+        fulfilledContent: options.fulfilledContent ?? fake.fulfilledContent,
         realm: (document, world) => {
           realms.push({ document, world })
           if (options.realm !== undefined) return options.realm(document, world)
@@ -1101,98 +1103,110 @@ describe("HarRecorder, of a response a route fulfilled", () => {
     readonly failed?: boolean
     readonly fulfilled?: boolean
     readonly limit?: number
+    /** Set where the adapter doesn't have the fulfilled content. */
+    readonly fulfilledContent?: Adapter.AdapterConnection["fulfilledContent"]
   }
 
   // The recorder's own read of a hop whose model entry a route fulfilled: the body it kept, and the browser's reads
   const record = (answer: Answer) => {
     const responseBody = vi.fn(() => Effect.succeed(new TextEncoder().encode("the browser's")))
     let kept: string | undefined
-    return withFakeBrowser({ responseBody }, ({ publish }) =>
-      Effect.gen(function*() {
-        const page = yield* Browser.newPage()
-        const { behind } = Handles.target(page)
-        const { recorder } = yield* HarImpl.start(behind.runtime, behind.entry as Model.PageEntry, {
-          content: "embed",
-          responseBodyLimit: ByteSize.bytes(answer.limit ?? 1024),
-          requestBodies: false,
-          readTitles: false,
-          skipResponses: ["script"],
-          matches: () => true,
-          webSocketFrames: undefined,
-          inFlightAtStop: "wait"
-        }, yield* Effect.scope)
-        const hop = NetworkRequest.HopId.make("fulfilled.0")
-        const url = Url.Url.make("https://example.test/data")
-        const status = answer.status ?? 200
-        const headers = answer.headers ?? {}
-        const request = new NetworkRequest.NetworkRequest({
-          hop,
-          method: "GET",
-          url,
-          headers: Headers.empty,
-          headerFields: [],
-          resourceType: answer.resourceType ?? "fetch",
-          initiator: { _tag: "Document", navigable: page.id, navigation: Option.none() },
-          cause: Option.none(),
-          wallTime: 0,
-          at: Adapter.now()
-        })
-        yield* publish({ _tag: "RequestSent", request })
-        if (answer.fulfilled !== false) {
-          Option.getOrThrow(behind.runtime.model.observedHop(request)).fulfilled = Option.some({
-            _tag: "Fulfill",
-            status,
-            headers,
-            body: answer.body ?? new TextEncoder().encode(text)
-          })
-        }
-        yield* publish({
-          _tag: "ResponseReceived",
-          response: new NetworkResponse.NetworkResponse({
+    const { fulfilledContent } = answer
+    return withFakeBrowser(
+      { responseBody, ...(fulfilledContent === undefined ? {} : { fulfilledContent }) },
+      ({ publish }) =>
+        Effect.gen(function*() {
+          const page = yield* Browser.newPage()
+          const { behind } = Handles.target(page)
+          const { recorder } = yield* HarImpl.start(behind.runtime, behind.entry as Model.PageEntry, {
+            content: "embed",
+            responseBodyLimit: ByteSize.bytes(answer.limit ?? 1024),
+            requestBodies: false,
+            readTitles: false,
+            skipResponses: ["script"],
+            matches: () => true,
+            webSocketFrames: undefined,
+            inFlightAtStop: "wait"
+          }, yield* Effect.scope)
+          const hop = NetworkRequest.HopId.make("fulfilled.0")
+          const url = Url.Url.make("https://example.test/data")
+          const status = answer.status ?? 200
+          const headers = answer.headers ?? {}
+          const request = new NetworkRequest.NetworkRequest({
             hop,
+            method: "GET",
             url,
-            status: status as NetworkResponse.StatusCode,
-            statusText: "OK",
-            httpVersion: Option.some("http/1.1"),
-            headers: Headers.fromInput(headers),
+            headers: Headers.empty,
             headerFields: [],
-            servedBy: "route",
-            serverAddress: Option.none(),
-            securityDetails: Option.none(),
+            resourceType: answer.resourceType ?? "fetch",
+            initiator: { _tag: "Document", navigable: page.id, navigation: Option.none() },
+            cause: Option.none(),
+            wallTime: 0,
             at: Adapter.now()
           })
+          yield* publish({ _tag: "RequestSent", request })
+          if (answer.fulfilled !== false) {
+            Option.getOrThrow(behind.runtime.model.observedHop(request)).fulfilled = Option.some({
+              _tag: "Fulfill",
+              status,
+              headers,
+              body: answer.body ?? new TextEncoder().encode(text)
+            })
+          }
+          yield* publish({
+            _tag: "ResponseReceived",
+            response: new NetworkResponse.NetworkResponse({
+              hop,
+              url,
+              status: status as NetworkResponse.StatusCode,
+              statusText: "OK",
+              httpVersion: Option.some("http/1.1"),
+              headers: Headers.fromInput(headers),
+              headerFields: [],
+              servedBy: "route",
+              serverAddress: Option.none(),
+              securityDetails: Option.none(),
+              at: Adapter.now()
+            })
+          })
+          yield* publish(
+            answer.failed === true
+              ? {
+                _tag: "RequestFailed",
+                hop,
+                error: "net::ERR_ABORTED",
+                canceled: true,
+                requestHeadersBytes: Option.none(),
+                responseHeadersBytes: Option.none(),
+                at: Adapter.now()
+              }
+              : {
+                _tag: "RequestFinished",
+                hop,
+                transferBytes: Option.none(),
+                bodyBytes: Option.none(),
+                requestHeadersBytes: Option.none(),
+                responseHeadersBytes: Option.none(),
+                at: Adapter.now()
+              }
+          )
+          const { entries } = yield* recorder.settle
+          assert.strictEqual(entries.length, 1)
+          kept = Option.getOrUndefined(Option.map(entries[0]!.body, (bytes) => new TextDecoder().decode(bytes)))
         })
-        yield* publish(
-          answer.failed === true
-            ? {
-              _tag: "RequestFailed",
-              hop,
-              error: "net::ERR_ABORTED",
-              canceled: true,
-              requestHeadersBytes: Option.none(),
-              responseHeadersBytes: Option.none(),
-              at: Adapter.now()
-            }
-            : {
-              _tag: "RequestFinished",
-              hop,
-              transferBytes: Option.none(),
-              bodyBytes: Option.none(),
-              requestHeadersBytes: Option.none(),
-              responseHeadersBytes: Option.none(),
-              at: Adapter.now()
-            }
-        )
-        const { entries } = yield* recorder.settle
-        assert.strictEqual(entries.length, 1)
-        kept = Option.getOrUndefined(Option.map(entries[0]!.body, (bytes) => new TextDecoder().decode(bytes)))
-      })).pipe(Effect.map(() => ({ text: kept, reads: responseBody.mock.calls.length })))
+    ).pipe(Effect.map(() => ({ text: kept, reads: responseBody.mock.calls.length })))
   }
 
   it.effect.each([false, true])(
     "records the route's body without reading the browser's, failed: %s",
     (failed) => Effect.map(record({ failed }), (got) => assert.deepStrictEqual(got, { text, reads: 0 }))
   )
+
+  it.effect("reads the browser's body where the adapter doesn't have the content", () =>
+    Effect.map(
+      record({ headers: { "content-encoding": "gzip" }, body: gzipped, fulfilledContent: () => Option.none() }),
+      (got) => assert.deepStrictEqual(got, { text: "the browser's", reads: 1 })
+    ))
 
   it.effect("records a gzip body decoded", () =>
     Effect.map(

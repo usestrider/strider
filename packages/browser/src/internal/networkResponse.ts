@@ -30,7 +30,6 @@ import * as Access from "./access.ts"
 import type * as Adapter from "./adapter.ts"
 import * as BaseUrl from "./baseUrl.ts"
 import * as BrowserClock from "./browserClock.ts"
-import * as ContentCoding from "./contentCoding.ts"
 import * as EventModule from "./eventModule.ts"
 import * as Events from "./events.ts"
 import * as Filters from "./filters.ts"
@@ -263,9 +262,10 @@ const bodyChunks = (
     return Stream.fail(unavailable(url, "redirect", "A redirect hop has no body; its next hop has one"))
   }
   return Stream.suspend(() => {
-    // A route's body, read from what the route sent, as `bodyBytes` reads it
-    if (Option.isSome(hop.fulfilled)) {
-      const bytes = ContentCoding.contentOf(hop.fulfilled.value)
+    // A route's content, as `bodyBytes` reads it
+    const given = Option.flatMap(hop.fulfilled, runtime.model.adapter.fulfilledContent)
+    if (Option.isSome(given)) {
+      const bytes = given.value
       return bytes.length > limit
         ? Stream.fail(unavailable(url, "overLimit", `The body is ${bytes.length} bytes, over BodyLimit's ${limit}`))
         : Stream.succeed(bytes)
@@ -311,10 +311,11 @@ const bodyBytes = Effect.fnUntraced(function*(
       `The response didn't finish loading within ${Duration.format(Option.getOrThrow(wait))}, as a stream doesn't`
     ))
   }
-  // A route's body, read from what the route sent, however the hop ended: the browser doesn't always keep a body
+  // A route's content, where the adapter sent it, however the hop ended: the browser doesn't always keep a body
   // it was handed, and the page cancels some loads answered with an error status, as a stylesheet's
-  if (Option.isSome(hop.fulfilled)) {
-    const bytes = ContentCoding.contentOf(hop.fulfilled.value)
+  const given = Option.flatMap(hop.fulfilled, runtime.model.adapter.fulfilledContent)
+  if (Option.isSome(given)) {
+    const bytes = given.value
     return bytes.length > limit ? yield* overLimit(bytes.length) : bytes
   }
   const end = ended.value

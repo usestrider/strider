@@ -12,6 +12,7 @@ import * as Stream from "effect/Stream"
 import * as zlib from "node:zlib"
 import * as Access from "../src/internal/access.ts"
 import type * as Adapter from "../src/internal/adapter.ts"
+import * as ContentCoding from "../src/internal/contentCoding.ts"
 import * as Events from "../src/internal/events.ts"
 import * as Handles from "../src/internal/handles.ts"
 import * as HeaderFields from "../src/internal/headerFields.ts"
@@ -38,7 +39,9 @@ const setup = (
   grant: Option.Option<Access.Grant>,
   channel = Events.make<Model.ResponseEvent>({ _tag: "Browser" }, () => 10),
   responseBodyChunks?: Adapter.AdapterConnection["responseBodyChunks"],
-  observedResponse = response
+  observedResponse = response,
+  fulfilledContent: Adapter.AdapterConnection["fulfilledContent"] = (fulfillment) =>
+    Option.some(ContentCoding.contentOf(fulfillment))
 ) => {
   const declarations: Array<Adapter.Declaration> = []
   let released = 0
@@ -50,6 +53,7 @@ const setup = (
       return "registration" as Adapter.RegistrationId
     }),
     responseBody: () => body,
+    fulfilledContent,
     ...(responseBodyChunks === undefined ? {} : { responseBodyChunks })
   }
   Handles.registerPage(page, {
@@ -330,6 +334,16 @@ describe("the body of a response a route fulfilled", () => {
       for (const error of failures) {
         assert.include(JSON.stringify(error), `The body is ${text.length} bytes`)
       }
+    })))
+
+  it.live("is read from the browser where the adapter doesn't have the content", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const world = setup(bytes, Option.none(), undefined, undefined, response, () => Option.none())
+      const decoded = yield* NetworkResponse.next(world.page, { url: "**/data", body: (message) => message.text })
+      const streamed = yield* NetworkResponse.next(world.page, { url: "**/data", body: "stream" })
+      yield* world.publishWith(undefined, Option.some(gzipped), gzip)
+      assert.strictEqual((yield* decoded).body, "owned")
+      assert.strictEqual(yield* (yield* streamed).body.pipe(Stream.decodeText(), Stream.mkString), "owned")
     })))
 
   it.live("keeps separate stream subscribers' fulfilled bytes independent without responseBodyChunks", () =>

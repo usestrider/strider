@@ -43,6 +43,7 @@ import * as Targets from "./cdpAdapter/targets.ts"
 import * as Tree from "./cdpAdapter/tree.ts"
 import * as WebAuthn from "./cdpAdapter/webauthn.ts"
 import * as CdpWire from "./cdpWire.ts"
+import * as ContentCoding from "./contentCoding.ts"
 import * as Declarations from "./declarations.ts"
 import * as Launch from "./launch.ts"
 import { mediaCapabilities } from "./mediaEmulation.ts"
@@ -615,6 +616,7 @@ export const connect = Effect.fnUntraced(
       deleteCookies: (context, list) => Storage.setCookies(state, context, Adapter.expired(list)),
       clearCookies: (context) => Storage.clearCookies(state, context),
       permissionNames: Storage.permissionNames,
+      fulfilledContent: (fulfillment) => Option.some(ContentCoding.contentOf(fulfillment)),
       grantPermissions: (context, origin, permissions, setting) =>
         Storage.grantPermissions(state, context, origin, permissions, setting),
       resetPermissions: (context) => Storage.resetPermissions(state, context),
