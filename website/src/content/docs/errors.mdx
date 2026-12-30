@@ -69,8 +69,8 @@ A shared reason is the same class in every module, so one handler serves them al
 timer can, fails the click with a `PageClosed`, which says what closed it. A click that closes the popup itself, on a
 button whose handler calls `window.close()`, isn't a failure: it completes, and the popup's `closed` has the reason.
 The same holds for `dblclick`, `tap`, `hover`, `dragTo`, `check`, `uncheck`, `fill`, `clear`, `press`, and
-`pressSequentially`, with a narrow exception on Firefox and stock WebKit where an action presses Delete, as `clear` and
-an empty `fill` do ([Actions](/docs/pages/actions#the-actions)). `selectOption`, which returns the values it selected, fails with the
+`pressSequentially`, with a narrow exception on Firefox and stock WebKit where a handler closes the page while a key is
+down, as on `keydown`, or on the Delete that `clear` and an empty `fill` press ([Actions](/docs/pages/actions#the-actions)). `selectOption`, which returns the values it selected, fails with the
 `PageClosed`.
 
 ```ts
