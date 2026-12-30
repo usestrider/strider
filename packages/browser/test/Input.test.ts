@@ -834,3 +834,91 @@ for (const remainingCode of ["ShiftRight", "ShiftLeft"] as const) {
       assert.deepStrictEqual(state.keys, [remaining])
     }))
 }
+
+describe("Input.owing", () => {
+  const keyUp = (): Adapter.InputEvent => {
+    const state = Input.make()
+    const shift = Keys.definition("ShiftLeft")!
+    state.keys.push(shift)
+    return Input.keyUp(state, shift)
+  }
+
+  it("leaves out the events the adapter counts as done", () => {
+    const events = [...release, keyUp()]
+    Input.answered(events, 1)
+    assert.deepStrictEqual(Input.owing(events).map((each) => each._tag), ["Key"])
+  })
+
+  it("owes nothing for events the browser accepted", () => {
+    const events = [...release, keyUp()]
+    Input.acknowledged(events)
+    assert.deepStrictEqual(Input.owing(events), [])
+  })
+
+  it("records nothing when nothing is owed", () => {
+    const state = Input.make()
+    Input.owe(state, "mouse.up: the page didn't answer", [])
+    assert.isTrue(Option.isNone(state.broken))
+  })
+})
+
+describe("a held input whose release fails", () => {
+  for (
+    const { counted, input, name, owed } of [
+      {
+        name: "owes a button nothing when the adapter counts its release as done",
+        input: "left",
+        counted: true,
+        owed: []
+      },
+      {
+        name: "sends a button's release again before the next gesture",
+        input: "left",
+        counted: false,
+        owed: ["Mouse up"]
+      },
+      { name: "sends a key's release again before the next gesture", input: "Shift", counted: false, owed: ["Key up"] }
+    ] as const
+  ) {
+    it.effect(name, () =>
+      Effect.gen(function*() {
+        const clock = BrowserClock.fromClock(yield* Effect.service(Clock.Clock))
+        const sent: Array<string> = []
+        let failed = false
+        const layer = BrowserImpl.layer((sink) =>
+          Fake.connect([], {
+            info: new Browser.Info(Fake.info),
+            capabilities: new Browser.CapabilitySet({ entries: Fake.capabilities })
+          })(sink).pipe(Effect.map((adapter): Adapter.AdapterConnection => ({
+            ...adapter,
+            dispatchInput: (_page, events) =>
+              Effect.suspend(() => {
+                if (!failed && events.some((event) => "type" in event && event.type === "up")) {
+                  failed = true
+                  if (counted) Input.answered(events, events.length)
+                  return Effect.fail(
+                    new Adapter.AdapterError({
+                      reason: new Reason.BackendFailure({ kind: "Rejected", method: "input", hint: "no answer" })
+                    })
+                  )
+                }
+                for (const event of events) {
+                  if (failed && (event._tag === "Key" || event._tag === "Mouse")) {
+                    sent.push(`${event._tag} ${event.type}`)
+                  }
+                }
+                return Effect.void
+              })
+          })))
+        )
+        yield* Effect.gen(function*() {
+          const page = yield* Browser.newPage()
+          const held = yield* input === "left" ? page.mouse.hold(input) : page.keyboard.hold(input)
+          yield* held.release
+          assert.isTrue(failed)
+          yield* page.keyboard.press("x")
+          assert.deepStrictEqual(sent, [...owed, "Key down", "Key up"])
+        }).pipe(Effect.scoped, Effect.provide(layer), Effect.provideService(BrowserClock.CurrentClock, clock))
+      }).pipe(Effect.scoped))
+  }
+})
