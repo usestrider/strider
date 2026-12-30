@@ -4744,28 +4744,38 @@ export function engine(
   /**
    * Whether some rule styles a block's `::first-letter`, of the style `letter`, where the block's own is `style`.
    * Chromium computes a `transform-origin` of `50% 50%` only for a letter with no rule, except in a block whose
-   * layout `content-visibility: auto` skips. Firefox and WebKit have no such sign, so a property is changed by a
-   * rule where the letter differs from the block in an inherited one, or in any from the block and from the letters
-   * of both the root element and `head`, which stand in for the values with no rule: a page's rule may style the
-   * root's, and WebKit gives `head`'s no bare `::first-letter` rule. Colors other than the text's and the
-   * background's follow the text's, so they aren't compared. There a rule that gives the letter nothing new, as
-   * `bold` on a bold heading does, or whose change either of those two letters has too, isn't seen.
+   * layout `content-visibility: auto` skips. Firefox and WebKit have no such sign, so a rule changes a property
+   * where the letter differs from the block in an inherited one, or in another from the block and from three
+   * references: the root element's letter, `head`'s letter, and `head` itself, which stand in for the values with
+   * no rule. A page's rule may style either letter, and WebKit gives `head`'s no bare `::first-letter` rule, while
+   * `head` has the initial values unless the page styles it. Colors other than the text's and the background's
+   * follow the text's, and `display` follows `float`, so they aren't compared.
+   *
+   * There a rule that gives the letter nothing new, as `bold` on a bold heading does, isn't seen, nor is a change
+   * to a property compared with the references that one of them has too. With no `head`, only the inherited ones
+   * are compared. A rule is still seen where there is none on Firefox, where a page styles the letters of both
+   * the root element and `head` and also gives every element a value for the same property, as
+   * `* { margin: 1px }` does.
    */
   const styledFirstLetter = (style: CSSStyleDeclaration, letter: CSSStyleDeclaration): boolean => {
     if (chromium) return letter.transformOrigin !== "50% 50%"
     if (
       FIRST_LETTER_INHERITED.some((property) => letter.getPropertyValue(property) !== style.getPropertyValue(property))
     ) return true
-    const root = getComputedStyle(dom.documentElement(document)!, "::first-letter")
-    const headElement = dom.head(document)
-    const head = headElement === null ? root : getComputedStyle(headElement, "::first-letter")
+    const head = dom.head(document)
+    if (head === null) return false
+    const references = [
+      getComputedStyle(dom.documentElement(document)!, "::first-letter"),
+      getComputedStyle(head, "::first-letter"),
+      getComputedStyle(head)
+    ]
     for (let index = 0; index < letter.length; index++) {
       const property = letter[index]!
-      if (property.endsWith("-color") && property !== "background-color") continue
+      if (property === "display" || (property.endsWith("-color") && property !== "background-color")) continue
       const value = letter.getPropertyValue(property)
       if (
-        value !== style.getPropertyValue(property) && value !== root.getPropertyValue(property) &&
-        value !== head.getPropertyValue(property)
+        value !== style.getPropertyValue(property) &&
+        references.every((reference) => value !== reference.getPropertyValue(property))
       ) return true
     }
     return false
