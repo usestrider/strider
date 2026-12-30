@@ -24973,7 +24973,141 @@ describe("CDP frames of a page the back/forward cache restores", () => {
         yield* hear(h, "kept-child", entry("blocked", 3))
         assert.deepStrictEqual(h.messages(), ["blocked"])
         yield* goBack(h)
-        assert.deepStrictEqual(h.messages(), ["blocked", "blocked"])
+        assert.deepStrictEqual(h.messages(), ["blocked"])
+      })
+    ))
+
+  const cleared = ["Runtime.executionContextsCleared", {}] as const
+  /** An iframe's session that hears `events`. */
+  const attachedAndHeard = Effect.fnUntraced(function*(
+    h: Harness,
+    ...events: ReadonlyArray<readonly [string, object]>
+  ) {
+    yield* h.attachIframe("child", "T1")
+    yield* h.settle
+    yield* hear(h, "child", created, ...events)
+  })
+
+  it.live("reports two messages of one time and content once each, however often they're replayed", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        const both = [consoled("said", 5), threw("Uncaught thrown", 6), entry("blocked", 7)]
+        const twice = [...both, ...both]
+        yield* attachedAndHeard(h, ...twice, cleared, created, ...twice, cleared, created, ...twice)
+        assert.deepStrictEqual(h.messages(), ["said", "blocked", "said", "blocked"])
+        assert.deepStrictEqual(thrown(h), ["thrown", "thrown"])
+      })
+    ))
+
+  it.live("keeps distinct primitive arguments logged at one timestamp in different documents", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        const [method, call] = consoled("", 5)
+        const nan = { type: "number", unserializableValue: "NaN", description: "NaN" }
+        yield* attachedAndHeard(
+          h,
+          [method, { ...call, args: [{ type: "object", subtype: "null", value: null }] }],
+          [method, { ...call, args: [nan] }]
+        )
+        yield* hear(
+          h,
+          "child",
+          cleared,
+          ["Runtime.executionContextCreated", context(9, "child")],
+          [method, { ...call, executionContextId: 9, args: [{ type: "undefined" }] }],
+          [method, { ...call, executionContextId: 9, args: [{ type: "string", value: "NaN" }] }]
+        )
+        assert.deepStrictEqual(h.messages(), ["null", "NaN", "undefined", "NaN"])
+      })
+    ))
+
+  it.live("reports a browser message first sent in a later replay, older than ones reported", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* attachedAndHeard(h, entry("later", 5), cleared, created, entry("earlier", 3), entry("later", 5))
+        assert.deepStrictEqual(h.messages(), ["later", "earlier"])
+      })
+    ))
+
+  it.live("doesn't report Chromium's note of the entries its full store no longer shows", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        const note = entry("1 log entries are not shown.", 0)
+        yield* attachedAndHeard(h, entry("first", 1), entry("second", 2))
+        yield* hear(h, "child", cleared, created, note, entry("second", 2), entry("third", 3))
+        assert.deepStrictEqual(h.messages(), ["first", "second", "third"])
+      })
+    ))
+
+  it.live("reports once what two replays a cached iframe's session holds say", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* reportedThenLeft(h, true, entry("blocked", 3))
+        yield* hear(h, "kept-child", created, entry("blocked", 3), cleared, created, entry("blocked", 3))
+        yield* goBack(h)
+        assert.deepStrictEqual(h.messages(), ["blocked"])
+      })
+    ))
+
+  it.live("reports once each what two iframes say at one time with the same content", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        const said = (executionContextId: number) => {
+          const [logged, call] = consoled("same", 5)
+          const [uncaught, thrown] = threw("Uncaught same", 6)
+          return [
+            ["Runtime.executionContextCreated", context(executionContextId, `frame-${executionContextId}`)],
+            [logged, { ...call, executionContextId }],
+            [uncaught, { ...thrown, exceptionDetails: { ...thrown.exceptionDetails, executionContextId } }]
+          ] as const
+        }
+        for (const id of [7, 9]) yield* h.attachIframe(`frame-${id}`, "T1")
+        yield* h.settle
+        for (const id of [7, 9]) yield* hear(h, `frame-${id}`, ...said(id), cleared, ...said(id))
+        assert.deepStrictEqual(h.messages(), ["same", "same"])
+        assert.deepStrictEqual(thrown(h), ["same", "same"])
+      })
+    ))
+
+  for (
+    const when of [
+      "as Runtime is turned on again",
+      "as Runtime is turned off",
+      "in a document loaded as Runtime is turned off"
+    ]
+  ) {
+    it.live(`reports once what a crashed iframe that reloads said ${when}`, () =>
+      run((h) =>
+        Effect.gen(function*() {
+          yield* h.attachIframe("child", "T1")
+          yield* h.settle
+          yield* hear(h, "child", created)
+          yield* h.emit("Inspector.targetCrashed", {}, "child")
+          yield* h.settle
+          const early = [consoled("early", 5), threw("Uncaught early", 6)]
+          h.attaching.replays["child Runtime.disable"] = when === "as Runtime is turned on again"
+            ? []
+            : when === "as Runtime is turned off"
+            ? early
+            : [cleared, created, ...early]
+          h.attaching.replays["child Runtime.enable"] = [created, ...early]
+          yield* hear(h, "child", ["Inspector.targetReloadedAfterCrash", {}], cleared, created)
+          yield* h.settle
+          yield* hear(h, "child", consoled("late", 8))
+          assert.deepStrictEqual(h.messages(), ["early", "late"])
+          assert.deepStrictEqual(thrown(h), ["early"])
+        })
+      ))
+  }
+
+  it.live("remembers the last 10,000 messages of a kind, and repeats an older one", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        const all = Array.from({ length: 10_001 }, (_, i) => consoled(`${i}`, i + 1))
+        yield* attachedAndHeard(h, ...all)
+        while (h.messages().length < all.length) yield* h.settle
+        yield* hear(h, "child", cleared, created, all[10_000]!, all[0]!)
+        assert.deepStrictEqual(h.messages().slice(10_000), ["10000", "0"])
       })
     ))
 
