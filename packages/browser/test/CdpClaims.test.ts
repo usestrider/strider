@@ -33,6 +33,8 @@ const harness = Effect.fnUntraced(function*(sibling?: "closing" | "empty", dropp
     id,
     targetId: "subject-page",
     ended: false,
+    context: { browserContextId: "context" },
+    target: { kind: "page" },
     ready: Deferred.makeUnsafe(),
     treeRead: Deferred.makeUnsafe(),
     rendererChecked: Deferred.makeUnsafe()

@@ -26,16 +26,17 @@ export const make = (
   const targets = () =>
     Kit.protocol(Target.getTargets({ filter: [{ exclude: false }] }).pipe(Protocol.on(state.root())))
   // Which page a probe's session reached isn't known where it ends before naming it, so each in the tab's context is
-  // taken to have been
+  // taken to have been. The default context's id may not have been learned.
   const probed = (browserContextId: string | undefined) =>
-    Effect.suspend(() => {
-      const context = browserContextId === undefined ? undefined : state.contextsByCdp.get(browserContextId)
-      return Effect.forEach(
-        Array.from(state.pages.values()).filter((page) => page.context === context && !page.ended),
+    Effect.suspend(() =>
+      Effect.forEach(
+        Array.from(state.pages.values()).filter((page) =>
+          !page.ended && (page.context.browserContextId ?? browserContextId) === browserContextId
+        ),
         (page) => sideSessionClosed(state, page.target),
         { discard: true }
       )
-    })
+    )
   const childOf = Effect.fnUntraced(
     function*(tab: Target.TargetInfo) {
       const identity = yield* client
