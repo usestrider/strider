@@ -24762,6 +24762,47 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       })
     ))
 
+  it.live("reports once each what two iframes say at one time with the same content", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        const said = (executionContextId: number) => {
+          const [logged, call] = consoled("same", 5)
+          const [uncaught, thrown] = threw("Uncaught same", 6)
+          return [
+            ["Runtime.executionContextCreated", context(executionContextId, `frame-${executionContextId}`)],
+            [logged, { ...call, executionContextId }],
+            [uncaught, { ...thrown, exceptionDetails: { ...thrown.exceptionDetails, executionContextId } }]
+          ] as const
+        }
+        for (const id of [7, 9]) yield* h.attachIframe(`frame-${id}`, "T1")
+        yield* h.settle
+        for (const id of [7, 9]) yield* hear(h, `frame-${id}`, ...said(id), cleared, ...said(id))
+        assert.deepStrictEqual(h.messages(), ["same", "same"])
+        assert.deepStrictEqual(thrown(h), ["same", "same"])
+      })
+    ))
+
+  for (const when of ["before the crash", "as Runtime is turned off"]) {
+    it.live(`reports once what a crashed iframe that reloads said ${when}`, () =>
+      run((h) =>
+        Effect.gen(function*() {
+          yield* h.attachIframe("child", "T1")
+          yield* h.settle
+          yield* hear(h, "child", created)
+          yield* h.emit("Inspector.targetCrashed", {}, "child")
+          yield* h.settle
+          const early = [consoled("early", 5), threw("Uncaught early", 6)]
+          h.attaching.replays["child Runtime.disable"] = when === "before the crash" ? [] : early
+          h.attaching.replays["child Runtime.enable"] = [created, ...early]
+          yield* hear(h, "child", ["Inspector.targetReloadedAfterCrash", {}], cleared, created)
+          yield* h.settle
+          yield* hear(h, "child", consoled("late", 8))
+          assert.deepStrictEqual(h.messages(), ["early", "late"])
+          assert.deepStrictEqual(thrown(h), ["early"])
+        })
+      ))
+  }
+
   it.live("remembers the last 10,000 messages of a kind, and repeats an older one", () =>
     run((h) =>
       Effect.gen(function*() {
