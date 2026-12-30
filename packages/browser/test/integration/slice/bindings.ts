@@ -1,12 +1,14 @@
 /** Host bindings through the public API, one case per rule, on every backend. */
 import { assert, describe, layer } from "@effect/vitest"
-import { Binding, Browser, Expect, Popup, Reason } from "@usestrider/browser"
+import { Binding, Browser, Expect, Popup, Reason, Route } from "@usestrider/browser"
 import type { Page } from "@usestrider/browser"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
+import * as HttpServerResponse from "effect/http/HttpServerResponse"
 import type * as Layer from "effect/Layer"
+import * as Option from "effect/Option"
 import * as Schema from "effect/Schema"
 import * as Scope from "effect/Scope"
 import { site } from "../adapter/harness.ts"
@@ -239,6 +241,55 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
           assert.notStrictEqual(frames[0], page.id)
           assert.strictEqual(yield* outcome(page, "add", [1, 1]), "resolved 2")
         }).pipe(Effect.scoped))
+
+      if (name !== "WebKit") {
+        it.effect("serves what a restored page's cross-site iframe does as it hides and shows", () =>
+          Effect.gen(function*() {
+            const { crossSite, origin } = yield* site
+            const page = yield* newPage
+            yield* page.exposeBinding("add", numbers, ([a, b]) => Effect.succeed(a + b))
+            yield* page.route(
+              "**/routed",
+              (route) => Route.fulfill(HttpServerResponse.text(`fulfilled ${route.request.headers["x-probe"]}`))
+            )
+            yield* page.emulate({ extraHTTPHeaders: { "x-probe": "header" } })
+            const child = fixtureUrl(
+              crossSite,
+              `<script>
+                const tell = (text) => parent.postMessage(text, "*")
+                const fetched = (when) =>
+                  fetch("/routed", { keepalive: true }).then(async (response) => tell(when + " " + await response.text()))
+                addEventListener("pagehide", () => fetched("pagehide"))
+                addEventListener("pageshow", (event) => {
+                  if (!event.persisted) return
+                  add(2, 3).then((sum) => tell("add " + sum))
+                  fetched("pageshow")
+                })</script>`
+            )
+            yield* page.goto(
+              fixtureUrl(
+                origin,
+                `<script>onmessage = (e) => document.body.append(Object.assign(document.createElement("li"), { textContent: e.data }))</script><iframe src="${child}"></iframe>`
+              ),
+              { waitUntil: "load" }
+            )
+            const body = page.locator("body")
+            const round = ["add 5", "pagehide fulfilled header", "pageshow fulfilled header"]
+            for (const times of [1, 2]) {
+              yield* page.goto(fixtureUrl(origin, "other"), { waitUntil: "load" })
+              assert.strictEqual(Option.getOrThrow(yield* page.back())._tag, "Restored")
+              yield* Expect.toSatisfy(
+                body,
+                (body, count: number) => body.querySelectorAll("li").length >= count,
+                round.length * times
+              )
+              assert.deepStrictEqual(
+                yield* page.evaluate(() => Array.from(document.querySelectorAll("li"), (li) => li.textContent).sort()),
+                round.flatMap((each) => Array.from({ length: times }, () => each))
+              )
+            }
+          }).pipe(Effect.scoped))
+      }
 
       it.effect("reaches a document that was already open", () =>
         Effect.gen(function*() {
