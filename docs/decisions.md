@@ -1451,10 +1451,11 @@ release was written) fails with `TargetGone` and the page's reason. Chromium nev
 closes, so a release written before the page's session ended counts as delivered. Firefox runs a command's actions one
 at a time and refuses the whole command where the page closed partway, in the same words as for a page already gone. So
 a touch's end goes in a command of its own, at the cost of one round trip a tap: the answer to the touch down says the
-touch landed. Once it has, or once all of a click's pointer input is answered, the page's end completes the action, whichever
-later step meets it: the touch's end, a held modifier's release, or what a removed iframe leaves to send. Rejected: completing whenever the page closed during a command, which would
-report a tap on a page that closed by itself before the touch; and a report from the guard for every press, which would
-add a message to every click. Firefox answers a call into a page
+touch landed. Once it has, or once all of a click's pointer input is answered, the page's end completes the action,
+whichever later step meets it: the touch's end, a held modifier's release, or what a removed iframe leaves to send.
+Rejected: completing whenever the page closed during a command, which would report a tap on a page that closed by
+itself before the touch; and a report from the guard for every press, which would add a message to every click.
+Firefox answers a call into a page
 after reporting that the page closed, and stock WebKit's answer can be read after the page's end, so text inserted by
 such a call is delivered when that answer says it went in, never because the page closed: an insertion that Strider's
 guard stopped isn't delivered, and an answer that misses its deadline is the action's `Timeout`. A page canceling
