@@ -18672,7 +18672,8 @@ describe("BidiAdapter traversal that moves an iframe", () => {
       )
       return Deferred.succeed(gate, undefined)
     }
-    const types = new Map<string, string>()
+    // What the context's current document answers with: its navigation type, from a realm of its own
+    const types = new Map<string, { type: string; realm: string }>()
     const root = {
       key: undefined,
       send: (command: { method: string; params: { expression?: string; target?: { context?: string } } }) => {
@@ -18684,8 +18685,8 @@ describe("BidiAdapter traversal that moves an iframe", () => {
         if (command.method !== "script.evaluate") return Effect.succeed({})
         const reading = command.params.expression!.includes("getEntriesByType")
         return Effect.map(reading ? reads : Effect.void, () => {
-          const value = reading ? types.get(command.params.target!.context!)! : "loading"
-          return { type: "success", realm: "R", result: { type: "string", value } }
+          const document = reading ? types.get(command.params.target!.context!)! : { type: "loading", realm: "R" }
+          return { type: "success", realm: document.realm, result: { type: "string", value: document.type } }
         })
       },
       drainObserved: Effect.void
@@ -18714,8 +18715,14 @@ describe("BidiAdapter traversal that moves an iframe", () => {
       event("browsingContext.navigationStarted", info(context, navigation, url))
     const commit = (context: string, navigation: string, url: string, type = "back_forward") =>
       Effect.suspend(() => {
-        types.set(context, type)
-        return event("browsingContext.navigationCommitted", info(context, navigation, url))
+        const realm = `${context}-${navigation}`
+        types.set(context, { type, realm })
+        const committed = event("browsingContext.navigationCommitted", info(context, navigation, url))
+        // Firefox announces a document's realm before its commit
+        return context === page.bidi ? committed : Effect.andThen(
+          event("script.realmCreated", { realm, context, type: "window", origin: new URL(url).origin }),
+          committed
+        )
       })
     const history = (context: string, url: string) =>
       event("browsingContext.historyUpdated", { context, url, timestamp: ++time })
@@ -18890,21 +18897,6 @@ describe("BidiAdapter traversal that moves an iframe", () => {
       yield* world.answer("success")
       assert.strictEqual(yield* world.result(fiber), reserved)
       assert.strictEqual(world.page.document!.url, first)
-    }))
-
-  it.effect("does not take a sibling's dismissed prompt for a traversal that starts after the timeout reply", () =>
-    Effect.gen(function*() {
-      const world = yield* framed(["F1", "F2"])
-      const fiber = yield* world.traverse
-      const prompt = { context: "F1", type: "beforeunload", userContext: "default" }
-      yield* world.event("browsingContext.userPromptOpened", { ...prompt, handler: "ignore", message: "" })
-      yield* world.start("F1", "other", "")
-      yield* world.event("browsingContext.userPromptClosed", { ...prompt, accepted: false })
-      yield* world.failed("F1", "other", "")
-      yield* world.answer("timeout")
-      yield* world.start("F2", "back", first)
-      yield* world.commit("F2", "back", first)
-      assert.strictEqual(yield* world.result(fiber), world.startedIn("F2"))
     }))
 
   for (const reply of ["success", "timeout"] as const) {

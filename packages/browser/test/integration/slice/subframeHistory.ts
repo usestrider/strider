@@ -205,4 +205,29 @@ export const subframeHistory = <R>(
       })),
     timeout
   )
+
+  it.effect(
+    "back() returns the iframe navigation when the page it goes back to replaces itself at once",
+    () =>
+      Effect.scoped(Effect.gen(function*() {
+        const { origin } = yield* site
+        const page = yield* newPage
+        const later = fixtureUrl(origin, "later")
+        const first = fixtureUrl(
+          origin,
+          `<script>if (performance.getEntriesByType("navigation")[0].type === "back_forward") location.replace("${later}")</script>first`
+        )
+        yield* page.goto(fixtureUrl(origin, `<iframe src="${first.replaceAll("\"", "&quot;")}"></iframe>`), {
+          waitUntil: "load"
+        })
+        const child = page.frame(page.locator("iframe"))
+        const frame = yield* child.resolve
+        yield* frame.goto(fixtureUrl(origin, "second"), { waitUntil: "load" })
+        const back = Option.getOrThrow(yield* page.back().pipe(Deadline.within("4 seconds")))
+        assert.strictEqual(back.frame, frame.id)
+        assert.strictEqual(back.url, first)
+        yield* child.locator("body").pipe(Expect.toHaveText("later"))
+      })),
+    timeout
+  )
 }

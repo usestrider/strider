@@ -128,6 +128,31 @@ describe("a navigation's progress", () => {
       if (error._tag === "TargetGone") assert.deepStrictEqual(error.target, { _tag: "Frame", id: frame })
     })).pipe(Effect.provideServiceEffect(BrowserClock.CurrentClock, Effect.map(Clock.Clock, BrowserClock.fromClock))))
 
+  it.effect("says a traversal didn't show what it did when the deadline ends the command", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const sent = yield* Deferred.make<void>()
+      const { attach, sink } = yield* Model.make()
+      const fake = yield* Fake.connect([], {
+        info: new Browser.Info(Fake.info),
+        capabilities: new Browser.CapabilitySet({ entries: Fake.capabilities })
+      })(sink)
+      const model = yield* attach({
+        ...fake,
+        traverse: () => Effect.andThen(Deferred.succeed(sent, undefined), Effect.never)
+      })
+      const browser = yield* BrowserImpl.make(model)
+      const tab = yield* browser.newPage()
+      const back = yield* tab.back().pipe(Deadline.within("1 second"), Effect.flip, Effect.forkChild)
+      yield* Deferred.await(sent)
+      yield* TestClock.adjust("1 second")
+      const error = yield* Fiber.join(back)
+      assert(Deadline.isTimeout(error), String(error))
+      assert.deepStrictEqual(
+        error.hint,
+        Option.some("The browser didn't show what the traversal did before the deadline; it may have started")
+      )
+    })).pipe(Effect.provideServiceEffect(BrowserClock.CurrentClock, Effect.map(Clock.Clock, BrowserClock.fromClock))))
+
   const frame = "child" as Target.NavigableId
   const url = "https://example.test/first" as Url.Url
   const started = (id: PageNavigation.Id, navigable: Target.NavigableId): Adapter.Fact => ({
