@@ -499,6 +499,7 @@ const dropTargetState = (
   const frame = target.kind === "iframe" ? target.frame : undefined
   if (frame !== undefined && !frame.removed && frame.parent !== undefined && frame.owner === target) {
     frame.owner = frame.parent.owner
+    frame.handedBack = true
     handOver(state, frame)
   }
   dropPendingWhere(state, (pending) => pending.target === target, true)

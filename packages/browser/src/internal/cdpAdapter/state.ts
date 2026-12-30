@@ -397,6 +397,8 @@ export interface FrameEntry extends Kit.NavigableNode<FrameEntry> {
   readonly page: PageEntry
   /** The session that owns the frame now: its page's, or its own when out of process. */
   owner: TargetEntry
+  /** Set as the frame's own session ends and it goes back to its parent's, until that session reports a commit. */
+  handedBack?: boolean | undefined
   document: DocumentEntry | undefined
   /** URL expectations for either reload mode, traversal or a Page.navigate whose session detached, oldest first. */
   readonly expected: Kit.Expectations<"reloadBypassingCache">

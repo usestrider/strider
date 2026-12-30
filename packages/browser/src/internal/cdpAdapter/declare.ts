@@ -1133,6 +1133,17 @@ const applyIntercepts = (
     on === undefined
   )
 
+/**
+ * Sends a page's or frame's interception again, unchanged, for the documents its session has taken over since it was
+ * last sent. A target with nothing to intercept sends nothing.
+ */
+export const handBackIntercepts = (state: State, target: TargetEntry, page: PageEntry) =>
+  Effect.suspend(() => {
+    if (target.ended || page.ended) return Effect.void
+    target.intercepts = "pending"
+    return eitherSession(applyIntercepts(state, target, page))
+  })
+
 const writeIntercepts = Effect.fnUntraced(function*(
   state: State,
   target: TargetEntry,

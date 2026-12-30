@@ -19,7 +19,7 @@ import * as L1Target from "../../Target.ts"
 import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Urls from "../urls.ts"
-import { frameMoved } from "./declare.ts"
+import { frameMoved, handBackIntercepts } from "./declare.ts"
 import { frameDocument, isSameDocument, navigationKind, type ReloadKind } from "./mapping.ts"
 import { emptyErrorStatus, endLeftDocument } from "./network.ts"
 import { reportReadiness } from "./responses.ts"
@@ -234,6 +234,12 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         const parent = frameOf(state, f.parentId)
         if (parent === undefined) return keepUnlisted(params, event, navigated, { frame: f.id, commits: f.loaderId })
         frame = attachFrame(state, f.id, parent, target)
+      }
+      // A frame that joined its parent's renderer committed there under its own session's interception, which ended
+      // with that session. The parent's reaches only a document committed before the command
+      if (frame.handedBack === true && target === frame.parent?.owner) {
+        frame.handedBack = undefined
+        state.buffer.later(handBackIntercepts(state, target, frame.page))
       }
       // The page's commit ends the incoming document's lead
       const incoming = frame.parent === undefined ? frame.page.incoming : undefined
