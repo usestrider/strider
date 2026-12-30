@@ -568,29 +568,114 @@ export const dispatchInput = Effect.fnUntraced(
     // frame removed before the input started, or one whose context wasn't seen to end, keeps the rejection; a page
     // closing meanwhile ends it
     const removedBefore = new Set(sources.map((source) => source.navigable).filter((each) => each.removed))
+    // Firefox also rejects a command whose input navigates the document it is going to, or one above it, with an
+    // error that says neither. What tells such a rejection from another is a cross-document navigation started,
+    // since the input began, in the context the input went to or in one above it, and not known to have left the
+    // document in place, as a download does
+    const startsBefore = new Map(
+      sources.flatMap((source) => contextsAbove(source.navigable)).map((each) => [each, each.crossDocumentStarts])
+    )
+    const navigatedAway = (error: Protocol.ProtocolError, to: NavigableEntry) =>
+      error.reason._tag === "Rejected" && error.reason.reason === "Unrecognized" &&
+      contextsAbove(to).some((each) => {
+        for (let start = startsBefore.get(each)! + 1; start <= each.crossDocumentStarts; start++) {
+          if (!each.keptStarts.has(start)) return true
+        }
+        return false
+      })
+    // Set once a navigation cuts the input short: no more pointer or wheel input is sent, only what releases it,
+    // and the keys
+    let cut = false
+    let presses = 0
+    // The context each button went down in, which is the one that holds it
+    const pressedIn = new Map<number, NavigableEntry>()
+    // Sends one action that a cut-short gesture still owes. Firefox keeps what is held by the context a command
+    // names, so this goes to the context that took the input; one that is gone took what it held with it. Firefox
+    // marks a button or key down or up before it dispatches the event, so a navigation's rejection leaves it so
+    const settle = Effect.fnUntraced(function*(to: NavigableEntry, source: Building) {
+      if (to.removed) return
+      const { navigable: _, ...action } = source
+      yield* state.send(Input.performActions({ context: to.bidi, actions: [action] })).pipe(
+        Effect.catch((error) => {
+          if (navigatedAway(error, to)) return Effect.void
+          if (error.reason._tag === "Rejected" && error.reason.reason === "NoSuchFrame") {
+            if (to === navigable.page) return Effect.fail(pageGone(state, navigable.page))
+            if (to.removed) return Effect.void
+          }
+          // A page that is closing, or gone, explains any other failure too
+          return Effect.andThen(stillOpen(state, navigable.page), Effect.fail(Kit.protocolError(error)))
+        })
+      )
+    })
+    // What a source that wasn't sent, or wasn't run to its end, still owes
+    const settleSource = Effect.fnUntraced(function*(source: Building, failed: boolean) {
+      if (source.type === "pointer") {
+        const released = new Set<number>()
+        for (const action of source.actions) {
+          if (action.type !== "pointerUp" || released.has(action.button)) continue
+          released.add(action.button)
+          const to = pressedIn.get(action.button) ?? source.navigable
+          yield* settle(to, { ...source, navigable: to, actions: [action] })
+        }
+      } else if (source.type === "key") {
+        // A key source that wasn't sent goes whole, so a modifier the gesture lifted is pressed again; one that was
+        // cut short isn't sent again, only released
+        for (const action of source.actions) {
+          if (failed && action.type !== "keyUp") continue
+          yield* settle(source.navigable, { ...source, actions: [action] })
+        }
+      }
+    })
     for (const source of sources) {
       const { navigable: to, ...action } = source
       if (action.actions.length === 0) continue
+      if (cut) {
+        yield* settleSource(source, false)
+        continue
+      }
       if (to.removed && !removedBefore.has(to)) {
         yield* ranUntilRemoved(state, source)
         continue
       }
-      yield* state.send(Input.performActions({ context: to.bidi, actions: [action] })).pipe(
-        Effect.catch((error) =>
-          error.reason._tag === "Rejected" && error.reason.reason === "NoSuchFrame" && to.removed &&
+      if (source.type === "pointer") {
+        for (const each of source.actions) {
+          if (each.type !== "pointerDown") continue
+          presses++
+          pressedIn.set(each.button, to)
+        }
+      }
+      const rejected = yield* state.send(Input.performActions({ context: to.bidi, actions: [action] })).pipe(
+        Effect.as(false),
+        Effect.catch((error) => {
+          if (
+            error.reason._tag === "Rejected" && error.reason.reason === "NoSuchFrame" && to.removed &&
             to.parent !== undefined && !removedBefore.has(to)
-            ? ranUntilRemoved(state, source)
-            // Firefox refuses actions for a page that closed before it took them, as a press whose handler closes
-            // the page leaves its release: that is the page gone, for its reason
-            : error.reason._tag === "Rejected" && error.reason.reason === "NoSuchFrame" &&
-                to.bidi === navigable.page.bidi
-            ? Effect.fail(pageGone(state, navigable.page))
-            : Effect.fail(Kit.protocolError(error))
-        )
+          ) return Effect.as(ranUntilRemoved(state, source), false)
+          // Firefox refuses actions for a page that closed before it took them, as a press whose handler closes
+          // the page leaves its release: that is the page gone, for its reason
+          if (
+            error.reason._tag === "Rejected" && error.reason.reason === "NoSuchFrame" &&
+            to.bidi === navigable.page.bidi
+          ) return Effect.fail(pageGone(state, navigable.page))
+          return navigatedAway(error, to) ? Effect.succeed(true) : Effect.fail(Kit.protocolError(error))
+        })
       )
+      if (!rejected) continue
+      yield* stillOpen(state, navigable.page)
+      cut = true
+      yield* settleSource(source, true)
+    }
+    if (cut) {
+      // A page that closed during the releases took the input with it, whatever they answered
+      yield* stillOpen(state, navigable.page)
+      return { presses }
     }
   }
 )
+
+/** Fails where the page is closing or gone. */
+const stillOpen = (state: State, page: NavigableEntry) =>
+  page.removed || closingReason(state, page) !== undefined ? Effect.fail(pageGone(state, page)) : Effect.void
 
 /** A page that closed under its input, as gone: for the reason it ended or is closing, and by script where none is known. */
 const pageGone = (state: State, page: NavigableEntry) =>
@@ -602,9 +687,9 @@ const pageGone = (state: State, page: NavigableEntry) =>
 /**
  * Settles a source whose frame was removed while its input ran, as input delivered until then. A page that is
  * closing, or gone, ends it with the page's reason. Otherwise the buttons and keys the source releases are released
- * on the page, where the pointer is. WebDriver BiDi keeps one input state for a page and all its frames, so a button
- * the frame's press left down would stay down for the page's next click. A release of what isn't pressed dispatches
- * nothing: Firefox 158.0 leaves no button down after it discards the frame, so there the release sends no event.
+ * on the page, where the pointer is. Firefox 158.0 keeps what is held by the context a command names, not by page,
+ * so a discarded frame takes its buttons and keys with it, and this release of what the page doesn't hold
+ * dispatches nothing.
  */
 const ranUntilRemoved = Effect.fnUntraced(function*(
   state: State,

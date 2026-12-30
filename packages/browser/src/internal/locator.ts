@@ -3061,7 +3061,11 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       const answerOf = (verdict: TargetVerdict): Option.Option<string | typeof pressUnknown> =>
         frameEnded === undefined || verdict.blocked !== null || verdict.decided
           ? Option.fromNullishOr(verdict.blocked)
-          : Option.some(frameEnded.presses === 0 ? "a frame that was removed or navigated" : pressUnknown)
+          : Option.some(
+            frameEnded.presses === 0
+              ? "a page or iframe that started navigating, or an iframe that was removed"
+              : pressUnknown
+          )
       if (started._tag === "Direct") {
         const target = yield* this.disarm(started.targetDoc, guard, id).pipe(
           Effect.tap(() => Effect.sync(() => onTargetDisarmed?.()))
@@ -4246,8 +4250,8 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                             kind: "Rejected",
                             method: "input",
                             hint:
-                              "The iframe was removed or navigated as it was pressed, so whether the press landed " +
-                              "is unknown"
+                              "The page or iframe started navigating, or the iframe was removed, during the input, so " +
+                              "whether the press landed is unknown"
                           }),
                           id,
                           { _tag: "MayHaveBeenSent" }
