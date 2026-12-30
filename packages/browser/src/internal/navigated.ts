@@ -108,7 +108,8 @@ const reachedNow: Reached = { _tag: "Reached" }
 
 /**
  * Waits for a committed document to reach `waitUntil`, or to end first, which says why; the deadline, when one is
- * given, bounds it. Any other navigation needs no wait.
+ * given, bounds it. A restored document, which is loaded, is waited on for its frames and workers, whatever
+ * `waitUntil` is. Any other navigation needs no wait.
  */
 export const reached = (
   model: Model.Model,

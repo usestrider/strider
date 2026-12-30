@@ -1030,7 +1030,8 @@ export interface ObservedPage extends Pipeable.Pipeable, Equal.Equal, Inspectabl
    * **Details**
    *
    * On Chromium, a back/forward cache restore lists the restored document's surviving workers with fresh handles
-   * by the time the traversal returns. Handles from before the page left stay closed.
+   * by the time the traversal returns, except while a dialog is open, when they are listed once it is handled. Handles
+   * from before the page left stay closed.
    *
    * **Example** (Listing the page's workers)
    *
@@ -1551,7 +1552,8 @@ export interface Page extends ReadonlyPage {
    * **Details**
    *
    * On Chromium, a back/forward cache restore lists the restored document's surviving workers with fresh handles
-   * by the time the traversal returns. Handles from before the page left stay closed.
+   * by the time the traversal returns, except while a dialog is open, when they are listed once it is handled. Handles
+   * from before the page left stay closed.
    */
   readonly workers: Watchable.Watchable<ReadonlyArray<BrowserWorker.BrowserWorker>>
   readonly localStorage: OriginStorage.OriginStorage

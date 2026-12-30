@@ -92,11 +92,11 @@ const keepUnlisted = <P>(
   params: P,
   event: Event,
   handler: (params: P, event: Event) => void,
-  load?: Pick<Deferrable, "loads" | "restarts">
+  about?: Pick<Deferrable, "frame" | "commits" | "restarts">
 ): void => {
   const page = event.target?.page
   const unlisted = (page?.restoring ?? page?.incoming)?.unlisted
-  unlisted?.push(deferred(params, event, handler, load))
+  unlisted?.push(deferred(params, event, handler, about))
 }
 
 /**
@@ -127,7 +127,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       const { state, target } = event
       if (target === undefined || state.frames.has(params.frameId)) return
       const parent = state.frames.get(params.parentFrameId)
-      if (parent === undefined) return keepUnlisted(params, event, attached)
+      if (parent === undefined) return keepUnlisted(params, event, attached, { frame: params.frameId })
       const frame = attachFrame(state, params.frameId, parent, target)
       commit(
         state,
@@ -142,13 +142,13 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       const { state, received } = event
       const frame = state.frames.get(params.frameId)
       if (params.reason === "swap") return
-      if (frame === undefined) return keepUnlisted(params, event, detached)
+      if (frame === undefined) return keepUnlisted(params, event, detached, { frame: params.frameId })
       removeFrame(state, frame, new L1Target.FrameDetached({}), "cdp:Page.frameDetached", received)
     })
     .on(Page.frameStartedNavigating, function started(params, event) {
       const { state, received } = event
       const frame = state.frames.get(params.frameId)
-      if (frame === undefined) return keepUnlisted(params, event, started)
+      if (frame === undefined) return keepUnlisted(params, event, started, { frame: params.frameId })
       if (frame.beforeUnload !== undefined) finishBeforeUnload(state, frame.beforeUnload, received)
       const navigation = startNavigation(
         state,
@@ -169,7 +169,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     .on(Page.frameStoppedLoading, function stopped(params, event) {
       const { state, received } = event
       const frame = state.frames.get(params.frameId)
-      if (frame === undefined) return keepUnlisted(params, event, stopped)
+      if (frame === undefined) return keepUnlisted(params, event, stopped, { frame: params.frameId })
       // A frame stops loading once no navigation request is left on it, so one a newer navigation replaced has
       // already ended. A document request aborted before any response, as for a URL whose scheme the browser
       // won't load, then ended its navigation. A download is decided from a response, so it isn't one of these.
@@ -213,7 +213,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       let frame = state.frames.get(f.id)
       if (frame === undefined) {
         const parent = frameOf(state, f.parentId)
-        if (parent === undefined) return keepUnlisted(params, event, navigated)
+        if (parent === undefined) return keepUnlisted(params, event, navigated, { frame: f.id, commits: f.loaderId })
         frame = attachFrame(state, f.id, parent, target)
       }
       // The page's commit ends the incoming document's lead
@@ -291,7 +291,9 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       const { state, received } = event
       const frame = state.frames.get(params.frameId)
       const document = frame?.document
-      if (frame === undefined || document === undefined) return keepUnlisted(params, event, moved)
+      if (frame === undefined || document === undefined) {
+        return keepUnlisted(params, event, moved, { frame: params.frameId })
+      }
       if (keepForCommit(frame, params, event, moved)) return
       const via = params.navigationType === "fragment" ? "fragment" : "historyApi"
       let navigation = [...frame.navigations.values()].find((navigation) =>
@@ -329,7 +331,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       const frame = state.frames.get(params.frame.id)
       const document = frame?.document
       if (frame === undefined || document === undefined) {
-        return keepUnlisted(params, event, opened, { loads: params.frame.id, restarts: true })
+        return keepUnlisted(params, event, opened, { frame: params.frame.id, restarts: true })
       }
       if (keepForCommit(frame, params, event, opened)) return
       document.generation++
@@ -343,7 +345,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       const frame = state.frames.get(params.frameId)
       const document = frame?.document
       if (frame === undefined || document === undefined) {
-        return keepUnlisted(params, event, lifecycle, { loads: params.frameId, restarts: params.name === "init" })
+        return keepUnlisted(params, event, lifecycle, { frame: params.frameId, restarts: params.name === "init" })
       }
       if (keepForCommit(frame, params, event, lifecycle)) return
       if (document.loaderId?.startsWith("initial:") && params.name === "init") {

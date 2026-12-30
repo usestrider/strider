@@ -936,33 +936,49 @@ export const restoreFrames = (
   }
   const install = (tree: Page.FrameTree, received: number) => {
     const events = restoring.unlisted.splice(0)
-    // A frame that has started a load since is where its own events say; any other was cached, so it has loaded
-    const reloading = new Set(events.filter((event) => event.restarts).map((event) => event.loads))
+    const folded = new Set<Deferrable>()
+    const foldKept = (each: ReadonlyArray<Deferrable>) => {
+      for (const event of each) {
+        folded.add(event)
+        event.fold()
+      }
+    }
+    // The tree says where a frame is, not how it got there, which only the frame's own events do
+    const list = (node: Page.FrameTree, parent: FrameEntry) => {
+      const own = events.filter((event) => event.frame === node.frame.id)
+      for (const event of own) folded.add(event)
+      // A frame that committed this document since the page was left is added by that commit, as one under the page
+      // is, so its navigation is reported
+      const committed = own.findLastIndex((event) => event.commits === node.frame.loaderId)
+      if (committed >= 0) return foldKept(own.slice(committed))
+      const added = commit(
+        state,
+        addFrame(state, node.frame.id, parent, target),
+        frameDocument(node.frame),
+        () => ({ _tag: "Adopted" }),
+        undefined,
+        "cdp:Page.getFrameTree",
+        received
+      )
+      // A frame that has started a load since is where its own events say; any other was cached, so it has loaded
+      if (!own.some((event) => event.restarts)) {
+        added.readiness = "complete"
+        reportReadiness(state, added, "complete")
+      }
+      // No new document came between, so all it said is about this one, before the tree's reply too
+      foldKept(own)
+    }
     const visit = (node: Page.FrameTree, parent: FrameEntry) => {
-      let child = state.frames.get(node.frame.id)
-      if (child === undefined) {
-        child = addFrame(state, node.frame.id, parent, target)
-        const added = commit(
-          state,
-          child,
-          frameDocument(node.frame),
-          () => ({ _tag: "Adopted" }),
-          undefined,
-          "cdp:Page.getFrameTree",
-          received
-        )
-        if (!reloading.has(node.frame.id)) {
-          added.readiness = "complete"
-          reportReadiness(state, added, "complete")
-        }
-        // One listed already by its own events, at another document, has that document's frames, not the tree's
-      } else if (child.document?.loaderId !== node.frame.loaderId) return
+      if (!state.frames.has(node.frame.id)) list(node, parent)
+      const child = state.frames.get(node.frame.id)
+      // One at another document, listed by its own events, has that document's frames, not the tree's
+      if (child?.document?.loaderId !== node.frame.loaderId) return
       for (const each of node.childFrames ?? []) visit(each, child)
     }
     for (const each of tree.childFrames ?? []) visit(each, frame)
-    // The tree shows what came before its reply, but a load. What arrived for contexts shows nowhere in it
+    // Of frames the tree doesn't list, it shows what came before its reply. What arrived for contexts shows nowhere
     const again = [
-      ...events.filter((event) => event.received > received || reloading.has(event.loads)),
+      ...events.filter((event) => !folded.has(event) && event.received > received),
       ...(target.orphans?.splice(0) ?? [])
     ]
     for (const event of again.sort((a, b) => a.received - b.received)) event.fold()

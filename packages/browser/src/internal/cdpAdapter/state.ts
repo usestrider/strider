@@ -675,8 +675,10 @@ export interface Incoming extends Restoring {
 export interface Deferrable {
   readonly received: number
   readonly fold: () => void
-  /** The frame whose load a lifecycle event or `document.open()` is about. */
-  readonly loads?: string | undefined
+  /** The frame a kept `Page` event is about. */
+  readonly frame?: string | undefined
+  /** The loader of the document it committed in that frame. */
+  readonly commits?: string | undefined
   /** Whether it starts that frame's load again. */
   readonly restarts?: boolean | undefined
 }
@@ -1957,8 +1959,8 @@ export const deferred = <P>(
   params: P,
   event: Event,
   handler: (params: P, event: Event) => void,
-  load?: Pick<Deferrable, "loads" | "restarts">
+  about?: Pick<Deferrable, "frame" | "commits" | "restarts">
 ): Deferrable => {
   const received = event.received
-  return { ...load, received, fold: () => handler(params, { ...event, received }) }
+  return { ...about, received, fold: () => handler(params, { ...event, received }) }
 }
