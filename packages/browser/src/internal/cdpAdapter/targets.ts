@@ -75,7 +75,6 @@ import {
   type Event,
   forgetWorker,
   type FrameEntry,
-  inheritReported,
   type KeptFrame,
   loseButton,
   markRequestEventGap,
@@ -83,6 +82,7 @@ import {
   pageless,
   placement,
   rendererGone,
+  replaying,
   requestScope,
   restorePending,
   type Restoring,
@@ -287,7 +287,6 @@ const attached = (
       const remembered = state.keptFrames.get(info.targetId)
       if (remembered !== undefined && remembered.arrived !== undefined) {
         state.keptFrames.delete(info.targetId)
-        inheritReported(target, remembered.reported)
       }
       target.event.target = target
       state.targets.set(session, target)
@@ -461,8 +460,7 @@ const keep = (state: State, target: TargetEntry) => {
     page,
     targetId: target.targetId,
     parentFrameId: target.frame?.parent?.frameId,
-    loaderId: target.under,
-    reported: target.reported
+    loaderId: target.under
   }
   state.keptFrames.set(target.targetId, kept)
   if (hasKeepsakes(state, page)) state.buffer.later(Effect.forkIn(ask(state, kept), state.cleanupScope))
@@ -613,7 +611,6 @@ const attachedKept = (
   }
   target.event.target = target
   kept.target = target
-  inheritReported(target, kept.reported)
   state.targets.set(session, target)
   state.targetsById.set(info.targetId, target)
   state.control.sync(
@@ -1516,7 +1513,10 @@ const snapshot = Effect.fnUntraced(function*(
     yield* read
     // An enabled Runtime reports existing contexts only when disabled and enabled again; Chromium 155 replays
     // lifecycle events on `setLifecycleEventsEnabled({ enabled: true })` without needing `{ enabled: false }` first.
-    if (replay) yield* Runtime.disable().pipe(on)
+    if (replay) {
+      yield* Runtime.disable().pipe(on)
+      replaying(target)
+    }
     // Enabled after the tree, as the gate does, so the lifecycle events Chromium replays for its documents are
     // folded on top of it
     yield* Effect.all([
