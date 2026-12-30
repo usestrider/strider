@@ -542,9 +542,9 @@ export const dispatchInput = Effect.fnUntraced(
       sources.push(source)
       startedBy.set(source, current)
     }
-    const pointer = (id: "strider-mouse" | "strider-touch", to: NavigableEntry = sent.navigable) => {
+    const pointer = (id: "strider-mouse" | "strider-touch", to: NavigableEntry = sent.navigable, apart = false) => {
       const last = sources.at(-1)
-      if (last?.type === "pointer" && last.id === id && last.navigable === to) return last.actions
+      if (!apart && last?.type === "pointer" && last.id === id && last.navigable === to) return last.actions
       const actions: Array<Input.PointerSourceAction> = []
       add({
         navigable: to,
@@ -665,7 +665,12 @@ export const dispatchInput = Effect.fnUntraced(
             if (event.type === "end" || event.type === "cancel") state.touchCapture.delete(navigable.page.id)
             else state.touchCapture.set(navigable.page.id, sent)
           }
-          const actions = pointer("strider-touch")
+          const last = sources.at(-1)
+          // The touch's end goes in a command of its own. Firefox answers one once the page has handled what it
+          // sent, so the answer to the touch down says the touch landed, whatever becomes of the page after
+          const ends = (event.type === "end" || event.type === "cancel") && last?.type === "pointer" &&
+            last.actions.some((each) => each.type === "pointerDown")
+          const actions = pointer("strider-touch", sent.navigable, ends)
           for (const point of event.points) {
             if ((event.type === "move" || event.type === "start") && inside(point.x, point.y)) {
               actions.push({ type: "pointerMove", ...Matrix.local(sent, point.x, point.y) })
@@ -748,11 +753,20 @@ export const dispatchInput = Effect.fnUntraced(
         }
       }
     })
+    // Set once the gesture has landed: its touch down, or all of its pointer input, was answered. A page that goes
+    // after that went with the input delivered, so what is left to send it, the touch's end or a modifier's release,
+    // has nowhere to go
+    let landed = false
+    const lastPointer = sources.findLast((source) => source.type === "pointer" && source.actions.length > 0)
+    const gone = () => navigable.page.removed || closingReason(state, navigable.page) !== undefined
     for (const source of sources) {
       const { navigable: to, ...action } = source
       if (action.actions.length === 0) continue
+      if (landed && (navigable.page.removed || to.removed && gone())) return
       // Once cut short, only the keys are still sent
-      if (!to.removed && (!cut || source.type === "key")) yield* giveModifiers(source)
+      if (!to.removed && (!cut || source.type === "key")) {
+        yield* giveModifiers(source).pipe(Effect.catch((error) => landed && gone() ? Effect.void : Effect.fail(error)))
+      }
       if (cut) {
         yield* settleSource(source, false)
         continue
@@ -768,23 +782,31 @@ export const dispatchInput = Effect.fnUntraced(
           pressedIn.set(each.button, to)
         }
       }
-      const rejected = yield* perform(state, to, action).pipe(
-        Effect.as(false),
+      const outcome = yield* perform(state, to, action).pipe(
+        Effect.as("answered" as const),
         Effect.catch((error) => {
+          // Firefox can refuse the page's own context before it reports the page's end
+          const noPage = error.reason._tag === "Rejected" && error.reason.reason === "NoSuchFrame" &&
+            to.bidi === navigable.page.bidi
+          if (landed && (noPage || gone())) return Effect.succeed("gone" as const)
           if (
             error.reason._tag === "Rejected" && error.reason.reason === "NoSuchFrame" && to.removed &&
             to.parent !== undefined && !removedBefore.has(to)
-          ) return Effect.as(ranUntilRemoved(state, source), false)
+          ) return Effect.as(ranUntilRemoved(state, source), "removed" as const)
           // Firefox refuses actions for a page that closed before it took them, as a press whose handler closes
           // the page leaves its release: that is the page gone, for its reason
-          if (
-            error.reason._tag === "Rejected" && error.reason.reason === "NoSuchFrame" &&
-            to.bidi === navigable.page.bidi
-          ) return Effect.fail(pageGone(state, navigable.page))
-          return navigatedAway(error, to) ? Effect.succeed(true) : Effect.fail(Kit.protocolError(error))
+          if (noPage) return Effect.fail(pageGone(state, navigable.page))
+          return navigatedAway(error, to) ? Effect.succeed("navigated" as const) : Effect.fail(Kit.protocolError(error))
         })
       )
-      if (!rejected) continue
+      if (outcome === "gone") return
+      if (
+        outcome === "answered" && source.type === "pointer" &&
+        (source.id === "strider-touch"
+          ? source.actions.some((each) => each.type === "pointerDown")
+          : source === lastPointer)
+      ) landed = true
+      if (outcome !== "navigated") continue
       yield* stillOpen(state, navigable.page)
       cut = true
       yield* settleSource(source, true)

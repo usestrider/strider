@@ -1884,6 +1884,9 @@ export interface Locator extends ReadonlyLocator {
    * before anything is sent. Firefox on the desktop dispatches touch events to listeners but has no `ontouchstart`
    * attribute.
    *
+   * A tap whose `touchstart` handler closes the page completes, and the page reports its close. It fails with
+   * `TargetGone` when the page closes before the browser takes the touch.
+   *
    * **Example** (Opening the menu on a phone layout)
    *
    * ```ts import.meta.vitest
