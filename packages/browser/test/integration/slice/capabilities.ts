@@ -185,6 +185,26 @@ export const workerEndsWithSelfClosedPage: Readonly<Record<"Chromium" | "Firefox
   WebKit: new Target.PageClosed({ by: "script" })
 }
 
+/**
+ * Whether a tap with a modifier whose `touchstart` closes its page completes. Chromium's fails with `TargetGone`,
+ * and stock WebKit has no touch.
+ */
+export const completesModifiedClosingTap: Readonly<Record<"Chromium" | "Firefox" | "WebKit", boolean>> = {
+  Chromium: false,
+  Firefox: true,
+  WebKit: false
+}
+
+/**
+ * Whether a click with a modifier whose release closes its page completes. Stock WebKit's fails with `TargetGone`,
+ * and Chromium's sometimes does.
+ */
+export const completesModifiedClosingClick: Readonly<Record<"Chromium" | "Firefox" | "WebKit", boolean>> = {
+  Chromium: false,
+  Firefox: true,
+  WebKit: false
+}
+
 /** Whether dedicated-worker requests name the worker's realm. Firefox reports the starting document. */
 export const attributesDedicatedWorkerRequests: Readonly<Record<"Chromium" | "Firefox" | "WebKit", boolean>> = {
   Chromium: true,
