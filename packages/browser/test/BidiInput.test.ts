@@ -669,6 +669,39 @@ const refusedKeys = Effect.fail(
 )
 
 describe("BiDi keys that name no frame", () => {
+  it.effect("do not send keys to the parent when only the lookup realm disappears", () =>
+    Effect.gen(function*() {
+      let first = true
+      const { onPage, sent } = yield* focusScene((_, event) => {
+        if (!first) return undefined
+        first = false
+        return Effect.andThen(event("script.realmDestroyed", { realm: "utility-1" }), refusedLookup("Unrecognized"))
+      })
+      // The same document still has the cross-site iframe focused. A fresh lookup can see it.
+      yield* onPage(pressed)
+      assert.deepStrictEqual(sent, ["frame keyDown a", "frame keyUp a"])
+    }))
+
+  it.effect("report invalid key actions even if the iframe has since been removed", () =>
+    Effect.gen(function*() {
+      let remove: Effect.Effect<void> = Effect.void
+      const invalid = new Protocol.ProtocolError({
+        reason: new Protocol.Rejected({
+          method: "input.performActions",
+          reason: "InvalidArgument",
+          code: "invalid argument",
+          description: "Invalid key value"
+        })
+      })
+      const { onPage, state } = yield* focusScene(undefined, (actions) =>
+        actions[0] === "frame keyDown a" ? Effect.andThen(remove, Effect.fail(invalid)) : undefined)
+      remove = Effect.sync(() => {
+        Tree.removeNavigable(state, state.navigables.get("frame")!, new L1Target.PageClosed({ by: "script" }), "test")
+      })
+      const exit = yield* Effect.exit(onPage(pressed))
+      assert.strictEqual(Option.getOrUndefined(Exit.findErrorOption(exit))?.reason._tag, "Protocol")
+    }))
+
   it.effect("sends a page with no cross-site frame its keys and nothing else", () =>
     Effect.gen(function*() {
       const { id, sent, state } = recording()
