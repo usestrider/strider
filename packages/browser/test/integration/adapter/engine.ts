@@ -6139,6 +6139,10 @@ i::before {
 .eta::before { content: "ήτα" }
 .super::first-letter { font-variant-position: super }
 .bold::first-letter { font-weight: bold }
+.big, .big::first-letter { font-size: 20px }
+.big h2, .tall h2 { font-size: 30px }
+.tall { font-size: 20px; line-height: 40px }
+.tall::first-letter { line-height: 2 }
 </style>
 <button data-t class="c">one<div>two</div>three</button>
 <button data-t class="c">one<span style="display:inline-block">two</span>three</button>
@@ -6162,7 +6166,12 @@ i::before {
 <div class="u color">x<section><h2 data-t>ήτα</h2></section></div>
 </div>
 <button data-t class="c color">l'eau</button>
-<h2 data-t class="u bold" lang="el">ήτα</h2>`
+<h2 data-t class="u bold" lang="el">ήτα</h2>
+<div lang="el">
+<div class="color">x<section><h2 data-t class="u">ήτα</h2></section></div>
+<div class="u big">x<section><h2 data-t>ήτα</h2></section></div>
+<div class="u tall">x<section><h2 data-t>ήτα</h2></section></div>
+</div>`
             )
             assert.deepStrictEqual(namesOf(yield* send(marked)), [
               "One Two Three",
@@ -6185,7 +6194,11 @@ i::before {
               "ΗΤΑ",
               "L'Eau",
               // An h2 is bold already: Firefox and WebKit can't see a rule that gives the letter nothing new
-              adapter.info.protocol === "cdp" ? "ΉΤΑ" : "ΗΤΑ"
+              adapter.info.protocol === "cdp" ? "ΉΤΑ" : "ΗΤΑ",
+              // Outer rules that don't reach the h2, though WebKit computes them for its letter
+              "ΗΤΑ",
+              "ΗΤΑ",
+              "ΗΤΑ"
             ])
           }), timeout)
 
