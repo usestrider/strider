@@ -14,6 +14,7 @@ import * as Schema from "effect/Schema"
 import * as Scope from "effect/Scope"
 import { site } from "../adapter/harness.ts"
 import { fullySupports, supports } from "./capabilities.ts"
+import { leaveFromPage } from "./leaveFromPage.ts"
 import * as SharedContext from "./sharedContext.ts"
 import { newPage } from "./sharedContext.ts"
 
@@ -35,6 +36,25 @@ const outcome = (page: Page.Page, name: string, args: ReadonlyArray<unknown>) =>
     [name, args] as const
   )
 const timeout = 60_000
+
+/**
+ * Loads a page of `origin` holding a same-site iframe and a cross-site one. Returns what runs a function in the main
+ * world of each of the three documents, in that order.
+ */
+const framed = Effect.fnUntraced(function*(page: Page.Page, origin: string, crossSite: string) {
+  const same = fixtureUrl(origin, "<p>same</p>")
+  const cross = fixtureUrl(crossSite, "<p>cross</p>")
+  yield* page.goto(
+    fixtureUrl(origin, `<iframe id="same" src="${same}"></iframe><iframe id="cross" src="${cross}"></iframe>`),
+    { waitUntil: "load" }
+  )
+  return Effect.fnUntraced(function*(run: () => string | Promise<string>) {
+    const inPage = yield* page.evaluateInMainWorld(run)
+    const inSame = yield* (yield* page.frame(page.locator("#same")).resolve).evaluateInMainWorld(run)
+    const inCross = yield* (yield* page.frame(page.locator("#cross")).resolve).evaluateInMainWorld(run)
+    return [inPage, inSame, inCross]
+  })
+})
 
 export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unknown>) =>
   describe(`${name} bindings`, () => {
@@ -360,6 +380,62 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
           yield* page.exposeBinding("add", numbers, ([a, b]) => Effect.succeed(a + b))
           assert.strictEqual(yield* outcome(page, "add", [4, 5]), "resolved 9")
         }).pipe(Effect.scoped))
+
+      // WebKit refuses `page.back()`.
+      if (name !== "WebKit") {
+        it.effect("a restored page and its iframes get a binding added while the page was cached", () =>
+          Effect.gen(function*() {
+            const { crossSite, origin } = yield* site
+            const page = yield* newPage
+            const inEach = yield* framed(page, origin, crossSite)
+            yield* leaveFromPage(page, fixtureUrl(origin, "other"))
+            yield* page.exposeBinding("add", numbers, ([a, b]) => Effect.succeed(a + b))
+            assert.strictEqual(Option.getOrThrow(yield* page.back())._tag, "Restored")
+            const got = yield* inEach(() => {
+              const add = (window as any).add
+              return add === undefined ? "undefined" : add(2, 3).then((sum: number) => `resolved ${sum}`) as string
+            })
+            // The page, its same-site iframe and its cross-site iframe
+            assert.deepStrictEqual(got, ["resolved 5", "resolved 5", "resolved 5"])
+          }).pipe(Effect.scoped))
+
+        it.effect("a restored page and its iframes lose a binding removed while the page was cached", () =>
+          Effect.gen(function*() {
+            const { crossSite, origin } = yield* site
+            const page = yield* newPage
+            const started = yield* Deferred.make<void>()
+            let calls = 0
+            const registration = yield* page.exposeBinding(
+              "wait",
+              numbers,
+              () =>
+                Effect.suspend(() => ++calls === 3 ? Deferred.succeed(started, undefined) : Effect.void).pipe(
+                  Effect.andThen(Effect.never)
+                )
+            )
+            const inEach = yield* framed(page, origin, crossSite)
+            yield* inEach(() => {
+              ;(window as any).waiting = (window as any).wait(1, 2).then(
+                () => "resolved",
+                (error: Error) => `rejected ${error.message}`
+              )
+              return "called"
+            })
+            yield* Deferred.await(started)
+            yield* leaveFromPage(page, fixtureUrl(origin, "other"))
+            yield* registration.remove
+            assert.strictEqual(Option.getOrThrow(yield* page.back())._tag, "Restored")
+            const got = yield* inEach(() =>
+              Promise.race([
+                (window as any).waiting as Promise<string>,
+                new Promise<string>((resolve) => setTimeout(resolve, 1000, "still waiting"))
+              ]).then((call) => `${typeof (window as any).wait}, call ${call}`)
+            )
+            const removed = `undefined, call rejected Binding "wait" was removed`
+            // The page, its same-site iframe and its cross-site iframe
+            assert.deepStrictEqual(got, [removed, removed, removed])
+          }).pipe(Effect.scoped))
+      }
 
       it.effect("lives in the main world only, not in workers", () =>
         Effect.gen(function*() {
