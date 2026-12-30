@@ -24137,6 +24137,78 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       })
     ))
 
+  /**
+   * The restored page leaves again in its `pageshow`, so the session Chromium attached to the iframe on restore ends
+   * while it is still held. `held` runs in between.
+   */
+  const cutShort = Effect.fnUntraced(function*(h: Harness, held: Effect.Effect<unknown> = Effect.void) {
+    yield* h.attachIframe("child", "T1")
+    yield* h.settle
+    yield* leave(h)
+    h.trees.held = true
+    yield* goBack(h)
+    assert.deepStrictEqual(to(h, "again-child"), [])
+    yield* held
+    yield* leave(h, "again-child")
+    yield* h.answerTree
+    h.trees.held = false
+  })
+
+  for (const added of ["after its session ends", "while its session is held"] as const) {
+    it.live(`covers a cached iframe whose restore was cut short, the route added ${added}`, () =>
+      run((h) =>
+        Effect.gen(function*() {
+          const add = route(h).pipe(Effect.orDie)
+          yield* cutShort(h, added === "while its session is held" ? add : Effect.void)
+          if (added === "after its session ends") yield* add
+          yield* h.settle
+          assert.strictEqual(attaches(h).length, 1)
+          assert.include(to(h, "kept-child"), "Fetch.enable")
+          yield* goBack(h, "third-child")
+          assert.deepStrictEqual(h.frames(), [child])
+        })
+      ))
+  }
+
+  /**
+   * The iframe loads another document. Chromium clears the contexts of its session, sends every `Log` entry it stored
+   * again, and clears them once more.
+   */
+  const anotherDocument = (
+    h: Harness,
+    session: string,
+    stored: ReadonlyArray<readonly [string, object]>,
+    ...logged: ReadonlyArray<readonly [string, object]>
+  ) => {
+    const cleared = ["Runtime.executionContextsCleared", {}] as const
+    return hear(h, session, cleared, ...stored, cleared, created, ...logged)
+  }
+
+  for (const restored of [false, true]) {
+    it.live(`reports a browser message once across a cross-site iframe's documents${restored ? ", restored" : ""}`, () =>
+      run((h) =>
+        Effect.gen(function*() {
+          const first = entry("first", 3)
+          // In the same millisecond
+          const second = [entry("second", 4), entry("third", 4)]
+          let session = "child"
+          if (restored) {
+            h.attaching.replays["kept-child Log.enable"] = [first]
+            yield* reportedThenLeft(h, true, first)
+            yield* goBack(h)
+            session = "kept-child"
+          } else {
+            yield* h.attachIframe("child", "T1")
+            yield* h.settle
+            yield* hear(h, session, created, first)
+          }
+          yield* anotherDocument(h, session, [first], ...second)
+          yield* anotherDocument(h, session, [first, ...second], entry("fourth", 5))
+          assert.deepStrictEqual(h.messages(), ["first", "second", "third", "fourth"])
+        })
+      ))
+  }
+
   it.live("reports what was logged as the page showed when the restore beats the attach", () =>
     run((h) =>
       Effect.gen(function*() {
