@@ -2270,8 +2270,9 @@ export interface Locator extends ReadonlyLocator {
    *
    * **Gotchas**
    *
-   * When a `keydown` handler closes the page, the press completes on Chromium. On Firefox and stock WebKit it can fail
-   * with `TargetGone`, though the page got the key, since the page goes before the key's release.
+   * When the pressed key's own `keydown` handler closes the page, the press completes on Chromium. On Firefox and
+   * stock WebKit it can fail with `TargetGone`, though the page got the key, since the page goes before the key's
+   * release. A page that closes on a modifier or a dead key pressed before it fails the press.
    *
    * **Example** (Submitting a search with Enter)
    *

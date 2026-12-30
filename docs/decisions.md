@@ -1447,7 +1447,9 @@ unusable entries and callbacks alive. This is a correctness rule, not an observa
 An action races its page's end only until its input may have reached the browser; from then, the input's answer is the
 action's outcome. So a click whose release runs `window.close()` completes, and the page reports its close, while input
 the browser refused because its page had already gone (Firefox's `NoSuchFrame`, a CDP session that ended before the
-gesture's own last event was written) fails with `TargetGone` and the page's reason. Chromium never answers a release whose page it
+gesture's own last event was written) fails with `TargetGone` and the page's reason. Only the page's own end counts: a
+lost connection or model fails the call with that reason however much of the input was answered, since a remote browser
+may still run the page with a key held. Chromium never answers a release whose page it
 closes, so a release written before the page's session ended counts as delivered, even with modifiers still to be put
 back, which isn't part of the gesture's own input. A key press's last event of its own is its key down there, not its
 release: the release is written only once the key down is answered, and a page that its `keydown` closes can end the

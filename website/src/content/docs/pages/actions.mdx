@@ -164,8 +164,10 @@ closes before the browser takes all of its input ([Errors](/docs/errors)). In a 
 Delete, such as a text input, `input` fires before the key's release: when an `input` handler closes the page, `clear`
 completes on Chromium, and fails with `TargetGone` on Firefox and stock WebKit, though the contents were deleted. A
 field whose value `clear` sets directly, such as a date input, presses no key, and `clear` completes on all three. An
-empty `fill` presses Delete too, so it ends as `clear` does. So it is for a key `press` whose `keydown` handler closes
-the page: it completes on Chromium, and can fail with `TargetGone` on Firefox and stock WebKit. A `fill` of text that reached the page completes even where
+empty `fill` presses Delete too, so it ends as `clear` does. So it is for a `press` whose key's own `keydown` handler
+closes the page, and a `pressSequentially` whose last character's does: it completes on Chromium, and can fail with
+`TargetGone` on Firefox and stock WebKit. A page that closes on an earlier modifier, dead key, or character fails the
+action. A `fill` of text that reached the page completes even where
 the page canceled its `beforeinput` and then closed.
 
 Unchecking a checked native radio fails with `WrongElement` before input, including with
