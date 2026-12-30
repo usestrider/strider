@@ -24734,6 +24734,28 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       })
     ))
 
+  it.live("keeps distinct primitive arguments logged at one timestamp in different documents", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        const [method, call] = consoled("", 5)
+        const nan = { type: "number", unserializableValue: "NaN", description: "NaN" }
+        yield* attachedAndHeard(
+          h,
+          [method, { ...call, args: [{ type: "object", subtype: "null", value: null }] }],
+          [method, { ...call, args: [nan] }]
+        )
+        yield* hear(
+          h,
+          "child",
+          cleared,
+          ["Runtime.executionContextCreated", context(9, "child")],
+          [method, { ...call, executionContextId: 9, args: [{ type: "undefined" }] }],
+          [method, { ...call, executionContextId: 9, args: [{ type: "string", value: "NaN" }] }]
+        )
+        assert.deepStrictEqual(h.messages(), ["null", "NaN", "undefined", "NaN"])
+      })
+    ))
+
   it.live("reports a browser message first sent in a later replay, older than ones reported", () =>
     run((h) =>
       Effect.gen(function*() {

@@ -880,6 +880,32 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
             yield* restored(page.forward, ["next"])
           }).pipe(Effect.scoped))
 
+        it.effect("reports a changed object and a removed iframe's exception once across a restore", () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const page = yield* SharedContext.newPage
+            const child = fixtureUrl(origin, `<script>throw Error("thrown-child")</script>`)
+            const src = fixtureUrl(
+              origin,
+              `<body><script>
+                const value = {}
+                console.log("say-object", value)
+                onpagehide = () => Object.setPrototypeOf(value, class Changed {}.prototype)
+                onpageshow = (event) => { if (event.persisted) console.log("say-restored") }
+              </script>${holding(child)}`
+            )
+            const thrown = yield* UncaughtException.next(page, { message: "thrown-child" })
+            yield* page.goto(src, { waitUntil: "load" })
+            yield* thrown
+            yield* page.evaluateInMainWorld(() => document.querySelector("iframe")!.remove())
+            assert.deepStrictEqual(yield* heard(page), ["say-object", "thrown-child"])
+            yield* page.goto(fixtureUrl(origin, "away"), { waitUntil: "load" })
+            const shown = yield* ConsoleMessage.next(page, { text: "say-restored" })
+            assert.strictEqual(Option.getOrThrow(yield* page.back())._tag, "Restored")
+            yield* shown
+            assert.deepStrictEqual(yield* heard(page), ["say-object", "say-restored", "thrown-child"])
+          }).pipe(Effect.scoped))
+
         it.effect("reports a cross-site iframe's browser warning first sent in a later replay", () =>
           Effect.gen(function*() {
             const { origin, crossSite } = yield* site
