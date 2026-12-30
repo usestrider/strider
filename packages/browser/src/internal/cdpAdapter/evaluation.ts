@@ -48,6 +48,7 @@ import {
   type RealmEntry,
   realmOf,
   rendererGone,
+  reportedBefore,
   restorePending,
   type State,
   type TargetEntry,
@@ -370,7 +371,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     })
     .on(Runtime.consoleAPICalled, function called(params, event) {
       const { state, target } = event
-      if (target === undefined || event.received < (target.replayed ?? 0)) return
+      if (target === undefined) return
       if (target.cached === true) {
         ;(target.heard ??= []).push(deferred(params, event, called))
         return
@@ -380,6 +381,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         orphaned(target, params.executionContextId as number, deferred(params, event, called))
         return
       }
+      if (reportedBefore(target, "console", params.timestamp)) return
       const stackTrace = Kit.stackFrames(params.stackTrace?.callFrames, 0)
       // Only where a subscriber asked for them does a message keep its arguments, each object as a handle: a
       // service or shared worker's messages where its context's subscriber did
@@ -417,7 +419,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     })
     // What the browser itself writes to the console, such as a CSP violation, a blocked or failed load, or a
     // deprecation. An entry names no execution context, so it belongs to its worker or else to its page
-    .on(Log.entryAdded, (params, { received, state, target }) => {
+    .on(Log.entryAdded, (params, { state, target }) => {
       if (target === undefined) return
       const entry = params.entry
       if (entry.args !== undefined && entry.args.length > 0) {
@@ -428,13 +430,13 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           }
         }
       }
-      if (received < (target.logReplayed ?? 0)) return
       // A worker's own console calls come again on its page's session as `worker` entries
       if (entry.source === "worker") return
       // Only a worker's target has a realm of its own
       const realm = target.realm
       const page = target.page
       if (realm === undefined && page === undefined) return
+      if (reportedBefore(target, "log", entry.timestamp)) return
       const stackTrace = Kit.stackFrames(entry.stackTrace?.callFrames, 0)
       // CDP's lines are 0-based; a location is 1-based. An entry with no stack names only a line
       const location = stackTrace.length > 0
@@ -468,7 +470,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     })
     .on(Runtime.exceptionThrown, function thrownIn(params, event) {
       const { state, target } = event
-      if (target === undefined || event.received < (target.replayed ?? 0)) return
+      if (target === undefined) return
       if (target.cached === true) {
         ;(target.heard ??= []).push(deferred(params, event, thrownIn))
         return
@@ -479,6 +481,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       const realm = details.executionContextId === undefined
         ? target.realm
         : state.realmsByContext.get(contextKey(target, details.executionContextId as number))
+      if (reportedBefore(target, "exception", params.timestamp)) return
       const exception = details.exception
       // `Uncaught TypeError: …`, or with no exception object, as for a script from another origin without CORS or a
       // timer an evaluation set, `Uncaught a string`

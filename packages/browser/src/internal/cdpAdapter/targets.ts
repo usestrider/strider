@@ -21,6 +21,7 @@
 import * as Cause from "effect/Cause"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
+import * as Fiber from "effect/Fiber"
 import * as Option from "effect/Option"
 import * as Scope from "effect/Scope"
 import * as Debugger from "../../cdp/Debugger.ts"
@@ -74,6 +75,7 @@ import {
   type Event,
   forgetWorker,
   type FrameEntry,
+  inheritReported,
   type KeptFrame,
   loseButton,
   markRequestEventGap,
@@ -256,7 +258,7 @@ const attached = (
         if (params.waitingForDebugger) newRenderer(state, kept)
         // The session asked for, too late to be of use: left idle until its reply detaches it
         else if (kept.superseded === true) return idle(state, session, received)
-        else if (kept.asked !== true) state.keptFrames.delete(info.targetId)
+        else if (kept.asked !== true) kept.arrived = true
         else return attachedKept(state, kept, parent, info, session, received)
       }
       // A restore brings out-of-process frames back before it commits, under a page whose document is about to be
@@ -281,6 +283,12 @@ const attached = (
         (parentFrame === undefined ? undefined : addFrame(state, info.targetId, parentFrame, created))
       const under = created.page === undefined ? undefined : state.navigables.get(created.page.id)?.document?.loaderId
       const target = { ...created, frame, attachedBy: parent, under }
+      // Chromium's own attach of a restored iframe that was left alone
+      const remembered = state.keptFrames.get(info.targetId)
+      if (remembered !== undefined && remembered.arrived === true) {
+        state.keptFrames.delete(info.targetId)
+        inheritReported(target, remembered.reported)
+      }
       target.event.target = target
       state.targets.set(session, target)
       state.targetsById.set(info.targetId, target)
@@ -453,7 +461,8 @@ const keep = (state: State, target: TargetEntry) => {
     page,
     targetId: target.targetId,
     parentFrameId: target.frame?.parent?.frameId,
-    loaderId: target.under
+    loaderId: target.under,
+    reported: target.reported
   }
   state.keptFrames.set(target.targetId, kept)
   if (hasKeepsakes(state, page)) state.buffer.later(Effect.forkIn(ask(state, kept), state.cleanupScope))
@@ -508,16 +517,20 @@ const ask = (state: State, kept: KeptFrame): Effect.Effect<void> => {
 export const attachCached = (state: State): Effect.Effect<void> =>
   Effect.suspend(() => {
     const waiting = Array.from(state.keptFrames.values()).filter((kept) =>
-      kept.asked !== true && !kept.page.ended && !kept.page.target.ended && isLeft(state, kept.page, kept.loaderId) &&
+      kept.asked !== true && kept.arrived !== true && !kept.page.ended && !kept.page.target.ended &&
+      isLeft(state, kept.page, kept.loaderId) &&
       hasKeepsakes(state, kept.page)
     )
     return Effect.forEach(
       waiting,
+      // Apart from the caller: one interrupted once the attach is sent would leave the session unrecognized
       (kept) =>
         ask(state, kept).pipe(
           Effect.andThen(
             Effect.suspend(() => kept.target === undefined ? Effect.void : state.control.settled(kept.target.session))
-          )
+          ),
+          Effect.forkIn(state.cleanupScope),
+          Effect.flatMap(Fiber.join)
         ),
       { concurrency: "unbounded", discard: true }
     )
@@ -600,6 +613,7 @@ const attachedKept = (
   }
   target.event.target = target
   kept.target = target
+  inheritReported(target, kept.reported)
   state.targets.set(session, target)
   state.targetsById.set(info.targetId, target)
   state.control.sync(
@@ -1422,23 +1436,9 @@ const snapshot = Effect.fnUntraced(function*(
       // Runtime's replay, and the lifecycle events Chromium replays for the documents the tree shows, follow the
       // tree on the wire, so its contexts and its documents' readiness survive the snapshot's boundary.
       yield* enable(Page.setLifecycleEventsEnabled({ enabled: true }))
-      replies.push((yield* target.session.start(Runtime.enable(), scope)).pipe(
-        Effect.tap(({ received }) =>
-          Effect.sync(() => {
-            if (target.kept !== undefined) target.replayed = received
-          })
-        ),
-        Effect.asVoid
-      ))
+      replies.push((yield* target.session.start(Runtime.enable(), scope)).pipe(Effect.asVoid))
       // What the browser writes to the console itself comes only through the Log domain
-      replies.push((yield* target.session.start(Log.enable(), scope)).pipe(
-        Effect.tap(({ received }) =>
-          Effect.sync(() => {
-            if (target.kept !== undefined) target.logReplayed = received
-          })
-        ),
-        Effect.asVoid
-      ))
+      yield* enable(Log.enable())
       if (Option.isSome(watch)) {
         replies.push((yield* target.session.start(watch.value, scope)).pipe(
           Effect.tap(() =>

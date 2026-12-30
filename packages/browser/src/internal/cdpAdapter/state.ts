@@ -100,6 +100,53 @@ export const contextLock = (context: ContextEntry) => context.lifecycleLock ??= 
 
 export type TargetKind = "page" | "iframe" | "worker" | "service_worker" | "shared_worker" | "other"
 
+/** How far messages of one kind were reported: the latest timestamp, and how many bore it. */
+export interface Mark {
+  readonly at: number
+  count: number
+}
+
+/** The console calls, exceptions, and `Log` entries reported of an out-of-process frame. */
+export interface Reported {
+  console?: Mark | undefined
+  exception?: Mark | undefined
+  log?: Mark | undefined
+}
+
+const copied = (reported: Reported): Reported => ({
+  console: reported.console && { ...reported.console },
+  exception: reported.exception && { ...reported.exception },
+  log: reported.log && { ...reported.log }
+})
+
+/** Gives a session what the frame's sessions before it reported. */
+export const inheritReported = (target: TargetEntry, reported: Reported | undefined) => {
+  if (reported === undefined) return
+  target.reported = copied(reported)
+  target.before = copied(reported)
+}
+
+/**
+ * Whether a session before this one reported a message, which is then not reported again. Otherwise it's recorded as
+ * reported. Chromium's timestamps can tie, so those at the latest one are counted.
+ */
+export const reportedBefore = (target: TargetEntry, kind: keyof Reported, at: number): boolean => {
+  if (target.kind !== "iframe") return false
+  const before = target.before?.[kind]
+  if (before !== undefined) {
+    if (at < before.at) return true
+    if (at === before.at && before.count > 0) {
+      before.count--
+      return true
+    }
+  }
+  const reported = target.reported ??= {}
+  const mark = reported[kind]
+  if (mark?.at === at) mark.count++
+  else reported[kind] = { at, count: 1 }
+  return false
+}
+
 /**
  * A cross-site iframe of a page that may be in the back/forward cache. Chromium detaches the iframe's session as the
  * page is left and auto-attaches a new one on restore, after the iframe's `pageshow` may have run, so Strider attaches
@@ -120,6 +167,10 @@ export interface KeptFrame {
   idle?: ProtocolClient.Session | undefined
   /** Whether Strider has asked for a session on it: only where its page has something to keep on it. */
   asked?: boolean | undefined
+  /** Whether Chromium attached the iframe on restore where Strider hadn't asked. */
+  arrived?: boolean | undefined
+  /** What the iframe's session had reported as it was detached. */
+  reported?: Reported | undefined
   /** Whether the iframe attached anew, held for the debugger, before the session asked for did. */
   superseded?: boolean | undefined
   /** The frame tree read while cached. */
@@ -135,12 +186,10 @@ export interface TargetEntry {
   readonly kept?: KeptFrame | undefined
   /** The contexts a kept session reported, which `Runtime.enable` reports only once. */
   readonly contexts?: Map<string, Deferrable> | undefined
-  /**
-   * On a kept session: the receive sequences of the replies to `Runtime.enable` and `Log.enable`. What each replayed
-   * before its reply, the iframe's session before it had reported.
-   */
-  replayed?: number | undefined
-  logReplayed?: number | undefined
+  /** For an out-of-process frame: what its sessions, this one and those before, have reported. */
+  reported?: Reported | undefined
+  /** What the sessions before this one reported, which `Runtime.enable` and `Log.enable` replay to it. */
+  before?: Reported | undefined
   /** Console calls and exceptions of a cached document, to fold once its contexts have realms again. */
   heard?: Array<Deferrable> | undefined
   /** For an out-of-process frame: the loader of the page's document it attached under. */
