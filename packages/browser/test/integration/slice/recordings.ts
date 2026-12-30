@@ -1819,6 +1819,59 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
           })),
         timeout
       )
+      it.effect(
+        "records what the page reads from a route's concatenated or incomplete gzip body",
+        () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const page = yield* SharedContext.newPage
+            yield* page.goto(`${origin}/fixture?html=ready`)
+            const out = yield* Effect.acquireRelease(
+              Effect.sync(directory),
+              (dir) => Effect.sync(() => fs.rmSync(dir, { recursive: true, force: true }))
+            )
+            const file = path.join(out, "gzip.har")
+            const har = yield* Har.record(page, { content: "embed" })
+            const first = gzipSync("first")
+            const expected: Record<string, string | undefined> = {}
+            const actual: Record<string, string | undefined> = {}
+            for (
+              const [key, bytes] of [
+                ["concatenated", Buffer.concat([first, gzipSync("second")])],
+                ["truncated", first.subarray(0, -4)],
+                ["invalid", Buffer.from("oops")]
+              ] as const
+            ) {
+              const url = `${origin}/${key}.txt`
+              yield* page.route(url, () =>
+                Route.fulfill(HttpServerResponse.uint8Array(bytes, {
+                  contentType: "text/plain",
+                  headers: { "content-encoding": "gzip" }
+                })))
+              const ended = yield* NetworkRequestEnd.next(page, { url })
+              const responded = yield* NetworkResponse.next(page, { url, body: (message) => message.text })
+              const body = yield* page.evaluateInMainWorld(
+                (url) => fetch(url).then((r) => r.text()).catch(() => null),
+                url
+              )
+              yield* ended
+              // Firefox reads just the first gzip member and accepts a missing length trailer.
+              if (key === "concatenated") assert.include(["first", "firstsecond"], body)
+              if (body !== null) {
+                expected[key] = body
+                actual[key] = (yield* responded).body
+              }
+              expected[url] = body ?? undefined
+            }
+            yield* har.exportHar(file)
+            const entries: ReadonlyArray<HarEntry> = JSON.parse(fs.readFileSync(file, "utf8")).log.entries
+            for (const entry of entries) {
+              if (entry.request.url in expected) actual[entry.request.url] = entry.response.content.text
+            }
+            assert.deepStrictEqual(actual, expected)
+          }),
+        timeout
+      )
 
       it.effect(
         "records the bodies routes fulfilled hops with, in a HAR and a network trace",
