@@ -798,6 +798,38 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
         }), timeout)
 
       if (name === "Chromium") {
+        it.effect("reports a cross-site iframe's browser warning first sent in a later replay", () =>
+          Effect.gen(function*() {
+            const { origin, crossSite } = yield* site
+            const page = yield* SharedContext.newPage
+            const first = fixtureUrl(
+              crossSite,
+              `<meta http-equiv="Content-Security-Policy" content="script-src 'nonce-YWJj'">
+              <script nonce="YWJj">
+                onpagehide = () => document.head.append(Object.assign(document.createElement("script"), { text: "void 1" }))
+              </script>`
+            )
+            yield* page.goto(fixtureUrl(origin, `<iframe src="${first}"></iframe>`), { waitUntil: "load" })
+            // Chromium first sends the pagehide warning as the third document loads, with a timestamp
+            // earlier than the second document's blocked image.
+            for (const name of ["second", "third"]) {
+              const logged = yield* ConsoleMessage.next(page, { text: new RegExp("blocked-" + name) })
+              yield* page.evaluateInMainWorld(
+                (src: string) => {
+                  document.querySelector("iframe")!.src = src
+                },
+                fixtureUrl(
+                  crossSite,
+                  `<meta http-equiv="Content-Security-Policy" content="img-src 'none'">
+                <script>new Image().src = "/blocked-${name}"</script>`
+                )
+              )
+              yield* logged
+            }
+            const history = yield* ConsoleMessage.history(page)
+            assert.lengthOf(history.entries.filter((entry) => entry.text.includes("Executing inline script")), 1)
+          }))
+
         for (const routed of [true, false]) {
           it.effect(
             `reports a cross-site frame's console messages once across restores, ${
