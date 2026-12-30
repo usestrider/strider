@@ -48,6 +48,7 @@ import {
   type RealmEntry,
   realmOf,
   rendererGone,
+  reportedBefore,
   restorePending,
   type State,
   type TargetEntry,
@@ -213,9 +214,14 @@ const requiresDecoder = (value: Adapter.RemoteValue, nested = false): boolean =>
 // ── Events ────────────────────────────────────────────────────────────────────────────────────────────────
 
 /** Folds a native context, as its `Runtime.executionContextCreated` event arrives in sequence. */
-export const contextCreated = (params: Runtime.ExecutionContextCreatedParams, { state, target }: Event): void => {
+export const contextCreated = (params: Runtime.ExecutionContextCreatedParams, event: Event): void => {
+  const { state, target } = event
   if (target === undefined) return
   const context = params.context
+  if (target.contexts !== undefined) {
+    target.contexts.set(context.uniqueId ?? String(context.id), deferred(params, event, contextCreated))
+    if (target.cached === true) return
+  }
   const auxData = (context.auxData ?? {}) as { frameId?: string; isDefault?: boolean; type?: string }
   const base = {
     uniqueId: context.uniqueId ?? contextKey(target, context.id as number),
@@ -333,6 +339,7 @@ const categoryOf = (entry: Log.LogEntry): ConsoleMessage.Category =>
 function contextDestroyed(params: Runtime.ExecutionContextDestroyedParams, event: Event): void {
   const { state, target } = event
   if (target === undefined || params.executionContextUniqueId === undefined) return
+  target.contexts?.delete(params.executionContextUniqueId)
   // A context whose creation is still kept may have logged, which takes its realm to report: its end is kept too, and
   // ends the realm in its turn
   const kept = target.orphans?.find((orphan) => orphan.uniqueId === params.executionContextUniqueId)
@@ -351,6 +358,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     .on(Runtime.executionContextDestroyed, contextDestroyed)
     // A worker's realm goes too: a service worker started again on its session clears it before its new one
     .on(Runtime.executionContextsCleared, (_params, { state, target }) => {
+      target?.contexts?.clear()
       if (target !== undefined) target.orphans = undefined
       // With a traversal in flight, what follows on the page's session is the incoming document's
       const page = target?.kind === "page" ? target.page : undefined
@@ -364,11 +372,16 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     .on(Runtime.consoleAPICalled, function called(params, event) {
       const { state, target } = event
       if (target === undefined) return
+      if (target.cached === true) {
+        ;(target.heard ??= []).push(deferred(params, event, called))
+        return
+      }
       const realm = state.realmsByContext.get(contextKey(target, params.executionContextId as number))
       if (realm === undefined) {
         orphaned(target, params.executionContextId as number, deferred(params, event, called))
         return
       }
+      if (reportedBefore(target, "console", params.timestamp)) return
       const stackTrace = Kit.stackFrames(params.stackTrace?.callFrames, 0)
       // Only where a subscriber asked for them does a message keep its arguments, each object as a handle: a
       // service or shared worker's messages where its context's subscriber did
@@ -406,8 +419,13 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     })
     // What the browser itself writes to the console, such as a CSP violation, a blocked or failed load, or a
     // deprecation. An entry names no execution context, so it belongs to its worker or else to its page
-    .on(Log.entryAdded, (params, { state, target }) => {
+    .on(Log.entryAdded, function added(params, event) {
+      const { state, target } = event
       if (target === undefined) return
+      if (target.cached === true) {
+        ;(target.heard ??= []).push(deferred(params, event, added))
+        return
+      }
       const entry = params.entry
       if (entry.args !== undefined && entry.args.length > 0) {
         const on = Protocol.on(target.session)
@@ -457,12 +475,17 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     .on(Runtime.exceptionThrown, function thrownIn(params, event) {
       const { state, target } = event
       if (target === undefined) return
+      if (target.cached === true) {
+        ;(target.heard ??= []).push(deferred(params, event, thrownIn))
+        return
+      }
       const details = params.exceptionDetails
       const contextId = details.executionContextId as number | undefined
       if (contextId !== undefined && orphaned(target, contextId, deferred(params, event, thrownIn))) return
       const realm = details.executionContextId === undefined
         ? target.realm
         : state.realmsByContext.get(contextKey(target, details.executionContextId as number))
+      if (reportedBefore(target, "exception", params.timestamp)) return
       const exception = details.exception
       // `Uncaught TypeError: …`, or with no exception object, as for a script from another origin without CORS or a
       // timer an evaluation set, `Uncaught a string`
