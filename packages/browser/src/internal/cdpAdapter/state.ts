@@ -1214,8 +1214,11 @@ export interface State extends Kit.Ending {
   readonly unreported: Map<string, Set<string>>
   /** The iframes whose requests the browser's session intercepts while they may move, by frame id (`Moving`). */
   readonly moves: Map<string, Move>
-  /** The network ids paused on a page's or frame's session while a move is open. */
-  readonly ownPauses: Set<string>
+  /**
+   * The requests of moving frames that a page's or frame's session paused, by network id, each with its frame's id,
+   * until the browser's session pauses them too or they are answered or end.
+   */
+  readonly ownPauses: Map<string, string>
   /** The patterns last sent to the browser's session, `""` for none. */
   browserIntercepts: string
   /**
@@ -1409,7 +1412,7 @@ export const make = (options: {
     webSocketUrls: new Map(),
     unreported: new Map(),
     moves: new Map(),
-    ownPauses: new Set(),
+    ownPauses: new Map(),
     browserIntercepts: "",
     undecidedPauses: new Map(),
     routeFailed: new Set(),

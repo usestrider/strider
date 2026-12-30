@@ -38,7 +38,7 @@ const holding = (state: State) =>
  * session has paused to the server, so it waits until no route has a request of its own to answer.
  */
 export const sync = (state: State): void => {
-  if (state.moves.size === 0 && state.browserIntercepts === "") return
+  if (state.moves.size === 0 && state.browserIntercepts === "" && state.ownPauses.size === 0) return
   const held = holding(state)
   for (const [frameId, move] of state.moves) {
     // A frame that has gone takes its requests with it, whether or not the browser reports their end
@@ -48,10 +48,10 @@ export const sync = (state: State): void => {
       state.moves.delete(frameId)
     }
   }
-  if (state.moves.size === 0) {
-    state.ownPauses.clear()
-    if (held) return
+  for (const [requestId, from] of state.ownPauses) {
+    if (movedFrame(state, from) === undefined) state.ownPauses.delete(requestId)
   }
+  if (state.moves.size === 0 && held) return
   const moves = [...state.moves.values()]
   // A redirect of a request whose headers a route changed carries the change, whatever its URL
   const carrying = moves.some((move) => [...move.waiting.keys()].some((requestId) => state.carried.has(requestId)))
@@ -87,9 +87,9 @@ export const ownPause = (state: State, target: TargetEntry, params: Fetch.Reques
     })
     sync(state)
   }
-  // The browser's session pauses it again once continued
-  if (state.moves.size === 0 || params.networkId === undefined) return
-  state.ownPauses.add(params.networkId)
+  // The browser's session pauses it again once continued, where the frame is one that may be moving
+  if (params.networkId === undefined || movedFrame(state, params.frameId) === undefined) return
+  state.ownPauses.set(params.networkId, params.frameId)
 }
 
 /** The frame a move is open for, at or above `frameId`. */
@@ -114,6 +114,7 @@ export const reported = (state: State, params: Network.RequestWillBeSentParams):
 /** A request answered or ended, which no redirect follows. */
 export const answered = (state: State, requestId: string): void => {
   if (state.moves.size === 0) return
+  state.ownPauses.delete(requestId)
   for (const move of state.moves.values()) move.waiting.delete(requestId)
   sync(state)
 }
