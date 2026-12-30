@@ -90,9 +90,25 @@ const owedRelease = (
   ...(holder === undefined ? {} : { holder })
 })
 
-/** What the page is owed for an event that failed to release, if it releases or presses anything. */
+/**
+ * The events of a failed dispatch that may still need doing: none where the browser accepted them all, only the keys
+ * it didn't accept where the frame took the pointer ({@link frameTookPointer}), and otherwise those after the ones
+ * {@link answered}.
+ */
+const stillOpen = (events: ReadonlyArray<Adapter.InputEvent>): ReadonlyArray<Adapter.InputEvent> => {
+  if (isAcknowledged(events)) return []
+  const keys = keysRunWithoutFrame.get(events)
+  return keys === undefined
+    ? events.slice(eventsAnswered.get(events))
+    : events.filter((event) => event._tag === "Key" && !keys.includes(event))
+}
+
+/**
+ * What the page is owed for the events of a release that failed, each one {@link stillOpen} that releases or presses
+ * anything.
+ */
 export const owing = (events: ReadonlyArray<Adapter.InputEvent>): Array<Owed> =>
-  events.flatMap((event): Array<Owed> =>
+  stillOpen(events).flatMap((event): Array<Owed> =>
     event._tag === "Key"
       ? [{ _tag: "Key", type: event.type, key: event.key, code: event.code }]
       : event._tag === "Mouse" && event.type === "up" && event.button !== "none"
@@ -165,11 +181,13 @@ const clearOwed = (state: State, owed: ReadonlyArray<Owed>): void => {
 }
 
 /**
- * Removes from what is owed what the adapter says a failed dispatch of `sent`, built from `owed` one event for each
- * entry in order, had answered.
+ * Removes from what is owed what a failed dispatch of `sent`, built from `owed` one event for each entry in order,
+ * no longer leaves {@link stillOpen}.
  */
-const clearAnswered = (state: State, owed: ReadonlyArray<Owed>, sent: ReadonlyArray<Adapter.InputEvent>): void =>
-  clearOwed(state, owed.slice(0, eventsAnswered.get(sent) ?? 0))
+const clearAnswered = (state: State, owed: ReadonlyArray<Owed>, sent: ReadonlyArray<Adapter.InputEvent>): void => {
+  const open = new Set(stillOpen(sent))
+  clearOwed(state, owed.filter((_, index) => !open.has(sent[index]!)))
+}
 
 /** Drops the releases whose iframe is gone from what the page is owed, and answers the rest of `owed`. */
 const stillOwed = (state: State, owed: ReadonlyArray<Owed>): ReadonlyArray<Owed> => {
@@ -278,8 +296,12 @@ export const restore = <E>(
     )
   })
 
-/** A release that failed: what the page is owed is kept, and the release is added after it. */
+/**
+ * A release that failed: what the page is owed is kept, and the release is added after it. Where nothing is owed,
+ * the page's input isn't broken.
+ */
 export const owe = (state: State, description: string, release: ReadonlyArray<Owed>): void => {
+  if (release.length === 0) return
   state.broken = Option.isSome(state.broken)
     ? Option.some({ ...state.broken.value, release: [...state.broken.value.release, ...release] })
     : Option.some({ description, release })
@@ -334,8 +356,8 @@ const eventsAnswered = new WeakMap<ReadonlyArray<Adapter.InputEvent>, number>()
 
 /**
  * Records that the browser answered the first `count` of `events`, or that the adapter counts them as done: what they
- * released is owed no release again. The one sent and not answered may or may not have run. An adapter that says
- * nothing is taken to have had no answer to any of them.
+ * released is owed no release again, after a gesture or a held input's release. The one sent and not answered may or
+ * may not have run. An adapter that says nothing is taken to have had no answer to any of them.
  */
 export const answered = (events: ReadonlyArray<Adapter.InputEvent>, count: number): void => {
   eventsAnswered.set(events, count)
@@ -352,8 +374,9 @@ const keysRunWithoutFrame = new WeakMap<ReadonlyArray<Adapter.InputEvent>, Reado
 
 /**
  * Records that the frame the pointer input of `events` went to detached or crashed under it, taking with it what that
- * input held, so no release of it is owed, however the dispatch ends. `keys` is the key events the browser accepted, which
- * the adapter goes on adding to as it sends the rest: what they leave pressed or lifted is still owed.
+ * input held, so no release of it is owed, however the dispatch ends, by a gesture or a held input. `keys` is the key
+ * events the browser accepted, which the adapter goes on adding to as it sends the rest: what they leave pressed or
+ * lifted is still owed, as is a held key's release that isn't among them.
  */
 export const frameTookPointer = (
   events: ReadonlyArray<Adapter.InputEvent>,
@@ -414,7 +437,7 @@ const recordUnsettled = (
   handover: Handover | undefined
 ): void => {
   if (handover?.owed !== undefined) {
-    if (handover.owed.length > 0) owe(state, description, handover.owed)
+    owe(state, description, handover.owed)
     return
   }
   const sent = eventsReached.get(events) ?? events.length

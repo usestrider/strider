@@ -212,7 +212,10 @@ export const keyRefusal = (owner: Owner) =>
     }
   })
 
-/** Releases a held input in its scope's finalizer; a release that fails on a live page breaks its input state. */
+/**
+ * Releases a held input in its scope's finalizer; a release that fails on a live page, with any of it still owed,
+ * breaks its input state.
+ */
 const releasing = (
   owner: Owner,
   describe: string,
@@ -238,9 +241,8 @@ const releasing = (
         return owner.runtime.model.adapter.dispatchInput(owner.page.id, sent).pipe(
           Effect.catch((error) =>
             Effect.sync(() => {
-              // A page that is gone took its input with it, and a release the browser already accepted before a
-              // delivery wait failed left no input held
-              if (!Input.isAcknowledged(sent) && (Deadline.isTimeout(error) || error.reason._tag !== "Gone")) {
+              // A page that is gone took its input with it. What the adapter counts as done is owed nothing
+              if (Deadline.isTimeout(error) || error.reason._tag !== "Gone") {
                 Input.owe(state, `${describe}: ${error.message}`, Input.owing(sent))
               }
             })

@@ -896,6 +896,31 @@ describe("CDP input into an iframe that goes away", () => {
     return { state, page, sent, points, child, frame, dispatch, waiting }
   })
 
+  it.effect("owes no held release when its iframe crashes during dragEnter", () =>
+    Effect.gen(function*() {
+      const { page, sent, state } = yield* setup("dragEnter", "crashes")
+      const send = (events: ReadonlyArray<Adapter.InputEvent>) => CdpInput.dispatchInput(state, page.id, events)
+      const input = Input.make()
+      input.position = { x: 150, y: 10 }
+      yield* send([Input.buttonDown(input, "left")])
+      input.buttons.add("left")
+      const to = { x: 160, y: 10 }
+      yield* send(Input.move(input, to, 1))
+      input.position = to
+      // The announcement arrives after the held move, so the release enters the target before dropping.
+      CdpInput.register(Kit.handlers<State.Event>()).apply("Input.dragIntercepted", {
+        data: { items: [], dragOperationsMask: 1 }
+      }, { state, target: page.target, received: 1 })
+      const release = [Input.buttonUp(input, "left")]
+      input.buttons.delete("left")
+      yield* Effect.flip(send(release))
+      assert.strictEqual(sent.at(-1), "child dragEnter")
+      Input.owe(input, "release failed", Input.owing(release))
+      yield* Input.recover(input, send)
+      assert.strictEqual(sent.at(-1), "child dragEnter")
+      assert.isTrue(Option.isNone(input.broken))
+    }).pipe(Effect.scoped))
+
   const assertCleared = (state: State.State, page: State.PageEntry) => {
     assert.isFalse(state.heldButtons.has(page.id))
     assert.isFalse(state.pressedOn.has(page.id))

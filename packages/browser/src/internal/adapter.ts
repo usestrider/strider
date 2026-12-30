@@ -1292,7 +1292,10 @@ export interface ClosePage {
 /** What a grant or a denial sets a permission to. */
 export type PermissionSetting = "granted" | "denied"
 
-/** The frame pointer input went to detached under it. */
+/**
+ * Pointer input was cut short: its frame detached, or, on BiDi, Firefox refused the input and a navigation had started
+ * that can explain the refusal.
+ */
 export interface FrameEnded {
   /**
    * The presses the gesture wrote, a touch's start being one, whether or not the browser answered them.
@@ -1514,7 +1517,11 @@ export interface AdapterConnection {
    * The failures it meets before writing any input, its lookups and refusals, are marked `unsent`, so there is
    * nothing of them to release. It answers {@link FrameEnded} where the frame the input went to detached under it,
    * removed or navigating: the pointer input after that isn't sent, and the keys are. With `guarded`, a guard in that
-   * frame says whether the input landed; without it, this is answered only for a gesture that had begun.
+   * frame says whether the input landed. Without it, CDP answers this only for a gesture that had begun.
+   *
+   * BiDi answers it, guarded or not and even with no press written, where Firefox refuses the input and a navigation
+   * that can explain the refusal had started since the input began, in that frame or page, or one above it. It sends the releases of what
+   * the gesture holds itself.
    */
   readonly dispatchInput: (
     page: Target.NavigableId,

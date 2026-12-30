@@ -20,6 +20,7 @@ import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import type * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
+import * as Protocol from "../../../src/protocol/Protocol.ts"
 import { site } from "../adapter/harness.ts"
 import * as SharedContext from "./sharedContext.ts"
 
@@ -399,6 +400,34 @@ export const childFrames = (name: string, backend: Layer.Layer<Browser.Browser, 
       // the page's own when the whole page closes
       if (name === "Chromium") {
         it.effect(
+          "sends a new document no mouse release for a drop that went unanswered",
+          () =>
+            Effect.scoped(Effect.gen(function*() {
+              const { origin } = yield* site
+              const page = yield* SharedContext.newPage
+              yield* page.goto(
+                fixtureUrl(
+                  origin,
+                  "<div draggable='true' style='position:fixed;left:0;top:0;width:80px;height:80px'>source</div>" +
+                    "<div style='position:fixed;left:200px;top:0;width:80px;height:80px'>target</div>" +
+                    "<script>ondragstart=(e)=>e.dataTransfer.setData('text/plain','x');ondragover=(e)=>e.preventDefault();" +
+                    "for(const t of ['mouseup','keydown'])addEventListener(t,()=>document.title+=' '+t);" +
+                    "ondrop=(e)=>{e.preventDefault();const end=performance.now()+600;while(performance.now()<end){}}</script>"
+                ),
+                { waitUntil: "load" }
+              )
+              yield* page.mouse.move({ x: 30, y: 30 })
+              const button = yield* page.mouse.hold("left")
+              yield* page.mouse.move({ x: 220, y: 30 })
+              yield* button.release.pipe(Protocol.withCommandTimeout("200 millis"))
+              yield* page.reload({ waitUntil: "load" })
+              yield* page.keyboard.press("x")
+              assert.strictEqual(yield* page.title, "keydown")
+            })),
+          timeout
+        )
+
+        it.effect(
           "does not release the removed iframe's button over the page after a modifier times out",
           () =>
             Effect.gen(function*() {
@@ -616,25 +645,6 @@ export const childFrames = (name: string, backend: Layer.Layer<Browser.Browser, 
         )
 
         it.effect(
-          "completes a double-click whose first press navigates its cross-site iframe to the parent's site",
-          () =>
-            Effect.gen(function*() {
-              const { crossSite, origin } = yield* site
-              const next = fixtureUrl(origin, "<p>next</p>")
-              const inner = "<button style='position:fixed;inset:0;width:100%;height:100%'>in</button>" +
-                `<script>addEventListener('mousedown',()=>{location.href='${next}'})</script>`
-              const page = yield* SharedContext.newPage
-              yield* page.goto(fixtureUrl(origin, `<iframe src="${fixtureUrl(crossSite, inner)}"></iframe>`), {
-                waitUntil: "load"
-              })
-              const frame = page.frame(page.locator("iframe"))
-              yield* frame.locator("button").dblclick().pipe(Deadline.within("3 seconds"))
-              yield* frame.getByText("next").pipe(Expect.toBeVisible)
-            }),
-          timeout
-        )
-
-        it.effect(
           "fails clicks whose first one closes their page from a cross-site iframe",
           () =>
             Effect.gen(function*() {
@@ -662,6 +672,60 @@ export const childFrames = (name: string, backend: Layer.Layer<Browser.Browser, 
               const error = yield* Effect.flip(button.click({ clickCount: 100 }).pipe(Deadline.within("3 seconds")))
               assert.strictEqual(error._tag, "LocatorError")
               assert.strictEqual((yield* opened.closed)._tag, "PageClosed")
+            }),
+          timeout
+        )
+      }
+
+      if (name !== "WebKit") {
+        it.effect(
+          "completes a double-click whose first press navigates its cross-site iframe to the parent's site",
+          () =>
+            Effect.gen(function*() {
+              const { crossSite, origin } = yield* site
+              const next = fixtureUrl(origin, "<p>next</p>")
+              const inner = "<button style='position:fixed;inset:0;width:100%;height:100%'>in</button>" +
+                `<script>addEventListener('mousedown',()=>{location.href='${next}'})</script>`
+              const page = yield* SharedContext.newPage
+              yield* page.goto(fixtureUrl(origin, `<iframe src="${fixtureUrl(crossSite, inner)}"></iframe>`), {
+                waitUntil: "load"
+              })
+              const frame = page.frame(page.locator("iframe"))
+              yield* frame.locator("button").dblclick().pipe(Deadline.within("3 seconds"))
+              yield* frame.getByText("next").pipe(Expect.toBeVisible)
+            }),
+          timeout
+        )
+      }
+
+      // A button or key left held by the press would keep the next page's button from getting its click
+      for (const pressed of ["the whole page", "the top page from a cross-site iframe"] as const) {
+        it.effect(
+          `completes a click whose press navigates ${pressed}`,
+          () =>
+            Effect.gen(function*() {
+              const { crossSite, origin } = yield* site
+              const framed = pressed !== "the whole page"
+              const next = fixtureUrl(
+                framed ? origin : crossSite,
+                "<button onclick='document.title+=\"clicked\"'>next</button>"
+              )
+              const press = "<button style='position:fixed;inset:0;width:100%;height:100%'>in</button>" +
+                `<script>addEventListener('mousedown',()=>{top.location.href=${
+                  JSON.stringify(next)
+                    .replaceAll("'", "%27")
+                }})</script>`
+              const page = yield* SharedContext.newPage
+              yield* page.goto(
+                fixtureUrl(origin, framed ? `<iframe src="${fixtureUrl(crossSite, press)}"></iframe>` : press),
+                { waitUntil: "load" }
+              )
+              const button = framed ? page.frame(page.locator("iframe")).locator("button") : page.locator("button")
+              yield* button.click().pipe(Deadline.within("3 seconds"))
+              const after = page.getByText("next")
+              yield* after.pipe(Expect.toBeVisible)
+              yield* after.click()
+              assert.strictEqual(yield* page.title, "clicked")
             }),
           timeout
         )
