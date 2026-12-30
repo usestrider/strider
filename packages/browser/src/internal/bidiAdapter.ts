@@ -704,6 +704,7 @@ export const connect = Effect.fnUntraced(
       navigate: (id, url, options) => Navigation.navigate(state, id, url, options),
       reload: (id, options) => Navigation.reload(state, id, options),
       traverse: (id, delta) => Navigation.traverse(state, id, delta),
+      restored: () => Effect.void,
       realm: (document, world) => Evaluation.realm(state, document, world),
       settled: (id, lost) => Evaluation.settled(state, id, lost),
       evaluate: (realm, call) => Evaluation.evaluate(state, realm, call),

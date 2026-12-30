@@ -18,6 +18,7 @@ import {
   JSHandle,
   Locator,
   Page,
+  PageNavigation,
   Pixels,
   Popup,
   Route,
@@ -7831,19 +7832,20 @@ document.getElementById("form").addEventListener("submit", (event) => {
           }))
         }), timeout)
 
-      // Chromium loses a restored page's same-site frames too, in its own adapter; stock WebKit refuses history
-      // traversal
-      if (name === "Firefox") {
+      // Stock WebKit refuses history traversal
+      if (name !== "WebKit") {
         it.effect("lists a restored page's frames, nested ones too, as back() and forward() return", () =>
           Effect.gen(function*() {
             const { crossSite, origin } = yield* site
             const inner = fixtureUrl(crossSite, "<p>inner</p>")
             const sameSite = fixtureUrl(origin, `<iframe id="inner" src="${inner}"></iframe>`)
+            const deep = fixtureUrl(origin, "<p>deep</p>")
+            const direct = fixtureUrl(crossSite, `<p>direct</p><iframe id="deep" src="${deep}"></iframe>`)
             // A restore changes its history entry, counting the restores, and adds a frame of its own, once
             const late = fixtureUrl(origin, "<p>late</p>")
             const framed = fixtureUrl(
               origin,
-              `<iframe id="outer" src="${sameSite}"></iframe><script>let shown = 0; const url = location.href;` +
+              `<iframe id="outer" src="${sameSite}"></iframe><iframe id="direct" src="${direct}"></iframe><script>let shown = 0; const url = location.href;` +
                 `addEventListener("pageshow", (event) => {` +
                 `if (!event.persisted) return;` +
                 `history.replaceState(null, "", url + "&shown=" + ++shown);` +
@@ -7851,6 +7853,9 @@ document.getElementById("form").addEventListener("submit", (event) => {
                 `if (shown === 2) { const alerting = document.createElement("iframe");` +
                 `document.body.append(alerting); alerting.contentWindow.alert("restored"); alerting.remove() }` +
                 `if (document.getElementById("late")) return;` +
+                // An iframe with no src has its document at once, and its realm is announced only now
+                `const blank = document.createElement("iframe"); blank.id = "blank"; document.body.append(blank);` +
+                `blank.contentDocument.body.innerHTML = "<p>written</p>";` +
                 `const frame = document.createElement("iframe"); frame.id = "late";` +
                 `frame.src = ${JSON.stringify(late)}; frame.onload = () => { frame.dataset.loaded = "" };` +
                 `document.body.append(frame) })</script>`
@@ -7866,23 +7871,37 @@ document.getElementById("form").addEventListener("submit", (event) => {
               const readsInner = Effect.gen(function*() {
                 const tree = yield* page.frames
                 // A frame the restored page creates is known before the kept ones are listed, so they are found by URL
-                const nested = tree.children.find((frame) =>
-                  frame.url === sameSite
-                )?.children[0]
+                const same = tree.children.find((child) =>
+                  child.url === sameSite
+                )
+                assert.strictEqual(
+                  tree.children.find((child) =>
+                    child.url === direct
+                  )?.children[0]?.url,
+                  deep
+                )
+                const nested = same?.children[0]
                 assert.strictEqual(nested?.url, inner)
                 const frame = yield* page.frameById(nested!.id)
+                const across = page.frame(page.locator("#direct"))
+                yield* across.locator("p").pipe(Expect.toHaveText("direct"))
+                yield* across.frame(across.locator("#deep")).locator("p").pipe(Expect.toHaveText("deep"))
                 const outer = page.frame(page.locator("#outer"))
                 yield* outer.frame(outer.locator("#inner")).locator("p").pipe(Expect.toHaveText("inner"))
                 assert.strictEqual(
-                  yield* frame.evaluate(() =>
-                    document.querySelector("p")!.textContent
-                  ),
+                  yield* frame.evaluate(() => document.querySelector("p")!.textContent),
                   "inner"
                 )
               })
               const readsLate = Effect.gen(function*() {
                 yield* page.frames.waitFor((tree) =>
-                  tree.children.length === 2 && tree.children.some((frame) => frame.url === late)
+                  tree.children.length === 4 && tree.children.some((child) => child.url === late)
+                )
+                const blank = (yield* page.frames).children.find((child) => child.url === "about:blank")
+                const written = yield* page.frameById(blank!.id)
+                assert.strictEqual(
+                  yield* written.evaluateInMainWorld(() => document.querySelector("p")!.textContent),
+                  "written"
                 )
                 yield* page.frame(page.locator("#late")).locator("p").pipe(Expect.toHaveText("late"))
                 // The page is kept when left only once this frame has loaded too
@@ -7891,12 +7910,17 @@ document.getElementById("form").addEventListener("submit", (event) => {
               const restores = Effect.fnUntraced(
                 function*(traversal: ReturnType<typeof page.back>) {
                   assert.strictEqual(Option.getOrThrow(yield* traversal)._tag, "Restored")
+                  const status = yield* page.status
+                  assert.strictEqual(status._tag === "Open" ? status.document.readiness : status._tag, "complete")
                 }
               )
-              // A page must have loaded before it's left, or Firefox doesn't keep it to restore
+              // A page must have loaded before it's left, or the browser doesn't keep it to restore
               yield* page.goto(fixtureUrl(origin, "first"), { waitUntil: "load" })
               yield* page.goto(framed, { waitUntil: "load" })
-              yield* page.frames.waitFor((tree) => tree.children[0]?.children[0]?.url === inner)
+              yield* page.frames.waitFor((tree) =>
+                tree.children.length === 2 && tree.children.some((child) => child.children[0]?.url === inner) &&
+                tree.children.some((child) => child.children[0]?.url === deep)
+              )
               yield* readsInner
               yield* restores(page.back())
               yield* restores(page.forward())
@@ -7907,9 +7931,73 @@ document.getElementById("form").addEventListener("submit", (event) => {
               yield* restores(page.back())
               assert.strictEqual(yield* page.url, `${framed}&shown=2`)
               assert.deepStrictEqual(alerts, ["restored"])
-              assert.strictEqual((yield* page.frames).children.length, 2)
+              assert.strictEqual((yield* page.frames).children.length, 4)
               yield* readsInner
               yield* readsLate
+            }))
+          }), timeout)
+      }
+
+      if (name === "Chromium") {
+        it.effect("reports what a frame added and removed inside a restored frame logs in pageshow", () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const outer = fixtureUrl(origin, "<p>outer</p>")
+            const framed = fixtureUrl(
+              origin,
+              `<iframe src="${outer}"></iframe><script>addEventListener("pageshow", event => {` +
+                `if (!event.persisted) return;` +
+                `const doc = frames[0].document;` +
+                `const child = doc.createElement("iframe");` +
+                `doc.body.append(child);` +
+                `child.contentWindow.console.log("added");` +
+                `child.remove();` +
+                `frames[0].console.log("after removal");` +
+                `})</script>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(framed, { waitUntil: "load" })
+              yield* page.goto(fixtureUrl(origin, "away"), { waitUntil: "load" })
+              assert.strictEqual(Option.getOrThrow(yield* page.back({ waitUntil: "load" }))._tag, "Restored")
+              const messages = (yield* ConsoleMessage.history(page)).entries
+              assert.deepStrictEqual(
+                messages.map((message) =>
+                  message.text
+                ),
+                ["added", "after removal"]
+              )
+            }))
+          }), timeout)
+
+        it.effect("reports history changes across restored frames in the order pageshow made them", () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const inner = fixtureUrl(origin, "<p>inner</p>")
+            const outer = fixtureUrl(origin, `<iframe src="${inner}"></iframe>`)
+            const framed = fixtureUrl(
+              origin,
+              `<iframe src="${outer}"></iframe><script>addEventListener("pageshow", event => {` +
+                `if (!event.persisted) return;` +
+                `frames[0].frames[0].history.replaceState(null, "", "/first");` +
+                `frames[0].history.replaceState(null, "", "/second");` +
+                `frames[0].frames[0].history.replaceState(null, "", "/third");` +
+                `})</script>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(framed, { waitUntil: "load" })
+              yield* page.goto(fixtureUrl(origin, "away"), { waitUntil: "load" })
+              assert.strictEqual(Option.getOrThrow(yield* page.back({ waitUntil: "load" }))._tag, "Restored")
+              const history = yield* PageNavigation.history(page, { frames: "all" })
+              assert.deepStrictEqual(
+                history.entries.filter((entry) =>
+                  entry._tag === "SameDocument"
+                ).map((entry) =>
+                  entry.url
+                ),
+                [`${origin}/first`, `${origin}/second`, `${origin}/third`]
+              )
             }))
           }), timeout)
       }
@@ -7935,7 +8023,9 @@ document.getElementById("form").addEventListener("submit", (event) => {
             yield* page.evaluateInMainWorld(() =>
               document.getElementById("a")!.remove()
             )
-            yield* page.frames.waitFor((tree) => tree.children.length === 0)
+            yield* page.frames.waitFor((tree) =>
+              tree.children.length === 0
+            )
           }))
         }), timeout)
 
