@@ -172,10 +172,10 @@ const dragCancel = (drag: DragEntry, at: NonNullable<DragEntry["at"]>) =>
   )
 
 /**
- * Cancels, before the next input, a drag that none may continue: one whose `Escape` was cut short, or one announced
- * after its gesture's release (QUIRKS.md, Q88). Chromium drops input while it is dragging, and input written behind the
- * `dragCancel` can overtake it, so the answer is waited for, and the drag stays on record until it comes: with none
- * in time, the input fails. A refusal, or a session that has ended, leaves nothing to cancel.
+ * Cancels, before the next input, a drag that none may continue: one whose `Escape` was cut short, one whose press was
+ * lost, or one announced after its gesture's release (QUIRKS.md, Q88). Chromium drops input while it is dragging, and
+ * input written behind the `dragCancel` can overtake it, so the answer is waited for, and the drag stays on record until
+ * it comes: with none in time, the input fails. A refusal, or a session that has ended, leaves nothing to cancel.
  */
 const finishCancel = Effect.fnUntraced(function*(state: State, page: PageEntry) {
   const drag = state.drags.get(page.id)
@@ -897,7 +897,8 @@ const isAccessKey = (state: State, { key, modifiers }: Extract<Adapter.InputEven
  * that move found, while that frame is there, and otherwise waits for its answer.
  *
  * No input follows a drag that is to be canceled until Chromium has answered its `dragCancel`: where an earlier call's
- * `Escape` was cut short, or the drag was announced after its release, the call sends it first.
+ * `Escape` was cut short, the drag's press was lost, or the drag was announced after its release, the call sends it
+ * first, and again after looking up the frame under a point, as the drag can be announced meanwhile.
  *
  * A mouse, wheel, or touch command for a frame whose renderer has crashed isn't written: the call fails as where a
  * command waiting on the crash does, and owes no release of what that frame held.
@@ -936,7 +937,9 @@ export const dispatchInput = Effect.fnUntraced(
       aimed !== undefined && aimed.x === x && aimed.y === y
         ? Effect.succeed(aimed.sent)
         : framelessSession(state, page, x, y).pipe(
-          // A lookup before the call's first event is written fails with nothing sent
+          // A drag announced while the page answered the lookup is canceled before the event it would have taken
+          Effect.tap(() => finishCancel(state, page)),
+          // A lookup or a cancellation before the call's first event is written fails with nothing sent
           Effect.mapError((error) => written ? error : Adapter.unsent(error)),
           Effect.map((found) => {
             aimed = { x, y, sent: found }
