@@ -1298,6 +1298,40 @@ describe("CDP input into an iframe that goes away", () => {
     { _tag: "Touch", type: "end", points: [], modifiers }
   ]
 
+  it.effect("finishes writing a modified tap's touch end when interrupted during that write", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const { child, dispatch } = yield* setup("never", "stays")
+        const browser = yield* makeBrowser
+        const writing = Deferred.makeUnsafe<void>()
+        const resume = Deferred.makeUnsafe<void>()
+        // The page takes Shift. The frame's transport is still writing the end when the caller stops waiting.
+        const client = yield* ProtocolClient.make({
+          ...browser.transport,
+          send: (message) =>
+            message.includes("touchEnd")
+              ? Deferred.succeed(writing, undefined).pipe(
+                Effect.andThen(Deferred.await(resume)),
+                Effect.andThen(browser.transport.send(message))
+              )
+              : browser.transport.send(message)
+        }, CdpWire.wire)
+        Object.assign(child.session, { send: client.root.send, sendOrdered: client.root.sendOrdered })
+        const input = Input.make()
+        const events = Input.tap(input, { x: 10, y: 10 }, ["Shift"])
+        const running = yield* Effect.forkChild(dispatch(events, true))
+        assert.strictEqual((yield* browser.next).params?.type, "touchStart")
+        yield* Deferred.await(writing)
+        const interrupting = yield* Effect.forkChild(Fiber.interrupt(running))
+        yield* drain
+        yield* Deferred.succeed(resume, undefined)
+        yield* Fiber.join(interrupting)
+        assert.deepStrictEqual(owedAfter(input, events), [releaseShift])
+        assert.strictEqual(yield* browser.pending, 1)
+        assert.strictEqual((yield* browser.next).params?.type, "touchEnd")
+      }).pipe(Effect.scoped)
+    ))
+
   it.effect("writes a touch end while its start is still unanswered", () =>
     withProtocolScheduler((drain) =>
       Effect.gen(function*() {
