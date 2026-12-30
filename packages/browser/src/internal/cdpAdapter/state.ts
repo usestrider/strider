@@ -326,7 +326,7 @@ export interface PressedAt {
 
 export interface PageEntry {
   /** Set while a restored document's frames are being read from the browser. */
-  restoring?: Deferred.Deferred<void> | undefined
+  restoring?: Restoring | undefined
   /** Out-of-process frames attached while a restore may be under way, each to be attached once it is over. */
   heldAttaches?: Array<() => void> | undefined
   readonly id: L1Target.NavigableId
@@ -380,6 +380,8 @@ export interface PageEntry {
 }
 
 export interface FrameEntry extends Kit.NavigableNode<FrameEntry> {
+  /** Reports the end of a navigation that is still waiting to be reported. */
+  unreported?: (() => void) | undefined
   readonly frameId: string
   readonly page: PageEntry
   /** The session that owns the frame now: its page's, or its own when out of process. */
@@ -641,6 +643,12 @@ export const restorePending = (state: State, page: PageEntry): boolean =>
   Array.from(state.navigables.get(page.id)?.navigations.values() ?? []).some((navigation) =>
     navigation.traversal && !navigation.sameDocument && !navigation.ended
   )
+
+/** What events say, while a restored document's frames are read, of frames not yet listed. */
+export interface Restoring {
+  readonly detached: Set<string>
+  readonly navigated: Map<string, Page.Frame>
+}
 
 /** An event of an execution context whose frame the model doesn't have yet. */
 export interface Orphan {

@@ -91,9 +91,13 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         "cdp:Page.frameAttached"
       )
     })
-    .on(Page.frameDetached, (params, { state, received }) => {
+    .on(Page.frameDetached, (params, { state, target, received }) => {
       const frame = state.frames.get(params.frameId)
-      if (frame === undefined || params.reason === "swap") return
+      if (params.reason === "swap") return
+      if (frame === undefined) {
+        target?.page?.restoring?.detached.add(params.frameId)
+        return
+      }
       removeFrame(state, frame, new L1Target.FrameDetached({}), "cdp:Page.frameDetached", received)
     })
     .on(Page.frameStartedNavigating, (params, { state, received }) => {
@@ -155,7 +159,10 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       let frame = state.frames.get(f.id)
       if (frame === undefined) {
         const parent = frameOf(state, f.parentId)
-        if (parent === undefined) return
+        if (parent === undefined) {
+          target.page?.restoring?.navigated.set(f.id, f)
+          return
+        }
         frame = addFrame(state, f.id, parent, target)
       }
       // The document the frame leaves takes its unfinished load with it

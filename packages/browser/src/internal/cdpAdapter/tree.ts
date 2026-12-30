@@ -110,7 +110,15 @@ export const endNavigation = (
     },
     beforeReport === undefined
       ? undefined
-      : (fact) => state.buffer.later(beforeReport.pipe(Effect.andThen(state.buffer.run(() => state.buffer.emit(fact)))))
+      : (fact) => {
+        const report = () => {
+          if (frame.unreported !== report) return
+          frame.unreported = undefined
+          state.buffer.emit(fact)
+        }
+        frame.unreported = report
+        state.buffer.later(beforeReport.pipe(Effect.andThen(state.buffer.run(report))))
+      }
   )
   releaseAfterTraversal(state, frame.page)
   // Realms held for a document the traversal didn't produce belong to the one that stayed
@@ -365,6 +373,8 @@ export const commit = (
   evidence: string,
   received?: number | undefined
 ): DocumentEntry => {
+  // A restore still waiting to be reported ended before this document, so it's reported before it
+  frame.unreported?.()
   holdForDocument(state, navigation)
   const old = frame.document
   // Releasing descendant responses during removal must not publish readiness for the document being replaced.

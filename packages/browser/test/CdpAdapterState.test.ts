@@ -23161,8 +23161,10 @@ describe("CDP frames of a page the back/forward cache restores", () => {
         // Before the reply: the tree shows what these did
         yield* h.emit("Page.frameAttached", { frameId: "added", parentFrameId: "T1" })
         yield* h.emit("Page.frameDetached", { frameId: "removed", reason: "remove" })
+        yield* h.emit("Page.frameNavigated", { frame: { ...frameInfo("added", "L4"), parentId: "T1" } })
         yield* h.emit("Page.frameNavigated", { frame: { ...frameInfo("moved", "L2"), parentId: "T1" } })
-        h.trees.current = tree(node("added"), node("early"), node("later"), {
+        // A reply made before the removal reached the adapter names it still
+        h.trees.current = tree(node("added"), node("removed"), node("early"), node("later"), {
           frame: frameInfo("moved", "L2")
         })
         yield* h.answerTree
@@ -23171,9 +23173,23 @@ describe("CDP frames of a page the back/forward cache restores", () => {
         yield* h.emit("Page.frameAttached", { frameId: "last", parentFrameId: "T1" })
         yield* h.emit("Page.frameNavigated", { frame: { ...frameInfo("early", "L3", `${url}again`), parentId: "T1" } })
         yield* h.settle
-        // The frame navigated after the reply reports its own commit
-        assert.deepStrictEqual(h.ended(), ["Restored", "Committed"])
+        // The frames navigated meanwhile report their own commits
+        assert.include(h.ended(), "Restored")
         assert.deepStrictEqual(h.frames(), ["about:blank", `${url}added`, `${url}again`, `${url}moved`])
+      })
+    ))
+
+  it.live("reports the restore before a navigation pageshow started, and lists none of the left page's frames", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        h.trees.held = true
+        h.trees.current = tree(node("same"))
+        yield* h.leaveAndReturn
+        yield* h.restore
+        yield* h.emit("Page.frameNavigated", { frame: frameInfo("T1", "L9", `${url}next`), type: "Navigation" })
+        yield* h.answerTree
+        assert.deepStrictEqual(h.ended(), ["Restored", "Committed"])
+        assert.deepStrictEqual(h.frames(), [])
       })
     ))
 

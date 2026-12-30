@@ -79,6 +79,7 @@ import {
   rendererGone,
   requestScope,
   restorePending,
+  type Restoring,
   settlePendingLoss,
   settleWithoutWorkers,
   sizesOf,
@@ -911,9 +912,10 @@ export const restoreWorkers = (
 /**
  * Reads a restored document's frames. Chromium announces only the page's own commit: a same-site frame comes back
  * with its execution contexts alone, and the frame tree, which leaves out out-of-process frames, is what names it.
- * Those attach before the commit, and are attached once the tree's frames are in. The effect returned ends once the
- * frames are listed and `then` has run, or without waiting for either once a dialog opens, which holds the tree's reply
- * back, or the document is left.
+ * Those attach before the commit, and are attached once the tree's frames are in. Events fold in order meanwhile,
+ * and what they say of a frame not yet listed is kept over the tree. The effect returned ends once the frames are
+ * listed and `then` has run, or without waiting for either once a dialog opens, which holds the tree's reply back, or
+ * the document is left.
  */
 export const restoreFrames = (
   state: State,
@@ -923,51 +925,63 @@ export const restoreFrames = (
 ): Effect.Effect<void> => {
   const frame = document.frame
   const page = frame.page
-  const read = Deferred.makeUnsafe<void>()
-  page.restoring = read
+  const restoring: Restoring = { detached: new Set(), navigated: new Map() }
+  page.restoring = restoring
   const left = () => frame.removed || frame.document !== document
   const over = () => {
-    if (page.restoring === read) {
+    if (page.restoring === restoring) {
       page.restoring = undefined
       releaseAfterTraversal(state, page)
     }
   }
-  const unread: ProtocolClient.Synced = { through: 0, apply: Effect.void }
-  state.control.sync(
-    target.session,
-    Effect.gen(function*() {
-      const on = target.session
-      const { received, result } = yield* whileSwapping(on.sendSequenced(Page.getFrameTree()))
-      const tree = result.frameTree
-      // A page that has loaded another document since folds what it held, that commit among it
-      if (tree.frame.loaderId !== document.loaderId) return unread
-      // Chromium doesn't repeat a restored frame's lifecycle events unless asked
-      if (tree.childFrames !== undefined && tree.childFrames.length > 0) {
-        yield* whileSwapping(
-          Page.setLifecycleEventsEnabled({ enabled: true }).pipe(Protocol.on(on))
+  const on = Protocol.on(target.session)
+  const install = (tree: Page.FrameTree, received: number) => {
+    const visit = (node: Page.FrameTree, parent: FrameEntry) => {
+      const id = node.frame.id
+      if (restoring.detached.has(id)) return
+      let child = state.frames.get(id)
+      // A frame listed already was added, and maybe navigated, by events newer than what the tree shows
+      if (child === undefined) {
+        child = addFrame(state, id, parent, target)
+        commit(
+          state,
+          child,
+          frameDocument(restoring.navigated.get(id) ?? node.frame),
+          () => ({ _tag: "Adopted" }),
+          undefined,
+          "cdp:Page.getFrameTree",
+          received
         )
       }
-      return {
-        through: received,
-        apply: Effect.suspend(() => {
-          if (left() || target.ended) return Effect.void
-          // The page's own load isn't a new one, so the replay of its events reports nothing
-          document.readiness = "complete"
-          installTree(state, target, tree, true, received)
-          for (const orphan of target.orphans?.splice(0) ?? []) orphan.fold()
-          over()
-          return state.buffer.flush
-        })
-      } satisfies ProtocolClient.Synced
-    }).pipe(
-      // A read that fails leaves the restore with no same-site frames; it doesn't end the page's session
-      Effect.catchCause((cause) => Cause.hasInterruptsOnly(cause) ? Effect.failCause(cause) : Effect.succeed(unread))
-    ),
-    (method) => !frameStructure.has(method)
+      for (const each of node.childFrames ?? []) visit(each, child)
+    }
+    for (const each of tree.childFrames ?? []) visit(each, frame)
+    for (const orphan of target.orphans?.splice(0) ?? []) orphan.fold()
+  }
+  const read = whileSwapping(target.session.sendSequenced(Page.getFrameTree())).pipe(
+    Effect.flatMap(({ received, result }) => {
+      const tree = result.frameTree
+      const listed = state.control.run(Effect.suspend(() => {
+        if (left() || target.ended || tree.frame.loaderId !== document.loaderId) return Effect.void
+        // The page's own load isn't a new one, so the replay of its events below reports nothing
+        document.readiness = "complete"
+        install(tree, received)
+        over()
+        return state.buffer.flush
+      }))
+      // Chromium doesn't repeat a restored frame's lifecycle events unless asked
+      return tree.childFrames === undefined || tree.childFrames.length === 0
+        ? listed
+        : listed.pipe(Effect.andThen(Page.setLifecycleEventsEnabled({ enabled: true }).pipe(on)))
+    }),
+    // A read that fails leaves the restore with no same-site frames
+    Effect.ignore,
+    Effect.ensuring(state.control.run(Effect.suspend(() => {
+      over()
+      return state.buffer.flush
+    })))
   )
-  // Runs once the snapshot is applied, or the sync is over without one
-  const listed = state.control.settled(target.session).pipe(
-    Effect.andThen(state.buffer.run(over)),
+  const listed = read.pipe(
     Effect.andThen(Effect.suspend(() =>
       Effect.forEach(
         Array.from(state.targets.values()).filter((child) => child.kind === "iframe" && child.page === page),
@@ -987,16 +1001,6 @@ export const restoreFrames = (
     Effect.asVoid
   )
 }
-
-/** The events a frame tree accounts for. */
-const frameStructure: ReadonlySet<string> = new Set([
-  Page.frameAttached.method,
-  Page.frameDetached.method,
-  Page.frameNavigated.method,
-  Page.navigatedWithinDocument.method,
-  Page.documentOpened.method,
-  Page.lifecycleEvent.method
-])
 
 const snapshot = Effect.fnUntraced(function*(
   state: State,
