@@ -7,6 +7,7 @@
  * another way.
  */
 import type { DocumentEntry, HeldEvent, NavigableEntry, State } from "./state.ts"
+import * as Windows from "./windows.ts"
 
 /** Folds an event through the fold's handlers, as `register` was last given them. */
 let apply: (state: State, method: string, params: unknown, received: number | undefined) => void = () => {}
@@ -40,6 +41,8 @@ export const hold = (state: State, method: string, params: unknown, received: nu
   const { context, parent } = params as { readonly context: string; readonly parent?: string | null | undefined }
   const created = method === "browsingContext.contextCreated"
   if (created && (parent === null || parent === undefined)) return false
+  // Blank tabs, and contexts parked as possible ones, are no page's frames, and their ends can't wait
+  if (Windows.tracks(state, context) || (created && Windows.tracks(state, parent!))) return false
   const known = state.navigables.get(context) ?? (created ? state.navigables.get(parent!) : undefined)
   const event: HeldEvent = { method, params, received, applied: false }
   let held = false
