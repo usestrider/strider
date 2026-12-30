@@ -6198,7 +6198,8 @@ describe("BidiAdapter state", () => {
           yield* Fiber.interrupt(fiber)
           assert.strictEqual(drains, 1)
         } else {
-          assert(Option.isNone(yield* Navigation.traverse(state, page.id, -1)))
+          if (completion === "rejection") assert(Option.isNone(yield* Navigation.traverse(state, page.id, -1)))
+          else assert(Exit.isFailure(yield* Effect.exit(Navigation.traverse(state, page.id, -1))))
           assert.strictEqual(drains, 0)
         }
         assert.isEmpty(page.expected.list)
@@ -18185,17 +18186,20 @@ describe("Firefox history traversal whose reply times out", () => {
         handlers.apply("script.realmDestroyed", { realm: realm.bidi }, { state, received: 1 })
         apply("script.realmCreated", { realm: "R2", type: "window", origin: "http://past.example" })
       },
-      refuse: () => {
+      refuse: (first = "failure") => {
+        const closed = () => apply("browsingContext.userPromptClosed", { type: "beforeunload", accepted: false })
         apply("browsingContext.userPromptOpened", { type: "beforeunload", message: "Leave?", handler: "ignore" })
         navigation("navigationStarted", "back")
+        if (first === "answer") closed()
         navigation("navigationFailed", "back")
-        apply("browsingContext.userPromptClosed", { type: "beforeunload", accepted: false })
+        if (first === "failure") closed()
       }
     }
     const ended = (id: PageNavigation.Id) =>
       facts.filter((fact) => fact._tag === "NavigationEnded" && fact.navigation === id)
     /** Waits for the navigation's end, and returns it. */
     const outcome = Effect.fnUntraced(function*(id: PageNavigation.Id) {
+      yield* state.buffer.flush
       yield* state.buffer.waitFor(() => ended(id).length > 0 ? true : undefined)
       const [end] = ended(id)
       assert(end?._tag === "NavigationEnded")
@@ -18209,7 +18213,7 @@ describe("Firefox history traversal whose reply times out", () => {
     readonly navigation: (method: string, id: string) => void
     readonly apply: (method: string, params: object) => void
     readonly restore: () => void
-    readonly refuse: () => void
+    readonly refuse: (first?: "failure" | "answer") => void
   }
 
   it.effect("waits for a navigation still loading", () =>
@@ -18258,19 +18262,24 @@ describe("Firefox history traversal whose reply times out", () => {
       }))
   }
 
-  for (const prompt of ["before", "after"] as const) {
-    it.effect(`cancels a traversal whose prompt is dismissed ${prompt} the reply`, () =>
+  for (
+    const [prompt, first] of [["before", "failure"], ["before", "answer"], ["after", "failure"], [
+      "after",
+      "answer"
+    ]] as const
+  ) {
+    it.effect(`cancels a traversal whose prompt is dismissed ${prompt} the reply, ${first} first`, () =>
       Effect.gen(function*() {
         let calls = 0
         const { back, events, outcome, page, state } = yield* world((events) => {
           if (calls++ > 0) {
             events.navigation("navigationStarted", "again")
             events.restore()
-          } else if (prompt === "before") events.refuse()
+          } else if (prompt === "before") events.refuse(first)
           return timedOut
         })
         const id = yield* back
-        if (prompt === "after") events.refuse()
+        if (prompt === "after") events.refuse(first)
         const canceled = yield* outcome(id)
         assert(canceled._tag === "Canceled")
         assert.strictEqual(canceled.reason, "beforeunload")
@@ -18281,11 +18290,29 @@ describe("Firefox history traversal whose reply times out", () => {
       }))
   }
 
+  it.effect("keeps a traversal loading when a prompt opened after it started is dismissed", () =>
+    Effect.gen(function*() {
+      const { back, ended, events, outcome, state } = yield* world((events) => {
+        events.navigation("navigationStarted", "back")
+        return timedOut
+      })
+      const id = yield* back
+      // As a close of the page that runs beforeunload asks
+      events.apply("browsingContext.userPromptOpened", { type: "beforeunload", message: "Leave?", handler: "ignore" })
+      events.apply("browsingContext.userPromptClosed", { type: "beforeunload", accepted: false })
+      yield* state.buffer.flush
+      assert.lengthOf(ended(id), 0)
+      events.navigation("navigationCommitted", "back")
+      assert.strictEqual((yield* outcome(id))._tag, "Committed")
+    }))
+
   it.effect("fails when Firefox rejects the history entry's URL", () =>
     Effect.gen(function*() {
       const { page, state } = yield* world(() => failure("unsupported operation", "privileged URL"))
       const error = yield* Effect.flip(Navigation.traverse(state, page.id, -1))
-      assert(error._tag === "ProtocolError" && error.reason._tag === "Rejected")
-      assert.strictEqual(error.reason.code, "unsupported operation")
+      assert(error._tag === "AdapterError" && error.reason._tag === "Protocol")
+      const { reason } = error.reason.error
+      assert(reason._tag === "Rejected")
+      assert.strictEqual(reason.code, "unsupported operation")
     }))
 })

@@ -141,7 +141,7 @@ export const cancelRestoration = (navigable: NavigableEntry) => {
 
 /**
  * Releases the pending restoration's reservation without marking the navigable ambiguous: for a restoration whose
- * own navigation ended in the same document, which has no realm left to produce. Every other ending cancels it, since
+ * own navigation ended in the same document, or was refused, which has no realm left to produce. Other endings cancel it, since
  * a failed navigation's error page may still commit.
  */
 const finishRestoration = (navigable: NavigableEntry) => {
@@ -294,7 +294,8 @@ export const endNavigation = (
   Kit.endNavigation(state.buffer, navigation, outcome, evidence, (navigation) => {
     ended = true
     if (navigation.navigable.restoring?.navigation === navigation.id) {
-      if (outcome._tag === "SameDocument") finishRestoration(navigation.navigable)
+      // A refused one traversed nothing
+      if (outcome._tag === "SameDocument" || outcome._tag === "Canceled") finishRestoration(navigation.navigable)
       else cancelRestoration(navigation.navigable)
     }
     // A reload past the cache holds it until its document loads; any other outcome ends the hold
@@ -317,7 +318,10 @@ export const endNavigation = (
     const commandEnd = navigation.navigable.commandEnds.get(navigation.id)
     if (commandEnd !== undefined) Deferred.doneUnsafe(commandEnd, Effect.void)
     navigation.starts.clear()
-    if (outcome._tag === "Download" || outcome._tag === "NoContent" || outcome._tag === "SameDocument") {
+    if (
+      outcome._tag === "Download" || outcome._tag === "NoContent" || outcome._tag === "SameDocument" ||
+      outcome._tag === "Canceled"
+    ) {
       navigation.keptDocument = true
       // The window's new realm after an earlier download can have come while this one was in flight
       regainWindow(state, navigation.navigable)

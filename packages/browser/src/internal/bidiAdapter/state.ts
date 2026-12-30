@@ -533,6 +533,8 @@ export type ObligationEntry =
     readonly prompt: Dialog.PromptId
     readonly context: BrowsingContext.BrowsingContext
     readonly beforeUnload: boolean
+    /** The navigations its page had as it opened: a `beforeunload` prompt holds none of them. */
+    readonly announced: ReadonlySet<NavigationEntry>
   }
   | {
     readonly _tag: "FileChooser"

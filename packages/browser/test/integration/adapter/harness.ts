@@ -65,6 +65,11 @@ const routes: Record<string, Route> = {
   // Any page: its HTML is the `html` parameter
   "/fixture": (request, response) =>
     html(response, new URL(request.url ?? "/", "http://site").searchParams.get("html") ?? ""),
+  // Any page, as `/fixture`, that the browser requests again whenever it shows it from history without its cache
+  "/no-store": (request, response) => {
+    response.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" })
+    response.end(new URL(request.url ?? "/", "http://site").searchParams.get("html") ?? "")
+  },
   // Any page, as `/fixture`, under a referrer policy that sends no referrer
   "/no-referrer": (request, response) => {
     response.writeHead(200, { "content-type": "text/html; charset=utf-8", "referrer-policy": "no-referrer" })

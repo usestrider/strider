@@ -8356,6 +8356,26 @@ document.getElementById("form").addEventListener("submit", (event) => {
           }
         }), timeout)
 
+      // Stock WebKit refuses history traversal. Firefox answers the command after 1 s whether the page has loaded or not
+      if (name !== "WebKit") {
+        it.effect("back() waits for an earlier page whose server is slow to answer", () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { hold, origin } = yield* site
+            const page = yield* SharedContext.newPage
+            // An unload listener keeps the page out of the back/forward cache
+            const path = `/no-store?html=${encodeURIComponent("<script>onunload = () => {}</script>")}`
+            yield* page.goto(`${origin}${path}`, { waitUntil: "load" })
+            yield* page.goto(fixtureUrl(origin, "second"), { waitUntil: "load" })
+            const answer = yield* hold(path)
+            const back = yield* Effect.forkChild(page.back())
+            yield* Effect.sleep("1500 millis")
+            yield* answer
+            const navigation = Option.getOrThrow(yield* Fiber.join(back))
+            assert.strictEqual(navigation._tag, "Committed")
+            assert.strictEqual(yield* page.url, `${origin}${path}`)
+          })), timeout)
+      }
+
       // Firefox announces the original URL on a restore, before redirects and the page's own history updates.
       if (name === "Firefox") {
         it.effect("recognizes a restore after a redirect when pageshow replaces the URL", () =>
@@ -8371,6 +8391,34 @@ document.getElementById("form").addEventListener("submit", (event) => {
             const navigation = Option.getOrThrow(yield* page.back())
             assert.strictEqual(yield* page.url, `${origin}/after`)
             assert.strictEqual(navigation._tag, "Restored")
+          })), timeout)
+
+        it.effect("back() fails as canceled when its beforeunload prompt is dismissed", () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { origin } = yield* site
+            const page = yield* SharedContext.newPage
+            yield* page.goto(fixtureUrl(origin, "first"), { waitUntil: "load" })
+            yield* page.goto(
+              fixtureUrl(
+                origin,
+                "<button onclick=\"window.addEventListener('beforeunload', e => e.preventDefault())\">Edit</button>"
+              ),
+              { waitUntil: "load" }
+            )
+            yield* page.getByRole("button", { name: "Edit" }).click()
+            yield* Effect.scoped(Effect.gen(function*() {
+              const staying = yield* Dialog.handle(page, Dialog.dismissAll)
+              const canceled = yield* page.back().pipe(Deadline.within("5 seconds"), Effect.flip)
+              assert(Page.isPageError(canceled) && canceled.reason._tag === "NavigationCanceled", String(canceled))
+              assert.strictEqual(canceled.reason.why, "beforeunload")
+              yield* staying.handled.waitFor((count) =>
+                count === 1
+              ).pipe(Deadline.within("2 seconds"))
+            }))
+            // The refused traversal leaves the next one to go ahead
+            yield* Dialog.handle(page, Dialog.acceptAll)
+            const back = Option.getOrThrow(yield* page.back())
+            assert.strictEqual(back.url, fixtureUrl(origin, "first"))
           })), timeout)
       }
     })

@@ -1072,6 +1072,11 @@ export const traverse = Effect.fnUntraced(function*(state: State, id: L1Target.N
   return yield* Effect.gen(function*() {
     const exit = yield* Effect.exit(
       state.send(BrowsingContext.traverseHistory({ context: navigable.bidi, delta })).pipe(
+        // Firefox 158 starts the traversal, then answers `timeout` if it doesn't see the history index at the target
+        // within 1 s, as when the page is slow to load or adds an entry as it shows. The traversal goes on
+        Effect.catch((error) =>
+          error.reason._tag === "Rejected" && error.reason.code === "timeout" ? Effect.void : Effect.fail(error)
+        ),
         // Replies bypass the fold worker. Keep ownership until earlier observations are folded,
         // but fence it at receipt so events received later cannot claim it while the drain waits.
         Effect.provideService(ProtocolClient.ReplyReceived, (received) => {
@@ -1091,7 +1096,9 @@ export const traverse = Effect.fnUntraced(function*(state: State, id: L1Target.N
           error.reason.code === "no such history entry"
       )
       yield* release(noHistory)
-      return Option.none<PageNavigation.Id>()
+      if (noHistory) return Option.none<PageNavigation.Id>()
+      // Nothing says whether the command traversed
+      return yield* Kit.protocol(Effect.failCause(exit.cause))
     }
     let realm: RealmEntry | undefined
     yield* state.buffer.run(() => {

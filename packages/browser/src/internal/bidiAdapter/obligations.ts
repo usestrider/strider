@@ -42,6 +42,7 @@ import {
   settleChallenge,
   type State
 } from "./state.ts"
+import { endNavigation } from "./tree.ts"
 import * as Windows from "./windows.ts"
 
 // ── Paused requests ───────────────────────────────────────────────────────────────────────────────────────
@@ -382,7 +383,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         id: obligation,
         prompt,
         context: params.context,
-        beforeUnload: params.type === "beforeunload"
+        beforeUnload: params.type === "beforeunload",
+        announced: new Set(navigable.page.navigations.values())
       })
       state.buffer.emit({
         _tag: "ObligationOpened",
@@ -414,6 +416,19 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           const navigable = navigableOf(state, params.context)
           if (navigable !== undefined) {
             clearCloseRequests(navigable.page)
+            // A traversal announced since the prompt opened is the one it held, and staying ends it. Firefox reports
+            // its failure before or after the prompt's answer
+            for (const navigation of navigable.page.navigations.values()) {
+              if (!navigation.traversal || obligation.announced.has(navigation)) {
+                continue
+              }
+              endNavigation(
+                state,
+                navigation,
+                { _tag: "Canceled", reason: "beforeunload" },
+                "bidi:browsingContext.userPromptClosed"
+              )
+            }
           }
           // The blank tab the close added to keep its window goes again, leaving the page alone there, unless another
           // close of the page still needs it
