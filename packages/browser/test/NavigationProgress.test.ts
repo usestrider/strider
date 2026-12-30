@@ -155,7 +155,10 @@ describe("a navigation's progress", () => {
 
   const frame = "child" as Target.NavigableId
   const url = "https://example.test/first" as Url.Url
-  const started = (id: PageNavigation.Id, navigable: Target.NavigableId): Adapter.Fact => ({
+  const started = (
+    id: PageNavigation.Id,
+    navigable: Target.NavigableId
+  ): Extract<Adapter.Fact, { _tag: "NavigationStarted" }> => ({
     _tag: "NavigationStarted",
     navigable,
     navigation: id,
@@ -216,6 +219,65 @@ describe("a navigation's progress", () => {
       const back = Option.getOrThrow(yield* tab.back())
       assert.strictEqual(back.url, url)
     })).pipe(Effect.provideServiceEffect(BrowserClock.CurrentClock, Effect.map(Clock.Clock, BrowserClock.fromClock))))
+
+  // Firefox starts a traversal held by beforeunload without a URL, and a redirected one at the original URL.
+  // The returning iframe calls location.replace before the adapter can answer the page's command.
+  for (
+    const [reason, initial] of [
+      ["accepting beforeunload", "about:blank"],
+      ["a redirect", "https://example.test/redirect"]
+    ] as const
+  ) {
+    it.effect(`back reports the replaced iframe document's committed URL after ${reason}`, () =>
+      Effect.scoped(Effect.gen(function*() {
+        const { attach, sink } = yield* Model.make()
+        const fake = yield* Fake.connect([], {
+          info: new Browser.Info(Fake.info),
+          capabilities: new Browser.CapabilitySet({ entries: Fake.capabilities })
+        })(sink)
+        const document = "returning" as Target.DocumentId
+        const next = "next" as PageNavigation.Id
+        const later = "https://example.test/later" as Url.Url
+        const commit = {
+          _tag: "DocumentCommitted",
+          document,
+          navigable: frame,
+          url,
+          origin: "https://example.test",
+          name: Option.none(),
+          createdBy: { _tag: "Navigation", navigation },
+          replaced: Option.none(),
+          evidence: "bidi:browsingContext.navigationCommitted"
+        } satisfies Adapter.Fact
+        const facts: Array<Adapter.Fact> = [
+          { ...started(navigation, frame), url: initial as Url.Url, initiatedAs: "crossDocument" },
+          commit,
+          {
+            _tag: "NavigationEnded",
+            navigation,
+            outcome: { _tag: "Committed", document, response: Option.none() },
+            evidence: commit.evidence
+          },
+          { ...started(next, frame), url: later, initiatedAs: "crossDocument" },
+          {
+            ...commit,
+            document: "replacement" as Target.DocumentId,
+            url: later,
+            createdBy: { _tag: "Navigation", navigation: next },
+            replaced: Option.some(document)
+          }
+        ]
+        const model = yield* attach({
+          ...fake,
+          traverse: () => Effect.forEach(facts, sink, { discard: true }).pipe(Effect.as(Option.some(navigation)))
+        })
+        const browser = yield* BrowserImpl.make(model)
+        const tab = yield* browser.newPage()
+        yield* sink({ _tag: "FrameAdded", frame, page: tab.id, parent: tab.id })
+        const back = Option.getOrThrow(yield* tab.back())
+        assert.strictEqual(back.url, url)
+      })).pipe(Effect.provideServiceEffect(BrowserClock.CurrentClock, Effect.map(Clock.Clock, BrowserClock.fromClock))))
+  }
 
   /**
    * A page with an iframe, whose `back()` the adapter answers after `replied`'s facts, and then the rest of the
