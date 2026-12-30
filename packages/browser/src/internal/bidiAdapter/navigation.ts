@@ -38,6 +38,7 @@ import {
   sendInRealm,
   type State
 } from "./state.ts"
+import * as SubframeTraversal from "./subframeTraversal.ts"
 import {
   aheadOf,
   cancelRestoration,
@@ -78,6 +79,7 @@ const updateDocument = (
       expected,
       keeps
     )
+  if (navigable.page !== navigable) navigable.page.restoring?.frames?.updated(navigation, url)
   document.url = url
   document.urls.add(url)
   state.buffer.emit({
@@ -94,6 +96,34 @@ const updateDocument = (
     `bidi:browsingContext.${via === "fragment" ? "fragmentNavigated" : "historyUpdated"}`
   )
 }
+
+/**
+ * Asks a committed iframe document how it was navigated to, in Strider's own world. The command names the context, so
+ * whichever document is there by then answers: the answer counts only if its realm is the committed document's.
+ */
+const readNavigationType = (
+  state: State,
+  navigable: NavigableEntry,
+  frames: SubframeTraversal.Watch,
+  navigation: NavigationEntry,
+  document: L1Target.DocumentId
+) =>
+  state.send(Script.evaluate({
+    expression: "performance.getEntriesByType('navigation')[0]?.type",
+    target: { context: navigable.bidi, sandbox: WorldNames.wire(state.worlds, "__strider_utility__") },
+    awaitPromise: false,
+    resultOwnership: "none"
+  })).pipe(
+    // The realm that answered is announced before the reply
+    Effect.tap(() => state.root().drainObserved),
+    Effect.map((result) =>
+      result.type === "success" && result.result.type === "string"
+        ? { realm: result.realm, type: result.result.value }
+        : undefined
+    ),
+    Effect.orElseSucceed(() => undefined),
+    Effect.flatMap((answer) => state.buffer.run(() => frames.read(navigation, document, answer)))
+  )
 
 const sameDocument = (
   state: State,
@@ -248,6 +278,12 @@ const committed = (state: State, navigable: NavigableEntry, params: BrowsingCont
     "bidi:browsingContext.navigationCommitted"
   )
   document.committedAt = params.timestamp
+  if (navigable.page !== navigable) {
+    const frames = navigable.page.restoring?.frames
+    if (frames?.committed(navigation) === true) {
+      state.buffer.later(readNavigationType(state, navigable, frames, navigation, document.id))
+    }
+  }
   document.navigationStarts = new Map(navigation.starts)
   endNavigation(
     state,
@@ -558,7 +594,8 @@ const started = (state: State, navigable: NavigableEntry, params: BrowsingContex
   }
   // The newest beforeunload prompt open on the page holds what starts now. Firefox announces the start of a held
   // navigation, and of a close, with no URL
-  const prompt = navigable.page === navigable
+  // An iframe's matters only to a traversal of the page that may have made it
+  const prompt = navigable.page === navigable || navigable.page.restoring?.frames !== undefined
     ? Array.from(state.obligations.values()).findLast((open) =>
       open._tag === "Prompt" && open.beforeUnload && navigableOf(state, open.context) === navigable
     )
@@ -981,8 +1018,8 @@ export const traverse = Effect.fnUntraced(function*(state: State, id: L1Target.N
   const navigable = yield* navigableById(state, id)
   // An unannounced realm cannot distinguish overlapping traversals. Invalidated commands remain
   // in traversalCommands until their replies, so a third command cannot silently regain ownership.
-  const ambiguous = navigable.restorationAmbiguous || navigable.restoring !== undefined ||
-    navigable.traversalCommands.size > 0
+  const overlapping = navigable.restoring !== undefined || navigable.traversalCommands.size > 0
+  const ambiguous = navigable.restorationAmbiguous || overlapping
   cancelRestoration(navigable)
   yield* settleCache(state, navigable)
   const navigation = Kit.expect(state.ids, navigable.expected, "", "traversal")
@@ -1062,8 +1099,11 @@ export const traverse = Effect.fnUntraced(function*(state: State, id: L1Target.N
     // All came after a successful reply, so they are the page's own and no traversal is left to hear from
     else for (const update of unclaimed.splice(0)) updateDocument(state, navigable, update, null)
   }
+  const released = Deferred.makeUnsafe<void>()
   const restoration = {
     navigation,
+    // An earlier traversal whose reply is still to come may be what moves an iframe
+    frames: overlapping ? undefined : SubframeTraversal.make(state.navigables.values(), navigable),
     sameDocumentThrough: undefined as number | undefined,
     answered: false,
     timedOut: false,
@@ -1081,6 +1121,7 @@ export const traverse = Effect.fnUntraced(function*(state: State, id: L1Target.N
     release: () => {
       disown()
       RestoredEvents.release(state, restoration.held)
+      Deferred.doneUnsafe(released, Effect.void)
     },
     arrived: (realm: RealmEntry) => {
       if (replied) state.buffer.later(complete(realm))
@@ -1129,23 +1170,60 @@ export const traverse = Effect.fnUntraced(function*(state: State, id: L1Target.N
   // is pending. A late reply may use its own surviving record, but can never install one again.
   navigable.restoring = restoration
   navigable.traversalCommands.add(navigation)
+  /** Gives up the page's reservation: the command moved nothing in the page's own frame. */
+  const settle = (stayed: boolean) => {
+    Kit.unexpect(navigable.expected, navigation)
+    if (navigable.restoring === restoration) {
+      // Do not clear ambiguity that already existed, or disregard a navigation the browser positively announced.
+      if (stayed) {
+        restoration.release()
+        navigable.restoring = undefined
+      } else cancelRestoration(navigable)
+    }
+    if (stayed && !navigable.removed) {
+      regainWindow(state, navigable)
+      reclaimPendingSandboxes(state, navigable)
+    }
+  }
   const release = (noHistory: boolean) =>
     state.buffer.run(() => {
-      Kit.unexpect(navigable.expected, navigation)
       // Only a `no such history entry` rejection with no announced navigation proves the command did not traverse.
-      const stayed = noHistory && ![...navigable.navigations.values()].some((entry) => entry.id === navigation)
-      if (navigable.restoring === restoration) {
-        // Do not clear ambiguity that already existed, or disregard a navigation the browser positively announced.
-        if (stayed) {
-          restoration.release()
-          navigable.restoring = undefined
-        } else cancelRestoration(navigable)
-      }
-      if (stayed && !navigable.removed) {
-        regainWindow(state, navigable)
-        reclaimPendingSandboxes(state, navigable)
-      }
+      settle(noHistory && ![...navigable.navigations.values()].some((entry) => entry.id === navigation))
     })
+  /** Whether the page's own frame has shown the traversal is its own, or something has ended the wait for it. */
+  const claimed = () =>
+    navigable.restoring !== restoration || navigable.removed || pendingRealm() !== undefined ||
+    (!ambiguous && !navigable.expected.list.some((expected) => expected.id === navigation))
+  const passes = ({ url }: HistoryUpdate) => navigable.document!.urls.has(url) && navigable.document!.url !== url
+  const beforeReply = ({ received }: HistoryUpdate) => {
+    const through = restoration.sameDocumentThrough
+    return received === undefined || through === undefined || received < through
+  }
+  /** Waits until it is told whether an iframe made the traversal, and if one did, returns its navigation. */
+  const inFrame = Effect.fnUntraced(function*(frames: SubframeTraversal.Watch) {
+    yield* state.buffer.run(() => {
+      frames.replied()
+      if (claimed() || ambiguous || RestoredEvents.replaced(navigable.document!)) return
+      if (restoration.timedOut) return answer()
+      // One that returns to a URL the page's document has had is the page's, whatever an iframe did
+      const index = unclaimed.findIndex((update) => passes(update) && beforeReply(update))
+      if (index < 0) return
+      // Those received before it are the page's own, applied first, as received
+      for (const update of unclaimed.splice(0, index)) updateDocument(state, navigable, update, null, true)
+      claim(unclaimed.shift()!)
+    })
+    const verdict = () =>
+      claimed() ? "none" as const : frames.verdict(restoration.timedOut, unclaimed.some(beforeReply))
+    yield* Effect.raceFirst(state.buffer.waitFor(verdict), Deferred.await(released))
+    let moved: PageNavigation.Id | undefined
+    yield* state.buffer.run(() => {
+      const found = claimed() ? undefined : verdict()
+      if (found === undefined || found === "none") return
+      moved = found.id
+      settle(true)
+    })
+    return moved
+  })
   return yield* Effect.gen(function*() {
     const exit = yield* Effect.exit(
       state.send(BrowsingContext.traverseHistory({ context: navigable.bidi, delta })).pipe(
@@ -1180,6 +1258,10 @@ export const traverse = Effect.fnUntraced(function*(state: State, id: L1Target.N
       if (noHistory) return Option.none<PageNavigation.Id>()
       // Nothing says whether the command traversed
       return yield* Kit.protocol(Effect.failCause(exit.cause))
+    }
+    if (restoration.frames !== undefined) {
+      const moved = yield* inFrame(restoration.frames)
+      if (moved !== undefined) return Option.some(moved)
     }
     let realm: RealmEntry | undefined
     yield* state.buffer.run(() => {
