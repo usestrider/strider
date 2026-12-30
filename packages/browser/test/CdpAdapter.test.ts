@@ -12687,6 +12687,8 @@ describe("CDP settings that frames of a renderer share", () => {
     ) {
       const browser = yield* makeBrowser
       const commands: Array<Sent> = []
+      let holdCpu = false
+      let cpu: Sent | undefined
       let hold = false
       let holdSibling = false
       const moved = new Map<string, string>()
@@ -12696,6 +12698,10 @@ describe("CDP settings that frames of a renderer share", () => {
         while (true) {
           const command = yield* browser.next
           commands.push(command)
+          if (holdCpu && command.sessionId === "S2" && command.method === "Emulation.setCPUThrottlingRate") {
+            cpu = command
+            continue
+          }
           if (hold && command.sessionId === "S2" && command.method === "Runtime.getIsolateId") {
             pending = command
             continue
@@ -12796,7 +12802,20 @@ describe("CDP settings that frames of a renderer share", () => {
         moved.set("S2", "next")
         yield* navigate("next")
       })
-      return { commands, detach, move, moveAgain, moveWhileSiblingBusy, since }
+      const leaveDuringRestore = Effect.gen(function*() {
+        yield* navigate("first")
+        holdCpu = true
+        yield* detach(3)
+        assert.isDefined(cpu)
+        holdCpu = false
+        // The isolate reply arrived, but the restore still holds the override lock.
+        moved.set("S2", "next")
+        yield* navigate("next")
+        yield* browser.receive({ id: cpu!.id, sessionId: "S2", result: {} })
+        yield* browser.delivered
+        yield* drain
+      })
+      return { commands, detach, leaveDuringRestore, move, moveAgain, moveWhileSiblingBusy, since }
     }
   )
 
@@ -12820,6 +12839,18 @@ describe("CDP settings that frames of a renderer share", () => {
         })
       ))
   }
+
+  it.effect("leave scripts alone when a frame moves while its toggle waits for the override lock", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const { leaveDuringRestore, since } = yield* framed(drain, ["main", "first", "first"], settings)
+        yield* leaveDuringRestore
+        const scripts = since().filter((command) =>
+          command.sessionId === "S2" && command.method === "Emulation.setScriptExecutionDisabled"
+        )
+        assert.deepStrictEqual(scripts.map((command) => command.params), [])
+      })
+    ))
 
   it.effect("send a moved frame its locale while a frame it left hasn't answered", () =>
     withProtocolScheduler((drain) =>
