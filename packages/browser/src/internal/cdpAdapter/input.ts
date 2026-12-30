@@ -959,16 +959,6 @@ export const dispatchInput = Effect.fnUntraced(
     // write is the evidence it was delivered
     let lastWritten = false
     let terminal = false
-    // A command's session ending after the call's last command was written says nothing was lost
-    const delivered = <R>(effect: Effect.Effect<void, Protocol.ProtocolError, R>) =>
-      Effect.catchIf(
-        effect,
-        (error) => lastWritten && error.reason._tag === "SessionEnded",
-        () =>
-          Effect.sync(() => {
-            terminal = true
-          })
-      )
     const write = <M extends string, P>(
       commands: readonly [Protocol.Command<M, P, void>, ...ReadonlyArray<Protocol.Command<M, P, void>>],
       session: ProtocolClient.Session,
@@ -979,7 +969,16 @@ export const dispatchInput = Effect.fnUntraced(
         ? session.sendOrdered(commands, () => {
           lastWritten = true
           onWritten?.()
-        }).pipe(delivered, protocol(session))
+        }).pipe(
+          Effect.catchIf(
+            (error) => lastWritten && error.reason._tag === "SessionEnded",
+            () =>
+              Effect.sync(() => {
+                terminal = true
+              })
+          ),
+          protocol(session)
+        )
         : protocol(session)(
           commands.length === 1 && onWritten === undefined
             ? Protocol.on(commands[0], session)
@@ -1189,7 +1188,6 @@ export const dispatchInput = Effect.fnUntraced(
             pressWritten()
             Deferred.doneUnsafe(startOut, Effect.void)
           }).pipe(
-            delivered,
             protocol(on.target.session),
             pointerCommand(on.target),
             Effect.tap(() => Effect.sync(onStartAnswered)),
@@ -1210,7 +1208,15 @@ export const dispatchInput = Effect.fnUntraced(
           )
           yield* restore(Fiber.join(starting).pipe(Effect.andThen(Fiber.join(ending))))
         })
-      ).pipe(Effect.scoped)
+      ).pipe(
+        Effect.scoped,
+        // The end's write says nothing of a start that was never answered, so the tap fails with the start
+        Effect.tapError(() =>
+          Effect.sync(() => {
+            terminal = false
+          })
+        )
+      )
     // From here each event is answered before the next is sent, except a tap's end, so what was done is known too
     Gestures.answered(events, 0)
     const gesture = Effect.fnUntraced(function*(from: number, only?: "Key") {

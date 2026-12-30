@@ -238,6 +238,21 @@ export const events = (name: string, backend: Layer.Layer<Browser.Browser, unkno
           }))
         }), timeout)
 
+      it.effect("completes a tap whose touchstart closes its popup", () =>
+        Effect.gen(function*() {
+          if (!(yield* supports("input.touch"))) return
+          const { url } = yield* fixture((origin) =>
+            opener("Open", fixtureUrl(origin, `<button ontouchstart="window.close()">Close</button>`))
+          )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url)
+            const popup = yield* openPopup(page)
+            yield* popup.getByRole("button", { name: "Close" }).tap()
+            assert.strictEqual((yield* popup.closed)._tag, "PageClosed")
+          }))
+        }), timeout)
+
       it.effect("completes a click whose release closes its popup with a child frame", () =>
         Effect.gen(function*() {
           const { url } = yield* fixture((origin) =>

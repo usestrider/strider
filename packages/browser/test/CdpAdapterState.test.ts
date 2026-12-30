@@ -1346,25 +1346,61 @@ describe("CDP input into an iframe that goes away", () => {
       }).pipe(Effect.scoped)
     ))
 
-  it.effect("completes a tap whose page takes its end and then loses the start's reply", () =>
+  for (
+    const [title, why, answer] of [
+      ["fails a tap whose frame crashes with both touches unanswered", "crashed", "Protocol"],
+      ["fails a tap whose connection is lost with both touches unanswered", "connectionLost", "Protocol"],
+      // The guard says whether the touch landed
+      ["leaves a tap to the guard where its iframe goes with both touches unanswered", "detached", { presses: 1 }]
+    ] as const
+  ) {
+    it.effect(title, () =>
+      Effect.gen(function*() {
+        const { sent, child, dispatch, frame, state } = yield* setup("never", "stays")
+        const bothWritten = Deferred.makeUnsafe<void>()
+        const over = Deferred.makeUnsafe<void>()
+        const childSession = child.session as ProtocolClient.Session
+        const original = childSession.send
+        Object.assign(childSession, {
+          send: (command: Protocol.Command<string, unknown, unknown>) =>
+            original(command).pipe(
+              Effect.tap(() =>
+                (command.params as { readonly type?: string }).type === "touchEnd"
+                  ? Deferred.succeed(bothWritten, undefined)
+                  : Effect.void
+              ),
+              Effect.andThen(Deferred.await(over)),
+              Effect.andThen(
+                Effect.fail(new Protocol.ProtocolError({ reason: new Protocol.SessionEnded({ why }) }))
+              )
+            )
+        })
+        const events = [...tap]
+        const running = yield* Effect.forkChild(Effect.exit(dispatch(events, true)))
+        yield* Deferred.await(bothWritten)
+        if (why === "crashed") {
+          const handlers = Targets.register(Kit.handlers<State.Event>())
+          handlers.apply("Inspector.targetCrashed", {}, { state, target: child, received: 1 })
+        } else if (why === "detached") {
+          Tree.removeFrame(state, frame, new Target.FrameDetached({}), "test")
+          child.ended = true
+          state.targets.delete(childSession)
+        }
+        yield* Deferred.succeed(over, undefined)
+        const exit = yield* Fiber.join(running)
+        if (answer === "Protocol") {
+          const error = yield* Effect.flip(exit)
+          assert.strictEqual(error.reason._tag, answer)
+        } else assert.deepStrictEqual(yield* exit, answer)
+        assert.deepStrictEqual(sent, ["child touchStart", "child touchEnd"])
+        assert.deepStrictEqual(owedAfter(Input.make(), events), [])
+      }).pipe(Effect.scoped))
+  }
+
+  it.effect("completes a tap whose start was answered and whose session ends under its end", () =>
     Effect.gen(function*() {
-      const { sent, child, dispatch } = yield* setup("never", "stays")
-      const ended = Deferred.makeUnsafe<void>()
-      const childSession = child.session as ProtocolClient.Session
-      const original = childSession.send
-      Object.assign(childSession, {
-        send: (command: Protocol.Command<string, unknown, unknown>) =>
-          original(command).pipe(Effect.andThen((reply) => {
-            const { type } = command.params as { readonly type?: string }
-            if (type === "touchEnd") return Deferred.succeed(ended, undefined).pipe(Effect.as(reply))
-            return type === "touchStart"
-              ? Deferred.await(ended).pipe(Effect.andThen(Effect.fail(
-                new Protocol.ProtocolError({ reason: new Protocol.SessionEnded({ why: "detached" }) })
-              )))
-              : Effect.succeed(reply)
-          }))
-      })
-      assert.isUndefined(yield* dispatch(tap, false))
+      const { sent, dispatch } = yield* setup("touchEnd", "removed")
+      assert.isUndefined(yield* dispatch(tap, true))
       assert.deepStrictEqual(sent, ["child touchStart", "child touchEnd"])
     }).pipe(Effect.scoped))
 
