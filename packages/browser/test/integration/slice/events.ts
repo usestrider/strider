@@ -37,7 +37,13 @@ import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
 import { TestClock } from "effect/testing"
 import { site } from "../adapter/harness.ts"
-import { answersAlertInSameProcessPopup, supports, workerEndsWithSelfClosedPage } from "./capabilities.ts"
+import {
+  answersAlertInSameProcessPopup,
+  completesModifiedClosingClick,
+  completesModifiedClosingTap,
+  supports,
+  workerEndsWithSelfClosedPage
+} from "./capabilities.ts"
 import * as SharedContext from "./sharedContext.ts"
 
 const timeout = 60_000
@@ -238,6 +244,8 @@ export const events = (name: string, backend: Layer.Layer<Browser.Browser, unkno
           }))
         }), timeout)
 
+      // An action completes once its own input closes its page. For a tap that is the touch down, whatever becomes of
+      // the touch up, and of the release of a modifier held for the gesture
       it.effect("completes a tap whose touchstart closes its popup", () =>
         Effect.gen(function*() {
           if (!(yield* supports("input.touch"))) return
@@ -255,6 +263,68 @@ export const events = (name: string, backend: Layer.Layer<Browser.Browser, unkno
             yield* page.goto(url)
             const popup = yield* openPopup(page)
             yield* popup.getByRole("button", { name: "Close" }).tap()
+            assert.strictEqual((yield* popup.closed)._tag, "PageClosed")
+          }))
+        }), timeout)
+
+      it.effect(
+        "completes a tap in a cross-site frame whose message closes its popup",
+        () =>
+          Effect.gen(function*() {
+            if (!(yield* supports("input.touch"))) return
+            const { crossSite, origin } = yield* site
+            // The frame asks its page to close: a browser can refuse a cross-site frame's own `top.close()`
+            const inner =
+              `<button>Close</button><script>addEventListener("touchstart",()=>parent.postMessage("close","*"))</script>`
+            const popupUrl = fixtureUrl(
+              origin,
+              `<iframe src="${
+                fixtureUrl(crossSite, inner)
+              }"></iframe><script>addEventListener("message",()=>window.close())</script>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(fixtureUrl(origin, opener("Open", popupUrl)))
+              const popup = yield* openPopup(page)
+              yield* popup.frame(popup.locator("iframe")).getByRole("button", { name: "Close" }).tap()
+              assert.strictEqual((yield* popup.closed)._tag, "PageClosed")
+            }))
+          }),
+        timeout
+      )
+
+      it.effect("completes a tap with a modifier whose touchstart closes its popup", () =>
+        Effect.gen(function*() {
+          if (!completesModifiedClosingTap[name as keyof typeof completesModifiedClosingTap]) return
+          const { url } = yield* fixture((origin) =>
+            opener(
+              "Open",
+              fixtureUrl(
+                origin,
+                `<button>Close</button><script>addEventListener("touchstart",()=>window.close())</script>`
+              )
+            )
+          )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url)
+            const popup = yield* openPopup(page)
+            yield* popup.getByRole("button", { name: "Close" }).tap({ modifiers: ["Shift"] })
+            assert.strictEqual((yield* popup.closed)._tag, "PageClosed")
+          }))
+        }), timeout)
+
+      it.effect("completes a click with a modifier whose release closes its popup", () =>
+        Effect.gen(function*() {
+          if (!completesModifiedClosingClick[name as keyof typeof completesModifiedClosingClick]) return
+          const { url } = yield* fixture((origin) =>
+            opener("Open", fixtureUrl(origin, `<button onclick="window.close()">Close</button>`))
+          )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url)
+            const popup = yield* openPopup(page)
+            yield* popup.getByRole("button", { name: "Close" }).click({ modifiers: ["Shift"] })
             assert.strictEqual((yield* popup.closed)._tag, "PageClosed")
           }))
         }), timeout)

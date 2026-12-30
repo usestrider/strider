@@ -1,0 +1,161 @@
+/**
+ * Holds a page's request routes over a cross-site iframe that may be moving to its parent's renderer. The new
+ * document takes the interception of the iframe's own session, which ends with the move, and the parent's reaches it
+ * only once sent after its commit. Until then the browser's session intercepts, from the pause of the iframe's
+ * document request on: it sees every page's requests, and continues those that aren't the moved frame's.
+ */
+import * as Effect from "effect/Effect"
+import * as Fetch from "../../cdp/Fetch.ts"
+import type * as Network from "../../cdp/Network.ts"
+import * as Protocol from "../../protocol/Protocol.ts"
+import * as Urls from "../urls.ts"
+import { type FrameEntry, type PageEntry, placement, type State, type TargetEntry } from "./state.ts"
+
+export interface Move {
+  /** The iframe's session when its document request paused. */
+  readonly target: TargetEntry
+  readonly page: PageEntry
+  /** Set once the parent's session intercepts the new document. */
+  done: boolean
+  /** The new document's loader id, which is its request's network id. */
+  readonly loader: string
+  /**
+   * The new document's and its frames' requests reported before the parent's session intercepted the document, and not
+   * yet answered or ended, each with its frame's id. They were made under the old loaders, as are their redirects, so
+   * only the browser's session pauses them.
+   */
+  readonly waiting: Map<string, string>
+}
+
+const patterns = (state: State, page: PageEntry) => state.registry.intercepts(placement(page)).request
+
+const holding = (state: State) =>
+  [...state.obligations.values()].some((entry) => entry._tag === "PausedRequest" && entry.through !== undefined) ||
+  [...state.undecidedPauses.values()].some((pause) => pause.through !== undefined)
+
+/**
+ * Drops the moves that are over, and sends the browser's session what the others want. Disabling sends whatever the
+ * session has paused to the server, so it waits until no route has a request of its own to answer.
+ */
+export const sync = (state: State): void => {
+  if (state.moves.size === 0 && state.browserIntercepts === "" && state.ownPauses.size === 0) return
+  const held = holding(state)
+  for (const [frameId, move] of state.moves) {
+    // A frame that has gone takes its requests with it, whether or not the browser reports their end
+    for (const [requestId, from] of move.waiting) if (!state.frames.has(from)) move.waiting.delete(requestId)
+    const frame = state.frames.get(frameId)
+    if (move.page.ended || frame === undefined || frame.removed || (move.done && move.waiting.size === 0 && !held)) {
+      state.moves.delete(frameId)
+    }
+  }
+  for (const [requestId, from] of state.ownPauses) {
+    if (movedFrame(state, from) === undefined) state.ownPauses.delete(requestId)
+  }
+  if (state.moves.size === 0 && held) return
+  const moves = [...state.moves.values()]
+  // A redirect of a request whose headers a route changed carries the change, whatever its URL
+  const carrying = moves.some((move) => [...move.waiting.keys()].some((requestId) => state.carried.has(requestId)))
+  const wanted = carrying ? ["*"] : [...new Set(moves.flatMap((move) => patterns(state, move.page)))]
+  const key = wanted.length === 0 ? "" : JSON.stringify(wanted)
+  if (key === state.browserIntercepts) return
+  state.browserIntercepts = key
+  // Started at once, so it is written before the paused document request is continued. A browser that refuses it
+  // leaves the new document's first requests unrouted, and nothing else
+  const on = Protocol.on(state.root())
+  state.buffer.start(
+    wanted.length === 0
+      ? Fetch.disable().pipe(on, Effect.ignore)
+      : Fetch.enable({ patterns: wanted.map((urlPattern) => ({ urlPattern, requestStage: "Request" as const })) })
+        .pipe(on, Effect.ignore)
+  )
+}
+
+/** A pause on a page's or frame's own session: remembers it, and opens a move for an iframe's own document. */
+export const ownPause = (state: State, target: TargetEntry, params: Fetch.RequestPausedParams): void => {
+  if (params.responseStatusCode !== undefined || params.responseErrorReason !== undefined) return
+  if (
+    target.kind === "iframe" && target.page !== undefined && params.resourceType === "Document" &&
+    params.networkId !== undefined &&
+    target.frame?.frameId === params.frameId && patterns(state, target.page).length > 0
+  ) {
+    state.moves.set(params.frameId, {
+      target,
+      page: target.page,
+      done: false,
+      loader: params.networkId,
+      waiting: new Map()
+    })
+    sync(state)
+  }
+  // The browser's session pauses it again once continued, where the frame is one that may be moving
+  if (params.networkId === undefined || movedFrame(state, params.frameId) === undefined) return
+  state.ownPauses.set(params.networkId, params.frameId)
+}
+
+/** The frame a move is open for, at or above `frameId`. */
+const movedFrame = (state: State, frameId: string | undefined) => {
+  let frame: FrameEntry | undefined = frameId === undefined ? undefined : state.frames.get(frameId)
+  while (frame !== undefined && !state.moves.has(frame.frameId)) frame = frame.parent
+  return frame
+}
+
+/** A request a page's or frame's session reports, whose redirects the browser's session may have to pause. */
+export const reported = (state: State, params: Network.RequestWillBeSentParams): void => {
+  if (state.moves.size === 0 || params.frameId === undefined) return
+  const frame = movedFrame(state, params.frameId)
+  if (frame === undefined) return
+  const move = state.moves.get(frame.frameId)!
+  // The frame's own requests are the new document's by their loader: the old document's aren't waited for
+  if (move.done || params.requestId === move.loader) return
+  if (params.frameId === frame.frameId && params.loaderId !== move.loader) return
+  if (!Urls.answeredLocally(params.request.url)) move.waiting.set(params.requestId, params.frameId)
+}
+
+/** A request answered or finished, which no redirect follows and which is past the browser's session's pause. */
+export const answered = (state: State, requestId: string): void => {
+  if (state.moves.size === 0) return
+  state.ownPauses.delete(requestId)
+  failed(state, requestId)
+}
+
+/**
+ * A request reported failed, which no redirect follows. The report can be of a renderer's abort that comes before the
+ * browser's session pauses the request, so its pause on its own session stays remembered.
+ */
+export const failed = (state: State, requestId: string): void => {
+  if (state.moves.size === 0) return
+  for (const move of state.moves.values()) move.waiting.delete(requestId)
+  sync(state)
+}
+
+/**
+ * The session to answer a pause of the browser's session for: the one that owns the moved frame now, or none for a
+ * request to continue as it is, being another frame's or already paused on its own session. The caller syncs once
+ * the pause is held.
+ */
+export const movedTo = (state: State, params: Fetch.RequestPausedParams): TargetEntry | undefined => {
+  const own = params.networkId !== undefined && state.ownPauses.delete(params.networkId)
+  const frame = movedFrame(state, params.frameId)
+  if (frame === undefined || own) return undefined
+  return frame.owner === state.moves.get(frame.frameId)!.target ? undefined : frame.owner
+}
+
+/** The parent's session intercepts the frame's new document now. */
+export const settled = (state: State, frameId: string): void => {
+  const move = state.moves.get(frameId)
+  if (move === undefined) return
+  move.done = true
+  sync(state)
+}
+
+/** The frame committed in a session of its own, so it moved nowhere the parent's session has to reach. */
+export const stayed = (state: State, frameId: string): void => {
+  if (state.moves.delete(frameId)) sync(state)
+}
+
+/** The iframe's own session saw its navigation end with nothing committed, so it stays where it was. */
+export const stopped = (state: State, target: TargetEntry, frameId: string): void => {
+  if (state.moves.get(frameId)?.target === target && state.frames.get(frameId)?.owner === target) {
+    stayed(state, frameId)
+  }
+}

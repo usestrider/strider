@@ -29,6 +29,7 @@ import * as HttpServerResponse from "effect/http/HttpServerResponse"
 import * as Option from "effect/Option"
 import * as Queue from "effect/Queue"
 import * as Redacted from "effect/Redacted"
+import * as Result from "effect/Result"
 import * as Schema from "effect/Schema"
 import * as Scope from "effect/Scope"
 import type * as CapturePolicy from "../ai/CapturePolicy.ts"
@@ -867,42 +868,78 @@ export const makeSession = Effect.fnUntraced(function*(options: Options) {
             const { runtime, entry } = Handles.page(page)
             const record = yield* Operation.record
             const token = String(record.id)
-            let stopped = false
-            yield* Effect.acquireUseRelease(
-              runtime.model.documentOf(entry.id),
-              (document) =>
-                Effect.gen(function*() {
-                  if (Option.isSome(document)) {
-                    yield* Runtime.sendToDocument(runtime, entry, document.value, {
-                      op: "validationStart",
-                      token,
-                      full: capture.snapshotText === "full"
-                    }, record.id).pipe(Effect.catchCause(() => Effect.succeedNone))
-                  }
-                  yield* locator.click()
-                  // Optional feedback shares the click's deadline and interruption. Only this fiber may
-                  // publish it; a late cleanup response must never enter a later call's digest.
-                  if (Option.isNone(document)) return
-                  const response = yield* Runtime.sendToDocument(runtime, entry, document.value, {
-                    op: "validationStop",
-                    token
-                  }, record.id).pipe(Effect.catchCause(() => Effect.succeedNone))
-                  if (Option.isSome(response) && response.value._tag === "Validation") {
-                    stopped = true
-                    for (const line of response.value.lines) note(`${name} validation observed during click: ${line}`)
-                  }
-                }),
-              (document) =>
-                Option.isNone(document) || stopped ? Effect.void : Effect.gen(function*() {
-                  const cleanup = yield* Operation.record
-                  yield* Runtime.releaseInDocument(runtime, document.value, { op: "validationStop", token }, cleanup.id)
-                }).pipe(
-                  Operation.named("Toolkit.click.validationCleanup", { attributes: { "browser.page.id": entry.id } }),
-                  Operation.detached,
-                  Effect.catchCause(() => Effect.void),
-                  Effect.forkIn(scope, { startImmediately: true }),
-                  Effect.asVoid
+            const started = new Set<Target.DocumentId>()
+            let stopped: Target.DocumentId | undefined
+            // Chromium holds a call into a page until its pending navigation ends, so optional feedback gives way
+            // to one. `None` means a navigation became pending first.
+            const feedback = (document: Target.DocumentId, request: Parameters<typeof Runtime.sendToDocument>[3]) =>
+              Effect.raceFirst(
+                Runtime.sendToDocument(runtime, entry, document, request, record.id).pipe(
+                  Effect.catchCause(() => Effect.succeedNone),
+                  Effect.map(Option.some)
+                ),
+                Runtime.navigationPending(entry, entry.id)
+              )
+            // Observes the document the click lands on, once no navigation is pending
+            const observe = Effect.gen(function*() {
+              while (true) {
+                const waited = yield* Effect.result(
+                  Runtime.awaitNavigations(entry, entry.id, record.id, record.budget.at)
                 )
+                if (Result.isFailure(waited)) {
+                  const failure = waited.failure
+                  // The wait used up the deadline, so the click would time out without naming the navigation
+                  if (failure._tag === "Deadline" && failure.pendingNavigation === true) {
+                    return yield* Effect.fail(Operation.markPendingNavigationTimeout(
+                      record.timeout(Option.fromUndefinedOr(failure.hint))
+                    ))
+                  }
+                  // Nothing is observed, and the click reports why
+                  break
+                }
+                const document = yield* runtime.model.documentOf(entry.id)
+                if (Option.isNone(document)) break
+                started.add(document.value)
+                const response = yield* feedback(document.value, {
+                  op: "validationStart",
+                  token,
+                  full: capture.snapshotText === "full"
+                })
+                if (Option.isSome(response)) return document
+              }
+              return Option.none<Target.DocumentId>()
+            })
+            const release = Effect.fnUntraced(
+              function*(document: Target.DocumentId) {
+                const cleanup = yield* Operation.record
+                yield* Runtime.releaseInDocument(runtime, document, { op: "validationStop", token }, cleanup.id)
+              },
+              Operation.named("Toolkit.click.validationCleanup", { attributes: { "browser.page.id": entry.id } }),
+              Operation.detached,
+              Effect.catchCause(() => Effect.void),
+              Effect.forkIn(scope, { startImmediately: true })
+            )
+            yield* Effect.gen(function*() {
+              const document = yield* observe
+              yield* locator.click()
+              // Optional feedback shares the click's deadline and interruption. Only this fiber may
+              // publish it; a late cleanup response must never enter a later call's digest.
+              if (Option.isNone(document)) return
+              const answered = yield* feedback(document.value, { op: "validationStop", token })
+              if (Option.isNone(answered)) return
+              const response = answered.value
+              if (Option.isSome(response) && response.value._tag === "Validation") {
+                stopped = document.value
+                for (const line of response.value.lines) note(`${name} validation observed during click: ${line}`)
+              }
+            }).pipe(
+              Effect.ensuring(Effect.suspend(() =>
+                Effect.forEach(
+                  Array.from(started).filter((document) => document !== stopped),
+                  release,
+                  { discard: true }
+                )
+              ))
             )
             return `clicked ${target}`
           }).pipe(Operation.named("Toolkit.click", { attributes: { "browser.page.id": page.id } }))

@@ -16,6 +16,7 @@ import {
   type Url,
   type UserContext
 } from "@usestrider/browser"
+import { BrowserToolkit, CapturePolicy } from "@usestrider/browser/ai"
 import * as Clock from "effect/Clock"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
@@ -23,6 +24,7 @@ import * as Fiber from "effect/Fiber"
 import * as FileSystem from "effect/FileSystem"
 import * as Logger from "effect/Logger"
 import * as Option from "effect/Option"
+import * as Stream from "effect/Stream"
 import * as TestClock from "effect/testing/TestClock"
 import * as Adapter from "../src/internal/adapter.ts"
 import * as Kit from "../src/internal/adapterKit.ts"
@@ -258,6 +260,73 @@ const makeHarness = Effect.fnUntraced(function*(options: {
 })
 
 describe("PendingNavigation", () => {
+  it.effect("observes validation again when navigation interrupts toolkit click setup, including a 204", () =>
+    Effect.gen(function*() {
+      const first = yield* Deferred.make<void>()
+      const second = yield* Deferred.make<void>()
+      const starts: Array<Target.DocumentId> = []
+      const stops: Array<Target.DocumentId> = []
+      const tokens = new Set<string>()
+      const h = yield* makeHarness({
+        onEvaluate: (document, _realm, call) => {
+          const raw = call.arguments[0]
+          if (call.functionDeclaration !== Engine.run || raw?._tag !== "Value" || raw.value.type !== "string") {
+            return undefined
+          }
+          const request = JSON.parse(raw.value.value) as Engine.Request
+          if (request.op !== "validationStart" && request.op !== "validationStop") return undefined
+          tokens.add(request.token)
+          if (request.op === "validationStart") {
+            starts.push(document)
+            if (starts.length <= 2) {
+              return Deferred.succeed(starts.length === 1 ? first : second, undefined).pipe(
+                Effect.andThen(Effect.never)
+              )
+            }
+          } else {
+            stops.push(document)
+          }
+          return Effect.succeed(
+            {
+              _tag: "Value",
+              value: {
+                type: "string",
+                value: JSON.stringify({
+                  _tag: "Validation",
+                  lines: request.op === "validationStop" ? ["required"] : []
+                })
+              }
+            } as const
+          )
+        }
+      })
+      yield* Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        const tools = yield* BrowserToolkit.make({ context: page.context, capture: CapturePolicy.local, secrets: {} })
+        const click = yield* tools.handle("click", { page: "p1", target: "css=button" }).pipe(
+          Effect.flatMap(Stream.runLast),
+          Effect.forkScoped
+        )
+        yield* Deferred.await(first)
+        const url = "https://example.com/next"
+        yield* h.startNavigation(page.id, "next", url)
+        yield* TestClock.adjust("10 millis")
+        assert.lengthOf(starts, 1)
+        yield* h.commitNavigation(page.id, "next", "new-doc", url, Option.some(starts[0]!))
+        yield* Deferred.await(second)
+        yield* h.startNavigation(page.id, "empty", "https://example.com/empty")
+        yield* TestClock.adjust("10 millis")
+        assert.lengthOf(starts, 2)
+        yield* h.endNavigation("empty", { _tag: "NoContent", status: 204, response: Option.none() })
+        const result = Option.getOrThrow(yield* Fiber.join(click))
+        assert.isFalse(result.isFailure, JSON.stringify(result.result))
+        assert.include(JSON.stringify(result.result), "validation observed during click: required")
+        assert.deepStrictEqual(starts.slice(1), ["new-doc", "new-doc"])
+        assert.deepStrictEqual(stops, ["new-doc"])
+        assert.strictEqual(tokens.size, 1)
+      })).pipe(Effect.provide(h.layer), Effect.provideService(BrowserClock.CurrentClock, h.clock))
+    }))
+
   it.effect("tracks pending cross-document navigation URLs, ignores same-document, and clears on end/detach/close", () =>
     Effect.gen(function*() {
       const fold = yield* Fold.make({ release: () => Effect.void })

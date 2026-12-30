@@ -8,6 +8,7 @@ import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as Option from "effect/Option"
 import * as Redacted from "effect/Redacted"
+import type * as Scope from "effect/Scope"
 import * as Adapter from "../src/internal/adapter.ts"
 import * as Kit from "../src/internal/adapterKit.ts"
 import * as Contexts from "../src/internal/bidiAdapter/contexts.ts"
@@ -17,6 +18,7 @@ import * as Navigation from "../src/internal/bidiAdapter/navigation.ts"
 import * as BidiState from "../src/internal/bidiAdapter/state.ts"
 import type { NavigableEntry, State } from "../src/internal/bidiAdapter/state.ts"
 import * as Tree from "../src/internal/bidiAdapter/tree.ts"
+import * as Input from "../src/internal/input.ts"
 import * as Matrix from "../src/internal/matrix.ts"
 import type * as ProtocolClient from "../src/internal/protocolClient.ts"
 import * as Protocol from "../src/protocol/Protocol.ts"
@@ -119,6 +121,12 @@ const crossSiteFrame = Effect.fnUntraced(function*(
   const root = {
     key: undefined,
     send: (command: { readonly method: string; readonly params: any }) => answer(command, event),
+    // A command written ahead of its turn is answered as far as it can be before the next is written
+    start: (command: { readonly method: string; readonly params: any }, scope: Scope.Scope) =>
+      Effect.map(
+        Effect.forkIn(Effect.interruptible(answer(command, event)), scope, { startImmediately: true }),
+        (answered) => Effect.map(Fiber.join(answered), (result) => ({ result, received: 0 }))
+      ),
     drainObserved: Effect.void
   } as unknown as ProtocolClient.Session
   const state: BidiState.State = BidiState.make({
@@ -560,7 +568,10 @@ const focusScene = Effect.fnUntraced(function*(
     context: string,
     event: (method: string, params: unknown) => Effect.Effect<void>
   ) => Effect.Effect<unknown, Protocol.ProtocolError> | undefined = () => undefined,
-  perform: (actions: Array<string>) => Effect.Effect<unknown, Protocol.ProtocolError> | undefined = () => undefined,
+  perform: (
+    actions: Array<string>,
+    event: (method: string, params: unknown) => Effect.Effect<void>
+  ) => Effect.Effect<unknown, Protocol.ProtocolError> | undefined = () => undefined,
   content: (
     event: (method: string, params: unknown) => Effect.Effect<void>
   ) => Effect.Effect<unknown, Protocol.ProtocolError> | undefined = () => undefined
@@ -608,11 +619,13 @@ const focusScene = Effect.fnUntraced(function*(
         default: {
           const actions: Array<string> = params.actions.flatMap((source: any) =>
             source.actions.map((action: any) =>
-              `${params.context} ${action.type} ${Redacted.value(action.value as Redacted.Redacted<string>)}`
+              action.value === undefined
+                ? `${params.context} ${action.type}`
+                : `${params.context} ${action.type} ${Redacted.value(action.value as Redacted.Redacted<string>)}`
             )
           )
           sent.push(...actions)
-          return perform(actions) ?? Effect.succeed({})
+          return perform(actions, event) ?? Effect.succeed({})
         }
       }
     })
@@ -1505,5 +1518,373 @@ describe("BiDi input that navigates the document it goes to", () => {
       const { exit } = yield* dispatching("page", click, (_, event) =>
         Effect.as(event("browsingContext.navigationStarted", navigationStarted("page")), outOfBounds))
       assert.isTrue(Exit.isFailure(exit))
+    }))
+})
+
+describe("BiDi input that closes its page", () => {
+  const destroyed = {
+    context: "page",
+    url: "http://127.0.0.1/",
+    userContext: "default",
+    originalOpener: null,
+    parent: null,
+    children: null
+  }
+
+  const refused = new Protocol.ProtocolError({
+    reason: new Protocol.Rejected({
+      method: "input.performActions",
+      reason: "NoSuchFrame",
+      code: "no such frame",
+      description: "DiscardedBrowsingContextError: BrowsingContext does no longer exist"
+    })
+  })
+
+  /**
+   * Answers as Firefox does for a page that closes once it has taken the action `closes` picks: a command is refused
+   * at its first step after the page closed, and succeeds where it has none left.
+   */
+  const closingAfter = (closes: (action: string, performed: Performed) => boolean) => {
+    let closed = false
+    return (performed: Performed, event: (method: string, params: unknown) => Effect.Effect<void>) =>
+      Effect.gen(function*() {
+        for (const action of performed.actions) {
+          if (closed) return refused
+          if (!closes(action, performed)) continue
+          closed = true
+          yield* event("browsingContext.contextDestroyed", destroyed)
+        }
+      })
+  }
+
+  /** Answers as Firefox does for a page that closes by itself just before it takes the action `before` picks. */
+  const closedBefore = (before: (action: string) => boolean) => {
+    let closed = false
+    return (performed: Performed, event: (method: string, params: unknown) => Effect.Effect<void>) =>
+      Effect.gen(function*() {
+        if (!closed && performed.actions.some(before)) {
+          closed = true
+          yield* event("browsingContext.contextDestroyed", destroyed)
+        }
+        return closed ? refused : undefined
+      })
+  }
+
+  const touch = (type: "start" | "end", modifiers: Adapter.Modifiers) => ({
+    _tag: "Touch",
+    type,
+    points: [{ id: 0, x: 160, y: 85 }],
+    modifiers
+  })
+  const tap = [touch("start", noModifiers), touch("end", noModifiers)]
+  const shiftTap = [shift("down"), touch("start", shiftHeld), touch("end", shiftHeld), shift("up")]
+
+  const succeeded = (exit: Exit.Exit<unknown, unknown>) =>
+    assert.strictEqual(Option.getOrUndefined(Exit.findErrorOption(exit)), undefined)
+
+  const gone = (exit: Exit.Exit<unknown, Adapter.AdapterError | { readonly _tag: string }>) => {
+    const error = Option.getOrUndefined(Exit.findErrorOption(exit))
+    assert.strictEqual(error !== undefined && "reason" in error ? error.reason._tag : undefined, "Gone")
+  }
+
+  for (const into of ["page", "frame"] as const) {
+    it.effect(`completes a tap in the ${into} whose touch down closes the page`, () =>
+      Effect.gen(function*() {
+        const { exit } = yield* dispatching(into, tap, closingAfter((action) => action === "pointerDown"))
+        succeeded(exit)
+      }))
+
+    it.effect(`completes a tap in the ${into} whose page closes before the touch up`, () =>
+      Effect.gen(function*() {
+        const { exit, sent } = yield* dispatching(into, tap, closedBefore((action) => action === "pointerUp"))
+        succeeded(exit)
+        assert.deepStrictEqual(sent.map((each) => each.actions), [["pointerMove", "pointerDown"], ["pointerUp"]])
+      }))
+
+    it.effect(`fails a tap in the ${into} of a page that closed before the touch down`, () =>
+      Effect.gen(function*() {
+        const { exit } = yield* dispatching(into, tap, closedBefore((action) => action === "pointerDown"))
+        gone(exit)
+      }))
+  }
+
+  it.effect("completes a tap with a modifier whose touch down closes the page", () =>
+    Effect.gen(function*() {
+      const { exit } = yield* dispatching("page", shiftTap, closingAfter((action) => action === "pointerDown"))
+      succeeded(exit)
+    }))
+
+  it.effect("completes a click with a modifier whose release closes the page", () =>
+    Effect.gen(function*() {
+      const { exit } = yield* dispatching("page", shiftClick, closingAfter((action) => action === "pointerUp"))
+      succeeded(exit)
+    }))
+
+  for (const [name, events] of [["tap", shiftTap], ["click", shiftClick]] as const) {
+    it.effect(`completes a ${name} whose page refuses the modifier's release as gone`, () =>
+      Effect.gen(function*() {
+        const { exit, sent } = yield* dispatching("page", events, closedBefore((action) => action === "keyUp"))
+        succeeded(exit)
+        assert.deepStrictEqual(sent.at(-1)?.actions, ["keyUp"])
+      }))
+  }
+
+  /**
+   * Answers for an iframe removed as it takes the action `removes`, under a page that closes as the next release
+   * reaches it.
+   */
+  const removedThenClosed = (removes: string) => {
+    let removed = false
+    return (performed: Performed, event: (method: string, params: unknown) => Effect.Effect<void>) =>
+      Effect.gen(function*() {
+        if (removed) {
+          if (performed.context === "frame") return refused
+          if (!performed.actions.some((action) => action === "pointerUp" || action === "keyUp")) return
+          yield* event("browsingContext.contextDestroyed", destroyed)
+          return refused
+        }
+        const at = performed.actions.indexOf(removes)
+        if (performed.context !== "frame" || at < 0) return
+        removed = true
+        yield* event("browsingContext.contextDestroyed", {
+          ...destroyed,
+          context: "frame",
+          parent: "page",
+          url: "http://localhost/"
+        })
+        return at < performed.actions.length - 1 ? refused : undefined
+      })
+  }
+
+  for (
+    const [name, events, lands] of [
+      ["tap", tap, "pointerDown"],
+      ["tap with a modifier", shiftTap, "pointerDown"],
+      ["click with a modifier", shiftClick, "pointerUp"]
+    ] as const
+  ) {
+    it.effect(`completes a ${name} that removes its iframe before the page closes`, () =>
+      Effect.gen(function*() {
+        const { exit, sent } = yield* dispatching("frame", events, removedThenClosed(lands))
+        succeeded(exit)
+        assert.strictEqual(sent.at(-1)?.context, "page")
+      }))
+  }
+
+  it.effect("fails as gone where the iframe was removed before the touch landed and the page closed", () =>
+    Effect.gen(function*() {
+      const { exit } = yield* dispatching("frame", tap, removedThenClosed("pointerMove"))
+      gone(exit)
+    }))
+
+  it.effect("completes a tap whose page closes while its cut-short touch is released", () =>
+    Effect.gen(function*() {
+      let releases = 0
+      const { exit, sent } = yield* dispatching("page", tap, (performed, event) =>
+        Effect.gen(function*() {
+          if (pressing(performed)) return
+          if (releases++ === 0) {
+            yield* event("browsingContext.navigationStarted", navigationStarted("page"))
+            return failure
+          }
+          yield* event("browsingContext.contextDestroyed", destroyed)
+          return refused
+        }))
+      succeeded(exit)
+      assert.strictEqual(sent.length, 3)
+    }))
+
+  it.effect("keeps a modifier release failure while a beforeunload close can still be refused", () =>
+    Effect.gen(function*() {
+      const request = new L1Target.PageClosed({ by: "command" })
+      const { page, state } = yield* crossSiteFrame((command, event) =>
+        Effect.suspend(() => {
+          if (command.method !== "input.performActions") return unfocused(command, event)
+          if (command.params.actions[0].actions[0].type !== "keyUp") return Effect.succeed({})
+          BidiState.addCloseRequest(page, request)
+          return Effect.fail(failure)
+        })
+      )
+      const events = Input.click(Input.make(), { x: 160, y: 85 }, "left", 1, ["Shift"])
+      const exit = yield* dispatchInput(state, page.id, events, undefined, [page.id]).pipe(Effect.exit)
+      assert.strictEqual(page.closeRequested, request)
+      BidiState.clearCloseRequests(page)
+      assert.isFalse(page.removed)
+      const error = Option.getOrUndefined(Exit.findErrorOption(exit))
+      assert.strictEqual(error?.reason._tag, "Protocol")
+    }))
+
+  /** A tap into an open page, not yet dispatched, and each command's actions as they are sent. */
+  const tapping = Effect.fnUntraced(function*(
+    events: ReadonlyArray<object>,
+    answer: (actions: ReadonlyArray<string>) => Effect.Effect<unknown, Protocol.ProtocolError>
+  ) {
+    const sent: Array<ReadonlyArray<string>> = []
+    const { page, state } = yield* crossSiteFrame((command) =>
+      Effect.suspend(() => {
+        const actions = command.params.actions[0].actions.map((action: { type: string }) => action.type)
+        sent.push(actions)
+        return answer(actions)
+      })
+    )
+    const dispatch = dispatchInput(state, page.id, events as ReadonlyArray<Adapter.InputEvent>, undefined, [page.id])
+    return { dispatch, sent }
+  })
+
+  const lifted = [["pointerMove", "pointerDown"], ["pointerUp"]]
+
+  it.effect("sends one touch up for a tap", () =>
+    Effect.gen(function*() {
+      const { dispatch, sent } = yield* tapping(tap, () => Effect.succeed({}))
+      yield* dispatch
+      assert.deepStrictEqual(sent, lifted)
+    }))
+
+  it.effect("writes the touch up when a tap is interrupted with its touch down unanswered", () =>
+    Effect.gen(function*() {
+      const written = yield* Deferred.make<void>()
+      const { dispatch, sent } = yield* tapping(tap, (actions) =>
+        actions.includes("pointerDown")
+          ? Deferred.succeed(written, undefined).pipe(Effect.andThen(Effect.never))
+          : Effect.succeed({}))
+      const fiber = yield* Effect.forkChild(dispatch)
+      yield* Deferred.await(written)
+      yield* Fiber.interrupt(fiber)
+      assert.deepStrictEqual(sent, lifted)
+    }))
+
+  // The touch's end holds a modifier the touch down didn't, so the key goes between the two, once the touch down is
+  // answered
+  it.effect("writes the touch up when a tap is interrupted as its touch down's answer arrives", () =>
+    Effect.gen(function*() {
+      const { dispatch, sent } = yield* tapping(
+        [touch("start", noModifiers), touch("end", shiftHeld)],
+        (actions) => actions.includes("keyDown") ? Effect.interrupt : Effect.succeed({})
+      )
+      const exit = yield* Effect.exit(dispatch)
+      assert.isTrue(Exit.hasInterrupts(exit))
+      assert.deepStrictEqual(sent, [["pointerMove", "pointerDown"], ["keyDown"], ["pointerUp"]])
+    }))
+
+  it.effect("writes the touch up when a touch down is refused and the page stays", () =>
+    Effect.gen(function*() {
+      const { dispatch, sent } = yield* tapping(
+        tap,
+        (actions) => actions.includes("pointerDown") ? Effect.fail(failure) : Effect.succeed({})
+      )
+      const error = Option.getOrUndefined(Exit.findErrorOption(yield* Effect.exit(dispatch)))
+      assert.strictEqual(error?.reason._tag, "Protocol")
+      assert.deepStrictEqual(sent, lifted)
+    }))
+
+  /** Dispatches into a page asked to close, which its `beforeunload` prompt can still refuse. */
+  const whileAsked = Effect.fnUntraced(function*(
+    events: ReadonlyArray<object>,
+    answer: (
+      actions: ReadonlyArray<string>,
+      event: (method: string, params: unknown) => Effect.Effect<void>
+    ) => Effect.Effect<Protocol.ProtocolError | void>,
+    into: "frame" | "page" = "page"
+  ) {
+    const sent: Array<string> = []
+    const { frame, page, state } = yield* crossSiteFrame((command, event) =>
+      Effect.gen(function*() {
+        const actions = command.params.actions[0].actions.map((action: { type: string }) => action.type)
+        sent.push(command.params.context)
+        const rejection = yield* answer(actions, event)
+        return rejection === undefined ? {} : yield* Effect.fail(rejection)
+      })
+    )
+    BidiState.addCloseRequest(page, new L1Target.PageClosed({ by: "command" }))
+    const exit = yield* dispatchInput(
+      state,
+      page.id,
+      events as ReadonlyArray<Adapter.InputEvent>,
+      into === "frame" ? { frame: frame.id, matrix: Matrix.translation(10, 10), path: [] } : undefined,
+      into === "frame" ? undefined : [page.id]
+    ).pipe(Effect.exit)
+    return { exit, sent }
+  })
+
+  it.effect("cuts a click short at its navigation while the page's close can still be refused", () =>
+    Effect.gen(function*() {
+      const { exit } = yield* whileAsked(click, (actions, event) =>
+        Effect.gen(function*() {
+          if (!actions.includes("pointerDown")) return
+          yield* event("browsingContext.navigationStarted", navigationStarted("page"))
+          return failure
+        }))
+      succeeded(exit)
+    }))
+
+  it.effect("releases on the page for a removed iframe while the page's close can still be refused", () =>
+    Effect.gen(function*() {
+      const { exit, sent } = yield* whileAsked(tap, (actions, event) =>
+        Effect.gen(function*() {
+          if (!actions.includes("pointerDown")) return
+          yield* event("browsingContext.contextDestroyed", {
+            ...destroyed,
+            context: "frame",
+            parent: "page",
+            url: "http://localhost/"
+          })
+          return refused
+        }), "frame")
+      succeeded(exit)
+      assert.strictEqual(sent.at(-1), "page")
+    }))
+
+  // A tap with Shift on a page whose cross-site iframe has the focus: Shift goes to the iframe, the touch to the page,
+  // which is given Shift for it
+  const shiftDown = "\uE008"
+  const pressedInFrame = [`frame keyDown ${shiftDown}`, `page keyDown ${shiftDown}`, "page pointerMove"]
+  const tapWithFocusInFrame = (scene: { readonly state: State; readonly page: NavigableEntry }) =>
+    dispatchInput(
+      scene.state,
+      scene.page.id,
+      shiftTap as ReadonlyArray<Adapter.InputEvent>,
+      undefined,
+      [scene.page.id]
+    )
+
+  it.effect("completes a tap whose touch down closes the page, its modifier down in the focused iframe", () =>
+    Effect.gen(function*() {
+      let closed = false
+      const scene = yield* focusScene(undefined, (actions, event) => {
+        if (closed) return Effect.fail(refused)
+        if (!actions.includes("page pointerDown")) return undefined
+        closed = true
+        return Effect.as(event("browsingContext.contextDestroyed", destroyed), {})
+      })
+      succeeded(yield* Effect.exit(tapWithFocusInFrame(scene)))
+      assert.deepStrictEqual(scene.sent, [...pressedInFrame, "page pointerDown"])
+    }))
+
+  it.effect("fails a tap as gone where the page closes during the focus lookup, sending no touch", () =>
+    Effect.gen(function*() {
+      const scene = yield* focusScene((_context, event) =>
+        Effect.andThen(event("browsingContext.contextDestroyed", destroyed), Effect.fail(refused))
+      )
+      gone(yield* Effect.exit(tapWithFocusInFrame(scene)))
+      assert.deepStrictEqual(scene.sent, [])
+    }))
+
+  it.effect("writes the touch up to the page when interrupted, its modifier down in the focused iframe", () =>
+    Effect.gen(function*() {
+      const written = yield* Deferred.make<void>()
+      const scene = yield* focusScene(undefined, (actions) =>
+        actions.includes("page pointerDown")
+          ? Deferred.succeed(written, undefined).pipe(Effect.andThen(Effect.never))
+          : undefined)
+      const fiber = yield* Effect.forkChild(tapWithFocusInFrame(scene))
+      yield* Deferred.await(written)
+      yield* Fiber.interrupt(fiber)
+      assert.deepStrictEqual(scene.sent, [...pressedInFrame, "page pointerDown", "page pointerUp"])
+    }))
+
+  it.effect("fails a click whose press closes the page, leaving its release unsent", () =>
+    Effect.gen(function*() {
+      const { exit } = yield* dispatching("page", shiftClick, closingAfter((action) => action === "pointerDown"))
+      gone(exit)
     }))
 })

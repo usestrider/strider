@@ -5630,8 +5630,11 @@ export function engine(
       context.contribution.contentNamed = element
       return content
     }
-    // 2E for a text box that isn't a native text field, after aria-labelledby
-    if (element !== nameRoot && !typed(element) && (role === "textbox" || role === "searchbox")) {
+    // 2E for a text box that isn't a native text field, after aria-labelledby. A date input is called a text box only
+    // for want of a role of its own: it has no value to give ahead of its label, as in Chromium
+    if (
+      element !== nameRoot && !typed(element) && !dateInput(element) && (role === "textbox" || role === "searchbox")
+    ) {
       const value = controlValue()
       if (value !== null) return value
     }
@@ -5703,16 +5706,20 @@ export function engine(
     const title = untitled ? "" : dom.getAttribute(element, "title") ?? ""
     if (fromContent) {
       const child: NameContext = context.embedded === "self" ? { ...context, embedded: "descendant" } : context
-      const content = contentOf(element, child)
+      // A date input's content, where another element's name reads it, is its value
+      const dated = element !== nameRoot && dateInput(element)
+      const content = dated ? element.value : contentOf(element, child)
       // Blank content leaves the target's own name, a referenced element's, and that of an SVG element with a title
       // attribute to go on to the title. Elsewhere deeper down, whitespace separates its neighbours.
       const whole = context.embedded === "self" || element === context.referent ||
         (isSVGElement(element) && title.trim() !== "")
-      if (whole ? content.trim() !== "" : content !== "") {
+      // A date input's value is all it gives where its content is read: an empty one doesn't go on to the title
+      if (dated || (whole ? content.trim() !== "" : content !== "")) {
         if (provenance && context.embedded === "self") namesFromContent.add(element)
         nameSource(context, element, "content")
         if (context.contribution.altNamed !== element) context.contribution.contentNamed = element
-        if (inField(element) && content.trim() !== "") context.contribution.fieldContent = true
+        // A date input's value is a field's, whatever its role
+        if ((dated || inField(element)) && content.trim() !== "") context.contribution.fieldContent = true
         return content
       }
     }
@@ -6790,10 +6797,16 @@ export function engine(
     isHTML(element, "textarea") ||
     (isHTML(element, "input") && TYPED.has(element.type))
 
-  const SET = new Set(["date", "datetime-local", "month", "week", "time", "color", "range"])
+  // Lists to spread and sets to look in: spreading a set as the engine loads fails on a page that removed `Set`
+  const DATE_TYPES = ["date", "datetime-local", "month", "week", "time"]
+  const DATES = new Set(DATE_TYPES)
+  const dateInput = (element: Element): element is HTMLInputElement =>
+    isHTML(element, "input") && DATES.has(element.type)
+
+  const SET = new Set([...DATE_TYPES, "color", "range"])
 
   /** Input types the readonly attribute applies to; it doesn't stop a color or range input changing. */
-  const READONLY_APPLIES = new Set([...TYPED_TYPES, "date", "datetime-local", "month", "week", "time"])
+  const READONLY_APPLIES = new Set([...TYPED_TYPES, ...DATE_TYPES])
 
   const settable = (element: Element): element is HTMLInputElement => isHTML(element, "input") && SET.has(element.type)
 

@@ -1141,7 +1141,8 @@ const applyIntercepts = (
   state: State,
   target: TargetEntry,
   page: PageEntry,
-  on?: Send
+  on?: Send,
+  takenOver = false
 ) =>
   writeIntercepts(
     state,
@@ -1149,8 +1150,20 @@ const applyIntercepts = (
     placement(page),
     page.context,
     on ?? ((command) => command.pipe(Protocol.on(target.session), Effect.asVoid)),
-    on === undefined
+    on === undefined,
+    takenOver
   )
+
+/**
+ * Sends a page's or frame's interception again, unchanged, for the documents its session has taken over since it was
+ * last sent. A target with nothing to intercept sends nothing.
+ */
+export const handBackIntercepts = (state: State, target: TargetEntry, page: PageEntry) =>
+  Effect.suspend(() => {
+    if (target.ended || page.ended) return Effect.void
+    target.intercepts = "pending"
+    return eitherSession(applyIntercepts(state, target, page, undefined, true))
+  })
 
 const writeIntercepts = Effect.fnUntraced(function*(
   state: State,
@@ -1158,7 +1171,9 @@ const writeIntercepts = Effect.fnUntraced(function*(
   where: Declarations.Placement,
   context: ContextEntry,
   on: Send,
-  live = false
+  live = false,
+  // Whether the session has taken over documents its enabled interceptor hasn't reached, so it is waited for again
+  takenOver = false
 ) {
   let tracking = interceptWrites.get(target)
   if (tracking === undefined) {
@@ -1209,7 +1224,8 @@ const writeIntercepts = Effect.fnUntraced(function*(
       ...(holdsWorkerScripts
         ? [{ urlPattern: "*", resourceType: "Other" as const, requestStage: "Request" as const }]
         : []),
-      ...(challenges
+      // An iframe's own document request is paused too, so a move to its parent's renderer is seen coming (`Moving`)
+      ...(challenges || (target.kind === "iframe" && intercepts.request.length > 0 && !everyRequest)
         ? [{ urlPattern: "*", resourceType: "Document" as const, requestStage: "Request" as const }]
         : []),
       ...intercepts.response.map((urlPattern) => ({ urlPattern, requestStage: "Response" as const }))
@@ -1325,12 +1341,16 @@ const writeIntercepts = Effect.fnUntraced(function*(
     if (
       !(yield* send(
         (superseded, disabled, disabling) =>
-          live && !worker && !alreadyEnabled && !rendererGone(target) && target.cached !== true
+          live && !worker && (!alreadyEnabled || takenOver) && !rendererGone(target) && target.cached !== true
             ? interceptorInstalled(state, target, enable, superseded, disabled, Deferred.await(disabling))
             : enable.pipe(on, Effect.as(true)),
         "enabled"
       ))
-    ) continue
+    ) {
+      // The newer write that superseded this one may not wait, so this one is sent again
+      if (takenOver) target.intercepts = "pending"
+      continue
+    }
     return
   }
 })
@@ -1340,7 +1360,8 @@ const writeIntercepts = Effect.fnUntraced(function*(
  * credentials and still awaits its final response headers, so each later hop can carry the change, or have its
  * challenge cancelled, whatever its URL, and goes back to the declared patterns once none does (for credentials,
  * at `Network.responseReceived`, failure, or target end). Only a page that changed a request's headers or answered
- * a challenge pays for it, and only while that window lasts.
+ * a challenge pays for it, and only while that window lasts, except for a moving iframe's first request, whose
+ * redirects only the browser's session pauses: every page pays until it is answered (`Moving`).
  */
 export const carryIntercepts = (state: State, target: TargetEntry) =>
   target.kind === "worker" || target.page === undefined || (rendererGone(target) && target.kind !== "iframe")

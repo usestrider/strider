@@ -35,6 +35,7 @@ import type * as Timing from "../requestTiming.ts"
 import * as Retired from "../retired.ts"
 import * as SetupWait from "../setupWait.ts"
 import * as WorldNames from "../worldNames.ts"
+import { type Move, sync } from "./moving.ts"
 
 // ── Entries ───────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -162,7 +163,10 @@ export interface KeptFrame {
   target?: TargetEntry | undefined
   /** The session Strider asked for, once the browser has named it. */
   explicit?: string | undefined
-  /** The other session, left idle: its detach says the page was left again. */
+  /**
+   * The other session, left idle: its detach says that the page was left again, or that the iframe moved to its parent's
+   * renderer.
+   */
   idle?: ProtocolClient.Session | undefined
   /** Whether Strider has asked for a session on it: only where its page has something to keep on it. */
   asked?: boolean | undefined
@@ -492,6 +496,11 @@ export interface FrameEntry extends Kit.NavigableNode<FrameEntry> {
   readonly page: PageEntry
   /** The session that owns the frame now: its page's, or its own when out of process. */
   owner: TargetEntry
+  /**
+   * Set as the frame goes back to its parent's session, when its own session ends or a restored iframe's idle one does.
+   * It lasts until the parent's session reports a commit, or `adopt` lists the frame again.
+   */
+  handedBack?: boolean | undefined
   document: DocumentEntry | undefined
   /** URL expectations for either reload mode, traversal or a Page.navigate whose session detached, oldest first. */
   readonly expected: Kit.Expectations<"reloadBypassingCache">
@@ -1070,6 +1079,8 @@ export type ObligationEntry =
     readonly _tag: "PausedRequest"
     readonly id: Adapter.ObligationId
     readonly target: TargetEntry
+    /** The browser's session, where it paused the request in the target's place (`Moving`). */
+    readonly through?: ProtocolClient.Session | undefined
     readonly requestId: string
     readonly phase: "request" | "response" | "auth"
     /** The request's method: a response to a `HEAD` has no body to read. */
@@ -1309,6 +1320,16 @@ export interface State extends Kit.Ending {
    * it names; a few hundred at most.
    */
   readonly unreported: Map<string, Set<string>>
+  /** The iframes whose requests the browser's session intercepts while they may move, by frame id (`Moving`). */
+  readonly moves: Map<string, Move>
+  /**
+   * The requests of moving frames that a page's or frame's session paused, by network id, each with its frame's id,
+   * until the browser's session pauses them too, they are answered or finish, their frame or its move goes, or the
+   * request history drops them (`retire`). A failure keeps them: it can be reported before that pause.
+   */
+  readonly ownPauses: Map<string, string>
+  /** The patterns last sent to the browser's session, `""` for none. */
+  browserIntercepts: string
   /**
    * Pauses waiting for the matching `Network` event, keyed as that event will be. The event distinguishes the
    * browser's own site icon request and identifies a dedicated worker's request paused on its page or frame.
@@ -1317,7 +1338,13 @@ export interface State extends Kit.Ending {
    */
   readonly undecidedPauses: Map<
     string,
-    { readonly target: TargetEntry; readonly reason: "icon" | "worker"; readonly resume: () => void }
+    {
+      readonly target: TargetEntry
+      readonly reason: "icon" | "worker"
+      readonly resume: () => void
+      /** The browser's session, where it paused the request in the target's place (`Moving`). */
+      readonly through?: ProtocolClient.Session | undefined
+    }
   >
   /** Requests a route failed, by their `Network` key: an abort a route made has nothing after it to end it. */
   readonly routeFailed: Set<string>
@@ -1479,6 +1506,7 @@ export const make = (options: {
       // A response still waiting for its headers goes with the ones it has
       options.release(state, request)
       requests.delete(key)
+      state.ownPauses.delete(request.requestId)
       for (let hop = 0; hop <= request.redirects; hop++) hops.delete(state.ids.hop(request.id, hop))
     }),
     pendingAttribution: new Map(),
@@ -1495,6 +1523,9 @@ export const make = (options: {
     lostWhilePending: new Set(),
     webSocketUrls: new Map(),
     unreported: new Map(),
+    moves: new Map(),
+    ownPauses: new Map(),
+    browserIntercepts: "",
     undecidedPauses: new Map(),
     routeFailed: new Set(),
     carried: new Map(),
@@ -1739,6 +1770,7 @@ export const endObligations = (
     state.obligations.delete(id)
     state.buffer.emit({ _tag: "ObligationEnded", obligation: id, reason: "targetGone", evidence })
   }
+  sync(state)
 }
 
 /**

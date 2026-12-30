@@ -639,6 +639,7 @@ const adopt = (state: State, kept: KeptFrame): boolean => {
     frame = addFrame(state, kept.targetId, parent, target)
   }
   frame.owner = target
+  frame.handedBack = undefined
   Object.assign(target, { cached: false, frame })
   handOver(state, frame)
   // A tree still being read is installed by the session's sync, as any frame's is
@@ -689,7 +690,10 @@ const endWorkers = (state: State, parent: TargetEntry) => {
   }
 }
 
-/** A restored iframe's page was left again, which the kept session, still attached, isn't told. */
+/**
+ * A restored iframe's idle session detached: its page was left again, or the iframe moved to its parent's renderer. The
+ * kept session, still attached, isn't told of a page being left; for a move, its own detach follows.
+ */
 const cacheAgain = (state: State, kept: KeptFrame) => {
   const target = kept.target
   if (target === undefined || target.ended || target.cached === true) return
@@ -703,6 +707,9 @@ const cacheAgain = (state: State, kept: KeptFrame) => {
   const frame = target.frame
   if (frame !== undefined && !frame.removed && frame.parent !== undefined && frame.owner === target) {
     frame.owner = frame.parent.owner
+    // It may be moving to that renderer instead, which the idle session's detach doesn't tell apart (`adopt` unmarks
+    // a frame that was cached)
+    frame.handedBack = true
     handOver(state, frame)
   }
   Object.assign(target, { cached: true, frame: undefined })
@@ -797,6 +804,7 @@ const dropTargetState = (
   const frame = target.kind === "iframe" ? target.frame : undefined
   if (frame !== undefined && !frame.removed && frame.parent !== undefined && frame.owner === target) {
     frame.owner = frame.parent.owner
+    frame.handedBack = true
     handOver(state, frame)
   }
   dropPendingWhere(state, (pending) => pending.target === target, true)
