@@ -81,6 +81,8 @@ export interface NavigableEntry extends Kit.NavigableNode<NavigableEntry> {
   closeRequested: L1Target.PageClosed | undefined
   /** Active `runBeforeUnload` close requests in arrival order, with `closeRequested` kept synced to `[0]`. */
   closeRequests?: Array<L1Target.PageClosed> | undefined
+  /** The commands' navigations still to start as the first of those closes was requested. */
+  closeAfter?: ReadonlySet<PageNavigation.Id> | undefined
   document: DocumentEntry | undefined
   /**
    * Realms held off `document.realms`: replacement main realms and their sandboxes awaiting the next commit,
@@ -98,6 +100,8 @@ export interface NavigableEntry extends Kit.NavigableNode<NavigableEntry> {
     readonly arrived: (realm: RealmEntry) => void
     /** Only events received before this reply may claim the same-document traversal. */
     readonly sameDocumentThrough?: number | undefined
+    /** Firefox stopped waiting for the traversal before it was done, so later events may still claim it. */
+    readonly timedOut?: boolean | undefined
     /** What the restored page's document reported before it was committed. */
     readonly held: Array<HeldEvent>
     /** The page's frames created since the browser replaced its document, which the restored document keeps. */
@@ -533,8 +537,10 @@ export type ObligationEntry =
     readonly prompt: Dialog.PromptId
     readonly context: BrowsingContext.BrowsingContext
     readonly beforeUnload: boolean
-    /** The navigations its page had as it opened: a `beforeunload` prompt holds none of them. */
-    readonly announced: ReadonlySet<NavigationEntry>
+    /** A close that runs `beforeunload` raised it, rather than a navigation. */
+    readonly closes: boolean
+    /** The navigation announced while it was the newest `beforeunload` prompt open on its page. */
+    navigation?: NavigationEntry | undefined
   }
   | {
     readonly _tag: "FileChooser"
@@ -992,6 +998,7 @@ export const closeLock = (navigable: NavigableEntry) => navigable.closeLock ??= 
 /** Records an active `runBeforeUnload` close request, keeping the earliest active request in `closeRequested`. */
 export const addCloseRequest = (navigable: NavigableEntry, request: L1Target.PageClosed): void => {
   const requests = navigable.closeRequests ??= []
+  if (requests.length === 0) navigable.closeAfter = new Set(navigable.expected.list.map((expected) => expected.id))
   requests.push(request)
   navigable.closeRequested = requests[0]
 }

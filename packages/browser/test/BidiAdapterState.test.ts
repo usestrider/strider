@@ -18321,6 +18321,103 @@ describe("Firefox history traversal whose reply times out", () => {
       assert.strictEqual((yield* outcome(id))._tag, "Committed")
     }))
 
+  // With its prompt, a close that runs `beforeunload` announces a start with no URL, and so does a navigation held by
+  // one (Firefox 158.0)
+  const prompts = (events: Events) => {
+    const open = () =>
+      events.apply("browsingContext.userPromptOpened", { type: "beforeunload", message: "Leave?", handler: "ignore" })
+    const answer = (accepted: boolean) =>
+      events.apply("browsingContext.userPromptClosed", { type: "beforeunload", accepted })
+    const start = (id: string) => events.apply("browsingContext.navigationStarted", { navigation: id, timestamp: 1 })
+    return { open, answer, start }
+  }
+  const closing = (page: State.NavigableEntry) => State.addCloseRequest(page, {} as Target.PageClosed)
+
+  for (const cached of [false, true]) {
+    it.effect(`leaves a ${cached ? "cached " : ""}traversal its own start when a close's is announced first`, () =>
+      Effect.gen(function*() {
+        const { back, outcome, page } = yield* world((events) => {
+          const { answer, open, start } = prompts(events)
+          open()
+          start("close")
+          open()
+          answer(false)
+          events.navigation("navigationFailed", "close")
+          answer(true)
+          if (cached) events.restore()
+          else {
+            start("back")
+            events.navigation("navigationCommitted", "back")
+          }
+          return timedOut
+        })
+        closing(page)
+        assert.strictEqual((yield* outcome(yield* back))._tag, cached ? "Restored" : "Committed")
+      }))
+  }
+
+  it.effect("leaves a goto its own start when a close's is announced first", () =>
+    Effect.gen(function*() {
+      const handlers = Kit.handlers<State.Event>()
+      Navigation.register(handlers)
+      Obligations.register(handlers)
+      let announce = () => {}
+      const { facts, page, state } = yield* withPage({
+        "browsingContext.navigate": Effect.sync(() => {
+          announce()
+          return { navigation: "go", url }
+        })
+      })
+      announce = () => {
+        const { answer, open, start } = prompts({
+          apply: (method: string, params: object) =>
+            handlers.apply(method, { context: page.bidi, ...params }, { state, received: 1 })
+        } as Events)
+        open()
+        start("close")
+        answer(false)
+        start("go")
+        handlers.apply("browsingContext.navigationCommitted", {
+          context: page.bidi,
+          navigation: "go",
+          url,
+          timestamp: 1
+        }, { state, received: 1 })
+      }
+      closing(page)
+      const id = yield* Navigation.navigate(state, page.id, url, {
+        referrer: Option.none(),
+        referrerPolicy: Option.none()
+      })
+      yield* state.buffer.flush
+      const end = facts.find((fact) => fact._tag === "NavigationEnded" && fact.navigation === id)
+      assert(end?._tag === "NavigationEnded")
+      assert.strictEqual(end.outcome._tag, "Committed")
+    }))
+
+  for (const refused of ["close", "back"] as const) {
+    it.effect(`with a close's and a traversal's prompts open, cancels the traversal only if ${refused}'s is`, () =>
+      Effect.gen(function*() {
+        const { back, ended, events, outcome, page, state } = yield* world((events) => {
+          const { open, start } = prompts(events)
+          open()
+          open()
+          start("back")
+          return timedOut
+        })
+        closing(page)
+        const id = yield* back
+        const { answer } = prompts(events)
+        // Firefox answers the older prompt, the close's, first
+        answer(refused !== "close")
+        yield* state.buffer.flush
+        assert.lengthOf(ended(id), 0)
+        answer(refused !== "back")
+        if (refused === "close") events.navigation("navigationCommitted", "back")
+        assert.strictEqual((yield* outcome(id))._tag, refused === "close" ? "Committed" : "Canceled")
+      }))
+  }
+
   it.effect("fails when Firefox rejects the history entry's URL", () =>
     Effect.gen(function*() {
       const { page, state } = yield* world(() => failure("unsupported operation", "privileged URL"))

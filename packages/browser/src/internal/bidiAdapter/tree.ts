@@ -840,12 +840,14 @@ export const startNavigation = (
   type: Adapter.InitiatedAs,
   sameDocument: boolean,
   /** A command's expectation, already taken; null means no match, undefined takes one here. */
-  taken?: { readonly id: PageNavigation.Id; readonly initiatedAs: Adapter.InitiatedAs } | null
+  taken?: { readonly id: PageNavigation.Id; readonly initiatedAs: Adapter.InitiatedAs } | null,
+  /** A close's own start: it takes no command's place, and ends nothing a command waits for. */
+  closes?: boolean
 ): NavigationEntry => {
   const bound = navigable.commandNavigations.get(bidi)
   navigable.commandNavigations.delete(bidi)
   const expected = bound ?? (taken === undefined ? Kit.take(navigable.expected, url) : taken)
-  if (navigable.restoring?.navigation !== expected?.id) cancelRestoration(navigable)
+  if (!closes && navigable.restoring?.navigation !== expected?.id) cancelRestoration(navigable)
   const initiatedAs = expected?.initiatedAs ?? type
   const navigation: NavigationEntry = {
     id: expected?.id ?? state.ids.navigation(),

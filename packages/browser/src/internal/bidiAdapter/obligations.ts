@@ -378,13 +378,23 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       }
       const prompt = state.ids.prompt()
       const obligation = state.ids.obligation()
+      // Firefox takes commands in order, so a close's prompt is its page's first once the navigations commanded
+      // before the close have started
+      const page = navigable.page
+      const closes = params.type === "beforeunload" && page.closeRequested !== undefined &&
+        !page.expected.list.some((expected) =>
+          page.closeAfter?.has(expected.id)
+        ) &&
+        !Array.from(state.obligations.values()).some((open) =>
+          open._tag === "Prompt" && open.closes && navigableOf(state, open.context)?.page === page
+        )
       state.obligations.set(obligation, {
         _tag: "Prompt",
         id: obligation,
         prompt,
         context: params.context,
         beforeUnload: params.type === "beforeunload",
-        announced: new Set(navigable.page.navigations.values())
+        closes
       })
       state.buffer.emit({
         _tag: "ObligationOpened",
@@ -416,15 +426,11 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           const navigable = navigableOf(state, params.context)
           if (navigable !== undefined) {
             clearCloseRequests(navigable.page)
-            // A traversal announced since the prompt opened is the one it held, and staying ends it. Firefox reports
-            // its failure before or after the prompt's answer
-            for (const navigation of navigable.page.navigations.values()) {
-              if (!navigation.traversal || obligation.announced.has(navigation)) {
-                continue
-              }
+            // Staying ends a traversal the prompt holds. Firefox reports its failure before or after the answer
+            if (obligation.navigation?.traversal) {
               endNavigation(
                 state,
-                navigation,
+                obligation.navigation,
                 { _tag: "Canceled", reason: "beforeunload" },
                 "bidi:browsingContext.userPromptClosed"
               )

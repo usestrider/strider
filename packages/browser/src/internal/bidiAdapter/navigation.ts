@@ -75,12 +75,14 @@ const sameDocument = (
   if (known === undefined && bound === undefined) {
     let index = navigable.expected.list.findIndex((expected) => Kit.normalize(expected.url) === Kit.normalize(url))
     // Traversal reservations have no destination URL. Only the surviving, unambiguous
-    // traversal owner can claim them while its command is in flight; never take an older command.
+    // traversal owner can claim them, while its command is in flight or after Firefox stopped waiting for it; never
+    // take an older command.
     if (
       index < 0 && !navigable.restorationAmbiguous && navigable.restoring !== undefined &&
-      navigable.traversalCommands.has(navigable.restoring.navigation) &&
-      (received === undefined || navigable.restoring.sameDocumentThrough === undefined ||
-        received < navigable.restoring.sameDocumentThrough)
+      (navigable.restoring.timedOut ||
+        (navigable.traversalCommands.has(navigable.restoring.navigation) &&
+          (received === undefined || navigable.restoring.sameDocumentThrough === undefined ||
+            received < navigable.restoring.sameDocumentThrough)))
     ) {
       index = navigable.expected.list.findIndex((expected) =>
         expected.id === navigable.restoring!.navigation && expected.initiatedAs === "traversal"
@@ -538,9 +540,18 @@ const started = (state: State, navigable: NavigableEntry, params: BrowsingContex
     by.interrupted!.lost = true
     return
   }
+  // The newest beforeunload prompt open on the page holds what starts now. Firefox announces the start of a held
+  // navigation, and of a close, with no URL
+  const prompt = navigable.page === navigable
+    ? Array.from(state.obligations.values()).findLast((open) =>
+      open._tag === "Prompt" && open.beforeUnload && navigableOf(state, open.context) === navigable
+    )
+    : undefined
+  const holding = prompt?._tag === "Prompt" && prompt.navigation === undefined ? prompt : undefined
+  const closes = holding?.closes === true && !params.url
   const previous = pending.length === 1 ? pending[0] : undefined
   if (
-    early === undefined &&
+    !closes && early === undefined &&
     previous !== undefined && previous.documentHop !== undefined && previous.documentDropped === undefined &&
     navigable.expected.list.length === 0 &&
     navigable.commandNavigations.size === 0 && navigable.navigationCommands.size <= 1 &&
@@ -558,15 +569,17 @@ const started = (state: State, navigable: NavigableEntry, params: BrowsingContex
     state.navigations.set(params.navigation, previous)
     return
   }
-  // Firefox leaves out the URL of the navigation that closing with promptUnload starts.
   const navigation = startNavigation(
     state,
     navigable,
     params.navigation,
     intended(params.url ?? ""),
     "crossDocument",
-    false
+    false,
+    closes ? null : undefined,
+    closes
   )
+  if (holding !== undefined) holding.navigation = navigation
   navigation.starts.set(params.navigation, params.timestamp)
   if (early !== undefined) {
     early.request.navigation = navigation
@@ -957,11 +970,11 @@ export const traverse = Effect.fnUntraced(function*(state: State, id: L1Target.N
   yield* replaceHeld(state, navigable, navigation)
   if (ambiguous) Kit.unexpect(navigable.expected, navigation)
   let replied = false
-  // The reply comes once the traversal is done. One still in flight then, with a new main-world realm and
-  // no commit, restored its document from the back/forward cache, which Firefox reports no other way. It may
-  // not even have started one (Firefox 158, leaving its JSON viewer). Either way the realm's `location.href`
-  // says where it is: the URL Firefox announces a restore at is the history entry's original one, before any
-  // redirect, not the restored document's (Firefox 158.0).
+  // A successful reply comes once the traversal is done, which a `timeout` one (below) doesn't say. A traversal still
+  // in flight then, with a new main-world realm and no commit, restored its document from the back/forward cache,
+  // which Firefox reports no other way. It may not even have started one (Firefox 158, leaving its JSON viewer).
+  // Either way the realm's `location.href` says where it is: the URL Firefox announces a restore at is the history
+  // entry's original one, before any redirect, not the restored document's (Firefox 158.0).
   const evidence = "bidi:browsingContext.traverseHistory replied with a new realm and no commit"
   const restore = (
     entry: NavigationEntry,
@@ -1001,6 +1014,7 @@ export const traverse = Effect.fnUntraced(function*(state: State, id: L1Target.N
   const restoration = {
     navigation,
     sameDocumentThrough: undefined as number | undefined,
+    timedOut: false,
     keptDocument: false,
     held: [] as Array<HeldEvent>,
     created: new Set<NavigableEntry>(),
@@ -1075,7 +1089,11 @@ export const traverse = Effect.fnUntraced(function*(state: State, id: L1Target.N
         // Firefox 158 starts the traversal, then answers `timeout` if it doesn't see the history index at the target
         // within 1 s, as when the page is slow to load or adds an entry as it shows. The traversal goes on
         Effect.catch((error) =>
-          error.reason._tag === "Rejected" && error.reason.code === "timeout" ? Effect.void : Effect.fail(error)
+          error.reason._tag === "Rejected" && error.reason.code === "timeout"
+            ? Effect.sync(() => {
+              restoration.timedOut = true
+            })
+            : Effect.fail(error)
         ),
         // Replies bypass the fold worker. Keep ownership until earlier observations are folded,
         // but fence it at receipt so events received later cannot claim it while the drain waits.

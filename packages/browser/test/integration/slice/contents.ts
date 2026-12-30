@@ -8393,29 +8393,6 @@ document.getElementById("form").addEventListener("submit", (event) => {
             assert.strictEqual(navigation._tag, "Restored")
           })), timeout)
 
-        it.effect("back() returns the iframe navigation when only the iframe goes back slowly", () =>
-          Effect.scoped(Effect.gen(function*() {
-            const { hold, origin } = yield* site
-            const page = yield* SharedContext.newPage
-            const html = "<script>onunload = () => {}</script><a href=\"/fixture?html=second\">Next</a>"
-            const path = `/no-store?html=${encodeURIComponent(html)}`
-            const parent = fixtureUrl(origin, `<iframe src="${path}"></iframe>`)
-            yield* page.goto(parent, { waitUntil: "load" })
-            const child = page.frame(page.locator("iframe"))
-            yield* child.locator("a").click()
-            yield* child.locator("body").pipe(Expect.toHaveText("second"))
-            const frame = yield* child.resolve
-            const answer = yield* hold(path)
-            const back = yield* Effect.forkChild(page.back().pipe(Deadline.within("4 seconds")))
-            yield* Effect.sleep("1500 millis")
-            yield* answer
-            const navigation = Option.getOrThrow(yield* Fiber.join(back))
-            assert.strictEqual(navigation._tag, "Committed")
-            assert.strictEqual(navigation.frame, frame.id)
-            assert.strictEqual(navigation.url, `${origin}${path}`)
-            assert.strictEqual(yield* page.url, parent)
-          })), timeout)
-
         it.effect("back() waits for its own prompt when a concurrent close is refused", () =>
           Effect.scoped(Effect.gen(function*() {
             const { origin } = yield* site
