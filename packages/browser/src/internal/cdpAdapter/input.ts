@@ -902,8 +902,9 @@ const isAccessKey = (state: State, { key, modifiers }: Extract<Adapter.InputEven
  * first, and again after looking up the frame under a point, as the drag can be announced meanwhile.
  *
  * A gesture's own input is delivered once its last event, what comes before its modifiers are put back, is answered,
- * or is written and its session then ends; a tap's start must have been answered too. From then on the page going
- * completes the call, whichever later step finds it gone. Before that, the call fails with the page gone.
+ * or is written and its session then ends; a tap's start must have been answered too, and a move with a button held
+ * is delivered only once answered. From then on the page going completes the call, whichever later step finds it
+ * gone. Before that, the call fails with the page gone.
  *
  * A mouse, wheel, or touch command for a frame whose renderer has crashed isn't written: the call fails as where a
  * command waiting on the crash does, and owes no release of what that frame held.
@@ -968,10 +969,11 @@ export const dispatchInput = Effect.fnUntraced(
     const write = <M extends string, P>(
       commands: readonly [Protocol.Command<M, P, void>, ...ReadonlyArray<Protocol.Command<M, P, void>>],
       session: ProtocolClient.Session,
-      event: Adapter.InputEvent,
+      // `undefined` for a command whose write is never its delivery
+      event: Adapter.InputEvent | undefined,
       onWritten?: (() => void) | undefined
     ) => {
-      if (event !== finalEvent) {
+      if (event === undefined || event !== finalEvent) {
         return protocol(session)(
           commands.length === 1 && onWritten === undefined
             ? Protocol.on(commands[0], session)
@@ -1243,8 +1245,9 @@ export const dispatchInput = Effect.fnUntraced(
       endEvent: Adapter.InputEvent,
       onStartAnswered: () => void,
       onEnd: () => void
-    ) =>
-      Effect.uninterruptibleMask((restore) =>
+    ) => {
+      let startAnswered = false
+      return Effect.uninterruptibleMask((restore) =>
         Effect.gen(function*() {
           const startOut = Deferred.makeUnsafe<void, Adapter.AdapterError>()
           const starting = yield* on.target.session.sendOrdered([start], () => {
@@ -1253,7 +1256,12 @@ export const dispatchInput = Effect.fnUntraced(
           }).pipe(
             protocol(on.target.session),
             pointerCommand(on.target),
-            Effect.tap(() => Effect.sync(onStartAnswered)),
+            Effect.tap(() =>
+              Effect.sync(() => {
+                startAnswered = true
+                onStartAnswered()
+              })
+            ),
             // A start that fails unwritten fails the wait for its write
             Effect.onError((cause) => Deferred.failCause(startOut, cause)),
             Effect.interruptible,
@@ -1280,10 +1288,12 @@ export const dispatchInput = Effect.fnUntraced(
         // The end's write says nothing of a start that was never answered, so the tap fails with the start
         Effect.tapError(() =>
           Effect.sync(() => {
-            if (!pressed) delivered = terminal = false
+            terminal = false
+            if (!startAnswered) delivered = false
           })
         )
       )
+    }
     // From here each event is answered before the next is sent, except a tap's end, so what was done is known too
     Gestures.answered(events, 0)
     const gesture = Effect.fnUntraced(function*(from: number, only?: "Key") {
@@ -1460,7 +1470,9 @@ export const dispatchInput = Effect.fnUntraced(
               state.heldMove.set(page.id, { ...captured, id: press?.id })
               yield* unlessGone(
                 landing,
-                (onWritten) => write([mouseCommand(event, captured)], captured.target.session, event, onWritten)
+                // Its session ending is never the move's delivery, the gesture's last event or not: the press it holds
+                // is still to drop where its frame has gone
+                (onWritten) => write([mouseCommand(event, captured)], captured.target.session, undefined, onWritten)
               ).pipe(
                 pointerCommand(captured.target),
                 // A page's session ending is the page gone, and a frame's is the protocol's error
