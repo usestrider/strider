@@ -2215,8 +2215,8 @@ export interface Page extends ReadonlyPage {
    *   runs in between sees the browser's own values, and runs even where JavaScript is disabled. Pages of one
    *   context that declare different locales, time zones, CPU slowdowns, or network conditions on themselves can
    *   share a renderer, where only one value applies.
-   * - On Chromium, a frame or popup that shared a renderer already emulating the locale runs the first scripts of a
-   *   document on another site without it.
+   * - On Chromium, a frame or popup that shared a renderer already emulating the locale can run the first scripts of
+   *   a document on another site without it.
    *
    * **Example** (A phone-sized viewport for one step)
    *

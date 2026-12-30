@@ -200,7 +200,7 @@ context that declare different locales, time zones, CPU slowdowns, or network co
 renderer through their frames, where only one value applies.
 
 **A frame or popup can start a new site without the locale.** One that shared a renderer already emulating the locale
-runs the first scripts of a document on another site without it, and gets it just after.
+can run the first scripts of a document on another site without it, and gets it just after.
 
 **A challenge no route answers fails the navigation.** A navigation to a page behind HTTP authentication fails with
 `net::ERR_INVALID_AUTH_CREDENTIALS`, and a `fetch`, an image, or a script behind it waits on Chromium's own prompt

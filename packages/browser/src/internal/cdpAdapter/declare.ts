@@ -355,31 +355,38 @@ const restoreTargets = (state: State, page: PageEntry) =>
  * Disables a target's scripts again, where they're declared off and it runs in the reset `renderer`, if that's known.
  * Chromium handles this command ahead of the renderer's main thread, and resets on that thread, so a command the main
  * thread answers is sent first: a toggle sent at once could land before the reset. No lock is held while waiting, as
- * the page may be busy or showing a dialog.
+ * the page may be busy or showing a dialog. A frame that changed site during the wait for the lock is asked again, as
+ * the answer may name a renderer it has left.
  */
-const disableScriptsAgain = (state: State, target: TargetEntry, renderer: string | undefined) => {
+const disableScriptsAgain = (
+  state: State,
+  target: TargetEntry,
+  renderer: string | undefined
+): Effect.Effect<void> => {
   const disabled = () => {
     const override = state.registry.overrides(placement(target.page!)).get("JavaScriptEnabled")
     return override?._tag === "JavaScriptEnabled" && !override.enabled
   }
   return Effect.suspend(() => {
     if (!disabled()) return Effect.void
+    const moves = target.moves
     return Runtime.getIsolateId().pipe(
       Protocol.on(target.session),
       Effect.flatMap(({ id }) =>
         renderer !== undefined && id !== renderer ? Effect.void : withOverrides(
           target,
           Effect.suspend(() => {
-            if (!disabled()) return Effect.void
+            if (!disabled()) return Effect.succeed(false)
+            if (target.moves !== moves) return Effect.succeed(true)
             // Chromium ignores a session disabling scripts that has them disabled, so it is told they're on first.
             // Both are written before either reply.
             const on = liveRenderer(target)
             return Effect.all([
               on(Emulation.setScriptExecutionDisabled({ value: false })),
               on(Emulation.setScriptExecutionDisabled({ value: true }))
-            ], { concurrency: "unbounded", discard: true })
+            ], { concurrency: "unbounded", discard: true }).pipe(Effect.as(false))
           })
-        )
+        ).pipe(Effect.flatMap((moved) => moved ? disableScriptsAgain(state, target, renderer) : Effect.void))
       )
     )
   }).pipe(Effect.ignore)
@@ -488,7 +495,7 @@ const restoreOtherPages = (state: State, declaration: Adapter.Declaration, scope
       )
       if (other !== undefined) sends.add(other)
     }
-    for (const target of sends) state.buffer.later(sendAgain(state, target, same))
+    for (const target of sends) state.buffer.start(sendAgain(state, target, same))
     return Effect.void
   })
 
@@ -938,7 +945,7 @@ const attachSide = Effect.fnUntraced(function*(state: State, target: TargetEntry
  * neither: the settings in force are sent again.
  */
 export const sideSessionClosed = (state: State, target: TargetEntry) =>
-  Effect.sync(() => state.buffer.later(restoreSettings(state, target, anySessionKinds)))
+  Effect.sync(() => state.buffer.start(restoreSettings(state, target, anySessionKinds)))
 
 const detachSide = (state: State, target: TargetEntry, side: ProtocolClient.Session) =>
   Target.detachFromTarget({ sessionId: side.key as string as Target.SessionID }).pipe(

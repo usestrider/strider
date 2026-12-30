@@ -47,6 +47,7 @@ import * as ProtocolClient from "../src/internal/protocolClient.ts"
 import * as Readable from "../src/internal/readable.ts"
 import type * as Page from "../src/Page.ts"
 import * as Protocol from "../src/protocol/Protocol.ts"
+import type * as Target from "../src/Target.ts"
 import captured from "./fixtures/redirect-extra-info.ts"
 import { makeBrowser, type Sent } from "./utils/FakeBrowser.ts"
 import { onTestClock, withProtocolScheduler } from "./utils/ProtocolScheduler.ts"
@@ -12687,7 +12688,7 @@ describe("CDP settings that frames of a renderer share", () => {
       // How many of the first sessions are pages; the rest are the first page's frames
       pageCount = 1
     ) {
-      const pages: Array<Page.Id> = []
+      const pages: Array<Target.NavigableId> = []
       const browser = yield* makeBrowser
       const commands: Array<Sent> = []
       let holdCpu = false
@@ -12899,7 +12900,7 @@ describe("CDP settings that frames of a renderer share", () => {
     withProtocolScheduler((drain) =>
       Effect.gen(function*() {
         const { adapter, pages, since } = yield* framed(drain, ["main", "main"], [], 2)
-        const declare = Effect.fnUntraced(function*(page: Page.Id, scope: Scope.Scope) {
+        const declare = Effect.fnUntraced(function*(page: Target.NavigableId, scope: Scope.Scope) {
           yield* adapter.declare({ _tag: "Page", page }, {
             _tag: "Override",
             override: { _tag: "Locale", locale: "fr-FR" }

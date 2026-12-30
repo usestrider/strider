@@ -63,11 +63,11 @@ const harness = Effect.fnUntraced(
     let detached = 0
     const media = yield* Deferred.make<number>()
     const restores: Array<number> = []
-    const later = buffer.later
+    const start = buffer.start
     Object.assign(buffer, {
-      later: (...args: Parameters<typeof later>) => {
+      start: (...args: Parameters<typeof start>) => {
         restores.push(detached)
-        return later(...args)
+        return start(...args)
       }
     })
     const info = (targetId: string, type: string) => ({
