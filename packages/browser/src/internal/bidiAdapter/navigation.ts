@@ -23,11 +23,12 @@ import * as WorldNames from "../worldNames.ts"
 import * as Cleanup from "./cleanup.ts"
 import { applyCache } from "./declare.ts"
 import { errorPage, errorText, handedOffScheme, intended, opensDataType, originOf } from "./mapping.ts"
+import * as RestoredEvents from "./restoredEvents.ts"
 import {
   type CacheHold,
-  type DocumentEntry,
   type Event,
   type HeldCommand,
+  type HeldEvent,
   navigableById,
   type NavigableEntry,
   navigableOf,
@@ -151,15 +152,6 @@ const readiness = (
   state.buffer.emit({ _tag: "DocumentReadiness", document: document.id, readiness })
 }
 
-/**
- * Whether the browser has replaced a navigable's current document: a main realm has come for the navigable since the
- * document took its own (Firefox creates it before the commit), or the document's main realm was destroyed.
- */
-const replaced = (document: DocumentEntry) =>
-  document.navigable.pendingRealms.some((realm) => !realm.ended && realm.world._tag === "Main") ||
-  (document.hadMainRealm &&
-    !Array.from(document.realms).some((realm) => !realm.ended && realm.world._tag === "Main"))
-
 const committed = (state: State, navigable: NavigableEntry, params: BrowsingContext.NavigationInfo) => {
   const url = params.url ?? ""
   const bidi = params.navigation ?? `committed:${navigable.bidi}:${url}`
@@ -168,7 +160,8 @@ const committed = (state: State, navigable: NavigableEntry, params: BrowsingCont
   // navigations (`location.href = location.href`) under the identity of the navigation before it, with no start,
   // and stamps commits with the clock, so only a replacement main realm tells such a commit from a repeat.
   if (
-    navigable.document?.navigation === bidi && navigable.document.url === url && !replaced(navigable.document)
+    navigable.document?.navigation === bidi && navigable.document.url === url &&
+    !RestoredEvents.replaced(navigable.document)
   ) return
   const isError = errorPage(url)
   const known = state.navigations.get(bidi)
@@ -970,8 +963,16 @@ export const traverse = Effect.fnUntraced(function*(state: State, id: L1Target.N
   // says where it is: the URL Firefox announces a restore at is the history entry's original one, before any
   // redirect, not the restored document's (Firefox 158.0).
   const evidence = "bidi:browsingContext.traverseHistory replied with a new realm and no commit"
-  const restore = (entry: NavigationEntry, realm: RealmEntry, url: string, addFrames: () => void) => {
-    const from = navigable.past.get(url)
+  const restore = (
+    entry: NavigationEntry,
+    realm: RealmEntry,
+    url: string,
+    addFrames: (held: ReadonlyArray<HeldEvent>) => void
+  ) => {
+    // The restored page may have changed its URL already: it is then found at the one the traversal was announced at
+    const from = navigable.past.get(url) ?? navigable.past.get(entry.url)
+    // Taken before the commit, which ends the restoration
+    const held = restoration.held.splice(0)
     const document = commit(
       state,
       navigable,
@@ -983,7 +984,7 @@ export const traverse = Effect.fnUntraced(function*(state: State, id: L1Target.N
       entry.bidi,
       evidence
     )
-    addFrames()
+    addFrames(held)
     endNavigation(
       state,
       entry,
@@ -998,6 +999,8 @@ export const traverse = Effect.fnUntraced(function*(state: State, id: L1Target.N
     navigation,
     sameDocumentThrough: undefined as number | undefined,
     keptDocument: false,
+    held: [] as Array<HeldEvent>,
+    release: () => RestoredEvents.release(state, restoration.held),
     arrived: (realm: RealmEntry) => {
       if (replied) state.buffer.later(complete(realm))
     }
@@ -1051,8 +1054,10 @@ export const traverse = Effect.fnUntraced(function*(state: State, id: L1Target.N
       const stayed = noHistory && ![...navigable.navigations.values()].some((entry) => entry.id === navigation)
       if (navigable.restoring === restoration) {
         // Do not clear ambiguity that already existed, or disregard a navigation the browser positively announced.
-        if (stayed) navigable.restoring = undefined
-        else cancelRestoration(navigable)
+        if (stayed) {
+          restoration.release()
+          navigable.restoring = undefined
+        } else cancelRestoration(navigable)
       }
       if (stayed && !navigable.removed) {
         regainWindow(state, navigable)

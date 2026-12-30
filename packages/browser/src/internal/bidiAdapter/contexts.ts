@@ -27,6 +27,7 @@ import * as Capture from "./capture.ts"
 import * as Cleanup from "./cleanup.ts"
 import { applyCache, applyKind, recoverScripts, recoverViewport } from "./declare.ts"
 import * as Preloads from "./preloads.ts"
+import * as RestoredEvents from "./restoredEvents.ts"
 import {
   addCloseRequest,
   closeLock,
@@ -44,7 +45,7 @@ import {
   type State
 } from "./state.ts"
 import * as SystemAccess from "./systemAccess.ts"
-import { addNavigable, addTree, endNavigation, recordFrameChange, removeNavigable } from "./tree.ts"
+import { addNavigable, addTree, endNavigation, removeNavigable } from "./tree.ts"
 import * as Windows from "./windows.ts"
 
 // ── Events ────────────────────────────────────────────────────────────────────────────────────────────────
@@ -76,6 +77,7 @@ const settlePreloads = (state: State) => {
 }
 
 export const register = (handlers: Kit.Handlers<Event>) => {
+  RestoredEvents.register((state, method, params, received) => handlers.apply(method, params, { state, received }))
   Preloads.register(
     (state, method, params, received) => handlers.apply(method, params, { state, received }),
     (state, frame) => {
@@ -90,17 +92,17 @@ export const register = (handlers: Kit.Handlers<Event>) => {
   return handlers
     // A context that may be Firefox's hidden new-tab preload is held, its events recorded, until a tree settles it,
     // as only the tree tells a preload from a tab (`preloads.ts`). Strider's own blank tabs are held first
-    .guard((method, params, { received, state }) =>
-      !(method === "browsingContext.contextCreated" &&
-        Windows.hidden(state, (params as BrowsingContext.Info).context)) &&
-      !(method === "browsingContext.contextCreated" && Windows.holds(state, params as BrowsingContext.Info)) &&
-      Preloads.claim(state, method, params, received, () => state.buffer.later(settlePreloads(state)))
-    )
+    .guard((method, params, { received, state }) => {
+      // What an ended restoration held goes first
+      RestoredEvents.drain(state)
+      return !(method === "browsingContext.contextCreated" &&
+            Windows.hidden(state, (params as BrowsingContext.Info).context)) &&
+          !(method === "browsingContext.contextCreated" && Windows.holds(state, params as BrowsingContext.Info)) &&
+          Preloads.claim(state, method, params, received, () => state.buffer.later(settlePreloads(state))) ||
+        RestoredEvents.hold(state, method, params, received)
+    })
     .on(BrowsingContext.contextCreated, (params, { received, state }) => {
       if (Windows.hidden(state, params.context)) return
-      if (params.parent !== null && params.parent !== undefined) {
-        recordFrameChange(state, { created: true, info: params, received })
-      }
       // It may be a blank tab whose creation hasn't answered: held until it does
       if (Windows.hold(state, params, state.adopting, false, received ?? 0)) {
         Preloads.holdParked(state, params, received ?? 0)
@@ -114,8 +116,7 @@ export const register = (handlers: Kit.Handlers<Event>) => {
         state.buffer.later(applyCache(state))
       }
     })
-    .on(BrowsingContext.contextDestroyed, (params, { received, state }) => {
-      recordFrameChange(state, { created: false, info: params, received })
+    .on(BrowsingContext.contextDestroyed, (params, { state }) => {
       const windows = Windows.of(state)
       if (windows.blanks.has(params.context)) {
         Windows.ended(state, params.context)

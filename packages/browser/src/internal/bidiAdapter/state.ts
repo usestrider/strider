@@ -98,6 +98,10 @@ export interface NavigableEntry extends Kit.NavigableNode<NavigableEntry> {
     readonly arrived: (realm: RealmEntry) => void
     /** Only events received before this reply may claim the same-document traversal. */
     readonly sameDocumentThrough?: number | undefined
+    /** What the restored page's document reported before it was committed. */
+    readonly held: Array<HeldEvent>
+    /** Releases what is held, as the restoration ends without committing it. */
+    readonly release: () => void
     /** Set when the traversal's own navigation ended in the same document. */
     keptDocument?: boolean | undefined
   } | undefined
@@ -314,11 +318,12 @@ export const heldBy = (request: RequestEntry): HeldCommand | undefined => {
   return undefined
 }
 
-/** A frame's context that Firefox announced as created or destroyed, and when the announcement was received. */
-export interface FrameChange {
-  readonly created: boolean
-  readonly info: BrowsingContext.Info
+/** An event held while a page is restored (`restoredEvents.ts`), shared by the restorations that hold it. */
+export interface HeldEvent {
+  readonly method: string
+  readonly params: unknown
   readonly received: number | undefined
+  applied: boolean
 }
 
 /**
@@ -590,8 +595,10 @@ export interface State extends Kit.Ending {
   readonly worlds: WorldNames.WorldNames
   readonly buffer: Kit.FactBuffer
   readonly control: ProtocolClient.FoldControl
-  /** The frame changes recorded for each read of a restored page's frames under way (`restoreWithFrames`). */
-  readonly frameChanges: Set<Array<FrameChange>>
+  /** What ended restorations held, still to apply. */
+  readonly releasedEvents: Array<HeldEvent>
+  /** Set while held events are applied, which are not held again. */
+  replaying: boolean
   /** The connection's one session, once the client is made: the fold never needs it. */
   readonly root: () => ProtocolClient.Session
   /** Sends a command on the session. */
@@ -775,7 +782,8 @@ export const make = (options: {
     realmsById: new Map(),
     realmAliases: new Map(),
     regainedIds: new Map(),
-    frameChanges: new Set(),
+    releasedEvents: [],
+    replaying: false,
     displacedRealms: new Map(),
     workerPages: new Map(),
     realmEnds: new Set(),

@@ -25,14 +25,15 @@ import * as Cleanup from "./cleanup.ts"
 import { applyCache } from "./declare.ts"
 import * as HostBridge from "./hostBridge.ts"
 import * as Preloads from "./preloads.ts"
+import * as RestoredEvents from "./restoredEvents.ts"
 import {
   type CacheHold,
   type ContextEntry,
   type DisplacedRealm,
   type DocumentEntry,
   type EmittedLogEntry,
-  type FrameChange,
   type HeldCommand,
+  type HeldEvent,
   type NavigableEntry,
   type NavigationEntry,
   type RealmEntry,
@@ -145,6 +146,7 @@ export const cancelRestoration = (navigable: NavigableEntry) => {
  */
 const finishRestoration = (navigable: NavigableEntry) => {
   if (navigable.restoring === undefined) return
+  navigable.restoring.release()
   navigable.restoring.keptDocument = true
   Kit.unexpect(navigable.expected, navigable.restoring.navigation)
   navigable.restoring = undefined
@@ -1089,57 +1091,38 @@ export const addTree = (
   return navigable
 }
 
-/** Records a frame's change for each read of a restored page's frames under way. */
-export const recordFrameChange = (state: State, change: FrameChange) => {
-  for (const changes of state.frameChanges) changes.push(change)
-}
-
 /**
  * Reads the frames of a page restored from the back/forward cache, then runs `commit` in the fold, which commits the
- * restored document and calls `addFrames` to add them. Firefox 158 brings a restored page's frames back without a
- * `browsingContext.contextCreated`, so only its tree lists them. Frames created or destroyed after the tree was read
- * are applied on top of it. A tree that can't be read adds only the frames announced meanwhile.
+ * restored document and calls `addFrames` to add them and apply what was held for it (`restoredEvents.ts`). Firefox
+ * 158 brings a restored page's frames back without a `browsingContext.contextCreated`, so only its tree lists them. A
+ * tree that can't be read adds only the frames announced meanwhile.
  */
 export const restoreWithFrames = (
   state: State,
   navigable: NavigableEntry,
-  commit: (addFrames: () => void) => void
+  commit: (addFrames: (held: ReadonlyArray<HeldEvent>) => void) => void
 ): Effect.Effect<void> =>
   Effect.suspend(() => {
     const session = state.root()
-    const changes: Array<FrameChange> = []
-    state.frameChanges.add(changes)
     const read = typeof session.sendSequenced !== "function"
       ? Effect.succeed(undefined)
       : session.sendSequenced(
         BrowsingContext.getTree({ root: navigable.bidi as BrowsingContext.BrowsingContext })
       ).pipe(Effect.orElseSucceed(() => undefined))
     return read.pipe(
-      Effect.flatMap((tree) => state.buffer.run(() => commit(() => addFrames(state, navigable, tree, changes)))),
-      Effect.ensuring(Effect.sync(() => void state.frameChanges.delete(changes)))
+      Effect.flatMap((tree) => state.buffer.run(() => commit((held) => addFrames(state, navigable, tree, held))))
     )
   })
 
-/** Adds a restored page's frames: those its tree lists, then what changed after the tree was read. */
+/** Adds a restored page's frames: those its tree lists, then what was held while the restore was under way. */
 const addFrames = (
   state: State,
   navigable: NavigableEntry,
   tree: { readonly received: number; readonly result: BrowsingContext.GetTreeResult } | undefined,
-  changes: ReadonlyArray<FrameChange>
+  held: ReadonlyArray<HeldEvent>
 ) => {
   for (const child of tree?.result.contexts[0]?.children ?? []) addTree(state, child, true, navigable.bidi)
-  for (const { created, info, received } of changes) {
-    if (tree !== undefined && received !== undefined && received <= tree.received) continue
-    if (created) {
-      const parent = info.parent === null || info.parent === undefined ? undefined : state.navigables.get(info.parent)
-      if (parent?.page === navigable) addNavigable(state, info, false)
-    } else {
-      const frame = state.navigables.get(info.context)
-      if (frame !== undefined && frame !== navigable && frame.page === navigable) {
-        removeNavigable(state, frame, new L1Target.FrameDetached({}), "bidi:browsingContext.contextDestroyed")
-      }
-    }
-  }
+  RestoredEvents.applyRestored(state, navigable, held, tree)
   const frames: Array<string> = []
   const visit = (parent: NavigableEntry) => {
     for (const child of parent.children) {
