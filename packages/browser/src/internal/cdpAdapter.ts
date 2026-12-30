@@ -485,10 +485,11 @@ export const connect = Effect.fnUntraced(
         }
       })
       yield* Declare.applyDownloads(state, defaultEntry).pipe(Effect.ignore)
-      // The native targets of released service workers and cached dedicated workers can outlive their sessions.
+      // The native targets of released service workers, cached dedicated workers, and cached iframes can outlive their
+      // sessions.
       yield* Target.setDiscoverTargets({
         discover: true,
-        filter: [{ type: "service_worker" }, { type: "worker" }, { exclude: true }]
+        filter: [{ type: "service_worker" }, { type: "worker" }, { type: "iframe" }, { exclude: true }]
       })
         .pipe(
           Protocol.on(root),
