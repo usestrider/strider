@@ -18766,12 +18766,11 @@ describe("BidiAdapter traversal that moves an iframe", () => {
       assert(last?._tag === "NavigationStarted")
       return last.navigation
     }
-    const result = (fiber: Fiber.Fiber<Option.Option<PageNavigation.Id>, unknown>) =>
-      Effect.gen(function*() {
-        yield* settle
-        assert.isDefined(fiber.pollUnsafe(), "the traversal is still waiting")
-        return Option.getOrThrow(yield* Fiber.join(fiber))
-      })
+    const result = Effect.fnUntraced(function*(fiber: Fiber.Fiber<Option.Option<PageNavigation.Id>, unknown>) {
+      yield* settle
+      assert.isDefined(fiber.pollUnsafe(), "the traversal is still waiting")
+      return Option.getOrThrow(yield* Fiber.join(fiber))
+    })
     const waits = (fiber: Fiber.Fiber<unknown, unknown>) =>
       Effect.map(settle, () => assert.isUndefined(fiber.pollUnsafe(), "the traversal didn't wait"))
     const outcome = (navigation: PageNavigation.Id) => {
