@@ -242,7 +242,13 @@ export const events = (name: string, backend: Layer.Layer<Browser.Browser, unkno
         Effect.gen(function*() {
           if (!(yield* supports("input.touch"))) return
           const { url } = yield* fixture((origin) =>
-            opener("Open", fixtureUrl(origin, `<button ontouchstart="window.close()">Close</button>`))
+            opener(
+              "Open",
+              fixtureUrl(
+                origin,
+                `<button>Close</button><script>addEventListener("touchstart",()=>window.close())</script>`
+              )
+            )
           )
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* SharedContext.newPage
