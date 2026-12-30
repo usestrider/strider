@@ -810,9 +810,7 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
                 // With a route, the page has something to keep for its cached iframe
                 if (routed) yield* page.route("**/unused", () => Route.continue)
                 const texts = ConsoleMessage.history(page).pipe(
-                  Effect.map((history) =>
-                    history.entries.map((each) => each.text)
-                  )
+                  Effect.map((history) => history.entries.map((each) => each.text))
                 )
                 const frame = fixtureUrl(
                   crossSite,
