@@ -1142,19 +1142,67 @@ export const dispatchInput = Effect.fnUntraced(
         ? last.target
         : undefined
     }
-    // Only an end after the write counts, so the wait for it starts there
-    const unlessGone = <A, E, R>(
-      owner: TargetEntry | undefined,
+    // Sends a command and stops waiting for its answer once `over` completes. Only what happens after the write counts,
+    // so the wait for that starts there
+    const unlessOver = <A, E, R>(
+      over: Effect.Effect<unknown> | undefined,
       send: (onWritten: (() => void) | undefined) => Effect.Effect<A, E, R>
     ): Effect.Effect<A | void, E, R> =>
-      owner === undefined ? send(undefined) : Effect.suspend(() => {
+      over === undefined ? send(undefined) : Effect.suspend(() => {
         const sentOff = Deferred.makeUnsafe<void>()
         return Effect.raceFirst(
           send(() => Deferred.doneUnsafe(sentOff, Effect.void)),
-          Deferred.await(sentOff).pipe(
-            Effect.andThen(state.buffer.waitFor(() => gone(owner) ? true : undefined)),
-            Effect.asVoid
-          )
+          Deferred.await(sentOff).pipe(Effect.andThen(over), Effect.asVoid)
+        )
+      })
+    const whenGone = (target: TargetEntry) => state.buffer.waitFor(() => gone(target) ? true : undefined)
+    const unlessGone = <A, E, R>(
+      owner: TargetEntry | undefined,
+      send: (onWritten: (() => void) | undefined) => Effect.Effect<A, E, R>
+    ) => unlessOver(owner === undefined ? undefined : whenGone(owner), send)
+    // Chromium passes a key or text sent on the page's session to the widget that has the focus, an out-of-process
+    // iframe's among them, and never answers it if that widget goes first. Which widget took it isn't known, and a
+    // removed iframe has lost the focus already. So once an out-of-process frame goes or loses its document after the
+    // write, the page and each of those frames' renderers is asked to answer a call, which one does only after what it
+    // was already doing: by then the key was handled or dropped, and it counts as sent. A page that ends or is closing
+    // leaves the command to fail as it would. This works around Chromium
+    const unlessFrameGone = <A, E, R>(
+      send: (onWritten: (() => void) | undefined) => Effect.Effect<A, E, R>
+    ): Effect.Effect<A | void, E, R> =>
+      Effect.suspend(() => {
+        const frames = [...state.frames.values()]
+          .filter((frame) => frame.page === page && frame.owner.targetId !== page.target.targetId)
+          .map((frame) => ({ frame, owner: frame.owner, document: frame.document }))
+        if (frames.length === 0) return send(undefined)
+        const frameGone = state.buffer.waitFor(() =>
+          frames.some(({ document, frame, owner }) =>
+              frame.removed || frame.owner !== owner || frame.document !== document || gone(owner)
+            ) ?
+            true :
+            undefined
+        )
+        const framesAnswer = Effect.forEach(
+          new Set(frames.map((each) => each.owner)),
+          (owner) =>
+            // A frame's session that fails the call has ended, and a crashed renderer never answers
+            Effect.raceFirst(
+              Runtime.evaluate({ expression: "0" }).pipe(Protocol.on(owner.session), Effect.ignore),
+              whenGone(owner)
+            ),
+          { concurrency: "unbounded", discard: true }
+        )
+        const pageStays = Effect.raceFirst(
+          pageAnswers(page).pipe(Effect.orElseSucceed(() => false)),
+          whenGone(page.target).pipe(Effect.as(false))
+        )
+        return unlessOver(
+          frameGone.pipe(
+            Effect.andThen(Effect.all([pageStays, framesAnswer], { concurrency: "unbounded" })),
+            Effect.flatMap(([stays]) =>
+              stays && !page.ended && page.closing === undefined && !gone(page.target) ? Effect.void : Effect.never
+            )
+          ),
+          send
         )
       })
     const touchCommand = (event: Extract<Adapter.InputEvent, { readonly _tag: "Touch" }>, on: Aimed) =>
@@ -1581,28 +1629,33 @@ export const dispatchInput = Effect.fnUntraced(
             // down, so nothing comes between them
             const accessKey = event.type === "down" && text === undefined && isAccessKey(state, event)
             Gestures.reached(events, current + 1)
-            yield* write(
-              accessKey
-                ? [
-                  keyEvent,
-                  Input.dispatchKeyEvent({
-                    type: "char",
-                    modifiers: modifierBits(event.modifiers),
-                    autoRepeat: event.autoRepeat,
-                    text: Redacted.make(event.key),
-                    unmodifiedText: Redacted.make(event.key),
-                    isSystemKey: true
-                  })
-                ]
-                : [keyEvent],
-              page.target.session,
-              last
+            yield* unlessFrameGone((onWritten) =>
+              write(
+                accessKey
+                  ? [
+                    keyEvent,
+                    Input.dispatchKeyEvent({
+                      type: "char",
+                      modifiers: modifierBits(event.modifiers),
+                      autoRepeat: event.autoRepeat,
+                      text: Redacted.make(event.key),
+                      unmodifiedText: Redacted.make(event.key),
+                      isSystemKey: true
+                    })
+                  ]
+                  : [keyEvent],
+                page.target.session,
+                last,
+                onWritten
+              )
             )
             keys.push(event)
             break
           }
           case "InsertText":
-            yield* write([Input.insertText({ text: Redacted.make(event.text) })], page.target.session, last)
+            yield* unlessFrameGone((onWritten) =>
+              write([Input.insertText({ text: Redacted.make(event.text) })], page.target.session, last, onWritten)
+            )
             break
           case "Touch": {
             if (frameless) {
