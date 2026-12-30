@@ -1689,8 +1689,8 @@ export interface Page extends ReadonlyPage {
    * **Details**
    *
    * On Chromium, where the history entry moves only an iframe, the navigation returned is the iframe's: its
-   * `frame` is the iframe's id, and `page.url` stays the same. It fails with `TargetGone` if the iframe is removed
-   * first.
+   * `frame` is the iframe's id, and `page.url` stays the same. Where the entry moves several iframes, it is the first
+   * to start. It fails with `TargetGone` if that iframe is removed first.
    *
    * On Chromium, dismissing a `beforeunload` prompt that holds the traversal fails with
    * `NavigationCanceled` and `why: "beforeunload"`. The current history entry and document stay active.
@@ -1718,8 +1718,8 @@ export interface Page extends ReadonlyPage {
    * **Details**
    *
    * On Chromium, where the history entry moves only an iframe, the navigation returned is the iframe's: its
-   * `frame` is the iframe's id, and `page.url` stays the same. It fails with `TargetGone` if the iframe is removed
-   * first.
+   * `frame` is the iframe's id, and `page.url` stays the same. Where the entry moves several iframes, it is the first
+   * to start. It fails with `TargetGone` if that iframe is removed first.
    *
    * On Chromium, dismissing a `beforeunload` prompt that holds the traversal fails with
    * `NavigationCanceled` and `why: "beforeunload"`. The current history entry and document stay active.
