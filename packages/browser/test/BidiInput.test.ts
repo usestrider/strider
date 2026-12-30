@@ -746,6 +746,49 @@ describe("BiDi keys that name no frame", () => {
       assert.deepStrictEqual(recorded(), [])
     }))
 
+  it.effect("does not keep asking the same missing realm to locate focus during a release", () =>
+    Effect.gen(function*() {
+      let releasing = false
+      let refused = 0
+      const { onPage } = yield* focusScene(() => {
+        if (!releasing) return undefined
+        // Stop a runaway search even when the release has no deadline.
+        if (++refused > 32) return refusedLookup("Unrecognized")
+        return refusedLookup("NoSuchObject")
+      })
+      yield* onPage([keyEvent("down", "x")])
+      releasing = true
+      yield* Effect.exit(onPage([keyEvent("up", "x")]))
+      assert.isAtMost(refused, 32)
+    }))
+
+  it.effect("does not repeat a key after its frame refused the release sent from the page", () =>
+    Effect.gen(function*() {
+      let refuse = true
+      const { focus, onPage, sent } = yield* focusScene(undefined, (actions) => {
+        if (!refuse || actions[0] !== "frame keyUp a") return undefined
+        refuse = false
+        sent.length = 0
+        return Effect.fail(
+          new Protocol.ProtocolError({
+            reason: new Protocol.Rejected({
+              method: "input.performActions",
+              reason: "Unrecognized",
+              code: "unknown error",
+              description: ""
+            })
+          })
+        )
+      })
+      yield* onPage([keyEvent("down", "a")])
+      focus.page = undefined
+      const released = yield* Effect.exit(onPage([keyEvent("up", "a")]))
+      if (Exit.isFailure(released)) return
+      focus.page = "frame"
+      yield* onPage(pressed)
+      assert.deepStrictEqual(sent.slice(-3), ["frame keyUp a", "frame keyDown a", "frame keyUp a"])
+    }))
+
   it.effect("release a key an interrupted press in a frame left down", () =>
     Effect.gen(function*() {
       const started = yield* Deferred.make<void>()
