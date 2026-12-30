@@ -8376,6 +8376,24 @@ document.getElementById("form").addEventListener("submit", (event) => {
           })), timeout)
       }
 
+      // Stock WebKit refuses history traversal
+      if (name !== "WebKit") {
+        it.effect("back() restores an earlier page though beforeunload calls replaceState", () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { origin } = yield* site
+            const page = yield* SharedContext.newPage
+            yield* page.goto(fixtureUrl(origin, "first"), { waitUntil: "load" })
+            yield* page.goto(
+              fixtureUrl(origin, "<script>onbeforeunload = () => { history.replaceState({ y: 1 }, '') }</script>"),
+              { waitUntil: "load" }
+            )
+            const navigation = Option.getOrThrow(yield* page.back())
+            assert.strictEqual(navigation._tag, "Restored")
+            assert.strictEqual(yield* page.url, fixtureUrl(origin, "first"))
+            yield* page.locator("body").pipe(Expect.toHaveText("first"))
+          })), timeout)
+      }
+
       // Firefox announces the original URL on a restore, before redirects and the page's own history updates.
       if (name === "Firefox") {
         it.effect("recognizes a restore after a redirect when pageshow replaces the URL", () =>
