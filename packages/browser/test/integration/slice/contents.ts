@@ -7865,8 +7865,8 @@ document.getElementById("form").addEventListener("submit", (event) => {
                 }))
               const readsInner = Effect.gen(function*() {
                 const tree = yield* page.frames
-                assert.strictEqual(tree.children[0]?.url, sameSite)
-                const nested = tree.children[0]!.children[0]
+                // A frame the restored page creates is known before the kept ones are listed, so they are found by URL
+                const nested = tree.children.find((frame) => frame.url === sameSite)?.children[0]
                 assert.strictEqual(nested?.url, inner)
                 const frame = yield* page.frameById(nested!.id)
                 const outer = page.frame(page.locator("#outer"))
@@ -7880,7 +7880,7 @@ document.getElementById("form").addEventListener("submit", (event) => {
               })
               const readsLate = Effect.gen(function*() {
                 yield* page.frames.waitFor((tree) =>
-                  tree.children.length === 2 && tree.children[1]!.url === late
+                  tree.children.length === 2 && tree.children.some((frame) => frame.url === late)
                 )
                 yield* page.frame(page.locator("#late")).locator("p").pipe(Expect.toHaveText("late"))
                 // The page is kept when left only once this frame has loaded too
