@@ -8,6 +8,7 @@
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import type * as Fiber from "effect/Fiber"
+import * as Hash from "effect/Hash"
 import * as Option from "effect/Option"
 import type * as Scope from "effect/Scope"
 import * as Semaphore from "effect/Semaphore"
@@ -101,49 +102,65 @@ export const contextLock = (context: ContextEntry) => context.lifecycleLock ??= 
 
 export type TargetKind = "page" | "iframe" | "worker" | "service_worker" | "shared_worker" | "other"
 
-/** How far messages of one kind were reported: the latest timestamp, and how many bore it. */
-export interface Mark {
-  readonly at: number
-  count: number
+/**
+ * How many messages of one kind are remembered, past which the oldest go, to be reported again if Chromium sends them
+ * again. It keeps 1,000 in a store, and a page can have several.
+ */
+const remembered = 10_000
+
+export type MessageKind = "console" | "exception" | "entry"
+
+/** How many times each message of a kind was reported or heard, the oldest first. */
+export type Tally = Partial<Record<MessageKind, Map<string, number>>>
+
+const tallied = (tally: Tally, kind: MessageKind, key: string, count: number) => {
+  const counts = tally[kind] ??= new Map()
+  counts.set(key, count)
+  if (counts.size > remembered) counts.delete(counts.keys().next().value!)
 }
 
-/** The console calls and exceptions reported of an out-of-process frame. */
-export interface Reported {
-  console?: Mark | undefined
-  exception?: Mark | undefined
-}
-
-const copied = (reported: Reported): Reported => ({
-  console: reported.console && { ...reported.console },
-  exception: reported.exception && { ...reported.exception }
-})
-
-/** Gives a session what the frame's sessions before it reported. */
-export const inheritReported = (target: TargetEntry, reported: Reported | undefined) => {
-  if (reported === undefined) return
-  target.reported = copied(reported)
-  target.before = copied(reported)
+/** A `Log` entry's content as its identity, hashed so that a large message isn't kept. */
+export const contentId = (content: ReadonlyArray<unknown>): string => {
+  const text = JSON.stringify(content)
+  return `${text.length} ${Hash.string(text)}`
 }
 
 /**
- * Whether a session before this one reported a message, which is then not reported again. Otherwise it's recorded as
- * reported. Chromium's timestamps can tie, so those at the latest one are counted.
+ * Whether the page has reported a message that Chromium sends again, which is then not reported. Otherwise it's
+ * recorded as reported. `id` is what Chromium stores with a message and sends the same each time: a console call's
+ * execution context or an exception's number, each a session's own, so told apart by target too, and a `Log` entry's
+ * content, without the target, since sessions share those. Messages can share a timestamp and `id`, so the nth copy a
+ * session hears since its last replay began is new only where the page has reported fewer than n. `received` is the
+ * message's receive sequence.
  */
-export const reportedBefore = (target: TargetEntry, kind: keyof Reported, at: number): boolean => {
-  if (target.kind !== "iframe") return false
-  const before = target.before?.[kind]
-  if (before !== undefined) {
-    if (at < before.at) return true
-    if (at === before.at && before.count > 0) {
-      before.count--
-      return true
-    }
+export const reportedBefore = (
+  target: TargetEntry,
+  kind: MessageKind,
+  at: number,
+  id: number | string,
+  received: number
+): boolean => {
+  // A worker's session has a store of its own
+  if (target.kind !== "page" && target.kind !== "iframe") return false
+  const page = target.page
+  if (page === undefined) return false
+  const key = kind === "entry" ? `${at} ${id}` : `${target.targetId} ${at} ${id}`
+  if (target.hearAfreshAfter !== undefined && received > target.hearAfreshAfter) {
+    target.hearAfreshAfter = undefined
+    replaying(target)
   }
-  const reported = target.reported ??= {}
-  const mark = reported[kind]
-  if (mark?.at === at) mark.count++
-  else reported[kind] = { at, count: 1 }
+  const hearing = target.hearing ??= {}
+  const nth = (hearing[kind]?.get(key) ?? 0) + 1
+  tallied(hearing, kind, key, nth)
+  const reported = page.reported ??= {}
+  if (nth <= (reported[kind]?.get(key) ?? 0)) return true
+  tallied(reported, kind, key, nth)
   return false
+}
+
+/** Chromium is about to send a session what it keeps from the start, so its copies are counted afresh. */
+export const replaying = (target: TargetEntry) => {
+  target.hearing = undefined
 }
 
 /**
@@ -175,8 +192,6 @@ export interface KeptFrame {
    * attach is still held leaves the iframe cached again.
    */
   arrived?: ProtocolClient.Session | undefined
-  /** What the iframe's session had reported as it was detached. */
-  reported?: Reported | undefined
   /** Whether the iframe attached anew, held for the debugger, before the session asked for did. */
   superseded?: boolean | undefined
   /** The frame tree read while cached. */
@@ -198,10 +213,10 @@ export interface TargetEntry {
   readonly kept?: KeptFrame | undefined
   /** The contexts a kept session reported, which `Runtime.enable` reports only once. */
   readonly contexts?: Map<string, Deferrable> | undefined
-  /** For an out-of-process frame: what its sessions, this one and those before, have reported. */
-  reported?: Reported | undefined
-  /** What the sessions before this one reported, which `Runtime.enable` replays to it. */
-  before?: Reported | undefined
+  /** For a page's or an iframe's session: the messages heard since Chromium last began sending what it keeps. */
+  hearing?: Tally | undefined
+  /** The receive sequence after which {@link hearing} starts over, at the first message counted past it. */
+  hearAfreshAfter?: number | undefined
   /** Console calls, exceptions, and `Log` entries of a cached document, to fold once it is restored. */
   heard?: Array<Deferrable> | undefined
   /** For an out-of-process frame: the loader of the page's document it attached under. */
@@ -493,6 +508,11 @@ export interface PageEntry {
    * all of its frames, and a popup takes the oldest its window's size confirms, dropping those before it.
    */
   windowOpens?: Array<WindowSize> | undefined
+  /**
+   * The console calls, exceptions, and `Log` entries reported of the page's and its iframes' sessions, which outlast
+   * its documents and iframes.
+   */
+  reported?: Tally | undefined
 }
 
 export interface FrameEntry extends Kit.NavigableNode<FrameEntry> {

@@ -727,6 +727,12 @@ const key = (
 /** The keyups that lift a held modifier for a gesture, which a failed gesture's accounting presses again. */
 const lifts = new WeakSet<Adapter.InputEvent>()
 
+/** The keys that put a gesture's modifiers back after it. */
+const restorations = new WeakSet<Adapter.InputEvent>()
+
+/** Whether an event only puts the keyboard back after a gesture, and is none of the gesture's own input. */
+export const restores = (event: Adapter.InputEvent): boolean => restorations.has(event)
+
 /**
  * The events to send before a gesture and after it for its modifiers, and its flags: with `wanted` a list, the held
  * modifier keys it leaves out are released, the last pressed first, and pressed again after; the listed modifiers
@@ -768,6 +774,7 @@ const withModifiers = (
     after.push(key(at(), "down", held, modifiers(at())))
     keys = [...keys, held]
   }
+  for (const event of after) restorations.add(event)
   return { before, after, flags, during }
 }
 
