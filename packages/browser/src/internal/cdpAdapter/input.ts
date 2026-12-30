@@ -901,9 +901,11 @@ const isAccessKey = (state: State, { key, modifiers }: Extract<Adapter.InputEven
  * `Escape` was cut short, the drag's press was lost, or the drag was announced after its release, the call sends it
  * first, and again after looking up the frame under a point, as the drag can be announced meanwhile.
  *
- * A gesture's own input is delivered once its last event, what comes before its modifiers are put back, is answered,
- * or is written and its session then ends; a tap's start must have been answered too, and a move with a button held
- * is delivered only once answered. From then on the page going completes the call, whichever later step finds it
+ * A gesture's own input is delivered once its last event is answered, or is written and its session then ends. That
+ * event is the last before the gesture's modifiers are put back, leaving out the release of a key the call pressed:
+ * a key press is delivered at its key down, a character of several strokes at its last key down, and a release sent
+ * alone at itself. A tap's start must have been answered too, and a move with a button held is delivered only once
+ * answered. From then on the page going completes the call, whichever later step finds it
  * gone. Before that, the call fails with the page gone. A crashed iframe isn't an ended session: its crash fails what
  * waits on it, and is no delivery of the input, except of the call's last command.
  *
@@ -960,9 +962,9 @@ export const dispatchInput = Effect.fnUntraced(
         error.reason._tag === "SessionEnded" && session === page.target.session
           ? Kit.gone({ _tag: "Page", id: page.id }, pageEnd(state, page, error))
           : Kit.protocolError(error))
-    // The gesture's own last event: what follows it only puts its modifiers back
-    const finalEvent = events.findLast((event) => !Gestures.restores(event))
-    // The gesture's last event was answered, or was written and its session then ended: the page took it, and its
+    // What follows it only releases the gesture's keys and puts its modifiers back
+    const finalEvent = Gestures.finalEvent(events)
+    // That event was answered, or was written and its session then ended: the page took it, and its
     // handler ended the session, as a release whose handler closes the page does. Chromium never replies to such a
     // command, so the write is the evidence it was delivered. From then on the page's end is the input's outcome
     let delivered = false

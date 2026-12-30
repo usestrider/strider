@@ -2883,7 +2883,7 @@ describe("CDP input with modifiers that closes its page", () => {
         const { send, sent } = yield* setup("rawKeyDown", "under")
         const error = yield* Effect.flip(send(events()))
         assert.strictEqual(error.reason._tag, "Gone")
-        assert.deepStrictEqual(sent, expected)
+        assert.deepStrictEqual(sent, [...expected])
       }).pipe(Effect.scoped))
   }
 
@@ -11932,13 +11932,20 @@ describe("CdpAdapter headers of a document response", () => {
           const second: ProtocolClient.Session = {
             ...session,
             key: "S2" as Protocol.SessionKey,
+            // A key's release is sent alone, not ordered, so it ends the same way either way
+            send: ((command: Protocol.Command<string, unknown, void>) =>
+              (command.params as { readonly type?: string }).type === "keyUp"
+                ? second.sendOrdered([command])
+                : session.send(command)) as ProtocolClient.Session["send"],
             sendOrdered: (commands, onWritten) => {
               const terminal = commands.some((command) => {
                 const type = (command.params as { readonly type?: string }).type
                 return type === "mouseReleased" || type === "keyUp"
               })
               if (!terminal) return Effect.sync(() => onWritten?.())
-              return Effect.sync(() => onWritten?.()).pipe(
+              return Effect.sync(() =>
+                onWritten?.()
+              ).pipe(
                 Effect.andThen(Deferred.succeed(written, undefined)),
                 Effect.andThen(Deferred.await(reply))
               )
@@ -11984,6 +11991,11 @@ describe("CdpAdapter headers of a document response", () => {
         const second: ProtocolClient.Session = {
           ...session,
           key: "S2" as Protocol.SessionKey,
+          // A key's release is sent alone, not ordered, so it ends the same way either way
+          send: ((command: Protocol.Command<string, unknown, void>) =>
+            (command.params as { readonly type?: string }).type === "keyUp"
+              ? second.sendOrdered([command])
+              : session.send(command)) as ProtocolClient.Session["send"],
           sendOrdered: (commands, onWritten) => {
             const terminal = commands.some((command) => {
               const type = (command.params as { readonly type?: string }).type
@@ -11991,7 +12003,9 @@ describe("CdpAdapter headers of a document response", () => {
             })
             return !terminal
               ? Effect.sync(() => onWritten?.())
-              : Effect.sync(() => onWritten?.()).pipe(
+              : Effect.sync(() =>
+                onWritten?.()
+              ).pipe(
                 Effect.andThen(Effect.fail(new Protocol.ProtocolError({ reason })))
               )
           }
