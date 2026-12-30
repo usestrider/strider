@@ -8,6 +8,7 @@ import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as Option from "effect/Option"
 import * as Redacted from "effect/Redacted"
+import type * as Scope from "effect/Scope"
 import * as Adapter from "../src/internal/adapter.ts"
 import * as Kit from "../src/internal/adapterKit.ts"
 import * as Contexts from "../src/internal/bidiAdapter/contexts.ts"
@@ -120,6 +121,12 @@ const crossSiteFrame = Effect.fnUntraced(function*(
   const root = {
     key: undefined,
     send: (command: { readonly method: string; readonly params: any }) => answer(command, event),
+    // A command written ahead of its turn is answered as far as it can be before the next is written
+    start: (command: { readonly method: string; readonly params: any }, scope: Scope.Scope) =>
+      Effect.map(
+        Effect.forkIn(Effect.interruptible(answer(command, event)), scope, { startImmediately: true }),
+        (answered) => Effect.map(Fiber.join(answered), (result) => ({ result, received: 0 }))
+      ),
     drainObserved: Effect.void
   } as unknown as ProtocolClient.Session
   const state: BidiState.State = BidiState.make({
@@ -1106,6 +1113,7 @@ describe("BiDi input that closes its page", () => {
     return (performed: Performed, event: (method: string, params: unknown) => Effect.Effect<void>) =>
       Effect.gen(function*() {
         if (removed) {
+          if (performed.context === "frame") return refused
           if (!performed.actions.some((action) => action === "pointerUp" || action === "keyUp")) return
           yield* event("browsingContext.contextDestroyed", destroyed)
           return refused
@@ -1180,6 +1188,86 @@ describe("BiDi input that closes its page", () => {
       assert.isFalse(page.removed)
       const error = Option.getOrUndefined(Exit.findErrorOption(exit))
       assert.strictEqual(error?.reason._tag, "Protocol")
+    }))
+
+  it.effect("has written the touch up when a tap with an unanswered touch down is interrupted", () =>
+    Effect.gen(function*() {
+      const sent: Array<ReadonlyArray<string>> = []
+      const written = yield* Deferred.make<void>()
+      const { page, state } = yield* crossSiteFrame((command) =>
+        Effect.suspend(() => {
+          const actions = command.params.actions[0].actions.map((action: { type: string }) => action.type)
+          sent.push(actions)
+          return actions.includes("pointerUp") ? Deferred.succeed(written, undefined) : Effect.never
+        })
+      )
+      const dispatch = yield* dispatchInput(
+        state,
+        page.id,
+        tap as unknown as ReadonlyArray<Adapter.InputEvent>,
+        undefined,
+        [page.id]
+      ).pipe(Effect.forkChild)
+      yield* Deferred.await(written)
+      yield* Fiber.interrupt(dispatch)
+      assert.deepStrictEqual(sent, [["pointerMove", "pointerDown"], ["pointerUp"]])
+    }))
+
+  /** Dispatches into a page asked to close, which its `beforeunload` prompt can still refuse. */
+  const whileAsked = Effect.fnUntraced(function*(
+    events: ReadonlyArray<object>,
+    answer: (
+      actions: ReadonlyArray<string>,
+      event: (method: string, params: unknown) => Effect.Effect<void>
+    ) => Effect.Effect<Protocol.ProtocolError | void>,
+    into: "frame" | "page" = "page"
+  ) {
+    const sent: Array<string> = []
+    const { frame, page, state } = yield* crossSiteFrame((command, event) =>
+      Effect.gen(function*() {
+        const actions = command.params.actions[0].actions.map((action: { type: string }) => action.type)
+        sent.push(command.params.context)
+        const rejection = yield* answer(actions, event)
+        return rejection === undefined ? {} : yield* Effect.fail(rejection)
+      })
+    )
+    BidiState.addCloseRequest(page, new L1Target.PageClosed({ by: "command" }))
+    const exit = yield* dispatchInput(
+      state,
+      page.id,
+      events as ReadonlyArray<Adapter.InputEvent>,
+      into === "frame" ? { frame: frame.id, matrix: Matrix.translation(10, 10), path: [] } : undefined,
+      into === "frame" ? undefined : [page.id]
+    ).pipe(Effect.exit)
+    return { exit, sent }
+  })
+
+  it.effect("cuts a click short at its navigation while the page's close can still be refused", () =>
+    Effect.gen(function*() {
+      const { exit } = yield* whileAsked(click, (actions, event) =>
+        Effect.gen(function*() {
+          if (!actions.includes("pointerDown")) return
+          yield* event("browsingContext.navigationStarted", navigationStarted("page"))
+          return failure
+        }))
+      succeeded(exit)
+    }))
+
+  it.effect("releases on the page for a removed iframe while the page's close can still be refused", () =>
+    Effect.gen(function*() {
+      const { exit, sent } = yield* whileAsked(tap, (actions, event) =>
+        Effect.gen(function*() {
+          if (!actions.includes("pointerDown")) return
+          yield* event("browsingContext.contextDestroyed", {
+            ...destroyed,
+            context: "frame",
+            parent: "page",
+            url: "http://localhost/"
+          })
+          return refused
+        }), "frame")
+      succeeded(exit)
+      assert.strictEqual(sent.at(-1), "page")
     }))
 
   it.effect("fails a click whose press closes the page, leaving its release unsent", () =>
