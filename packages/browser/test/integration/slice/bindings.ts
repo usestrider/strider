@@ -434,9 +434,12 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
             })
           )
           // Well after the move, when only the page's own session intercepts, the iframe's requests are routed still
-          yield* page.frame(page.locator("iframe")).evaluateInMainWorld(() =>
+          yield* page.evaluateInMainWorld(() =>
             new Promise<void>((resolve) =>
-              setTimeout(() => resolve(fetch("/moved-continued?after").then(() => {})), 500)
+              setTimeout(() => {
+                const frame = (window as any).document.querySelector("iframe").contentWindow as Window
+                resolve(frame.fetch("/moved-continued?after").then(() => {}))
+              }, 500)
             )
           )
           yield* other.evaluateInMainWorld(() => fetch("/moved-continued?other-after").then((r) => r.text()))

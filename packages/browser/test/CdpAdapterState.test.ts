@@ -8793,7 +8793,7 @@ describe("CDP adopted out-of-process frames", () => {
 describe("CDP iframes handed back to their page's session", () => {
   const settle = Effect.forEach(Array.from({ length: 20 }), () => Effect.yieldNow, { discard: true })
   const setup = Effect.fnUntraced(
-    function*(options?: { readonly browserRefuses?: boolean; readonly takesDocumentLate?: boolean }) {
+    function*(options?: { readonly browserRefuses?: boolean }) {
       const sent: Array<string> = []
       const recording = (key: string) =>
         ({
@@ -8809,7 +8809,8 @@ describe("CDP iframes handed back to their page's session", () => {
         }) as unknown as ProtocolClient.Session
       const browser = recording("browser")
       const page = recording("page")
-      let checks = 0
+      // How many replies the browser is still to take a document in after
+      let late = 0
       let onCheck = () => {}
       const fixture = yield* withPage(
         {
@@ -8824,15 +8825,9 @@ describe("CDP iframes handed back to their page's session", () => {
             })
         } as ProtocolClient.Session
       )
-      // The browser says it took the document in after the first reply, then says nothing more
-      if (options?.takesDocumentLate === true) {
-        onCheck = () => {
-          fixture.target.policyUpdated = checks++ === 0 ? 1 : -1
-        }
-      }
       let next = recording("child")
       // Listed as a session's target, so a declaration writes its interception
-      fixture.target.page = fixture.page
+      Object.assign(fixture.target, { page: fixture.page })
       fixture.state.targets.set(fixture.target.session, fixture.target)
       const state = { ...fixture.state, control: { ...control, session: () => next }, root: () => browser }
       const targets = Targets.register(Kit.handlers<State.Event>())
@@ -8936,6 +8931,12 @@ describe("CDP iframes handed back to their page's session", () => {
         state,
         sent,
         browserSent,
+        takesNextDocumentLate: () => {
+          late = 1
+          onCheck = () => {
+            fixture.target.policyUpdated = late-- > 0 ? 1 : -1
+          }
+        },
         facts: fixture.facts,
         page: fixture.target,
         attach,
@@ -8975,10 +8976,11 @@ describe("CDP iframes handed back to their page's session", () => {
 
   it.effect("sends it again where the browser took the document in after the reply", () =>
     Effect.gen(function*() {
-      const harness = yield* setup({ takesDocumentLate: true })
+      const harness = yield* setup()
       yield* harness.route
       const child = harness.attach("child", "T1", harness.page)
       harness.sent.length = 0
+      harness.takesNextDocumentLate()
       yield* harness.detach(child)
       harness.commits("child", "T1", harness.page)
       yield* harness.delivered

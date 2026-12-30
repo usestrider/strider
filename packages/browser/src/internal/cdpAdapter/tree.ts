@@ -12,6 +12,7 @@ import * as Kit from "../adapterKit.ts"
 import * as Urls from "../urls.ts"
 import * as HostBridge from "./hostBridge.ts"
 import type { NavigationKind } from "./mapping.ts"
+import { sync } from "./moving.ts"
 import { endRemovedDocument } from "./network.ts"
 import { holdForDocument, releaseHeld } from "./responses.ts"
 import {
@@ -351,6 +352,7 @@ export const endPage = (state: State, page: PageEntry, reason: L1Target.CloseRea
   Deferred.doneUnsafe(page.treeRead, Effect.void)
   // After delivery, so a connection that waits on it lists pages without this one even while facts are held
   state.buffer.afterDelivery(Effect.sync(() => Deferred.doneUnsafe(page.rendererChecked, Effect.void)))
+  sync(state)
 }
 
 // ── Documents and navigations ─────────────────────────────────────────────────────────────────────────────

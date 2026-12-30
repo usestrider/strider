@@ -25,6 +25,7 @@ import * as Timing from "../requestTiming.ts"
 import * as Urls from "../urls.ts"
 import { carryIntercepts } from "./declare.ts"
 import { postData, resourceTypes } from "./mapping.ts"
+import * as Moving from "./moving.ts"
 import { emitResponse, mayMissExtraInfo, release, releaseIfExtraInfoMayBeMissing, servedBy } from "./responses.ts"
 import {
   collecting,
@@ -290,6 +291,7 @@ const endAuthObligations = (
       continue
     }
     state.obligations.delete(id)
+    Moving.sync(state)
     state.buffer.emit({ _tag: "ObligationEnded", obligation: id, reason: "targetGone", evidence })
   }
 }
@@ -702,6 +704,7 @@ export const register = (handlers: Kit.Handlers<Event>) => {
     .on(Network.requestWillBeSent, (params, event) => {
       const { state, target } = event
       if (target === undefined) return
+      Moving.reported(state, params)
       if (awaited(Network.requestWillBeSent.method, params.requestId, params, event)) return
       const key = requestKey(target, params.requestId)
       let request = state.requests.get(key)
@@ -861,6 +864,7 @@ export const register = (handlers: Kit.Handlers<Event>) => {
     .on(Network.requestServedFromCache, (params, event) => {
       const { state, target } = event
       if (target === undefined) return
+      Moving.answered(state, params.requestId)
       if (awaited(Network.requestServedFromCache.method, params.requestId, params, event)) return
       const request = state.requests.get(requestKey(target, params.requestId))
       // Its response comes next, and doesn't say it came from the cache (recorded)
@@ -869,6 +873,7 @@ export const register = (handlers: Kit.Handlers<Event>) => {
     .on(Network.responseReceived, (params, event) => {
       const { state, target } = event
       if (target === undefined) return
+      Moving.answered(state, params.requestId)
       if (awaited(Network.responseReceived.method, params.requestId, params, event)) return
       releaseAttemptHold(state, target, params.requestId)
       const request = state.requests.get(requestKey(target, params.requestId))
@@ -926,6 +931,7 @@ export const register = (handlers: Kit.Handlers<Event>) => {
     .on(Network.loadingFinished, (params, event) => {
       const { state, target } = event
       if (target === undefined) return
+      Moving.answered(state, params.requestId)
       if (awaited(Network.loadingFinished.method, params.requestId, params, event)) return
       const key = requestKey(target, params.requestId)
       resumeUndecided(state, target, params.requestId)
@@ -976,6 +982,7 @@ export const register = (handlers: Kit.Handlers<Event>) => {
     .on(Network.loadingFailed, (params, event) => {
       const { received, state, target } = event
       if (target === undefined) return
+      Moving.answered(state, params.requestId)
       if (awaited(Network.loadingFailed.method, params.requestId, params, event)) return
       // A request the browser blocks itself, as by a content security policy or as mixed content, has an empty
       // `errorText` and its cause in `blockedReason` (`csp`, `mixed-content`, …)

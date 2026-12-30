@@ -6,7 +6,10 @@
  */
 import * as Effect from "effect/Effect"
 import * as Fetch from "../../cdp/Fetch.ts"
+import type * as Network from "../../cdp/Network.ts"
 import * as Protocol from "../../protocol/Protocol.ts"
+import * as Declarations from "../declarations.ts"
+import * as Urls from "../urls.ts"
 import { type FrameEntry, type PageEntry, placement, type State, type TargetEntry } from "./state.ts"
 
 export interface Move {
@@ -15,32 +18,38 @@ export interface Move {
   readonly page: PageEntry
   /** Set once the parent's session intercepts the new document. */
   done: boolean
+  /** The new document's loader id, which is its request's network id. */
+  readonly loader: string
   /**
-   * Set once the new document has loaded. A request it made before the parent's session intercepted it can reach the
-   * browser's session after that session's reply, and disabling the browser's would send it on unrouted.
+   * The new document's and its frames' requests that match a route, reported before the parent's session intercepted
+   * the document, and not yet seen paused or ended. They were made under the old loaders, so only the browser's
+   * session pauses them, and it can do so after the parent's session has answered.
    */
-  loaded: boolean
+  readonly waiting: Set<string>
 }
 
 const patterns = (state: State, page: PageEntry) => state.registry.intercepts(placement(page)).request
 
 const holding = (state: State) =>
-  [...state.obligations.values()].some((entry) => entry._tag === "PausedRequest" && entry.through !== undefined)
+  [...state.obligations.values()].some((entry) => entry._tag === "PausedRequest" && entry.through !== undefined) ||
+  [...state.undecidedPauses.values()].some((pause) => pause.through !== undefined)
 
 /**
  * Drops the moves that are over, and sends the browser's session what the others want. Disabling sends whatever the
  * session has paused to the server, so it waits until no route has a request of its own to answer.
  */
 export const sync = (state: State): void => {
+  if (state.moves.size === 0 && state.browserIntercepts === "") return
   const held = holding(state)
   for (const [frameId, move] of state.moves) {
     const frame = state.frames.get(frameId)
-    if (move.page.ended || frame === undefined || frame.removed || (move.done && move.loaded && !held)) {
+    if (move.page.ended || frame === undefined || frame.removed || (move.done && move.waiting.size === 0 && !held)) {
       state.moves.delete(frameId)
     }
   }
   if (state.moves.size === 0) {
     state.ownPauses.clear()
+    state.seenRequests.clear()
     if (held) return
   }
   const wanted = [...new Set([...state.moves.values()].flatMap((move) => patterns(state, move.page)))]
@@ -63,23 +72,68 @@ export const ownPause = (state: State, target: TargetEntry, params: Fetch.Reques
   if (params.responseStatusCode !== undefined || params.responseErrorReason !== undefined) return
   if (
     target.kind === "iframe" && target.page !== undefined && params.resourceType === "Document" &&
+    params.networkId !== undefined &&
     target.frame?.frameId === params.frameId && patterns(state, target.page).length > 0
   ) {
-    state.moves.set(params.frameId, { target, page: target.page, done: false, loaded: false })
+    state.moves.set(params.frameId, {
+      target,
+      page: target.page,
+      done: false,
+      loader: params.networkId,
+      waiting: new Set()
+    })
     sync(state)
   }
   // The browser's session pauses it again once continued
-  if (state.moves.size > 0 && params.networkId !== undefined) state.ownPauses.add(params.networkId)
+  if (state.moves.size === 0 || params.networkId === undefined) return
+  state.ownPauses.add(params.networkId)
+  seen(state, params.networkId)
+  sync(state)
+}
+
+/** The frame a move is open for, at or above `frameId`. */
+const movedFrame = (state: State, frameId: string | undefined) => {
+  let frame: FrameEntry | undefined = frameId === undefined ? undefined : state.frames.get(frameId)
+  while (frame !== undefined && !state.moves.has(frame.frameId)) frame = frame.parent
+  return frame
+}
+
+const seen = (state: State, requestId: string) => {
+  state.seenRequests.add(requestId)
+  for (const move of state.moves.values()) move.waiting.delete(requestId)
+}
+
+/** A request a page's or frame's session reports, which the browser's session may have yet to pause. */
+export const reported = (state: State, params: Network.RequestWillBeSentParams): void => {
+  if (state.moves.size === 0 || params.redirectResponse !== undefined) return
+  const frame = movedFrame(state, params.frameId)
+  if (frame === undefined) return
+  const move = state.moves.get(frame.frameId)!
+  // The frame's own requests are the new document's by their loader: the old document's aren't waited for
+  if (move.done || params.requestId === move.loader || state.seenRequests.has(params.requestId)) return
+  if (params.frameId === frame.frameId && params.loaderId !== move.loader) return
+  if (Urls.answeredLocally(params.request.url)) return
+  if (patterns(state, move.page).some((pattern) => Declarations.glob(pattern).test(params.request.url))) {
+    move.waiting.add(params.requestId)
+  }
+}
+
+/** A request answered or ended, which pauses no more. */
+export const answered = (state: State, requestId: string): void => {
+  if (state.moves.size === 0) return
+  seen(state, requestId)
+  sync(state)
 }
 
 /**
  * The session to answer a pause of the browser's session for: the one that owns the moved frame now, or none for a
- * request to continue as it is, being another frame's or already paused on its own session.
+ * request to continue as it is, being another frame's or already paused on its own session. The caller syncs once
+ * the pause is held.
  */
 export const movedTo = (state: State, params: Fetch.RequestPausedParams): TargetEntry | undefined => {
   const own = params.networkId !== undefined && state.ownPauses.delete(params.networkId)
-  let frame: FrameEntry | undefined = state.frames.get(params.frameId)
-  while (frame !== undefined && !state.moves.has(frame.frameId)) frame = frame.parent
+  if (params.networkId !== undefined && state.moves.size > 0) seen(state, params.networkId)
+  const frame = movedFrame(state, params.frameId)
   if (frame === undefined || own) return undefined
   return frame.owner === state.moves.get(frame.frameId)!.target ? undefined : frame.owner
 }
@@ -97,15 +151,9 @@ export const stayed = (state: State, frameId: string): void => {
   if (state.moves.delete(frameId)) sync(state)
 }
 
-/**
- * A session saw the frame stop loading: the moved document has loaded, or the iframe's navigation ended with nothing
- * committed, so it stays where it was.
- */
+/** The iframe's own session saw its navigation end with nothing committed, so it stays where it was. */
 export const stopped = (state: State, target: TargetEntry, frameId: string): void => {
-  const move = state.moves.get(frameId)
-  const owner = state.frames.get(frameId)?.owner
-  if (move === undefined) return
-  if (owner !== move.target) move.loaded = true
-  else if (target === move.target) return stayed(state, frameId)
-  sync(state)
+  if (state.moves.get(frameId)?.target === target && state.frames.get(frameId)?.owner === target) {
+    stayed(state, frameId)
+  }
 }

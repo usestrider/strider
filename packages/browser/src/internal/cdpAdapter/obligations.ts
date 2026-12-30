@@ -320,6 +320,7 @@ const paused = (
     state.undecidedPauses.set(key, {
       target,
       reason: "icon",
+      through,
       resume: () => paused(state, target, params, true, fromCatchAll, through)
     })
     return
@@ -369,6 +370,7 @@ const paused = (
     state.undecidedPauses.set(key, {
       target,
       reason: "worker",
+      through,
       resume: () => paused(state, target, params, true, fromCatchAll, through)
     })
     return
@@ -497,10 +499,13 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     .on(Fetch.requestPaused, (params, { state, target }) => {
       if (target === undefined) {
         const owner = Moving.movedTo(state, params)
-        if (owner !== undefined) return paused(state, owner, params, false, false, state.root())
-        state.buffer.later(
-          Fetch.continueRequest({ requestId: params.requestId }).pipe(Protocol.on(state.root()))
-        )
+        if (owner !== undefined) paused(state, owner, params, false, false, state.root())
+        else {
+          state.buffer.later(
+            Fetch.continueRequest({ requestId: params.requestId }).pipe(Protocol.on(state.root()))
+          )
+        }
+        Moving.sync(state)
         return
       }
       Moving.ownPause(state, target, params)
@@ -1091,6 +1096,7 @@ export const resolve = Effect.fnUntraced(
           state.buffer.run(() => {
             if (state.obligations.delete(id)) {
               state.buffer.emit({ _tag: "ObligationEnded", obligation: id, reason: "targetGone", evidence })
+              Moving.sync(state)
             }
           })
         // After the failure of a challenge's request, any refusal means the challenge ended

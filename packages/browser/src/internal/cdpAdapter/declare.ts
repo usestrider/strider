@@ -1122,7 +1122,8 @@ const applyIntercepts = (
   state: State,
   target: TargetEntry,
   page: PageEntry,
-  on?: Send
+  on?: Send,
+  takenOver = false
 ) =>
   writeIntercepts(
     state,
@@ -1130,7 +1131,8 @@ const applyIntercepts = (
     placement(page),
     page.context,
     on ?? ((command) => command.pipe(Protocol.on(target.session), Effect.asVoid)),
-    on === undefined
+    on === undefined,
+    takenOver
   )
 
 /**
@@ -1141,7 +1143,7 @@ export const handBackIntercepts = (state: State, target: TargetEntry, page: Page
   Effect.suspend(() => {
     if (target.ended || page.ended) return Effect.void
     target.intercepts = "pending"
-    return eitherSession(applyIntercepts(state, target, page))
+    return eitherSession(applyIntercepts(state, target, page, undefined, true))
   })
 
 const writeIntercepts = Effect.fnUntraced(function*(
@@ -1150,7 +1152,9 @@ const writeIntercepts = Effect.fnUntraced(function*(
   where: Declarations.Placement,
   context: ContextEntry,
   on: Send,
-  live = false
+  live = false,
+  // Whether the session has taken over documents its enabled interceptor hasn't reached, so it is waited for again
+  takenOver = false
 ) {
   let tracking = interceptWrites.get(target)
   if (tracking === undefined) {
@@ -1318,12 +1322,16 @@ const writeIntercepts = Effect.fnUntraced(function*(
     if (
       !(yield* send(
         (superseded, disabled, disabling) =>
-          live && !worker && !alreadyEnabled && !rendererGone(target)
+          live && !worker && (!alreadyEnabled || takenOver) && !rendererGone(target)
             ? interceptorInstalled(state, target, enable, superseded, disabled, Deferred.await(disabling))
             : enable.pipe(on, Effect.as(true)),
         "enabled"
       ))
-    ) continue
+    ) {
+      // The newer write that superseded this one may not wait, so this one is sent again
+      if (takenOver) target.intercepts = "pending"
+      continue
+    }
     return
   }
 })

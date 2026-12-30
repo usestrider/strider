@@ -35,7 +35,7 @@ import type * as Timing from "../requestTiming.ts"
 import * as Retired from "../retired.ts"
 import * as SetupWait from "../setupWait.ts"
 import * as WorldNames from "../worldNames.ts"
-import type { Move } from "./moving.ts"
+import { type Move, sync } from "./moving.ts"
 
 // ── Entries ───────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -1216,6 +1216,8 @@ export interface State extends Kit.Ending {
   readonly moves: Map<string, Move>
   /** The network ids paused on a page's or frame's session while a move is open. */
   readonly ownPauses: Set<string>
+  /** The network ids paused, answered, or ended while a move is open. */
+  readonly seenRequests: Set<string>
   /** The patterns last sent to the browser's session, `""` for none. */
   browserIntercepts: string
   /**
@@ -1226,7 +1228,13 @@ export interface State extends Kit.Ending {
    */
   readonly undecidedPauses: Map<
     string,
-    { readonly target: TargetEntry; readonly reason: "icon" | "worker"; readonly resume: () => void }
+    {
+      readonly target: TargetEntry
+      readonly reason: "icon" | "worker"
+      readonly resume: () => void
+      /** The browser's session, where it paused the request in the target's place (`Moving`). */
+      readonly through?: ProtocolClient.Session | undefined
+    }
   >
   /** Requests a route failed, by their `Network` key: an abort a route made has nothing after it to end it. */
   readonly routeFailed: Set<string>
@@ -1404,6 +1412,7 @@ export const make = (options: {
     unreported: new Map(),
     moves: new Map(),
     ownPauses: new Set(),
+    seenRequests: new Set(),
     browserIntercepts: "",
     undecidedPauses: new Map(),
     routeFailed: new Set(),
@@ -1649,6 +1658,7 @@ export const endObligations = (
     state.obligations.delete(id)
     state.buffer.emit({ _tag: "ObligationEnded", obligation: id, reason: "targetGone", evidence })
   }
+  sync(state)
 }
 
 /**
