@@ -12,7 +12,7 @@ import type * as Layer from "effect/Layer"
 import * as Schema from "effect/Schema"
 import * as Scope from "effect/Scope"
 import { site } from "../adapter/harness.ts"
-import { supports } from "./capabilities.ts"
+import { fullySupports, supports } from "./capabilities.ts"
 import * as SharedContext from "./sharedContext.ts"
 import { newPage } from "./sharedContext.ts"
 
@@ -471,7 +471,9 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
           yield* other.evaluateInMainWorld(() => fetch("/moved-continued?other-after").then((r) => r.text()))
           const paths = ["away", "away-img", "home", "home-img", "during", "after", "other-after"]
             .map((tag) => `/moved-continued?${tag}`).sort()
-          assert.deepStrictEqual(handled.slice().sort(), ["/landed", ...paths])
+          // Where only a redirect's first hop pauses, no route sees the one the moved document is redirected to
+          const landed = (yield* fullySupports("interception.redirects")) ? ["/landed"] : []
+          assert.deepStrictEqual(handled.slice().sort(), [...landed, ...paths])
           assert.deepStrictEqual(
             served.map((request) => request.path).filter((path) => path.startsWith("/moved-continued")).sort(),
             paths
