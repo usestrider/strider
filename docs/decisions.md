@@ -3058,8 +3058,12 @@ for a subscription that asks ([Pay for what you use](#pay-for-what-you-use)), an
 rather than hanging, so a body the browser dropped reads as an error. Unlike one, no deadline bounds it, since a body
 that never ends is what it is for. On Chromium, chunks come from a buffer in the renderer that keeping bodies past a
 navigation turns off, so a streamed collection doesn't keep them past one, and a page where another collection does
-reads its streamed bodies whole at their end. None of this applies to a response a route fulfilled: its body is the
-route's, decoded by its `Content-Encoding`, kept with its hop and read as one chunk whatever the browser kept. Rejected: a late
+reads its streamed bodies whole at their end. A response a route fulfilled gives its body from
+the route where Strider sent the browser the content itself (no `Content-Encoding`, or one the CDP or WebKit adapter
+decoded), kept with its hop and read as one chunk whatever the browser kept. Where the browser decodes it, as Firefox
+does, the body is read from the browser as a server's is: only Firefox knows what the page read, since it takes the
+first of two gzip members and a missing trailer where Node does not. Rejected: decoding on the host for every
+browser, which records content the page never read. Rejected: a late
 `NetworkResponse.body(target, response)` read of any delivered response, which would need every body kept without a
 subscription asking for it.
 

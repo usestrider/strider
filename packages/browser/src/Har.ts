@@ -269,8 +269,9 @@ export interface Recording extends Declaration.Registration {
  * - On Firefox and WebKit, a textual response body, embedded or attached, is the text the browser decoded, so bytes
  *   that aren't valid text in its encoding aren't recorded exactly, and an embedded one is written as `text`
  *   (`NetworkResponse.CapturedResponse`, `network.responseBody.textBytes`).
- * - The body of a response a route fulfilled is the route's, with its `Content-Encoding` decoded, recorded exactly
- *   on every browser, even where the browser keeps no copy or the page cancels the load.
+ * - The body of a response a route fulfilled is the route's, with its `Content-Encoding` decoded, recorded even
+ *   where the browser keeps no copy or the page cancels the load. On Firefox, one with a `Content-Encoding` is what
+ *   Firefox decoded, recorded as a server's body is (`NetworkResponse.CapturedResponse`).
  * - The body each request sent is recorded whatever `content` says, and written as `postData` only when
  *   `include` names `"requestBodies"`. A text body that is valid UTF-8 is written as `text`, with a form's
  *   `params`; any other is base64 (marked with `_encoding`) or a file beside the HAR when bodies are attached. A
