@@ -19048,7 +19048,7 @@ describe("BidiAdapter traversal that moves an iframe", () => {
         }
         assert.isUndefined(world.page.restoring)
         assert.isEmpty(world.page.traversalCommands)
-        if (ending === "a second back()" || ending === "the caller's deadline") yield* world.again
+        if (ending !== "the page closing") yield* world.again
       }))
   }
 })

@@ -1187,6 +1187,10 @@ export const traverse = Effect.fnUntraced(function*(state: State, id: L1Target.N
     navigable.restoring !== restoration || navigable.removed || pendingRealm() !== undefined ||
     (!ambiguous && !navigable.expected.list.some((expected) => expected.id === navigation))
   const passes = ({ url }: HistoryUpdate) => navigable.document!.urls.has(url) && navigable.document!.url !== url
+  const beforeReply = ({ received }: HistoryUpdate) => {
+    const through = restoration.sameDocumentThrough
+    return received === undefined || through === undefined || received < through
+  }
   /** Waits until it is told whether an iframe made the traversal, and if one did, returns its navigation. */
   const inFrame = Effect.fnUntraced(function*(frames: SubframeTraversal.Watch) {
     yield* state.buffer.run(() => {
@@ -1194,13 +1198,11 @@ export const traverse = Effect.fnUntraced(function*(state: State, id: L1Target.N
       if (claimed() || ambiguous || RestoredEvents.replaced(navigable.document!)) return
       if (restoration.timedOut) return answer()
       // One that returns to a URL the page's document has had is the page's, whatever an iframe did
-      const through = restoration.sameDocumentThrough
-      const index = unclaimed.findIndex((update) =>
-        passes(update) && (update.received === undefined || through === undefined || update.received < through)
-      )
+      const index = unclaimed.findIndex((update) => passes(update) && beforeReply(update))
       if (index >= 0) claim(unclaimed.splice(index, 1)[0]!)
     })
-    const verdict = () => claimed() ? "none" as const : frames.verdict(restoration.timedOut, unclaimed.length > 0)
+    const verdict = () =>
+      claimed() ? "none" as const : frames.verdict(restoration.timedOut, unclaimed.some(beforeReply))
     yield* Effect.raceFirst(state.buffer.waitFor(verdict), Deferred.await(released))
     let moved: PageNavigation.Id | undefined
     yield* state.buffer.run(() => {
