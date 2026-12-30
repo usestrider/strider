@@ -791,6 +791,72 @@ export const childFrames = (name: string, backend: Layer.Layer<Browser.Browser, 
         )
       }
 
+      if (name === "Firefox") {
+        it.effect(
+          "sends keys to an iframe of the page's site inside a cross-site iframe",
+          () =>
+            Effect.gen(function*() {
+              const { crossSite, origin } = yield* site
+              const inner = "<input><p></p><script>onkeydown=e=>{if(e.key==='ArrowLeft')" +
+                "document.querySelector('p').textContent+=e.shiftKey?'shift':'plain'}</script>"
+              const middle = `<iframe src="${fixtureUrl(origin, inner)}"></iframe>`
+              const page = yield* SharedContext.newPage
+              yield* page.goto(fixtureUrl(origin, `<iframe src="${fixtureUrl(crossSite, middle)}"></iframe>`), {
+                waitUntil: "load"
+              })
+              const outer = page.frame(page.locator("iframe"))
+              const frame = outer.frame(outer.locator("iframe"))
+              const input = frame.locator("input")
+              yield* input.click()
+              const held = yield* page.keyboard.hold("Shift")
+              yield* input.press("ArrowLeft")
+              yield* held.release
+              yield* input.press("ArrowLeft")
+              assert.strictEqual(yield* frame.locator("p").evaluate((element) => element.textContent), "shiftplain")
+            }),
+          timeout
+        )
+
+        it.effect(
+          "keeps the side of a modifier held across navigation for the first key in a cross-site iframe",
+          () =>
+            Effect.gen(function*() {
+              const { crossSite, origin } = yield* site
+              const page = yield* SharedContext.newPage
+              yield* page.goto(fixtureUrl(origin, "<p>start</p>"), { waitUntil: "load" })
+              const held = yield* page.keyboard.hold("ShiftRight")
+              const inner =
+                "<input><p></p><script>onkeydown=e=>document.querySelector('p').textContent+=e.code</script>"
+              yield* page.goto(fixtureUrl(origin, `<iframe src="${fixtureUrl(crossSite, inner)}"></iframe>`), {
+                waitUntil: "load"
+              })
+              const frame = page.frame(page.locator("iframe"))
+              yield* frame.locator("input").press("ArrowLeft")
+              yield* held.release
+              assert.strictEqual(
+                yield* frame.locator("p").evaluate((element) => element.textContent),
+                "ShiftRightArrowLeft"
+              )
+            }),
+          timeout
+        )
+
+        it.effect("releases the side of Shift a restored page held when it left", () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const page = yield* SharedContext.newPage
+            const inner = "<button>go</button><script>onkeyup=e=>document.title+=e.code</script>"
+            yield* page.goto(fixtureUrl(origin, inner), { waitUntil: "load" })
+            const held = yield* page.keyboard.hold("ShiftRight")
+            yield* page.goto(fixtureUrl(origin, "<p>next</p>"), { waitUntil: "load" })
+            yield* held.release
+            yield* page.keyboard.press("ShiftLeft")
+            assert.strictEqual(Option.getOrThrow(yield* page.back())._tag, "Restored")
+            yield* page.locator("button").click()
+            assert.strictEqual(yield* page.evaluateInMainWorld(() => document.title), "ShiftRight")
+          }), timeout)
+      }
+
       for (const where of ["same-site", "cross-site"] as const) {
         it.effect(`carries only the modifiers held to a click in a ${where} iframe`, () =>
           Effect.gen(function*() {
