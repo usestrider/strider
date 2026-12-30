@@ -6133,6 +6133,10 @@ i::before {
               `<style>
 .c { text-transform: capitalize }
 #alternative::before { content: "hel" / "hi " }
+.color::first-letter { color: green }
+.u { text-transform: uppercase }
+.l { text-transform: lowercase }
+.eta::before { content: "ήτα" }
 </style>
 <button data-t class="c">one<div>two</div>three</button>
 <button data-t class="c">one<span style="display:inline-block">two</span>three</button>
@@ -6145,7 +6149,15 @@ i::before {
 <button data-t lang="el" style="text-transform:uppercase">μάιος</button>
 <button data-t lang="el" style="text-transform:uppercase">ήτα ή</button>
 <button data-t lang="az" style="text-transform:uppercase">i</button>
-<button data-t lang="lt" style="text-transform:lowercase">Ì</button>`
+<button data-t lang="lt" style="text-transform:lowercase">Ì</button>
+<div lang="el">
+<h2 data-t class="u color">ήτα</h2>
+<h2 data-t class="u color">άι</h2>
+<h2 data-t class="u color eta"></h2>
+<h2 data-t class="l color">ΟΣ</h2>
+<div class="u color"><h2 data-t>ήτα</h2></div>
+<div class="u color">x<section><h2 data-t>ήτα</h2></section></div>
+</div>`
             )
             assert.deepStrictEqual(namesOf(yield* send(marked)), [
               "One Two Three",
@@ -6158,7 +6170,13 @@ i::before {
               "ΜΑΪΟΣ",
               "ΗΤΑ Ή",
               "İ",
-              "i\u0307\u0300"
+              "i\u0307\u0300",
+              "ΉΤΑ",
+              "ΑΙ",
+              "ΉΤΑ",
+              "οσ",
+              "ΉΤΑ",
+              "ΗΤΑ"
             ])
           }), timeout)
 
@@ -6171,6 +6189,9 @@ i::before {
 .f::first-letter, .g::first-letter { text-transform: uppercase }
 .cn { text-transform: capitalize }
 .plain::first-letter, .cn::first-letter { text-transform: none }
+.upper::first-letter { text-transform: uppercase }
+.color::first-letter { color: green }
+.styled { color: red; margin: 4px; background: yellow; text-decoration: underline }
 .word::before { content: "aBC " }
 .quote::before { content: "“" }
 .empty::before { content: "" }
@@ -6241,7 +6262,10 @@ i::before {
 <h2 data-t class="f"><ruby>hELLO</ruby></h2>
 <h2 data-t class="f"><ruby><rb>hELLO</rb></ruby></h2>
 <button data-t class="f">x</button>
-<button data-t class="f"><b>h</b>ELLO</button>`
+<button data-t class="f"><b>h</b>ELLO</button>
+<div class="upper"><h2 data-t class="color">hello</h2></div>
+<div class="upper"><section class="color"><h2 data-t>hello</h2></section></div>
+<div class="upper"><h2 data-t class="styled">hello</h2></div>`
             )
             assert.deepStrictEqual(namesOf(yield* send(marked)), [
               "Hello",
@@ -6306,6 +6330,9 @@ i::before {
               "Hello",
               // Chromium leaves a first letter that is all of its text node out of these two
               "X",
+              "Hello",
+              "hello",
+              "hello",
               "Hello"
             ])
           }), timeout)
