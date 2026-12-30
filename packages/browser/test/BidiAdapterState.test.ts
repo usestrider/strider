@@ -18357,6 +18357,29 @@ describe("Firefox history traversal whose reply times out", () => {
       }))
   }
 
+  it.effect("keeps a restored document's earlier URLs for a traversal within it", () =>
+    Effect.gen(function*() {
+      let restoring = true
+      const { back, events, ended, document, page, outcome, state } = yield* world((events) => {
+        if (!restoring) return timedOut
+        events.restore()
+        return Effect.succeed({})
+      })
+      events.apply("browsingContext.historyUpdated", { url: replaced("first"), timestamp: 1 })
+      events.apply("browsingContext.historyUpdated", { url, timestamp: 2 })
+      events.apply("browsingContext.navigationStarted", { navigation: "away", url: replaced("away"), timestamp: 3 })
+      events.apply("browsingContext.navigationCommitted", { navigation: "away", url: replaced("away"), timestamp: 4 })
+      assert.strictEqual((yield* outcome(yield* back))._tag, "Restored")
+      assert.notStrictEqual(page.document!.id, document.id)
+
+      restoring = false
+      const id = yield* back
+      events.apply("browsingContext.historyUpdated", { url: replaced("first"), timestamp: 5 })
+      yield* state.buffer.flush
+      assert.lengthOf(ended(id), 1)
+      assert.strictEqual((yield* outcome(id))._tag, "SameDocument")
+    }))
+
   for (const ending of ["rejected", "interrupted"] as const) {
     it.effect(`leaves a held update to the page when the traversal is ${ending}`, () =>
       Effect.gen(function*() {
