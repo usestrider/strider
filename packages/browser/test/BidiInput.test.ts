@@ -568,7 +568,10 @@ const focusScene = Effect.fnUntraced(function*(
     context: string,
     event: (method: string, params: unknown) => Effect.Effect<void>
   ) => Effect.Effect<unknown, Protocol.ProtocolError> | undefined = () => undefined,
-  perform: (actions: Array<string>) => Effect.Effect<unknown, Protocol.ProtocolError> | undefined = () => undefined,
+  perform: (
+    actions: Array<string>,
+    event: (method: string, params: unknown) => Effect.Effect<void>
+  ) => Effect.Effect<unknown, Protocol.ProtocolError> | undefined = () => undefined,
   content: (
     event: (method: string, params: unknown) => Effect.Effect<void>
   ) => Effect.Effect<unknown, Protocol.ProtocolError> | undefined = () => undefined
@@ -616,11 +619,13 @@ const focusScene = Effect.fnUntraced(function*(
         default: {
           const actions: Array<string> = params.actions.flatMap((source: any) =>
             source.actions.map((action: any) =>
-              `${params.context} ${action.type} ${Redacted.value(action.value as Redacted.Redacted<string>)}`
+              action.value === undefined
+                ? `${params.context} ${action.type}`
+                : `${params.context} ${action.type} ${Redacted.value(action.value as Redacted.Redacted<string>)}`
             )
           )
           sent.push(...actions)
-          return perform(actions) ?? Effect.succeed({})
+          return perform(actions, event) ?? Effect.succeed({})
         }
       }
     })
@@ -1827,6 +1832,54 @@ describe("BiDi input that closes its page", () => {
         }), "frame")
       succeeded(exit)
       assert.strictEqual(sent.at(-1), "page")
+    }))
+
+  // A tap with Shift on a page whose cross-site iframe has the focus: Shift goes to the iframe, the touch to the page,
+  // which is given Shift for it
+  const shiftDown = "\uE008"
+  const pressedInFrame = [`frame keyDown ${shiftDown}`, `page keyDown ${shiftDown}`, "page pointerMove"]
+  const tapWithFocusInFrame = (scene: { readonly state: State; readonly page: NavigableEntry }) =>
+    dispatchInput(
+      scene.state,
+      scene.page.id,
+      shiftTap as ReadonlyArray<Adapter.InputEvent>,
+      undefined,
+      [scene.page.id]
+    )
+
+  it.effect("completes a tap whose touch down closes the page, its modifier down in the focused iframe", () =>
+    Effect.gen(function*() {
+      let closed = false
+      const scene = yield* focusScene(undefined, (actions, event) => {
+        if (closed) return Effect.fail(refused)
+        if (!actions.includes("page pointerDown")) return undefined
+        closed = true
+        return Effect.as(event("browsingContext.contextDestroyed", destroyed), {})
+      })
+      succeeded(yield* Effect.exit(tapWithFocusInFrame(scene)))
+      assert.deepStrictEqual(scene.sent, [...pressedInFrame, "page pointerDown"])
+    }))
+
+  it.effect("fails a tap as gone where the page closes during the focus lookup, sending no touch", () =>
+    Effect.gen(function*() {
+      const scene = yield* focusScene((_context, event) =>
+        Effect.andThen(event("browsingContext.contextDestroyed", destroyed), Effect.fail(refused))
+      )
+      gone(yield* Effect.exit(tapWithFocusInFrame(scene)))
+      assert.deepStrictEqual(scene.sent, [])
+    }))
+
+  it.effect("writes the touch up to the page when interrupted, its modifier down in the focused iframe", () =>
+    Effect.gen(function*() {
+      const written = yield* Deferred.make<void>()
+      const scene = yield* focusScene(undefined, (actions) =>
+        actions.includes("page pointerDown")
+          ? Deferred.succeed(written, undefined).pipe(Effect.andThen(Effect.never))
+          : undefined)
+      const fiber = yield* Effect.forkChild(tapWithFocusInFrame(scene))
+      yield* Deferred.await(written)
+      yield* Fiber.interrupt(fiber)
+      assert.deepStrictEqual(scene.sent, [...pressedInFrame, "page pointerDown", "page pointerUp"])
     }))
 
   it.effect("fails a click whose press closes the page, leaving its release unsent", () =>
