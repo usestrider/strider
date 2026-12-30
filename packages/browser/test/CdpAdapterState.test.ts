@@ -23224,6 +23224,52 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       })
     ))
 
+  it.live("reports a restore before a pageshow timer changes the page's history", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        h.trees.held = true
+        yield* h.emit("Page.frameNavigated", { frame: frameInfo("T1", "L2", `${url}away`), type: "Navigation" })
+        yield* h.leaveAndReturn
+        yield* h.emit("Runtime.executionContextCreated", context(1, "T1"))
+        yield* h.restore
+        yield* h.emit("Page.navigatedWithinDocument", {
+          frameId: "T1",
+          url: `${url}#later`,
+          navigationType: "historyApi"
+        })
+        yield* h.answerTree
+        assert.deepStrictEqual(h.ended(), ["Committed", "Restored", "SameDocument"])
+      })
+    ))
+
+  for (const when of ["before", "after"] as const) {
+    it.live(`reports a page's new load when pageshow opens its document ${when} the restore commit`, () =>
+      run((h) =>
+        Effect.gen(function*() {
+          h.trees.held = true
+          yield* h.emit("Page.frameNavigated", { frame: frameInfo("T1", "L2", `${url}away`), type: "Navigation" })
+          yield* h.leaveAndReturn
+          yield* h.emit("Runtime.executionContextCreated", context(1, "T1"))
+          // A pageshow handler runs before the commit is reported, a timer it sets just after it.
+          if (when === "after") yield* h.restore
+          yield* h.emit("Page.documentOpened", { frame: frameInfo("T1", "L1", url) })
+          const lifecycle = (name: string) =>
+            h.emit("Page.lifecycleEvent", { frameId: "T1", loaderId: "L1", name, timestamp: 0 })
+          yield* lifecycle("init")
+          if (when === "before") yield* h.restore
+          yield* h.answerTree
+          // document.close() finishes the new load after the tree's reply.
+          yield* lifecycle("DOMContentLoaded")
+          yield* lifecycle("load")
+          yield* h.settle
+          assert.deepStrictEqual(
+            h.facts.flatMap((fact) => fact._tag === "DocumentReadiness" ? [fact.readiness] : []),
+            ["interactive", "complete"]
+          )
+        })
+      ))
+  }
+
   it.live("reports the restore with no frames when the tree can't be read", () =>
     run((h) =>
       Effect.gen(function*() {
