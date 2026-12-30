@@ -1681,7 +1681,9 @@ export interface Page extends ReadonlyPage {
    *
    * **Details**
    *
-   * On Chromium, dismissing a `beforeunload` prompt that holds the traversal fails with
+   * A page that is slow to load is waited for within the operation's deadline.
+   *
+   * On Chromium and Firefox, dismissing a `beforeunload` prompt that holds the traversal fails with
    * `NavigationCanceled` and `why: "beforeunload"`. The current history entry and document stay active.
    *
    * **Example** (Going back to the cart)
@@ -1706,7 +1708,9 @@ export interface Page extends ReadonlyPage {
    *
    * **Details**
    *
-   * On Chromium, dismissing a `beforeunload` prompt that holds the traversal fails with
+   * A page that is slow to load is waited for within the operation's deadline.
+   *
+   * On Chromium and Firefox, dismissing a `beforeunload` prompt that holds the traversal fails with
    * `NavigationCanceled` and `why: "beforeunload"`. The current history entry and document stay active.
    *
    * **Example** (Returning after going back)

@@ -42,6 +42,7 @@ import {
   settleChallenge,
   type State
 } from "./state.ts"
+import { endNavigation } from "./tree.ts"
 import * as Windows from "./windows.ts"
 
 // ── Paused requests ───────────────────────────────────────────────────────────────────────────────────────
@@ -377,12 +378,23 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       }
       const prompt = state.ids.prompt()
       const obligation = state.ids.obligation()
+      // Firefox takes commands in order, so a close's prompt is its page's first once the navigations commanded
+      // before the close have started
+      const page = navigable.page
+      const closes = params.type === "beforeunload" && page.closeRequested !== undefined &&
+        !page.expected.list.some((expected) =>
+          page.closeAfter?.has(expected.id)
+        ) &&
+        !Array.from(state.obligations.values()).some((open) =>
+          open._tag === "Prompt" && open.closes && navigableOf(state, open.context)?.page === page
+        )
       state.obligations.set(obligation, {
         _tag: "Prompt",
         id: obligation,
         prompt,
         context: params.context,
-        beforeUnload: params.type === "beforeunload"
+        beforeUnload: params.type === "beforeunload",
+        closes
       })
       state.buffer.emit({
         _tag: "ObligationOpened",
@@ -414,6 +426,15 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           const navigable = navigableOf(state, params.context)
           if (navigable !== undefined) {
             clearCloseRequests(navigable.page)
+            // Staying ends a traversal the prompt holds. Firefox reports its failure before or after the answer
+            if (obligation.navigation?.traversal) {
+              endNavigation(
+                state,
+                obligation.navigation,
+                { _tag: "Canceled", reason: "beforeunload" },
+                "bidi:browsingContext.userPromptClosed"
+              )
+            }
           }
           // The blank tab the close added to keep its window goes again, leaving the page alone there, unless another
           // close of the page still needs it
