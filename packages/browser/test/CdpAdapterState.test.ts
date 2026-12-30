@@ -2690,14 +2690,15 @@ describe("CDP input with modifiers that closes its page", () => {
     at: string,
     when: "under" | "after" | "unanswered" | "crashed",
     nth = 1,
-    startHeld = false
+    startHeld = false,
+    why: Protocol.SessionEnded["why"] = "detached"
   ) {
     // Whether the page was asked whether it is still there
     let asked = false
     let crash: () => void = () => {}
     const sent: Array<string> = []
     const ended = Deferred.makeUnsafe<never, Protocol.ProtocolError>()
-    const failure = new Protocol.ProtocolError({ reason: new Protocol.SessionEnded({ why: "detached" }) })
+    const failure = new Protocol.ProtocolError({ reason: new Protocol.SessionEnded({ why }) })
     let close: () => void = () => {}
     let closed = false
     let seen = 0
@@ -2909,6 +2910,13 @@ describe("CDP input with modifiers that closes its page", () => {
       const error = yield* Effect.flip(send(enter(Input.make(), [])))
       assert.strictEqual(error.reason._tag === "Protocol" && error.reason.error.reason._tag, "NoReply")
       assert.deepStrictEqual(sent, ["keyDown"])
+    }).pipe(Effect.scoped))
+
+  it.effect("fails a click when the model is lost under its release", () =>
+    Effect.gen(function*() {
+      const { send } = yield* setup("mouseReleased", "under", 1, false, "modelUnavailable")
+      const error = yield* Effect.flip(send(click(Input.make(), [])))
+      assert.strictEqual(error.reason._tag === "Gone" && error.reason.reason._tag, "ModelUnavailable")
     }).pipe(Effect.scoped))
 
   it.effect("completes a key press whose page crashes under its key down, without asking it", () =>
@@ -11943,9 +11951,7 @@ describe("CdpAdapter headers of a document response", () => {
                 return type === "mouseReleased" || type === "keyUp"
               })
               if (!terminal) return Effect.sync(() => onWritten?.())
-              return Effect.sync(() =>
-                onWritten?.()
-              ).pipe(
+              return Effect.sync(() => onWritten?.()).pipe(
                 Effect.andThen(Deferred.succeed(written, undefined)),
                 Effect.andThen(Deferred.await(reply))
               )
@@ -12003,9 +12009,7 @@ describe("CdpAdapter headers of a document response", () => {
             })
             return !terminal
               ? Effect.sync(() => onWritten?.())
-              : Effect.sync(() =>
-                onWritten?.()
-              ).pipe(
+              : Effect.sync(() => onWritten?.()).pipe(
                 Effect.andThen(Effect.fail(new Protocol.ProtocolError({ reason })))
               )
           }

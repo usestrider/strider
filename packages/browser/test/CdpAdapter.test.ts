@@ -45,6 +45,7 @@ import * as Har from "../src/internal/har.ts"
 import * as HeaderFields from "../src/internal/headerFields.ts"
 import * as Input from "../src/internal/input.ts"
 import * as Keys from "../src/internal/keys.ts"
+import type * as Launch from "../src/internal/launch.ts"
 import * as ProtocolClient from "../src/internal/protocolClient.ts"
 import * as Readable from "../src/internal/readable.ts"
 import type * as Page from "../src/Page.ts"
@@ -8897,11 +8898,14 @@ describe("CDP popup attachment", () => {
     ownership: "launched" | "attached",
     windows: Readonly<Record<string, { readonly windowId: number; readonly width: number; readonly height: number }>>,
     userAgent =
-      "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/155.0.0.0 Safari/537.36"
+      "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/155.0.0.0 Safari/537.36",
+    launched?: Launch.Launched
   ) {
     const browser = yield* makeBrowser
+    // Commands left unanswered: by method, or by method and `type`, as `Input.dispatchKeyEvent:keyUp`
     const withheld = new Set<string>()
     const commands: Array<Sent> = []
+    const frameIds: Array<Target.NavigableId> = []
     const added: Array<Extract<Adapter.Fact, { readonly _tag: "PageAdded" }>> = []
     const ready = yield* Queue.unbounded<Target.NavigableId>()
     const frames = new Map<string, { readonly id: string; readonly parentId?: string | undefined }>()
@@ -8912,7 +8916,7 @@ describe("CDP popup attachment", () => {
       while (true) {
         const command = yield* browser.next
         commands.push(command)
-        if (withheld.has(command.method)) continue
+        if (withheld.has(command.method) || withheld.has(`${command.method}:${command.params?.type}`)) continue
         const targetId = typeof command.params?.targetId === "string" ? command.params.targetId : undefined
         if (command.method === "Browser.getWindowForTarget" && (targetId === undefined || !(targetId in windows))) {
           yield* browser.receive({
@@ -8968,8 +8972,10 @@ describe("CDP popup attachment", () => {
     }).pipe(Effect.forkScoped)
     const adapter = yield* CdpAdapter.connect(browser.transport, {
       ownership,
+      launched,
       sink: (fact) => {
         if (fact._tag === "PageAdded") added.push(fact)
+        if (fact._tag === "FrameAdded") frameIds.push(fact.frame)
         return fact._tag === "PageReady" ? Queue.offer(ready, fact.page).pipe(Effect.asVoid) : Effect.void
       }
     })
@@ -9025,8 +9031,130 @@ describe("CDP popup attachment", () => {
       commands.filter((command) =>
         command.sessionId === sessionId && command.method === "Emulation.setDeviceMetricsOverride"
       ).map((command) => command.params)
-    return { adapter, browser, commands, withheld, attach, attachIframe, viewports, added }
+    return { adapter, browser, commands, withheld, attach, attachIframe, viewports, added, frameIds }
   })
+
+  const assertLost = (result: Exit.Exit<unknown, Adapter.AdapterError>, expected: string) => {
+    assert.isTrue(Exit.isFailure(result), "the input succeeded")
+    const error = Option.getOrThrow(Exit.findErrorOption(result))
+    assert.strictEqual(error.reason._tag === "Gone" && error.reason.reason._tag, expected, error.message)
+  }
+
+  const point = { x: 10, y: 10 }
+  for (
+    const [title, events, last] of [
+      [
+        "a click's release",
+        () => Input.click(Input.make(), point, "left", 1, []),
+        "Input.dispatchMouseEvent:mouseReleased"
+      ],
+      [
+        "the release of a click with Shift",
+        () => Input.click(Input.make(), point, "left", 1, ["Shift"]),
+        "Input.dispatchMouseEvent:mouseReleased"
+      ],
+      [
+        "Shift's release, after its click was answered",
+        () => Input.click(Input.make(), point, "left", 1, ["Shift"]),
+        "Input.dispatchKeyEvent:keyUp"
+      ],
+      ["a tap's end", () => Input.tap(Input.make(), point, []), "Input.dispatchTouchEvent:touchEnd"],
+      ["a hover's move", () => Input.move(Input.make(), point, 1, []), "Input.dispatchMouseEvent:mouseMoved"],
+      [
+        "inserted text",
+        (): Array<Adapter.InputEvent> => [{ _tag: "InsertText", text: "a" }],
+        "Input.insertText"
+      ],
+      [
+        "Enter's release",
+        () => Input.press(Input.make(), Keys.definition("Enter")!, []),
+        "Input.dispatchKeyEvent:keyUp"
+      ]
+    ] as const
+  ) {
+    it.effect(`fails input when the connection drops under ${title}`, () =>
+      withProtocolScheduler((drain) =>
+        Effect.gen(function*() {
+          const { adapter, attach, browser, commands, withheld } = yield* popupHarness("attached", {})
+          const page = yield* attach("S1", "T1", false)
+          yield* drain
+          withheld.add(last)
+          commands.length = 0
+          const acting = yield* adapter.dispatchInput(page, events()).pipe(Effect.exit, Effect.forkScoped)
+          yield* drain
+          const written = commands.at(-1)!
+          assert.include([written.method, `${written.method}:${written.params?.type}`], last)
+          assert.isUndefined(acting.pollUnsafe())
+          yield* browser.lose("test disconnect")
+          yield* drain
+          assertLost(yield* Fiber.join(acting), "ConnectionLost")
+        }).pipe(Effect.scoped)
+      ))
+  }
+
+  it.effect("fails a click in a cross-site iframe when the connection drops under its release", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const { adapter, attach, attachIframe, browser, commands, frameIds, withheld } = yield* popupHarness(
+          "attached",
+          {}
+        )
+        const page = yield* attach("S1", "T1", false)
+        yield* attachIframe("S1", "S2", "F1", "T1")
+        yield* drain
+        const frame = frameIds.at(-1)!
+        withheld.add("Input.dispatchMouseEvent:mouseReleased")
+        commands.length = 0
+        const acting = yield* adapter.dispatchInput(
+          page,
+          Input.click(Input.make(), point, "left", 1, []),
+          { frame, path: [{ frame, matrix: [1, 0, 0, 0, 1, 0] }] },
+          [frame]
+        ).pipe(Effect.exit, Effect.forkScoped)
+        yield* drain
+        assert.include(commands.at(-1)!.params, { type: "mouseReleased" })
+        assert.strictEqual(commands.at(-1)!.sessionId, "S2")
+        assert.isUndefined(acting.pollUnsafe())
+        yield* browser.lose("test disconnect")
+        yield* drain
+        assertLost(yield* Fiber.join(acting), "ConnectionLost")
+      }).pipe(Effect.scoped)
+    ))
+
+  it.effect("completes a click when the launched browser exits under its release", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const exited = yield* Deferred.make<void>()
+        const handle = {
+          exitCode: Deferred.await(exited).pipe(Effect.as(0)),
+          isRunning: Effect.map(Deferred.isDone(exited), (done) => !done)
+        } as unknown as Launch.Launched["handle"]
+        const { adapter, attach, browser, commands, withheld } = yield* popupHarness("launched", {}, undefined, {
+          executable: "chromium",
+          args: [],
+          userDataDir: "",
+          handle,
+          stderrTail: Effect.succeed(""),
+          stderrDone: Effect.void,
+          stderrLine: () => Effect.succeed(Option.none())
+        })
+        const page = yield* attach("S1", "T1", false)
+        yield* drain
+        withheld.add("Input.dispatchMouseEvent:mouseReleased")
+        commands.length = 0
+        const acting = yield* adapter.dispatchInput(page, Input.click(Input.make(), point, "left", 1, [])).pipe(
+          Effect.exit,
+          Effect.forkScoped
+        )
+        yield* drain
+        assert.include(commands.at(-1)!.params, { type: "mouseReleased" })
+        yield* Deferred.succeed(exited, undefined)
+        yield* browser.lose("the browser exited")
+        yield* drain
+        const result = yield* Fiber.join(acting)
+        assert.isTrue(Exit.isSuccess(result), String(result))
+      }).pipe(Effect.scoped)
+    ))
 
   it.effect("fails a key press when the connection drops under its unanswered key down", () =>
     withProtocolScheduler((drain) =>
@@ -9071,10 +9199,11 @@ describe("CDP popup attachment", () => {
             modifiers: { alt: false, control: false, meta: false, shift: false },
             autoRepeat: false
           } as const
-          // Only a non-final key fails on session loss. A written final key can itself close the page.
+          // A written final key can itself close the page, so where the page closes or crashes, only a non-final key
+          // fails. A lost connection says nothing of the page, so a key press fails under it too
           const pressing = yield* adapter.dispatchInput(page, [
             { ...key, type: "down" },
-            { ...key, type: "down", key: "b", code: "KeyB" }
+            end === "disconnects" ? { ...key, type: "up" } : { ...key, type: "down", key: "b", code: "KeyB" }
           ]).pipe(Effect.flip, Effect.forkScoped)
           yield* drain
           assert.isTrue(commands.some((c) => c.method === "Input.dispatchKeyEvent"))
