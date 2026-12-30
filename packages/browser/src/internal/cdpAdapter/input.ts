@@ -64,9 +64,10 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       const pageId = target.page.id
       const stale = (state.heldButtons.get(pageId) ?? 0) === 0
       const pending = state.pendingDrag.get(pageId)
+      const press = state.lastPress.get(pageId)
       if (pending !== undefined) {
         if (pending.holding !== undefined) {
-          pending.holding.push({ data: params.data, entered: false, at: undefined, stale })
+          pending.holding.push({ data: params.data, press, entered: false, at: undefined, stale })
           return
         }
         state.pendingDrag.delete(pageId)
@@ -74,6 +75,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       }
       state.drags.set(pageId, {
         data: params.data,
+        press,
         ...(pending === undefined ? {} : { source: pending.source }),
         entered: false,
         at: undefined,
@@ -151,11 +153,15 @@ const dragEvents = Effect.fnUntraced(function*(
   yield* dragEvent(event.type === "up" ? "drop" : "dragOver")
 })
 
-/** Where a drag's `dragCancel` goes: where its last drag event went, or else its source, while either lives. */
+/**
+ * Where a drag's `dragCancel` goes: where its last drag event went, or else its source, or else where its press went,
+ * while one of them lives.
+ */
 const cancelPoint = (state: State, drag: DragEntry): DragEntry["at"] => {
   const live = (target: TargetEntry) => state.targets.get(target.session) === target && !rendererGone(target)
   if (drag.at !== undefined && live(drag.at.target)) return drag.at
-  return drag.source !== undefined && live(drag.source) ? { target: drag.source, x: -1, y: -1 } : undefined
+  const target = [drag.source, drag.press?.target].find((each) => each !== undefined && live(each))
+  return target === undefined ? undefined : { target, x: -1, y: -1 }
 }
 
 const dragCancel = (drag: DragEntry, at: NonNullable<DragEntry["at"]>) =>
@@ -1189,6 +1195,7 @@ export const dispatchInput = Effect.fnUntraced(
                 if (holder === undefined) {
                   state.pressedIn.set(page.id, hit === undefined ? [] : [hit])
                   state.pressedOn.set(page.id, sent)
+                  state.lastPress.set(page.id, sent)
                 }
               } else {
                 // The frame the press itself went to, not the gesture's destination
@@ -1197,6 +1204,7 @@ export const dispatchInput = Effect.fnUntraced(
                 // routes input sent on the page's session by its point alone, so a held move or a release out of an
                 // out-of-process frame that got the press goes on that frame's session, in its coordinates
                 state.pressedOn.set(page.id, source ?? sent)
+                state.lastPress.set(page.id, source ?? sent)
               }
             }
             // A press whose frame's session has since detached, or whose renderer has crashed, holds the pointer no

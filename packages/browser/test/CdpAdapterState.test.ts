@@ -1910,6 +1910,49 @@ describe("CDP input into an iframe that goes away", () => {
       assert.strictEqual(sent.at(-1), "page mouseMoved")
     }).pipe(Effect.scoped))
 
+  /** A page whose held press went to the iframe, with the drag Chromium then announced. */
+  const dragFromFrame = Effect.fnUntraced(function*() {
+    const harness = yield* setup("never", "stays")
+    const { dispatch, page, state } = harness
+    yield* dispatch([mouse("down", 1)], true)
+    CdpInput.register(Kit.handlers<State.Event>()).apply(
+      "Input.dragIntercepted",
+      { data: { items: [], dragOperationsMask: 1 } },
+      { state, target: page.target, received: 1 }
+    )
+    const press = () => CdpInput.dispatchInput(state, page.id, Input.type(Input.make(), "x", "us")!)
+    return { ...harness, press }
+  })
+
+  it.effect("cancels a drag where its press went once that iframe loads another document", () =>
+    Effect.gen(function*() {
+      const { frame, page, press, sent, state } = yield* dragFromFrame()
+      const load = (loaderId: string) =>
+        Tree.commit(
+          state,
+          frame,
+          { loaderId, url: "https://child.test/", origin: "https://child.test" },
+          () => ({ _tag: "Adopted" }),
+          undefined,
+          "test"
+        )
+      load("pressed")
+      load("next")
+      yield* state.buffer.flush
+      yield* press()
+      assert.deepStrictEqual(sent, ["child mousePressed", "child dragCancel", "page keyDown", "page keyUp"])
+      assert.isFalse(state.drags.has(page.id))
+    }).pipe(Effect.scoped))
+
+  it.effect("forgets a drag once the session its press went to ends", () =>
+    Effect.gen(function*() {
+      const { child, page, press, sent, state } = yield* dragFromFrame()
+      Targets.ended(state, child.session, new Protocol.SessionEnded({ why: "detached" }))
+      assert.isFalse(state.drags.has(page.id))
+      yield* press()
+      assert.deepStrictEqual(sent, ["child mousePressed", "page keyDown", "page keyUp"])
+    }).pipe(Effect.scoped))
+
   it.effect("drops with the owed release of a drag cut short while entering its target", () =>
     Effect.gen(function*() {
       const { page, sent, state, waiting } = yield* setup("never", "stays", true, undefined, "page dragEnter")

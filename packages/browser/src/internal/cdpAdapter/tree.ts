@@ -17,6 +17,7 @@ import { holdForDocument, releaseHeld } from "./responses.ts"
 import {
   type BeforeUnloadAttempt,
   beforeUnloadRendererGone,
+  cancelPressDrag,
   canRestore,
   ContextEntry,
   contextKey,
@@ -264,6 +265,7 @@ export const removeFrame = (
       ) {
         state.pressedOn.delete(frame.page.id)
         state.pressedAt.delete(frame.page.id)
+        cancelPressDrag(state, frame.page.id, frame.owner)
       }
     }
     retireFrame(state, frame.page.context, frame.frameId)
@@ -324,6 +326,7 @@ export const endPage = (state: State, page: PageEntry, reason: L1Target.CloseRea
   state.touchCapture.delete(page.id)
   state.pressedIn.delete(page.id)
   state.pressedOn.delete(page.id)
+  state.lastPress.delete(page.id)
   state.pressedAt.delete(page.id)
   state.heldOver.delete(page.id)
   state.pointerOn.delete(page.id)

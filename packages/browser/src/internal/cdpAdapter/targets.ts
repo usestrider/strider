@@ -460,7 +460,7 @@ const dropTargetState = (
     }
     const drag = state.drags.get(pageId)
     if (drag !== undefined) {
-      if (drag.source === target) {
+      if (drag.source === target || drag.press?.target === target) {
         state.drags.delete(pageId)
       } else if (drag.at?.target === target) {
         drag.at = undefined

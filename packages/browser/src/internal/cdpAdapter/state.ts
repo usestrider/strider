@@ -981,18 +981,23 @@ export interface HandleEntry {
 
 /**
  * An HTML drag Chromium started and the adapter intercepted, until its drop is sent, Chromium has answered its
- * cancellation, or its source renderer ends.
+ * cancellation, or its source renderer or the session of its press ends.
  */
 export interface DragEntry {
   readonly data: Input.DragData
   /** The target whose document started the drag, once known. */
   source?: TargetEntry | undefined
+  /** Where the page's last press went when Chromium announced it, which is the press that started it. */
+  readonly press?: PointerTarget | undefined
   entered: boolean
   /** Where its last drag event went, on the session it went on, in that session's coordinates. */
   at: { readonly target: TargetEntry; readonly x: number; readonly y: number } | undefined
   /** Announced after the gesture that started it was released (QUIRKS.md, Q88). */
   readonly stale: boolean
-  /** `Escape` is canceling it: until Chromium answers its `dragCancel`, it is owed one before the next input. */
+  /**
+   * `Escape` is canceling it, or its press is lost while the press's session lives: until Chromium answers its
+   * `dragCancel`, it is owed one before the next input.
+   */
   canceling?: boolean | undefined
 }
 
@@ -1165,7 +1170,7 @@ export interface State extends Kit.Ending {
   readonly connections: Map<string, NetworkConnection.Id>
   /**
    * HTML drags Chromium started and the adapter intercepted, by page, until their drop is sent, Chromium has
-   * answered their cancellation, their source renderer ends, or the page ends.
+   * answered their cancellation, their source renderer or the session of their press ends, or the page ends.
    */
   readonly drags: Map<L1Target.NavigableId, DragEntry>
   /**
@@ -1192,6 +1197,11 @@ export interface State extends Kit.Ending {
     L1Target.NavigableId,
     PointerTarget
   >
+  /**
+   * Where each page's last press went, until the next press or the page ends. A drag Chromium announces takes it, as
+   * its release may be answered, and `pressedOn` forgotten, before the announcement comes.
+   */
+  readonly lastPress: Map<L1Target.NavigableId, PointerTarget>
   /**
    * Where each page's primary mouse button was pressed, in the page's viewport coordinates, until the primary button
    * is released or the page ends: used once per press to watch closed shadow roots enclosing the press point before
@@ -1330,6 +1340,7 @@ export const make = (options: {
     heldOver: new Map(),
     pressedIn: new Map(),
     pressedOn: new Map(),
+    lastPress: new Map(),
     pressedAt: new Map(),
     pressSequence: 0,
     pointerOn: new Map(),
@@ -1872,10 +1883,20 @@ export const rendererGone = (target: TargetEntry): boolean =>
   target.gone !== undefined && Deferred.isDoneUnsafe(target.gone)
 
 /**
+ * A drag whose press on `target` is lost has no release to finish it, so it is canceled before the next input. Where
+ * the session is gone too, the drag is forgotten as the session ends.
+ */
+export const cancelPressDrag = (state: State, page: L1Target.NavigableId, target: TargetEntry) => {
+  const drag = state.drags.get(page)
+  if (drag?.press?.target === target) drag.canceling = true
+}
+
+/**
  * The document or renderer an out-of-process iframe's target had is gone, and any button pressed in it with it: its
  * release is owed no longer, and the page's next gesture doesn't find it held.
  */
 export const loseButton = (state: State, target: TargetEntry) => {
+  if (target.page !== undefined) cancelPressDrag(state, target.page.id, target)
   if (target.holder === undefined) return
   target.holder.gone = true
   target.holder = undefined
