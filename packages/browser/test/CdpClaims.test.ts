@@ -14,7 +14,7 @@ import type { PageEntry, State } from "../src/internal/cdpAdapter/state.ts"
 import type * as ProtocolClient from "../src/internal/protocolClient.ts"
 import { makeBrowser } from "./utils/FakeBrowser.ts"
 
-const harness = Effect.fnUntraced(function*(sibling?: "closing" | "empty", dropped?: "connection" | "subscription") {
+const harness = Effect.fnUntraced(function*(sibling?: "closing" | "empty", dropped?: "connection" | "subscription", emptyTabs = 0) {
   const wire = yield* makeBrowser
   const client = yield* CdpConnection.make(wire.transport)
   const subscriptionScope = yield* Scope.fork(yield* Effect.scope)
@@ -56,6 +56,16 @@ const harness = Effect.fnUntraced(function*(sibling?: "closing" | "empty", dropp
       Deferred.succeed(waiting, undefined).pipe(Effect.andThen(waitFor(check)))
   })
   const state = { ids, pages, buffer, root: () => client.browser } as unknown as State
+  // What a claim sends the context's pages again, and how many probe sessions had closed by then
+  let detached = 0
+  const restores: Array<number> = []
+  const later = buffer.later
+  Object.assign(buffer, {
+    later: (...args: Parameters<typeof later>) => {
+      restores.push(detached)
+      return later(...args)
+    }
+  })
   const info = (targetId: string, type: string) => ({
     targetId,
     type,
@@ -77,6 +87,7 @@ const harness = Effect.fnUntraced(function*(sibling?: "closing" | "empty", dropp
         yield* reply({
           targetInfos: [
             ...(sibling === undefined ? [] : [info("sibling", "tab")]),
+            ...Array.from({ length: emptyTabs }, (_, at) => info(`empty-${at}`, "tab")),
             info("subject", "tab"),
             info("subject-page", "page")
           ]
@@ -114,6 +125,7 @@ const harness = Effect.fnUntraced(function*(sibling?: "closing" | "empty", dropp
         yield* reply({})
         break
       case "Target.detachFromTarget":
+        detached++
         yield* reply({})
         break
       default:
@@ -128,6 +140,7 @@ const harness = Effect.fnUntraced(function*(sibling?: "closing" | "empty", dropp
     buffer,
     waiting,
     published,
+    restores,
     claims: Claims.make(state, "browser", Effect.succeed(identity))
   }
 })
@@ -196,4 +209,21 @@ describe("CDP claim discovery", () => {
         assert.strictEqual(identity.value.tab, "subject")
       })))
   }
+
+  it.live("sends a context's pages their settings once, after every probe of a claim has closed", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const h = yield* harness(undefined, undefined, 5)
+      yield* h.claims.page(h.id)
+      assert.deepStrictEqual(h.restores, [6])
+    })))
+
+  it.live("sends a context's pages their settings once where a claim is interrupted", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const h = yield* harness(undefined, undefined, 5)
+      // No tab's page is this one, so the claim waits until it's interrupted
+      h.page.targetId = "elsewhere"
+      const claimed = yield* h.claims.page(h.id).pipe(Effect.timeoutOption("200 millis"))
+      assert.isTrue(Option.isNone(claimed))
+      assert.deepStrictEqual(h.restores, [6])
+    })))
 })

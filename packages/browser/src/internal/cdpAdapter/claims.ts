@@ -25,8 +25,8 @@ export const make = (
 ): Adapter.Claims => {
   const targets = () =>
     Kit.protocol(Target.getTargets({ filter: [{ exclude: false }] }).pipe(Protocol.on(state.root())))
-  // Which page a probe's session reached isn't known where it ends before naming it, so each in the tab's context is
-  // taken to have been. The default context's id may not have been learned.
+  // Run once a claim's probes have all closed. Which page one reached isn't known where it ends before naming it, so
+  // each in the tabs' context is taken to have been. The default context's id may not have been learned.
   const probed = (browserContextId: string | undefined) =>
     Effect.suspend(() =>
       Effect.forEach(
@@ -69,12 +69,7 @@ export const make = (
             }
             return active.value.targetInfo
           }),
-        ({ sessionId }) =>
-          Target.detachFromTarget({ sessionId }).pipe(
-            Protocol.on(identity.browser),
-            Effect.ignore,
-            Effect.andThen(probed(tab.browserContextId))
-          )
+        ({ sessionId }) => Target.detachFromTarget({ sessionId }).pipe(Protocol.on(identity.browser), Effect.ignore)
       )
     },
     Effect.scoped,
@@ -160,7 +155,10 @@ export const make = (
           })
         )
       )
-      const tab = yield* probes.slice(1).reduce((first, next) => Effect.raceFirst(first, next), probes[0]!)
+      // The race ends once the probes it interrupts have closed their sessions
+      const tab = yield* probes.slice(1).reduce((first, next) => Effect.raceFirst(first, next), probes[0]!).pipe(
+        Effect.ensuring(probed(info.browserContextId))
+      )
       return { browser, tab: tab.targetId, context: info.browserContextId }
     }),
     context: Effect.fnUntraced(function*(id) {
@@ -176,7 +174,7 @@ export const make = (
         target.type === "tab" && target.targetId === identity.tab && target.browserContextId === identity.context
       )
       if (tab === undefined) return undefined
-      const info = yield* childOf(tab)
+      const info = yield* childOf(tab).pipe(Effect.ensuring(probed(tab.browserContextId)))
       // The native target may precede its PageAdded fact on the other connection. Flush already queued
       // facts, then use the adapter's gap-free waiter for later ones. A live tab is not evidence of Gone.
       yield* state.buffer.run(() => {})
