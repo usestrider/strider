@@ -7914,6 +7914,57 @@ document.getElementById("form").addEventListener("submit", (event) => {
           }), timeout)
       }
 
+      // Firefox's traversal of an iframe isn't followed yet, and stock WebKit refuses history traversal
+      if (name === "Chromium") {
+        it.effect("back() returns the iframe navigation when only the iframe goes back, and so does forward()", () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { origin } = yield* site
+            const page = yield* SharedContext.newPage
+            const first = `/fixture?html=${encodeURIComponent("<a href=\"/fixture?html=second\">Next</a>")}`
+            // Another iframe that keeps navigating itself, whose navigations are never the traversal's
+            const replacing = fixtureUrl(
+              origin,
+              "<script>setTimeout(() => location.replace(location.href.split('&n=')[0] + '&n=' + Math.random()), 5)</script>"
+            )
+            const parent = fixtureUrl(origin, `<iframe id="a" src="${first}"></iframe><iframe src="${replacing}"></iframe>`)
+            yield* page.goto(parent, { waitUntil: "load" })
+            const child = page.frame(page.locator("#a"))
+            yield* child.locator("a").click()
+            yield* child.locator("body").pipe(Expect.toHaveText("second"))
+            const frame = yield* child.resolve
+            const back = Option.getOrThrow(yield* page.back().pipe(Deadline.within("4 seconds")))
+            assert.strictEqual(back.frame, frame.id)
+            assert.strictEqual(back.url, `${origin}${first}`)
+            assert.strictEqual(yield* page.url, parent)
+            yield* child.locator("a").pipe(Expect.toHaveText("Next"))
+            const forward = Option.getOrThrow(yield* page.forward().pipe(Deadline.within("4 seconds")))
+            assert.strictEqual(forward.frame, frame.id)
+            assert.strictEqual(forward.url, `${origin}/fixture?html=second`)
+            assert.strictEqual(yield* page.url, parent)
+          })), timeout)
+
+        it.effect("back() returns a cross-site iframe's same-document navigation", () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { crossSite, origin } = yield* site
+            const page = yield* SharedContext.newPage
+            const first = fixtureUrl(
+              crossSite,
+              "<button onclick=\"history.pushState(null, '', location.href + '&pushed'); this.textContent = 'pushed'\">push</button>"
+            )
+            const parent = fixtureUrl(origin, `<iframe src="${first}"></iframe>`)
+            yield* page.goto(parent, { waitUntil: "load" })
+            const child = page.frame(page.locator("iframe"))
+            yield* child.locator("button").click()
+            yield* child.locator("button").pipe(Expect.toHaveText("pushed"))
+            const frame = yield* child.resolve
+            const back = Option.getOrThrow(yield* page.back().pipe(Deadline.within("4 seconds")))
+            assert.strictEqual(back._tag, "SameDocument")
+            assert.strictEqual(back.frame, frame.id)
+            assert.strictEqual(back.url, first)
+            assert.strictEqual(yield* page.url, parent)
+          })), timeout)
+      }
+
       it.effect("shows the frame tree", () =>
         Effect.gen(function*() {
           const { crossSite, origin } = yield* site
