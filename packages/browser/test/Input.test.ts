@@ -836,11 +836,11 @@ for (const remainingCode of ["ShiftRight", "ShiftLeft"] as const) {
 }
 
 describe("Input.owing", () => {
-  const keyUp = (): Adapter.InputEvent => {
+  const keyUp = (code = "ShiftLeft"): Adapter.InputEvent => {
     const state = Input.make()
-    const shift = Keys.definition("ShiftLeft")!
-    state.keys.push(shift)
-    return Input.keyUp(state, shift)
+    const definition = Keys.definition(code)!
+    state.keys.push(definition)
+    return Input.keyUp(state, definition)
   }
 
   it("leaves out the events the adapter counts as done", () => {
@@ -854,6 +854,30 @@ describe("Input.owing", () => {
     Input.acknowledged(events)
     assert.deepStrictEqual(Input.owing(events), [])
   })
+
+  it("owes only the keys not accepted when the frame took the pointer", () => {
+    const shift = keyUp()
+    const events = [...release, shift, keyUp("KeyA")]
+    Input.frameTookPointer(events, [shift])
+    assert.deepStrictEqual(Input.owing(events).map((each) => each._tag === "Key" ? each.code : each._tag), ["KeyA"])
+  })
+
+  it.effect("sends again no button its frame took while it was being sent again", () =>
+    Effect.gen(function*() {
+      const state = Input.make()
+      Input.owe(state, "mouse.up: the page didn't answer", Input.owing([...release, keyUp()]))
+      yield* Input.recover(state, (events) => {
+        Input.answered(events, 0)
+        Input.frameTookPointer(events, [])
+        return Effect.fail("crashed")
+      })
+      const sent: Array<string> = []
+      yield* Input.recover(
+        state,
+        (events) => Effect.sync(() => void sent.push(...events.map((each) => each._tag)))
+      )
+      assert.deepStrictEqual(sent, ["Key"])
+    }))
 
   it("records nothing when nothing is owed", () => {
     const state = Input.make()
