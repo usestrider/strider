@@ -1019,6 +1019,8 @@ export const traverse = Effect.fnUntraced(function*(state: State, id: L1Target.N
       entry.bidi,
       evidence
     )
+    // The restored document has had every URL the one it restores had: a traversal within it may return to one
+    if (from !== undefined) { for (const past of navigable.pastUrls.get(from) ?? []) document.urls.add(past) }
     addFrames(held, restoration.destroyed)
     endNavigation(
       state,

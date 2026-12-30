@@ -179,6 +179,8 @@ export interface NavigableEntry extends Kit.NavigableNode<NavigableEntry> {
   readonly past: Map<string, L1Target.DocumentId>
   /** The same documents by the URL their navigation started at, before redirects and the page's own updates. */
   readonly started: Map<string, L1Target.DocumentId>
+  /** The URLs each of those had, for the document that restores it. */
+  readonly pastUrls: Map<L1Target.DocumentId, ReadonlySet<string>>
   /**
    * For a new top-level tab whose scripts-off switch is being confirmed: done once the confirmation has decided, and
    * a defect naming the switch when it found scripts on. `createPage` waits on it.
@@ -233,7 +235,10 @@ export interface DocumentEntry {
   readonly id: L1Target.DocumentId
   readonly navigable: NavigableEntry
   url: string
-  /** Every URL it has had: the one it committed at, and each update's. */
+  /**
+   * Every URL it has had: the one it committed at, each update's, and for a restored document those of the document
+   * it restores. A restored document never seen before has none from before.
+   */
   readonly urls: Set<string>
   /** The URL its navigation started at. */
   readonly startUrl: string
