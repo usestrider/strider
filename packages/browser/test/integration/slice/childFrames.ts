@@ -903,7 +903,6 @@ export const childFrames = (name: string, backend: Layer.Layer<Browser.Browser, 
         timeout
       )
 
-      // WebKit's keys into a frame of the page's site inside a cross-site one aren't Strider's to route
       if (name !== "WebKit") {
         it.effect(
           "types page.keyboard's keys into an iframe of the page's site inside a cross-site one",
