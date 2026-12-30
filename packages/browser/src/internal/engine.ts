@@ -1485,6 +1485,7 @@ export function engine(
     documentElement: getter(Document.prototype, "documentElement"),
     scrollingElement: getter(Document.prototype, "scrollingElement"),
     body: getter(Document.prototype, "body"),
+    head: getter(Document.prototype, "head"),
     doctype: getter(Document.prototype, "doctype"),
     title: getter(Document.prototype, "title"),
     designMode: getter(Document.prototype, "designMode"),
@@ -4742,11 +4743,13 @@ export function engine(
 
   /**
    * Whether some rule styles a block's `::first-letter`, of the style `letter`, where the block's own is `style`.
-   * Chromium computes a `transform-origin` of `50% 50%` only for a letter with no rule. Firefox and WebKit have no
-   * such sign, so a property is changed by a rule where the letter differs from the block in an inherited one, or
-   * in any from both the block and the root element's letter, which gives the values with no rule. Colors other
-   * than the text's and the background's follow the text's, so they aren't compared. There a rule that gives the
-   * letter nothing new, as `bold` on a bold heading does, or whose change the root's letter has too, isn't seen.
+   * Chromium computes a `transform-origin` of `50% 50%` only for a letter with no rule, except in a block whose
+   * layout `content-visibility: auto` skips. Firefox and WebKit have no such sign, so a property is changed by a
+   * rule where the letter differs from the block in an inherited one, or in any from the block and from the letters
+   * of both the root element and `head`, which stand in for the values with no rule: a page's rule may style the
+   * root's, and WebKit gives `head`'s no bare `::first-letter` rule. Colors other than the text's and the
+   * background's follow the text's, so they aren't compared. There a rule that gives the letter nothing new, as
+   * `bold` on a bold heading does, or whose change either of those two letters has too, isn't seen.
    */
   const styledFirstLetter = (style: CSSStyleDeclaration, letter: CSSStyleDeclaration): boolean => {
     if (chromium) return letter.transformOrigin !== "50% 50%"
@@ -4754,11 +4757,16 @@ export function engine(
       FIRST_LETTER_INHERITED.some((property) => letter.getPropertyValue(property) !== style.getPropertyValue(property))
     ) return true
     const root = getComputedStyle(dom.documentElement(document)!, "::first-letter")
+    const headElement = dom.head(document)
+    const head = headElement === null ? root : getComputedStyle(headElement, "::first-letter")
     for (let index = 0; index < letter.length; index++) {
       const property = letter[index]!
       if (property.endsWith("-color") && property !== "background-color") continue
       const value = letter.getPropertyValue(property)
-      if (value !== style.getPropertyValue(property) && value !== root.getPropertyValue(property)) return true
+      if (
+        value !== style.getPropertyValue(property) && value !== root.getPropertyValue(property) &&
+        value !== head.getPropertyValue(property)
+      ) return true
     }
     return false
   }
