@@ -446,16 +446,19 @@ export const navigateIn = <E>(
     const at = Option.isSome(document)
       ? (yield* document.value.state.get).url
       : Option.getOrElse(url, () => Urls.reported(""))
-    // A page that ended took its frames with it, and says why itself
-    const detached = (frame === target.navigable ? Effect.void : target.check).pipe(
-      Effect.andThen(Effect.fail(
+    const detached = Effect.gen(function*() {
+      // A frame of the page that went without `removed` went with the page, whose end says why (`target.ended`)
+      if (frame !== target.navigable && !(yield* Deferred.isDone(navigation.removed))) {
+        return yield* record.bound(Effect.never, () => stageOf(started.value))
+      }
+      return yield* Effect.fail(
         new Target.TargetGone({
           target: { _tag: "Frame", id: frame },
           reason: new Target.FrameDetached({}),
           diagnostics: Operation.diagnostics(id)
         })
-      ))
-    )
+      )
+    })
     if (outcome._tag === "FrameRemoved" || (yield* Navigated.left(model, target.entry, frame, outcome))) {
       return yield* detached
     }

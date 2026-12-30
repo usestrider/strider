@@ -500,14 +500,13 @@ export const make = Effect.fnUntraced(function*(options: {
     entry.pausedBy = undefined
     entry.paused = Option.none()
   }
-  // Drops what the fold keeps of the navigations in navigables that went
+  // Drops what the fold keeps of the navigations in navigables that went. A held outcome entry stays until its last
+  // holder releases it: a caller still waits on it
   const forgetProgress = (gone: (navigable: Target.NavigableId) => boolean) => {
     for (const navigable of reportsIn.keys()) if (gone(navigable)) reportsIn.delete(navigable)
     for (const [id, entry] of progress.entries()) if (gone(entry.navigable)) progress.delete(id)
     for (const [id, entry] of pinned) {
-      if (!gone(entry.navigable)) continue
-      pinned.delete(id)
-      heldEntries.delete(id)
+      if (gone(entry.navigable)) pinned.delete(id)
     }
     for (const [hop, entry] of navigationHops.entries()) if (gone(entry.navigable)) navigationHops.delete(hop)
     for (const [obligation, entry] of pausedNavigations.entries()) {
@@ -730,7 +729,11 @@ export const make = Effect.fnUntraced(function*(options: {
    * report a removed frame's navigation as failed after the removal, or never, so each ends here, once, with the
    * frame's removal.
    */
-  const removeFrame = Effect.fnUntraced(function*(page: Model.PageEntry, id: Target.NavigableId) {
+  const removeFrame = Effect.fnUntraced(function*(
+    page: Model.PageEntry,
+    id: Target.NavigableId,
+    reason: Target.CloseReason
+  ) {
     const list = (yield* page.state.get).frames
     const gone = new Set([id])
     for (let grew = true; grew;) {
@@ -754,6 +757,16 @@ export const make = Effect.fnUntraced(function*(options: {
       frames.delete(frame)
       page.contextEntry.storageSources?.origins.delete(frame)
     }
+    // Callers hear of a frame's own removal. One that goes with its page says nothing: the page's end says why
+    if (reason._tag === "FrameDetached") {
+      for (const entries of [heldEntries.values(), navigations.values()]) {
+        for (const entry of entries) {
+          if (entry.navigable !== undefined && gone.has(entry.navigable)) {
+            Deferred.doneUnsafe(entry.removed, Effect.void)
+          }
+        }
+      }
+    }
     forgetProgress((navigable) => gone.has(navigable))
     for (const frame of list) {
       if (gone.has(frame.id)) publishLifecycle(page, { _tag: "FrameRemoved", page: page.id, frame: frame.id })
@@ -761,7 +774,6 @@ export const make = Effect.fnUntraced(function*(options: {
     for (const start of started.values()) {
       if (start.page !== page || !gone.has(start.frame)) continue
       started.delete(start.navigation)
-      Deferred.doneUnsafe(navigation(start.navigation).removed, Effect.void)
       publish(
         ownerOfPage(Option.some(page)),
         {
@@ -1396,7 +1408,7 @@ export const make = Effect.fnUntraced(function*(options: {
           if (owner !== undefined) {
             // A crash removes a page's frames before the page, so each is kept here, as `endPage` keeps the page
             if (fact.reason._tag === "PageCrashed") crashed.set(fact.navigable, owner)
-            yield* removeFrame(owner, fact.navigable)
+            yield* removeFrame(owner, fact.navigable, fact.reason)
           }
           const page = pages.get(fact.navigable)
           if (page !== undefined) yield* endPage(page, fact.reason)
