@@ -6137,6 +6137,7 @@ i::before {
 .u { text-transform: uppercase }
 .l { text-transform: lowercase }
 .eta::before { content: "ήτα" }
+.super::first-letter { font-variant-position: super }
 </style>
 <button data-t class="c">one<div>two</div>three</button>
 <button data-t class="c">one<span style="display:inline-block">two</span>three</button>
@@ -6154,6 +6155,7 @@ i::before {
 <h2 data-t class="u color">ήτα</h2>
 <h2 data-t class="u color">άι</h2>
 <h2 data-t class="u color eta"></h2>
+<h2 data-t class="u super">ήτα</h2>
 <h2 data-t class="l color">ΟΣ</h2>
 <div class="u color"><h2 data-t>ήτα</h2></div>
 <div class="u color">x<section><h2 data-t>ήτα</h2></section></div>
@@ -6174,6 +6176,7 @@ i::before {
               "i\u0307\u0300",
               "ΉΤΑ",
               "ΑΙ",
+              "ΉΤΑ",
               "ΉΤΑ",
               "οσ",
               "ΉΤΑ",
@@ -6196,6 +6199,10 @@ i::before {
 .same, .same::first-letter { font-size: 20px }
 .same::first-letter { text-transform: uppercase }
 .same h2 { font-size: 30px }
+.relative { font-size: 20px; line-height: 40px }
+.relative::first-letter { text-transform: uppercase; line-height: 2 }
+.relative h2 { font-size: 30px }
+.center::first-letter { background-position: center }
 .styled { color: red; margin: 4px; background: yellow; text-decoration: underline }
 .word::before { content: "aBC " }
 .quote::before { content: "“" }
@@ -6271,7 +6278,9 @@ i::before {
 <div class="upper"><h2 data-t class="color">hello</h2></div>
 <div class="upper"><section class="color"><h2 data-t>hello</h2></section></div>
 <div class="upper"><h2 data-t class="styled">hello</h2></div>
-<div class="same">x<section><h2 data-t>hello</h2></section></div>`
+<div class="same">x<section><h2 data-t>hello</h2></section></div>
+<div class="relative">x<section><h2 data-t>hello</h2></section></div>
+<div class="upper"><h2 data-t class="center">hello</h2></div>`
             )
             assert.deepStrictEqual(namesOf(yield* send(marked)), [
               "Hello",
@@ -6340,6 +6349,8 @@ i::before {
               "hello",
               "hello",
               "Hello",
+              "hello",
+              "hello",
               "hello"
             ])
           }), timeout)
