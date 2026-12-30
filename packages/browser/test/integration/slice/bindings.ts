@@ -419,6 +419,31 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
           assert.strictEqual(yield* page.evaluateInMainWorld(() => typeof (window as any).late), "undefined")
         }).pipe(Effect.scoped))
 
+      it.effect("an iframe opened while a binding's scope closes loses the binding", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* newPage
+          yield* page.goto(fixtureUrl(origin, "one"), { waitUntil: "load" })
+          const scope = yield* Scope.make()
+          const started = yield* Deferred.make<void>()
+          yield* page.exposeBinding("late", numbers, () =>
+            Deferred.succeed(started, undefined).pipe(Effect.andThen(Effect.never))).pipe(Scope.provide(scope))
+          yield* page.evaluateInMainWorld(() => {
+            // Removal rejects the waiting call, so its catch opens the frame during cleanup.
+            ;(window as any).late(1, 2).catch(() => {
+              document.body.appendChild(document.createElement("iframe"))
+            })
+          })
+          yield* Deferred.await(started)
+          yield* Scope.close(scope, Exit.void)
+          assert.strictEqual(
+            yield* page.evaluateInMainWorld(() =>
+              typeof (window.frames[0] as any).late
+            ),
+            "undefined"
+          )
+        }).pipe(Effect.scoped))
+
       // WebKit refuses `page.back()`.
       if (name !== "WebKit") {
         it.effect("a restored page and its iframes get a binding added while the page was cached", () =>
