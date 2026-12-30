@@ -6189,6 +6189,20 @@ i::before {
             ])
           }), timeout)
 
+        it.effect("a rule on the root's first letter does not make later headings look styled", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<style>
+html::first-letter { margin: 4px }
+div::first-letter { text-transform: uppercase }
+</style>
+x<div><h2 data-t>hello</h2></div>
+<h2 data-t lang="el" style="text-transform: uppercase">ήτα</h2>`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["Hello", "ΗΤΑ"])
+          }), timeout)
+
         it.effect("a name from content reads a block's first letter in its ::first-letter text-transform", () =>
           Effect.gen(function*() {
             const { adapter, send } = yield* open(
