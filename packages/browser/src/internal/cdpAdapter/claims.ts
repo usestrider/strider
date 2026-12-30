@@ -11,6 +11,7 @@ import type * as CdpConnection from "../../protocol/CdpConnection.ts"
 import * as Protocol from "../../protocol/Protocol.ts"
 import type * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
+import { sideSessionClosed } from "./declare.ts"
 import { contextOf, pageNow, pageOf, type State } from "./state.ts"
 import { contextFor } from "./tree.ts"
 
@@ -24,6 +25,17 @@ export const make = (
 ): Adapter.Claims => {
   const targets = () =>
     Kit.protocol(Target.getTargets({ filter: [{ exclude: false }] }).pipe(Protocol.on(state.root())))
+  // Which page a probe's session reached isn't known where it ends before naming it, so each in the tab's context is
+  // taken to have been
+  const probed = (browserContextId: string | undefined) =>
+    Effect.suspend(() => {
+      const context = browserContextId === undefined ? undefined : state.contextsByCdp.get(browserContextId)
+      return Effect.forEach(
+        Array.from(state.pages.values()).filter((page) => page.context === context && !page.ended),
+        (page) => sideSessionClosed(state, page.target),
+        { discard: true }
+      )
+    })
   const childOf = Effect.fnUntraced(
     function*(tab: Target.TargetInfo) {
       const identity = yield* client
@@ -56,7 +68,12 @@ export const make = (
             }
             return active.value.targetInfo
           }),
-        ({ sessionId }) => Target.detachFromTarget({ sessionId }).pipe(Protocol.on(identity.browser), Effect.ignore)
+        ({ sessionId }) =>
+          Target.detachFromTarget({ sessionId }).pipe(
+            Protocol.on(identity.browser),
+            Effect.ignore,
+            Effect.andThen(probed(tab.browserContextId))
+          )
       )
     },
     Effect.scoped,
@@ -80,6 +97,8 @@ export const make = (
     dialogs: Effect.fnUntraced(
       function*(id) {
         const page = yield* pageOf(state, id)
+        // Added first, so it runs once the connection below has closed its session on the page
+        yield* Effect.addFinalizer(() => sideSessionClosed(state, page.target))
         const identity = yield* client
         const { sessionId } = yield* Target.attachToTarget({
           targetId: page.targetId as Target.TargetID,

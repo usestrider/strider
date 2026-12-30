@@ -563,6 +563,32 @@ describe("Chromium claims", () => {
       )
 
       it.effect(
+        "keeps print and offline emulation while a page reclaim reads its dialogs",
+        () =>
+          Effect.gen(function*() {
+            const browser = yield* launch.pipe(Effect.map(staleTargetMetadata))
+            const { origin } = yield* serve
+            const saved = yield* killedClient(browser, `${origin}/context`)
+            yield* Effect.scoped(Effect.gen(function*() {
+              yield* api.UserContext.reclaim(saved.contextClaim, {
+                emulation: { media: { type: "print" }, network: "offline" }
+              })
+              // Reading the page's dialogs opens a connection of its own to the page, then closes it.
+              const { page } = yield* api.Browser.reclaim(saved.pageClaim)
+              const after = yield* page.evaluateInMainWorld(() => [matchMedia("print").matches, navigator.onLine]).pipe(
+                Effect.repeat({
+                  until: ([print, online]) => print === true && !online,
+                  schedule: Schedule.spaced("50 millis"),
+                  times: 100
+                })
+              )
+              assert.deepStrictEqual(after, [true, false])
+            })).pipe(Effect.provide(browser.connect))
+          }),
+        60_000
+      )
+
+      it.effect(
         "reclaims a killed client's context, reapplies settings, and owns context cleanup",
         () =>
           Effect.gen(function*() {

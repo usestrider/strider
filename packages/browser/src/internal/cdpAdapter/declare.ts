@@ -927,11 +927,18 @@ const attachSide = Effect.fnUntraced(function*(state: State, target: TargetEntry
   return state.control.received(attached.sessionId as string as Protocol.SessionKey)
 })
 
+/**
+ * A session other than a target's own closed on it, which reset its media and network state though that session set
+ * neither: the settings in force are sent again.
+ */
+export const sideSessionClosed = (state: State, target: TargetEntry) =>
+  Effect.sync(() => state.buffer.later(restoreSettings(state, target, anySessionKinds)))
+
 const detachSide = (state: State, target: TargetEntry, side: ProtocolClient.Session) =>
   Target.detachFromTarget({ sessionId: side.key as string as Target.SessionID }).pipe(
     Protocol.on(state.root()),
     Effect.ignore,
-    Effect.tap(() => Effect.sync(() => state.buffer.later(restoreSettings(state, target, anySessionKinds))))
+    Effect.tap(() => sideSessionClosed(state, target))
   )
 
 /** A failure of a second session to a target, whose end says nothing of the target's own. */
