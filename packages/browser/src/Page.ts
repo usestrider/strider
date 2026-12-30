@@ -1694,8 +1694,10 @@ export interface Page extends ReadonlyPage {
    *
    * Where the history entry moves only an iframe, the navigation returned is the iframe's: its `frame` is the
    * iframe's id, and `page.url` stays the same. Where the entry moves several iframes on Chromium, it is the first to
-   * start. It fails with `TargetGone` if that iframe is removed first. On Firefox, an iframe going back over a
-   * `pushState` entry with the same URL still times out.
+   * start. It fails with `TargetGone` if that iframe is removed first.
+   *
+   * On Firefox, going back from a `#fragment` entry to a URL without one still times out, for the page or an iframe,
+   * and so does an iframe going back over a `pushState` entry with the same URL.
    *
    * A page that is slow to load is waited for within the operation's deadline.
    *
@@ -1730,8 +1732,11 @@ export interface Page extends ReadonlyPage {
    *
    * Where the history entry moves only an iframe, the navigation returned is the iframe's: its `frame` is the
    * iframe's id, and `page.url` stays the same. Where the entry moves several iframes on Chromium, it is the first to
-   * start. It fails with `TargetGone` if that iframe is removed first. On Firefox, an iframe going back over a
-   * `pushState` entry with the same URL still times out.
+   * start. It fails with `TargetGone` if that iframe is removed first.
+   *
+   * On Firefox, an iframe going forward to a `#fragment` entry from a URL without one, or over a `pushState` entry
+   * with the same URL, still times out. So does the page going forward to a `#fragment` entry after a `back()` from it
+   * timed out.
    *
    * A page that is slow to load is waited for within the operation's deadline.
    *
