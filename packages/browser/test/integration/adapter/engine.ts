@@ -5417,9 +5417,19 @@ i::before {
               `<label id=l for=p>Load</label><button id=p>x</button><button aria-describedby="l p">one</button>
 <span id=q>x</span><button aria-describedby="q q">two</button>
 <label for=unit>Unit</label><div id=combo role=combobox tabindex=0><input id=unit></div>
-<button aria-describedby="combo combo">three</button>`
+<button aria-describedby="combo combo">three</button>
+<input id=day type=date value="2026-03-04" aria-label="Due"><button aria-describedby="day">four</button>
+<input id=start type=date value="2026-01-02"><button aria-describedby="start">five</button>`
             )
-            for (const [name, description] of [["one", "Load x"], ["two", "x x"], ["three", "Unit"]] as const) {
+            for (
+              const [name, description] of [
+                ["one", "Load x"],
+                ["two", "x x"],
+                ["three", "Unit"],
+                ["four", "Due"],
+                ["five", "2026-01-02"]
+              ] as const
+            ) {
               assert.strictEqual(
                 count(
                   yield* send({
