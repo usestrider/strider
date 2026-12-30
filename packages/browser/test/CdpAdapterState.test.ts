@@ -24129,6 +24129,18 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       })
     ))
 
+  it.live("holds a browser message a cached iframe's session hears until the restore", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* reportedThenLeft(h, true, entry("blocked", 3))
+        // Replayed to the session attached as the page was left
+        yield* hear(h, "kept-child", entry("blocked", 3))
+        assert.deepStrictEqual(h.messages(), ["blocked"])
+        yield* goBack(h)
+        assert.deepStrictEqual(h.messages(), ["blocked", "blocked"])
+      })
+    ))
+
   /**
    * The restored page leaves again in its `pageshow`, so the session Chromium attached to the iframe on restore ends
    * while it is still held. `held` runs in between.
