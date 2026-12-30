@@ -5419,7 +5419,8 @@ i::before {
 <label for=unit>Unit</label><div id=combo role=combobox tabindex=0><input id=unit></div>
 <button aria-describedby="combo combo">three</button>
 <input id=day type=date value="2026-03-04" aria-label="Due"><button aria-describedby="day">four</button>
-<input id=start type=date value="2026-01-02"><button aria-describedby="start">five</button>`
+<input id=start type=date value="2026-01-02"><button aria-describedby="start">five</button>
+<input id=empty type=date title="Tip"><button aria-describedby="empty">six</button>`
             )
             for (
               const [name, description] of [
@@ -5427,7 +5428,8 @@ i::before {
                 ["two", "x x"],
                 ["three", "Unit"],
                 ["four", "Due"],
-                ["five", "2026-01-02"]
+                ["five", "2026-01-02"],
+                ["six", ""]
               ] as const
             ) {
               assert.strictEqual(
@@ -5663,6 +5665,9 @@ i::before {
 <button data-t aria-labelledby="bare"></button><input type="date" value="2026-01-02" id="bare">
 <button data-t aria-labelledby="tipped"></button><input type="date" value="2026-01-02" title="Tip" id="tipped">
 <button data-t aria-labelledby="named"></button><input type="date" value="2026-01-02" aria-label="Unit" id="named">
+<button data-t aria-labelledby="emptyDate"></button><input type="date" title="Tip" id="emptyDate">
+<button data-t aria-labelledby="due"></button><label for="due">Due</label><input id="due" type="date" value="2026-01-02" disabled role="presentation">
+<h2 data-t><label for="deadline">Due</label><input id="deadline" type="date" value="2026-01-02" disabled role="presentation"></h2>
 <script>document.querySelector(".unchosen").selectedIndex = -1</script>`
             )
             assert.deepStrictEqual(namesOf(yield* send(marked)), [
@@ -5695,7 +5700,10 @@ i::before {
               "Every days",
               "2026-01-02",
               "2026-01-02",
-              "Unit"
+              "Unit",
+              "",
+              "Due",
+              "Due 2026-01-02"
             ])
           }), timeout)
 
