@@ -1936,25 +1936,37 @@ describe("CDP input into an iframe that goes away", () => {
   /** What the iframe was sent before the drag went on record. */
   const moved = ["child mousePressed", "page Input.setInterceptDrags", "child mouseMoved"]
 
-  it.effect("cancels a released drag announced while locating the next plain mouse move", () =>
-    Effect.gen(function*() {
-      const { announce, dispatch, page, sent, state } = yield* movedInFrame()
-      yield* dispatch([mouse("up", 0)], true)
-      const session = page.target.session
-      const original = session.send
-      // The announcement reaches the page session before the reply to the move's hit test.
-      Object.assign(session, {
-        send: (command: Protocol.Command<string, unknown, unknown>) =>
-          original(command).pipe(Effect.tap(() =>
-            Effect.sync(() => {
-              if (command.method === "DOM.getNodeForLocation") announce()
-            })
-          ))
-      })
-      const before = sent.length
-      yield* CdpInput.dispatchInput(state, page.id, Input.move(Input.make(), { x: 150, y: 10 }, 1))
-      assert.deepStrictEqual(sent.slice(before), ["child dragCancel", "child mouseMoved"])
-    }).pipe(Effect.scoped))
+  for (
+    const [next, event, written] of [
+      ["plain mouse move", { ...mouse("move", 0), x: 150 }, "child mouseMoved"],
+      ["wheel", { _tag: "Wheel", x: 150, y: 10, deltaX: 0, deltaY: 10, modifiers }, "child mouseWheel"],
+      [
+        "touch start",
+        { _tag: "Touch", type: "start", points: [{ id: 0, x: 150, y: 10 }], modifiers },
+        "child touchStart"
+      ]
+    ] as const
+  ) {
+    it.effect(`cancels a released drag announced while locating the next ${next}`, () =>
+      Effect.gen(function*() {
+        const { announce, dispatch, page, sent, state } = yield* movedInFrame()
+        yield* dispatch([mouse("up", 0)], true)
+        const session = page.target.session
+        const original = session.send
+        // The announcement reaches the page session before the reply to the event's hit test.
+        Object.assign(session, {
+          send: (command: Protocol.Command<string, unknown, unknown>) =>
+            original(command).pipe(Effect.tap(() =>
+              Effect.sync(() => {
+                if (command.method === "DOM.getNodeForLocation") announce()
+              })
+            ))
+        })
+        const before = sent.length
+        yield* CdpInput.dispatchInput(state, page.id, [event])
+        assert.deepStrictEqual(sent.slice(before), ["child dragCancel", written])
+      }).pipe(Effect.scoped))
+  }
 
   it.effect("cancels a drag where its held move went when it is announced after another press", () =>
     Effect.gen(function*() {
