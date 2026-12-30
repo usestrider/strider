@@ -1385,7 +1385,9 @@ export const make = Effect.fnUntraced(function*(options: {
             reported(fact.navigable, fact.navigation, fact.url)
           }
           if (Option.isSome(page)) {
-            navigation(fact.navigation).navigable = fact.navigable
+            const entry = navigation(fact.navigation)
+            entry.navigable = fact.navigable
+            entry.url = fact.url
             started.set(fact.navigation, {
               navigation: fact.navigation,
               page: page.value,

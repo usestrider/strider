@@ -184,24 +184,31 @@ describe("a navigation's progress", () => {
         capabilities: new Browser.CapabilitySet({ entries: Fake.capabilities })
       })(sink)
       const later = (name: string): Adapter.Fact => ({
-        ...started(name as PageNavigation.Id, frame),
+        _tag: "NavigationStarted",
+        navigable: frame,
+        navigation: name as PageNavigation.Id,
         url: `https://example.test/${name}` as Url.Url,
-        initiatedAs: "crossDocument"
+        initiatedAs: "crossDocument",
+        sameDocument: false
       })
       const model = yield* attach({
         ...fake,
         traverse: () =>
-          Effect.forEach([
-            started(navigation, frame),
-            {
-              _tag: "NavigationEnded",
-              navigation,
-              outcome: { _tag: "Committed", document: "replaced" as Target.DocumentId, response: Option.none() },
-              evidence: "bidi:browsingContext.navigationCommitted"
-            } satisfies Adapter.Fact,
-            later("second"),
-            later("third")
-          ], sink, { discard: true }).pipe(Effect.as(Option.some(navigation)))
+          Effect.forEach(
+            [
+              started(navigation, frame),
+              {
+                _tag: "NavigationEnded",
+                navigation,
+                outcome: { _tag: "Committed", document: "replaced" as Target.DocumentId, response: Option.none() },
+                evidence: "bidi:browsingContext.navigationCommitted"
+              } satisfies Adapter.Fact,
+              later("second"),
+              later("third")
+            ],
+            sink,
+            { discard: true }
+          ).pipe(Effect.as(Option.some(navigation)))
       })
       const browser = yield* BrowserImpl.make(model)
       const tab = yield* browser.newPage()

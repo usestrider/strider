@@ -686,6 +686,8 @@ export interface NavigationEntry {
   readonly outcome: Deferred.Deferred<Adapter.NavigationOutcome>
   /** The page or frame it runs in, once the browser reported its start. */
   navigable?: Target.NavigableId | undefined
+  /** Where it was going, once the browser reported its start. */
+  url?: Url.Url | undefined
   /**
    * Done when that frame itself is removed, whether or not the navigation has ended; an outcome can still arrive
    * after. Not done when the frame goes with its page.
