@@ -18239,6 +18239,21 @@ describe("Firefox history traversal whose reply times out", () => {
       assert.strictEqual((yield* outcome(yield* back))._tag, "Committed")
     }))
 
+  it.effect("claims the history update after a timeout when popstate pushes another entry", () =>
+    Effect.gen(function*() {
+      // A busy document processed the traversal only after Firefox stopped polling the index.
+      const { back, ended, events, facts, state } = yield* world(() => timedOut)
+      const id = yield* back
+      events.apply("browsingContext.historyUpdated", { url, timestamp: 2 })
+      events.apply("browsingContext.historyUpdated", { url: `${url}after`, timestamp: 3 })
+      yield* state.buffer.flush
+      const ends = facts.filter((fact) => fact._tag === "NavigationEnded")
+      assert.lengthOf(ends, 2)
+      assert.strictEqual(ends[0]!.navigation, id)
+      assert.strictEqual(ends[0]!.outcome._tag, "SameDocument")
+      assert.lengthOf(ended(id), 1)
+    }))
+
   it.effect("returns a navigation announced only after the reply", () =>
     Effect.gen(function*() {
       const { back, events, outcome } = yield* world(() => timedOut)

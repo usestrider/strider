@@ -8393,6 +8393,62 @@ document.getElementById("form").addEventListener("submit", (event) => {
             assert.strictEqual(navigation._tag, "Restored")
           })), timeout)
 
+        it.effect("back() returns the iframe navigation when only the iframe goes back slowly", () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { hold, origin } = yield* site
+            const page = yield* SharedContext.newPage
+            const html = "<script>onunload = () => {}</script><a href=\"/fixture?html=second\">Next</a>"
+            const path = `/no-store?html=${encodeURIComponent(html)}`
+            const parent = fixtureUrl(origin, `<iframe src="${path}"></iframe>`)
+            yield* page.goto(parent, { waitUntil: "load" })
+            const child = page.frame(page.locator("iframe"))
+            yield* child.locator("a").click()
+            yield* child.locator("body").pipe(Expect.toHaveText("second"))
+            const frame = yield* child.resolve
+            const answer = yield* hold(path)
+            const back = yield* Effect.forkChild(page.back().pipe(Deadline.within("4 seconds")))
+            yield* Effect.sleep("1500 millis")
+            yield* answer
+            const navigation = Option.getOrThrow(yield* Fiber.join(back))
+            assert.strictEqual(navigation._tag, "Committed")
+            assert.strictEqual(navigation.frame, frame.id)
+            assert.strictEqual(navigation.url, `${origin}${path}`)
+            assert.strictEqual(yield* page.url, parent)
+          })), timeout)
+
+        it.effect("back() waits for its own prompt when a concurrent close is refused", () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { origin } = yield* site
+            const page = yield* SharedContext.newPage
+            const first = `${origin}/no-store?html=first`
+            yield* page.goto(first, { waitUntil: "load" })
+            yield* page.goto(
+              fixtureUrl(origin, "<button onclick=\"onbeforeunload=e=>e.preventDefault()\">Edit</button>"),
+              { waitUntil: "load" }
+            )
+            yield* page.getByRole("button", { name: "Edit" }).click()
+            const opened = yield* Deferred.make<void>()
+            let prompts = 0
+            yield* Dialog.handle(page, (dialog) =>
+              Effect.gen(function*() {
+                if (++prompts > 1) {
+                  return yield* Dialog.acceptAll(dialog)
+                }
+                yield* Deferred.succeed(opened, undefined)
+                // Keep the close prompt open while Firefox receives the traversal command.
+                yield* Effect.sleep("500 millis")
+                return yield* Dialog.dismissAll(dialog)
+              }))
+            const close = yield* Effect.forkChild(page.close({ runBeforeUnload: true }).pipe(Effect.flip))
+            yield* Deferred.await(opened).pipe(Deadline.within("3 seconds"))
+            const back = yield* Effect.exit(page.back().pipe(Deadline.within("5 seconds")))
+            const canceled = yield* Fiber.join(close)
+            assert(Page.isPageError(canceled) && canceled.reason._tag === "CloseCanceled", String(canceled))
+            assert.strictEqual(prompts, 2)
+            const navigation = Option.getOrThrow(yield* back)
+            assert.strictEqual(navigation.url, first)
+          })), timeout)
+
         it.effect("back() fails as canceled when its beforeunload prompt is dismissed", () =>
           Effect.scoped(Effect.gen(function*() {
             const { origin } = yield* site
