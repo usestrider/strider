@@ -894,33 +894,70 @@ export const childFrames = (name: string, backend: Layer.Layer<Browser.Browser, 
           yield* Expect.toHaveText(frame.locator("p"), "shift shift plain plain")
         }), timeout * 2)
 
-      if (name === "Firefox") {
-        it.effect(
-          "keeps a released page modifier out of the iframe after its button navigates",
-          () =>
+      if (name !== "WebKit") {
+        const button = `<button onclick="this.textContent+=event.shiftKey?' shift':' plain'">in</button>`
+
+        it.effect("carries a held modifier to a click after a navigation", () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const page = yield* SharedContext.newPage
+            yield* page.goto(fixtureUrl(origin, button), { waitUntil: "load" })
+            const held = yield* page.keyboard.hold("Shift")
+            yield* page.locator("button").click()
+            yield* page.goto(fixtureUrl(origin, `<p>next</p>${button}`), { waitUntil: "load" })
+            yield* page.locator("button").click()
+            yield* Expect.toHaveText(page.locator("button"), "in shift")
+            yield* held.release
+          }), timeout)
+
+        for (const where of ["page", "same-site iframe", "cross-site iframe"] as const) {
+          it.effect(`carries no released modifier to a click on a restored ${where}`, () =>
             Effect.gen(function*() {
               const { crossSite, origin } = yield* site
-              const next = fixtureUrl(
-                crossSite,
-                "<button onmousedown='this.textContent=event.shiftKey?&quot;shift&quot;:&quot;plain&quot;'>next</button>"
-              )
-              const inner = "<button style='position:fixed;inset:0;width:100%;height:100%'>in</button>" +
-                `<script>onmousedown=()=>location.href=${JSON.stringify(next)}</script>`
+              const src = fixtureUrl(where === "cross-site iframe" ? crossSite : origin, button)
               const page = yield* SharedContext.newPage
-              yield* page.goto(fixtureUrl(origin, `<iframe src="${fixtureUrl(crossSite, inner)}"></iframe>`), {
+              yield* page.goto(fixtureUrl(origin, where === "page" ? button : `<iframe src="${src}"></iframe>`), {
                 waitUntil: "load"
               })
-              const frame = page.frame(page.locator("iframe"))
+              const clicked = where === "page"
+                ? page.locator("button")
+                : page.frame(page.locator("iframe")).locator("button")
               const held = yield* page.keyboard.hold("Shift")
-              yield* frame.locator("button").click({ modifiers: [] })
-              yield* frame.getByText("next").pipe(Expect.toBeVisible)
+              yield* clicked.click()
+              yield* page.goto(fixtureUrl(origin, "<p>next</p>"), { waitUntil: "load" })
               yield* held.release
-              yield* frame.getByText("next").click()
-              yield* Expect.toHaveCount(frame.getByText("plain"), 1)
-            }),
-          timeout
-        )
+              assert.strictEqual(Option.getOrThrow(yield* page.back())._tag, "Restored")
+              yield* clicked.click()
+              yield* Expect.toHaveText(clicked, "in shift plain")
+            }), timeout)
+        }
       }
+
+      it.effect(
+        "keeps a released page modifier out of the iframe after its button navigates",
+        () =>
+          Effect.gen(function*() {
+            const { crossSite, origin } = yield* site
+            const next = fixtureUrl(
+              crossSite,
+              "<button onmousedown='this.textContent=event.shiftKey?&quot;shift&quot;:&quot;plain&quot;'>next</button>"
+            )
+            const inner = "<button style='position:fixed;inset:0;width:100%;height:100%'>in</button>" +
+              `<script>onmousedown=()=>location.href=${JSON.stringify(next)}</script>`
+            const page = yield* SharedContext.newPage
+            yield* page.goto(fixtureUrl(origin, `<iframe src="${fixtureUrl(crossSite, inner)}"></iframe>`), {
+              waitUntil: "load"
+            })
+            const frame = page.frame(page.locator("iframe"))
+            const held = yield* page.keyboard.hold("Shift")
+            yield* frame.locator("button").click({ modifiers: [] })
+            yield* frame.getByText("next").pipe(Expect.toBeVisible)
+            yield* held.release
+            yield* frame.getByText("next").click()
+            yield* Expect.toHaveCount(frame.getByText("plain"), 1)
+          }),
+        timeout
+      )
 
       it.effect("holds a child frame's URL once the page has awaited its load", () =>
         Effect.gen(function*() {
