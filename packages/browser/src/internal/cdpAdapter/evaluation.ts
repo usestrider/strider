@@ -34,6 +34,7 @@ import * as Responses from "./responses.ts"
 import {
   canRestore,
   closingOf,
+  contentId,
   contextKey,
   type Deferrable,
   deferred,
@@ -390,13 +391,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         orphaned(target, params.executionContextId as number, deferred(params, event, called))
         return
       }
-      // An object's identifier and description can differ each time it's sent
-      const said = params.args.map((object) =>
-        object.objectId === undefined
-          ? object.unserializableValue ?? object.value ?? object.description
-          : [object.type, object.subtype, object.className]
-      )
-      if (reportedBefore(target, "console", params.timestamp, [params.type, said], event.received)) return
+      if (reportedBefore(target, "console", params.timestamp, params.executionContextId, event.received)) return
       const stackTrace = Kit.stackFrames(params.stackTrace?.callFrames, 0)
       // Only where a subscriber asked for them does a message keep its arguments, each object as a handle: a
       // service or shared worker's messages where its context's subscriber did
@@ -458,7 +453,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       const realm = target.realm
       const page = target.page
       if (realm === undefined && page === undefined) return
-      const content = [entry.source, entry.level, entry.text, entry.url, entry.lineNumber]
+      const content = contentId([entry.source, entry.level, entry.text, entry.url, entry.lineNumber])
       if (reportedBefore(target, "entry", entry.timestamp, content, event.received)) return
       const stackTrace = Kit.stackFrames(entry.stackTrace?.callFrames, 0)
       // CDP's lines are 0-based; a location is 1-based. An entry with no stack names only a line
@@ -505,14 +500,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         ? target.realm
         : state.realmsByContext.get(contextKey(target, details.executionContextId as number))
       const exception = details.exception
-      const content = [
-        details.text,
-        details.url,
-        details.lineNumber,
-        details.columnNumber,
-        exception?.objectId === undefined ? exception?.value : exception.className
-      ]
-      if (reportedBefore(target, "exception", params.timestamp, content, event.received)) return
+      if (reportedBefore(target, "exception", params.timestamp, details.exceptionId, event.received)) return
       // `Uncaught TypeError: …`, or with no exception object, as for a script from another origin without CORS or a
       // timer an evaluation set, `Uncaught a string`
       const text = details.text.replace(/^Uncaught (\(in promise\) )?/, "")

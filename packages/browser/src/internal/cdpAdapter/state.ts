@@ -119,28 +119,32 @@ const tallied = (tally: Tally, kind: MessageKind, key: string, count: number) =>
   if (counts.size > remembered) counts.delete(counts.keys().next().value!)
 }
 
+/** A `Log` entry's content as its identity, hashed so that a large message isn't kept. */
+export const contentId = (content: ReadonlyArray<unknown>): string => {
+  const text = JSON.stringify(content)
+  return `${text.length} ${Hash.string(text)}`
+}
+
 /**
  * Whether the page has reported a message that Chromium sends again, which is then not reported. Otherwise it's
- * recorded as reported. A message is its kind, timestamp, and content, and, for a console call or an exception, its
- * target: a session keeps those of its own, while `Log` entries are shared between sessions. Messages can share all of
- * these, so the nth copy a session hears since its last replay began is new only where the page has reported fewer
- * than n. `received` is the message's receive sequence.
+ * recorded as reported. `id` is what Chromium stores with a message and sends the same each time: a console call's
+ * execution context or an exception's number, each a session's own, so told apart by target too, and a `Log` entry's
+ * content, without the target, since sessions share those. Messages can share a timestamp and `id`, so the nth copy a
+ * session hears since its last replay began is new only where the page has reported fewer than n. `received` is the
+ * message's receive sequence.
  */
 export const reportedBefore = (
   target: TargetEntry,
   kind: MessageKind,
   at: number,
-  content: ReadonlyArray<unknown>,
+  id: number | string,
   received: number
 ): boolean => {
   // A worker's session has a store of its own
   if (target.kind !== "page" && target.kind !== "iframe") return false
   const page = target.page
   if (page === undefined) return false
-  // The content as a hash, so that a large message isn't kept
-  const text = JSON.stringify(content)
-  const of = kind === "entry" ? "" : target.targetId
-  const key = `${of} ${at} ${text.length} ${Hash.string(text)}`
+  const key = kind === "entry" ? `${at} ${id}` : `${target.targetId} ${at} ${id}`
   if (target.hearAfreshAfter !== undefined && received > target.hearAfreshAfter) {
     target.hearAfreshAfter = undefined
     replaying(target)
