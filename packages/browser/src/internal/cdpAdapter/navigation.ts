@@ -143,7 +143,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         target.origin = f.securityOrigin
         // Chromium may report every opaque origin, as a sandboxed document's, as the same string
         const changed = left !== f.securityOrigin || left === "://" || left === "null"
-        if (changed && (target.kind === "iframe" ? left !== undefined : target.renderer !== undefined)) {
+        if (changed && (target.kind === "iframe" ? left !== undefined : target.rendererAsked === true)) {
           state.buffer.later(frameMoved(state, target))
         }
       }

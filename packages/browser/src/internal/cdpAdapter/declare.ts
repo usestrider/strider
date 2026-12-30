@@ -406,8 +406,9 @@ const sendAgain = (state: State, target: TargetEntry, kinds: ReadonlyArray<Kind>
 /**
  * Chromium resets what a closing session had set for everything that shares its renderer, so the settings in force
  * are sent again there: what a page keeps for its part of the renderer to one target of the page, and what the
- * process keeps to one target in it. A target whose renderer isn't known counts as sharing it, except that scripts
- * are only toggled in a renderer known to be the reset one: elsewhere, the toggle would let them run.
+ * process keeps to one target in it. A target whose renderer isn't known counts as sharing it. Where `ended` was
+ * asked for its renderer and hasn't answered, scripts are disabled again in the page's other frames, though that lets
+ * them run for a moment where nothing was reset. One never asked held none of these settings.
  *
  * `ended` is the target whose session closed, or left the renderer. `kinds` narrows what was reset, and `except` is a
  * target that needs nothing, having moved.
@@ -422,6 +423,9 @@ export const restoreSettings = (
   if (page === undefined || (ended.kind !== "page" && ended.kind !== "iframe")) return Effect.void
   // Read now, before the caller changes what the session has switched on or where it is
   const renderer = ended.renderer
+  const reset = ended.rendererAsked === true
+    ? kinds
+    : kinds.filter((kind) => kind === "FocusEmulation" || anySessionKinds.includes(kind))
   const focused = ended.switchedOn?.has("FocusEmulation") === true
   // Attached by the page's own session, a frame is in another renderer than the main frame
   const apart = ended.kind === "iframe" && ended.attachedBy?.kind === "page"
@@ -430,12 +434,13 @@ export const restoreSettings = (
     const live = restoreTargets(state, page).filter((target) => target !== except)
       // The page's session first: a frame in the main frame's renderer leaves focus emulation to it
       .sort((a, b) => Number(b.kind === "page") - Number(a.kind === "page"))
-    for (const kind of kinds) {
+    for (const kind of reset) {
       if (kind === "FocusEmulation" && !focused) continue
       const perPage = pageKinds.includes(kind)
       const candidates = live.filter((target) => {
         if (perPage && target.page !== page) return false
-        if (kind === "JavaScriptEnabled" && (renderer === undefined || target.renderer !== renderer)) return false
+        // With the reset renderer unknown, the main frame's isn't it for a frame attached apart from it
+        if (kind === "JavaScriptEnabled" && renderer === undefined && apart && target === page.target) return false
         if (kind === "FocusEmulation") {
           if (!target.switchedOn?.has(kind)) return false
           if (renderer === undefined || target.renderer === undefined) return !(apart && target === page.target)
@@ -487,12 +492,15 @@ const readRenderer = (target: TargetEntry) =>
   Effect.suspend(() =>
     crashedIframe(target)
       ? Effect.fail(crashedError)
-      : Runtime.getIsolateId().pipe(
-        Protocol.on(target.session),
-        Effect.map(({ id }) => {
-          target.renderer = id
-        })
-      )
+      : Effect.suspend(() => {
+        target.rendererAsked = true
+        return Runtime.getIsolateId().pipe(
+          Protocol.on(target.session),
+          Effect.map(({ id }) => {
+            target.renderer = id
+          })
+        )
+      })
   )
 
 /**
@@ -506,6 +514,7 @@ export const frameMoved = (state: State, target: TargetEntry) => {
   const page = target.page
   if (page === undefined) return Effect.void
   const left = target.renderer
+  const asked = target.rendererAsked === true
   // A page's session leaving a renderer resets it for the frames there; a frame's is followed by the steps below
   const resend = target.kind === "iframe"
     ? restoreSettings(state, target, ["FocusEmulation"], target)
@@ -528,7 +537,7 @@ export const frameMoved = (state: State, target: TargetEntry) => {
     })
   ).pipe(Effect.ignore)
   const focus = Effect.andThen(follow, resend)
-  if (left === undefined) return focus
+  if (!asked) return focus
   // What was reset is read from the target as it was, so this is planned before the new renderer is known
   const reset = restoreSettings(
     state,
@@ -541,7 +550,7 @@ export const frameMoved = (state: State, target: TargetEntry) => {
   return Effect.andThen(
     readRenderer(target).pipe(Effect.ignore),
     Effect.suspend(() =>
-      target.renderer === left ? focus : Effect.all(
+      left !== undefined && target.renderer === left ? focus : Effect.all(
         [focus, reset, sendAgain(state, target, ["Locale", "TimeZone"])],
         { discard: true }
       )
@@ -1690,6 +1699,7 @@ export const configureTarget = Effect.fnUntraced(
           const kinds = kindsFor(state, page, overrides)
           // Written ahead of the settings, so it is answered before a session holding one can end
           if ((target.kind === "page" || target.kind === "iframe") && kinds.some(tracksRenderer)) {
+            target.rendererAsked = true
             yield* setup.read(Runtime.getIsolateId(), (reply) => {
               target.renderer = reply?.id
             })
