@@ -196,10 +196,11 @@ export const completesModifiedClosingTap: Readonly<Record<"Chromium" | "Firefox"
 }
 
 /**
- * Whether a click with a modifier whose release closes its page completes. Stock WebKit's fails with `TargetGone`.
+ * Whether a click with a modifier whose release closes its page completes. Stock WebKit's fails with `TargetGone`,
+ * and Chromium's sometimes does.
  */
 export const completesModifiedClosingClick: Readonly<Record<"Chromium" | "Firefox" | "WebKit", boolean>> = {
-  Chromium: true,
+  Chromium: false,
   Firefox: true,
   WebKit: false
 }
