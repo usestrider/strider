@@ -410,7 +410,7 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
           yield* page.route("**/moved-continued*", count)
           const other = yield* (yield* Browser.newContext()).newPage
           yield* other.route("**/moved-continued*", count)
-          yield* other.goto(fixtureUrl(origin, "<p>other</p>"))
+          yield* other.goto(fixtureUrl(origin, "<p>other</p>"), { waitUntil: "load" })
           const fetching = (tag: string) => `fetch("/moved-continued?${tag}").then((r) => r.text())`
           const document = (tag: string) =>
             `<script>${fetching(tag)}.then(() => top.postMessage("${tag}", "*"))</script>` +
