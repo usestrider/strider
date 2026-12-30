@@ -7921,6 +7921,31 @@ document.getElementById("form").addEventListener("submit", (event) => {
               yield* readsLate
             }))
           }), timeout)
+
+        it.effect("keeps a cross-site frame loading when its restored document reopens in pageshow", () =>
+          Effect.gen(function*() {
+            const { crossSite, origin } = yield* site
+            const child = fixtureUrl(
+              crossSite,
+              `<p>first</p><script>onpageshow = e => {
+                if (e.persisted) { document.open(); document.write("<p>second</p>") }
+              }</script>`
+            )
+            const page = yield* SharedContext.newPage
+            yield* page.goto(fixtureUrl(origin, `<iframe src="${child}"></iframe>`), { waitUntil: "load" })
+            yield* page.goto(fixtureUrl(origin, "away"), { waitUntil: "load" })
+            assert.strictEqual(Option.getOrThrow(yield* page.back())._tag, "Restored")
+            const frame = yield* page.frameById((yield* page.frames).children[0]!.id)
+            const ready = yield* frame.evaluateInMainWorld(() =>
+              document.readyState
+            )
+            assert.strictEqual(ready, "loading")
+            const status = yield* frame.status
+            assert.strictEqual(status._tag, "Attached")
+            if (status._tag === "Attached") {
+              assert.strictEqual(Option.getOrThrow(status.document).readiness, "loading")
+            }
+          }), timeout)
       }
 
       it.effect("shows the frame tree", () =>
@@ -7944,7 +7969,9 @@ document.getElementById("form").addEventListener("submit", (event) => {
             yield* page.evaluateInMainWorld(() =>
               document.getElementById("a")!.remove()
             )
-            yield* page.frames.waitFor((tree) => tree.children.length === 0)
+            yield* page.frames.waitFor((tree) =>
+              tree.children.length === 0
+            )
           }))
         }), timeout)
 
