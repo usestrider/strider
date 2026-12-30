@@ -121,14 +121,17 @@ const tallied = (tally: Tally, kind: MessageKind, key: string, count: number) =>
 
 /**
  * Whether the page has reported a message that Chromium sends again, which is then not reported. Otherwise it's
- * recorded as reported. A message is its kind, timestamp, and content, and messages can share all three, so the nth
- * copy a session hears since its last replay began is new only where the page has reported fewer than n.
+ * recorded as reported. A message is its kind, timestamp, and content, and, for a console call or an exception, its
+ * target: a session keeps those of its own, while `Log` entries are shared between sessions. Messages can share all of
+ * these, so the nth copy a session hears since its last replay began is new only where the page has reported fewer
+ * than n. `received` is the message's receive sequence.
  */
 export const reportedBefore = (
   target: TargetEntry,
   kind: MessageKind,
   at: number,
-  content: ReadonlyArray<unknown>
+  content: ReadonlyArray<unknown>,
+  received: number
 ): boolean => {
   // A worker's session has a store of its own
   if (target.kind !== "page" && target.kind !== "iframe") return false
@@ -136,7 +139,9 @@ export const reportedBefore = (
   if (page === undefined) return false
   // The content as a hash, so that a large message isn't kept
   const text = JSON.stringify(content)
-  const key = `${at} ${text.length} ${Hash.string(text)}`
+  const of = kind === "entry" ? "" : target.targetId
+  const key = `${of} ${at} ${text.length} ${Hash.string(text)}`
+  if (target.hearAfreshAfter !== undefined && received > target.hearAfreshAfter) replaying(target)
   const hearing = target.hearing ??= {}
   const nth = (hearing[kind]?.get(key) ?? 0) + 1
   tallied(hearing, kind, key, nth)
@@ -149,6 +154,7 @@ export const reportedBefore = (
 /** Chromium is about to send a session what it keeps from the start, so its copies are counted afresh. */
 export const replaying = (target: TargetEntry) => {
   target.hearing = undefined
+  target.hearAfreshAfter = undefined
 }
 
 /**
@@ -197,6 +203,8 @@ export interface TargetEntry {
   readonly contexts?: Map<string, Deferrable> | undefined
   /** For a page's or an iframe's session: the messages heard since Chromium last began sending what it keeps. */
   hearing?: Tally | undefined
+  /** The receive sequence after which {@link hearing} starts over, at the first message counted past it. */
+  hearAfreshAfter?: number | undefined
   /** Console calls, exceptions, and `Log` entries of a cached document, to fold once it is restored. */
   heard?: Array<Deferrable> | undefined
   /** For an out-of-process frame: the loader of the page's document it attached under. */

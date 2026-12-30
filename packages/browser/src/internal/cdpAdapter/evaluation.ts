@@ -396,7 +396,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           ? object.unserializableValue ?? object.value ?? object.description
           : [object.type, object.subtype, object.className]
       )
-      if (reportedBefore(target, "console", params.timestamp, [params.type, said])) return
+      if (reportedBefore(target, "console", params.timestamp, [params.type, said], event.received)) return
       const stackTrace = Kit.stackFrames(params.stackTrace?.callFrames, 0)
       // Only where a subscriber asked for them does a message keep its arguments, each object as a handle: a
       // service or shared worker's messages where its context's subscriber did
@@ -459,7 +459,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       const page = target.page
       if (realm === undefined && page === undefined) return
       const content = [entry.source, entry.level, entry.text, entry.url, entry.lineNumber]
-      if (reportedBefore(target, "entry", entry.timestamp, content)) return
+      if (reportedBefore(target, "entry", entry.timestamp, content, event.received)) return
       const stackTrace = Kit.stackFrames(entry.stackTrace?.callFrames, 0)
       // CDP's lines are 0-based; a location is 1-based. An entry with no stack names only a line
       const location = stackTrace.length > 0
@@ -512,7 +512,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         details.columnNumber,
         exception?.objectId === undefined ? exception?.value : exception.className
       ]
-      if (reportedBefore(target, "exception", params.timestamp, content)) return
+      if (reportedBefore(target, "exception", params.timestamp, content, event.received)) return
       // `Uncaught TypeError: …`, or with no exception object, as for a script from another origin without CORS or a
       // timer an evaluation set, `Uncaught a string`
       const text = details.text.replace(/^Uncaught (\(in promise\) )?/, "")

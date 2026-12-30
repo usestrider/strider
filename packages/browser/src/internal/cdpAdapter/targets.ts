@@ -82,7 +82,6 @@ import {
   pageless,
   placement,
   rendererGone,
-  replaying,
   requestScope,
   restorePending,
   type Restoring,
@@ -1513,10 +1512,8 @@ const snapshot = Effect.fnUntraced(function*(
     yield* read
     // An enabled Runtime reports existing contexts only when disabled and enabled again; Chromium 155 replays
     // lifecycle events on `setLifecycleEventsEnabled({ enabled: true })` without needing `{ enabled: false }` first.
-    if (replay) {
-      yield* Runtime.disable().pipe(on)
-      replaying(target)
-    }
+    // What Runtime sends again follows the reply, while events received before it may still be held to fold
+    if (replay) target.hearAfreshAfter = (yield* target.session.sendSequenced(Runtime.disable())).received
     // Enabled after the tree, as the gate does, so the lifecycle events Chromium replays for its documents are
     // folded on top of it
     yield* Effect.all([
