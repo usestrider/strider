@@ -7866,7 +7866,9 @@ document.getElementById("form").addEventListener("submit", (event) => {
               const readsInner = Effect.gen(function*() {
                 const tree = yield* page.frames
                 // A frame the restored page creates is known before the kept ones are listed, so they are found by URL
-                const nested = tree.children.find((frame) => frame.url === sameSite)?.children[0]
+                const nested = tree.children.find((frame) =>
+                  frame.url === sameSite
+                )?.children[0]
                 assert.strictEqual(nested?.url, inner)
                 const frame = yield* page.frameById(nested!.id)
                 const outer = page.frame(page.locator("#outer"))
