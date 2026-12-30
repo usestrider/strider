@@ -251,6 +251,17 @@ const namedTarget = (
   return delivered(at.navigable === target ? at : targetAt(target, frame.matrix, onPage))
 }
 
+/**
+ * Where a named frame's keys go: the outermost context of its site reached through its own parents, since a key names
+ * its frame with no path. Firefox gives a key to the focused element of that context's process, which reaches the
+ * frame, and frames that share the context then share one set of held keys.
+ */
+const keyContext = (state: State, page: NavigableEntry, frame: Adapter.InputFrame | undefined): NavigableEntry => {
+  let at = (frame === undefined ? undefined : state.navigablesById.get(frame.frame)) ?? page
+  while (at.parent !== undefined && siteOfContext(at) === siteOfContext(at.parent)) at = at.parent
+  return at
+}
+
 /** Whether a context holds, at any depth, a frame of another site than its parent's. */
 const crossesSite = (navigable: NavigableEntry): boolean =>
   [...navigable.children].some((child) => siteOfContext(child) !== siteOfContext(navigable) || crossesSite(child))
@@ -418,7 +429,8 @@ const perform = (state: State, to: NavigableEntry, action: Input.SourceActions) 
 /**
  * The key actions that make a context's modifiers those of an event's flags, leaving out the event's own key where it
  * is a modifier. A modifier that may be down is released before it is pressed, which Firefox ignores where it isn't.
- * One that is pressed takes the side another context of the page holds, else the side this one had, else the left.
+ * One that is pressed takes the side another context of the page holds, else the side one may hold, else the side this
+ * one had, else the left.
  */
 const matching = (state: State, to: NavigableEntry, event: Adapter.InputEvent): Array<Input.KeySourceAction> => {
   if (event._tag === "InsertText") return []
@@ -434,12 +446,13 @@ const matching = (state: State, to: NavigableEntry, event: Adapter.InputEvent): 
       ? [{ type: "keyUp", value: held!.value }]
       : []
     if (!wanted) return up
-    let elsewhere: Redacted.Redacted<string> | undefined
+    let elsewhere: Modifier | undefined
     for (const [context, modifiers] of contexts ?? []) {
       const other = modifiers.get(name)
-      if (other?.state === "down" && state.navigables.has(context)) elsewhere = other.value
+      if (other === undefined || other.state === "up" || !state.navigables.has(context)) continue
+      if (elsewhere?.state !== "down") elsewhere = other
     }
-    const value = elsewhere ?? held?.value ?? Redacted.make(keyValue(name, `${name}Left`))
+    const value = elsewhere?.value ?? held?.value ?? Redacted.make(keyValue(name, `${name}Left`))
     return [...up, { type: "keyDown", value }]
   })
 }
@@ -489,6 +502,7 @@ export const dispatchInput = Effect.fnUntraced(
     // Firefox doesn't deliver page coordinates into a cross-site frame, so pointer input aimed inside a frame goes to
     // the outermost context of the frame's site (`delivered`), at the point mapped into it
     const named = namedTarget(state, navigable.page, frame)
+    const keysTo = keyContext(state, navigable.page, frame)
     let sent = named
     let aimed: { readonly x: number; readonly y: number; readonly sent: PointerTarget } | undefined
     // Pointer input that names no frame goes to the context under each event's point, once for consecutive events
@@ -552,9 +566,7 @@ export const dispatchInput = Effect.fnUntraced(
       const last = sources.at(-1)
       if (last?.type === "key") return last.actions
       const actions: Array<Input.KeySourceAction> = []
-      // A frame's keys go where its pointer input does: Firefox gives a key to the focused element of that
-      // context's process, which reaches the frame, and a frame and its outermost context then share one set of keys
-      add({ navigable: named.navigable, type: "key", id: "strider-keyboard", actions })
+      add({ navigable: keysTo, type: "key", id: "strider-keyboard", actions })
       return actions
     }
     // Firefox delivers a move sent to a frame of another origin to that frame's document alone, and one sent to the

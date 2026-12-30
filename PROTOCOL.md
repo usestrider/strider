@@ -161,22 +161,24 @@ interface ErrorMatcher {
   from any flags. So the BiDi adapter records the modifiers it last left in each context, and before it sends input to
   one, presses or releases there the difference from the events' flags; a modifier whose command failed or was
   interrupted is released before it is pressed. As a dispatch ends, a modifier its last event no longer holds is
-  released in every context of the page that may have it. A frame a locator names gets its keys where its pointer input
-  goes, the outermost context of its site, and Firefox gives them to the focused element of that context's process. A
-  cross-site frame therefore hears a `keydown` for a modifier held on the page, which Chromium doesn't send it.
-  A page's new document may be in a browsing context of its own, holding no key, while BiDi's id for it stays the same:
-  Firefox does that when it keeps the page left for the back/forward cache, and a restore brings the old context back,
-  its frames' too, with the keys they had. So once a page commits a new document, a modifier recorded there as down is
-  in doubt, and once a page is restored, every modifier recorded for it and its frames is: each is released before
-  it is pressed, or released where the input doesn't hold it. A frame's context keeps its keys across the frame's own
-  documents, and so does its record. Any other
-  pointer input, such as a locator's drag from the page into a frame, goes on the page's session, in its
-  coordinates. Keys and text go on the page's session, which sends them to the focused element. Nothing hit-tests the
-  parent documents for input a locator sends on the frame's session: the locator's pointer check does, before anything
-  is sent. Each adapter marks `unsent` the failures its `dispatchInput` meets before writing any input: its lookups
-  and its refusals, such as a key stock WebKit's Automation can't type. Locator actions and the page's devices record
-  such a failure as nothing sent and leave nothing of it to release; any other failure, or an interruption, still
-  counts as input that may have been sent.
+  released in every live context of the page that may have it; a context that refuses the release keeps it in doubt. A
+  cross-site frame therefore hears a `keydown` for a modifier held on the page, which Chromium doesn't send it. A
+  locator's keys for a frame don't go by the path its pointer input takes, which a key has none of: they go to the
+  outermost context of the frame's site reached through the frame's own parents, and Firefox gives them to the focused
+  element of that context's process. So a frame of the page's site inside a cross-site one gets its keys in its own
+  context. A page's new document may be in a browsing context of its own, holding no key, while BiDi's id for it stays
+  the same: Firefox does that when it keeps the page left for the back/forward cache, and a restore brings the old
+  context back, its frames' too, with the keys they had. So once a page commits a new document, a modifier recorded
+  there as down is in doubt, and once a page is restored, every modifier recorded for it and its frames is: each is
+  released before it is pressed, or released where the input doesn't hold it. A restored page's modifier is released
+  by the side last used on that page. A frame's context keeps its keys across the frame's own documents, and so does
+  its record. Any other pointer input, such as a locator's drag from the page into a frame, goes on the page's
+  session, in its coordinates. On Chromium and WebKit, keys and text go on the page's session, which sends them to the
+  focused element. Nothing hit-tests the parent documents for input a locator sends on the frame's session: the
+  locator's pointer check does, before anything is sent. Each adapter marks `unsent` the failures its `dispatchInput`
+  meets before writing any input: its lookups and its refusals, such as a key stock WebKit's Automation can't type.
+  Locator actions and the page's devices record such a failure as nothing sent and leave nothing of it to release; any
+  other failure, or an interruption, still counts as input that may have been sent.
 - **Pending map.** Pending commands sit in a map from id to resumer. Interrupting the caller removes its entry and tombstones the id, so a late reply is dropped. Replies to commands that create resources are still passed to the late-reply handler, which releases them by default.
 - **No remote cancel.** No protocol can cancel a command; interruption only abandons the reply. Compensation metadata on generated commands tells L1 what to undo, for example releasing input or resolving a paused request.
 - **Timeouts** come from the operation deadline (L1), with a protocol-level fallback default for raw L0 use.

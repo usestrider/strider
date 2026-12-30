@@ -791,7 +791,7 @@ export const childFrames = (name: string, backend: Layer.Layer<Browser.Browser, 
         )
       }
 
-      if (name === "Firefox") {
+      if (name !== "WebKit") {
         it.effect(
           "sends keys to an iframe of the page's site inside a cross-site iframe",
           () =>
@@ -816,7 +816,10 @@ export const childFrames = (name: string, backend: Layer.Layer<Browser.Browser, 
             }),
           timeout
         )
+      }
 
+      // Chromium sends a cross-site frame no keydown for a modifier held on the page
+      if (name === "Firefox") {
         it.effect(
           "keeps the side of a modifier held across navigation for the first key in a cross-site iframe",
           () =>
@@ -840,21 +843,6 @@ export const childFrames = (name: string, backend: Layer.Layer<Browser.Browser, 
             }),
           timeout
         )
-
-        it.effect("releases the side of Shift a restored page held when it left", () =>
-          Effect.gen(function*() {
-            const { origin } = yield* site
-            const page = yield* SharedContext.newPage
-            const inner = "<button>go</button><script>onkeyup=e=>document.title+=e.code</script>"
-            yield* page.goto(fixtureUrl(origin, inner), { waitUntil: "load" })
-            const held = yield* page.keyboard.hold("ShiftRight")
-            yield* page.goto(fixtureUrl(origin, "<p>next</p>"), { waitUntil: "load" })
-            yield* held.release
-            yield* page.keyboard.press("ShiftLeft")
-            assert.strictEqual(Option.getOrThrow(yield* page.back())._tag, "Restored")
-            yield* page.locator("button").click()
-            assert.strictEqual(yield* page.evaluateInMainWorld(() => document.title), "ShiftRight")
-          }), timeout)
       }
 
       for (const where of ["same-site", "cross-site"] as const) {

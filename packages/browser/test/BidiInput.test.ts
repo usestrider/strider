@@ -403,6 +403,22 @@ describe("BiDi input's modifiers in each context", () => {
     return Tree.restoreWithFrames(state, page, (addFrames) => addFrames([], new Set()))
   }
 
+  it.effect("sends a frame's keys to the outermost context of its site reached through its own parents", () =>
+    Effect.gen(function*() {
+      const { page, sent, state } = yield* scene()
+      Tree.addNavigable(state, {
+        context: "inner" as never,
+        parent: "frame" as never,
+        userContext: "default",
+        originalOpener: null,
+        url: "http://127.0.0.1/inner"
+      }, false)
+      // A key has no point, so its frame is named with no path to it
+      const id = state.navigables.get("inner")!.id
+      yield* dispatchInput(state, page.id, type(none), { frame: id, matrix: Matrix.translation(0, 0), path: [] })
+      assert.deepStrictEqual(sent, ["inner keyDown a", "inner keyUp a"])
+    }))
+
   it.effect("releases, then presses, a held modifier after the page commits a new document", () =>
     Effect.gen(function*() {
       const { onPage, sent, state } = yield* scene()
