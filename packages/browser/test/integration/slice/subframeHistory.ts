@@ -6,6 +6,7 @@ import * as Effect from "effect/Effect"
 import * as Fiber from "effect/Fiber"
 import * as Option from "effect/Option"
 import { site } from "../adapter/harness.ts"
+import { leaveFromPage } from "./leaveFromPage.ts"
 import type * as SharedContext from "./sharedContext.ts"
 import { newPage } from "./sharedContext.ts"
 
@@ -101,7 +102,7 @@ export const subframeHistory = <R>(
         const child = page.frame(page.locator("iframe"))
         yield* child.locator("a").click()
         yield* child.locator("body").pipe(Expect.toHaveText("second"))
-        yield* page.goto(fixtureUrl(origin, "away"), { waitUntil: "load" })
+        yield* leaveFromPage(page, fixtureUrl(origin, "away"))
         assert.strictEqual(Option.getOrThrow(yield* page.back({ waitUntil: "load" }))._tag, "Restored")
         yield* child.locator("body").pipe(Expect.toHaveText("second"))
         const frame = yield* child.resolve
