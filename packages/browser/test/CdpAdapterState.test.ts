@@ -9201,6 +9201,26 @@ describe("CDP iframes handed back to their page's session", () => {
       assert.deepStrictEqual(harness.browserSent(), ["browser Fetch.enable", "browser Fetch.continueRequest"])
     }).pipe(Effect.scoped))
 
+  it.effect("forgets an aborted request once the request history drops it, with the move still open", () =>
+    Effect.gen(function*() {
+      const harness = yield* reportedThenMoved("https://elsewhere.test/start")
+      const url = "https://page.test/later"
+      harness.reports("later", url)
+      harness.pauses("later", url, "child", harness.page)
+      yield* harness.delivered
+      yield* harness.answer
+      harness.aborts("later")
+      yield* harness.delivered
+      assert.isTrue(harness.state.ownPauses.has("later"))
+      for (let index = 0; index < Retired.finishedRequests; index++) {
+        harness.reports(`next-${index}`, url)
+        harness.finishes(`next-${index}`)
+      }
+      yield* harness.delivered
+      assert.isFalse(harness.state.ownPauses.has("later"))
+      assert.isTrue(harness.state.moves.has("child"))
+    }).pipe(Effect.scoped))
+
   it.effect("remembers no request paused outside the moving iframe", () =>
     Effect.gen(function*() {
       const harness = yield* reportedThenMoved("https://elsewhere.test/start")
