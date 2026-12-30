@@ -4819,7 +4819,8 @@ export function engine(
    * `whole`, its case changed at once, which it does only where some `::first-letter` rule reaches the letter. The
    * `innerText` of its parent has the case as rendered. It can't say where the text isn't visible, is directly in a
    * shadow root or is itself slotted, nor where an underscore or `@` ends the language's primary subtag, as in
-   * `el_GR`, whose case mapping WebKit doesn't apply.
+   * `el_GR`, whose case mapping WebKit doesn't apply. `whole` anywhere in that `innerText`, such as in a sibling,
+   * hides the rule.
    */
   const casedApart = (node: Text, [split, whole]: Cased): boolean => {
     const parent = nodeParent(node)
@@ -4840,8 +4841,8 @@ export function engine(
    * or, with `apart`, where mapping the letter apart from the rest gives different text. `styledFirstLetter` says
    * which rules are seen: on Firefox and WebKit, only those that change a listed inherited property. With `apart`,
    * WebKit's computed style can't say whose rule it is in a block that `comesFirst`, so there the rule counts only
-   * where the letter is `casedApart`: its parent's `innerText` shows it changed case apart from the rest. That isn't
-   * asked of `::before` or `::after` text.
+   * where the letter is `casedApart`: its parent's `innerText` shows it changed case apart from the rest, and nowhere
+   * has the text changed case at once, as a sibling might. That isn't asked of `::before` or `::after` text.
    */
   const firstLetterStyle = (
     node: Node,
