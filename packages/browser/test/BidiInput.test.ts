@@ -761,6 +761,31 @@ describe("BiDi keys that name no frame", () => {
       }))
   }
 
+  // The frame goes and the refusal comes before any event that ends a realm of the document asked
+  it.effect("go to the page when only the focused frame has gone before the frame reply", () =>
+    Effect.gen(function*() {
+      let first = true
+      const { focus, onPage, sent } = yield* focusScene(undefined, undefined, (event) => {
+        if (!first) return undefined
+        first = false
+        focus.page = undefined
+        return event("browsingContext.contextDestroyed", destroyed("frame", "page")).pipe(
+          Effect.andThen(Effect.fail(
+            new Protocol.ProtocolError({
+              reason: new Protocol.Rejected({
+                method: "script.callFunction",
+                reason: "NoSuchNode",
+                code: "no such node",
+                description: ""
+              })
+            })
+          ))
+        )
+      })
+      yield* onPage(pressed)
+      assert.deepStrictEqual(sent, ["page keyDown a", "page keyUp a"])
+    }))
+
   it.effect("report invalid key actions even if the iframe has since been removed", () =>
     Effect.gen(function*() {
       let remove: Effect.Effect<void> = Effect.void

@@ -237,6 +237,7 @@ export const removeRealm = (state: State, realm: RealmEntry, reason: L1Target.Cl
   let wasPending = false
   Kit.removeRealm(state.buffer, realm, reason, (realm) => {
     removed = true
+    if (realm.navigable !== undefined) realm.navigable.page.losses++
     realm.heldRegain.clear()
     realm.regainedLogDedupe.clear()
     for (const worker of Array.from(realm.workers)) removeRealm(state, worker, reason)
@@ -433,6 +434,7 @@ export const removeNavigable = (
   // Updates a pending traversal holds are the page's own, applied while it is still there to report them
   navigable.restoring?.disown?.()
   return Kit.removeNavigable(state.buffer, navigable, reason, evidence, (navigable, reason) => {
+    navigable.page.losses++
     cancelRestoration(navigable)
     state.cache.reloads.delete(navigable.bidi)
     if (navigable.page === navigable) Carry.dropPage(state, navigable.bidi)
@@ -581,6 +583,7 @@ export const commit = (
   }
   state.documents.set(document.id, document)
   navigable.document = document
+  navigable.page.losses++
   state.buffer.emit({
     _tag: "DocumentCommitted",
     document: document.id,
@@ -1007,6 +1010,7 @@ export const addNavigable = (state: State, info: {
     heldCommands: new Map(),
     earlyDocumentRequests: new Map(),
     crossDocumentStarts: 0,
+    losses: 0,
     keptStarts: new Set(),
     removed: false
   }

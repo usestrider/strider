@@ -172,34 +172,31 @@ interface ErrorMatcher {
   outermost context of the frame's site reached through the frame's own parents, and Firefox gives them to the focused
   element of that context's process. So a frame of the page's site inside a cross-site one gets its keys in its own
   context. Keys that name no frame, the page's own and a locator's on an element of the page, go where the focus is when
-  they press a key:
-  Firefox gives a key only to the focused element of the named context's process, so on a page that holds a cross-site
-  frame the adapter follows the focused element down, frame by frame, until a context that holds no cross-site frame or
-  whose focused element holds no frame, and sends the keys to the outermost context of that one's site. Whatever a
-  lookup is refused with, it starts again from the page if, since the document was asked, it was replaced, its frame
-  removed, or one of its realms ended, as a navigation between two of a lookup's calls is refused in more ways than can
-  be listed. Otherwise it fails with the lookup's error, nothing sent; a page that is gone, a missed deadline, and a
-  lost connection fail at once. The answer may be out of
-  date by the time the keys are sent: a context already removed
-  when the search ends is searched for again, nothing having been sent; a navigation that starts from the search on
-  explains a refusal, as one that starts during the input does; and keys a context that has been removed by then refuses
-  as `no such frame` or with Firefox's unrecognized error went with it, and are not sent again, only their releases, to
-  the page. Any other refusal reaches the caller. Input that only releases keys needs no
-  search: it goes to the page, and each key is released where it is down. A page with no cross-site frame costs no call,
-  its keys going to its own context. A page's new document may be in a browsing context of its own, holding no key,
-  while BiDi's id for it stays
-  the same: Firefox does that when it keeps the page left for the back/forward cache, and a restore brings the old
-  context back, its frames' too, with the keys they had. So once a page commits a new document, a modifier recorded
-  there as down is in doubt, and once a page is restored, every modifier recorded for it and its frames is: each is
-  released before it is pressed, or released where the input doesn't hold it. A restored page's modifier is released
-  by the side last used on that page. A frame's context keeps its keys across the frame's own documents, and so does
-  its record. Any other pointer input, such as a locator's drag from the page into a frame, goes on the page's
-  session, in its coordinates. On Chromium and WebKit, keys and text go on the page's session, which sends them to the
-  focused element. Nothing hit-tests the parent documents for input a locator sends on the frame's session: the
-  locator's pointer check does, before anything is sent. Each adapter marks `unsent` the failures its `dispatchInput`
-  meets before writing any input: its lookups and its refusals, such as a key stock WebKit's Automation can't type.
-  Locator actions and the page's devices record such a failure as nothing sent and leave nothing of it to release; any
-  other failure, or an interruption, still counts as input that may have been sent.
+  they press a key: Firefox gives a key only to the focused element of the named context's process, so on a page that
+  holds a cross-site frame the adapter follows the focused element down, frame by frame, until a context that holds no
+  cross-site frame or whose focused element holds no frame, and sends the keys to the outermost context of that one's
+  site. If the page is gone, the deadline expires, or the connection is lost, the search fails at once. A navigation
+  between a lookup's calls makes Firefox refuse the next one, with any of several errors, so what decides is whether
+  anything has gone since the lookup began: if a document, frame, or realm of the page has, the search starts again from
+  the page. Otherwise it fails with the lookup's error, and no key is sent. The answer may be out of date by the time
+  the keys are sent: a context already removed when the search ends is searched for again, nothing having been sent; a
+  navigation that starts from the search on explains a refusal, as one that starts during the input does; and keys a
+  context that has been removed by then refuses as `no such frame` or with Firefox's unrecognized error went with it,
+  and are not sent again, only their releases, to the page. Any other refusal reaches the caller. Input that only
+  releases keys needs no search: it goes to the page, and each key is released where it is down. A page with no
+  cross-site frame costs no call, its keys going to its own context. A page's new document may be in a browsing context
+  of its own, holding no key, while BiDi's id for it stays the same: Firefox does that when it keeps the page left for
+  the back/forward cache, and a restore brings the old context back, its frames' too, with the keys they had. So once a
+  page commits a new document, a modifier recorded there as down is in doubt, and once a page is restored, every
+  modifier recorded for it and its frames is: each is released before it is pressed, or released where the input doesn't
+  hold it. A restored page's modifier is released by the side last used on that page. A frame's context keeps its keys
+  across the frame's own documents, and so does its record. Any other pointer input, such as a locator's drag from the
+  page into a frame, goes on the page's session, in its coordinates. On Chromium and WebKit, keys and text go on the
+  page's session, which sends them to the focused element. Nothing hit-tests the parent documents for input a locator
+  sends on the frame's session: the locator's pointer check does, before anything is sent. Each adapter marks `unsent`
+  the failures its `dispatchInput` meets before writing any input: its lookups and its refusals, such as a key stock
+  WebKit's Automation can't type. Locator actions and the page's devices record such a failure as nothing sent and leave
+  nothing of it to release; any other failure, or an interruption, still counts as input that may have been sent.
 - **Pending map.** Pending commands sit in a map from id to resumer. Interrupting the caller removes its entry and tombstones the id, so a late reply is dropped. Replies to commands that create resources are still passed to the late-reply handler, which releases them by default.
 - **No remote cancel.** No protocol can cancel a command; interruption only abandons the reply. Compensation metadata on generated commands tells L1 what to undo, for example releasing input or resolving a paused request.
 - **Timeouts** come from the operation deadline (L1), with a protocol-level fallback default for raw L0 use.

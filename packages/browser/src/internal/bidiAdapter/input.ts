@@ -280,19 +280,19 @@ const focusedFrame = Effect.fnUntraced(function*(state: State, document: Documen
 /**
  * Where the keys go that name no frame. Firefox gives a key to the focused element of the named context's process, and
  * a frame of another site is in another one, so a page holding such a frame (`crossesSite`) has its focus followed
- * down, until a context that holds none, or whose focused element holds no frame. Whatever a lookup is refused with,
- * the search starts again from the page if, since the document was asked, it was replaced, its frame removed, or one
- * of its realms ended: a navigation between two of a lookup's calls is refused in more ways than can be listed.
- * Otherwise it fails with the lookup's error, so no key goes anywhere the focus wasn't found to be; a page that is
- * gone, a missed deadline, and a lost connection fail at once. It also starts again if the context it found has been
- * removed by the time it ends, as nothing has been sent. A page with no cross-site frame costs no call.
+ * down, until a context that holds none, or whose focused element holds no frame. If the page is gone, the deadline
+ * expires, or the connection is lost, the search fails at once. A navigation between a lookup's calls makes Firefox
+ * refuse the next one, with any of several errors, so what decides is whether anything has gone since the lookup began:
+ * if a document, frame, or realm of the page has, the search starts again from the page. Otherwise it fails with the
+ * lookup's error, and no key is sent. It also starts again if the context it found has been removed by the time it
+ * ends, as nothing has been sent. A page with no cross-site frame costs no call.
  */
 const focusedContext = Effect.fnUntraced(function*(state: State, page: NavigableEntry) {
   let at = page
   while (true) {
     while (crossesSite(at) && at.document !== undefined) {
       const document: DocumentEntry = at.document
-      const realms = [...document.realms]
+      const losses = page.losses
       const next: NavigableEntry | "again" | undefined = yield* focusedFrame(state, document).pipe(
         // A frame can go before its sandbox is made, which is the same as its going later
         reportingGone(state, page, at === page, document.id),
@@ -303,12 +303,7 @@ const focusedContext = Effect.fnUntraced(function*(state: State, page: Navigable
             (reason._tag === "Protocol" &&
               (reason.error.reason._tag === "NoReply" || reason.error.reason._tag === "SessionEnded"))
           ) return Effect.fail(error)
-          // The realm an error names may be one the lookup made. One the model still shows as live hasn't ended,
-          // whatever the browser answered
-          const changed = at.removed || at.document !== document || realms.some((realm) => realm.ended) ||
-            (reason._tag === "Gone" && reason.target._tag === "Realm" &&
-              state.realmsById.get(reason.target.id)?.ended !== false)
-          return changed ? Effect.succeed("again" as const) : Effect.fail(error)
+          return page.losses !== losses ? Effect.succeed("again" as const) : Effect.fail(error)
         })
       )
       if (next === undefined) break
