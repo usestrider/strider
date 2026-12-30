@@ -312,6 +312,38 @@ const restoring = Effect.fnUntraced(function*(options?: {
 })
 
 describe("BidiAdapter state", () => {
+  it.effect("ends the restore of a document it never saw as restored, created by its navigation", () =>
+    Effect.gen(function*() {
+      const restore = yield* restoring()
+      yield* restore.asked
+      restore.page.past.clear()
+      yield* restore.answer([])
+      yield* restore.restored
+      const committed = restore.facts.find((fact) =>
+        fact._tag === "DocumentCommitted" && fact.document === restore.page.document!.id
+      )
+      assert(committed?._tag === "DocumentCommitted")
+      assert.strictEqual(committed.createdBy._tag, "Navigation")
+    }))
+
+  it.effect("reports a document.open() after a restore, then the reopened document's readiness", () =>
+    Effect.gen(function*() {
+      const restore = yield* restoring()
+      yield* restore.asked
+      yield* restore.answer([])
+      yield* restore.restored
+      const id = restore.page.document!.id
+      const before = restore.facts.length
+      const params = { context: restore.page.bidi, navigation: null, url: "http://past.example/", timestamp: 3 }
+      yield* restore.event("browsingContext.domContentLoaded", params, 20)
+      yield* restore.event("browsingContext.load", params, 21)
+      assert.deepStrictEqual(restore.facts.slice(before), [
+        { _tag: "DocumentOpened", document: id, generation: 1 },
+        { _tag: "DocumentReadiness", document: id, readiness: "interactive" },
+        { _tag: "DocumentReadiness", document: id, readiness: "complete" }
+      ])
+    }))
+
   it.effect("does not replay a restored frame's earlier URL when another page finishes traversing", () =>
     Effect.gen(function*() {
       const reply = yield* Deferred.make<void>()
@@ -6247,11 +6279,7 @@ describe("BidiAdapter state", () => {
         assert.isFalse(started[0]!.sameDocument)
         assert.lengthOf(ended, 1, "the returned traversal must end")
         assert(ended[0]!._tag === "NavigationEnded")
-        assert.deepStrictEqual(ended[0]!.outcome, {
-          _tag: "Committed",
-          document: page.document!.id,
-          response: Option.none()
-        })
+        assert.deepStrictEqual(ended[0]!.outcome, { _tag: "Restored", document: page.document!.id })
         assert.strictEqual(page.document!.url, url)
         assert.isFalse(realm.ended)
         assert.deepStrictEqual([...page.document!.realms].map((entry) => entry.bidi), ["R2"])

@@ -57,8 +57,13 @@ export const instrument = (source: string, id: string) => {
     // The wait takes a recorder of how it ended, and `reached` gives it one with the operation it runs in
     replace("export const reached = (", "const __reachedProbed = (", 1)
     replace(
-      "deadline: Option.Option<MonotonicInstant.MonotonicInstant>\n): Effect.Effect<Reached> => {",
-      "deadline: Option.Option<MonotonicInstant.MonotonicInstant>, __end: (branch: string, detail?: object) => void\n): Effect.Effect<Reached> => {",
+      "deadline: Option.Option<MonotonicInstant.MonotonicInstant>\n): Effect.Effect<Reached, Deadline.Timeout> => {",
+      "deadline: Option.Option<MonotonicInstant.MonotonicInstant>, __end: (branch: string, detail?: object) => void\n): Effect.Effect<Reached, Deadline.Timeout> => {",
+      1
+    )
+    replace(
+      "Effect.as(reachedNow)\n    )\n  }",
+      "Effect.as(reachedNow), Effect.tap(() => Effect.sync(() => __end(\"restored\")))\n    )\n  }",
       1
     )
     replace(
