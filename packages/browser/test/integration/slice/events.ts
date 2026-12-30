@@ -37,7 +37,13 @@ import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
 import { TestClock } from "effect/testing"
 import { site } from "../adapter/harness.ts"
-import { answersAlertInSameProcessPopup, supports, workerEndsWithSelfClosedPage } from "./capabilities.ts"
+import {
+  answersAlertInSameProcessPopup,
+  completesClosingTapVariants,
+  completesModifiedClosingClick,
+  supports,
+  workerEndsWithSelfClosedPage
+} from "./capabilities.ts"
 import * as SharedContext from "./sharedContext.ts"
 
 const timeout = 60_000
@@ -265,7 +271,7 @@ export const events = (name: string, backend: Layer.Layer<Browser.Browser, unkno
         "completes a tap in a cross-site frame whose touchstart closes its popup",
         () =>
           Effect.gen(function*() {
-            if (!(yield* supports("input.touch"))) return
+            if (!completesClosingTapVariants[name as keyof typeof completesClosingTapVariants]) return
             const { crossSite, origin } = yield* site
             const inner = `<button>Close</button><script>addEventListener("touchstart",()=>top.close())</script>`
             const popupUrl = fixtureUrl(origin, `<iframe src="${fixtureUrl(crossSite, inner)}"></iframe>`)
@@ -282,7 +288,7 @@ export const events = (name: string, backend: Layer.Layer<Browser.Browser, unkno
 
       it.effect("completes a tap with a modifier whose touchstart closes its popup", () =>
         Effect.gen(function*() {
-          if (!(yield* supports("input.touch")) || !(yield* supports("input.pointerModifiers"))) return
+          if (!completesClosingTapVariants[name as keyof typeof completesClosingTapVariants]) return
           const { url } = yield* fixture((origin) =>
             opener(
               "Open",
@@ -303,7 +309,7 @@ export const events = (name: string, backend: Layer.Layer<Browser.Browser, unkno
 
       it.effect("completes a click with a modifier whose release closes its popup", () =>
         Effect.gen(function*() {
-          if (!(yield* supports("input.pointerModifiers"))) return
+          if (!completesModifiedClosingClick[name as keyof typeof completesModifiedClosingClick]) return
           const { url } = yield* fixture((origin) =>
             opener("Open", fixtureUrl(origin, `<button onclick="window.close()">Close</button>`))
           )
