@@ -8915,6 +8915,14 @@ describe("CDP iframes handed back to their page's session", () => {
           hasExtraInfo: false,
           response: response("https://page.test/first", 200)
         }, { state, target: fixture.target, received: 1 })
+      const aborts = (id: string) =>
+        network.apply("Network.loadingFailed", {
+          requestId: id,
+          timestamp: 2,
+          type: "Fetch",
+          errorText: "net::ERR_ABORTED",
+          canceled: true
+        }, { state, target: fixture.target, received: 1 })
       const addsFrame = (frameId: string, parentFrameId: string) =>
         navigation.apply("Page.frameAttached", { frameId, parentFrameId }, {
           state,
@@ -8987,6 +8995,7 @@ describe("CDP iframes handed back to their page's session", () => {
         gone,
         reports,
         finishes,
+        aborts,
         addsFrame,
         redirects,
         responds,
@@ -9171,6 +9180,25 @@ describe("CDP iframes handed back to their page's session", () => {
       yield* harness.delivered
       assert.notInclude(harness.browserSent(), "browser Fetch.disable")
       assert.isFalse(harness.state.ownPauses.has("later"))
+    }).pipe(Effect.scoped))
+
+  it.effect("routes a continued keepalive fetch only once when it aborts before the browser's pause", () =>
+    Effect.gen(function*() {
+      const harness = yield* reportedThenMoved("https://elsewhere.test/start")
+      const url = "https://page.test/later"
+      harness.reports("later", url)
+      harness.pauses("later", url, "child", harness.page)
+      yield* harness.delivered
+      yield* harness.answer
+      // Chromium reports the abort to the page while the keepalive request continues on the browser's session.
+      harness.aborts("later")
+      yield* harness.delivered
+      const opened = () => harness.facts.filter((fact) => fact._tag === "ObligationOpened").length
+      const before = opened()
+      harness.pauses("later", url, "child", undefined)
+      yield* harness.delivered
+      assert.strictEqual(opened(), before)
+      assert.deepStrictEqual(harness.browserSent(), ["browser Fetch.enable", "browser Fetch.continueRequest"])
     }).pipe(Effect.scoped))
 
   it.effect("remembers no request paused outside the moving iframe", () =>
