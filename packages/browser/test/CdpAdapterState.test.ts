@@ -23224,6 +23224,31 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       })
     ))
 
+  it.live("keeps the main realm of a blank frame pageshow added before the restore commit", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* h.leaveAndReturn
+        yield* h.emit("Runtime.executionContextCreated", context(1, "T1"))
+        // Appending an iframe with no src commits about:blank synchronously. Chromium announces its context once.
+        yield* h.emit("Page.frameAttached", { frameId: "early", parentFrameId: "T1" })
+        const frame = { ...frameInfo("early", "L2", "about:blank"), parentId: "T1" }
+        yield* h.emit("Page.frameNavigated", { frame, type: "Navigation" })
+        yield* h.emit("Runtime.executionContextCreated", context(2, "early"))
+        h.trees.current = tree({ frame })
+        yield* h.restore
+        yield* h.settle
+        assert.deepStrictEqual(h.frames(), ["about:blank"])
+        yield* h.emit("Runtime.consoleAPICalled", {
+          type: "log",
+          args: [{ type: "string", value: "still here" }],
+          executionContextId: 2,
+          timestamp: 0
+        })
+        yield* h.settle
+        assert.deepStrictEqual(h.messages(), ["still here"])
+      })
+    ))
+
   it.live("reports a restore before a pageshow timer changes the page's history", () =>
     run((h) =>
       Effect.gen(function*() {
