@@ -3059,7 +3059,7 @@ rather than hanging, so a body the browser dropped reads as an error. Unlike one
 that never ends is what it is for. On Chromium, chunks come from a buffer in the renderer that keeping bodies past a
 navigation turns off, so a streamed collection doesn't keep them past one, and a page where another collection does
 reads its streamed bodies whole at their end. None of this applies to a response a route fulfilled: its body is the
-bytes the route sent, kept with its hop and read as one chunk whatever the browser kept. Rejected: a late
+route's, decoded by its `Content-Encoding`, kept with its hop and read as one chunk whatever the browser kept. Rejected: a late
 `NetworkResponse.body(target, response)` read of any delivered response, which would need every body kept without a
 subscription asking for it.
 
