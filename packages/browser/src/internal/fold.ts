@@ -1636,6 +1636,10 @@ export const make = Effect.fnUntraced(function*(options: {
               yield* update(document.state, (state) => ({ ...state, readiness: "complete" as const }))
             }
           }
+          if ("document" in fact.outcome) {
+            const document = documents.get(fact.outcome.document)
+            if (document !== undefined) navigation(fact.navigation).endedUrl = (yield* document.state.get).url
+          }
           // The event first, then the outcome: `goto` returns once the outcome is latched, and a `next` its caller
           // subscribes then must not see the navigation `goto` made
           if (!awaitingErrorPage.has(fact.navigation)) yield* stopNavigating(fact.navigation)

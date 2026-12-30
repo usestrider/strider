@@ -448,10 +448,12 @@ export const navigateIn = <E>(
     const frame = navigation.navigable ?? target.navigable
     // Where it ended: the document's URL, which a same-document navigation set, or where it was going
     const document = "document" in outcome ? model.document(outcome.document) : Option.none()
-    // A document already replaced is gone: then the URL asked for, and for a traversal, which asks for none, the one
-    // the navigation started for
+    // A document already replaced is gone: then the URL it had as the navigation ended, which follows redirects, or
+    // else the one asked for, or the one the navigation started for
     const at = Option.isSome(document)
       ? (yield* document.value.state.get).url
+      : "document" in outcome && navigation.endedUrl !== undefined
+      ? navigation.endedUrl
       : Option.getOrElse(url, () => navigation.url ?? Urls.reported(""))
     const detached = Effect.gen(function*() {
       // A frame of the page that went without `removed` went with the page, whose end says why (`target.ended`)

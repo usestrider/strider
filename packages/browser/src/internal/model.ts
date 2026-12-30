@@ -688,6 +688,8 @@ export interface NavigationEntry {
   navigable?: Target.NavigableId | undefined
   /** Where it was going, once the browser reported its start. */
   url?: Url.Url | undefined
+  /** Its document's URL as it ended, where the model had the document: what remains once that is replaced. */
+  endedUrl?: Url.Url | undefined
   /**
    * Done when that frame itself is removed, whether or not the navigation has ended; an outcome can still arrive
    * after. Not done when the frame goes with its page.
