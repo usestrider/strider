@@ -6,7 +6,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import * as NodeSocket from "@effect/platform-node/NodeSocket"
 import { assert, describe, it } from "@effect/vitest"
-import { Browser, Deadline, Expect, type Page } from "@usestrider/browser"
+import { Browser, Deadline, Expect, type Frame, type Page } from "@usestrider/browser"
 import { Chromium } from "@usestrider/browser/chromium"
 import * as Context from "effect/Context"
 import * as Effect from "effect/Effect"
@@ -16,6 +16,11 @@ import { site } from "../adapter/harness.ts"
 import { chromiumStartable } from "./connectionState.ts"
 
 const timeout = 60_000
+
+const loadedDocument = (frame: Frame.ReadonlyFrame) =>
+  frame.status.waitFor((status) =>
+    status._tag === "Attached" && Option.exists(status.document, (document) => document.readiness === "complete")
+  ).pipe(Deadline.within("5 seconds"))
 
 const fixtureUrl = (origin: string, html: string) => `${origin}/fixture?html=${encodeURIComponent(html)}`
 const frame = (url: string) => `<iframe src="${url}"></iframe>`
@@ -99,6 +104,69 @@ describe("Chromium connected frames", () => {
         const reloaded = yield* page.reload().pipe(Deadline.within("2 seconds"))
         assert(reloaded._tag === "Committed" && Option.isSome(reloaded.response), String(reloaded))
         assert.strictEqual(reloaded.response.value.status, 404)
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+    timeout
+  )
+
+  it.live(
+    "a client that connects reads a reopened page and its frames as loading until they close",
+    () =>
+      Effect.gen(function*() {
+        const { crossSite, origin } = yield* site
+        const sameSite = fixtureUrl(origin, "<p>same</p>")
+        const cross = fixtureUrl(crossSite, "<p>cross</p>")
+        const { endpoint } = yield* startable.start
+        const first = yield* connect(endpoint)
+        const loaded = yield* first.newPage()
+        const url = fixtureUrl(origin, "<p>main</p>")
+        yield* loaded.goto(url)
+
+        // Reopening the page drops its frames, so it writes the frames the case then reopens
+        yield* loaded.evaluateInMainWorld((html) => {
+          document.open()
+          document.write(html)
+        }, `${frame(sameSite)}${frame(cross)}`)
+        const tree = yield* loaded.frames.waitFor((tree) =>
+          tree.children.length === 2 && tree.children[0]!.url === sameSite && tree.children[1]!.url === cross
+        )
+        const frames = yield* Effect.forEach(tree.children, (child) => loaded.frameById(child.id))
+        for (const child of frames) {
+          yield* loadedDocument(child)
+          yield* child.evaluateInMainWorld(() => {
+            document.open()
+            document.write("<p>reopened</p>")
+          })
+        }
+
+        const second = yield* connect(endpoint)
+        const tabs = yield* Effect.filter(yield* second.pages, (page) => Effect.map(page.url, (each) => each === url))
+        const tab = yield* tabs[0]!.control
+        const seen = yield* tab.frames.waitFor((tree) =>
+          tree.children.length === 2 && tree.children[0]!.url === sameSite && tree.children[1]!.url === cross
+        ).pipe(Deadline.within("5 seconds"))
+        const connected = yield* Effect.forEach(
+          [seen, ...seen.children],
+          (each) => tab.frameById(each.id)
+        )
+        const readiness = Effect.forEach(connected, (each) =>
+          Effect.map(each.status, (status) =>
+            status._tag === "Attached"
+              ? Option.match(status.document, {
+                onNone: () =>
+                  "none",
+                onSome: (d) => d.readiness
+              })
+              : status._tag))
+        assert.deepStrictEqual(yield* readiness, ["loading", "loading", "loading"])
+
+        for (const child of frames) {
+          yield* child.evaluateInMainWorld(() =>
+            document.close()
+          )
+        }
+        yield* loaded.evaluateInMainWorld(() => document.close())
+        for (const each of connected) yield* loadedDocument(each)
+        assert.deepStrictEqual(yield* readiness, ["complete", "complete", "complete"])
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
     timeout
   )
