@@ -12687,11 +12687,17 @@ describe("CDP settings that frames of a renderer share", () => {
     ) {
       const browser = yield* makeBrowser
       const commands: Array<Sent> = []
+      let hold = false
+      let pending: Sent | undefined
       const index = (sessionId: string | undefined) => Number(sessionId?.slice(1) ?? 0)
       yield* Effect.gen(function*() {
         while (true) {
           const command = yield* browser.next
           commands.push(command)
+          if (hold && command.sessionId === "S2" && command.method === "Runtime.getIsolateId") {
+            pending = command
+            continue
+          }
           const frameId = `T${index(command.sessionId)}`
           const result = command.method === "Browser.getVersion"
             ? {
@@ -12751,7 +12757,37 @@ describe("CDP settings that frames of a renderer share", () => {
             params: { sessionId: `S${session}` }
           }), { discard: true }).pipe(Effect.andThen(browser.delivered), Effect.andThen(drain))
       const since = () => commands.slice(before)
-      return { commands, detach, since }
+      const navigate = (site: string) =>
+        browser.receive({
+          sessionId: "S2",
+          method: "Page.frameNavigated",
+          params: {
+            frame: {
+              id: "T2",
+              parentId: "T1",
+              loaderId: site,
+              url: `https://${site}.test/`,
+              securityOrigin: `https://${site}.test`,
+              mimeType: "text/html"
+            },
+            type: "Navigation"
+          }
+        }).pipe(Effect.andThen(browser.delivered), Effect.andThen(drain))
+      const move = Effect.gen(function*() {
+        yield* navigate("first")
+        hold = true
+        yield* navigate("shared")
+        assert.isDefined(pending)
+      })
+      const moveAgain = Effect.gen(function*() {
+        hold = false
+        yield* navigate("last")
+        // The outstanding query reaches the renderer now hosting the frame.
+        yield* browser.receive({ id: pending!.id, sessionId: "S2", result: { id: "last" } })
+        yield* browser.delivered
+        yield* drain
+      })
+      return { commands, detach, move, moveAgain, since }
     }
   )
 
@@ -12760,6 +12796,21 @@ describe("CDP settings that frames of a renderer share", () => {
     { _tag: "Touch", enabled: true, maxTouchPoints: 5 },
     { _tag: "CpuThrottling", rate: 4 }
   ]
+
+  for (const ending of ["is detached", "moves again"] as const) {
+    it.effect(`restore scripts disabled in a sibling when a frame ${ending} before reporting its renderer`, () =>
+      withProtocolScheduler((drain) =>
+        Effect.gen(function*() {
+          const { detach, move, moveAgain, since } = yield* framed(drain, ["main", "first", "shared"], settings)
+          yield* move
+          yield* ending === "is detached" ? detach(2) : moveAgain
+          const scripts = since().filter((command) =>
+            command.sessionId === "S3" && command.method === "Emulation.setScriptExecutionDisabled"
+          )
+          assert.deepStrictEqual(scripts.map((command) => command.params), [{ value: false }, { value: true }])
+        })
+      ))
+  }
 
   it.effect("are sent again to one target of the renderer a frame's session ended in", () =>
     withProtocolScheduler((drain) =>
