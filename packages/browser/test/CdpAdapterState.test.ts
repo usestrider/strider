@@ -1545,6 +1545,34 @@ describe("CDP input into an iframe that goes away", () => {
       }).pipe(Effect.scoped))
   }
 
+  for (
+    const [title, reply] of [
+      ["is busy", "never"],
+      ["closes afterwards", false]
+    ] as const
+  ) {
+    it.effect(`reports the iframe crash under a Shift-click's release even when the page ${title}`, () =>
+      Effect.gen(function*() {
+        const { dispatch, waiting, state, page } = yield* setup("mouseReleased", "crashes", reply)
+        const input = Input.make()
+        const events = Input.click(input, { x: 10, y: 10 }, "left", 1, ["Shift"])
+        // A renderer crash fails pending commands but leaves the iframe's session open.
+        const outcome = yield* Effect.raceFirst(
+          Effect.match(dispatch(events, true), {
+            onFailure: ({ reason }) =>
+              reason._tag === "Protocol" && reason.error.reason._tag === "SessionEnded"
+                ? reason.error.reason.why
+                : reason._tag,
+            onSuccess: () => "completed"
+          }),
+          Deferred.await(waiting).pipe(Effect.as("waiting on the page"))
+        )
+        assert.strictEqual(outcome, "crashed")
+        assertCleared(state, page)
+        assert.deepStrictEqual(owedAfter(input, events), [releaseShift])
+      }).pipe(Effect.scoped))
+  }
+
   it.effect("owes nothing after a gesture whose frame ended completes", () =>
     Effect.gen(function*() {
       const { dispatch } = yield* setup("mousePressed", "removed")
