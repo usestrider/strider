@@ -23266,6 +23266,26 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       })
     ))
 
+  it.live("reports a restored frame's pageshow history change even when the tree already shows its URL", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        const updated = `${url}updated`
+        h.trees.current = tree(node("same", updated))
+        yield* h.leaveAndReturn
+        yield* h.emit("Runtime.executionContextCreated", context(1, "same"))
+        yield* h.emit("Runtime.executionContextCreated", context(2, "T1"))
+        yield* h.emit("Page.navigatedWithinDocument", {
+          frameId: "same",
+          url: updated,
+          navigationType: "historyApi"
+        })
+        yield* h.restore
+        yield* h.settle
+        assert.deepStrictEqual(h.frames(), [updated])
+        assert.deepStrictEqual(h.ended(), ["Restored", "SameDocument"])
+      })
+    ))
+
   it.live("reports what a restored child logged in pageshow, after its realm", () =>
     run((h) =>
       Effect.gen(function*() {
