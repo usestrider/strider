@@ -279,6 +279,58 @@ describe("a navigation's progress", () => {
       })).pipe(Effect.provideServiceEffect(BrowserClock.CurrentClock, Effect.map(Clock.Clock, BrowserClock.fromClock))))
   }
 
+  it.effect("goto reports the replaced document's committed URL after a redirect", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const { attach, sink } = yield* Model.make()
+      const fake = yield* Fake.connect([], {
+        info: new Browser.Info(Fake.info),
+        capabilities: new Browser.CapabilitySet({ entries: Fake.capabilities })
+      })(sink)
+      const document = "redirected" as Target.DocumentId
+      const next = "next" as PageNavigation.Id
+      const asked = "https://example.test/redirect" as Url.Url
+      const later = "https://example.test/later" as Url.Url
+      const model = yield* attach({
+        ...fake,
+        navigate: (navigable) => {
+          const commit = {
+            _tag: "DocumentCommitted",
+            document,
+            navigable,
+            url,
+            origin: "https://example.test",
+            name: Option.none(),
+            createdBy: { _tag: "Navigation", navigation },
+            replaced: Option.none(),
+            evidence: "bidi:browsingContext.navigationCommitted"
+          } satisfies Adapter.Fact
+          const facts: Array<Adapter.Fact> = [
+            { ...started(navigation, navigable), url: asked, initiatedAs: "crossDocument" },
+            commit,
+            {
+              _tag: "NavigationEnded",
+              navigation,
+              outcome: { _tag: "Committed", document, response: Option.none() },
+              evidence: commit.evidence
+            },
+            { ...started(next, navigable), url: later, initiatedAs: "crossDocument" },
+            {
+              ...commit,
+              document: "replacement" as Target.DocumentId,
+              url: later,
+              createdBy: { _tag: "Navigation", navigation: next },
+              replaced: Option.some(document)
+            }
+          ]
+          return Effect.forEach(facts, sink, { discard: true }).pipe(Effect.as(navigation))
+        }
+      })
+      const browser = yield* BrowserImpl.make(model)
+      const tab = yield* browser.newPage()
+      const gone = yield* tab.goto(asked, { waitUntil: "commit" })
+      assert.strictEqual(gone.url, url)
+    })).pipe(Effect.provideServiceEffect(BrowserClock.CurrentClock, Effect.map(Clock.Clock, BrowserClock.fromClock))))
+
   /**
    * A page with an iframe, whose `back()` the adapter answers after `replied`'s facts, and then the rest of the
    * browser's facts once the caller waits.
