@@ -87,6 +87,47 @@ const setup = Effect.gen(function*() {
 const progress = (fold: Fold.Fold) => Option.getOrThrow(fold.progress(navigation))
 
 describe("a navigation's progress", () => {
+  it.effect("ends back when the iframe is removed after the command reply with no navigation outcome", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const waiting = yield* Deferred.make<void>()
+      const { attach, sink } = yield* Model.make()
+      const fake = yield* Fake.connect([], {
+        info: new Browser.Info(Fake.info),
+        capabilities: new Browser.CapabilitySet({ entries: Fake.capabilities })
+      })(sink)
+      const frame = "child" as Target.NavigableId
+      const model = yield* attach({
+        ...fake,
+        traverse: () =>
+          sink({
+            _tag: "NavigationStarted",
+            navigable: frame,
+            navigation,
+            url: "https://example.test/first" as Url.Url,
+            initiatedAs: "traversal",
+            sameDocument: false
+          }).pipe(Effect.as(Option.some(navigation)))
+      })
+      const browser = yield* BrowserImpl.make({
+        ...model,
+        navigation: (id) => model.navigation(id).pipe(Effect.tap(() => Deferred.succeed(waiting, undefined)))
+      })
+      const tab = yield* browser.newPage()
+      yield* sink({ _tag: "FrameAdded", frame, page: tab.id, parent: tab.id })
+      const back = yield* tab.back().pipe(Deadline.within("1 second"), Effect.flip, Effect.forkChild)
+      yield* Deferred.await(waiting)
+      yield* sink({
+        _tag: "NavigableRemoved",
+        navigable: frame,
+        reason: new Target.FrameDetached({}),
+        evidence: "cdp:Page.frameDetached"
+      })
+      yield* TestClock.adjust("1 second")
+      const error = yield* Fiber.join(back)
+      assert.strictEqual(error._tag, "TargetGone", String(error))
+      if (error._tag === "TargetGone") assert.deepStrictEqual(error.target, { _tag: "Frame", id: frame })
+    })).pipe(Effect.provideServiceEffect(BrowserClock.CurrentClock, Effect.map(Clock.Clock, BrowserClock.fromClock))))
+
   it.effect("releases a goto interrupted while the fold is registering its outcome wait", () =>
     Effect.scoped(Effect.gen(function*() {
       const acquiring = yield* Deferred.make<void>()
