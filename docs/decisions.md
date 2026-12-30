@@ -102,7 +102,12 @@ renderer already emulates one, and the emulated position, kept for the whole tab
 sending everything to every frame, which lets scripts run where nothing was reset (Chromium ignores disabling them
 again, so they are turned on first) and costs a command per frame and setting; and failing on the refusal, as a frame's
 other settings would be lost with it. What remains: a script can run between Chromium's reset and the settings, and
-pages of one context that declare different process-wide values can share a renderer, where one applies.
+pages of one context that declare different process-wide values can share a renderer, where one applies. A frame or
+popup refused the locale also runs its first scripts without it on another site, since Chromium restores only what a
+session held and Strider hears of the move after the document commits. Where a frame leaves before it has said which
+renderer it was in, scripts are disabled again in the page's other frames, which lets them run for a moment rather than
+leaving them on. Disabling them again waits for a command the renderer's main thread answers, since Chromium resets on
+that thread and takes the disabling ahead of it.
 Firefox's pages are windows, since a background tab there renders about once a second and reports itself hidden, and
 building a window is the heaviest work its main process does while a new page's first commands wait on it. So a
 closed page's window is kept for the next page in any user context, which opens as a tab in front of a blank tab the
