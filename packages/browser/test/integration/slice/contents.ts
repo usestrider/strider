@@ -7939,6 +7939,37 @@ document.getElementById("form").addEventListener("submit", (event) => {
       }
 
       if (name === "Chromium") {
+        it.effect("reports what a frame added and removed inside a restored frame logs in pageshow", () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const outer = fixtureUrl(origin, "<p>outer</p>")
+            const framed = fixtureUrl(
+              origin,
+              `<iframe src="${outer}"></iframe><script>addEventListener("pageshow", event => {` +
+                `if (!event.persisted) return;` +
+                `const doc = frames[0].document;` +
+                `const child = doc.createElement("iframe");` +
+                `doc.body.append(child);` +
+                `child.contentWindow.console.log("added");` +
+                `child.remove();` +
+                `frames[0].console.log("after removal");` +
+                `})</script>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(framed, { waitUntil: "load" })
+              yield* page.goto(fixtureUrl(origin, "away"), { waitUntil: "load" })
+              assert.strictEqual(Option.getOrThrow(yield* page.back({ waitUntil: "load" }))._tag, "Restored")
+              const messages = (yield* ConsoleMessage.history(page)).entries
+              assert.deepStrictEqual(
+                messages.map((message) =>
+                  message.text
+                ),
+                ["added", "after removal"]
+              )
+            }))
+          }), timeout)
+
         it.effect("reports history changes across restored frames in the order pageshow made them", () =>
           Effect.gen(function*() {
             const { origin } = yield* site
@@ -7992,7 +8023,9 @@ document.getElementById("form").addEventListener("submit", (event) => {
             yield* page.evaluateInMainWorld(() =>
               document.getElementById("a")!.remove()
             )
-            yield* page.frames.waitFor((tree) => tree.children.length === 0)
+            yield* page.frames.waitFor((tree) =>
+              tree.children.length === 0
+            )
           }))
         }), timeout)
 
