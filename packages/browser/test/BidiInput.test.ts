@@ -729,30 +729,37 @@ describe("BiDi keys that name no frame", () => {
 
   // As recorded from Firefox 158.0 for a page that navigates between the two calls: the second runs in the new
   // document, which doesn't know the element, and is answered before the navigation's commit
-  it.effect("go to the page where it navigates between the focused element and its frame", () =>
-    Effect.gen(function*() {
-      let first = true
-      const { focus, onPage, sent } = yield* focusScene(undefined, undefined, (event) => {
-        if (!first) return undefined
-        first = false
-        focus.page = undefined
-        return event("script.realmDestroyed", { realm: "utility-1" }).pipe(
-          Effect.andThen(event("browsingContext.contextDestroyed", destroyed("frame", "page"))),
-          Effect.andThen(Effect.fail(
-            new Protocol.ProtocolError({
-              reason: new Protocol.Rejected({
-                method: "script.callFunction",
-                reason: "NoSuchNode",
-                code: "no such node",
-                description: ""
+  for (const fresh of [false, true]) {
+    const title = fresh
+      ? "go to the new page when the realm created by the focus lookup ends before the frame reply"
+      : "go to the page where it navigates between the focused element and its frame"
+    it.effect(title, () =>
+      Effect.gen(function*() {
+        let first = true
+        const { focus, onPage, sent, state } = yield* focusScene(undefined, undefined, (event) => {
+          if (!first) return undefined
+          first = false
+          focus.page = undefined
+          return event("script.realmDestroyed", { realm: fresh ? "utility-3" : "utility-1" }).pipe(
+            Effect.andThen(event("browsingContext.contextDestroyed", destroyed("frame", "page"))),
+            Effect.andThen(Effect.fail(
+              new Protocol.ProtocolError({
+                reason: new Protocol.Rejected({
+                  method: "script.callFunction",
+                  reason: "NoSuchNode",
+                  code: "no such node",
+                  description: ""
+                })
               })
-            })
-          ))
-        )
-      })
-      yield* onPage(pressed)
-      assert.deepStrictEqual(sent, ["page keyDown a", "page keyUp a"])
-    }))
+            ))
+          )
+        })
+        // The readyState checks made utility-1 and utility-2. Without the page's first realm the lookup creates its own.
+        if (fresh) Tree.removeRealm(state, state.realms.get("utility-1")!, new L1Target.RealmDestroyed({}))
+        yield* onPage(pressed)
+        assert.deepStrictEqual(sent, ["page keyDown a", "page keyUp a"])
+      }))
+  }
 
   it.effect("report invalid key actions even if the iframe has since been removed", () =>
     Effect.gen(function*() {
