@@ -1293,8 +1293,8 @@ export interface ClosePage {
 export type PermissionSetting = "granted" | "denied"
 
 /**
- * The document pointer input went to was lost under it: its frame detached, or, on BiDi, a navigation was replacing
- * the frame or page when Firefox refused the input.
+ * Pointer input was cut short: its frame detached, or, on BiDi, Firefox refused the input and a navigation had started
+ * that can explain the refusal.
  */
 export interface FrameEnded {
   /**
@@ -1513,7 +1513,7 @@ export interface AdapterConnection {
    * frame says whether the input landed. Without it, CDP answers this only for a gesture that had begun.
    *
    * BiDi answers it, guarded or not and even with no press written, where Firefox refuses the input and a navigation
-   * started since the input began is replacing that frame or page, or one above it. It sends the releases of what
+   * that can explain the refusal had started since the input began, in that frame or page, or one above it. It sends the releases of what
    * the gesture holds itself.
    */
   readonly dispatchInput: (

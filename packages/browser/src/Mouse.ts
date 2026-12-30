@@ -197,8 +197,8 @@ export interface Mouse {
    * gesture: when the browser didn't confirm the release, it is sent again before that gesture, which can deliver
    * one extra `mouseup` to a page that already got the first. On Chromium, a button pressed in a cross-site frame
    * isn't released again once that frame is gone or has loaded another document. Where Firefox refuses a
-   * click because a navigation was replacing its page or iframe, the button is released at once, or went with its
-   * frame, and none is left to the next gesture.
+   * click after a navigation started in its page or iframe, or one above, the button is released at once. Where that
+   * release succeeds, or the iframe that held the button is gone, none is left to the next gesture.
    *
    * A click whose `modifiers` left out held modifier keys released them before it; when it fails, it presses them
    * again at once, along with the button's release, rather than waiting for the next gesture.
