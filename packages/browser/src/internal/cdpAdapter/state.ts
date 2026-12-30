@@ -118,6 +118,10 @@ export interface KeptFrame {
   explicit?: string | undefined
   /** The other session, left idle: its detach says the page was left again. */
   idle?: ProtocolClient.Session | undefined
+  /** Whether Strider has asked for a session on it: only where its page has something to keep on it. */
+  asked?: boolean | undefined
+  /** Whether the iframe attached anew, held for the debugger, before the session asked for did. */
+  superseded?: boolean | undefined
   /** The frame tree read while cached. */
   tree?: { readonly frameTree: Page.FrameTree; readonly received: number } | undefined
   /** Whether the document was restored before the session attached. */
@@ -131,6 +135,14 @@ export interface TargetEntry {
   readonly kept?: KeptFrame | undefined
   /** The contexts a kept session reported, which `Runtime.enable` reports only once. */
   readonly contexts?: Map<string, Deferrable> | undefined
+  /**
+   * On a kept session: the receive sequences of the replies to `Runtime.enable` and `Log.enable`. What each replayed
+   * before its reply, the iframe's session before it had reported.
+   */
+  replayed?: number | undefined
+  logReplayed?: number | undefined
+  /** Console calls and exceptions of a cached document, to fold once its contexts have realms again. */
+  heard?: Array<Deferrable> | undefined
   /** For an out-of-process frame: the loader of the page's document it attached under. */
   readonly under?: string | undefined
   /**

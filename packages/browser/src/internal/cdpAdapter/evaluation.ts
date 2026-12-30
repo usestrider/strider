@@ -370,7 +370,11 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     })
     .on(Runtime.consoleAPICalled, function called(params, event) {
       const { state, target } = event
-      if (target === undefined) return
+      if (target === undefined || event.received < (target.replayed ?? 0)) return
+      if (target.cached === true) {
+        ;(target.heard ??= []).push(deferred(params, event, called))
+        return
+      }
       const realm = state.realmsByContext.get(contextKey(target, params.executionContextId as number))
       if (realm === undefined) {
         orphaned(target, params.executionContextId as number, deferred(params, event, called))
@@ -413,7 +417,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     })
     // What the browser itself writes to the console, such as a CSP violation, a blocked or failed load, or a
     // deprecation. An entry names no execution context, so it belongs to its worker or else to its page
-    .on(Log.entryAdded, (params, { state, target }) => {
+    .on(Log.entryAdded, (params, { received, state, target }) => {
       if (target === undefined) return
       const entry = params.entry
       if (entry.args !== undefined && entry.args.length > 0) {
@@ -424,6 +428,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           }
         }
       }
+      if (received < (target.logReplayed ?? 0)) return
       // A worker's own console calls come again on its page's session as `worker` entries
       if (entry.source === "worker") return
       // Only a worker's target has a realm of its own
@@ -463,7 +468,11 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     })
     .on(Runtime.exceptionThrown, function thrownIn(params, event) {
       const { state, target } = event
-      if (target === undefined) return
+      if (target === undefined || event.received < (target.replayed ?? 0)) return
+      if (target.cached === true) {
+        ;(target.heard ??= []).push(deferred(params, event, thrownIn))
+        return
+      }
       const details = params.exceptionDetails
       const contextId = details.executionContextId as number | undefined
       if (contextId !== undefined && orphaned(target, contextId, deferred(params, event, thrownIn))) return

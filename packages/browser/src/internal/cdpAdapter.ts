@@ -595,7 +595,9 @@ export const connect = Effect.fnUntraced(
       closingPages: (wait) => {
         state.closingWait = wait
       },
-      declare: (scope, declaration) => Declare.declare(state, scope, declaration),
+      declare: (scope, declaration) =>
+        // A cached iframe left alone may now have something to keep
+        Declare.declare(state, scope, declaration).pipe(Effect.tap(() => Targets.attachCached(state))),
       captureGuard: { run: (page, effect) => Capture.guard(state, page, effect) },
       screenshot: (page, options) => Capture.screenshot(state, page, options),
       pdf: (page, options) => Capture.pdf(state, page, options),
