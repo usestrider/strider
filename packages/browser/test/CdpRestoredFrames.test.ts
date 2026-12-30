@@ -107,6 +107,9 @@ describe("CDP history calls over a restored page", () => {
       assert.strictEqual(Option.getOrThrow(yield* Fiber.join(back))._tag, "Restored")
       assert.lengthOf((yield* controlled.frames).children, 1)
       assert.strictEqual((yield* Fiber.join(waited))._tag, "Restored")
+      const status = yield* controlled.status
+      assert.strictEqual(status._tag, "Open")
+      if (status._tag === "Open") assert.strictEqual(status.document.readiness, "complete")
       yield* browser.lose("test finished")
     }).pipe(Effect.scoped))
 })
