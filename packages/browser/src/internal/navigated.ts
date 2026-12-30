@@ -7,6 +7,7 @@ import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
 import * as Stream from "effect/Stream"
+import type * as Deadline from "../Deadline.ts"
 import type * as MonotonicInstant from "../MonotonicInstant.ts"
 import type * as PageNavigation from "../PageNavigation.ts"
 import type * as Target from "../Target.ts"
@@ -107,14 +108,22 @@ const reachedNow: Reached = { _tag: "Reached" }
 
 /**
  * Waits for a committed document to reach `waitUntil`, or to end first, which says why; the deadline, when one is
- * given, bounds it. Any other navigation needs no wait.
+ * given, bounds it. A restored document, which is loaded, is waited on for its frames and workers, whatever
+ * `waitUntil` is. Any other navigation needs no wait.
  */
 export const reached = (
   model: Model.Model,
   result: PageNavigation.PageNavigation,
   waitUntil: PageNavigation.LoadState,
   deadline: Option.Option<MonotonicInstant.MonotonicInstant>
-): Effect.Effect<Reached> => {
+): Effect.Effect<Reached, Deadline.Timeout> => {
+  // A restored document is loaded; what it waits for, whatever `waitUntil` is, are its frames and workers
+  if (result._tag === "Restored") {
+    return model.adapter.restored(result.document).pipe(
+      Effect.catchTag("AdapterError", () => Effect.void),
+      Effect.as(reachedNow)
+    )
+  }
   if (waitUntil === "commit" || result._tag !== "Committed") return Effect.succeed(reachedNow)
   const found = model.document(result.document)
   if (Option.isNone(found)) return Effect.succeed<Reached>({ _tag: "Ended", reason: Option.none() })

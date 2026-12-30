@@ -26,6 +26,7 @@ import type * as Adapter from "../src/internal/adapter.ts"
 import * as Kit from "../src/internal/adapterKit.ts"
 import * as BoundedAdapter from "../src/internal/boundedAdapter.ts"
 import * as BrowserClock from "../src/internal/browserClock.ts"
+import * as CdpAdapter from "../src/internal/cdpAdapter.ts"
 import * as Capture from "../src/internal/cdpAdapter/capture.ts"
 import * as Contexts from "../src/internal/cdpAdapter/contexts.ts"
 import * as Declare from "../src/internal/cdpAdapter/declare.ts"
@@ -23174,4 +23175,698 @@ describe("a paused request Chromium reports failed", () => {
         }).pipe(Effect.scoped))
     }
   }
+})
+
+describe("CDP frames of a page the back/forward cache restores", () => {
+  const url = "https://page.test/"
+  const frameInfo = (id: string, loaderId: string, address = `${url}${id}`) => ({
+    id,
+    loaderId,
+    url: address,
+    securityOrigin: new URL(address).origin,
+    mimeType: "text/html"
+  })
+  interface Tree {
+    readonly frame: object
+    readonly childFrames?: ReadonlyArray<Tree>
+  }
+  const tree = (...childFrames: ReadonlyArray<Tree>): Tree => ({ frame: frameInfo("T1", "L1", url), childFrames })
+  const node = (id: string, address?: string, ...childFrames: ReadonlyArray<Tree>): Tree => ({
+    frame: frameInfo(id, `loader-${id}`, address),
+    childFrames
+  })
+  const context = (contextId: number, frameId: string) => ({
+    context: {
+      id: contextId,
+      uniqueId: `unique-${contextId}`,
+      origin: "https://page.test",
+      name: "",
+      auxData: { frameId, isDefault: true, type: "default" }
+    }
+  })
+
+  /** An attached adapter with one page, which the test plays Chromium for. */
+  const harness = Effect.fnUntraced(function*() {
+    const browser = yield* makeBrowser
+    const facts: Array<Adapter.Fact> = []
+    const reads = yield* Queue.unbounded<number>()
+    const trees: { current: Tree; held: boolean } = { current: tree(), held: false }
+    const emit = (method: string, params: object, sessionId = "P") => browser.receive({ method, params, sessionId })
+    const info = (targetId: string, type: string, extra: object = {}) => ({
+      targetId,
+      type,
+      title: "",
+      url,
+      attached: true,
+      ...extra
+    })
+    const attachIframe = (frameId: string, parentFrameId: string, sessionId = "P") =>
+      emit("Target.attachedToTarget", {
+        sessionId: frameId,
+        waitingForDebugger: false,
+        targetInfo: info(frameId, "iframe", { parentFrameId, url: `https://${frameId}.test/` })
+      }, sessionId)
+    yield* Effect.gen(function*() {
+      while (true) {
+        const command = yield* browser.next
+        const reply = (result: object) => browser.receive({ id: command.id, sessionId: command.sessionId, result })
+        if (command.method === "Page.getFrameTree") {
+          if (command.sessionId === "P") {
+            if (trees.held) yield* Queue.offer(reads, command.id)
+            else yield* reply({ frameTree: trees.current })
+          } else if (command.sessionId === "inner" && trees.held) {
+            yield* Queue.offer(reads, command.id)
+          } else {
+            yield* reply({ frameTree: node(command.sessionId!, `https://${command.sessionId}.test/`) })
+          }
+          continue
+        }
+        // Chromium attaches the frames inside an out-of-process one when its session asks for them
+        if (command.method === "Target.setAutoAttach" && command.sessionId === "outer") {
+          yield* attachIframe("inner", "outer", "outer")
+        }
+        yield* reply(
+          command.method === "Browser.getVersion"
+            ? {
+              protocolVersion: "1.3",
+              product: "Chrome/155.0.8059.79",
+              revision: "test",
+              userAgent: "HeadlessChrome",
+              jsVersion: "test"
+            }
+            : command.method === "Target.getBrowserContexts"
+            ? { browserContextIds: [] }
+            : {}
+        )
+      }
+    }).pipe(Effect.forkScoped)
+    const adapter = yield* CdpAdapter.connect(browser.transport, {
+      ownership: "attached",
+      sink: (fact) => Effect.sync(() => void facts.push(fact))
+    })
+    /** Lets the client read everything and the adapter's fibers finish what they can. */
+    const settle = Effect.gen(function*() {
+      for (let turn = 0; turn < 20; turn++) {
+        yield* browser.delivered
+        yield* Effect.promise(() => new Promise<void>((resolve) => setTimeout(resolve, 1)))
+      }
+    })
+    yield* browser.receive({
+      method: "Target.attachedToTarget",
+      params: { sessionId: "P", waitingForDebugger: false, targetInfo: info("T1", "page") }
+    })
+    yield* settle
+    /** The traversal starts, and Chromium reannounces the contexts. */
+    const leaveAndReturn = Effect.gen(function*() {
+      yield* emit("Page.frameStartedNavigating", {
+        frameId: "T1",
+        loaderId: "traversal",
+        url,
+        navigationType: "historyDifferentDocument"
+      })
+      yield* emit("Runtime.executionContextsCleared", {})
+    })
+    const restore = emit("Page.frameNavigated", {
+      frame: frameInfo("T1", "L1", url),
+      type: "BackForwardCacheRestore"
+    })
+    const pendingRead = Queue.take(reads)
+    const answerTree = Effect.gen(function*() {
+      const id = yield* pendingRead
+      yield* browser.receive({ id, sessionId: "P", result: { frameTree: trees.current } })
+      yield* settle
+    })
+    /** The frames listed now: each one's parent and latest URL, by the URL's path or host. */
+    const frames = () => {
+      const listed = new Map<Target.NavigableId, { parent: Target.NavigableId; url: string }>()
+      const documents = new Map<Target.DocumentId, Target.NavigableId>()
+      for (const fact of facts) {
+        if (fact._tag === "FrameAdded") listed.set(fact.frame, { parent: fact.parent, url: "" })
+        else if (fact._tag === "NavigableRemoved") listed.delete(fact.navigable)
+        else if (fact._tag === "DocumentCommitted") {
+          const frame = listed.get(fact.navigable)
+          if (frame !== undefined) frame.url = fact.url
+          documents.set(fact.document, fact.navigable)
+        } else if (fact._tag === "DocumentUrlChanged") {
+          const frame = listed.get(documents.get(fact.document)!)
+          if (frame !== undefined) frame.url = fact.url
+        }
+      }
+      return Array.from(listed.values(), (frame) => frame.url).sort()
+    }
+    const ended = () =>
+      facts.flatMap((fact) =>
+        fact._tag === "NavigationEnded" && fact.outcome._tag !== "Superseded" ? [fact.outcome._tag] : []
+      )
+    const realms = () => facts.filter((fact) => fact._tag === "RealmAdded").length
+    const messages = () => facts.flatMap((fact) => fact._tag === "ConsoleMessage" ? [fact.message.text] : [])
+    /** The read a restore's caller waits on for its frames and workers. */
+    const listing = Effect.suspend(() => {
+      const outcomes = facts.flatMap((fact) =>
+        fact._tag === "NavigationEnded" && fact.outcome._tag === "Restored" ? [fact.outcome] : []
+      )
+      return adapter.restored(outcomes[0]!.document)
+    })
+    return {
+      listing,
+      browser,
+      facts,
+      trees,
+      emit,
+      settle,
+      leaveAndReturn,
+      restore,
+      attachIframe,
+      pendingRead,
+      answerTree,
+      frames,
+      ended,
+      realms,
+      messages
+    }
+  })
+
+  const run = Effect.fnUntraced(
+    function*<A, E>(test: (h: Effect.Success<ReturnType<typeof harness>>) => Effect.Effect<A, E, Scope.Scope>) {
+      yield* test(yield* harness())
+    },
+    Effect.scoped
+  )
+
+  it.live("lists a same-site frame, with its realm, as the restore is reported", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        h.trees.current = tree(node("same"))
+        yield* h.leaveAndReturn
+        yield* h.emit("Runtime.executionContextCreated", context(1, "same"))
+        yield* h.emit("Runtime.executionContextCreated", context(2, "T1"))
+        yield* h.restore
+        yield* h.settle
+        assert.deepStrictEqual(h.ended(), ["Restored"])
+        assert.deepStrictEqual(h.frames(), [`${url}same`])
+        assert.strictEqual(h.realms(), 2)
+        // The restored frame is loaded, and the page's own load isn't reported anew
+        assert.strictEqual(h.facts.filter((fact) => fact._tag === "DocumentReadiness").length, 1)
+      })
+    ))
+
+  it.live("waits for a cross-site frame inside another cross-site one", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        h.trees.held = true
+        h.trees.current = tree()
+        yield* h.leaveAndReturn
+        yield* h.attachIframe("outer", "T1")
+        yield* h.restore
+        yield* h.answerTree
+        const listed = yield* h.listing.pipe(Effect.forkScoped)
+        yield* h.settle
+        assert.isUndefined(listed.pollUnsafe(), "the inner frame isn't set up yet")
+        yield* h.browser.receive({
+          id: yield* h.pendingRead,
+          sessionId: "inner",
+          result: { frameTree: node("inner", "https://inner.test/") }
+        })
+        yield* Fiber.join(listed)
+        assert.deepStrictEqual(h.frames(), ["https://inner.test/", "https://outer.test/"])
+      })
+    ))
+
+  it.live("reports a restore with workers before a later history change", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        const worker = { targetId: "W", type: "worker", title: "", url: `${url}worker.js`, attached: true }
+        yield* h.emit("Target.attachedToTarget", { sessionId: "W", waitingForDebugger: false, targetInfo: worker })
+        yield* h.settle
+        yield* h.emit("Target.detachedFromTarget", { sessionId: "W", targetId: "W" })
+        yield* h.leaveAndReturn
+        yield* h.restore
+        yield* h.emit("Page.navigatedWithinDocument", {
+          frameId: "T1",
+          url: `${url}#later`,
+          navigationType: "historyApi"
+        })
+        yield* h.settle
+        assert.deepStrictEqual(h.ended(), ["Restored", "SameDocument"])
+      })
+    ))
+
+  it.live("keeps a frame added before an ordinary commit of the traversal", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* h.leaveAndReturn
+        yield* h.emit("Page.frameAttached", { frameId: "early", parentFrameId: "T1" })
+        yield* h.emit("Page.frameNavigated", { frame: frameInfo("T1", "traversal", url), type: "Navigation" })
+        yield* h.settle
+        assert.deepStrictEqual(h.frames(), ["about:blank"])
+        assert.isFalse(h.facts.some((fact) => fact._tag === "NavigableRemoved"))
+      })
+    ))
+
+  it.live("keeps a reopened page with a frame loading until its own load", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        h.trees.current = tree(node("same"))
+        yield* h.leaveAndReturn
+        yield* h.emit("Page.documentOpened", { frame: frameInfo("T1", "L1", url) })
+        yield* h.restore
+        yield* h.settle
+        const of = (page: boolean) => {
+          const documents = new Set(
+            h.facts.flatMap((fact) =>
+              fact._tag === "DocumentCommitted" && (fact.url === url) === page ? [fact.document] : []
+            )
+          )
+          return h.facts.flatMap((fact) =>
+            fact._tag === "DocumentReadiness" && documents.has(fact.document) ? [fact.readiness] : []
+          )
+        }
+        assert.deepStrictEqual(of(true), [])
+        assert.deepStrictEqual(of(false), ["complete"])
+        yield* h.emit("Page.lifecycleEvent", { frameId: "T1", loaderId: "L1", name: "load", timestamp: 0 })
+        yield* h.settle
+        assert.deepStrictEqual(of(true), ["complete"])
+      })
+    ))
+
+  /** Makes the session lose an event, so that it is synced again from the tree. */
+  const resync = (h: Effect.Success<ReturnType<typeof harness>>) =>
+    h.emit("Page.frameNavigated", {}).pipe(Effect.andThen(h.settle))
+
+  it.live("folds the page's events after a resync during a traversal", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* h.leaveAndReturn
+        yield* resync(h)
+        const lifecycle = (name: string) =>
+          h.emit("Page.lifecycleEvent", { frameId: "T1", loaderId: "L1", name, timestamp: 0 })
+        yield* lifecycle("DOMContentLoaded")
+        yield* lifecycle("load")
+        yield* h.emit("Page.navigatedWithinDocument", {
+          frameId: "T1",
+          url: `${url}#later`,
+          navigationType: "historyApi"
+        })
+        yield* h.settle
+        assert.deepStrictEqual(
+          h.facts.flatMap((fact) => fact._tag === "DocumentReadiness" ? [fact.readiness] : []),
+          ["interactive", "complete"]
+        )
+        assert.deepStrictEqual(
+          h.facts.flatMap((fact) => fact._tag === "DocumentUrlChanged" ? [fact.url] : []),
+          [`${url}#later`]
+        )
+      })
+    ))
+
+  it.live("keeps the realm of a frame a resync during a traversal lists", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        h.trees.current = tree(node("same"))
+        yield* h.leaveAndReturn
+        yield* h.emit("Runtime.executionContextCreated", context(1, "same"))
+        yield* h.emit("Runtime.executionContextCreated", context(2, "T1"))
+        // The resync leaves Runtime enabled, so Chromium doesn't announce the contexts again
+        yield* resync(h)
+        yield* h.emit("Runtime.consoleAPICalled", {
+          type: "log",
+          args: [{ type: "string", value: "shown" }],
+          executionContextId: 1,
+          timestamp: 0
+        })
+        yield* h.settle
+        assert.deepStrictEqual(h.frames(), [`${url}same`])
+        assert.deepStrictEqual(h.messages(), ["shown"])
+      })
+    ))
+
+  it.live("attaches a held cross-site frame once a resync during a traversal has the tree", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* h.leaveAndReturn
+        yield* h.attachIframe("direct", "T1")
+        yield* h.settle
+        assert.deepStrictEqual(h.frames(), [])
+        yield* resync(h)
+        assert.deepStrictEqual(h.frames(), ["https://direct.test/"])
+      })
+    ))
+
+  it.live("lists cross-site frames, one directly in the page and one inside a same-site frame", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        h.trees.current = tree(node("same"))
+        yield* h.leaveAndReturn
+        yield* h.attachIframe("direct", "T1")
+        yield* h.attachIframe("nested", "same")
+        yield* h.restore
+        yield* h.settle
+        assert.deepStrictEqual(h.ended(), ["Restored"])
+        assert.deepStrictEqual(h.frames(), ["https://direct.test/", "https://nested.test/", `${url}same`])
+      })
+    ))
+
+  it.live("reports a nested frame's pageshow navigation as committed, once", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        const next = { frame: frameInfo("nested", "L2", `${url}next`) }
+        h.trees.current = tree(node("same", undefined, next))
+        yield* h.leaveAndReturn
+        // Before the tree's reply, about a frame whose parent isn't listed yet
+        yield* h.emit("Page.frameStartedNavigating", {
+          frameId: "nested",
+          loaderId: "L2",
+          url: `${url}next`,
+          navigationType: "differentDocument"
+        })
+        yield* h.emit("Page.frameNavigated", { frame: { ...next.frame, parentId: "same" } })
+        yield* h.restore
+        yield* h.settle
+        assert.deepStrictEqual(h.frames(), [`${url}next`, `${url}same`])
+        assert.deepStrictEqual(h.ended(), ["Restored", "Committed"])
+      })
+    ))
+
+  it.live("reports a restored frame's pageshow history change even when the tree already shows its URL", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        const updated = `${url}updated`
+        h.trees.current = tree(node("same", updated))
+        yield* h.leaveAndReturn
+        yield* h.emit("Runtime.executionContextCreated", context(1, "same"))
+        yield* h.emit("Runtime.executionContextCreated", context(2, "T1"))
+        yield* h.emit("Page.navigatedWithinDocument", {
+          frameId: "same",
+          url: updated,
+          navigationType: "historyApi"
+        })
+        yield* h.restore
+        yield* h.settle
+        assert.deepStrictEqual(h.frames(), [updated])
+        assert.deepStrictEqual(h.ended(), ["Restored", "SameDocument"])
+      })
+    ))
+
+  it.live("reports what a restored child logged in pageshow, after its realm", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        h.trees.current = tree(node("same"))
+        yield* h.leaveAndReturn
+        yield* h.emit("Runtime.executionContextCreated", context(1, "same"))
+        yield* h.emit("Runtime.consoleAPICalled", {
+          type: "log",
+          args: [{ type: "string", value: "shown" }],
+          executionContextId: 1,
+          timestamp: 0
+        })
+        yield* h.restore
+        yield* h.settle
+        assert.deepStrictEqual(h.messages(), ["shown"])
+        assert.isBelow(
+          h.facts.findIndex((fact) => fact._tag === "RealmAdded"),
+          h.facts.findIndex((fact) => fact._tag === "ConsoleMessage")
+        )
+      })
+    ))
+
+  it.live("lists the frames pageshow leaves, whichever side of the tree's reply it changes them", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        h.trees.held = true
+        yield* h.leaveAndReturn
+        // Before the commit: one added, on the page being left
+        yield* h.emit("Page.frameAttached", { frameId: "early", parentFrameId: "T1" })
+        yield* h.restore
+        // Before the reply: the tree shows what these did
+        yield* h.emit("Page.frameAttached", { frameId: "added", parentFrameId: "T1" })
+        yield* h.emit("Page.frameDetached", { frameId: "removed", reason: "remove" })
+        yield* h.emit("Page.frameNavigated", { frame: { ...frameInfo("added", "L4"), parentId: "T1" } })
+        yield* h.emit("Page.frameNavigated", { frame: { ...frameInfo("moved", "L2"), parentId: "T1" } })
+        h.trees.current = tree(node("added"), node("early"), node("later"), {
+          frame: frameInfo("moved", "L2")
+        })
+        yield* h.answerTree
+        // After the frames are listed
+        yield* h.emit("Page.frameDetached", { frameId: "later", reason: "remove" })
+        yield* h.emit("Page.frameAttached", { frameId: "last", parentFrameId: "T1" })
+        yield* h.emit("Page.frameNavigated", { frame: { ...frameInfo("early", "L3", `${url}again`), parentId: "T1" } })
+        yield* h.settle
+        // The frames navigated meanwhile report their own commits
+        assert.include(h.ended(), "Restored")
+        assert.deepStrictEqual(h.frames(), ["about:blank", `${url}added`, `${url}again`, `${url}moved`])
+      })
+    ))
+
+  it.live("reports the restore before a navigation pageshow started, and lists none of the left page's frames", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        h.trees.held = true
+        h.trees.current = tree(node("same"))
+        yield* h.leaveAndReturn
+        yield* h.restore
+        yield* h.emit("Page.frameNavigated", { frame: frameInfo("T1", "L9", `${url}next`), type: "Navigation" })
+        yield* h.answerTree
+        assert.deepStrictEqual(h.ended(), ["Restored", "Committed"])
+        assert.deepStrictEqual(h.frames(), [])
+      })
+    ))
+
+  it.live("keeps the main realm of a blank frame pageshow added before the restore commit", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* h.leaveAndReturn
+        yield* h.emit("Runtime.executionContextCreated", context(1, "T1"))
+        // Appending an iframe with no src commits about:blank synchronously. Chromium announces its context once.
+        yield* h.emit("Page.frameAttached", { frameId: "early", parentFrameId: "T1" })
+        const frame = { ...frameInfo("early", "L2", "about:blank"), parentId: "T1" }
+        yield* h.emit("Page.frameNavigated", { frame, type: "Navigation" })
+        yield* h.emit("Runtime.executionContextCreated", context(2, "early"))
+        h.trees.current = tree({ frame })
+        yield* h.restore
+        yield* h.settle
+        assert.deepStrictEqual(h.frames(), ["about:blank"])
+        yield* h.emit("Runtime.consoleAPICalled", {
+          type: "log",
+          args: [{ type: "string", value: "still here" }],
+          executionContextId: 2,
+          timestamp: 0
+        })
+        yield* h.settle
+        assert.deepStrictEqual(h.messages(), ["still here"])
+      })
+    ))
+
+  it.live("reports a restore before a pageshow timer changes the page's history", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        h.trees.held = true
+        yield* h.emit("Page.frameNavigated", { frame: frameInfo("T1", "L2", `${url}away`), type: "Navigation" })
+        yield* h.leaveAndReturn
+        yield* h.emit("Runtime.executionContextCreated", context(1, "T1"))
+        yield* h.restore
+        yield* h.emit("Page.navigatedWithinDocument", {
+          frameId: "T1",
+          url: `${url}#later`,
+          navigationType: "historyApi"
+        })
+        yield* h.answerTree
+        assert.deepStrictEqual(h.ended(), ["Committed", "Restored", "SameDocument"])
+      })
+    ))
+
+  for (const when of ["before", "after"] as const) {
+    it.live(`reports a page's new load when pageshow opens its document ${when} the restore commit`, () =>
+      run((h) =>
+        Effect.gen(function*() {
+          h.trees.held = true
+          yield* h.emit("Page.frameNavigated", { frame: frameInfo("T1", "L2", `${url}away`), type: "Navigation" })
+          yield* h.leaveAndReturn
+          yield* h.emit("Runtime.executionContextCreated", context(1, "T1"))
+          // A pageshow handler runs before the commit is reported, a timer it sets just after it.
+          if (when === "after") yield* h.restore
+          yield* h.emit("Page.documentOpened", { frame: frameInfo("T1", "L1", url) })
+          const lifecycle = (name: string) =>
+            h.emit("Page.lifecycleEvent", { frameId: "T1", loaderId: "L1", name, timestamp: 0 })
+          yield* lifecycle("init")
+          if (when === "before") yield* h.restore
+          yield* h.answerTree
+          // document.close() finishes the new load after the tree's reply.
+          yield* lifecycle("DOMContentLoaded")
+          yield* lifecycle("load")
+          yield* h.settle
+          assert.deepStrictEqual(
+            h.facts.flatMap((fact) => fact._tag === "DocumentReadiness" ? [fact.readiness] : []),
+            ["interactive", "complete"]
+          )
+        })
+      ))
+  }
+
+  for (const end of ["closes", "crashes"] as const) {
+    it.live(`reports a committed restore before the page ${end} during the frame read`, () =>
+      run((h) =>
+        Effect.gen(function*() {
+          h.trees.held = true
+          yield* h.leaveAndReturn
+          yield* h.restore
+          yield* h.pendingRead
+          if (end === "closes") {
+            yield* h.browser.receive({
+              method: "Target.detachedFromTarget",
+              params: { sessionId: "P", targetId: "T1" }
+            })
+          } else {
+            yield* h.emit("Inspector.targetCrashed", {})
+          }
+          yield* h.settle
+          // Once the page has gone, the navigation can no longer reach PageNavigation.next or history.
+          assert.deepStrictEqual(
+            h.facts.flatMap((fact) =>
+              fact._tag === "NavigationEnded"
+                ? [fact.outcome._tag]
+                : fact._tag === "NavigableRemoved"
+                ? ["removed"]
+                : []
+            ),
+            ["Restored", "removed"]
+          )
+        })
+      ))
+  }
+
+  it.live("reports the restore with no frames when the tree can't be read", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        h.trees.held = true
+        yield* h.leaveAndReturn
+        yield* h.attachIframe("direct", "T1")
+        yield* h.restore
+        yield* h.settle
+        const listed = yield* h.listing.pipe(Effect.forkScoped)
+        yield* h.settle
+        assert.isUndefined(listed.pollUnsafe())
+        h.trees.held = false
+        yield* h.browser.receive({
+          id: yield* h.pendingRead,
+          sessionId: "P",
+          error: { code: -32000, message: "no tree" }
+        })
+        yield* h.settle
+        yield* Fiber.join(listed)
+        assert.deepStrictEqual(h.frames(), ["https://direct.test/"])
+      })
+    ))
+
+  it.live("doesn't hold the restore's report behind an open dialog", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        h.trees.held = true
+        h.trees.current = tree(node("same"))
+        yield* h.leaveAndReturn
+        yield* h.restore
+        yield* h.emit("Page.javascriptDialogOpening", {
+          url,
+          frameId: "T1",
+          message: "hello",
+          type: "alert",
+          hasBrowserHandler: false,
+          defaultPrompt: ""
+        })
+        yield* h.settle
+        yield* h.listing
+        assert.deepStrictEqual(h.frames(), [])
+        yield* h.answerTree
+        assert.deepStrictEqual(h.frames(), [`${url}same`])
+      })
+    ))
+
+  it.live("attaches a cross-site frame at once when the traversal ends without a restore", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* h.leaveAndReturn
+        yield* h.attachIframe("direct", "T1")
+        yield* h.settle
+        assert.deepStrictEqual(h.frames(), [])
+        yield* h.emit("Page.frameNavigated", { frame: frameInfo("T1", "traversal", url), type: "Navigation" })
+        yield* h.settle
+        assert.deepStrictEqual(h.ended(), ["Committed"])
+        assert.deepStrictEqual(h.frames(), ["https://direct.test/"])
+      })
+    ))
+
+  /**
+   * A restore whose tree is replied to at receive sequence 5, installed only once the events behind that reply have
+   * folded.
+   */
+  const restoredBehind = Effect.fnUntraced(function*(
+    frameTree: Tree,
+    ...after: ReadonlyArray<readonly [string, object]>
+  ) {
+    const reading = {
+      ...session,
+      sendSequenced: () => Effect.succeed({ result: { frameTree }, received: 5 })
+    } as unknown as ProtocolClient.Session
+    const { facts, page, state, target } = yield* withPage(reading)
+    Object.assign(target, { page })
+    const behind = yield* Deferred.make<void>()
+    Object.assign(state, {
+      control: { ...control, run: (effect: Effect.Effect<void>) => Deferred.await(behind).pipe(Effect.andThen(effect)) }
+    })
+    const handlers = Navigation.register(Evaluation.register(Kit.handlers<State.Event>()))
+    const apply = (method: string, params: object, received: number) => {
+      target.event.received = received
+      handlers.apply(method, params, target.event)
+    }
+    apply("Page.frameNavigated", { frame: frameInfo("T1", "L1", url), type: "BackForwardCacheRestore" }, 4)
+    for (const [index, [method, params]] of after.entries()) apply(method, params, 6 + index)
+    yield* Deferred.succeed(behind, undefined)
+    for (let turn = 0; turn < 20; turn++) {
+      yield* state.buffer.flush
+      yield* Effect.yieldNow
+    }
+    const listed = Array.from(state.frames.values()).filter((frame) => frame.parent !== undefined)
+    return { facts, state, urls: listed.map((frame) => frame.document?.url).sort() }
+  })
+
+  it.effect("keeps a URL a frame's history changed behind the tree's reply", () =>
+    Effect.gen(function*() {
+      const { urls } = yield* restoredBehind(
+        tree(node("same")),
+        ["Page.navigatedWithinDocument", { frameId: "same", url: `${url}pushed`, navigationType: "historyApi" }]
+      )
+      assert.deepStrictEqual(urls, [`${url}pushed`])
+    }).pipe(Effect.scoped))
+
+  it.effect("drops the tree's children of a frame that navigated behind its reply", () =>
+    Effect.gen(function*() {
+      const { urls } = yield* restoredBehind(
+        tree(node("same", undefined, node("child"))),
+        ["Page.frameNavigated", { frame: { ...frameInfo("same", "L2", `${url}next`), parentId: "T1" } }]
+      )
+      assert.deepStrictEqual(urls, [`${url}next`])
+    }).pipe(Effect.scoped))
+
+  it.effect("gives a frame that navigated behind the tree's reply no children of its old document", () =>
+    Effect.gen(function*() {
+      // The frame is listed by its own navigation, at another document than the tree's, before the tree is in
+      const { urls } = yield* restoredBehind(
+        tree(node("outer", undefined, node("same", undefined, node("child")))),
+        ["Page.frameAttached", { frameId: "late", parentFrameId: "same" }],
+        ["Page.frameDetached", { frameId: "late", reason: "remove" }],
+        ["Page.frameNavigated", { frame: { ...frameInfo("outer", "L2", `${url}next`), parentId: "T1" } }]
+      )
+      assert.deepStrictEqual(urls, [`${url}next`])
+    }).pipe(Effect.scoped))
+
+  it.effect("applies what was said behind the tree's reply of a frame it names", () =>
+    Effect.gen(function*() {
+      const { facts, urls } = yield* restoredBehind(
+        tree(node("same", undefined, node("child"))),
+        ["Page.frameAttached", { frameId: "added", parentFrameId: "same" }],
+        ["Page.documentOpened", { frame: frameInfo("same", "loader-same") }],
+        ["Page.frameDetached", { frameId: "child", reason: "remove" }]
+      )
+      assert.deepStrictEqual(urls, ["about:blank", `${url}same`])
+      assert.isTrue(facts.some((fact) => fact._tag === "DocumentOpened"))
+    }).pipe(Effect.scoped))
 })
