@@ -578,6 +578,22 @@ describe("BidiAdapter state", () => {
       assert.strictEqual(restore.state.navigables.get("F1" as BrowsingContext.BrowsingContext)?.id, id)
     }))
 
+  it.effect("keeps a frame created before an ordinary commit that ends a restore", () =>
+    Effect.gen(function*() {
+      const restore = yield* restoring()
+      yield* restore.asked
+      yield* restore.event("browsingContext.contextCreated", restore.info("F1", "C1"), 9)
+      yield* restore.event("browsingContext.navigationCommitted", {
+        context: restore.page.bidi,
+        navigation: "restore",
+        url: "http://past.example/",
+        timestamp: 3
+      }, 10)
+      yield* restore.state.buffer.flush
+      assert.notStrictEqual(restore.page.document?.id, restore.document.id)
+      assert.deepStrictEqual(restore.frames(), ["F1"])
+    }))
+
   it.effect("ends a frame created during a cancelled restore at the next commit", () =>
     Effect.gen(function*() {
       const restore = yield* restoring()
