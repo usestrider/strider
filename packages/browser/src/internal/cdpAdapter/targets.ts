@@ -1205,7 +1205,20 @@ const snapshot = Effect.fnUntraced(function*(
         result === undefined || target.ended || (gone !== undefined && Deferred.isDoneUnsafe(gone)) ||
         (target.kind === "page" && page?.ended)
       ) return state.buffer.flush
+      // A resync during a traversal replaces what was said since the incoming document took over: the tree covers
+      // it, and the commit that would end that lead may be among what was lost
+      const resynced = target.kind === "page" ? page : undefined
+      if (resynced !== undefined) {
+        resynced.incoming = undefined
+        target.orphans = undefined
+      }
       installTree(state, target, result.frameTree, adopted, received)
+      if (resynced !== undefined) {
+        // After the tree, whose commit of a new document keeps the frames that document added
+        for (const child of state.navigables.get(resynced.id)?.children ?? []) child.incoming = false
+        // The frames they are under are listed now, though the traversal may still be pending
+        for (const attach of resynced.heldAttaches?.splice(0) ?? []) attach()
+      }
       // A frame held before its first document shows none that the session committed
       if (!paused && target.kind === "iframe") target.origin = result.frameTree.frame.securityOrigin
       if (page !== undefined && target.kind === "page") {
