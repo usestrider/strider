@@ -42,7 +42,6 @@ import {
   frameById,
   type FrameEntry,
   frameOf,
-  logReplays,
   placement,
   placementOf,
   realmEnd,
@@ -360,7 +359,6 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     // A worker's realm goes too: a service worker started again on its session clears it before its new one
     .on(Runtime.executionContextsCleared, (_params, { state, target }) => {
       target?.contexts?.clear()
-      if (target !== undefined) logReplays(target)
       if (target !== undefined) target.orphans = undefined
       // With a traversal in flight, what follows on the page's session is the incoming document's
       const page = target?.kind === "page" ? target.page : undefined
@@ -438,7 +436,6 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       const realm = target.realm
       const page = target.page
       if (realm === undefined && page === undefined) return
-      if (reportedBefore(target, "log", entry.timestamp)) return
       const stackTrace = Kit.stackFrames(entry.stackTrace?.callFrames, 0)
       // CDP's lines are 0-based; a location is 1-based. An entry with no stack names only a line
       const location = stackTrace.length > 0

@@ -24108,18 +24108,10 @@ describe("CDP frames of a page the back/forward cache restores", () => {
             threw("Uncaught early", 6),
             threw("Uncaught hidden", 7)
           ]
-          h.attaching.replays[`${session} Log.enable`] = [entry("blocked", 3), entry("unloaded", 4)]
-          yield* reportedThenLeft(h, declared, consoled("early", 5), threw("Uncaught early", 6), entry("blocked", 3))
+          yield* reportedThenLeft(h, declared, consoled("early", 5), threw("Uncaught early", 6))
           yield* goBack(h)
           if (declared) yield* hear(h, session, consoled("shown", 8))
-          assert.deepStrictEqual(
-            h.messages().filter((text) => text !== "blocked" && text !== "unloaded"),
-            declared ? ["early", "hidden", "shown"] : ["early", "hidden"]
-          )
-          assert.deepStrictEqual(
-            h.messages().filter((text) => text === "blocked" || text === "unloaded"),
-            ["blocked", "unloaded"]
-          )
+          assert.deepStrictEqual(h.messages(), declared ? ["early", "hidden", "shown"] : ["early", "hidden"])
           assert.deepStrictEqual(thrown(h), ["early", "hidden"])
         })
       ))
@@ -24168,45 +24160,6 @@ describe("CDP frames of a page the back/forward cache restores", () => {
           assert.include(to(h, "kept-child"), "Fetch.enable")
           yield* goBack(h, "third-child")
           assert.deepStrictEqual(h.frames(), [child])
-        })
-      ))
-  }
-
-  /**
-   * The iframe loads another document. Chromium clears the contexts of its session, sends every `Log` entry it stored
-   * again, and clears them once more.
-   */
-  const anotherDocument = (
-    h: Harness,
-    session: string,
-    stored: ReadonlyArray<readonly [string, object]>,
-    ...logged: ReadonlyArray<readonly [string, object]>
-  ) => {
-    const cleared = ["Runtime.executionContextsCleared", {}] as const
-    return hear(h, session, cleared, ...stored, cleared, created, ...logged)
-  }
-
-  for (const restored of [false, true]) {
-    it.live(`reports a browser message once across a cross-site iframe's documents${restored ? ", restored" : ""}`, () =>
-      run((h) =>
-        Effect.gen(function*() {
-          const first = entry("first", 3)
-          // In the same millisecond
-          const second = [entry("second", 4), entry("third", 4)]
-          let session = "child"
-          if (restored) {
-            h.attaching.replays["kept-child Log.enable"] = [first]
-            yield* reportedThenLeft(h, true, first)
-            yield* goBack(h)
-            session = "kept-child"
-          } else {
-            yield* h.attachIframe("child", "T1")
-            yield* h.settle
-            yield* hear(h, session, created, first)
-          }
-          yield* anotherDocument(h, session, [first], ...second)
-          yield* anotherDocument(h, session, [first, ...second], entry("fourth", 5))
-          assert.deepStrictEqual(h.messages(), ["first", "second", "third", "fourth"])
         })
       ))
   }

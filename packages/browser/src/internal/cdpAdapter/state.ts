@@ -106,17 +106,15 @@ export interface Mark {
   count: number
 }
 
-/** The console calls, exceptions, and `Log` entries reported of an out-of-process frame. */
+/** The console calls and exceptions reported of an out-of-process frame. */
 export interface Reported {
   console?: Mark | undefined
   exception?: Mark | undefined
-  log?: Mark | undefined
 }
 
 const copied = (reported: Reported): Reported => ({
   console: reported.console && { ...reported.console },
-  exception: reported.exception && { ...reported.exception },
-  log: reported.log && { ...reported.log }
+  exception: reported.exception && { ...reported.exception }
 })
 
 /** Gives a session what the frame's sessions before it reported. */
@@ -124,15 +122,6 @@ export const inheritReported = (target: TargetEntry, reported: Reported | undefi
   if (reported === undefined) return
   target.reported = copied(reported)
   target.before = copied(reported)
-}
-
-/**
- * Chromium sends an out-of-process frame's session every `Log` entry it stored again for each document the frame loads,
- * as its contexts are cleared, so what was reported is dropped from that replay too.
- */
-export const logReplays = (target: TargetEntry) => {
-  const mark = target.kind === "iframe" ? target.reported?.log : undefined
-  if (mark !== undefined) (target.before ??= {}).log = { ...mark }
 }
 
 /**
@@ -201,7 +190,7 @@ export interface TargetEntry {
   readonly contexts?: Map<string, Deferrable> | undefined
   /** For an out-of-process frame: what its sessions, this one and those before, have reported. */
   reported?: Reported | undefined
-  /** What the sessions before this one reported, which `Runtime.enable` and `Log.enable` replay to it. */
+  /** What the sessions before this one reported, which `Runtime.enable` replays to it. */
   before?: Reported | undefined
   /** Console calls and exceptions of a cached document, to fold once its contexts have realms again. */
   heard?: Array<Deferrable> | undefined
