@@ -22986,10 +22986,13 @@ describe("CDP frames of a page the back/forward cache restores", () => {
           } else if (command.sessionId === "inner" && trees.held) {
             yield* Queue.offer(reads, command.id)
           } else {
-            if (command.sessionId === "outer") yield* attachIframe("inner", "outer", "outer")
             yield* reply({ frameTree: node(command.sessionId!, `https://${command.sessionId}.test/`) })
           }
           continue
+        }
+        // Chromium attaches the frames inside an out-of-process one when its session asks for them
+        if (command.method === "Target.setAutoAttach" && command.sessionId === "outer") {
+          yield* attachIframe("inner", "outer", "outer")
         }
         // Asked again after a restore, Chromium repeats the load of every document
         if (command.method === "Page.setLifecycleEventsEnabled" && command.sessionId === "P" && restored) {
@@ -23291,7 +23294,8 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       ...session,
       sendSequenced: () => Effect.succeed({ result: { frameTree }, received: 5 })
     } as unknown as ProtocolClient.Session
-    const { facts, state, target } = yield* withPage(reading)
+    const { facts, page, state, target } = yield* withPage(reading)
+    Object.assign(target, { page })
     const behind = yield* Deferred.make<void>()
     Object.assign(state, {
       control: { ...control, run: (effect: Effect.Effect<void>) => Deferred.await(behind).pipe(Effect.andThen(effect)) }

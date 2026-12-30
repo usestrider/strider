@@ -646,16 +646,19 @@ export const restorePending = (state: State, page: PageEntry): boolean =>
 
 /** What events say, while a restored document's frames are read, of frames not yet listed. */
 export interface Restoring {
-  readonly detached: Set<string>
-  readonly navigated: Map<string, Page.Frame>
+  readonly unlisted: Array<Deferrable>
+}
+
+/** An event kept to be folded once the frames are listed, with its receive sequence. */
+export interface Deferrable {
+  readonly received: number
+  readonly fold: () => void
 }
 
 /** An event of an execution context whose frame the model doesn't have yet. */
-export interface Orphan {
+export interface Orphan extends Deferrable {
   readonly contextId: number
   readonly uniqueId: string | undefined
-  /** Folds the event again. */
-  readonly fold: () => void
 }
 
 export interface BeforeUnloadAttempt {
@@ -1921,4 +1924,10 @@ export const loseButton = (state: State, target: TargetEntry) => {
   state.heldOver.delete(pageId)
   const pressed = state.pressedIn.get(pageId)
   if (pressed !== undefined) state.pressedIn.set(pageId, pressed.filter((each) => each.owner !== target))
+}
+
+/** Folds an event again later, as it was received. */
+export const deferred = <P>(params: P, event: Event, handler: (params: P, event: Event) => void): Deferrable => {
+  const received = event.received
+  return { received, fold: () => handler(params, { ...event, received }) }
 }

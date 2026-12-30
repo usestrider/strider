@@ -7837,7 +7837,8 @@ document.getElementById("form").addEventListener("submit", (event) => {
             const { crossSite, origin } = yield* site
             const inner = fixtureUrl(crossSite, "<p>inner</p>")
             const sameSite = fixtureUrl(origin, `<iframe id="inner" src="${inner}"></iframe>`)
-            const direct = fixtureUrl(crossSite, "<p>direct</p>")
+            const deep = fixtureUrl(origin, "<p>deep</p>")
+            const direct = fixtureUrl(crossSite, `<p>direct</p><iframe id="deep" src="${deep}"></iframe>`)
             // A restore changes its history entry, counting the restores, and adds a frame of its own, once
             const late = fixtureUrl(origin, "<p>late</p>")
             const framed = fixtureUrl(
@@ -7858,13 +7859,18 @@ document.getElementById("form").addEventListener("submit", (event) => {
                 const same = tree.children.find((child) =>
                   child.url === sameSite
                 )
-                assert.isDefined(tree.children.find((child) =>
-                  child.url === direct
-                ))
+                assert.strictEqual(
+                  tree.children.find((child) =>
+                    child.url === direct
+                  )?.children[0]?.url,
+                  deep
+                )
                 const nested = same?.children[0]
                 assert.strictEqual(nested?.url, inner)
                 const frame = yield* page.frameById(nested!.id)
-                yield* page.frame(page.locator("#direct")).locator("p").pipe(Expect.toHaveText("direct"))
+                const across = page.frame(page.locator("#direct"))
+                yield* across.locator("p").pipe(Expect.toHaveText("direct"))
+                yield* across.frame(across.locator("#deep")).locator("p").pipe(Expect.toHaveText("deep"))
                 const outer = page.frame(page.locator("#outer"))
                 yield* outer.frame(outer.locator("#inner")).locator("p").pipe(Expect.toHaveText("inner"))
                 assert.strictEqual(
@@ -7889,7 +7895,8 @@ document.getElementById("form").addEventListener("submit", (event) => {
               yield* page.goto(fixtureUrl(origin, "first"), { waitUntil: "load" })
               yield* page.goto(framed, { waitUntil: "load" })
               yield* page.frames.waitFor((tree) =>
-                tree.children.length === 2 && tree.children.some((child) => child.children[0]?.url === inner)
+                tree.children.length === 2 && tree.children.some((child) => child.children[0]?.url === inner) &&
+                tree.children.some((child) => child.children[0]?.url === deep)
               )
               yield* readsInner
               yield* restores(page.back())

@@ -913,8 +913,8 @@ export const restoreWorkers = (
  * Reads a restored document's frames. Chromium announces only the page's own commit: a same-site frame comes back
  * with its execution contexts alone, and the frame tree, which leaves out out-of-process frames, is what names it.
  * Those attach before the commit, and are attached once the tree's frames are in. Events fold in order meanwhile,
- * and what they say of a frame not yet listed is kept over the tree. The effect returned ends once the frames are
- * listed and `then` has run, or without waiting for either once a dialog opens, which holds the tree's reply back, or
+ * and those about a frame not yet listed that came after the tree's reply are folded again over the tree. The effect
+ * returned ends once the frames are listed, those attached inside them included, and `then` has run, or without waiting for either once a dialog opens, which holds the tree's reply back, or
  * the document is left.
  */
 export const restoreFrames = (
@@ -925,7 +925,7 @@ export const restoreFrames = (
 ): Effect.Effect<void> => {
   const frame = document.frame
   const page = frame.page
-  const restoring: Restoring = { detached: new Set(), navigated: new Map() }
+  const restoring: Restoring = { unlisted: [] }
   page.restoring = restoring
   const left = () => frame.removed || frame.document !== document
   const over = () => {
@@ -937,26 +937,29 @@ export const restoreFrames = (
   const on = Protocol.on(target.session)
   const install = (tree: Page.FrameTree, received: number) => {
     const visit = (node: Page.FrameTree, parent: FrameEntry) => {
-      const id = node.frame.id
-      if (restoring.detached.has(id)) return
-      let child = state.frames.get(id)
-      // A frame listed already was added, and maybe navigated, by events newer than what the tree shows
+      let child = state.frames.get(node.frame.id)
       if (child === undefined) {
-        child = addFrame(state, id, parent, target)
+        child = addFrame(state, node.frame.id, parent, target)
         commit(
           state,
           child,
-          frameDocument(restoring.navigated.get(id) ?? node.frame),
+          frameDocument(node.frame),
           () => ({ _tag: "Adopted" }),
           undefined,
           "cdp:Page.getFrameTree",
           received
         )
-      }
+        // One listed already by its own events, at another document, has that document's frames, not the tree's
+      } else if (child.document?.loaderId !== node.frame.loaderId) return
       for (const each of node.childFrames ?? []) visit(each, child)
     }
     for (const each of tree.childFrames ?? []) visit(each, frame)
-    for (const orphan of target.orphans?.splice(0) ?? []) orphan.fold()
+    // The tree shows what came before its reply. What arrived for contexts shows nowhere in it
+    const events = [
+      ...restoring.unlisted.splice(0).filter((event) => event.received > received),
+      ...(target.orphans?.splice(0) ?? [])
+    ]
+    for (const event of events.sort((a, b) => a.received - b.received)) event.fold()
   }
   const read = whileSwapping(target.session.sendSequenced(Page.getFrameTree())).pipe(
     Effect.flatMap(({ received, result }) => {
@@ -981,16 +984,19 @@ export const restoreFrames = (
       return state.buffer.flush
     })))
   )
-  const listed = read.pipe(
-    Effect.andThen(Effect.suspend(() =>
-      Effect.forEach(
-        Array.from(state.targets.values()).filter((child) => child.kind === "iframe" && child.page === page),
-        (child) => state.control.settled(child.session),
-        { concurrency: "unbounded", discard: true }
-      )
-    )),
-    Effect.andThen(then)
-  )
+  // A frame inside an out-of-process one attaches on that frame's session as it is set up
+  const settled = new Set<TargetEntry>()
+  const attachedSettled: Effect.Effect<void> = Effect.suspend(() => {
+    const waiting = Array.from(state.targets.values()).filter((child) =>
+      child.kind === "iframe" && child.page === page && !settled.has(child)
+    )
+    if (waiting.length === 0) return Effect.void
+    return Effect.forEach(waiting, (child) => {
+      settled.add(child)
+      return state.control.settled(child.session)
+    }, { concurrency: "unbounded", discard: true }).pipe(Effect.andThen(attachedSettled))
+  })
+  const listed = read.pipe(Effect.andThen(attachedSettled), Effect.andThen(then))
   const stopped = () =>
     left() || Array.from(state.obligations.values()).some((each) => each._tag === "Prompt" && each.target.page === page)
       ? true

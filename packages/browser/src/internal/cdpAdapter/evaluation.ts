@@ -35,6 +35,8 @@ import {
   canRestore,
   closingOf,
   contextKey,
+  type Deferrable,
+  deferred,
   documentOf,
   type Event,
   frameById,
@@ -250,11 +252,10 @@ export const contextCreated = (params: Runtime.ExecutionContextCreatedParams, { 
   const document = frame?.document
   if (frame === undefined && auxData.frameId !== undefined && target.page !== undefined) {
     if (restorePending(state, target.page)) {
-      const event = target.event
       ;(target.orphans ??= []).push({
+        ...deferred(params, target.event, contextCreated),
         contextId: context.id as number,
-        uniqueId: context.uniqueId,
-        fold: () => contextCreated(params, event)
+        uniqueId: context.uniqueId
       })
     }
     return
@@ -298,9 +299,9 @@ export const contextCreated = (params: Runtime.ExecutionContextCreatedParams, { 
 }
 
 /** Keeps an event of a context whose frame the model doesn't have yet, to fold once the context has its realm. */
-const orphaned = (target: TargetEntry, contextId: number, fold: () => void): boolean => {
+const orphaned = (target: TargetEntry, contextId: number, event: Deferrable): boolean => {
   if (!target.orphans?.some((orphan) => orphan.contextId === contextId)) return false
-  target.orphans.push({ contextId, uniqueId: undefined, fold })
+  target.orphans.push({ ...event, contextId, uniqueId: undefined })
   return true
 }
 
@@ -352,7 +353,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       if (target === undefined) return
       const realm = state.realmsByContext.get(contextKey(target, params.executionContextId as number))
       if (realm === undefined) {
-        orphaned(target, params.executionContextId as number, () => called(params, event))
+        orphaned(target, params.executionContextId as number, deferred(params, event, called))
         return
       }
       const stackTrace = Kit.stackFrames(params.stackTrace?.callFrames, 0)
@@ -445,7 +446,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       if (target === undefined) return
       const details = params.exceptionDetails
       const contextId = details.executionContextId as number | undefined
-      if (contextId !== undefined && orphaned(target, contextId, () => thrownIn(params, event))) return
+      if (contextId !== undefined && orphaned(target, contextId, deferred(params, event, thrownIn))) return
       const realm = details.executionContextId === undefined
         ? target.realm
         : state.realmsByContext.get(contextKey(target, details.executionContextId as number))

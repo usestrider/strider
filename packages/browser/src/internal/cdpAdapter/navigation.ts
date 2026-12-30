@@ -24,6 +24,7 @@ import { emptyErrorStatus, endLeftDocument } from "./network.ts"
 import { reportReadiness } from "./responses.ts"
 import {
   canRestore,
+  deferred,
   type DocumentEntry,
   type Event,
   frameById,
@@ -75,12 +76,21 @@ const afterRestore = (state: State, target: TargetEntry, document: DocumentEntry
   return document.frame.parent === undefined ? restoreFrames(state, target, document, workers) : workers
 }
 
+/**
+ * Keeps an event about a frame that isn't listed, while a restored document's frames are read: the tree shows what
+ * came before its reply, and what came after is folded again over the tree.
+ */
+const keepUnlisted = <P>(params: P, event: Event, handler: (params: P, event: Event) => void): void => {
+  event.target?.page?.restoring?.unlisted.push(deferred(params, event, handler))
+}
+
 export const register = (handlers: Kit.Handlers<Event>) =>
   handlers
-    .on(Page.frameAttached, (params, { state, target }) => {
+    .on(Page.frameAttached, function attached(params, event) {
+      const { state, target } = event
       if (target === undefined || state.frames.has(params.frameId)) return
       const parent = state.frames.get(params.parentFrameId)
-      if (parent === undefined) return
+      if (parent === undefined) return keepUnlisted(params, event, attached)
       const frame = addFrame(state, params.frameId, parent, target)
       commit(
         state,
@@ -91,18 +101,17 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         "cdp:Page.frameAttached"
       )
     })
-    .on(Page.frameDetached, (params, { state, target, received }) => {
+    .on(Page.frameDetached, function detached(params, event) {
+      const { state, received } = event
       const frame = state.frames.get(params.frameId)
       if (params.reason === "swap") return
-      if (frame === undefined) {
-        target?.page?.restoring?.detached.add(params.frameId)
-        return
-      }
+      if (frame === undefined) return keepUnlisted(params, event, detached)
       removeFrame(state, frame, new L1Target.FrameDetached({}), "cdp:Page.frameDetached", received)
     })
-    .on(Page.frameStartedNavigating, (params, { state, received }) => {
+    .on(Page.frameStartedNavigating, function started(params, event) {
+      const { state, received } = event
       const frame = state.frames.get(params.frameId)
-      if (frame === undefined) return
+      if (frame === undefined) return keepUnlisted(params, event, started)
       if (frame.beforeUnload !== undefined) finishBeforeUnload(state, frame.beforeUnload, received)
       const navigation = startNavigation(
         state,
@@ -120,9 +129,10 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         navigation.beforeUnload = "open"
       }
     })
-    .on(Page.frameStoppedLoading, (params, { state, received }) => {
+    .on(Page.frameStoppedLoading, function stopped(params, event) {
+      const { state, received } = event
       const frame = state.frames.get(params.frameId)
-      if (frame === undefined) return
+      if (frame === undefined) return keepUnlisted(params, event, stopped)
       // A frame stops loading once no navigation request is left on it, so one a newer navigation replaced has
       // already ended. A document request aborted before any response, as for a URL whose scheme the browser
       // won't load, then ended its navigation. A download is decided from a response, so it isn't one of these.
@@ -144,7 +154,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         )
       }
     })
-    .on(Page.frameNavigated, (params, { state, target, received }) => {
+    .on(Page.frameNavigated, function navigated(params, event) {
+      const { state, target, received } = event
       if (target === undefined) return
       const f = params.frame
       if (target.kind === "iframe" && target.frame?.frameId === f.id) {
@@ -159,10 +170,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       let frame = state.frames.get(f.id)
       if (frame === undefined) {
         const parent = frameOf(state, f.parentId)
-        if (parent === undefined) {
-          target.page?.restoring?.navigated.set(f.id, f)
-          return
-        }
+        if (parent === undefined) return keepUnlisted(params, event, navigated)
         frame = addFrame(state, f.id, parent, target)
       }
       // The document the frame leaves takes its unfinished load with it
@@ -225,10 +233,11 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         restored ? afterRestore(state, target, document) : undefined
       )
     })
-    .on(Page.navigatedWithinDocument, (params, { state, received }) => {
+    .on(Page.navigatedWithinDocument, function moved(params, event) {
+      const { state, received } = event
       const frame = state.frames.get(params.frameId)
       const document = frame?.document
-      if (frame === undefined || document === undefined) return
+      if (frame === undefined || document === undefined) return keepUnlisted(params, event, moved)
       const via = params.navigationType === "fragment" ? "fragment" : "historyApi"
       let navigation = [...frame.navigations.values()].find((navigation) =>
         navigation.sameDocument && Kit.normalize(navigation.url) === Kit.normalize(params.url)
@@ -260,19 +269,21 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         received
       )
     })
-    .on(Page.documentOpened, (params, { state }) => {
+    .on(Page.documentOpened, function opened(params, event) {
+      const { state } = event
       const document = state.frames.get(params.frame.id)?.document
-      if (document === undefined) return
+      if (document === undefined) return keepUnlisted(params, event, opened)
       document.generation++
       // `document.open()` starts the document loading again, and it reports its lifecycle anew
       document.readiness = undefined
       document.pendingReadiness = undefined
       state.buffer.emit({ _tag: "DocumentOpened", document: document.id, generation: document.generation })
     })
-    .on(Page.lifecycleEvent, (params, { state }) => {
+    .on(Page.lifecycleEvent, function lifecycle(params, event) {
+      const { state } = event
       const frame = state.frames.get(params.frameId)
       const document = frame?.document
-      if (document === undefined) return
+      if (document === undefined) return keepUnlisted(params, event, lifecycle)
       if (document.loaderId?.startsWith("initial:") && params.name === "init") {
         state.documentsByLoader.delete(document.loaderId)
         document.loaderId = params.loaderId
