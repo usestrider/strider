@@ -11,6 +11,7 @@ import type * as CdpConnection from "../../protocol/CdpConnection.ts"
 import * as Protocol from "../../protocol/Protocol.ts"
 import type * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
+import { sideSessionClosed } from "./declare.ts"
 import { contextOf, pageNow, pageOf, type State } from "./state.ts"
 import { contextFor } from "./tree.ts"
 
@@ -24,6 +25,18 @@ export const make = (
 ): Adapter.Claims => {
   const targets = () =>
     Kit.protocol(Target.getTargets({ filter: [{ exclude: false }] }).pipe(Protocol.on(state.root())))
+  // Run once a claim's probes have all closed. Which page one reached isn't known where it ends before naming it, so
+  // each in the tabs' context is taken to have been. The default context's id may not have been learned.
+  const probed = (browserContextId: string | undefined) =>
+    Effect.suspend(() =>
+      Effect.forEach(
+        Array.from(state.pages.values()).filter((page) =>
+          !page.ended && (page.context.browserContextId ?? browserContextId) === browserContextId
+        ),
+        (page) => sideSessionClosed(state, page.target),
+        { discard: true }
+      )
+    )
   const childOf = Effect.fnUntraced(
     function*(tab: Target.TargetInfo) {
       const identity = yield* client
@@ -81,10 +94,19 @@ export const make = (
       function*(id) {
         const page = yield* pageOf(state, id)
         const identity = yield* client
-        const { sessionId } = yield* Target.attachToTarget({
-          targetId: page.targetId as Target.TargetID,
-          flatten: true
-        }).pipe(Protocol.on(identity.browser))
+        // Detached and answered before the settings are sent again: closing the connection alone says nothing of
+        // when Chromium has reset them
+        const { sessionId } = yield* Effect.acquireRelease(
+          Target.attachToTarget({ targetId: page.targetId as Target.TargetID, flatten: true }).pipe(
+            Protocol.on(identity.browser)
+          ),
+          ({ sessionId }) =>
+            Target.detachFromTarget({ sessionId }).pipe(
+              Protocol.on(identity.browser),
+              Effect.ignore,
+              Effect.andThen(sideSessionClosed(state, page.target))
+            )
+        )
         const session = yield* identity.session(sessionId)
         const found: Array<{ readonly kind: L1Page.Prompt["kind"]; readonly message: string }> = []
         const opened = yield* session.subscribe(Page.javascriptDialogOpening)
@@ -133,7 +155,10 @@ export const make = (
           })
         )
       )
-      const tab = yield* probes.slice(1).reduce((first, next) => Effect.raceFirst(first, next), probes[0]!)
+      // The race ends once the probes it interrupts have closed their sessions
+      const tab = yield* probes.slice(1).reduce((first, next) => Effect.raceFirst(first, next), probes[0]!).pipe(
+        Effect.ensuring(probed(info.browserContextId))
+      )
       return { browser, tab: tab.targetId, context: info.browserContextId }
     }),
     context: Effect.fnUntraced(function*(id) {
@@ -149,7 +174,7 @@ export const make = (
         target.type === "tab" && target.targetId === identity.tab && target.browserContextId === identity.context
       )
       if (tab === undefined) return undefined
-      const info = yield* childOf(tab)
+      const info = yield* childOf(tab).pipe(Effect.ensuring(probed(tab.browserContextId)))
       // The native target may precede its PageAdded fact on the other connection. Flush already queued
       // facts, then use the adapter's gap-free waiter for later ones. A live tab is not evidence of Gone.
       yield* state.buffer.run(() => {})

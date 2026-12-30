@@ -47,6 +47,7 @@ import * as ProtocolClient from "../src/internal/protocolClient.ts"
 import * as Readable from "../src/internal/readable.ts"
 import type * as Page from "../src/Page.ts"
 import * as Protocol from "../src/protocol/Protocol.ts"
+import type * as Target from "../src/Target.ts"
 import captured from "./fixtures/redirect-extra-info.ts"
 import { makeBrowser, type Sent } from "./utils/FakeBrowser.ts"
 import { onTestClock, withProtocolScheduler } from "./utils/ProtocolScheduler.ts"
@@ -12673,6 +12674,292 @@ describe("CDP focus emulation", () => {
         assert.isAbove(before, 0)
         yield* commit("second")
         assert.strictEqual(sent(), before + 1)
+      })
+    ))
+})
+
+describe("CDP settings that frames of a renderer share", () => {
+  /** A page and its out-of-process frames, each session answering with the isolate of the renderer it runs in. */
+  const framed = Effect.fnUntraced(
+    function*(
+      drain: Effect.Effect<void>,
+      renderers: ReadonlyArray<string>,
+      overrides: ReadonlyArray<Adapter.Override>,
+      // How many of the first sessions are pages; the rest are the first page's frames
+      pageCount = 1
+    ) {
+      const pages: Array<Target.NavigableId> = []
+      const browser = yield* makeBrowser
+      const commands: Array<Sent> = []
+      let holdCpu = false
+      let cpu: Sent | undefined
+      let hold = false
+      let holdSibling = false
+      const moved = new Map<string, string>()
+      let pending: Sent | undefined
+      const index = (sessionId: string | undefined) => Number(sessionId?.slice(1) ?? 0)
+      yield* Effect.gen(function*() {
+        while (true) {
+          const command = yield* browser.next
+          commands.push(command)
+          if (holdCpu && command.sessionId === "S2" && command.method === "Emulation.setCPUThrottlingRate") {
+            cpu = command
+            continue
+          }
+          if (hold && command.sessionId === "S2" && command.method === "Runtime.getIsolateId") {
+            pending = command
+            continue
+          }
+          if (holdSibling && command.sessionId === "S3" && command.method === "Runtime.getIsolateId") continue
+          const frameId = `T${index(command.sessionId)}`
+          const result = command.method === "Browser.getVersion"
+            ? {
+              protocolVersion: "1.3",
+              product: "Chrome/155.0.8059.79",
+              revision: "test",
+              userAgent: "HeadlessChrome",
+              jsVersion: "test"
+            }
+            : command.method === "Target.getBrowserContexts"
+            ? { browserContextIds: [] }
+            : command.method === "Runtime.getIsolateId"
+            ? { id: moved.get(command.sessionId!) ?? renderers[index(command.sessionId) - 1] }
+            : command.method === "Page.getFrameTree"
+            ? {
+              frameTree: {
+                frame: { id: frameId, loaderId: frameId, url: "", securityOrigin: "://", mimeType: "text/html" }
+              }
+            }
+            : {}
+          yield* browser.receive({ id: command.id, sessionId: command.sessionId, result })
+        }
+      }).pipe(Effect.forkScoped)
+      const adapter = yield* CdpAdapter.connect(browser.transport, {
+        ownership: "attached",
+        sink: (fact) =>
+          Effect.sync(() => {
+            if (fact._tag === "PageAdded") pages.push(fact.page)
+          })
+      })
+      for (const override of overrides) {
+        yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
+          _tag: "Override",
+          override
+        }).pipe(Effect.provideService(Scope.Scope, yield* Effect.scope))
+      }
+      for (const [at] of renderers.entries()) {
+        const type = at < pageCount ? "page" : "iframe"
+        yield* browser.receive({
+          ...(type === "page" ? {} : { sessionId: "S1" }),
+          method: "Target.attachedToTarget",
+          params: {
+            sessionId: `S${at + 1}`,
+            targetInfo: {
+              targetId: `T${at + 1}`,
+              type,
+              title: "",
+              url: "",
+              attached: true,
+              ...(type === "page" ? {} : { parentFrameId: "T1" })
+            },
+            waitingForDebugger: type === "iframe"
+          }
+        }).pipe(Effect.andThen(browser.delivered), Effect.andThen(drain))
+      }
+      const before = commands.length
+      const detach = (...sessions: ReadonlyArray<number>) =>
+        Effect.forEach(sessions, (session) =>
+          browser.receive({
+            sessionId: "S1",
+            method: "Target.detachedFromTarget",
+            params: { sessionId: `S${session}` }
+          }), { discard: true }).pipe(Effect.andThen(browser.delivered), Effect.andThen(drain))
+      const since = () => commands.slice(before)
+      const navigate = (site: string) =>
+        browser.receive({
+          sessionId: "S2",
+          method: "Page.frameNavigated",
+          params: {
+            frame: {
+              id: "T2",
+              parentId: "T1",
+              loaderId: site,
+              url: `https://${site}.test/`,
+              securityOrigin: `https://${site}.test`,
+              mimeType: "text/html"
+            },
+            type: "Navigation"
+          }
+        }).pipe(Effect.andThen(browser.delivered), Effect.andThen(drain))
+      const move = Effect.gen(function*() {
+        yield* navigate("first")
+        hold = true
+        yield* navigate("shared")
+        assert.isDefined(pending)
+      })
+      const moveAgain = Effect.gen(function*() {
+        hold = false
+        yield* navigate("last")
+        // The outstanding query reaches the renderer now hosting the frame.
+        yield* browser.receive({ id: pending!.id, sessionId: "S2", result: { id: "last" } })
+        yield* browser.delivered
+        yield* drain
+      })
+      const moveWhileSiblingBusy = Effect.gen(function*() {
+        yield* navigate("first")
+        holdSibling = true
+        moved.set("S2", "next")
+        yield* navigate("next")
+      })
+      const leaveDuringRestore = Effect.gen(function*() {
+        yield* navigate("first")
+        holdCpu = true
+        yield* detach(3)
+        assert.isDefined(cpu)
+        holdCpu = false
+        // The isolate reply arrived, but the restore still holds the override lock.
+        moved.set("S2", "next")
+        yield* navigate("next")
+        yield* browser.receive({ id: cpu!.id, sessionId: "S2", result: {} })
+        yield* browser.delivered
+        yield* drain
+      })
+      const changeSiteDuringRestore = Effect.gen(function*() {
+        yield* navigate("first")
+        holdCpu = true
+        yield* detach(3)
+        assert.isDefined(cpu)
+        holdCpu = false
+        // Another site, in the same renderer, while the restore still holds the override lock
+        yield* navigate("next")
+        yield* browser.receive({ id: cpu!.id, sessionId: "S2", result: {} })
+        yield* browser.delivered
+        yield* drain
+      })
+      return {
+        adapter,
+        changeSiteDuringRestore,
+        commands,
+        detach,
+        leaveDuringRestore,
+        move,
+        moveAgain,
+        moveWhileSiblingBusy,
+        pages,
+        since
+      }
+    }
+  )
+
+  const settings: ReadonlyArray<Adapter.Override> = [
+    { _tag: "JavaScriptEnabled", enabled: false },
+    { _tag: "Touch", enabled: true, maxTouchPoints: 5 },
+    { _tag: "CpuThrottling", rate: 4 }
+  ]
+
+  for (const ending of ["is detached", "moves again"] as const) {
+    it.effect(`restore scripts disabled in a sibling when a frame ${ending} before reporting its renderer`, () =>
+      withProtocolScheduler((drain) =>
+        Effect.gen(function*() {
+          const { detach, move, moveAgain, since } = yield* framed(drain, ["main", "first", "shared"], settings)
+          yield* move
+          yield* ending === "is detached" ? detach(2) : moveAgain
+          const scripts = since().filter((command) =>
+            command.sessionId === "S3" && command.method === "Emulation.setScriptExecutionDisabled"
+          )
+          assert.deepStrictEqual(scripts.map((command) => command.params), [{ value: false }, { value: true }])
+        })
+      ))
+  }
+
+  it.effect("leave scripts alone when a frame moves while its toggle waits for the override lock", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const { leaveDuringRestore, since } = yield* framed(drain, ["main", "first", "first"], settings)
+        yield* leaveDuringRestore
+        const scripts = since().filter((command) =>
+          command.sessionId === "S2" && command.method === "Emulation.setScriptExecutionDisabled"
+        )
+        assert.deepStrictEqual(scripts.map((command) => command.params), [])
+      })
+    ))
+
+  it.effect("disable a frame's scripts again when it changes site within its renderer during that wait", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const { changeSiteDuringRestore, since } = yield* framed(drain, ["main", "first", "first"], settings)
+        yield* changeSiteDuringRestore
+        const scripts = since().filter((command) =>
+          command.sessionId === "S2" && command.method === "Emulation.setScriptExecutionDisabled"
+        )
+        assert.deepStrictEqual(scripts.map((command) => command.params), [{ value: false }, { value: true }])
+      })
+    ))
+
+  it.effect("send a page its locale again when another page in its renderer releases one", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const { adapter, pages, since } = yield* framed(drain, ["main", "main"], [], 2)
+        const declare = Effect.fnUntraced(function*(page: Target.NavigableId, scope: Scope.Scope) {
+          yield* adapter.declare({ _tag: "Page", page }, {
+            _tag: "Override",
+            override: { _tag: "Locale", locale: "fr-FR" }
+          }).pipe(Effect.provideService(Scope.Scope, scope))
+        })
+        const released = yield* Scope.make()
+        yield* declare(pages[0]!, released)
+        yield* declare(pages[1]!, yield* Effect.scope)
+        const sent = () =>
+          since().filter((command) => command.sessionId === "S2" && command.method === "Emulation.setLocaleOverride")
+        const before = sent().length
+        yield* Scope.close(released, Exit.void)
+        // Nothing else arrives on the connection
+        yield* drain
+        assert.deepStrictEqual(sent().slice(before).map((command) => command.params), [{ locale: "fr-FR" }])
+      })
+    ))
+
+  it.effect("send a moved frame its locale while a frame it left hasn't answered", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const { moveWhileSiblingBusy, since } = yield* framed(drain, ["main", "first", "first"], [
+          ...settings,
+          { _tag: "Locale", locale: "fr-FR" }
+        ])
+        const sent = () =>
+          since().filter((command) => command.sessionId === "S2" && command.method === "Emulation.setLocaleOverride")
+        const before = sent().length
+        yield* moveWhileSiblingBusy
+        assert.strictEqual(sent().length, before + 1)
+      })
+    ))
+
+  it.effect("are sent again to one target of the renderer a frame's session ended in", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const { detach, since } = yield* framed(drain, ["main", "child", "child", "child", "other"], settings)
+        yield* detach(2)
+        const sent = since().filter((command) => command.method.startsWith("Emulation."))
+        // Scripts are toggled nowhere but in the reset renderer
+        assert.deepStrictEqual(
+          sent.map((command) => [command.sessionId, command.method, command.params]).sort(),
+          [
+            ["S3", "Emulation.setCPUThrottlingRate", { rate: 4 }],
+            ["S3", "Emulation.setScriptExecutionDisabled", { value: false }],
+            ["S3", "Emulation.setScriptExecutionDisabled", { value: true }],
+            ["S3", "Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 5 }]
+          ].sort()
+        )
+      })
+    ))
+
+  it.effect("send nothing more where only the default focus emulation applies", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const { commands, detach, since } = yield* framed(drain, ["main", "child", "child"], [])
+        yield* detach(2)
+        assert.notInclude(commands.map((command) => command.method), "Runtime.getIsolateId")
+        assert.deepStrictEqual(since().filter((command) => command.method.startsWith("Emulation.")), [])
       })
     ))
 })

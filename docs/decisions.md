@@ -95,6 +95,18 @@ frames get it again as a frame's session ends or moves to another origin, as doe
 inside another frame. A crash remains before that Chromium fix: Strider hears of a frame that navigates into the page's
 renderer only after the new document commits, so one removed before the emulation is switched off there can still crash
 the page. Popups follow Chromium's own placement.
+The other settings Chromium keeps in a renderer (disabled scripts, touch, and media for a page's part of it; locale,
+time zone, CPU slowdown, and network state for the process) are sent again the same way, to one target in the renderer
+that was reset, told by the isolate each target reports. A session refused the locale or time zone goes on, since its
+renderer already emulates one, and the emulated position, kept for the whole tab, goes to page sessions alone. Rejected:
+sending everything to every frame, which lets scripts run where nothing was reset (Chromium ignores disabling them
+again, so they are turned on first) and costs a command per frame and setting; and failing on the refusal, as a frame's
+other settings would be lost with it. What remains: a script can run between Chromium's reset and the settings, and
+pages of one context that declare different process-wide values can share a renderer, where one applies. A frame or
+popup refused the locale also runs its first scripts without it on another site, since Chromium restores only what a
+session held and Strider hears of the move after the document commits. Where a frame leaves before it has said which
+renderer it was in, scripts are disabled again in the page's other frames, which lets them run for a moment rather than
+leaving them on.
 Firefox's pages are windows, since a background tab there renders about once a second and reports itself hidden, and
 building a window is the heaviest work its main process does while a new page's first commands wait on it. So a
 closed page's window is kept for the next page in any user context, which opens as a tab in front of a blank tab the

@@ -133,6 +133,14 @@ export const of = (state: State): Windows => {
 export const hidden = (state: State, context: string): boolean => all.get(state)?.blanks.has(context) ?? false
 
 /**
+ * Whether a context is a blank tab, or a context or frame held back as a possible one, whose events are the adapter's
+ * to follow and the model doesn't hold.
+ */
+export const tracks = (state: State, context: string): boolean =>
+  hidden(state, context) ||
+  find(of(state).parked.map((parked) => parked.info), context) !== undefined
+
+/**
  * Whether a page's window keeps a tab when the page closes: the page has a blank tab, or its close is adding one, or,
  * alone in a window Strider opened, its close will.
  */

@@ -10,7 +10,7 @@
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
-import type * as BrowsingContext from "../../bidi-protocol/BrowsingContext.ts"
+import * as BrowsingContext from "../../bidi-protocol/BrowsingContext.ts"
 import * as Script from "../../bidi-protocol/Script.ts"
 import * as ConsoleMessage from "../../ConsoleMessage.ts"
 import type * as PageNavigation from "../../PageNavigation.ts"
@@ -25,6 +25,7 @@ import * as Cleanup from "./cleanup.ts"
 import { applyCache } from "./declare.ts"
 import * as HostBridge from "./hostBridge.ts"
 import * as Preloads from "./preloads.ts"
+import * as RestoredEvents from "./restoredEvents.ts"
 import {
   type CacheHold,
   type ContextEntry,
@@ -32,6 +33,7 @@ import {
   type DocumentEntry,
   type EmittedLogEntry,
   type HeldCommand,
+  type HeldEvent,
   type NavigableEntry,
   type NavigationEntry,
   type RealmEntry,
@@ -144,6 +146,7 @@ export const cancelRestoration = (navigable: NavigableEntry) => {
  */
 const finishRestoration = (navigable: NavigableEntry) => {
   if (navigable.restoring === undefined) return
+  navigable.restoring.release()
   navigable.restoring.keptDocument = true
   Kit.unexpect(navigable.expected, navigable.restoring.navigation)
   navigable.restoring = undefined
@@ -499,6 +502,7 @@ const replaceDocument = (
   navigable: NavigableEntry,
   old: DocumentEntry,
   eligible: (realm: RealmEntry) => boolean,
+  kept: ReadonlySet<NavigableEntry> | undefined,
   evidence: string
 ): ReadonlyArray<RealmEntry> => {
   const displacedMain = old.displacedMain || Array.from(old.displaced).some((displaced) => displaced.main)
@@ -521,6 +525,7 @@ const replaceDocument = (
   endDocumentDisplaced(state, old, new L1Target.RealmDestroyed({}))
   if (!carried.some((realm) => realm.world._tag === "Main")) {
     for (const child of Array.from(navigable.children)) {
+      if (kept?.has(child) === true) continue
       removeNavigable(state, child, new L1Target.FrameDetached({}), evidence)
     }
   }
@@ -536,17 +541,20 @@ export const commit = (
   navigation: string | undefined,
   evidence: string
 ): DocumentEntry => {
+  // Frames a restored page has created already are the committing document's
+  const kept = navigable.restoring?.created
   cancelRestoration(navigable)
   navigable.restorationAmbiguous = false
   navigable.navigationAmbiguous = false
   const old = navigable.document
   const eligible = (realm: RealmEntry) =>
     !realm.ended && (origin === "null" || realm.origin === "null" || realm.origin === origin)
-  const carried = old === undefined ? [] : replaceDocument(state, navigable, old, eligible, evidence)
+  const carried = old === undefined ? [] : replaceDocument(state, navigable, old, eligible, kept, evidence)
   const document: DocumentEntry = {
     id: state.ids.document(),
     navigable,
     url,
+    startUrl: (navigation === undefined ? undefined : state.navigations.get(navigation)?.url) ?? url,
     generation: 0,
     navigation,
     realms: new Set(),
@@ -576,6 +584,7 @@ export const commit = (
     old.emittedLogs.javascript.clear()
     state.documents.delete(old.id)
     navigable.past.set(old.url, old.id)
+    navigable.started.set(old.startUrl, old.id)
     for (const realm of carried) {
       document.realms.add(realm)
       if (realm.world._tag === "Main") document.hadMainRealm = true
@@ -973,6 +982,7 @@ export const addNavigable = (state: State, info: {
     pendingTerminals: [],
     failedNavigation: undefined,
     past: new Map(),
+    started: new Map(),
     navigations: new Map(),
     heldCommands: new Map(),
     earlyDocumentRequests: new Map(),
@@ -1082,12 +1092,61 @@ export const addTree = (
   state: State,
   info: BrowsingContext.Info,
   adopted: boolean,
-  parent: BrowsingContext.BrowsingContext | null = null
+  parent: BrowsingContext.BrowsingContext | null = null,
+  ended?: ReadonlySet<string>
 ): NavigableEntry | undefined => {
+  if (ended?.has(info.context) === true) return undefined
   const withParent: BrowsingContext.Info = { ...info, parent: info.parent ?? parent ?? null }
   const navigable = addNavigable(state, withParent, adopted)
-  for (const child of withParent.children ?? []) addTree(state, child, adopted, withParent.context)
+  for (const child of withParent.children ?? []) addTree(state, child, adopted, withParent.context, ended)
   return navigable
+}
+
+/**
+ * Reads the frames of a page restored from the back/forward cache, then runs `commit` in the fold, which commits the
+ * restored document and calls `addFrames` to add them and apply what was held for it (`restoredEvents.ts`). Firefox
+ * 158 brings a restored page's frames back without a `browsingContext.contextCreated`, so only its tree lists them. A
+ * tree that can't be read adds only the frames announced meanwhile.
+ */
+export const restoreWithFrames = (
+  state: State,
+  navigable: NavigableEntry,
+  commit: (addFrames: (held: ReadonlyArray<HeldEvent>, ended: ReadonlySet<string>) => void) => void
+): Effect.Effect<void> =>
+  Effect.suspend(() => {
+    const session = state.root()
+    const read = typeof session.sendSequenced !== "function"
+      ? Effect.succeed(undefined)
+      : session.sendSequenced(
+        BrowsingContext.getTree({ root: navigable.bidi as BrowsingContext.BrowsingContext })
+      ).pipe(Effect.orElseSucceed(() => undefined))
+    return read.pipe(
+      Effect.flatMap((tree) =>
+        state.buffer.run(() => commit((held, ended) => addFrames(state, navigable, tree, held, ended)))
+      )
+    )
+  })
+
+/** Adds a restored page's frames: those its tree lists, then what was held while the restore was under way. */
+const addFrames = (
+  state: State,
+  navigable: NavigableEntry,
+  tree: { readonly received: number; readonly result: BrowsingContext.GetTreeResult } | undefined,
+  held: ReadonlyArray<HeldEvent>,
+  ended: ReadonlySet<string>
+) => {
+  for (const child of tree?.result.contexts[0]?.children ?? []) addTree(state, child, true, navigable.bidi, ended)
+  RestoredEvents.applyRestored(state, navigable, held, tree)
+  const frames: Array<string> = []
+  const visit = (parent: NavigableEntry) => {
+    for (const child of parent.children) {
+      frames.push(child.bidi)
+      visit(child)
+    }
+  }
+  visit(navigable)
+  // Their realms were announced before the model held them: each is asked for its own
+  if (frames.length > 0) state.buffer.later(Preloads.realmsOf(state, frames))
 }
 
 /**
