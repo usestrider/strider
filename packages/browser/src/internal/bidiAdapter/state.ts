@@ -584,6 +584,16 @@ export interface HandleEntry {
 
 // ── The state ─────────────────────────────────────────────────────────────────────────────────────────────
 
+/**
+ * Puts in doubt what a context is recorded to hold, where Firefox may hold other keys than the record says: the
+ * modifiers recorded as down, or with `all`, every one recorded.
+ */
+export const doubt = (held: Map<Keyboard.Modifier, Input.Modifier> | undefined, all = false): void => {
+  for (const [name, { state, value }] of held ?? []) {
+    if (all || state === "down") held!.set(name, { value, state: "unknown" })
+  }
+}
+
 /** A screenshot bound to its page's main document until its native reply (`captureGuard.ts`). */
 export interface CaptureGuard {
   readonly page: L1Target.NavigableId
@@ -637,10 +647,11 @@ export interface State extends Kit.Ending {
    */
   readonly pointerIn: Map<L1Target.NavigableId, NavigableEntry>
   /**
-   * The modifiers each context was last sent down, which Firefox keeps by the context a command names, so input gives
-   * a context those its events carry (`dispatchInput`).
+   * The modifiers each context was last sent down, by page and by the context's BiDi id, which Firefox keeps by the
+   * context a command names, so input gives a context those its events carry (`dispatchInput`). Kept until the page
+   * ends: a frame restored with its page from the back/forward cache brings back the keys it had.
    */
-  readonly modifiersIn: Map<NavigableEntry, Map<Keyboard.Modifier, Input.Modifier>>
+  readonly modifiersIn: Map<L1Target.NavigableId, Map<string, Map<Keyboard.Modifier, Input.Modifier>>>
   readonly navigablesById: Map<L1Target.NavigableId, NavigableEntry>
   /**
    * Navigable ids given out before their navigable is known: an attached browser can list a popup before the page

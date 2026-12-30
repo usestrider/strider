@@ -164,9 +164,12 @@ interface ErrorMatcher {
   released in every context of the page that may have it. A frame a locator names gets its keys where its pointer input
   goes, the outermost context of its site, and Firefox gives them to the focused element of that context's process. A
   cross-site frame therefore hears a `keydown` for a modifier held on the page, which Chromium doesn't send it.
-  Firefox drops a page's own context's held keys when the page loads another document, which the record doesn't see, so
-  a modifier held across a navigation isn't carried there until input lifts or changes it; a frame's context keeps
-  them. Any other
+  A page's new document may be in a browsing context of its own, holding no key, while BiDi's id for it stays the same:
+  Firefox does that when it keeps the page left for the back/forward cache, and a restore brings the old context back,
+  its frames' too, with the keys they had. So once a page commits a new document, a modifier recorded there as down is
+  in doubt, and once a page is restored, every modifier recorded for it and its frames is: each is released before
+  it is pressed, or released where the input doesn't hold it. A frame's context keeps its keys across the frame's own
+  documents, and so does its record. Any other
   pointer input, such as a locator's drag from the page into a frame, goes on the page's session, in its
   coordinates. Keys and text go on the page's session, which sends them to the focused element. Nothing hit-tests the
   parent documents for input a locator sends on the frame's session: the locator's pointer check does, before anything

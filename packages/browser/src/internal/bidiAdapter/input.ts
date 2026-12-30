@@ -404,8 +404,10 @@ const perform = (state: State, to: NavigableEntry, action: Input.SourceActions) 
       return name === undefined ? [] : [{ name, value: each.value, down: each.type === "keyDown" }]
     })
     if (changes.length === 0) return command
-    const held = state.modifiersIn.get(to) ?? new Map<Keyboard.Modifier, Modifier>()
-    state.modifiersIn.set(to, held)
+    const contexts = state.modifiersIn.get(to.page.id) ?? new Map<string, Map<Keyboard.Modifier, Modifier>>()
+    state.modifiersIn.set(to.page.id, contexts)
+    const held = contexts.get(to.bidi) ?? new Map<Keyboard.Modifier, Modifier>()
+    contexts.set(to.bidi, held)
     for (const { name, value } of changes) held.set(name, { value, state: "unknown" })
     return Effect.tap(command, () =>
       Effect.sync(() => {
@@ -423,7 +425,8 @@ const matching = (state: State, to: NavigableEntry, event: Adapter.InputEvent): 
   const own = event._tag === "Key" ? Keys.modifierOf(event.key) : undefined
   return modifierNames.flatMap((name): Array<Input.KeySourceAction> => {
     if (name === own) return []
-    const held = state.modifiersIn.get(to)?.get(name)
+    const contexts = state.modifiersIn.get(to.page.id)
+    const held = contexts?.get(to.bidi)?.get(name)
     const current = held?.state ?? "up"
     const wanted = flagged(event.modifiers, name)
     if (wanted ? current === "down" : current === "up") return []
@@ -432,9 +435,9 @@ const matching = (state: State, to: NavigableEntry, event: Adapter.InputEvent): 
       : []
     if (!wanted) return up
     let elsewhere: Redacted.Redacted<string> | undefined
-    for (const [context, modifiers] of state.modifiersIn) {
+    for (const [context, modifiers] of contexts ?? []) {
       const other = modifiers.get(name)
-      if (context.page === to.page && !context.removed && other?.state === "down") elsewhere = other.value
+      if (other?.state === "down" && state.navigables.has(context)) elsewhere = other.value
     }
     const value = elsewhere ?? held?.value ?? Redacted.make(keyValue(name, `${name}Left`))
     return [...up, { type: "keyDown", value }]
@@ -447,12 +450,9 @@ const matching = (state: State, to: NavigableEntry, event: Adapter.InputEvent): 
  * the next input to it to set right.
  */
 const releaseUnheld = Effect.fnUntraced(function*(state: State, page: NavigableEntry, flags: Adapter.Modifiers) {
-  for (const [context, held] of state.modifiersIn) {
-    if (context.removed) {
-      state.modifiersIn.delete(context)
-      continue
-    }
-    if (context.page !== page) continue
+  for (const [bidi, held] of state.modifiersIn.get(page.id) ?? []) {
+    const context = state.navigables.get(bidi)
+    if (context === undefined) continue
     const actions = Array.from(held).flatMap(([name, { state, value }]): Array<Input.KeySourceAction> =>
       state === "up" || flagged(flags, name) ? [] : [{ type: "keyUp", value }]
     )

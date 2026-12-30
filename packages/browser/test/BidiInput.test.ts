@@ -20,7 +20,7 @@ import * as Tree from "../src/internal/bidiAdapter/tree.ts"
 import * as Matrix from "../src/internal/matrix.ts"
 import type * as ProtocolClient from "../src/internal/protocolClient.ts"
 import * as Protocol from "../src/protocol/Protocol.ts"
-import type * as L1Target from "../src/Target.ts"
+import * as L1Target from "../src/Target.ts"
 
 const noModifiers: Adapter.Modifiers = { alt: false, control: false, meta: false, shift: false }
 const shiftHeld: Adapter.Modifiers = { ...noModifiers, shift: true }
@@ -29,10 +29,12 @@ const shiftHeld: Adapter.Modifiers = { ...noModifiers, shift: true }
 const recording = () => {
   const sent: Array<unknown> = []
   const id = "page-1" as L1Target.NavigableId
+  const page: Record<string, unknown> = { id, bidi: "context-1", children: new Set() }
+  page.page = page
   const state = {
     ids: {},
     endedPages: new Set(),
-    navigablesById: new Map([[id, { removed: false, page: { id, bidi: "context-1", children: new Set() } }]]),
+    navigablesById: new Map([[id, { removed: false, page }]]),
     mouseCapture: new Map(),
     touchCapture: new Map(),
     pointerIn: new Map(),
@@ -248,10 +250,13 @@ describe("BiDi input's modifiers in each context", () => {
       })
     )
     const matrix = Matrix.translation(10, 10)
-    const inFrame = (events: ReadonlyArray<Adapter.InputEvent>) =>
-      dispatchInput(state, page.id, events, { frame: frame.id, matrix, path: [{ frame: frame.id, matrix }] })
+    const inFrame = (events: ReadonlyArray<Adapter.InputEvent>) => {
+      // Looked up each time: a frame restored with its page is an entry of its own
+      const id = state.navigables.get("frame")?.id ?? frame.id
+      return dispatchInput(state, page.id, events, { frame: id, matrix, path: [{ frame: id, matrix }] })
+    }
     const onPage = (events: ReadonlyArray<Adapter.InputEvent>) => dispatchInput(state, page.id, events)
-    return { sent, inFrame, onPage }
+    return { sent, inFrame, onPage, page, state }
   })
 
   const clicked = [
@@ -359,6 +364,104 @@ describe("BiDi input's modifiers in each context", () => {
       sent.length = 0
       yield* onPage([key("up", "Shift", none)])
       assert.deepStrictEqual(sent, ["page keyUp Shift"])
+    }))
+
+  const type = (modifiers: Adapter.Modifiers) => [key("down", "a", modifiers), key("up", "a", modifiers)]
+  const typed = ["page keyDown a", "page keyUp a"]
+
+  /** Commits another document of the same origin to a context. */
+  const commit = (state: State, context: "page" | "frame") =>
+    Effect.sync(() => {
+      const origin = context === "page" ? "http://127.0.0.1" : "http://localhost"
+      Tree.commit(
+        state,
+        state.navigables.get(context)!,
+        `${origin}/next`,
+        origin,
+        { _tag: "Navigation", navigation: "next" as never },
+        undefined,
+        "test"
+      )
+    })
+
+  /** Restores the page from the back/forward cache, its tree listing the frame it had. */
+  const restore = (state: State, page: NavigableEntry) => {
+    const info = (context: string, parent: string | null, url: string) => ({
+      context,
+      parent,
+      url,
+      userContext: "default",
+      originalOpener: null,
+      clientWindow: "window",
+      children: [] as Array<unknown>
+    })
+    const top = info("page", null, "http://127.0.0.1/")
+    top.children.push(info("frame", "page", "http://localhost/"))
+    Object.assign(state.root(), {
+      sendSequenced: () => Effect.succeed({ received: 100, result: { contexts: [top] } })
+    })
+    return Tree.restoreWithFrames(state, page, (addFrames) => addFrames([], new Set()))
+  }
+
+  it.effect("releases, then presses, a held modifier after the page commits a new document", () =>
+    Effect.gen(function*() {
+      const { onPage, sent, state } = yield* scene()
+      yield* onPage([key("down", "Shift", shift)])
+      yield* commit(state, "page")
+      sent.length = 0
+      yield* onPage(type(shift))
+      yield* onPage(type(shift))
+      assert.deepStrictEqual(sent, ["page keyUp Shift", "page keyDown Shift", ...typed, ...typed])
+    }))
+
+  it.effect("keeps a frame's record when the frame commits a new document", () =>
+    Effect.gen(function*() {
+      const { inFrame, onPage, sent, state } = yield* scene()
+      yield* onPage([key("down", "Shift", shift)])
+      yield* inFrame(click(shift))
+      yield* commit(state, "frame")
+      sent.length = 0
+      yield* inFrame(click(shift))
+      assert.deepStrictEqual(sent, clicked)
+    }))
+
+  it.effect("releases a modifier on a restored page, whatever its record says", () =>
+    Effect.gen(function*() {
+      const { onPage, page, sent, state } = yield* scene()
+      yield* onPage([key("down", "Shift", shift)])
+      yield* onPage([key("up", "Shift", none)])
+      yield* restore(state, page)
+      sent.length = 0
+      yield* onPage(type(none))
+      yield* onPage(type(none))
+      assert.deepStrictEqual(sent, ["page keyUp Shift", ...typed, ...typed])
+    }))
+
+  it.effect("releases a modifier in a frame restored with its page", () =>
+    Effect.gen(function*() {
+      const { inFrame, onPage, page, sent, state } = yield* scene()
+      yield* onPage([key("down", "Shift", shift)])
+      yield* inFrame(click(shift))
+      yield* Effect.sync(() => {
+        Tree.removeNavigable(state, state.navigables.get("frame")!, new L1Target.PageClosed({ by: "script" }), "test")
+      })
+      yield* onPage([key("up", "Shift", none)])
+      yield* restore(state, page)
+      sent.length = 0
+      yield* inFrame(click(none))
+      assert.include(sent, "frame keyUp Shift")
+      assert.isBelow(sent.indexOf("frame keyUp Shift"), sent.indexOf("frame pointerDown"))
+    }))
+
+  it.effect("sends nothing extra after a navigation for a page that never used a modifier", () =>
+    Effect.gen(function*() {
+      const { onPage, page, sent, state } = yield* scene()
+      yield* onPage(type(none))
+      yield* commit(state, "page")
+      yield* restore(state, page)
+      sent.length = 0
+      yield* onPage(type(none))
+      assert.deepStrictEqual(sent, typed)
     }))
 })
 
