@@ -312,7 +312,7 @@ export const prepare = Effect.fnUntraced(
     yield* Effect.acquireRelease(
       Effect.sync(() => {
         state.realmEnds.add(ended)
-        state.hostBridges.add(connect)
+        if (bridge.reconnects === true) state.hostBridges.add(connect)
         const table = flushers ??= new WeakMap()
         let list = table.get(state)
         if (list === undefined) {
@@ -370,6 +370,6 @@ export const prepare = Effect.fnUntraced(
   }
 )
 
-/** Gives a restored realm each host bridge's channel again. */
+/** Gives a restored realm the channel of each host bridge that reconnects. */
 export const reconnect = (state: State, realm: RealmEntry): Effect.Effect<void> =>
   Effect.forEach(state.hostBridges, (connect) => Effect.ignore(connect(realm)), { discard: true })

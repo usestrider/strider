@@ -142,18 +142,24 @@ interface Registry {
 const exposed = new WeakMap<Model.ContextEntry, Registry>()
 
 /**
- * Removes from a document each binding of the registry's that it holds and that is neither `kept` nor newer than
- * `issued`: an install of a newer one may reach the document first.
+ * Brings the registry's bindings that a document holds up to date: each one `kept` sends again what it has waiting,
+ * and the others are removed, except those newer than `issued`, whose install may reach the document first. A page,
+ * or a binding, can replace any global, so this reads none by name.
  */
 const sweep = (prefix: string, issued: number, kept: ReadonlyArray<number>) =>
-  `for (const key of Object.getOwnPropertySymbols(globalThis)) {
-const name = Symbol.keyFor(key)
+  `const global = (function () { return this })()
+for (const key of ({}).constructor.getOwnPropertySymbols(global)) {
+try {
+const name = key.description
 if (!name?.startsWith(${JSON.stringify(prefix)})) continue
-const number = Number(name.slice(${prefix.length}))
-if (number <= ${issued} && !${JSON.stringify(kept)}.includes(number)) {
-globalThis[key].remove()
-delete globalThis[key]
+const number = +name.slice(${prefix.length})
+if (number > ${issued}) continue
+if (${JSON.stringify(kept)}.includes(number)) global[key].resume()
+else {
+global[key].remove()
+delete global[key]
 }
+} catch {}
 }`
 
 /** Runs a function in a document's main world, unless the document has gone. */
@@ -202,9 +208,8 @@ const catchUp = (runtime: Runtime.Runtime, registry: Registry) => (page: Model.P
           return `() => {\n${
             [
               sweep(`strider.binding.${registry.id}.`, registry.issued, live.map((each) => each.number)),
-              ...live.flatMap((each) =>
-                each.script === undefined ? [] : [each.script, `${keyOf(each.token)}?.resume?.();`]
-              )
+              // Each on its own, as on an open page: one that throws leaves the others to install
+              ...live.flatMap((each) => each.script === undefined ? [] : [`try {\n${each.script}\n} catch {}`])
             ].join("\n")
           }\n}`
         }).pipe(
@@ -395,6 +400,8 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
       name: bridgeName,
       token,
       scope: bridgeScope,
+      // The page's side reads the channel off `window` as it sends, so a restored document needs it there again
+      reconnects: true,
       captured: (_realm, handle) => adapter.releaseHandles([handle]).pipe(Effect.ignore),
       receive: (realm, payload, origin, ownership) => {
         if (!live || !ownership.isAlive() || origin._tag !== "Frame") return false
@@ -447,16 +454,16 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
       }
       return documents
     })
-    const inDocuments = Effect.fnUntraced(function*(functionDeclaration: string) {
+    const inDocuments = Effect.fnUntraced(function*(functionDeclaration: () => string) {
       for (const [owner, document] of yield* documentsOf) {
-        yield* evaluateIn(runtime, owner, document, () => functionDeclaration)
+        yield* evaluateIn(runtime, owner, document, functionDeclaration)
       }
     })
     const cleanup = Effect.gen(function*() {
       if (!live) return
       live = false
       owned.delete(name)
-      yield* inDocuments(`() => { ${keyOf(token)}?.remove() }`).pipe(
+      yield* inDocuments(() => `() => { ${keyOf(token)}?.remove() }`).pipe(
         Effect.catchCause((cause) => Handlers.report(`Binding "${name}" removal failed`, cause))
       )
     }).pipe(
@@ -496,7 +503,9 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
       ).pipe(Scope.provide(bridgeScope))
       entry.script = script
       // Documents already open get the binding now; the declaration covers the ones that follow.
-      yield* inDocuments(`() => { ${script} }`)
+      // Read as each script is sent: a binding released meanwhile isn't installed, and one released after is removed
+      // by what follows
+      yield* inDocuments(() => live ? `() => { ${script} }` : "() => {}")
     }).pipe(
       Effect.mapError(mapped),
       Effect.onError(() => remove)

@@ -2,6 +2,7 @@
 "@usestrider/browser": patch
 ---
 
-A page restored from the back/forward cache now has the bindings exposed at that time: one added while it was cached
-appears in the page and its iframes, and one removed meanwhile is deleted and its waiting calls reject. On Firefox,
-calls from a restored page now reach the handler.
+A page that `page.back()` or `page.forward()` restores from the back/forward cache now has the bindings exposed at that
+time, and on Chromium so does one the page restores itself: one added while it was cached appears in the page and its
+iframes, and one removed meanwhile is deleted and its waiting calls reject. On Firefox, calls from a restored page now
+reach the handler. Closing a binding's scope while it is still being installed no longer leaves its function on the page.
