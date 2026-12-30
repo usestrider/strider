@@ -415,6 +415,38 @@ describe("BidiAdapter state", () => {
       yield* restore.realmsArrive("F2")
     }))
 
+  it.effect("drops a blank tab that closes while a page is restored", () =>
+    Effect.gen(function*() {
+      const restore = yield* restoring()
+      const { blanks } = Windows.of(restore.state)
+      blanks.add("T1")
+      yield* restore.asked
+      yield* restore.event("browsingContext.contextDestroyed", { ...restore.info("T1", ""), parent: null }, 9)
+      yield* restore.answer([])
+      yield* restore.restored
+      assert.isFalse(blanks.has("T1"))
+    }))
+
+  it.effect("follows a context parked as a possible blank tab while a page is restored", () =>
+    Effect.gen(function*() {
+      const restore = yield* restoring()
+      const { parked } = Windows.of(restore.state)
+      const info = { ...restore.info("T1", ""), parent: null, url: "about:blank", children: [] }
+      parked.push({
+        info: info as unknown as Windows.Held,
+        adopted: false,
+        listed: false,
+        at: 0
+      })
+      yield* restore.asked
+      yield* restore.event("browsingContext.contextCreated", restore.info("T1F", "T1"), 8)
+      assert.deepStrictEqual(parked[0]!.info.children.map((frame) => frame.context), ["T1F"])
+      yield* restore.event("browsingContext.contextDestroyed", info, 9)
+      yield* restore.answer([])
+      yield* restore.restored
+      assert.isEmpty(parked)
+    }))
+
   it.effect("drops a frame the restored page removed after its tree was read", () =>
     Effect.gen(function*() {
       const restore = yield* restoring()
