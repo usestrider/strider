@@ -602,7 +602,8 @@ export const dispatchInput = Effect.fnUntraced(
             if (to === navigable.page) return Effect.fail(pageGone(state, navigable.page))
             if (to.removed) return Effect.void
           }
-          return Effect.fail(Kit.protocolError(error))
+          // A page that is closing, or gone, explains any other failure too
+          return Effect.andThen(stillOpen(state, navigable.page), Effect.fail(Kit.protocolError(error)))
         })
       )
     })
