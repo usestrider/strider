@@ -1688,6 +1688,10 @@ export interface Page extends ReadonlyPage {
    *
    * **Details**
    *
+   * On Chromium, where the history entry moves only an iframe, the navigation returned is the iframe's: its
+   * `frame` is the iframe's id, and `page.url` stays the same. Where the entry moves several iframes, it is the first
+   * to start. It fails with `TargetGone` if that iframe is removed first.
+   *
    * A page that is slow to load is waited for within the operation's deadline.
    *
    * On Chromium and Firefox, dismissing a `beforeunload` prompt that holds the traversal fails with
@@ -1714,6 +1718,10 @@ export interface Page extends ReadonlyPage {
    * Goes forward one history entry; `None` when there is none.
    *
    * **Details**
+   *
+   * On Chromium, where the history entry moves only an iframe, the navigation returned is the iframe's: its
+   * `frame` is the iframe's id, and `page.url` stays the same. Where the entry moves several iframes, it is the first
+   * to start. It fails with `TargetGone` if that iframe is removed first.
    *
    * A page that is slow to load is waited for within the operation's deadline.
    *

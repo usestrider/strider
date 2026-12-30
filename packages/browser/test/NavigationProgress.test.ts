@@ -87,6 +87,166 @@ const setup = Effect.gen(function*() {
 const progress = (fold: Fold.Fold) => Option.getOrThrow(fold.progress(navigation))
 
 describe("a navigation's progress", () => {
+  it.effect("ends back when the iframe is removed after the command reply with no navigation outcome", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const waiting = yield* Deferred.make<void>()
+      const { attach, sink } = yield* Model.make()
+      const fake = yield* Fake.connect([], {
+        info: new Browser.Info(Fake.info),
+        capabilities: new Browser.CapabilitySet({ entries: Fake.capabilities })
+      })(sink)
+      const frame = "child" as Target.NavigableId
+      const model = yield* attach({
+        ...fake,
+        traverse: () =>
+          sink({
+            _tag: "NavigationStarted",
+            navigable: frame,
+            navigation,
+            url: "https://example.test/first" as Url.Url,
+            initiatedAs: "traversal",
+            sameDocument: false
+          }).pipe(Effect.as(Option.some(navigation)))
+      })
+      const browser = yield* BrowserImpl.make({
+        ...model,
+        navigation: (id) => model.navigation(id).pipe(Effect.tap(() => Deferred.succeed(waiting, undefined)))
+      })
+      const tab = yield* browser.newPage()
+      yield* sink({ _tag: "FrameAdded", frame, page: tab.id, parent: tab.id })
+      const back = yield* tab.back().pipe(Deadline.within("1 second"), Effect.flip, Effect.forkChild)
+      yield* Deferred.await(waiting)
+      yield* sink({
+        _tag: "NavigableRemoved",
+        navigable: frame,
+        reason: new Target.FrameDetached({}),
+        evidence: "cdp:Page.frameDetached"
+      })
+      yield* TestClock.adjust("1 second")
+      const error = yield* Fiber.join(back)
+      assert.strictEqual(error._tag, "TargetGone", String(error))
+      if (error._tag === "TargetGone") assert.deepStrictEqual(error.target, { _tag: "Frame", id: frame })
+    })).pipe(Effect.provideServiceEffect(BrowserClock.CurrentClock, Effect.map(Clock.Clock, BrowserClock.fromClock))))
+
+  const frame = "child" as Target.NavigableId
+  const url = "https://example.test/first" as Url.Url
+  const started = (id: PageNavigation.Id, navigable: Target.NavigableId): Adapter.Fact => ({
+    _tag: "NavigationStarted",
+    navigable,
+    navigation: id,
+    url,
+    initiatedAs: "traversal",
+    sameDocument: false
+  })
+  const removed = (navigable: Target.NavigableId, reason: Target.CloseReason): Adapter.Fact => ({
+    _tag: "NavigableRemoved",
+    navigable,
+    reason,
+    evidence: "cdp:Page.frameDetached"
+  })
+  const failed: Adapter.Fact = {
+    _tag: "NavigationEnded",
+    navigation,
+    outcome: { _tag: "Failed", error: "net::ERR_ABORTED", errorDocument: Option.none() },
+    evidence: "cdp:Network.loadingFailed"
+  }
+
+  /**
+   * A page with an iframe, whose `back()` the adapter answers after `replied`'s facts, and then the rest of the
+   * browser's facts once the caller waits.
+   */
+  const backInFrame = Effect.fnUntraced(
+    function*(replied: ReadonlyArray<Adapter.Fact>, waited: (tab: Target.NavigableId) => ReadonlyArray<Adapter.Fact>) {
+      const waiting = yield* Deferred.make<void>()
+      const { attach, sink } = yield* Model.make()
+      const fake = yield* Fake.connect([], {
+        info: new Browser.Info(Fake.info),
+        capabilities: new Browser.CapabilitySet({ entries: Fake.capabilities })
+      })(sink)
+      let tabId: Target.NavigableId
+      const model = yield* attach({
+        ...fake,
+        traverse: () =>
+          Effect.suspend(() =>
+            Effect.forEach([started(navigation, frame), ...replied], (fact) =>
+              sink(
+                fact._tag === "NavigableRemoved" && fact.navigable === page ? { ...fact, navigable: tabId } : fact
+              ), { discard: true })
+          ).pipe(Effect.as(Option.some(navigation)))
+      })
+      let entry: Model.NavigationEntry | undefined
+      const browser = yield* BrowserImpl.make({
+        ...model,
+        navigation: (id) =>
+          model.navigation(id).pipe(Effect.tap((found) => {
+            entry = found
+            return Deferred.succeed(waiting, undefined)
+          }))
+      })
+      const tab = yield* browser.newPage()
+      tabId = tab.id
+      yield* sink({ _tag: "FrameAdded", frame, page: tab.id, parent: tab.id })
+      const back = yield* tab.back().pipe(Deadline.within("1 second"), Effect.flip, Effect.forkChild)
+      yield* Deferred.await(waiting)
+      for (const fact of waited(tab.id)) yield* sink(fact)
+      yield* TestClock.adjust("1 second")
+      const error = yield* Fiber.join(back)
+      return { entry: entry!, error, model, tab: tab.id }
+    },
+    Effect.provideServiceEffect(BrowserClock.CurrentClock, Effect.map(Clock.Clock, BrowserClock.fromClock))
+  )
+
+  const gone = (error: unknown, target: unknown, reason?: string) => {
+    const found = error as Target.TargetGone
+    assert.strictEqual(found._tag, "TargetGone", String(error))
+    assert.deepStrictEqual(found.target, target)
+    if (reason !== undefined) assert.strictEqual(found.reason._tag, reason)
+  }
+  const others = Array.from({ length: 300 }, (_, index) => started(`other-${index}` as PageNavigation.Id, frame))
+
+  it.effect("ends back when the iframe is removed before the caller waits", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const { error } = yield* backInFrame([removed(frame, new Target.FrameDetached({}))], () => [])
+      gone(error, { _tag: "Frame", id: frame })
+    })))
+
+  it.effect("ends back when the removed iframe's start is no longer among the latest", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const { error } = yield* backInFrame([], () => [...others, removed(frame, new Target.FrameDetached({}))])
+      gone(error, { _tag: "Frame", id: frame })
+    })))
+
+  for (const first of ["with no outcome", "after a failure"] as const) {
+    it.effect(`blames the page, not its iframe, when a crash removes both (${first})`, () =>
+      Effect.scoped(Effect.gen(function*() {
+        const reason = new Target.PageCrashed({})
+        const { error, tab } = yield* backInFrame([], (tab) => [
+          ...(first === "after a failure" ? [failed] : []),
+          removed(frame, reason),
+          removed(tab, reason)
+        ])
+        gone(error, { _tag: "Page", id: tab }, "PageCrashed")
+      })))
+  }
+
+  it.effect("gives a waiting caller an outcome that arrives after its frame's removal", () =>
+    Effect.gen(function*() {
+      const fold = yield* setup
+      yield* fold.sink({ _tag: "FrameAdded", frame, page, parent: page })
+      yield* fold.sink(started(navigation, frame))
+      const entry = yield* fold.navigation(navigation)
+      yield* fold.sink(removed(frame, new Target.FrameDetached({})))
+      yield* fold.sink(failed)
+      assert.strictEqual((yield* Deferred.await(entry.outcome))._tag, "Failed")
+    }))
+
+  it.effect("keeps nothing of a removed iframe's traversal once the call ends", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const { entry, model } = yield* backInFrame([], () => [removed(frame, new Target.FrameDetached({}))])
+      assert.notStrictEqual(yield* model.navigation(navigation), entry)
+      assert.deepStrictEqual(model.progress(navigation), Option.none())
+    })))
+
   it.effect("releases a goto interrupted while the fold is registering its outcome wait", () =>
     Effect.scoped(Effect.gen(function*() {
       const acquiring = yield* Deferred.make<void>()

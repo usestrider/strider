@@ -72,6 +72,7 @@ import { overlays } from "./overlays.ts"
 import { pageConstructors } from "./pageConstructors.ts"
 import { scriptTags } from "./scriptTags.ts"
 import * as SharedContext from "./sharedContext.ts"
+import { subframeHistory } from "./subframeHistory.ts"
 
 const timeout = 60_000
 
@@ -272,6 +273,7 @@ export const contents = (
       animations(it)
       frameVisibility(name, it)
       garbage(name, it)
+      subframeHistory(name, it)
 
       it.effect("preserves viewport assertions while a locator handler is registered", () =>
         Effect.gen(function*() {
