@@ -8491,9 +8491,9 @@ document.getElementById("form").addEventListener("submit", (event) => {
             const { origin } = yield* site
             const page = yield* SharedContext.newPage
             yield* page.goto(fixtureUrl(origin, "first"), { waitUntil: "load" })
-            yield* page.goto(
-              fixtureUrl(origin, "<script>onbeforeunload = () => { history.replaceState({ y: 1 }, '') }</script>"),
-              { waitUntil: "load" }
+            yield* leaveFromPage(
+              page,
+              fixtureUrl(origin, "<script>onbeforeunload = () => { history.replaceState({ y: 1 }, '') }</script>")
             )
             const navigation = Option.getOrThrow(yield* page.back())
             assert.strictEqual(navigation._tag, "Restored")
