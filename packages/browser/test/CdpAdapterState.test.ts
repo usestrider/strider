@@ -1768,9 +1768,269 @@ describe("CDP input into an iframe that goes away", () => {
       yield* send([Input.buttonUp(input, "left")])
       input.buttons.delete("left")
       yield* Input.recover(input, send)
-      assert.deepStrictEqual(sent, ["page mousePressed", "page dragOver", "page dragCancel", "page mouseReleased"])
+      // The cancellation that was not answered is finished before the release
+      assert.deepStrictEqual(sent, [
+        "page mousePressed",
+        "page dragOver",
+        "page dragCancel",
+        "page dragCancel",
+        "page mouseReleased"
+      ])
       yield* send(Input.type(input, "Escape", "us")!)
-      assert.deepStrictEqual(sent.slice(4), ["page rawKeyDown", "page keyUp"])
+      assert.deepStrictEqual(sent.slice(5), ["page rawKeyDown", "page keyUp"])
+    }).pipe(Effect.scoped))
+
+  it.effect("cancels a drag whose Escape was cut short before the next key", () =>
+    Effect.gen(function*() {
+      const { page, sent, state, waiting } = yield* setup("never", "stays", true, undefined, "page dragOver")
+      const send = (events: ReadonlyArray<Adapter.InputEvent>) => CdpInput.dispatchInput(state, page.id, events)
+      state.drags.set(page.id, {
+        data: { items: [], dragOperationsMask: 1 },
+        entered: true,
+        at: { target: page.target, x: 20, y: 10 },
+        stale: false
+      })
+      const escape = yield* Effect.forkChild(send(Input.type(Input.make(), "Escape", "us")!))
+      yield* Deferred.await(waiting)
+      yield* Fiber.interrupt(escape)
+      yield* send(Input.type(Input.make(), "x", "us")!)
+      assert.deepStrictEqual(sent, ["page dragOver", "page dragCancel", "page keyDown", "page keyUp"])
+      assert.isFalse(state.drags.has(page.id))
+    }).pipe(Effect.scoped))
+
+  it.effect("cancels a drag announced after its release before a key press", () =>
+    Effect.gen(function*() {
+      const { page, sent, state } = yield* setup("never", "stays")
+      state.drags.set(page.id, {
+        data: { items: [], dragOperationsMask: 1 },
+        entered: false,
+        at: undefined,
+        stale: true
+      })
+      yield* CdpInput.dispatchInput(state, page.id, Input.type(Input.make(), "x", "us")!)
+      assert.deepStrictEqual(sent, ["page dragCancel", "page keyDown", "page keyUp"])
+      assert.isFalse(state.drags.has(page.id))
+    }).pipe(Effect.scoped))
+
+  /** A drag being canceled, on a page whose first `dragCancel` fails with `failure`. */
+  const canceling = Effect.fnUntraced(function*(failure: Protocol.ProtocolError["reason"]) {
+    const { page, sent, state } = yield* setup("never", "stays")
+    const session = page.target.session
+    const original = session.send
+    let failed = false
+    Object.assign(session, {
+      send: (command: Protocol.Command<string, unknown, unknown>) =>
+        original(command).pipe(Effect.andThen((reply) => {
+          if (failed || (command.params as { readonly type?: string }).type !== "dragCancel") {
+            return Effect.succeed(reply)
+          }
+          failed = true
+          return Effect.fail(new Protocol.ProtocolError({ reason: failure }))
+        }))
+    })
+    state.drags.set(page.id, {
+      data: { items: [], dragOperationsMask: 1 },
+      entered: true,
+      at: { target: page.target, x: 20, y: 10 },
+      stale: false,
+      canceling: true
+    })
+    const press = () => CdpInput.dispatchInput(state, page.id, Input.type(Input.make(), "x", "us")!)
+    return { page, sent, state, press }
+  })
+
+  it.effect("fails input as unsent while a drag's cancellation goes unanswered", () =>
+    Effect.gen(function*() {
+      const { page, press, sent, state } = yield* canceling(
+        new Protocol.NoReply({ method: "Input.dispatchDragEvent", timeout: Duration.millis(350) })
+      )
+      const error = yield* Effect.flip(press())
+      assert(error._tag === "AdapterError")
+      assert.isTrue(error.unsent)
+      assert.deepStrictEqual(sent, ["page dragCancel"])
+      assert.isTrue(state.drags.has(page.id))
+      yield* press()
+      assert.deepStrictEqual(sent.slice(1), ["page dragCancel", "page keyDown", "page keyUp"])
+      assert.isFalse(state.drags.has(page.id))
+    }).pipe(Effect.scoped))
+
+  it.effect("sends the input after a drag's cancellation is refused", () =>
+    Effect.gen(function*() {
+      const { page, press, sent, state } = yield* canceling(
+        new Protocol.Rejected({
+          method: "Input.dispatchDragEvent",
+          reason: "InvalidArgument",
+          code: -32000,
+          description: "refused"
+        })
+      )
+      yield* press()
+      assert.deepStrictEqual(sent, ["page dragCancel", "page keyDown", "page keyUp"])
+      assert.isFalse(state.drags.has(page.id))
+    }).pipe(Effect.scoped))
+
+  it.effect("sends a plain move after the source iframe goes during an interrupted release's dragEnter", () =>
+    Effect.gen(function*() {
+      const { child, frame, page, sent, state, waiting } = yield* setup(
+        "never",
+        "stays",
+        true,
+        undefined,
+        "page dragEnter"
+      )
+      const input = Input.make()
+      const send = (events: ReadonlyArray<Adapter.InputEvent>) => CdpInput.dispatchInput(state, page.id, events)
+      const handlers = CdpInput.register(Kit.handlers<State.Event>())
+      const original = child.session.send
+      // A capture listener stopped dragstart before the watcher saw it. Chromium announces the drag on the page
+      // during the only held move, so it is the release that sends dragEnter.
+      Object.assign(child.session, {
+        send: (command: Protocol.Command<string, unknown, unknown>) =>
+          original(command).pipe(Effect.tap(() =>
+            Effect.sync(() => {
+              const params = command.params as { readonly type?: string; readonly buttons?: number }
+              if (params.type !== "mouseMoved" || params.buttons !== 1) return
+              handlers.apply("Input.dragIntercepted", { data: { items: [], dragOperationsMask: 1 } }, {
+                state,
+                target: page.target,
+                received: 1
+              })
+            })
+          ))
+      })
+      const drag = Input.drag(input, { x: 150, y: 10 }, { x: 50, y: 10 }, 1)
+      const running = yield* Effect.forkChild(send(drag))
+      yield* Deferred.await(waiting)
+      Tree.removeFrame(state, frame, new Target.FrameDetached({}), "test")
+      yield* state.buffer.flush
+      yield* Fiber.interrupt(running)
+      Input.uncertain(input, "release interrupted", drag)
+      yield* Input.recover(input, send)
+      yield* send([mouse("move", 0)])
+      assert.strictEqual(sent.at(-1), "page mouseMoved")
+    }).pipe(Effect.scoped))
+
+  /** A page whose press went to the iframe and moved there, and what announces the drag Chromium started. */
+  const movedInFrame = Effect.fnUntraced(function*() {
+    const harness = yield* setup("never", "stays")
+    const { dispatch, page, state } = harness
+    yield* dispatch([mouse("down", 1), mouse("move", 1)], true)
+    const handlers = CdpInput.register(Kit.handlers<State.Event>())
+    const announce = () =>
+      handlers.apply("Input.dragIntercepted", { data: { items: [], dragOperationsMask: 1 } }, {
+        state,
+        target: page.target,
+        received: 1
+      })
+    const press = () => CdpInput.dispatchInput(state, page.id, Input.type(Input.make(), "x", "us")!)
+    return { ...harness, announce, press }
+  })
+
+  /** The same, with the drag announced while its press is held. */
+  const dragFromFrame = Effect.fnUntraced(function*() {
+    const harness = yield* movedInFrame()
+    harness.announce()
+    return harness
+  })
+
+  /** What the iframe was sent before the drag went on record. */
+  const moved = ["child mousePressed", "page Input.setInterceptDrags", "child mouseMoved"]
+
+  for (
+    const [next, events, written] of [
+      ["plain mouse move", Input.move(Input.make(), { x: 150, y: 10 }, 1), "child mouseMoved"],
+      ["wheel", [{ _tag: "Wheel", x: 150, y: 10, deltaX: 0, deltaY: 10, modifiers }], "child mouseWheel"],
+      [
+        "touch start",
+        [{ _tag: "Touch", type: "start", points: [{ id: 0, x: 150, y: 10 }], modifiers }],
+        "child touchStart"
+      ]
+    ] as const
+  ) {
+    it.effect(`cancels a released drag announced while locating the next ${next}`, () =>
+      Effect.gen(function*() {
+        const { announce, dispatch, page, sent, state } = yield* movedInFrame()
+        yield* dispatch([mouse("up", 0)], true)
+        const session = page.target.session
+        const original = session.send
+        // The announcement reaches the page session before the reply to the event's hit test.
+        Object.assign(session, {
+          send: (command: Protocol.Command<string, unknown, unknown>) =>
+            original(command).pipe(Effect.tap(() =>
+              Effect.sync(() => {
+                if (command.method === "DOM.getNodeForLocation") announce()
+              })
+            ))
+        })
+        const before = sent.length
+        yield* CdpInput.dispatchInput(state, page.id, events)
+        assert.deepStrictEqual(sent.slice(before), ["child dragCancel", written])
+      }).pipe(Effect.scoped))
+  }
+
+  it.effect("cancels a drag where its held move went when it is announced after another press", () =>
+    Effect.gen(function*() {
+      const { announce, dispatch, page, sent, state } = yield* movedInFrame()
+      yield* dispatch([mouse("up", 0)], true)
+      const send = (event: Adapter.InputEvent) => CdpInput.dispatchInput(state, page.id, [event], undefined, [])
+      yield* send(mouse("down", 1))
+      announce()
+      const before = sent.length
+      yield* send(mouse("up", 0))
+      assert.deepStrictEqual(sent.slice(before), ["child dragCancel", "page mouseReleased"])
+      assert.isFalse(state.drags.has(page.id))
+    }).pipe(Effect.scoped))
+
+  it.effect("cancels a drag where its press went once that iframe loads another document", () =>
+    Effect.gen(function*() {
+      const { frame, page, press, sent, state } = yield* dragFromFrame()
+      const load = (loaderId: string) =>
+        Tree.commit(
+          state,
+          frame,
+          { loaderId, url: "https://child.test/", origin: "https://child.test" },
+          () => ({ _tag: "Adopted" }),
+          undefined,
+          "test"
+        )
+      load("pressed")
+      load("next")
+      yield* state.buffer.flush
+      yield* press()
+      assert.deepStrictEqual(sent, [...moved, "child dragCancel", "page keyDown", "page keyUp"])
+      assert.isFalse(state.drags.has(page.id))
+    }).pipe(Effect.scoped))
+
+  it.effect("forgets a drag once the session its press went to ends", () =>
+    Effect.gen(function*() {
+      const { child, page, press, sent, state } = yield* dragFromFrame()
+      Targets.ended(state, child.session, new Protocol.SessionEnded({ why: "detached" }))
+      assert.isFalse(state.drags.has(page.id))
+      yield* press()
+      assert.deepStrictEqual(sent, [...moved, "page keyDown", "page keyUp"])
+    }).pipe(Effect.scoped))
+
+  it.effect("drops with the owed release of a drag cut short while entering its target", () =>
+    Effect.gen(function*() {
+      const { page, sent, state, waiting } = yield* setup("never", "stays", true, undefined, "page dragEnter")
+      const input = Input.make()
+      const send = (events: ReadonlyArray<Adapter.InputEvent>) => CdpInput.dispatchInput(state, page.id, events)
+      yield* send([Input.buttonDown(input, "left")])
+      input.buttons.add("left")
+      state.drags.set(page.id, {
+        data: { items: [], dragOperationsMask: 1 },
+        entered: false,
+        at: undefined,
+        stale: false
+      })
+      const events = [Input.buttonUp(input, "left")]
+      const release = yield* Effect.forkChild(send(events))
+      yield* Deferred.await(waiting)
+      yield* Fiber.interrupt(release)
+      Input.owe(input, "release interrupted", Input.owing(events))
+      yield* Input.recover(input, send)
+      assert.deepStrictEqual(sent, ["page mousePressed", "page dragEnter", "page drop"])
+      assert.isFalse(state.drags.has(page.id))
     }).pipe(Effect.scoped))
 
   for (
