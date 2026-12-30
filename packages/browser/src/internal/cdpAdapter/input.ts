@@ -1170,9 +1170,9 @@ export const dispatchInput = Effect.fnUntraced(
         modifiers: modifierBits(event.modifiers)
       })
     // Chromium waits for the page to draw before it forwards a touch, and can drop one that is waiting, unanswered,
-    // when a navigation replaces the page. So a tap's end is written as soon as its start is, before the page has seen
-    // the touch, and each is then answered on its own. Nothing interrupts between the two writes, which would leave
-    // the touch down. This works around Chromium
+    // when a navigation replaces the page. So a tap's end is written as soon as its start is, without waiting for the
+    // start's answer, and each is then answered on its own. No interruption or deadline leaves the end unwritten once
+    // the start is written, which would leave the touch down. This works around Chromium
     const tapTouch = <M extends string, P>(
       on: Aimed,
       start: Protocol.Command<M, P, void>,
@@ -1201,11 +1201,15 @@ export const dispatchInput = Effect.fnUntraced(
           const failed = starting.pollUnsafe()
           if (failed !== undefined && Exit.isFailure(failed)) return yield* failed
           onEnd()
-          const ending = yield* write([end], on.target.session, last).pipe(
-            pointerCommand(on.target),
-            Effect.interruptible,
-            Effect.forkScoped({ startImmediately: true })
-          )
+          // Both ways of sending finish the write whatever interrupts, where `write` sends one command that isn't the
+          // call's last with a write that can be interrupted
+          const ending = yield* (last
+            ? write([end], on.target.session, true)
+            : on.target.session.sendOrdered([end]).pipe(protocol(on.target.session))).pipe(
+              pointerCommand(on.target),
+              Effect.interruptible,
+              Effect.forkScoped({ startImmediately: true })
+            )
           yield* restore(Fiber.join(starting).pipe(Effect.andThen(Fiber.join(ending))))
         })
       ).pipe(
