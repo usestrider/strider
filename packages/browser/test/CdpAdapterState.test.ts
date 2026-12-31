@@ -19224,10 +19224,11 @@ describe("CDP carried header lifetime", () => {
         yield* Effect.yieldNow
       }
     })
-    const pause = (id: string, url: string, networkId: string) =>
+    const pause = (id: string, url: string, networkId: string, redirectedRequestId?: string) =>
       Effect.suspend(() => {
         handlers.apply("Fetch.requestPaused", {
           requestId: id,
+          redirectedRequestId,
           networkId,
           frameId: "T1",
           resourceType: "Fetch",
@@ -19309,6 +19310,61 @@ describe("CDP carried header lifetime", () => {
       jobs.add("job-1.1")
       yield* pause("job-2.0", `${origin}/unrelated`, "other")
       assert.strictEqual(state.carried.size, 1)
+    }).pipe(Effect.scoped))
+
+  it.effect("routes an aborted fetch's redirect without waiting for a worker's request event", () =>
+    Effect.gen(function*() {
+      const { fail, jobs, page, pause, state, target } = yield* continued()
+      const worker: State.TargetEntry = {
+        ...target,
+        kind: "worker",
+        targetId: "W1",
+        attachedBy: target,
+        page,
+        session: { ...session, key: "S2" as Protocol.SessionKey }
+      }
+      state.targets.set(worker.session, worker)
+      yield* Declare.declare(state, { _tag: "Page", page: page.id }, {
+        _tag: "Intercept",
+        patterns: [`${origin}/landed`],
+        phases: ["request"]
+      })
+      yield* fail(true)
+      // Chromium pauses the redirect after loadingFailed, with no further requestWillBeSent.
+      jobs.delete("job-1.0")
+      jobs.add("job-1.1")
+      yield* pause("job-1.1", `${origin}/landed`, "R", "job-1.0")
+      assert.strictEqual(state.undecidedPauses.size, 0)
+      assert.isTrue(
+        [...state.obligations.values()].some((entry) => entry._tag === "PausedRequest" && entry.requestId === "job-1.1")
+      )
+    }).pipe(Effect.scoped))
+
+  it.effect("drops a change renewed by a redirect route after the aborted request left history", () =>
+    Effect.gen(function*() {
+      const { fail, jobs, page, pause, state, target } = yield* continued()
+      yield* Declare.declare(state, { _tag: "Page", page: page.id }, {
+        _tag: "Intercept",
+        patterns: [`${origin}/landed`],
+        phases: ["request"]
+      })
+      yield* fail(true)
+      for (let i = 0; i < Retired.finishedRequests; i++) state.retire(`later ${i}`)
+      assert.isFalse(state.requests.has(State.requestKey(target, "R")))
+      jobs.delete("job-1.0")
+      jobs.add("job-1.1")
+      yield* pause("job-1.1", `${origin}/landed`, "R", "job-1.0")
+      const held = [...state.obligations.values()].find((entry) =>
+        entry._tag === "PausedRequest" && entry.requestId === "job-1.1"
+      )!
+      yield* Obligations.resolve(state, held.id, {
+        _tag: "Continue",
+        overrides: Option.some({ headers: { "x-carry": "1", "x-other": "2" } })
+      })
+      jobs.clear()
+      yield* pause("job-2.0", `${origin}/unrelated`, "other")
+      assert.strictEqual(state.carried.size, 0)
+      assert.isFalse(target.catchesAllRequests)
     }).pipe(Effect.scoped))
 
   it.effect("asks about the hop a redirect's pause moved the request to, which no route wants", () =>
