@@ -83,6 +83,16 @@ const unansweredByDialog = <A, E, R>(call: Effect.Effect<A, E, R>) =>
     Effect.map((error) => assert.match(String(error), /hasn't answered since Strider attached.*dialog/i))
   )
 
+/** Checks that `inspect` fails at once on a page whose undecided alert keeps its world from being made. */
+const refusedInspect = (tab: Page.ObservedPage) =>
+  Effect.scoped(tab.inspect).pipe(
+    Deadline.within("1 second"),
+    Effect.flip,
+    Effect.map((error) =>
+      assert(error._tag === "PageError" && error.reason._tag === "PromptBlocking", String(error))
+    )
+  )
+
 describe("Chromium connected frames", () => {
   it.live(
     "a client that connects sees a page's existing same-site, cross-site, and nested frames",
@@ -273,10 +283,10 @@ describe("Chromium connected frames", () => {
     timeout
   )
   it.live(
-    "an undecided alert blocks evaluation, frame resolution and storage export but allows an existing world to be inspected",
+    "an undecided alert blocks evaluation, frame resolution, storage export and a first inspect, but not one whose world exists or can be made",
     () =>
       Effect.gen(function*() {
-        const { origin } = yield* site
+        const { crossSite, origin } = yield* site
         const { endpoint } = yield* startable.start
         const browser = yield* connect(endpoint)
         const known = new Set((yield* browser.pages).map((page) => page.id))
@@ -300,7 +310,8 @@ describe("Chromium connected frames", () => {
           yield* page.status.waitFor((status) => status._tag === "Open" && Option.isSome(status.prompt))
         })
 
-        const page = yield* (yield* openTab("evaluated")).control
+        const evaluated = yield* openTab("evaluated")
+        const page = yield* evaluated.control
         yield* alertOn(page)
         const error = yield* page.evaluate(() => document.readyState).pipe(Deadline.within("2 seconds"), Effect.flip)
         assert(error._tag === "PageError" && error.reason._tag === "PromptBlocking", String(error))
@@ -325,6 +336,32 @@ describe("Chromium connected frames", () => {
         yield* Effect.scoped(inspected.inspect)
         yield* alertOn(yield* inspected.control)
         yield* Effect.scoped(inspected.inspect).pipe(Deadline.within("2 seconds"))
+
+        // The locator read above made no world in this document: it was refused before asking
+        yield* refusedInspect(evaluated)
+
+        /** A tab showing an alert that `steps`' last document opens, in iframes each inside the one before. */
+        const framedAlert = Effect.fnUntraced(function*(name: string, ...steps: ReadonlyArray<string>) {
+          const tab = yield* openTab(name)
+          const inner = steps.reduceRight(
+            (child, origin) => fixtureUrl(origin, child === "" ? `<script>alert("x")</script>` : frame(child)),
+            ""
+          )
+          const control = yield* tab.control
+          yield* control.evaluateInMainWorld((url) => {
+            setTimeout(() => {
+              document.querySelector("iframe")!.src = url
+            }, 0)
+          }, inner)
+          yield* control.status.waitFor((status) => status._tag === "Open" && Option.isSome(status.prompt))
+          return tab
+        })
+        // A same-site one blocks the page's process, out of process or not
+        yield* refusedInspect(yield* framedAlert("same-site", origin))
+        yield* refusedInspect(yield* framedAlert("nested", crossSite, origin))
+        // A cross-site iframe runs in another process, so its alert leaves the page's world to be made. Last, since
+        // other tabs' iframes of that site may share the process it blocks
+        yield* Effect.scoped((yield* framedAlert("cross-site", crossSite)).inspect).pipe(Deadline.within("2 seconds"))
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
     timeout
   )
