@@ -196,3 +196,25 @@ describe("WebKit service-worker script ownership", () => {
       )
     }).pipe(Effect.scoped))
 })
+
+describe("WebKit requests a target's end leaves", () => {
+  it.effect("retires the request it marks finished, so its record can be forgotten", () =>
+    Effect.gen(function*() {
+      const f = yield* fixture()
+      const retired: Array<string> = []
+      Object.assign(f.state, { retire: (key: string) => void retired.push(key) })
+      yield* f.send("Network.requestWillBeSent", {
+        requestId: "2",
+        frameId: "frame",
+        loaderId: "loader",
+        type: "Fetch",
+        timestamp: 1,
+        walltime: 100,
+        initiator: { type: "other" },
+        request: { url: "http://localhost/held", method: "GET", headers: {} }
+      })
+      const key = [...f.state.requests.keys()][0]!
+      yield* f.state.buffer.run(() => Targets.endedEvent(f.event, { why: "targetClosed" } as never))
+      assert.include(retired, key)
+    }).pipe(Effect.scoped))
+})

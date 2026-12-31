@@ -3,6 +3,7 @@
  * ended gets `Gone`, never `Foreign`; a handle it doesn't hold fails as `Gone` rather than being sent empty; and
  * base64 the browser sent that doesn't decode fails rather than giving empty bytes.
  */
+import * as Retired from "../src/internal/retired.ts"
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import { assert, describe, it } from "@effect/vitest"
 import { Browser, type WebSocketRoute } from "@usestrider/browser"
@@ -19143,3 +19144,26 @@ describe("BidiAdapter traversal that moves an iframe", () => {
       }))
   }
 })
+
+describe("BiDi requests of a removed navigable", () => {
+  it.effect("forgets one Firefox reports no end for once enough newer ones have ended", () =>
+    Effect.gen(function*() {
+      const { page, state } = yield* withPage()
+      const url = "http://example.test/held"
+      Network.register(Kit.handlers<State.Event>()).apply("network.beforeRequestSent", {
+        context: "C1",
+        navigation: null,
+        url,
+        timestamp: 1,
+        redirectCount: 0,
+        isBlocked: false,
+        request: { request: "held", url, method: "GET", headers: [], destination: "", bodySize: 0 }
+      }, { state })
+      const hop = state.requests.get("held")!.hop
+      Tree.removeNavigable(state, page, new Target.PageClosed({ by: "script" }), "test")
+      for (let i = 0; i < Retired.finishedRequests; i++) state.retire(`later ${i}`)
+      assert.isFalse(state.requests.has("held"))
+      assert.isFalse(state.hops.has(hop))
+    }).pipe(Effect.scoped))
+})
+
