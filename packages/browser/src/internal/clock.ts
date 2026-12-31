@@ -40,8 +40,9 @@
  * - **A page restored from the back/forward cache** ran nothing while it was cached and runs no init script again, so a
  *   restore step brings its documents to the timeline: one jump by the time they missed, so each timer that came due
  *   fires once, then the timeline's mode and time. For that the timeline counts what operations have moved it forward
- *   and the real time it has run, and each document records how much of both it has had. A clock that runs counts its
- *   own real time while cached. An operation carries what its documents should have had before it, so one that
+ *   and the real time it has spent running and paused, and each document records how much of each it has had. A
+ *   document whose clock was running counts real time while cached, so what the timeline spent paused is taken off
+ *   it, which can take its `performance.now()` back. An operation carries what its documents should have had before it, so one that
  *   reaches a restored document before the step does catches it up first.
  * - **Workers**, when installed with `workers: true`: the init script runs in the scope's dedicated
  *   workers too, and each operation reaches the current ones as it reaches documents.
@@ -83,8 +84,9 @@ export interface Marks {
   readonly from: State
   /** The milliseconds operations have moved the timeline forward since then. */
   readonly skipped: number
-  /** The real milliseconds the timeline has run since then. */
+  /** The real milliseconds the timeline has spent running since then, and paused. */
   readonly ran: number
+  readonly paused: number
 }
 
 /** What an operation carries to a document: its version, and the timeline before it and after. */
@@ -217,6 +219,8 @@ const shim = (
     readonly callback: (...args: Array<unknown>) => void
     readonly args: Array<unknown>
     readonly every: number | undefined
+    /** How long it was set to wait: it is never due later than that from now. */
+    readonly wait: number
     readonly frame: boolean
   }
   let state: State = initial
@@ -404,6 +408,7 @@ const shim = (
       callback: callable(callback),
       args,
       every: every ? Math.max(1, wait) : undefined,
+      wait: every ? Math.max(1, wait) : wait,
       frame
     }
     if (frame && state.mode !== "controlled") queueFrame(timer)
@@ -687,19 +692,27 @@ const shim = (
   }
   /**
    * Brings the document to a newer state of the timeline: what it missed passes in one jump, then it takes the state.
-   * A later install's time is taken as it is, then what passed since that install.
+   * A later install's time is taken as it is, then what passed since that install. A running document counted the real
+   * time itself, a pause's included, which the jump takes off again: back, if the timeline moved less than it paused.
    */
   const catchUp = async (next: State, at: number, to: Marks) => {
     if (at <= current) return
     current = at
+    // Whether this document's time went on with real time while it was out of reach
+    let counted = state.mode !== "controlled"
     if (to.install !== had.install) {
+      // A controlled install counts its time from 0 here, whatever the document counted before
+      counted &&= to.from.mode !== "controlled"
       become(to.from, true)
-      had = { install: to.install, from: to.from, skipped: 0, ran: 0 }
+      had = { install: to.install, from: to.from, skipped: 0, ran: 0, paused: 0 }
     }
-    // A running clock counted the real time itself
-    const missed = to.skipped - had.skipped + (state.mode === "controlled" ? to.ran - had.ran : 0)
+    const missed = to.skipped - had.skipped + (counted ? had.paused - to.paused : to.ran - had.ran)
     had = to
-    if (missed > 0) await jump(missed)
+    // Back, a timer set or rearmed since the restore, on the time the pause inflated, would wait the pause too
+    if (missed < 0) {
+      for (const timer of timers.values()) timer.at = Math.min(timer.at, perf() + missed + timer.wait)
+    }
+    if (missed !== 0) await jump(missed)
     become(next, false)
   }
   /** Runs an operation, in a document that first takes what it missed before it. */
@@ -810,9 +823,10 @@ interface Installed {
   readonly from: State
   /** The milliseconds operations have moved the timeline forward. */
   skipped: number
-  /** The real milliseconds it had run when it was last paused, and since when it has been running, if it is. */
+  /** The real milliseconds it had spent running and paused when it last went from one to the other, and when. */
   ran: number
-  since: number | undefined
+  paused: number
+  since: number
   /** Whether the scope's dedicated workers get it too. */
   readonly workers: boolean
   /** The scope `install` returned the registration of. */
@@ -833,12 +847,16 @@ export interface Owner {
 }
 
 /** The timeline's marks as of `now`. */
-const marksAt = (installed: Installed, now: number): Marks => ({
-  install: installed.install,
-  from: installed.from,
-  skipped: installed.skipped,
-  ran: installed.ran + (installed.since === undefined ? 0 : now - installed.since)
-})
+const marksAt = (installed: Installed, now: number): Marks => {
+  const paused = installed.state.mode === "controlled"
+  return {
+    install: installed.install,
+    from: installed.from,
+    skipped: installed.skipped,
+    ran: installed.ran + (paused ? 0 : now - installed.since),
+    paused: installed.paused + (paused ? now - installed.since : 0)
+  }
+}
 
 /** Every timeline of a connection, by what owns it: a page's entry or a context's. The runtime holds them. */
 export type Timelines = WeakMap<object, {
@@ -1085,13 +1103,13 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
       const before = marksAt(installed, now)
       installed.version++
       latest = installed.version
+      if ((previousState.mode === "controlled") !== (next.mode === "controlled")) {
+        installed.ran = before.ran
+        installed.paused = before.paused
+        installed.since = now
+      }
       installed.state = next
       installed.skipped += skipped
-      if (next.mode !== "controlled") installed.since ??= now
-      else if (installed.since !== undefined) {
-        installed.ran += now - installed.since
-        installed.since = undefined
-      }
       const sync = { at: installed.version, state: previousState, before, after: marksAt(installed, now) }
       // The page stops waiting for its own tasks once the operation's time is up, so its clock stays usable
       const budget = Option.match(yield* Deadline.remaining, {
@@ -1168,7 +1186,8 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
           from: state,
           skipped: 0,
           ran: 0,
-          since: state.mode === "controlled" ? undefined : Date.now(),
+          paused: 0,
+          since: Date.now(),
           workers,
           scope,
           script: scope
