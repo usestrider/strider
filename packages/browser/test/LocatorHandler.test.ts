@@ -107,6 +107,7 @@ const fixture = (expectationMiss = false, isolatedWorlds = false, asyncRounds = 
   let visible = true
   let visibility: (() => boolean) | undefined
   let nextActionBlocker: Engine.NotReady | undefined
+  let cooperation: ((command: Engine.CooperativeCommand) => Engine.CooperativeResponse | undefined) | undefined
   const decisions: Array<string> = []
   let hiddenWait: Effect.Effect<void> = Effect.void
   let hiddenHandler:
@@ -188,6 +189,7 @@ const fixture = (expectationMiss = false, isolatedWorlds = false, asyncRounds = 
               }
               nextActionBlocker = undefined
             }
+            response = cooperation?.(request) ?? response
           } else if (request.op === "change") {
             response = { _tag: "Watching", changed: false, token: request.next }
           } else if (request.op === "unwatch") {
@@ -219,6 +221,10 @@ const fixture = (expectationMiss = false, isolatedWorlds = false, asyncRounds = 
     layer,
     requests,
     decisions,
+    /** Sees each command of a cooperative round, and may answer it in the page's place. */
+    onCooperate: (answer: typeof cooperation) => {
+      cooperation = answer
+    },
     blockNextAction: (reason: Engine.NotReady) => {
       nextActionBlocker = reason
     },
@@ -610,6 +616,58 @@ await runtime.dispose()
       assert.isFalse(f.requests.some((request) => request.request === "start"))
     }).pipe(Effect.scoped, Effect.provide(f.layer))
   })
+
+  for (const lost of ["outlasts its round", "has its round routed again"] as const) {
+    it.effect(`drops an action's stability samples when a handler ${lost}`, () => {
+      const f = fixture()
+      const sample = (still: number): Engine.StabilitySamples => ({
+        element: "target",
+        box: { x: 0, y: 0, width: 1, height: 1 },
+        still,
+        taken: still,
+        timed: false,
+        sampledAt: 0
+      })
+      const unready = (samples?: Engine.StabilitySamples): Engine.CooperativeResponse => ({
+        _tag: "Done",
+        response: {
+          _tag: "NotReady",
+          reason: { _tag: "NotStable" },
+          history: [],
+          scrolled: false,
+          checked: false,
+          ...(samples === undefined ? {} : { samples })
+        }
+      })
+      // The handler runs in the second round, which then answers without having checked or sampled anything, or is
+      // gone from the page
+      const answers: Array<Engine.CooperativeResponse> = [
+        unready(sample(1)),
+        lost === "outlasts its round" ? unready() : { _tag: "Departed" },
+        unready(sample(2))
+      ]
+      const carried: Array<Engine.StabilitySamples | undefined> = []
+      f.onCooperate((command) => {
+        if (command.command === "start" && command.request.op === "act") carried.push(command.request.samples)
+        return command.command === "resume" ? answers.shift() : undefined
+      })
+      return Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        let probes = 0
+        let calls = 0
+        f.setVisibility(() => ++probes === 2)
+        yield* page.addLocatorHandler(page.locator("#overlay"), () =>
+          Effect.sync(() => {
+            calls++
+            f.setVisibility(() => false)
+            f.hide()
+          }))
+        yield* page.locator("#target").hover({ trial: true })
+        assert.strictEqual(calls, 1)
+        assert.deepStrictEqual(carried.slice(0, 4), [undefined, sample(1), undefined, sample(2)])
+      }).pipe(Effect.scoped, Effect.provide(f.layer))
+    })
+  }
 
   it.effect("restarts a final check before calling a callback that needs the input permit", () => {
     const f = fixture()
