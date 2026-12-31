@@ -1661,6 +1661,24 @@ describe("BiDi input that closes its page", () => {
       assert.strictEqual(error.reason._tag === "Gone" && error.reason.reason._tag, "ModelUnavailable", error.message)
     }))
 
+  it.effect("fails a click as the page gone when the connection drops under its lookup, with nothing sent", () =>
+    Effect.gen(function*() {
+      const sent: Array<string> = []
+      const { page, state } = yield* crossSiteFrame((command) =>
+        Effect.suspend(() => {
+          sent.push(command.method)
+          return Effect.fail(
+            new Protocol.ProtocolError({ reason: new Protocol.SessionEnded({ why: "connectionLost" }) })
+          )
+        })
+      )
+      // Input that names no frame looks up what is under its point before it writes anything
+      const error = yield* Effect.flip(dispatchInput(state, page.id, click as ReadonlyArray<Adapter.InputEvent>))
+      assert.notInclude(sent, "input.performActions")
+      assert.strictEqual(error.reason._tag === "Gone" && error.reason.reason._tag, "ConnectionLost", error.message)
+      assert.isTrue(error.unsent)
+    }))
+
   it.effect("completes a Shift-click whose page closes before Shift's release", () =>
     Effect.gen(function*() {
       const { exit } = yield* dispatching("page", shiftClick, closedBefore((action) => action === "keyUp"))

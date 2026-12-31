@@ -8801,13 +8801,7 @@ describe("CDP closed-shadow drag watching", () => {
       const lostError = yield* CdpInput.dispatchInput(state, page.id, [
         { _tag: "Mouse", type: "move", x: 30, y: 30, button: "left", buttons: 1, clickCount: 0, modifiers }
       ]).pipe(Effect.flip)
-      assert.strictEqual(lostError.reason._tag, "Protocol")
-      if (lostError.reason._tag === "Protocol") {
-        assert.strictEqual(lostError.reason.error.reason._tag, "SessionEnded")
-        if (lostError.reason.error.reason._tag === "SessionEnded") {
-          assert.strictEqual(lostError.reason.error.reason.why, "connectionLost")
-        }
-      }
+      assert.strictEqual(lostError.reason._tag === "Gone" && lostError.reason.reason._tag, "ConnectionLost")
     }).pipe(Effect.scoped))
 
   for (const arrival of ["inDrags", "inHeldAnnouncements"] as const) {

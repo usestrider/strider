@@ -183,7 +183,11 @@ const finishCancel = Effect.fnUntraced(function*(state: State, page: PageEntry) 
   if (drag === undefined || (drag.canceling !== true && !drag.stale)) return
   const at = cancelPoint(state, drag) ?? { target: page.target, x: -1, y: -1 }
   yield* dragCancel(drag, at).pipe(
-    Effect.catch((error) => error.reason._tag === "NoReply" ? Effect.fail(Kit.protocolError(error)) : Effect.void)
+    Effect.catch((error) =>
+      error.reason._tag === "NoReply" || Kit.isLost(error)
+        ? Effect.fail(Kit.protocolError(error))
+        : Effect.void
+    )
   )
   if (state.drags.get(page.id) === drag) state.drags.delete(page.id)
 })
@@ -959,15 +963,13 @@ export const dispatchInput = Effect.fnUntraced(
             return found
           })
         )
-    // The page's own session ending under a command, or any session with the connection lost, fails as the page
-    // gone, for the reason it ends with; a frame's session ending alone is the protocol's error, which its detaching
-    // takes back below
+    // The page's own session ending under a command fails as the page gone, for the reason it ends with; a frame's
+    // session ending alone is the protocol's error, which its detaching takes back below
     const protocol = (session: ProtocolClient.Session) => <A, R>(effect: Effect.Effect<A, Protocol.ProtocolError, R>) =>
       Effect.mapError(
         effect,
         (error) =>
-          error.reason._tag === "SessionEnded" &&
-            (session === page.target.session || error.reason.why === "connectionLost")
+          error.reason._tag === "SessionEnded" && session === page.target.session
             ? Kit.gone({ _tag: "Page", id: page.id }, pageEnd(state, page, error))
             : Kit.protocolError(error)
       )
@@ -1786,7 +1788,16 @@ export const dispatchInput = Effect.fnUntraced(
       yield* waitInputDelivered(state, "Input.dispatchInput", events)
     }
     if (frameEnded) return { presses }
-  }
+  },
+  (effect, state, id) =>
+    Kit.reportingLost(
+      effect,
+      id,
+      state,
+      state.endedPages,
+      // A lost model was the page's where its own session ended with it, which the model has heard of by now
+      Effect.map(state.buffer.delivered, () => state.endedPages.get(id)?._tag === "ModelUnavailable")
+    )
 )
 
 export const contentFrame = Effect.fnUntraced(function*(state: State, node: Adapter.NodeBinding) {

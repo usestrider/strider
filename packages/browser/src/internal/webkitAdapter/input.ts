@@ -21,7 +21,6 @@ import {
   closingReason,
   documentOf,
   type FrameEntry,
-  goneLost,
   pageOf,
   reportingGone,
   type State,
@@ -238,16 +237,13 @@ export const dispatchInputLaunched = Effect.fnUntraced(
       Effect.ignore
     )
     // The sequence names only the page's window, so a window Automation no longer has is the page gone, as when a
-    // press whose handler closes the page leaves its release. The page's own end may not have been seen yet. A lost
-    // connection or model is the page gone too, for that reason
+    // press whose handler closes the page leaves its release. The page's own end may not have been seen yet
     const failed = (error: Protocol.ProtocolError) =>
       error.reason._tag === "Rejected" && error.reason.reason === "NoSuchTarget"
         ? Kit.gone(
           { _tag: "Page", id: page.id },
           state.endedPages.get(page.id) ?? closingReason(state, page) ?? new L1Target.PageClosed({ by: "script" })
         )
-        : Kit.isLost(error)
-        ? goneLost(state, page, error)
         : Kit.protocolError(error)
     const flush = Effect.suspend(() => {
       if (steps.length === 0) return Effect.void
@@ -273,7 +269,7 @@ export const dispatchInputLaunched = Effect.fnUntraced(
         // Every event was accepted, so a wait that fails or is interrupted from here owes none of them again
         Effect.andThen(
           settleDialog(state, page, handle, process).pipe(
-            Effect.mapError(failed),
+            Effect.mapError(Kit.protocolError),
             Effect.onExit((exit) =>
               Exit.isFailure(exit) ? Effect.sync(() => Gestures.acknowledged(events)) : Effect.void
             )
@@ -331,7 +327,8 @@ export const dispatchInputLaunched = Effect.fnUntraced(
     }
     yield* flush
     if (page.target !== undefined) yield* waitFrameDiscovery(state, page.target)
-  }
+  },
+  (effect, state, id) => Kit.reportingLost(effect, id, state, state.endedPages)
 )
 
 // ── Frames and nodes ──────────────────────────────────────────────────────────────────────────────────────
