@@ -9122,10 +9122,79 @@ describe("CDP popup attachment", () => {
       }).pipe(Effect.scoped)
     ))
 
+  it.effect("fails a hover when the connection drops as the pointer leaves a cross-site iframe", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const { adapter, attach, attachIframe, browser, commands, frameIds, withheld } = yield* popupHarness(
+          "attached",
+          {}
+        )
+        const page = yield* attach("S1", "T1", false)
+        yield* attachIframe("S1", "S2", "F1", "T1")
+        yield* drain
+        const frame = frameIds.at(-1)!
+        yield* adapter.dispatchInput(
+          page,
+          Input.move(Input.make(), point, 1, []),
+          { frame, matrix: Matrix.translation(0, 0), path: [{ frame, matrix: Matrix.translation(0, 0) }] },
+          [frame]
+        )
+        withheld.add("Input.dispatchMouseEvent:mouseMoved")
+        commands.length = 0
+        const acting = yield* adapter.dispatchInput(page, Input.move(Input.make(), point, 1, []), undefined, [page])
+          .pipe(Effect.exit, Effect.forkScoped)
+        yield* drain
+        assert.include(commands.at(-1)!.params, { type: "mouseMoved", x: -1, y: -1 })
+        assert.strictEqual(commands.at(-1)!.sessionId, "S2")
+        assert.isUndefined(acting.pollUnsafe())
+        yield* browser.lose("test disconnect")
+        yield* drain
+        assertLost(yield* Fiber.join(acting), "ConnectionLost")
+      }).pipe(Effect.scoped)
+    ))
+
+  it.effect("fails a drop when the connection goes under the intercepted drag's release", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const { adapter, attach, browser, commands, withheld } = yield* popupHarness("attached", {})
+        const page = yield* attach("S1", "T1", false)
+        yield* drain
+        const input = Input.make()
+        input.position = point
+        const dispatch = (events: ReadonlyArray<Adapter.InputEvent>) =>
+          adapter.dispatchInput(page, events, undefined, [page])
+        yield* dispatch([Input.buttonDown(input, "left")])
+        input.buttons.add("left")
+        const to = { x: 50, y: 10 }
+        yield* dispatch(Input.move(input, to, 1))
+        input.position = to
+        yield* browser.receive({
+          sessionId: "S1",
+          method: "Input.dragIntercepted",
+          params: { data: { items: [], dragOperationsMask: 1 } }
+        })
+        yield* drain
+        withheld.add("Input.dispatchDragEvent:drop")
+        const acting = yield* dispatch([Input.buttonUp(input, "left")]).pipe(Effect.exit, Effect.forkScoped)
+        yield* drain
+        assert.include(commands.at(-1)!.params, { type: "drop" })
+        assert.isUndefined(acting.pollUnsafe())
+        yield* browser.lose("test disconnect")
+        yield* drain
+        assertLost(yield* Fiber.join(acting), "ConnectionLost")
+      }).pipe(Effect.scoped)
+    ))
+
   for (
-    const [title, last] of [["held move", "mouseMoved"], ["release", "mouseReleased"]] as const
+    const [title, last, frequent] of [
+      ["held move", "mouseMoved", false],
+      ["release", "mouseReleased", false],
+      ["held move", "mouseMoved", true],
+      ["release", "mouseReleased", true]
+    ] as const
   ) {
-    it.effect(`fails a ${title} over a cross-site iframe when the connection drops under it`, () =>
+    const suffix = frequent ? " with frequent yields" : ""
+    it.effect(`fails a ${title} over a cross-site iframe when the connection drops under it${suffix}`, () =>
       withProtocolScheduler((drain) =>
         Effect.gen(function*() {
           const { adapter, attach, attachIframe, browser, commands, frameIds, withheld } = yield* popupHarness(
@@ -9147,7 +9216,10 @@ describe("CDP popup attachment", () => {
           withheld.add(`Input.dispatchMouseEvent:${last}`)
           commands.length = 0
           const events = last === "mouseMoved" ? move : [Input.buttonUp(input, "left")]
-          const acting = yield* dispatch(events).pipe(Effect.exit, Effect.forkScoped)
+          // Let the iframe's end run while the command's failure is still propagating.
+          const sending = dispatch(events)
+          const acting = yield* (frequent ? Effect.provideService(sending, Scheduler.MaxOpsBeforeYield, 10) : sending)
+            .pipe(Effect.exit, Effect.forkScoped)
           yield* drain
           assert.include(commands.at(-1)!.params, { type: last })
           assert.strictEqual(commands.at(-1)!.sessionId, "S1")
