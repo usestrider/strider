@@ -25,10 +25,10 @@ import * as Timing from "../requestTiming.ts"
 import * as Urls from "../urls.ts"
 import * as Carried from "./carried.ts"
 import { carryIntercepts } from "./declare.ts"
+import * as InFlight from "./inFlight.ts"
 import { postData, resourceTypes } from "./mapping.ts"
 import * as Moving from "./moving.ts"
 import { emitResponse, mayMissExtraInfo, release, releaseIfExtraInfoMayBeMissing, servedBy } from "./responses.ts"
-import * as InFlight from "./inFlight.ts"
 import {
   collecting,
   credentialsScope,

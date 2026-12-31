@@ -34,8 +34,8 @@ import * as ProtocolClient from "../protocolClient.ts"
 import * as TimeZone from "../timeZone.ts"
 import * as WorldNames from "../worldNames.ts"
 import * as HostBridge from "./hostBridge.ts"
-import { dialogOpen, navigationPending, releaseOn } from "./release.ts"
 import * as InFlight from "./inFlight.ts"
+import { dialogOpen, navigationPending, releaseOn } from "./release.ts"
 import {
   autoAttachLock,
   type ContextEntry,

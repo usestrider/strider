@@ -137,7 +137,10 @@ export const redirected = (state: State, request: RequestEntry) => {
   state.buffer.later(send(state, request, kept))
 }
 
-export const received = (kept: KeptBody, params: { readonly data?: string | undefined; readonly dataLength: number }) => {
+export const received = (
+  kept: KeptBody,
+  params: { readonly data?: string | undefined; readonly dataLength: number }
+) => {
   if (params.data !== undefined) {
     const chunk = decode(params.data)
     kept.received += chunk.length

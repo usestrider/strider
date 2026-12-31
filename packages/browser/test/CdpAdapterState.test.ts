@@ -26946,10 +26946,12 @@ describe("CDP bodies under way as Chromium starts keeping them", () => {
       const registration = state.ids.registration()
       state.registry.add(where, heldBodies(maxBytes), registration)
       yield* Declare.reconcileTarget(state, target, page)
-      return Effect.suspend(() => {
-        state.registry.remove(registration)
-        return Declare.reconcileTarget(state, target, page)
-      })
+      return {
+        release: Effect.suspend(() => {
+          state.registry.remove(registration)
+          return Declare.reconcileTarget(state, target, page)
+        })
+      }
     })
     const respond = () =>
       handlers.apply("Network.responseReceived", {
@@ -27059,7 +27061,7 @@ describe("CDP bodies under way as Chromium starts keeping them", () => {
   it.effect("frees the bytes once no collection covers the page", () =>
     Effect.gen(function*() {
       const { collect, data, finish, read, respond, state, streamed } = yield* underWay("Fetch")
-      const release = yield* collect
+      const { release } = yield* collect
       yield* Deferred.succeed(streamed, "first")
       respond()
       data("last")
