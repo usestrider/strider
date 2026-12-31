@@ -663,10 +663,11 @@ const ask = (state: State, kept: KeptFrame): Effect.Effect<void> => {
 
 /**
  * Waits until the sessions asked for on the iframes and workers of the document a page goes back, or forward, to are
- * listening. That is any cached document left at `url`, or at a URL not known. The wait covers each iframe's attach and setup, each cached worker's first setup, and what is attached again as a page is left again. A
- * worker is reported before the answer that sets up what started it, so each round looks for those the last one
- * reported. It ends early for what goes, and altogether once the page ends or a dialog is open. It can't hold back a
- * page that goes back by itself.
+ * listening. That is each cached document left at `url`, or at a URL not known. The wait covers each iframe's attach and
+ * setup, each cached worker's first setup, and what is attached again as a page is left again. A worker is reported
+ * before the answer that sets up what started it, so each round looks for those the last one reported. It ends early for
+ * what goes, and altogether once the page ends or a dialog is open on it. It can't hold back a page that goes back by
+ * itself.
  */
 export const cachedListening = (state: State, page: PageEntry, url: string): Effect.Effect<void> =>
   Effect.suspend(() => {

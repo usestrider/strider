@@ -1713,8 +1713,8 @@ export interface Page extends ReadonlyPage {
    * On Chromium and Firefox, dismissing a `beforeunload` prompt that holds the traversal fails with
    * `NavigationCanceled` and `why: "beforeunload"`. The current history entry and document stay active.
    *
-   * On Chromium, it first waits for Strider to finish attaching to the cross-site iframes of pages in the
-   * back/forward cache, and to their workers.
+   * On Chromium, it first waits for Strider to finish attaching to the cross-site iframes of the page it goes
+   * back to, and to their workers.
    *
    * **Example** (Going back to the cart)
    *
@@ -1755,8 +1755,8 @@ export interface Page extends ReadonlyPage {
    * On Chromium and Firefox, dismissing a `beforeunload` prompt that holds the traversal fails with
    * `NavigationCanceled` and `why: "beforeunload"`. The current history entry and document stay active.
    *
-   * On Chromium, it first waits for Strider to finish attaching to the cross-site iframes of pages in the
-   * back/forward cache, and to their workers.
+   * On Chromium, it first waits for Strider to finish attaching to the cross-site iframes of the page it goes
+   * forward to, and to their workers.
    *
    * **Example** (Returning after going back)
    *
