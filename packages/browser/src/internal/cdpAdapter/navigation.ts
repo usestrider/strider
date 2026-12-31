@@ -24,7 +24,7 @@ import { frameMoved, handBackIntercepts } from "./declare.ts"
 import { frameDocument, isSameDocument, navigationKind, type ReloadKind } from "./mapping.ts"
 import * as Moving from "./moving.ts"
 import { emptyErrorStatus, endLeftDocument } from "./network.ts"
-import { reportReadiness } from "./responses.ts"
+import { documentOpened, furtherThan, reportReadiness } from "./responses.ts"
 import {
   canRestore,
   type Deferrable,
@@ -107,11 +107,29 @@ const listRestored = (
   state.buffer.later(Effect.forkIn(work, state.cleanupScope))
 }
 
+type About = Pick<Deferrable, "frame" | "commits" | "restarts" | "attaches">
+
+/**
+ * Keeps an event about a frame from the session of a cached iframe, whose frames aren't listed, to fold once it is
+ * restored, in the order received among all that the restore brings. A `pageshow` handler's can come before the page's
+ * session says anything of the restore. Whether it was.
+ */
+const keepUntilRestored = <P>(
+  params: P,
+  event: Event,
+  handler: (params: P, event: Event) => void,
+  about: About
+): boolean => {
+  if (event.target?.cached !== true) return false
+  ;(event.target.heard ??= []).push(deferred(params, event, handler, about))
+  return true
+}
+
 const keepUnlisted = <P>(
   params: P,
   event: Event,
   handler: (params: P, event: Event) => void,
-  about?: Pick<Deferrable, "frame" | "commits" | "restarts" | "attaches">
+  about?: About
 ): void => {
   const page = event.target?.page
   const unlisted = (page?.restoring ?? page?.incoming)?.unlisted
@@ -143,6 +161,7 @@ const attachFrame = (state: State, frameId: string, parent: FrameEntry, target: 
 export const register = (handlers: Kit.Handlers<Event>) =>
   handlers
     .on(Page.frameAttached, function attached(params, event) {
+      if (keepUntilRestored(params, event, attached, { frame: params.frameId, attaches: true })) return
       const { state, target } = event
       if (target === undefined || state.frames.has(params.frameId)) return
       const parent = state.frames.get(params.parentFrameId)
@@ -158,6 +177,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       )
     })
     .on(Page.frameDetached, function detached(params, event) {
+      if (keepUntilRestored(params, event, detached, { frame: params.frameId })) return
       const { state, received } = event
       const frame = state.frames.get(params.frameId)
       if (params.reason === "swap") return
@@ -166,6 +186,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       Moving.sync(state)
     })
     .on(Page.frameStartedNavigating, function started(params, event) {
+      if (keepUntilRestored(params, event, started, { frame: params.frameId })) return
       const { state, received } = event
       const frame = state.frames.get(params.frameId)
       if (frame === undefined) return keepUnlisted(params, event, started, { frame: params.frameId })
@@ -189,6 +210,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       }
     })
     .on(Page.frameStoppedLoading, function stopped(params, event) {
+      if (keepUntilRestored(params, event, stopped, { frame: params.frameId })) return
       const { state, received } = event
       const frame = state.frames.get(params.frameId)
       if (frame === undefined) return keepUnlisted(params, event, stopped, { frame: params.frameId })
@@ -215,6 +237,9 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       }
     })
     .on(Page.frameNavigated, function navigated(params, event) {
+      if (keepUntilRestored(params, event, navigated, { frame: params.frame.id, commits: params.frame.loaderId })) {
+        return
+      }
       const { state, target, received } = event
       if (target === undefined) return
       const f = params.frame
@@ -325,6 +350,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       foldKept()
     })
     .on(Page.navigatedWithinDocument, function moved(params, event) {
+      if (keepUntilRestored(params, event, moved, { frame: params.frameId })) return
       const { state, received } = event
       const frame = state.frames.get(params.frameId)
       const document = frame?.document
@@ -364,6 +390,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       )
     })
     .on(Page.documentOpened, function opened(params, event) {
+      if (keepUntilRestored(params, event, opened, { frame: params.frame.id, restarts: true })) return
       const { state } = event
       const frame = state.frames.get(params.frame.id)
       const document = frame?.document
@@ -371,13 +398,17 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         return keepUnlisted(params, event, opened, { frame: params.frame.id, restarts: true })
       }
       if (keepForCommit(frame, params, event, opened)) return
-      document.generation++
-      // `document.open()` starts the document loading again, and it reports its lifecycle anew
-      document.readiness = undefined
-      document.pendingReadiness = undefined
-      state.buffer.emit({ _tag: "DocumentOpened", document: document.id, generation: document.generation })
+      // The snapshot that found the document further along counted this reopening, then held it here
+      const attached = document.attachedReadiness
+      if (attached?.startedOver === true && event.received < attached.received) {
+        attached.startedOver = false
+        return
+      }
+      documentOpened(state, document)
     })
     .on(Page.lifecycleEvent, function lifecycle(params, event) {
+      const about = { frame: params.frameId, restarts: params.name === "init" }
+      if (keepUntilRestored(params, event, lifecycle, about)) return
       const { state } = event
       const frame = state.frames.get(params.frameId)
       const document = frame?.document
@@ -399,6 +430,11 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       // `Page.setLifecycleEventsEnabled` replays the events a document already had, so a resync reports a loaded
       // document's `DOMContentLoaded` again: a fact that doesn't move the document forward is dropped
       if (readiness === undefined || document.readiness === "complete" || document.readiness === readiness) return
+      // One from before `document.readyState` was read goes no further than the answer
+      const attached = document.attachedReadiness
+      if (attached !== undefined && event.received < attached.received && furtherThan(readiness, attached.readyState)) {
+        return
+      }
       document.readiness = readiness
       reportReadiness(state, document, readiness)
     })
