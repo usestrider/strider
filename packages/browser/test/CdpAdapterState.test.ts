@@ -16,6 +16,7 @@ import * as Logger from "effect/Logger"
 import * as Option from "effect/Option"
 import * as Queue from "effect/Queue"
 import * as Redacted from "effect/Redacted"
+import * as Scheduler from "effect/Scheduler"
 import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
 import { TestClock } from "effect/testing"
@@ -27403,6 +27404,59 @@ describe("CDP bodies under way as Chromium starts keeping them", () => {
       return { state, log, streamed, copy, collect, start, redirect, respond, data, finish, read }
     }
   )
+
+  it.effect("stops streaming new requests after interruption while writing the streams before the switch", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const browser = yield* makeBrowser
+        const client = yield* ProtocolClient.make(browser.transport, CdpWire.wire)
+        const { state, target, where } = yield* withBodyTarget("page", client.root)
+        const handlers = Network.register(Kit.handlers<State.Event>())
+        const start = (requestId: string) =>
+          handlers.apply("Network.requestWillBeSent", { ...sent(url), requestId }, { state, target, received: 0 })
+        for (let i = 0; i < 4; i++) start(String(i))
+        const scope = yield* Scope.make()
+        const acquiring = yield* Declare.declare(state, where, heldBodies(1024)).pipe(
+          // Give the caller a turn between writes even with only a few requests in flight.
+          Effect.provideService(Scheduler.MaxOpsBeforeYield, 10),
+          Scope.provide(scope),
+          Effect.forkChild
+        )
+        const first = yield* browser.next
+        assert.strictEqual(first.method, streamCommand)
+        yield* Fiber.interrupt(acquiring)
+        yield* drain
+        assert.isUndefined(target.durableMessages)
+        yield* Scope.close(scope, Exit.void)
+        yield* drain
+        yield* browser.receive({ id: first.id, result: { bufferedData: "" } })
+        while ((yield* browser.pending) > 0) {
+          const command = yield* browser.next
+          assert.strictEqual(command.method, streamCommand)
+          yield* browser.receive({ id: command.id, result: { bufferedData: "" } })
+        }
+        yield* drain
+        for (let i = 0; i < 4; i++) {
+          handlers.apply("Network.loadingFailed", {
+            requestId: String(i),
+            timestamp: 2,
+            type: "Fetch",
+            errorText: "net::ERR_ABORTED"
+          }, { state, target, received: 1 })
+        }
+        yield* drain
+        const counting = state.streaming.get(client.root) ?? 0
+        start("later")
+        yield* drain
+        const extra: Array<string> = []
+        while ((yield* browser.pending) > 0) extra.push((yield* browser.next).method)
+        assert.deepStrictEqual({ counting, extra, switching: target.switchingBodies }, {
+          counting: 0,
+          extra: [],
+          switching: undefined
+        })
+      }).pipe(Effect.scoped)
+    ))
 
   it.effect("streams a request before the switch, without waiting for the reply", () =>
     Effect.gen(function*() {
