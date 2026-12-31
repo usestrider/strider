@@ -377,6 +377,33 @@ export const responseStreams = (name: string, backend: Layer.Layer<Browser.Brows
       )
 
       it.effect(
+        "keeps every byte when decoded collection ends and starts again before a body stream is read",
+        () =>
+          Effect.gen(function*() {
+            const { page, served } = yield* open()
+            const next = yield* NetworkResponse.next(page, { url: "**/held", body: "stream" })
+            const response = yield* Effect.scoped(Effect.gen(function*() {
+              yield* Effect.asVoid(NetworkResponse.next(page, { url: "**/whole", body: (message) => message.text }))
+              yield* request(page, "/held")
+              const response = yield* next
+              served.write("/held", "middle")
+              yield* Effect.sleep("300 millis")
+              return response
+            }))
+            served.write("/held", "after")
+            yield* Effect.sleep("300 millis")
+            yield* Effect.asVoid(NetworkResponse.next(page, { url: "**/whole", body: (message) => message.text }))
+            served.release("/held")
+            assert.strictEqual(yield* read(page), "firstmiddleafterlast")
+            assert.strictEqual(
+              decode(yield* Stream.runCollect(response.body).pipe(Effect.timeout("5 seconds"))),
+              "firstmiddleafterlast"
+            )
+          }),
+        timeout
+      )
+
+      it.effect(
         "keeps every byte for two streamed subscriptions to the same response",
         () =>
           Effect.gen(function*() {

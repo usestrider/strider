@@ -540,6 +540,7 @@ const redirect = (
   request.received = undefined
   request.receivedStatus = undefined
   request.streamed = undefined
+  request.unbuffered = request.target.durableMessages === undefined ? undefined : true
   request.responseStatus = undefined
   request.requestHeaders = next.headers
   request.sentReported = false
@@ -826,6 +827,7 @@ export const register = (handlers: Kit.Handlers<Event>) => {
         if (target.switchingBodies !== undefined) {
           state.buffer.later(InFlight.keep(state, request, target.switchingBodies))
         }
+        if (target.durableMessages !== undefined) request.unbuffered = true
       }
       if (request.navigation !== undefined && (params.requestId as string) === (params.loaderId as string)) {
         request.navigation.documentHop = request.hop

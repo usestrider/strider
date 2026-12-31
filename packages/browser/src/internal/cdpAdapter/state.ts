@@ -1081,6 +1081,11 @@ export interface RequestEntry {
   streamed?: true | undefined
   /** The status of the current hop's response, once `Network.responseReceived` came. */
   responseStatus?: number | undefined
+  /**
+   * Bytes may have come while the renderer wasn't buffering them: the hop started, or was under way, while durable
+   * messages were on.
+   */
+  unbuffered?: true | undefined
   /** For a request under way as the browser started keeping bodies: its body, kept by the adapter. */
   kept?: KeptBody | undefined
   /**

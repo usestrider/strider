@@ -123,8 +123,12 @@ export const keepUnderWay = (
     const writes: Array<Effect.Effect<void>> = []
     for (const request of state.requests.values()) {
       if ((request.responder ?? request.target) !== target) continue
-      if (!streamed && request.responseStatus !== undefined && request.held === undefined) continue
-      writes.push(keep(state, request, limit))
+      // Where some of its bytes may have passed the renderer's buffer by, streaming it would keep only the rest:
+      // Chromium's own read is left to answer
+      const missed = request.unbuffered === true && request.responseStatus !== undefined
+      const reported = request.responseStatus !== undefined && request.held === undefined
+      if (!missed && (streamed || !reported)) writes.push(keep(state, request, limit))
+      request.unbuffered = true
     }
     return Effect.all(writes, { discard: true })
   })
