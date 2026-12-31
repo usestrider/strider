@@ -2714,7 +2714,7 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
           }))
         }), timeout)
 
-      // Firefox and WebKit are not tried: only Chromium's adapter names a request's sender from its own records
+      // Only Chromium restores this page with its fetch in flight: Firefox 158 and stock WebKit 2.54.1 load it again
       if (name === "Chromium") {
         it.effect(
           "routes the redirect of an iframe's fetch in flight as its page is restored",
