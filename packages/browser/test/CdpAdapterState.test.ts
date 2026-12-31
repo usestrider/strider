@@ -26851,6 +26851,28 @@ describe("CDP records of requests with no reported end", () => {
       }).pipe(Effect.scoped))
   }
 
+  it.effect("ends a WebSocket its page's replaced document leaves open", () =>
+    Effect.gen(function*() {
+      const { commit, event, facts, handlers, state } = yield* left()
+      handlers.apply("Network.webSocketCreated", { requestId: "R1", url: "ws://localhost/ws" }, event)
+      handlers.apply("Network.webSocketWillSendHandshakeRequest", {
+        requestId: "R1",
+        timestamp: 1,
+        wallTime: 1,
+        request: { headers: {} }
+      }, event)
+      handlers.apply("Network.webSocketHandshakeResponseReceived", {
+        requestId: "R1",
+        timestamp: 2,
+        response: { status: 101, statusText: "Switching Protocols", headers: {} }
+      }, event)
+      // Chromium sends no webSocketClosed for it: the next thing it says of this page is the new document's commit
+      commit("L2")
+      yield* state.buffer.flush
+      assert.strictEqual(state.connections.size, 0)
+      assert.lengthOf(facts.filter((fact) => fact._tag === "ConnectionClosed"), 1)
+    }).pipe(Effect.scoped))
+
   it.effect("forgets a CORS preflight in flight as its page navigates", () =>
     Effect.gen(function*() {
       const { commit, event, forgets, handlers, target } = yield* left()
