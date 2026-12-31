@@ -19354,16 +19354,16 @@ it.effect("delivers a WebSocket message whose realm arrives while the root sessi
  */
 const unannouncedBridge = Effect.fnUntraced(function*() {
   const browser = yield* makeBrowser
-  const handlers = Evaluation.register(Kit.handlers<State.Event>())
+  const handlers = Evaluation.register(Contexts.register(Kit.handlers<State.Event>()))
   let state!: State.State
   const client = yield* ProtocolClient.make(browser.transport, BidiWire.wire, {
-    fold: () => ({
+    fold: (control) => ({
       events: handlers.events,
-      apply: (_session, method, params) =>
-        Effect.sync(() => handlers.apply(method, params, { state })).pipe(
+      apply: (_session, method, params, received) =>
+        Effect.sync(() => handlers.apply(method, params, { state, received })).pipe(
           Effect.andThen(Effect.suspend(() => state.buffer.flush))
         ),
-      lost: () => Effect.void,
+      lost: (session) => Effect.sync(() => control.sync(session, Effect.succeed({ through: 0, apply: Effect.void }))),
       ended: () => Effect.void
     })
   })
@@ -19380,11 +19380,11 @@ const unannouncedBridge = Effect.fnUntraced(function*() {
     name: "test-channel",
     token: "test-token",
     scope,
-    captured: (realm) =>
+    captured: (realm, _handle, isAlive) =>
       // The known realm's capture holds the bridge until the gate opens; an unannounced one's is recorded
       realm === fixture.realm.id
         ? Deferred.await(gate)
-        : Effect.sync(() => void received.push("captured")),
+        : Effect.sync(() => void received.push(isAlive?.() === false ? "captured-dead" : "captured")),
     receive: (_realm, payload) => {
       state.buffer.start(Effect.flatMap(payload, (value) =>
         Effect.sync(() => {
@@ -19405,9 +19405,14 @@ const unannouncedBridge = Effect.fnUntraced(function*() {
     result: { type: "success", realm: fixture.realm.bidi, result: { type: "undefined" } }
   })
   yield* Fiber.join(preparing)
+  const queries = yield* Queue.unbounded<{ readonly method: string; readonly id: number }>()
   yield* Effect.gen(function*() {
     while (true) {
       const command = yield* browser.next
+      if (command.method === "browsingContext.getTree" || command.method === "script.getRealms") {
+        yield* Queue.offer(queries, command)
+        continue
+      }
       assert.strictEqual(command.method, "script.disown")
       disowned.push(command.params)
       yield* browser.receive({ type: "success", id: command.id, result: {} })
@@ -19439,6 +19444,11 @@ const unannouncedBridge = Effect.fnUntraced(function*() {
   })
   return {
     browser,
+    answer: Effect.fnUntraced(function*(method: string, result: unknown) {
+      const command = yield* Queue.take(queries)
+      assert.strictEqual(command.method, method)
+      yield* browser.receive({ type: "success", id: command.id, result })
+    }),
     state,
     fixture,
     scope,
@@ -19523,3 +19533,66 @@ it.effect("disowns what it keeps for an unannounced realm when the bridge closes
     yield* bridge.settle
     assert.deepStrictEqual(bridge.disowned, [{ handles: ["reference"], target: { realm: "early" } }])
   }).pipe(Effect.scoped))
+
+it.effect("keeps known bridge realms working when script.realmDestroyed fails to decode", () =>
+  Effect.gen(function*() {
+    const bridge = yield* unannouncedBridge()
+    yield* bridge.drain("known")
+    yield* bridge.browser.receive({ type: "event", method: "script.realmDestroyed", params: { realm: 42 } })
+    yield* bridge.drain("still receiving")
+    yield* bridge.settle
+    assert.deepStrictEqual(bridge.failures, [])
+  }).pipe(Effect.scoped))
+
+for (const outcome of ["survives", "ends", "is hidden then adopted"] as const) {
+  it.effect(`keeps early and deferred messages together when a held tab's realm ${outcome}`, () =>
+    Effect.gen(function*() {
+      const bridge = yield* unannouncedBridge()
+      const info = {
+        context: "held-tab",
+        userContext: "default",
+        originalOpener: null,
+        parent: null,
+        children: null,
+        clientWindow: "window",
+        url: "about:blank"
+      }
+      yield* bridge.message(bridge.object("reference"))
+      yield* bridge.drain("parked")
+      yield* bridge.browser.receive({ type: "event", method: "browsingContext.contextCreated", params: info })
+      yield* bridge.browser.receive({
+        type: "event",
+        method: "script.realmCreated",
+        params: { realm: "early", type: "window", context: info.context, origin: "null" }
+      })
+      yield* bridge.message(bridge.string("ready"), "early", info.context)
+      yield* bridge.drain("deferred")
+      if (outcome === "ends") yield* bridge.destroy
+      yield* bridge.drain("before tree")
+      yield* bridge.settle
+      assert.deepStrictEqual(bridge.received, [])
+      const existing = { ...info, context: bridge.fixture.page.bidi }
+      if (outcome === "is hidden then adopted") {
+        // A tree that omits the context drops its whole recording. A later tree adopts it from a snapshot.
+        yield* bridge.answer("browsingContext.getTree", { contexts: [existing] })
+        yield* bridge.settle
+        yield* bridge.browser.receive({
+          type: "event",
+          method: "browsingContext.contextCreated",
+          params: { ...info, context: "next-preload" }
+        })
+        yield* bridge.answer("browsingContext.getTree", { contexts: [existing, info] })
+        yield* bridge.answer("browsingContext.getTree", { contexts: [info] })
+        yield* bridge.answer("script.getRealms", {
+          realms: [{ realm: "early", type: "window", context: info.context, origin: "null" }]
+        })
+        yield* bridge.settle
+        assert.isTrue(bridge.state.realms.has("early" as Script.Realm))
+        assert.deepStrictEqual(bridge.received, [])
+        return
+      }
+      yield* bridge.answer("browsingContext.getTree", { contexts: [existing, info] })
+      yield* bridge.settle
+      assert.deepStrictEqual(bridge.received, ["captured", "ready"])
+    }).pipe(Effect.scoped))
+}
