@@ -368,10 +368,10 @@ type InTurn = <A, E, R>(frame: Target.NavigableId, call: Effect.Effect<A, E, R>)
 /**
  * How an action's calls to several of a page's documents are sent, one sequence's in the order they are passed. Where
  * the backend's answers are better asked for in turn (`Adapter.answersInTurn`), each call starts once the one before
- * it has answered, or that one's frame has or starts a navigation, for {@link Adapter.turnsMillis} in all, so a document that
- * never answers holds up the others no longer; elsewhere they start together. A call whose own frame, or a frame above
- * it, has or starts a navigation doesn't wait for its turn, since its document may answer only until that navigation
- * commits. Those behind it still wait for the ones ahead of it, and not for it.
+ * it has answered, or that one's frame has or starts a navigation, for {@link Adapter.turnsMillis} in all, so a
+ * document that never answers holds up the others no longer; elsewhere they start together. A call whose own frame, or
+ * a frame above it, has or starts a navigation doesn't wait for its turn, since its document may answer only until that
+ * navigation commits. Those behind it still wait for the ones ahead of it, and not for it.
  */
 const takingTurns = (runtime: Runtime.Runtime, page: Model.PageEntry): Effect.Effect<InTurn> =>
   runtime.model.adapter.answersInTurn !== true
