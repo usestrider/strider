@@ -25712,7 +25712,7 @@ describe("CDP frames of a page the back/forward cache restores", () => {
     }, parent).pipe(Effect.andThen(h.settle))
   const detachedSessions = (h: Harness) =>
     h.sent.filter((command) => command.method === "Target.detachFromTarget").map((command) => command.params.sessionId)
-  /** A cross-site iframe with a dedicated worker, which has a fetch in flight as its page is left. */
+  /** A cross-site iframe with a dedicated worker, on a page with a route, which is then left. */
   const leftWithWorker = Effect.fnUntraced(function*(h: Harness) {
     yield* route(h)
     yield* h.attachIframe("child", "T1")

@@ -137,7 +137,9 @@ const initialProgressOrCrash = (method: string) => crash(method) || initialProgr
  */
 const keptProgress = (method: string, params: unknown) =>
   initialProgressOrCrash(method) || (method === Target.attachedToTarget.method &&
-    (params as Target.AttachedToTargetParams).targetInfo.type === "worker")
+    // As received: an attach that won't decode isn't selected, and fails as it's folded
+    (params as { readonly targetInfo?: { readonly type?: unknown } | null } | null | undefined)?.targetInfo?.type ===
+      "worker")
 
 const newTarget = (
   state: State,
@@ -476,7 +478,7 @@ const attached = (
             {
               through: 0,
               apply: Effect.void,
-              after: runWorkerGate(state, target, gateEffect)
+              after: runWorkerGate(state, target, gateEffect, !cached)
             } satisfies ProtocolClient.Synced
           )
         )
@@ -528,8 +530,16 @@ const cachedWorkerGate = (target: TargetEntry, waiting: boolean) => {
   )
 }
 
-/** Runs a worker's gate on its unheld session. The worker is ready once it has, unless it's still cached. */
-const runWorkerGate = <E>(state: State, target: TargetEntry, gate: Effect.Effect<ProtocolClient.Synced, E>) =>
+/**
+ * Runs a worker's gate on its unheld session. The worker is ready once its full gate has run; a cached worker's gate
+ * (`cachedWorkerGate`) leaves it waiting for the one at the restore, or for its session's end.
+ */
+const runWorkerGate = <E>(
+  state: State,
+  target: TargetEntry,
+  gate: Effect.Effect<ProtocolClient.Synced, E>,
+  full: boolean
+) =>
   gate.pipe(
     Effect.flatMap((synced) => synced.after ?? Effect.void),
     Effect.catchCause((cause) =>
@@ -538,7 +548,7 @@ const runWorkerGate = <E>(state: State, target: TargetEntry, gate: Effect.Effect
         : Effect.sync(() => state.control.end(target.session, "modelUnavailable"))
     ),
     Effect.ensuring(Effect.sync(() => {
-      if (target.cached !== true && target.workerReady !== undefined) {
+      if (full && target.workerReady !== undefined) {
         Deferred.doneUnsafe(target.workerReady, Effect.void)
       }
     }))
@@ -550,7 +560,7 @@ const adoptWorkers = (state: State, parent: TargetEntry) => {
     if (worker.kind !== "worker" || worker.attachedBy !== parent || worker.cached !== true || worker.ended) continue
     worker.cached = false
     state.buffer.later(
-      Effect.forkIn(runWorkerGate(state, worker, gateWorker(state, worker, false)), state.cleanupScope)
+      Effect.forkIn(runWorkerGate(state, worker, gateWorker(state, worker, false), true), state.cleanupScope)
     )
     adoptWorkers(state, worker)
   }

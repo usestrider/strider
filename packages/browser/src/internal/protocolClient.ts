@@ -253,7 +253,7 @@ export interface FoldControl {
    * folded once. Any `after` effect on `Synced` runs in a
    * fiber of its own once the session's pending syncs and resyncs settle and it is unheld, unless the session
    * ended. `live` selects events the snapshot does not represent, whose decisions must be folded while syncing so
-   * the browser can produce the snapshot. They are never replayed.
+   * the browser can produce the snapshot. They are never replayed. Its `params` are as received, not decoded.
    */
   readonly sync: (
     session: Session,
@@ -323,8 +323,8 @@ export interface Fold {
    * when its model became unavailable and couldn't be synced again before the end. `received` is the receive
    * sequence of the message that ended it; a child ended with its parent has the parent's, and is told of first.
    * A child whose attach is still among its parent's held events is told of in its place among them, and no later
-   * than its parent's end. It can be told of without the attach having folded, when a newer snapshot, a failed
-   * sync or an interrupted replay skips it.
+   * than its parent's end. It can be told of without the attach having folded, when a failed sync or an interrupted
+   * replay skips it.
    */
   readonly ended: (session: Session, reason: Protocol.SessionEnded, received: number) => Effect.Effect<void>
 }
