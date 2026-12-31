@@ -174,19 +174,36 @@ const reserveId = (state: State, targetId: string, popup: L1Target.NavigableId):
 }
 
 /**
- * Moves the unfinished requests of a dedicated worker's ended entry to the one it is attached again as, as the
- * back/forward cache restores it, so what reads them finds its live session.
+ * Moves the unfinished requests of an iframe's or a dedicated worker's ended entry to the one it is attached again as,
+ * as the back/forward cache keeps and restores it, so their later events are found and what reads them finds its live
+ * session. One whose `ExtraInfo` comes on another session from then on, as an iframe's and its workers' do, may lose it
+ * between the two, and its new session wasn't asked for its bytes. A page's own worker's stays on the page's session.
  */
-const takeOverRequests = (state: State, worker: TargetEntry) => {
+const takeOverRequests = (state: State, next: TargetEntry) => {
   const before = (entry: TargetEntry | undefined) =>
-    entry !== undefined && entry.ended && entry.kind === "worker" && entry.targetId === worker.targetId
+    entry !== undefined && entry.ended && entry.kind === next.kind && entry.targetId === next.targetId
   // A copy: a moved request is put back in the table
   for (const request of Array.from(state.requests.values())) {
     if (Deferred.isDoneUnsafe(request.finished)) continue
-    if (before(request.worker)) request.worker = worker
-    if (before(request.responder)) request.responder = worker
-    if (before(request.target)) state.requests.move(request, worker)
+    if (before(request.worker)) request.worker = next
+    if (before(request.responder)) request.responder = next
+    if (!before(request.target)) continue
+    if (requestScope(request.target).session !== requestScope(next).session) {
+      mayMissExtraInfo(state, request)
+      if (request.kept !== undefined) request.kept.moved = true
+    }
+    state.requests.move(request, next)
   }
+}
+
+/** Whether a request sent from an iframe's process, by the iframe or a dedicated worker in it, has not ended. */
+const hasUnfinishedRequests = (state: State, targetId: string) => {
+  for (const request of state.requests.values()) {
+    if (Deferred.isDoneUnsafe(request.finished)) continue
+    const scope = requestScope(request.target)
+    if (scope.kind === "iframe" && scope.targetId === targetId) return true
+  }
+  return false
 }
 
 const attached = (
@@ -317,6 +334,8 @@ const attached = (
       target.event.target = target
       state.targets.set(session, target)
       state.targetsById.set(info.targetId, target)
+      // An iframe held for the debugger has a new renderer, which answers for nothing sent before
+      if (!params.waitingForDebugger) takeOverRequests(state, target)
       if (frame !== undefined) {
         frame.owner = target
         handOver(state, frame)
@@ -498,13 +517,14 @@ const keep = (state: State, target: TargetEntry) => {
     loaderId: target.under
   }
   state.keptFrames.set(target.targetId, kept)
-  if (hasKeepsakes(state, page)) state.buffer.later(Effect.forkIn(ask(state, kept), state.cleanupScope))
+  if (hasKeepsakes(state, page) || hasUnfinishedRequests(state, target.targetId)) state.buffer.later(Effect.forkIn(ask(state, kept), state.cleanupScope))
 }
 
 /**
  * Whether a page has a route, a binding, an init script, or an override in force, which its cached iframes need on a
  * session of their own to have them as they're restored. A viewport is the page's alone, and focus emulation, which
- * every context declares, is only ever written at the restore.
+ * every context declares, is only ever written at the restore. An iframe with a request in flight gets a session too,
+ * whatever the page has (`hasUnfinishedRequests`), to hear it end.
  */
 const hasKeepsakes = (state: State, page: PageEntry): boolean => {
   const where = placement(page)
@@ -648,6 +668,7 @@ const attachedKept = (
   kept.target = target
   state.targets.set(session, target)
   state.targetsById.set(info.targetId, target)
+  takeOverRequests(state, target)
   state.control.sync(
     session,
     snapshot(state, target, kept.page, false, true, true, Effect.void, true).pipe(Effect.scoped),
@@ -1035,7 +1056,10 @@ const leftHeld = (state: State, session: ProtocolClient.Session) => {
   for (const kept of state.keptFrames.values()) {
     if (kept.arrived !== session) continue
     kept.arrived = undefined
-    if (isLeft(state, kept.page, kept.loaderId) && hasKeepsakes(state, kept.page)) {
+    if (
+      isLeft(state, kept.page, kept.loaderId) &&
+      (hasKeepsakes(state, kept.page) || hasUnfinishedRequests(state, kept.targetId))
+    ) {
       state.buffer.later(Effect.forkIn(ask(state, kept), state.cleanupScope))
     }
   }
