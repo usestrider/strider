@@ -12369,6 +12369,86 @@ describe("BiDi response body completion", () => {
   }
 })
 
+describe("BiDi refused body reads", () => {
+  /** A `network.getData` error reply, classified as the wire classifies it. */
+  const refusal = (code: string, message: string) => () =>
+    new Protocol.ProtocolError({
+      reason: ProtocolClient.classify(BidiWire.errors, "network.getData", { code, message })
+    })
+  // Recorded from Firefox 158.0
+  const undecodable = refusal(
+    "unknown error",
+    `[Exception... "Component returned failure code: 0x804b001b (NS_ERROR_INVALID_CONTENT_ENCODING) [nsIStreamListener.onDataAvailable]"  nsresult: "0x804b001b (NS_ERROR_INVALID_CONTENT_ENCODING)"]`
+  )
+  const notFound = refusal(
+    "no such network data",
+    "Network data for request id 1 and DataType response not found"
+  )
+  // As Firefox's source words it
+  const evicted = refusal(
+    "unavailable network data",
+    "Network data content for request id 1 and DataType response is unavailable (reason: evicted)"
+  )
+  const other = refusal("unknown error", "something else went wrong")
+
+  /** The error a body read of a finished hop fails with. */
+  const read = Effect.fnUntraced(function*(
+    failure: () => Protocol.ProtocolError,
+    options: { readonly fromCache?: boolean; readonly forgotten?: boolean; readonly side?: "request" } = {}
+  ) {
+    const { state } = yield* withPage({}, { "network.getData": failure })
+    const handlers = Network.register(Kit.handlers<State.Event>())
+    const params = {
+      context: "C1",
+      userContext: "default",
+      navigation: null,
+      timestamp: 1,
+      redirectCount: 0,
+      isBlocked: false,
+      request: {
+        request: "refused-body",
+        url: "http://site.test/",
+        method: "POST",
+        headers: [],
+        destination: "",
+        bodySize: 4
+      }
+    }
+    handlers.apply("network.beforeRequestSent", params, { state })
+    const hop = state.requests.get("refused-body")!.hop
+    handlers.apply("network.responseCompleted", {
+      ...params,
+      response: { status: 200, fromCache: options.fromCache ?? false, bytesReceived: 8, headers: [] }
+    }, { state })
+    if (options.forgotten === true) state.hops.delete(hop)
+    const body = options.side === "request" ? Network.requestBody(state, hop) : Network.responseBody(state, hop)
+    const error = yield* Effect.flip(body)
+    assert(error.reason._tag === "Unsupported", error.message)
+    return error.reason
+  })
+
+  for (
+    const [name, failure, options, capability] of [
+      ["an undecodable body", undecodable, {}, "body.undecodable"],
+      ["an undecodable cached body", undecodable, { fromCache: true }, "body.undecodable"],
+      ["no data for a cached response", notFound, { fromCache: true }, "network.responseBody.fromCache"],
+      ["no data for a response", notFound, {}, "body.notCollected"],
+      ["no data for a request", notFound, { side: "request" }, "body.notCollected"],
+      ["data Firefox evicted", evicted, {}, "body.evicted"],
+      ["data Firefox evicted, for a cached response", evicted, { fromCache: true }, "body.evicted"],
+      ["another refusal", other, {}, "body.refused"],
+      ["a request no longer kept", other, { forgotten: true }, "body.forgotten"]
+    ] as const
+  ) {
+    it.effect(`reports ${name} as ${capability}`, () =>
+      Effect.gen(function*() {
+        const reason = yield* read(failure, options)
+        assert.strictEqual(reason.capability, capability)
+        if (capability === "body.refused") assert.include(reason.hint, "something else went wrong")
+      }))
+  }
+})
+
 it.effect("retires terminal BiDi responses without evicting an active redirect successor", () =>
   Effect.gen(function*() {
     const { state } = yield* withPage({ "network.getData": { bytes: { type: "string", value: "final" } } })
