@@ -12428,7 +12428,9 @@ describe("BiDi refused body reads", () => {
     handlers.apply("network.responseStarted", { ...params, response }, { state })
     handlers.apply("network.responseCompleted", { ...params, response }, { state })
     if (options.forgotten === true) state.hops.delete(hop)
-    const body = options.side === "request" ? Network.requestBody(state, hop) : Network.responseBody(state, hop)
+    const body: Effect.Effect<unknown, Adapter.AdapterError> = options.side === "request"
+      ? Network.requestBody(state, hop)
+      : Network.responseBody(state, hop)
     const error = yield* Effect.flip(body)
     assert(error.reason._tag === "Unsupported", error.message)
     return error.reason
