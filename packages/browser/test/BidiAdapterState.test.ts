@@ -3,7 +3,6 @@
  * ended gets `Gone`, never `Foreign`; a handle it doesn't hold fails as `Gone` rather than being sent empty; and
  * base64 the browser sent that doesn't decode fails rather than giving empty bytes.
  */
-import * as Retired from "../src/internal/retired.ts"
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import { assert, describe, it } from "@effect/vitest"
 import { Browser, type WebSocketRoute } from "@usestrider/browser"
@@ -54,6 +53,7 @@ import * as Fold from "../src/internal/fold.ts"
 import * as L1Obligations from "../src/internal/obligations.ts"
 import * as Operation from "../src/internal/operation.ts"
 import * as ProtocolClient from "../src/internal/protocolClient.ts"
+import * as Retired from "../src/internal/retired.ts"
 import * as WorldNames from "../src/internal/worldNames.ts"
 import type * as MonotonicInstant from "../src/MonotonicInstant.ts"
 import * as Request from "../src/NetworkRequest.ts"
@@ -19166,4 +19166,3 @@ describe("BiDi requests of a removed navigable", () => {
       assert.isFalse(state.hops.has(hop))
     }).pipe(Effect.scoped))
 })
-

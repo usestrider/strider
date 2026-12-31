@@ -210,8 +210,9 @@ export const endedEvent = (
         target.provisional && !page.ended && request.frame !== undefined && !Deferred.isDoneUnsafe(request.finished)
       ) {
         failProvisionalRequest(state, key, request)
-      } else {
+      } else if (!Deferred.isDoneUnsafe(request.finished)) {
         Deferred.doneUnsafe(request.finished, Effect.fail("Target ended"))
+        state.retire(key)
       }
     }
     if (target.provisional && !page.ended) {
