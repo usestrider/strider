@@ -138,6 +138,31 @@ describe("PageClock restore", () => {
       assert.deepStrictEqual(passed(), [0, 120_000, 1, 1])
     })))
 
+  it.effect("a timeout due on restore sees the time passed to pauseAt on a fixed clock", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const { cache, clock, document, restore } = setup()
+      yield* clock.install({ mode: "fixed", at: 1000 })
+      document.run("var seen; setTimeout(() => { seen = Date.now() }, 60000)")
+      yield* cache
+      yield* clock.pauseAt(121_000)
+      yield* restore
+      assert.strictEqual(document.run("Date.now()"), 121_000)
+      assert.strictEqual(document.run("seen"), 121_000)
+    })))
+
+  it.effect("runs a pending animation frame when a cached running clock pauses past its next frame", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const { cache, clock, document, restore } = setup()
+      // No real frame arrives while the document is cached.
+      document.run("globalThis.requestAnimationFrame = () => 1; globalThis.cancelAnimationFrame = () => {}")
+      yield* clock.install({ mode: "fixed", at: 1000 })
+      document.run("var fired = false; requestAnimationFrame(() => { fired = true })")
+      yield* cache
+      yield* clock.pauseAt(121_000)
+      yield* restore
+      assert.strictEqual(document.run("fired"), true)
+    })))
+
   it.effect("pauses a cached document's running clock, performance.now() carrying on", () =>
     Effect.scoped(Effect.gen(function*() {
       const { cache, clock, document, restore } = setup()
