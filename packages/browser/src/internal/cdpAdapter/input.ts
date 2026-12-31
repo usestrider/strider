@@ -848,13 +848,6 @@ const frameDetached = Effect.fnUntraced(function*(
 })
 
 /**
- * Whether a page that ended for `reason` is gone, which alone lets a call skip what is left of its input. A lost
- * connection or model says nothing of the page, which a remote browser may still run with a key or button held.
- */
-const isPageGone = (reason: L1Target.CloseReason): boolean =>
-  reason._tag !== "ConnectionLost" && reason._tag !== "ModelUnavailable"
-
-/**
  * Whether the page is still there once a frame's session ended. A page can be closing before the model has word of
  * it. A call into its renderer is answered only after what that was doing, so an answer says the page was still
  * there, and only the page's session ending, as it does when the page closes or the connection is lost, says it is
@@ -1009,7 +1002,7 @@ export const dispatchInput = Effect.fnUntraced(
             // A crashed iframe fails what waits on it and keeps its session, which says nothing of the input. A call's
             // last command still counts, as its session ending does
             delivered ||= written && error.reason._tag === "SessionEnded" &&
-              isPageGone(pageEnd(state, page, error)) &&
+              Kit.isPageGone(pageEnd(state, page, error)) &&
               (error.reason.why !== "crashed" || session === page.target.session || event === events.at(-1))
           })
         ),
@@ -1050,7 +1043,7 @@ export const dispatchInput = Effect.fnUntraced(
             // the remaining clicks unsent and fails as Gone.
             (error) =>
               final && releaseWritten && error.reason._tag === "SessionEnded" &&
-              isPageGone(pageEnd(state, page, error)),
+              Kit.isPageGone(pageEnd(state, page, error)),
             () =>
               Effect.sync(() => {
                 terminal = true
@@ -1773,7 +1766,7 @@ export const dispatchInput = Effect.fnUntraced(
         // The page's own session ended under a command, or else an iframe's ended, as it does when the page closes
         const lost = frameLost(error)
         if (error.reason._tag === "Gone") {
-          if (!isPageGone(error.reason.reason)) return yield* Effect.fail(error)
+          if (!Kit.isPageGone(error.reason.reason)) return yield* Effect.fail(error)
         } else {
           if (
             lost === "crashed" || error.reason._tag !== "Protocol" || error.reason.error.reason._tag !== "SessionEnded"
@@ -1784,7 +1777,7 @@ export const dispatchInput = Effect.fnUntraced(
           }).pipe(Effect.orElseSucceed(() => true)))
           if (answers) return yield* Effect.fail(error)
           const reason = pageEnd(state, page, ended)
-          if (!isPageGone(reason)) return yield* Effect.fail(Kit.gone({ _tag: "Page", id: page.id }, reason))
+          if (!Kit.isPageGone(reason)) return yield* Effect.fail(Kit.gone({ _tag: "Page", id: page.id }, reason))
         }
         terminal = true
       }))

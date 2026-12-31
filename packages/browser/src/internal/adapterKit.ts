@@ -135,6 +135,13 @@ export const isLost = (error: Protocol.ProtocolError): boolean =>
   (error.reason.why === "connectionLost" || error.reason.why === "modelUnavailable")
 
 /**
+ * Whether a page that ended for `reason` is gone, which alone lets input skip what is left of it. A lost connection or
+ * model says nothing of the page, which a remote browser may still run with a key or button held.
+ */
+export const isPageGone = (reason: Target.CloseReason): boolean =>
+  reason._tag !== "ConnectionLost" && reason._tag !== "ModelUnavailable"
+
+/**
  * Whether a command failed because what it was sent to had ended on its own: its session, but neither its renderer's
  * crash, which it can be reloaded from, nor the connection or the model, which are everything's loss.
  */
