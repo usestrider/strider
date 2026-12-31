@@ -1001,10 +1001,11 @@ export const dispatchInput = Effect.fnUntraced(
           ? yield* certainEnd(state, navigable.page)
           : state.endedPages.get(navigable.page.id) ?? Kit.sessionEndReason(state, lost)
         if (reason === undefined) return yield* Effect.fail(error)
-        if (!Kit.isPageGone(reason)) {
+        // With nothing landed, only a lost connection gets here, and one to a browser known to have closed or exited
+        // fails for that reason
+        if (!landed || !Kit.isPageGone(reason)) {
           return yield* Effect.fail(Kit.gone({ _tag: "Page", id: navigable.page.id }, reason))
         }
-        if (!landed) return yield* Effect.fail(error)
       }))
     )
   }

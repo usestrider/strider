@@ -271,6 +271,10 @@ const known = (state: State, page: PageEntry): Effect.Effect<L1Target.CloseReaso
     )
   })
 
+/** A command that failed with the connection or the model lost, which reaches every page, as `page` gone. */
+export const goneLost = (state: State, page: PageEntry, error: Protocol.ProtocolError): Adapter.AdapterError =>
+  Kit.gone({ _tag: "Page", id: page.id }, state.endedPages.get(page.id) ?? Kit.sessionEndReason(state, error)!)
+
 /**
  * Reports a command's failure as `Gone` where its page, or its element's document, went under it. A target's session
  * ends with its page, or as a navigation replaces its process, which takes `document` alone with it. Any other refusal
@@ -286,12 +290,7 @@ export const reportingGone =
       const gone = (reason: L1Target.CloseReason) => Kit.gone({ _tag: "Page", id: page.id }, reason)
       const targetGone = Kit.isTargetGone(error)
       if (!targetGone && error.reason._tag !== "Rejected") return Effect.fail(failure)
-      if (
-        error.reason._tag === "SessionEnded" &&
-        (error.reason.why === "connectionLost" || error.reason.why === "modelUnavailable")
-      ) {
-        return Effect.fail(gone(state.endedPages.get(page.id) ?? Kit.sessionEndReason(state, error)!))
-      }
+      if (Kit.isLost(error)) return Effect.fail(goneLost(state, page, error))
       return Effect.flatMap(known(state, page), (reason) =>
         Effect.fail(
           reason !== undefined

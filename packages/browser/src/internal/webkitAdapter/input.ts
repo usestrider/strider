@@ -21,6 +21,7 @@ import {
   closingReason,
   documentOf,
   type FrameEntry,
+  goneLost,
   pageOf,
   reportingGone,
   type State,
@@ -236,6 +237,18 @@ export const dispatchInputLaunched = Effect.fnUntraced(
       }),
       Effect.ignore
     )
+    // The sequence names only the page's window, so a window Automation no longer has is the page gone, as when a
+    // press whose handler closes the page leaves its release. The page's own end may not have been seen yet. A lost
+    // connection or model is the page gone too, for that reason
+    const failed = (error: Protocol.ProtocolError) =>
+      error.reason._tag === "Rejected" && error.reason.reason === "NoSuchTarget"
+        ? Kit.gone(
+          { _tag: "Page", id: page.id },
+          state.endedPages.get(page.id) ?? closingReason(state, page) ?? new L1Target.PageClosed({ by: "script" })
+        )
+        : Kit.isLost(error)
+        ? goneLost(state, page, error)
+        : Kit.protocolError(error)
     const flush = Effect.suspend(() => {
       if (steps.length === 0) return Effect.void
       const sent = steps
@@ -256,20 +269,11 @@ export const dispatchInputLaunched = Effect.fnUntraced(
             wheel.height -= Math.round(event.deltaY)
           }
         })),
-        // The sequence names only the page's window, so a window Automation no longer has is the page gone, as when
-        // a press whose handler closes the page leaves its release. The page's own end may not have been seen yet
-        Effect.mapError((error) =>
-          error.reason._tag === "Rejected" && error.reason.reason === "NoSuchTarget"
-            ? Kit.gone(
-              { _tag: "Page", id: page.id },
-              state.endedPages.get(page.id) ?? closingReason(state, page) ?? new L1Target.PageClosed({ by: "script" })
-            )
-            : Kit.protocolError(error)
-        ),
+        Effect.mapError(failed),
         // Every event was accepted, so a wait that fails or is interrupted from here owes none of them again
         Effect.andThen(
           settleDialog(state, page, handle, process).pipe(
-            Effect.mapError(Kit.protocolError),
+            Effect.mapError(failed),
             Effect.onExit((exit) =>
               Exit.isFailure(exit) ? Effect.sync(() => Gestures.acknowledged(events)) : Effect.void
             )
