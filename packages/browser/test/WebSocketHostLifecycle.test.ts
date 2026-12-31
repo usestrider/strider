@@ -8,6 +8,7 @@ import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as Logger from "effect/Logger"
 import * as Option from "effect/Option"
+import * as Scheduler from "effect/Scheduler"
 import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
 import * as TestClock from "effect/testing/TestClock"
@@ -1836,3 +1837,67 @@ it.effect("goes on to the next document when the browser rejects a route's remov
       })
   )
 })
+
+for (const kind of ["observation", "route"] as const) {
+  it.effect(`a second remove joins WebSocket ${kind} cleanup if the caller is interrupted as it forks`, () =>
+    Effect.gen(function*() {
+      const started = yield* Deferred.make<void>()
+      const resume = yield* Deferred.make<void>()
+      let visits = 0
+      let restored = false
+      yield* harness(
+        (getBridge) =>
+          Effect.gen(function*() {
+            const context = yield* Browser.newContext()
+            const registration = kind === "observation"
+              ? yield* context.observeWebSockets({ implementation: "script" })
+              : yield* context.routeWebSocket("**", (socket) => socket.open({}), { implementation: "script" })
+            yield* getBridge().captured(Target.RealmId.make("page"), "shim" as Adapter.HandleId)
+            // Give the caller an operation budget that expires just as it schedules cleanup.
+            const base = yield* Scheduler.Scheduler
+            let scheduled = false
+            let yielded = false
+            const scheduler: Scheduler.Scheduler = {
+              executionMode: base.executionMode,
+              shouldYield: () => {
+                if (!scheduled || yielded) return false
+                yielded = true
+                return true
+              },
+              makeDispatcher: () => {
+                const dispatcher = base.makeDispatcher()
+                return {
+                  scheduleTask(task, priority) {
+                    scheduled = true
+                    dispatcher.scheduleTask(task, priority)
+                  },
+                  flush: () => dispatcher.flush()
+                }
+              }
+            }
+            const caller = yield* registration.remove.pipe(
+              Effect.provideService(Scheduler.Scheduler, scheduler),
+              Effect.forkScoped({ startImmediately: true })
+            )
+            yield* Fiber.interrupt(caller)
+            yield* Deferred.await(started)
+            const second = yield* registration.remove.pipe(
+              Effect.map(() => restored),
+              Effect.forkScoped({ startImmediately: true })
+            )
+            yield* Effect.yieldNow
+            yield* Deferred.succeed(resume, undefined)
+            assert.isTrue(yield* Fiber.join(second), "the second removal returned before the first command finished")
+            assert.strictEqual(visits, 1)
+          }),
+        () =>
+          Effect.gen(function*() {
+            visits++
+            yield* Deferred.succeed(started, undefined)
+            yield* Deferred.await(resume)
+            restored = true
+            return { _tag: "Value" as const, value: { type: "undefined" as const } }
+          })
+      )
+    }))
+}
