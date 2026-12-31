@@ -453,6 +453,9 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
         // A page still opening, such as a tab adopted by this operation, has documents the model doesn't hold yet,
         // and the init script registered meanwhile doesn't run in them: wait for it to open, as evaluation does.
         yield* Runtime.openState(each, record.id).pipe(BrowserClock.until(record.budget.at), Effect.ignore)
+        // A frame's document can have the init script before the model lists it: bring in what the browser has sent.
+        // One page at a time, as Firefox can take some 40 ms longer to answer several pages asked at once.
+        yield* runtime.model.inPage(each, adapter.settled(each.id, Option.none()))
         for (const document of documentsIn(yield* each.state.get)) documents.push([each, document])
       }
       return documents
