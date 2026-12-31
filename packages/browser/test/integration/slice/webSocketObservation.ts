@@ -131,6 +131,36 @@ export const webSocketObservation = (name: string, backend: Layer.Layer<Browser.
       )
 
       it.effect(
+        "removes observation from a surviving iframe when another detaches during removal",
+        () =>
+          Effect.gen(function*() {
+            const page = yield* Browser.newPage()
+            const registration = yield* page.observeWebSockets({ implementation: "script", timing: "bestEffort" })
+            yield* page.evaluateInMainWorld(() => {
+              const first = document.body.appendChild(document.createElement("iframe"))
+              document.body.appendChild(document.createElement("iframe"))
+              const child = first.contentWindow as any
+              let current = child.WebSocket
+              Object.defineProperty(child, "WebSocket", {
+                configurable: true,
+                get: () => current,
+                set: (value) => {
+                  current = value
+                  first.remove()
+                }
+              })
+            })
+            yield* registration.remove
+            assert.isTrue(
+              yield* page.evaluateInMainWorld(() =>
+                String((window.frames[0] as any).WebSocket).includes("[native code]")
+              )
+            )
+          }),
+        timeout
+      )
+
+      it.effect(
         "leaves WebSocket native in an iframe added as the observation is removed",
         () =>
           Effect.gen(function*() {
