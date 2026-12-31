@@ -19391,6 +19391,43 @@ describe("CDP carried header lifetime", () => {
   const held = (state: State.State, id: string) =>
     [...state.obligations.values()].some((entry) => entry._tag === "PausedRequest" && entry.requestId === id)
 
+  it.effect("routes a carried redirect to the site icon path after its aborted request left history", () =>
+    Effect.gen(function*() {
+      const { fail, jobs, page, pause, state, target } = yield* continued()
+      yield* Declare.declare(state, { _tag: "Page", page: page.id }, {
+        _tag: "Intercept",
+        patterns: [`${origin}/favicon.ico`],
+        phases: ["request"]
+      })
+      yield* fail(true)
+      for (let i = 0; i < Retired.finishedRequests; i++) state.retire(`later ${i}`)
+      assert.isFalse(state.requests.has(State.requestKey(target, "R")))
+      jobs.delete("job-1.0")
+      jobs.add("job-1.1")
+      yield* pause("job-1.1", `${origin}/favicon.ico`, "R", "job-1.0")
+      assert.strictEqual(state.undecidedPauses.size, 0)
+      assert.isTrue(held(state, "job-1.1"))
+    }).pipe(Effect.scoped))
+
+  it.effect("releases an aborted redirect's pending attribution when Chromium lets go of it", () =>
+    Effect.gen(function*() {
+      const test = yield* continued()
+      const { fail, jobs, pause, state, target } = test
+      yield* withWorker(test)
+      yield* fail(true)
+      jobs.delete("job-1.0")
+      jobs.add("job-1.1")
+      yield* pause("job-1.1", `${origin}/landed`, "R", "job-1.0")
+      const redirect = [...state.obligations.values()].find((entry) =>
+        entry._tag === "PausedRequest" && entry.requestId === "job-1.1"
+      )!
+      yield* Obligations.resolve(state, redirect.id, { _tag: "Continue", overrides: Option.none() })
+      jobs.clear()
+      yield* pause("job-2.0", `${origin}/unrelated`, "other")
+      assert.strictEqual(state.carried.size, 0)
+      assert.isFalse(state.pendingAttribution.has(State.requestKey(target, "R")))
+    }).pipe(Effect.scoped))
+
   it.effect("routes a redirect of a page that navigated, with no failure reported, past a worker", () =>
     Effect.gen(function*() {
       const test = yield* continued()
