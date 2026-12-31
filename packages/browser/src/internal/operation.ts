@@ -251,6 +251,8 @@ export class Record implements Operation.Operation {
   cleanup: Diagnostics.CleanupState = { _tag: "NotNeeded" }
   /** The locator handler trigger whose wait to be hidden the operation's deadline ended, if one's did. */
   handlerWait: Redaction.LocatorDescription | undefined = undefined
+  /** How many locator handler callbacks its checks have run: what it sampled before one says nothing after it. */
+  handlerRuns = 0
   /** The locator handler wait interrupted by this operation's deadline. */
   handlerHint: TimeoutHint | undefined = undefined
   /** The pending-navigation hint if the operation was interrupted while waiting for a navigation to end. */

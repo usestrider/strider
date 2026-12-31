@@ -3509,6 +3509,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         reportAs?: string,
         held?: Runtime.FrameEvidence
       ) => {
+        const handlerRuns = record.handlerRuns
         const call = Effect.suspend(() => {
           return owner.page.execution.action(
             owner.runtime,
@@ -3547,6 +3548,8 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         }).pipe(
           Effect.tap((answer) =>
             Effect.sync(() => {
+              // A handler that ran in the round may have moved the page, however the round then ended
+              if (record.handlerRuns !== handlerRuns) samples = undefined
               if (apply && inRound) {
                 // A native fill's Ready response confirms only preparation; its input is still unsent.
                 // Until this response arrives, the applying round may itself have changed the value.

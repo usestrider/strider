@@ -3279,12 +3279,12 @@ scrolls, and fails at once when the target is out of view after that.
 When a pointer action's ReceivesPointer check finds its target covered and the InViewport check is on, the engine
 scrolls the target through a fixed cycle of alignments, `end`, `center`, `start`, on both axes and instantly, and
 checks again. The action's first covered check tries all three with no rendering update between them, and stays at the
-first where the pointer would hit the target, or at `end` when it would at none, so the action doesn't wait for the box
-to settle at a position it can already see is covered. Each later covered check takes the next alignment without
-looking, so a cover that a page's script hides or shows after a scroll gets its rendering updates at every alignment.
-The cycle's place is carried from one round of the action to the next, so a long wait goes through every alignment
-rather than starting over at `end`. Rejected: looking ahead on every covered check, which never stays at a position
-that only a script's response to the scroll would free. A fixed or sticky header over a target
+first where the pointer would hit the target, or at `end` if all three positions are covered, so the action doesn't
+wait for the box to settle at a position it can already see is covered. Each later covered check takes the next
+alignment without looking, so a cover that a page's script hides or shows after a scroll gets its rendering updates at
+every alignment. The cycle's place is carried from one round of the action to the next, so a long wait goes through
+every alignment rather than starting over at `end`. Rejected: looking ahead on every covered check, which never stays
+at a position that only a script's response to the scroll would free. A fixed or sticky header over a target
 the page was scrolled under is the case: the target is in view, so nothing else scrolls it, and waiting can't uncover
 it. It is a named step of the check, bounded by the action's deadline. Within a round, checks after the first sample wait
 for a rendering update, including when stability is disabled. With stability enabled, scrolling also restarts the box

@@ -12360,6 +12360,12 @@ function cooperativeEngine(helpers: ReturnType<ReturnType<typeof engine>["cooper
         ...(session.provisional ? { provisional: true } : {})
       }
   const expired = (session: Session): CooperativeResponse => finished(session, timeoutResponse(session))
+  // What a round sampled before a locator handler ran says nothing of the page after it
+  const withoutSamples = (response: Response): Response => {
+    if (response._tag !== "NotReady") return response
+    const { samples: _samples, ...rest } = response
+    return rest
+  }
   const expire = (session: Session) => {
     if (session.disposed) return
     session.terminal = session.request.op === "act" && session.stopWaiting !== undefined
@@ -12481,9 +12487,12 @@ function cooperativeEngine(helpers: ReturnType<ReturnType<typeof engine>["cooper
       ) return disposed
       forgetTerminal(command.session)
       sweepTerminals()
-      return command.command === "finish" || Number.isFinite(command.left)
-        ? { _tag: "Done", response: JSON.parse(terminal.text) as Response }
-        : disposed
+      if (command.command === "resume" && !Number.isFinite(command.left)) return disposed
+      const kept = JSON.parse(terminal.text) as Response
+      return {
+        _tag: "Done",
+        response: command.command === "resume" && command.decision === "invalidate" ? withoutSamples(kept) : kept
+      }
     }
     const session = sessions.get(command.session)
     if (session === undefined || session.document !== command.document || session.operation !== command.operation) {
@@ -12509,7 +12518,11 @@ function cooperativeEngine(helpers: ReturnType<ReturnType<typeof engine>["cooper
       remove(session)
       return { _tag: "Restart" }
     }
-    if (session.end <= now()) return expired(session)
+    if (session.end <= now()) {
+      return command.decision === "invalidate"
+        ? finished(session, withoutSamples(timeoutResponse(session)))
+        : expired(session)
+    }
     if (command.frameShown !== undefined) {
       session.request = { ...session.request, frameShown: command.frameShown }
     }
@@ -12523,7 +12536,10 @@ function cooperativeEngine(helpers: ReturnType<ReturnType<typeof engine>["cooper
         ...(command.clip === undefined ? {} : { clip: command.clip }),
         ...(command.frameOrigin === undefined ? {} : { frameOrigin: command.frameOrigin })
       }
+      // The cycle's place is kept: starting it over would look ahead again, past positions still to be waited at
+      const alignment = session.state!.alignment
       session.state = helpers.createAction(session.request)
+      session.state.alignment = alignment
       if (session.request.checks.rendered && session.request.checks.stable === 0) {
         if (!(await wait(session, false))) return stopped(session)
         return check(session)
