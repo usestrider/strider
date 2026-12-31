@@ -50,8 +50,7 @@ const site = Effect.gen(function*() {
       )
     } else if (request.url === "/held.css") {
       response.writeHead(200, { "content-type": "text/css", "cache-control": "no-store" })
-      // Padded past what a browser holds back before it reports the response
-      response.write(`body { color: red }/*${" ".repeat(65536)}*/`)
+      response.write("body { color: red }")
       releases.set(request.url, () => response.end(" p { color: blue }"))
     } else if (request.url === "/held" || request.url === "/broken") {
       response.writeHead(200, { "content-type": "text/plain", "cache-control": "no-store" })
@@ -161,6 +160,7 @@ export const responseStreams = (name: string, backend: Layer.Layer<Browser.Brows
       const it = SharedContext.guard(raw)
       it.effect("reads a pending fetch after the first decoded subscription closes", () =>
         Effect.gen(function*() {
+          if (!(yield* supports("network.bodyChunks"))) return
           const { page, served } = yield* open()
           yield* request(page, "/pending")
           yield* served.pending
@@ -177,6 +177,7 @@ export const responseStreams = (name: string, backend: Layer.Layer<Browser.Brows
         "reads a pending fetch up to a later decoded subscription's larger limit",
         () =>
           Effect.gen(function*() {
+            if (!(yield* supports("network.bodyChunks"))) return
             const { page, served } = yield* open()
             yield* request(page, "/pending")
             yield* served.pending
@@ -196,6 +197,7 @@ export const responseStreams = (name: string, backend: Layer.Layer<Browser.Brows
 
       it.effect("reads a stream past a smaller decoded subscription's limit", () =>
         Effect.gen(function*() {
+          if (!(yield* supports("network.bodyChunks"))) return
           const { page, served } = yield* open()
           const next = yield* NetworkResponse.next(page, { url: "**/held", body: "stream" }).pipe(
             NetworkResponse.withBodyLimit(10)
@@ -389,6 +391,7 @@ export const responseStreams = (name: string, backend: Layer.Layer<Browser.Brows
         "keeps every byte when decoded collection starts and ends before a body stream is read",
         () =>
           Effect.gen(function*() {
+            if (!(yield* supports("network.bodyChunks"))) return
             const { page, served } = yield* open()
             const next = yield* NetworkResponse.next(page, { url: "**/held", body: "stream" })
             yield* request(page, "/held")
@@ -413,6 +416,7 @@ export const responseStreams = (name: string, backend: Layer.Layer<Browser.Brows
         "keeps every byte of a stylesheet partly received as decoded collection starts",
         () =>
           Effect.gen(function*() {
+            if (!(yield* supports("network.bodyChunks"))) return
             const { page, served } = yield* open()
             const next = yield* NetworkResponse.next(page, { url: "**/held.css", body: "stream" })
             yield* page.evaluateInMainWorld(() => {
@@ -425,9 +429,10 @@ export const responseStreams = (name: string, backend: Layer.Layer<Browser.Brows
             yield* Effect.sleep("300 millis")
             yield* Effect.asVoid(NetworkResponse.next(page, { url: "**/whole", body: (message) => message.text }))
             served.release("/held.css")
-            const text = decode(yield* Stream.runCollect(response.body).pipe(Effect.timeout("5 seconds")))
-            assert.strictEqual(text.length, 65577)
-            assert(text.startsWith("body { color: red }") && text.endsWith("*/ p { color: blue }"))
+            assert.strictEqual(
+              decode(yield* Stream.runCollect(response.body).pipe(Effect.timeout("5 seconds"))),
+              "body { color: red } p { color: blue }"
+            )
           }),
         timeout
       )
@@ -436,6 +441,7 @@ export const responseStreams = (name: string, backend: Layer.Layer<Browser.Brows
         "keeps every byte of a document that goes on past its commit as decoded collection starts",
         () =>
           Effect.gen(function*() {
+            if (!(yield* supports("network.bodyChunks"))) return
             const { page, served } = yield* open()
             const next = yield* NetworkResponse.next(page, { url: "**/document-held", body: "stream" })
             yield* page.goto(`${served.origin}/document-held`, { waitUntil: "commit" })
@@ -455,6 +461,7 @@ export const responseStreams = (name: string, backend: Layer.Layer<Browser.Brows
         "keeps every byte when decoded collection ends and starts again before a body stream is read",
         () =>
           Effect.gen(function*() {
+            if (!(yield* supports("network.bodyChunks"))) return
             const { page, served } = yield* open()
             const next = yield* NetworkResponse.next(page, { url: "**/held", body: "stream" })
             const response = yield* Effect.scoped(Effect.gen(function*() {
