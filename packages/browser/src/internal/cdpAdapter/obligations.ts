@@ -468,7 +468,9 @@ const paused = (
     params.request,
     params.resourceType,
     params.frameId,
-    request ?? (released ? known : undefined),
+    // A worker's request names no frame, so its record is what says it isn't the frame the pause names. A frame's own
+    // goes on being named by the pause, which no longer knows one that has been removed
+    request ?? (released && known?.frame === undefined ? known : undefined),
     target,
     carried
   )
