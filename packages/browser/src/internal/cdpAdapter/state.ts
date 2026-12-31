@@ -1060,6 +1060,13 @@ export interface RequestEntry {
   readonly frame: FrameEntry | undefined
   /** The frame's document that started a subresource request, including a load started before commit. */
   readonly document?: { readonly loaderId: string; readonly generation: number } | undefined
+  /**
+   * The document a request other than a frame's document request was sent under, whose replacement lets go of it
+   * (`letGoOf`). Unlike `document`, which decides what a page's readiness waits for, a CORS preflight, a dedicated
+   * worker's script, and a WebSocket's handshake have one; a page's handshake names no frame, so it has the page's main
+   * document.
+   */
+  readonly sentUnder?: { readonly frameId: string; readonly loaderId: string } | undefined
   readonly navigation: NavigationEntry | undefined
   /**
    * The dedicated worker that sent it, when its events come on its page's session instead: Chromium reports a
@@ -1260,16 +1267,39 @@ export interface DragEntry {
 }
 
 /**
- * Whether a request's page has let go of it, and how that shows: it was reported finished or failed (`"aborted"`, where
- * it's a hop of it that pauses after), or its own frame has since committed another document, which reports neither.
- * Chromium can go on with it, as with a `keepalive` fetch, and nothing more about it comes from the page's renderer.
+ * Whether what sent a request has let go of it, and how that shows: it was reported finished or failed (`"aborted"`,
+ * where it's a hop of it that pauses after), or it was left with no report that says so (`"committed"`): its frame was
+ * removed, its target or the worker it was sent for ended, or the document it was sent under was replaced. Chromium can
+ * go on with such a request, as with a `keepalive` fetch, and may report no end for it.
+ *
+ * The sending document and worker are looked up by Chromium's ids, as they stand now: the back/forward cache restores a
+ * frame, its document, and a dedicated worker under the ids they had, as new entries, and a request they sent is then no
+ * longer let go. Until a restore has listed the frame, its request reads as let go, and so does a request of an incoming
+ * document until that document's commit is seen.
  */
-export const letGoOf = (request: RequestEntry): "aborted" | "committed" | undefined => {
+export const letGoOf = (state: State, request: RequestEntry): "aborted" | "committed" | undefined => {
   if (Deferred.isDoneUnsafe(request.finished)) return "aborted"
-  const current = request.frame?.document?.loaderId
-  return current !== undefined && request.document !== undefined && current !== request.document.loaderId
-    ? "committed"
-    : undefined
+  const { frame, sentUnder, target } = request
+  const worker = request.worker ?? (target.kind === "worker" ? target : undefined)
+  if (worker !== undefined && state.targetsById.get(worker.targetId)?.ended !== false) return "committed"
+  if (target.kind !== "worker" && target.ended) return "committed"
+  if (sentUnder === undefined) return frame?.removed === true ? "committed" : undefined
+  const sender = state.frames.get(sentUnder.frameId)
+  if (sender === undefined) return "committed"
+  const current = sender.document?.loaderId
+  return current !== undefined && current !== sentUnder.loaderId ? "committed" : undefined
+}
+
+/**
+ * Retires the unfinished requests `left` picks, which its caller's event let go of (`letGoOf`): Chromium may report no
+ * end that would.
+ */
+export const retireLeft = (state: State, left: (request: RequestEntry) => boolean) => {
+  for (const request of Array.from(state.requests.values())) {
+    if (!Deferred.isDoneUnsafe(request.finished) && left(request)) {
+      state.retire(requestKey(request.target, request.requestId))
+    }
+  }
 }
 
 /** A header change a route made that each later hop of its request's redirects carries. */
@@ -1364,9 +1394,12 @@ export interface State extends Kit.Ending {
   /** The requests whose response is held (`RequestEntry.held`), which `releaseHeld` reports when its wait ends. */
   readonly held: Set<RequestEntry>
   /**
-   * Retires a request's key: finished requests stay answerable while there is room (Q177). Forgetting a key also drops
-   * its pending pause attribution and authentication records (`dropReleased`), so a redirect of a released request,
-   * which has no record left to finish, retires its key too.
+   * Retires a request's key, once it finishes or what sent it lets go of it (`letGoOf`): such requests stay answerable
+   * while there is room (Q177). Forgetting a key drops the record, if the request is still let go, with its pending
+   * pause attribution and authentication records (`dropReleased`); a live request keeps them all and is retired again
+   * when it ends or is left again. A redirect of a released request retires its key too, as its record may be gone. A
+   * page the back/forward cache still holds counts as left: if it is restored after the record is forgotten, the end of
+   * a request it sent isn't reported.
    */
   readonly retire: (key: string) => void
   /**
@@ -1588,6 +1621,8 @@ export const make = (options: {
   readonly control: ProtocolClient.FoldControl
   readonly root: () => ProtocolClient.Session
   readonly release: (state: State, request: RequestEntry) => void
+  /** Drops what only a request's end otherwise would, as the request is forgotten (`network.ts`). */
+  readonly forgetting: (state: State, request: RequestEntry) => void
 }): State => {
   const requests = new RequestTable()
   const hops = new Map<NetworkRequest.HopId, RequestEntry>()
@@ -1625,12 +1660,15 @@ export const make = (options: {
     held: new Set(),
     retire: Retired.make(function forget(key: string) {
       const request = requests.get(key)
-      // A released request's later hops wait for no event, and nothing else ends what their pauses left. One whose page
-      // navigated reports no end, so its record stays, as one still live does
+      // A live request keeps what it has: it is retired again when it ends or is left
+      if (request !== undefined && letGoOf(state, request) === undefined) return
+      // A released request's later hops wait for no event, and nothing else ends what their pauses left
       dropReleased(state, key)
-      if (request === undefined || !Deferred.isDoneUnsafe(request.finished)) return
+      if (request === undefined) return
       // A response still waiting for its headers goes with the ones it has
       options.release(state, request)
+      options.forgetting(state, request)
+      dropCollectors(state, request)
       requests.delete(key)
       state.ownPauses.delete(request.requestId)
       for (let hop = 0; hop <= request.redirects; hop++) hops.delete(state.ids.hop(request.id, hop))
