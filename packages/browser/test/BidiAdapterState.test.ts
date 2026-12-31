@@ -19485,6 +19485,15 @@ const unannouncedBridge = Effect.fnUntraced(function*(resyncFromTree = false) {
         yield* Queue.offer(queries, command)
         continue
       }
+      if (command.method === "script.evaluate") {
+        // The adopted tab's readiness query must not stop the fake browser from accepting later disowns.
+        yield* browser.receive({
+          type: "success",
+          id: command.id,
+          result: { type: "success", realm: "early", result: { type: "string", value: "loading" } }
+        })
+        continue
+      }
       assert.strictEqual(command.method, "script.disown")
       disowned.push(command.params)
       yield* browser.receive({ type: "success", id: command.id, result: {} })
@@ -19663,7 +19672,15 @@ it.effect("keeps known bridge realms working when script.realmDestroyed fails to
     assert.deepStrictEqual(bridge.failures, [])
   }).pipe(Effect.scoped))
 
-for (const outcome of ["survives", "ends", "overflows before its announcement", "is hidden then adopted"] as const) {
+for (
+  const outcome of [
+    "survives",
+    "ends",
+    "ends while the shared limit fills",
+    "overflows before its announcement",
+    "is hidden then adopted"
+  ] as const
+) {
   it.effect(`keeps early and deferred messages together when a held tab's realm ${outcome}`, () =>
     Effect.gen(function*() {
       const bridge = yield* unannouncedBridge()
@@ -19691,7 +19708,8 @@ for (const outcome of ["survives", "ends", "overflows before its announcement", 
       })
       yield* bridge.message(bridge.string("ready"), "early", info.context)
       yield* bridge.drain("deferred")
-      if (outcome === "ends") yield* bridge.destroy
+      const full = outcome === "ends while the shared limit fills"
+      if (outcome === "ends" || full) yield* bridge.destroy
       yield* bridge.drain("before tree")
       yield* bridge.settle
       assert.deepStrictEqual(bridge.received, [])
@@ -19715,8 +19733,36 @@ for (const outcome of ["survives", "ends", "overflows before its announcement", 
         assert.deepStrictEqual(bridge.received, [])
         return
       }
-      yield* bridge.answer("browsingContext.getTree", { contexts: [existing, info] })
-      yield* bridge.settle
+      if (full) {
+        // Hold delivery of RealmAdded through the replay. The bridge can read queued messages while the
+        // sink is still delivering the facts of the tab whose realm has already ended.
+        yield* bridge.message(bridge.object("gate"), bridge.fixture.realm.bidi, bridge.fixture.page.bidi)
+        yield* bridge.message(bridge.object("oldest"), "other")
+        for (let i = 0; i < 4095; i++) yield* bridge.message(bridge.string("kept"), "new")
+        yield* bridge.browser.delivered
+        yield* bridge.state.root().drainObserved
+        const release = bridge.state.buffer.hold()
+        const ended = yield* Deferred.make<void>()
+        bridge.state.realmEnds.add(() => void Deferred.doneUnsafe(ended, Effect.void))
+        yield* bridge.answer("browsingContext.getTree", { contexts: [existing, info] })
+        yield* Deferred.await(ended)
+        assert.isFalse(bridge.state.realms.has("early" as Script.Realm))
+        yield* Deferred.succeed(bridge.gate, undefined)
+        yield* bridge.drain("full")
+        yield* bridge.settle
+        assert.deepStrictEqual(bridge.disowned, [])
+        yield* bridge.message(bridge.string("last"), "new")
+        yield* bridge.drain("evicted")
+        assert.deepStrictEqual(bridge.received, [])
+        release(() => {})
+        yield* bridge.state.buffer.flush
+        yield* bridge.settle
+        assert.deepStrictEqual(bridge.disowned, [{ handles: ["oldest"], target: { realm: "other" } }])
+        assert.deepStrictEqual(bridge.failures, [])
+      } else {
+        yield* bridge.answer("browsingContext.getTree", { contexts: [existing, info] })
+        yield* bridge.settle
+      }
       if (overflow) {
         yield* bridge.message(bridge.string("live"), "early", info.context)
         yield* bridge.drain("after replay")
