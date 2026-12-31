@@ -491,6 +491,8 @@ export interface PageEntry {
   readonly target: TargetEntry
   /** For a popup: the target id of the page that opened it, which may not be tracked. */
   readonly openerId?: string | undefined
+  /** Attached while already running, so it may be blocked and not answer its setup for as long as that lasts. */
+  readonly running?: boolean
   readonly ready: Deferred.Deferred<void, Adapter.AdapterError>
   /**
    * Done once the page's initial sync has the frame tree's reply: events received after it are folded, not
@@ -547,6 +549,8 @@ export interface FrameEntry extends Kit.NavigableNode<FrameEntry> {
   readonly page: PageEntry
   /** The session that owns the frame now: its page's, or its own when out of process. */
   owner: TargetEntry
+  /** The target attached while already running whose setup the frame is still pending on. */
+  pendingSetup?: TargetEntry | undefined
   /**
    * Set as the frame goes back to its parent's session, when its own session ends or a restored iframe's idle one does.
    * It lasts until the parent's session reports a commit, or `adopt` lists the frame again.
@@ -2249,7 +2253,12 @@ export const pageNow = (state: State, id: L1Target.NavigableId): Effect.Effect<P
 // close, or a decision on something already known, such as answering an open prompt, uses `pageNow`, since a sync
 // can hang.
 const synced = <A>(page: PageEntry, found: Effect.Effect<A, Adapter.AdapterError>) =>
-  Deferred.isDoneUnsafe(page.ready) ? found : Effect.andThen(Effect.ignore(Deferred.await(page.ready)), found)
+  Deferred.isDoneUnsafe(page.ready) ? found : Effect.andThen(
+    page.running
+      ? SetupWait.awaitingAttached(Effect.ignore(Deferred.await(page.ready)))
+      : Effect.ignore(Deferred.await(page.ready)),
+    found
+  )
 
 /** A page, once its initial sync is applied. */
 export const pageOf = (state: State, id: L1Target.NavigableId): Effect.Effect<PageEntry, Adapter.AdapterError> =>

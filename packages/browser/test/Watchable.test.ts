@@ -10,6 +10,7 @@ import * as Option from "effect/Option"
 import * as Queue from "effect/Queue"
 import * as Stream from "effect/Stream"
 import * as SubscriptionRef from "effect/SubscriptionRef"
+import * as Deadline from "../src/Deadline.ts"
 import * as Watchable from "../src/internal/watchable.ts"
 import * as Target from "../src/Target.ts"
 
@@ -50,4 +51,27 @@ describe("Watchable", () => {
       yield* Queue.offer(release, undefined)
       yield* Fiber.join(consumer)
     }))
+
+  for (const then of ["a value arrives", "setup fails"] as const) {
+    it.live(`a wait on an unanswered page blames the predicate once ${then}`, () =>
+      Effect.gen(function*() {
+        const ref = yield* SubscriptionRef.make({ answered: false, failed: false })
+        const watchable = Watchable.make({
+          ref,
+          project: (state) => state.answered ? Option.some("about:blank") : Option.none(),
+          unanswered: (state) => !state.answered && !state.failed,
+          ended: () => Option.none(),
+          target: { _tag: "Page", id: "page-1" as never },
+          operation: "Test.changes"
+        })
+        const wait = yield* watchable.waitFor(() => false).pipe(
+          Deadline.within("100 millis"),
+          Effect.flip,
+          Effect.forkChild
+        )
+        yield* Effect.yieldNow
+        yield* SubscriptionRef.set(ref, { answered: then === "a value arrives", failed: then === "setup fails" })
+        assert.match(String(yield* Fiber.join(wait)), /never satisfied the predicate/)
+      }))
+  }
 })

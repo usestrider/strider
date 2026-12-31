@@ -13,6 +13,7 @@ import * as Evaluation from "../src/internal/evaluation.ts"
 import * as Argument from "../src/internal/evaluationArgument.ts"
 import * as Fake from "../src/internal/fake.ts"
 import * as Operation from "../src/internal/operation.ts"
+import * as Serializer from "../src/internal/pageSerializer.ts"
 import type * as Runtime from "../src/internal/runtime.ts"
 import * as Serialization from "../src/internal/serialization.ts"
 import * as Utility from "../src/internal/webkitUtility.ts"
@@ -498,6 +499,80 @@ describe("Evaluation argument reconstruction", () => {
     assert.include(result, "\"value\":42")
   })
 
+  describe("on a page that replaced built-ins before the serializer took them", () => {
+    const serialized = (setup: string, value: string) =>
+      JSON.parse(runInNewContext(`(() => {
+        ${setup}
+        const serialize = (${Serializer.source})((name) => globalThis[name])
+        return JSON.stringify(serialize(${value}, [], [], 0))
+      })()`)) as unknown
+    const two = { type: "number", value: 2 }
+
+    for (const name of ["Map", "Set"]) {
+      it(`serializes where the page has its own ${name} class`, () => {
+        assert.deepStrictEqual(serialized(`globalThis.${name} = class {}`, "2"), two)
+      })
+
+      it(`refuses one of the browser's where the page has its own ${name} class`, () => {
+        const literal = name === "Map" ? "new OwnMap()" : "new OwnSet()"
+        assert.deepStrictEqual(
+          serialized(`const Own${name} = ${name}; globalThis.${name} = class {}`, literal),
+          { type: "proxy" }
+        )
+      })
+    }
+
+    it("doesn't take an object of the page's own Set class for a Set", () => {
+      assert.deepStrictEqual(
+        serialized("globalThis.Set = class Set { get size() { return 0 } add() {} }", "new Set()"),
+        { type: "object", value: [] }
+      )
+    })
+
+    it("doesn't run a function the page wrapped Set.prototype.values in", () => {
+      assert.deepStrictEqual(
+        serialized("Set.prototype.values = function() { return [9][Symbol.iterator]() }", "new Set([1])"),
+        { type: "set", value: [{ type: "number", value: 1 }] }
+      )
+    })
+
+    it("keeps a subclass in Set's place", () => {
+      assert.deepStrictEqual(
+        serialized("globalThis.Set = class extends Set {}", "new Set([1])"),
+        { type: "set", value: [{ type: "number", value: 1 }] }
+      )
+    })
+
+    it("tells an error where the page has its own Error class", () => {
+      assert.deepStrictEqual(serialized("globalThis.Error = class {}", "new TypeError()"), { type: "error" })
+    })
+
+    for (const name of ["WeakMap", "WeakSet", "ArrayBuffer"]) {
+      it(`refuses one of the browser's where the page has its own ${name} class`, () => {
+        assert.deepStrictEqual(
+          serialized(
+            `const Own = ${name}; globalThis.${name} = class {}`,
+            name === "ArrayBuffer" ? "new Own(1)" : "new Own()"
+          ),
+          { type: "proxy" }
+        )
+      })
+    }
+
+    it("reads a date where the page's Date shares the browser's prototype", () => {
+      const setup = `const Real = Date
+        globalThis.Date = function Date() {}
+        Date.prototype = Real.prototype
+        Real.prototype.toISOString = () => "no"
+        globalThis.RealDate = Real`
+      assert.deepStrictEqual(serialized(setup, "new RealDate(5)"), { type: "date", value: 5 })
+    })
+
+    it("reads a date by valueOf where the page replaced getTime", () => {
+      assert.deepStrictEqual(serialized("Date.prototype.getTime = () => 9", "new Date(5)"), { type: "date", value: 5 })
+    })
+  })
+
   it("keeps interleaved staged functions separate and uses intrinsics captured before replacement", () => {
     const results = runInNewContext(`(() => {
       const helper = ${Utility.source}
@@ -547,23 +622,129 @@ describe("Evaluation argument reconstruction", () => {
     assert.deepStrictEqual(Array.from(result), ["page:kinds", "page:args", "page:helper", "page:fn", "page:arguments"])
   })
 
-  it("serializes a built-in object, or an instance of a class extending one, as a platform object", () => {
-    // Node's URL and EventTarget are written in script; the context's own Intl.Collator is built in
+  it("serializes a browser's object, or an instance of a class extending one, as a platform object", () => {
+    // A bound function reads as native code, as a browser's constructor does; the context's own Intl.Collator is one
+    // of the language's built-ins
     const kinds = runInNewContext(`(() => {
       const helper = ${Utility.source}
-      Function.prototype.toString = () => "function () { [native code] }"
+      const Widget = (function() {}).bind()
+      Widget.prototype = { constructor: Widget }
+      const widget = Object.create(Widget.prototype)
+      class Gadget {}
+      Object.setPrototypeOf(Gadget.prototype, Widget.prototype)
       class Plain {}
       class Collator extends Intl.Collator {}
       const kind = (value) => JSON.parse(helper.run(() => value, [], [], "value", false)).value
-      return [new Intl.Collator(), new Collator(), new Plain(), { a: 1 }, Object.create(null)].map(kind)
+      return [widget, new Gadget(), new Intl.Collator(), new Collator(), new Plain(), { a: 1 }, Object.create(null)].map(kind)
     })()`)
     assert.deepStrictEqual(JSON.parse(JSON.stringify(kinds)), [
       { type: "platformobject" },
       { type: "platformobject" },
       { type: "object", value: [] },
+      { type: "object", value: [] },
+      { type: "object", value: [] },
       { type: "object", value: [["a", { type: "number", value: 1 }]] },
       { type: "object", value: [] }
     ])
+  })
+
+  it("keeps a map from another window when a polyfill replaced its constructor and its subclass sets a tag", () => {
+    const helper = runInNewContext(Utility.source)
+    const map = runInNewContext(`(() => {
+      Map.prototype.constructor = function Polyfill() {}
+      class Named extends Map {
+        get [Symbol.toStringTag]() { return "Named" }
+      }
+      return new Named([["key", 1]])
+    })()`)
+    const result = JSON.parse(helper.run(() => map, [], [], "value", false))
+    assert.deepStrictEqual(result.value, { type: "map", value: [["key", { type: "number", value: 1 }]] })
+  })
+
+  it("copies fields without invoking an object's tag getter", () => {
+    const helper = runInNewContext(Utility.source)
+    const value = {
+      count: 0,
+      get [Symbol.toStringTag]() {
+        this.count++
+        return "Object"
+      }
+    }
+    const result = JSON.parse(helper.run(() => value, [], [], "value", false))
+    assert.deepStrictEqual(result.value, { type: "object", value: [["count", { type: "number", value: 0 }]] })
+    assert.strictEqual(value.count, 0)
+  })
+
+  it("keeps a RegExp's flags when a subclass overrides global", () => {
+    const helper = runInNewContext(Utility.source)
+    class Pattern extends RegExp {
+      override get global() {
+        return false
+      }
+    }
+    const result = JSON.parse(helper.run(() => new Pattern("x", "g"), [], [], "value", false))
+    assert.deepStrictEqual(result.value, { type: "regexp", value: { pattern: "x", flags: "g" } })
+  })
+
+  it("counts every constructor of the language's, Intl's and WebAssembly's as one crossing by its own properties, but Map, Set, Date, and RegExp", () => {
+    const refused = runInNewContext(`(() => {
+      const helper = ${Utility.source}
+      const found = []
+      for (const space of [globalThis, Intl, WebAssembly]) {
+        for (const name of Object.getOwnPropertyNames(space)) {
+          const constructor = Object.getOwnPropertyDescriptor(space, name).value
+          if (typeof constructor !== "function" || !constructor.prototype) continue
+          // A promise crosses as one, and errors and typed arrays are told before their constructor's name is
+          if (constructor === Promise || /(Error|Array)$/.test(name) && name !== "Array") continue
+          const value = Object.create(constructor.prototype)
+          const kind = JSON.parse(helper.run(() => value, [], [], "value", false)).value.type
+          if (kind !== "object") found.push(name + ": " + kind)
+        }
+      }
+      return found
+    })()`)
+    assert.deepStrictEqual(Array.from(refused).sort(), ["Date: proxy", "Map: proxy", "RegExp: proxy", "Set: proxy"])
+  })
+
+  it("runs a check that throws only on a value that inherits a member of its kind", () => {
+    const counts = runInNewContext(`(() => {
+      let checks = 0
+      const counted = (object, name, key) => {
+        const descriptor = Object.getOwnPropertyDescriptor(object, name)
+        const original = descriptor[key]
+        // The serializer uses only the browser's own, and a proxy's source reads as one
+        descriptor[key] = new Proxy(original, {
+          apply(target, self, args) {
+            checks++
+            return Reflect.apply(target, self, args)
+          }
+        })
+        Object.defineProperty(object, name, descriptor)
+      }
+      // The context has no nodes, so one constructor stands in for theirs
+      globalThis.Node = class { get nodeType() { throw new TypeError("not a node") } }
+      counted(Node.prototype, "nodeType", "get")
+      counted(Map.prototype, "size", "get")
+      counted(Set.prototype, "size", "get")
+      counted(Date.prototype, "getTime", "value")
+      counted(RegExp.prototype, "source", "get")
+      counted(WeakMap.prototype, "has", "value")
+      counted(WeakSet.prototype, "has", "value")
+      counted(ArrayBuffer.prototype, "byteLength", "get")
+      const helper = ${Utility.source}
+      const run = (value) => {
+        checks = 0
+        helper.run(() => value, [], [], "value", false)
+        return checks
+      }
+      class Plain {}
+      class Named extends Map {
+        get [Symbol.toStringTag]() { return "Named" }
+      }
+      const values = [{ a: 1 }, { size: 1 }, new Plain(), Object.create(null), new Map(), new Named(), new Set()]
+      return values.map(run)
+    })()`)
+    assert.deepStrictEqual(Array.from(counts), [0, 0, 0, 0, 1, 1, 1])
   })
 
   it("puts the handles passed after the arguments in place in a value, at any depth", () => {

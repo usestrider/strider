@@ -276,6 +276,8 @@ export type Fact =
      * wait on its opener's popups with the failure.
      */
     readonly held?: boolean | undefined
+    /** Already running as Strider attached to it, so it may be blocked and stay opening until it answers. */
+    readonly running?: true | undefined
   }
   | { readonly _tag: "PageReady"; readonly page: Target.NavigableId }
   | { readonly _tag: "PageInitializationFailed"; readonly page: Target.NavigableId; readonly description: string }
@@ -284,6 +286,15 @@ export type Fact =
     readonly frame: Target.NavigableId
     readonly parent: Target.NavigableId
     readonly page: Target.NavigableId
+  }
+  | {
+    /**
+     * A frame attached while already running has yet to answer its setup (`pending`), as it may for as long as it is
+     * blocked, or that setup has ended: with its document, or with none, as when its renderer or its session is gone.
+     */
+    readonly _tag: "FramePending"
+    readonly frame: Target.NavigableId
+    readonly pending: boolean
   }
   | {
     readonly _tag: "NavigableRemoved"
@@ -570,7 +581,12 @@ export type RemoteValue =
     readonly handle?: HandleId | undefined
     readonly value: { readonly pattern: string; readonly flags?: string | undefined }
   }
-  | { readonly type: "date"; readonly handle?: HandleId | undefined; readonly value: string }
+  | {
+    readonly type: "date"
+    readonly handle?: HandleId | undefined
+    /** The date's text, or its time in milliseconds, as the page's serializer sends it. */
+    readonly value: string | number
+  }
   | {
     readonly type: "node"
     readonly handle?: HandleId | undefined

@@ -4,8 +4,12 @@
  * A binding is an init script that carries a host transport of its own, the same one WebSocket routing uses: a CDP
  * `Runtime.addBinding`, a BiDi `script.channel`, or WebKit console messages marked with the binding's token. The
  * adapter opts in only the targets the declaration covers, so a context without a binding gets none of it.
+ *
+ * A call's arguments go with it, serialized in the page (`pageSerializer.ts`), so the host never reads anything back
+ * from a document that may have gone.
  */
 import * as Cause from "effect/Cause"
+import * as Deferred from "effect/Deferred"
 import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
@@ -24,101 +28,178 @@ import * as BrowserClock from "./browserClock.ts"
 import * as Handlers from "./handlers.ts"
 import type * as Model from "./model.ts"
 import * as Operation from "./operation.ts"
+import * as Serializer from "./pageSerializer.ts"
 import * as Restoration from "./restoration.ts"
 import * as Runtime from "./runtime.ts"
 import * as Serialization from "./serialization.ts"
 
-/** The page side. This function is serialized; it must not close over host code. */
-export const install = (name: string, bridge: string, token: string, transport: string) => {
+/**
+ * The page side. This function is serialized; it must not close over host code. `serializerOf` is the source of
+ * `pageSerializer.ts`, evaluated. `transport` is how a call leaves: a console message, a function on `window` (a
+ * `binding`), or one the host replaces in a restored document (a `channel`). `identity` names the document where the
+ * host evaluates this in it; a document the init script runs in makes its own.
+ */
+export const install = (
+  name: string,
+  bridge: string,
+  token: string,
+  transport: string,
+  identity: string,
+  serializerOf: any
+) => {
   const global = globalThis as any
   const key = global.Symbol.for("strider.binding." + token)
   if (global[key] !== undefined) return
   const P = global.Promise
-  const E = global.Error
+  // Where a binding took Error's name, the one a thrown error inherits from. A binding's function has no prototype
+  const E = global.Error?.prototype ? global.Error : (() => {
+    try {
+      return (null as any).message
+    } catch (error) {
+      return ({} as any).constructor.getPrototypeOf(({} as any).constructor.getPrototypeOf(error)).constructor
+    }
+  })()
+  // From literals, as a binding can take Array's name
+  const isArray = ([] as any).constructor.isArray
+  const ownKeys = ({} as any).constructor.keys
   const stringify = global.JSON.stringify.bind(global.JSON)
   const debug = global.console.debug.bind(global.console)
-  const send = (payload: string) =>
-    transport === "console" ? debug({ __striderWebSocket: token, payload }) : global[bridge](payload)
-  // A call's arguments wait here until the host reads them by value, as an evaluation's result.
-  let unread = 0
-  // The newest batch a read took, which tells a failed batch whose read ran from one whose read never did
-  let lastDrained = 0
-  const pending = new Map<
+  // The constructors kept as the document started come first (engine.ts, keepConstructors)
+  const kept = global[global.Symbol.for("@usestrider/browser/constructors")]
+  let serialize: any
+  try {
+    serialize = serializerOf((constructor: string) => {
+      try {
+        return kept?.[constructor] ?? global[constructor]
+      } catch {
+        return undefined
+      }
+    })
+  } catch {}
+  // Written out here, as `JSON.stringify` calls any `toJSON` the page has put on arrays or objects. Only
+  // primitives are left to it.
+  const json = (value: any): string => {
+    if (typeof value !== "object" || value === null) {
+      const primitive = stringify(value)
+      // What has no JSON would leave a message the host can't read
+      if (typeof primitive !== "string") throw new E("A part of the value can't be written")
+      return primitive
+    }
+    let text = ""
+    if (isArray(value)) {
+      for (let i = 0; i < value.length; i++) text += (i === 0 ? "" : ",") + json(value[i])
+      return "[" + text + "]"
+    }
+    const keys = ownKeys(value)
+    for (let i = 0; i < keys.length; i++) {
+      text += (i === 0 ? "" : ",") + stringify(keys[i]) + ":" + json(value[keys[i]])
+    }
+    return "{" + text + "}"
+  }
+  // Each call waits here until it is answered, by its number. A record, as a page can put its own class in Map's place
+  const pending: Record<
     number,
     {
-      args: unknown
-      taken: boolean
-      batch: number
+      // What it sends, kept once sent only where the channel can be replaced
+      text: string | undefined
+      // The channel it went over
+      channel: unknown
       resolve: (value: unknown) => void
       reject: (error: unknown) => void
     }
-  >()
+  > = { __proto__: null } as any
+  let waitingCount = 0
   let next = 0
   let live = true
+  // Where the channel can be replaced, the host tells a call sent again by its document and number. Taken as this
+  // installs, which in a new document is before its scripts can replace what makes it
+  let documentName = identity
+  if (transport === "channel" && documentName === "") {
+    try {
+      const words = global.crypto.getRandomValues(new global.Uint32Array(4))
+      for (let i = 0; i < 4; i++) documentName += words[i].toString(36) + "."
+    } catch {}
+    documentName += global.performance?.timeOrigin + "." + global.performance?.now() + "." + global.Math.random()
+  }
+  const channel = () => transport === "console" ? debug : global[bridge]
+  const send = (waiting: { text: string | undefined; channel: unknown }) => {
+    const over = channel()
+    try {
+      if (transport === "console") debug({ __striderWebSocket: token }, waiting.text)
+      else over(waiting.text)
+    } catch {
+      // A restored document before its channel is back: `resume` sends it
+      return
+    }
+    waiting.channel = over
+    if (transport !== "channel") waiting.text = undefined
+  }
+  // Read as the call is made. The arguments count as two levels down towards the depth that crosses.
+  const textOf = (id: number, args: Array<unknown>) => {
+    const head = "[" + stringify(documentName) + "," + id + ","
+    try {
+      return head + json(serialize(args, [], [], 2)) + "]"
+    } catch (error) {
+      let message = "The arguments couldn't be read"
+      try {
+        message = "" + error
+      } catch {}
+      return head + "null," + stringify(message) + "]"
+    }
+  }
   const call = (...args: Array<unknown>) =>
     new P((resolve: (value: unknown) => void, reject: (error: unknown) => void) => {
       if (!live) return reject(new E(`Binding "${name}" was removed`))
-      if (pending.size >= 4096) {
+      if (waitingCount >= 4096) {
         return reject(new E(`Binding "${name}" has 4096 calls waiting for their answer; await some first`))
       }
       const id = ++next
-      pending.set(id, { args, taken: false, batch: 0, resolve, reject })
-      // One notice when the document's unread calls go from none to some: a read takes them all
-      if (unread++ === 0) send(stringify({}))
+      const waiting = { text: undefined as string | undefined, channel: undefined, resolve, reject }
+      pending[id] = waiting
+      waitingCount++
+      waiting.text = textOf(id, args)
+      send(waiting)
     })
   global.Object.defineProperty(global, name, { value: call, configurable: true, writable: true })
   global.Object.defineProperty(global, key, {
     configurable: true,
     value: {
-      // Every call not yet read, as [id, arguments] pairs: one read answers a burst of calls.
-      // Hands over every unread call as batch `batch`; each stays in `pending`, under its batch, until settled.
-      drain: (batch: number) => {
-        const calls: Array<[number, unknown]> = []
-        for (const [id, waiting] of pending) {
-          if (waiting.taken) continue
-          waiting.taken = true
-          waiting.batch = batch
-          calls.push([id, waiting.args])
-        }
-        unread = 0
-        lastDrained = batch
-        return calls
-      },
-      // A batch the host couldn't read: rejects its calls, or, where the read never ran, the calls it would have
-      // taken, and lets the next call send a notice.
-      fail: (batch: number, message: string) => {
-        const drained = batch <= lastDrained
-        for (const [id, waiting] of pending) {
-          if (drained ? waiting.batch !== batch : waiting.taken) continue
-          pending.delete(id)
-          waiting.reject(new E(message))
-        }
-        if (!drained) unread = 0
-      },
-      // Sends the notice again for calls not yet read: a restored document's earlier one may have been lost
+      // Sends again every call that couldn't be sent, or went over a channel since replaced, as Firefox's is in a
+      // restored document. The host ignores one it has already received.
       resume: () => {
-        if (unread > 0) send(stringify({}))
+        const now = channel()
+        const ids = ownKeys(pending)
+        for (let i = 0; i < ids.length; i++) {
+          const waiting = pending[ids[i]]!
+          if (waiting.text !== undefined && waiting.channel !== now) send(waiting)
+        }
       },
       settle: (id: number, ok: boolean, value: unknown) => {
-        const waiting = pending.get(id)
+        const waiting = pending[id]
         if (waiting === undefined) return
-        pending.delete(id)
+        delete pending[id]
+        waitingCount--
         if (ok) waiting.resolve(value)
         else waiting.reject(new E(value))
       },
       remove: () => {
         live = false
-        unread = 0
         if (global[name] === call) delete global[name]
-        for (const waiting of pending.values()) waiting.reject(new E(`Binding "${name}" was removed`))
-        pending.clear()
+        const ids = ownKeys(pending)
+        for (let i = 0; i < ids.length; i++) {
+          pending[ids[i]]!.reject(new E(`Binding "${name}" was removed`))
+          delete pending[ids[i]]
+        }
+        waitingCount = 0
       }
     }
   })
 }
 
-const source = (name: string, bridge: string, token: string, transport: string) =>
-  `(${install.toString()})(${[name, bridge, token, transport].map((value) => JSON.stringify(value)).join(",")});`
+const source = (name: string, bridge: string, token: string, transport: string, identity = "") =>
+  `(${install.toString()})(${
+    [name, bridge, token, transport, identity].map((value) => JSON.stringify(value)).join(",")
+  },${Serializer.source});`
 
 const keyOf = (token: string) => `globalThis[Symbol.for(${JSON.stringify("strider.binding." + token)})]`
 
@@ -126,7 +207,8 @@ const keyOf = (token: string) => `globalThis[Symbol.for(${JSON.stringify("stride
 interface Exposed {
   readonly token: string
   readonly number: number
-  script?: string | undefined
+  /** The script that installs it in a document the host evaluates it in, named by `identity`. */
+  script?: ((identity: string) => string) | undefined
 }
 
 /** What is exposed in a context now, by the context or by one of its pages. */
@@ -209,7 +291,9 @@ const catchUp = (runtime: Runtime.Runtime, registry: Registry) => (page: Model.P
             [
               sweep(`strider.binding.${registry.id}.`, registry.issued, live.map((each) => each.number)),
               // Each on its own, as on an open page: one that throws leaves the others to install
-              ...live.flatMap((each) => each.script === undefined ? [] : [`try {\n${each.script}\n} catch {}`])
+              ...live.flatMap((each) =>
+                each.script === undefined ? [] : [`try {\n${each.script(crypto.randomUUID())}\n} catch {}`]
+              )
             ].join("\n")
           }\n}`
         }).pipe(
@@ -281,8 +365,14 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
     const declarationScope = yield* Scope.fork(scope)
     const bridgeScope = yield* Scope.fork(scope)
     const bridgeName = `__strider_binding_${token.replaceAll(/[-.]/g, "")}`
-    const transport = adapter.info.protocol === "webkit" ? "console" : "binding"
+    // BiDi's channel is replaced in a restored document (`reconnects`), so a call may have to be sent again
+    const transport = adapter.info.protocol === "webkit"
+      ? "console"
+      : adapter.info.protocol === "bidi"
+      ? "channel"
+      : "binding"
     const script = source(name, bridgeName, token, transport)
+    const scriptFor = (identity: string) => source(name, bridgeName, token, transport, identity)
     const mapped = (error: Adapter.AdapterError | Deadline.Timeout) => {
       const failure = Operation.fromAdapter(error, record.id, runtime.backend)
       return failure._tag === "Reason" ? fail(failure.reason as Binding.BindingErrorReason) : failure.error
@@ -294,8 +384,6 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
       readonly source: Binding.Source
       readonly ownership: { readonly isAlive: () => boolean; readonly release?: Effect.Effect<void> | undefined }
     }
-    // Calls whose answer hasn't been settled. Each document bounds its own (`install`), so none is refused here.
-    const calls = new Set<Call>()
     const incoming = yield* Queue.unbounded<Call>()
     const settle = (realm: Target.RealmId, id: number, ok: boolean, value: unknown) => {
       let remote: Adapter.RemoteValue
@@ -316,43 +404,19 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
         awaitPromise: false,
         result: "value",
         userActivation: false
-      }).pipe(Effect.asVoid)
+      }).pipe(
+        Effect.as(true),
+        // The calling document has gone, and there is no one to answer
+        Effect.catch((error) =>
+          error._tag === "AdapterError" && error.reason._tag === "Gone" ? Effect.succeed(false) : Effect.fail(error)
+        )
+      )
     }
     const failed = `Binding "${name}" handler failed`
     const notSerializable = (error: Serialization.Unserializable) =>
       new Reason.NotSerializable({ path: error.path, hint: error.hint }).message
     // Every exit of a call it has an id for settles the page's promise: a rejection carries a failure's message, and
     // anything else, a defect or an interruption, the fixed one, after it is logged.
-    // Reads every call the document has not yet handed over, by value, and answers each one.
-    let batches = 0
-    const failBatch = (realm: Target.RealmId, batch: number) =>
-      adapter.evaluate(realm, {
-        functionDeclaration: `(batch, message) => { ${keyOf(token)}?.fail(batch, message) }`,
-        arguments: [
-          { _tag: "Value", value: { type: "number", value: batch } },
-          { _tag: "Value", value: { type: "string", value: failed } }
-        ],
-        awaitPromise: false,
-        result: "value",
-        userActivation: false
-      }).pipe(Effect.ignore)
-    const drainAll = Effect.fnUntraced(function*(realm: Target.RealmId, source: Binding.Source, batch: number) {
-      const read = yield* adapter.evaluate(realm, {
-        functionDeclaration: `(batch) => ${keyOf(token)}?.drain(batch) ?? []`,
-        arguments: [{ _tag: "Value", value: { type: "number", value: batch } }],
-        awaitPromise: false,
-        result: "value",
-        releaseResult: true,
-        userActivation: false
-      })
-      if (read._tag === "Exception") return yield* Effect.die(new Error(read.text))
-      for (const entry of read.value.type === "array" ? read.value.value ?? [] : []) {
-        const pair = entry.type === "array" ? entry.value ?? [] : []
-        const first = pair[0]
-        if (first?.type !== "number") continue
-        yield* answer(realm, Number(first.value), pair[1] ?? { type: "undefined" }, source).pipe(Effect.forkIn(scope))
-      }
-    })
     const answer = (realm: Target.RealmId, id: number, remote: Adapter.RemoteValue, source: Binding.Source) =>
       Effect.gen(function*() {
         const read = { value: remote }
@@ -388,14 +452,19 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
         )
         if (Exit.isSuccess(exit)) return yield* settle(realm, id, true, exit.value)
         const error = Cause.findErrorOption(exit.cause)
-        if (Option.isSome(error)) return yield* settle(realm, id, false, messageOf(error.value))
+        if (Option.isSome(error)) {
+          const delivered = yield* settle(realm, id, false, messageOf(error.value))
+          // With no page to hear of it, the failure is logged
+          if (!delivered) yield* Handlers.report(failed, exit.cause)
+          return delivered
+        }
         yield* Handlers.report(failed, exit.cause)
-        yield* settle(realm, id, false, failed)
+        return yield* settle(realm, id, false, failed)
       }).pipe(
         Effect.catchCause((cause) =>
           Handlers.report(failed, cause).pipe(
             Effect.andThen(settle(realm, id, false, failed)),
-            Effect.ignore
+            Effect.orElseSucceed(() => false)
           )
         )
       )
@@ -407,41 +476,87 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
       reconnects: true,
       captured: (_realm, handle) => adapter.releaseHandles([handle]).pipe(Effect.ignore),
       receive: (realm, payload, origin, ownership) => {
-        if (!live || !ownership.isAlive() || origin._tag !== "Frame") return false
+        if (!live || origin._tag !== "Frame") return false
         const call: Call = { realm, payload, source: { page: origin.page, frame: origin.frame }, ownership }
-        calls.add(call)
         Queue.offerUnsafe(incoming, call)
         return true
       },
       failed: () => {},
       ended: () => {}
     }
+    // Where the channel can be replaced, the calls received and not yet answered, by the document that made them, so
+    // that one a restored document sends again is ignored. An answer drops its record, as does its page closing and
+    // the binding going. A document that has gone before its answer keeps one, up to `departedLimit` of them.
+    const departedLimit = 64
+    const documents = new Map<string, { readonly page: Target.NavigableId; readonly ids: Set<number> }>()
+    const departed = new Set<string>()
+    const watched = new Set<Target.NavigableId>()
+    const forget = (document: string) => {
+      documents.delete(document)
+      departed.delete(document)
+    }
+    const forgetPage = Effect.fnUntraced(function*(id: Target.NavigableId) {
+      const owner = (yield* context.state.get).pages.find((each) => each.id === id)
+      // One the context doesn't list can't be waited for; its records go with the binding
+      if (owner === undefined) return
+      yield* Deferred.await(owner.closed)
+      for (const [document, record] of documents) if (record.page === id) forget(document)
+      watched.delete(id)
+    })
+    /** One message's call: [document, id, arguments], or [document, id, null, why] where the page couldn't read them. */
+    const receiveCall = Effect.fnUntraced(function*(call: Call, payload: string) {
+      const entry: unknown = JSON.parse(payload)
+      if (!Array.isArray(entry) || typeof entry[0] !== "string" || typeof entry[1] !== "number") return
+      const [document, id, args, why] = entry as [string, number, Adapter.RemoteValue | null, unknown]
+      const page = call.source.page
+      if (transport === "channel") {
+        let record = documents.get(document)
+        if (record?.ids.has(id)) return
+        if (record === undefined) documents.set(document, record = { page, ids: new Set() })
+        record.ids.add(id)
+        if (!watched.has(page)) {
+          watched.add(page)
+          yield* forgetPage(page).pipe(Effect.forkIn(scope))
+        }
+      }
+      const each = args === null
+        ? Handlers.report(`Binding "${name}" call failed`, Cause.die(why)).pipe(
+          Effect.andThen(settle(call.realm, id, false, failed)),
+          Effect.orElseSucceed(() => false)
+        )
+        : answer(call.realm, id, args, call.source)
+      yield* each.pipe(
+        Effect.tap((delivered) =>
+          Effect.sync(() => {
+            const record = documents.get(document)
+            if (record === undefined) return
+            if (delivered) {
+              record.ids.delete(id)
+              if (record.ids.size === 0) forget(document)
+              return
+            }
+            departed.add(document)
+            if (departed.size > departedLimit) forget(departed.values().next().value!)
+          })
+        ),
+        Effect.forkIn(scope)
+      )
+    })
     yield* Stream.fromQueue(incoming).pipe(
-      Stream.runForEach((call) => {
-        // Every notice gets a batch, so a read that fails, or never runs, rejects the calls it stood for
-        const batch = ++batches
-        return call.payload.pipe(
+      // In the order they came, so that a call sent again is checked before an answer sent since drops its record
+      Stream.runForEach((call) =>
+        call.payload.pipe(
           Effect.interruptible,
           BrowserClock.timeoutOn(clock, Duration.toMillis(budget)),
           Effect.flatMap((result) =>
             Option.isNone(result)
               ? Effect.die("payload fetch did not complete")
-              : drainAll(call.realm, call.source, batch)
+              : receiveCall(call, result.value)
           ),
-          Effect.catchCause((cause) =>
-            !live || !call.ownership.isAlive() ?
-              Effect.void :
-              Handlers.report(`Binding "${name}" call failed`, cause).pipe(
-                Effect.andThen(failBatch(call.realm, batch))
-              )
-          ),
-          Effect.ensuring(Effect.suspend(() => {
-            calls.delete(call)
-            return call.ownership.release ?? Effect.void
-          })),
-          Effect.forkIn(scope)
+          Effect.catchCause((cause) => !live ? Effect.void : Handlers.report(`Binding "${name}" call failed`, cause)),
+          Effect.ensuring(Effect.suspend(() => call.ownership.release ?? Effect.void))
         )
-      }),
+      ),
       Operation.detached,
       Effect.provideContext(environment),
       Effect.forkIn(scope)
@@ -525,12 +640,12 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
           hostBridge: bridge
         }
       ).pipe(Scope.provide(declarationScope))
-      entry.script = script
+      entry.script = scriptFor
       // Documents already open get the binding now; the declaration covers the ones that follow.
       // Read as each script is sent: one released after is removed by what follows. One released meanwhile isn't
       // installed, and is removed again from a document that opened before its declaration was in
       for (const each of yield* pagesNow) {
-        yield* inDocumentsOf(each, () => live ? `() => { ${script} }` : removal)
+        yield* inDocumentsOf(each, () => live ? `() => { ${scriptFor(crypto.randomUUID())} }` : removal)
       }
     }).pipe(
       Effect.mapError(mapped),
