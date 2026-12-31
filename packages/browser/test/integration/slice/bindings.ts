@@ -10,6 +10,7 @@ import * as HttpClientRequest from "effect/http/HttpClientRequest"
 import * as HttpServerResponse from "effect/http/HttpServerResponse"
 import type * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
+import * as Schedule from "effect/Schedule"
 import * as Schema from "effect/Schema"
 import * as Scope from "effect/Scope"
 import * as Protocol from "../../../src/protocol/Protocol.ts"
@@ -192,7 +193,7 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
           )
         }).pipe(Effect.scoped))
 
-      it.effect("settles every call in a batch whose argument getter throws", () =>
+      it.effect("rejects only the call whose argument getter throws", () =>
         Effect.gen(function*() {
           const page = yield* newPage
           yield* page.exposeBinding(
@@ -211,7 +212,8 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
               (window as any).readArgument({ value: 1 })
             ]).then((results) => results.map((result) => result.status))
           })
-          assert.strictEqual(settled.length, 2)
+          // Only the call whose argument can't be read is rejected
+          assert.deepStrictEqual(settled, ["rejected", "fulfilled"])
           assert.strictEqual(yield* outcome(page, "readArgument", [{ value: 2 }]), "resolved 1")
         }).pipe(Effect.scoped))
 
@@ -450,6 +452,39 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
 
       // WebKit refuses `page.back()`.
       if (name !== "WebKit") {
+        it.effect("runs the handler once for each call around a restore", () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const page = yield* newPage
+            const told: Array<string> = []
+            yield* page.exposeBinding(
+              "told",
+              { arguments: Schema.Tuple([Schema.String]), result: Schema.Undefined },
+              ([text]) =>
+                Effect.suspend(() => {
+                  told.push(text)
+                  // Still unanswered when the page leaves, and when it comes back
+                  return text === "waiting" ? Effect.never : Effect.succeed(undefined)
+                })
+            )
+            yield* page.goto(fixtureUrl(origin, "<p>one</p>"), { waitUntil: "load" })
+            yield* page.evaluateInMainWorld(() => {
+              const global = window as any
+              global.told("waiting")
+              addEventListener("pageshow", () => {
+                global.shown = global.told("shown").then(() => "answered")
+              })
+            })
+            yield* leaveFromPage(page, fixtureUrl(origin, "other"))
+            assert.strictEqual(Option.getOrThrow(yield* page.back())._tag, "Restored")
+            assert.strictEqual(
+              yield* page.evaluateInMainWorld(() => (window as any).shown as Promise<string>),
+              "answered"
+            )
+            yield* page.evaluateInMainWorld(() => (window as any).told("after") as Promise<void>)
+            assert.deepStrictEqual(told, ["waiting", "shown", "after"])
+          }).pipe(Effect.scoped))
+
         it.effect("a restored page and its iframes get a binding added while the page was cached", () =>
           Effect.gen(function*() {
             const { crossSite, origin } = yield* site
@@ -574,6 +609,79 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
               return await global.combine(2, 3)
             })
             assert.strictEqual(got, 6)
+          }).pipe(Effect.scoped))
+      }
+
+      /** Exposes `told`, which records what it is given; `heard` waits for that many calls. */
+      const listening = Effect.fnUntraced(function*(page: Page.Page) {
+        const told: Array<string> = []
+        yield* page.exposeBinding(
+          "told",
+          { arguments: Schema.Tuple([Schema.String]), result: Schema.Undefined },
+          ([text]) =>
+            Effect.sync(() => {
+              told.push(text)
+              return undefined
+            })
+        )
+        const heard = (count: number) =>
+          Effect.suspend(() => told.length >= count ? Effect.void : Effect.fail("not yet")).pipe(
+            Effect.retry(Schedule.spaced("20 millis")),
+            Effect.timeout("5 seconds"),
+            Effect.ignore,
+            Effect.map(() => [...told].sort())
+          )
+        return heard
+      })
+      const telling = (text: string) =>
+        `<script>addEventListener("pagehide", () => { window.told("${text}") })</script>`
+
+      it.effect("runs the handler for a call made as its iframe is removed", () =>
+        Effect.gen(function*() {
+          const { crossSite, origin } = yield* site
+          const page = yield* newPage
+          const heard = yield* listening(page)
+          const same = fixtureUrl(origin, telling("same"))
+          const cross = fixtureUrl(crossSite, telling("cross"))
+          yield* page.goto(fixtureUrl(origin, `<iframe src="${same}"></iframe><iframe src="${cross}"></iframe>`), {
+            waitUntil: "load"
+          })
+          yield* page.evaluateInMainWorld(() => {
+            for (const frame of document.querySelectorAll("iframe")) frame.remove()
+          })
+          // Firefox delivers nothing a cross-site iframe sends from the `pagehide` of its removal
+          const expected = name === "Firefox" ? ["same"] : ["cross", "same"]
+          assert.deepStrictEqual(yield* heard(expected.length), expected)
+        }).pipe(Effect.scoped))
+
+      it.effect("runs the handler for a call made just before the page navigates", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* newPage
+          const heard = yield* listening(page)
+          yield* page.goto(fixtureUrl(origin, "<p>one</p>"), { waitUntil: "load" })
+          // Several leaves, as the call could win a race with a navigation
+          for (let i = 0; i < 5; i++) {
+            const loaded = yield* PageNavigation.next(page, { url: "**", waitUntil: "load" })
+            yield* page.evaluateInMainWorld(([text, url]) => {
+              ;(window as any).told(text)
+              location.href = url
+            }, [`call ${i}`, fixtureUrl(origin, `<p>${i}</p>`)] as const)
+            yield* loaded
+          }
+          assert.deepStrictEqual(yield* heard(5), ["call 0", "call 1", "call 2", "call 3", "call 4"])
+        }).pipe(Effect.scoped))
+
+      if (name !== "Chromium") {
+        // Chromium sends nothing a page's own `pagehide` sends as it navigates
+        it.effect("runs the handler for a call made from `pagehide` as the page navigates", () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const page = yield* newPage
+            const heard = yield* listening(page)
+            yield* page.goto(fixtureUrl(origin, telling("left")), { waitUntil: "load" })
+            yield* page.goto(fixtureUrl(origin, "<p>other</p>"), { waitUntil: "load" })
+            assert.deepStrictEqual(yield* heard(1), ["left"])
           }).pipe(Effect.scoped))
       }
 
