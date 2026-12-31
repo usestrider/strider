@@ -723,6 +723,14 @@ export interface State extends Kit.Ending {
    * consumers, which Firefox doesn't always tell with `script.realmDestroyed`.
    */
   readonly realmEnds: Set<(realm: RealmEntry, reason: L1Target.CloseReason) => void>
+  /**
+   * What follows each `script.realmDestroyed` the fold takes, a held context's too, and one of a realm the model
+   * never had: what a host bridge parked for it is forgotten (`contexts.ts`). Not every destruction reaches the fold:
+   * a resync's snapshot covers some, and an overload discards queued events.
+   */
+  readonly realmDestructions: Set<(realm: Script.Realm) => void>
+  /** What follows each realm a held context claims, once its creation is recorded (`preloads.ts`). */
+  readonly realmClaims: Set<(realm: Script.Realm) => void>
   /** What gives a restored realm the channel of each host bridge that reconnects. */
   readonly hostBridges: Set<(realm: RealmEntry) => Effect.Effect<void, Adapter.AdapterError>>
   readonly navigations: Map<string, NavigationEntry>
@@ -865,6 +873,8 @@ export const make = (options: {
     displacedRealms: new Map(),
     workerPages: new Map(),
     realmEnds: new Set(),
+    realmDestructions: new Set(),
+    realmClaims: new Set(),
     hostBridges: new Set(),
     navigations: new Map(),
     requests,

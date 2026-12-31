@@ -1,13 +1,31 @@
 /**
  * BiDi channels are private to one opted-in declaration and scoped preload.
  *
- * Messages from a realm whose `RealmAdded` fact has not yet reached the sink (`realm.pending || !realm.delivered`,
- * including pending window realms before commit and `Preloads.defer` replays before `FactBuffer.flush`) are parked
- * per realm (bounded at 4096) and drained in strict FIFO order across captures, string messages, and realm-end
- * notifications through a single per-realm queue started from `FactBuffer.onDelivered` (with any live message
- * arriving while that queue is still draining queued behind it). If a pending realm ends before commit, its parked
- * messages are dropped and any parked object handles are disowned; if the bridge scope closes while object captures
- * are still parked, queued, or deferred in `Preloads.defer`, those root-owned handles are disowned too.
+ * Messages that can't be delivered yet are parked per realm and drained in strict FIFO order across captures, string
+ * messages, and realm-end notifications through a single per-realm queue (with any live message arriving while that
+ * queue is still draining queued behind it), started from `FactBuffer.onDelivered`. Two kinds of realm are parked:
+ *
+ * - One whose `RealmAdded` fact has not yet reached the sink (`realm.pending || !realm.delivered`, including pending
+ *   window realms before commit and `Preloads.defer` replays before `FactBuffer.flush`). If a pending realm ends
+ *   before commit, its parked messages are dropped and any parked object handles are disowned.
+ * - One the model doesn't have yet: Firefox 158 sends the first messages of a `window.open()` popup's documents
+ *   before it announces their realms, with a null context. If such a realm ends unannounced, its messages are
+ *   forgotten, and nothing is disowned, since a handle ends with its realm. The fold tells of each destruction it
+ *   takes, a held context's too (`State.realmDestructions`), and the ended realm's id is remembered for a message
+ *   read after it. A message from an ended realm, or from an old id of a realm a download replaced, is dropped.
+ *   The fold doesn't see every destruction: a resync's snapshot covers some, and an overload discards queued events,
+ *   so what an ended realm left may stay parked.
+ *
+ * A held context's messages go into its recording (`Preloads.defer`), to be replayed with its events or dropped
+ * with them. When it claims a realm (`State.realmClaims`), what was parked for that realm before its creation moves
+ * into the recording, right after the creation, so a realm's early and later messages share one fate.
+ *
+ * A realm holds at most 4096 parked messages, and the unannounced realms at most 4096 among them: when those are
+ * full, the one parked longest loses all of its own to make room, which is the sender if it is that one. A realm that
+ * loses a message to either bound delivers none and fails once it's delivered, since its later messages can rest on a
+ * lost one.
+ * If the bridge scope closes while object captures are still parked, queued, or deferred in `Preloads.defer`, those
+ * root-owned handles are disowned too.
  */
 import * as Cause from "effect/Cause"
 import * as Effect from "effect/Effect"
@@ -80,8 +98,14 @@ export const prepare = Effect.fnUntraced(
     let closed = false
     // The realms that sent on its channel and haven't ended, which it tells when they end or the channel fails
     const known = new Map<string, RealmEntry>()
-    // Messages parked while a realm is still pending or its `RealmAdded` fact has not yet reached the sink
+    // Messages parked while a realm is unannounced, pending, or its `RealmAdded` fact has not yet reached the sink
     const parked = new Map<string, ParkedRealm>()
+    // The latest realms to end, oldest first, so a message read after its realm ended isn't parked as unannounced
+    const endedRealms = new Set<string>()
+    const rememberEnded = (bidi: string) => {
+      endedRealms.add(bidi)
+      if (endedRealms.size > maxParked) endedRealms.delete(endedRealms.values().next().value!)
+    }
     // Object capture handles deferred in `Preloads.defer` while their context is held, so scope close disowns them
     const deferredHandles = new Map<Script.Realm, Set<Script.Handle>>()
     // Realms already reported failed due to parked overflow
@@ -184,52 +208,87 @@ export const prepare = Effect.fnUntraced(
       }
     }
     const flushOnDelivered = (realm: RealmEntry): void => flushRealm(realm, "later")
+    /** Gives up a parked realm: nothing of it is delivered, and it fails if it ever is. */
+    const overflow = (bidi: Script.Realm, bucket: ParkedRealm, handles = parkedHandles(bucket.messages)) => {
+      bucket.messages.length = 0
+      bucket.overflow = true
+      disownHandles(state, bidi, handles)
+    }
+    /**
+     * The unannounced realm parked longest, if the unannounced ones hold all they may. One that ended and only waits
+     * to be delivered is neither counted nor given up.
+     */
+    const oldestIfFull = () => {
+      let count = 0
+      let oldest: readonly [Script.Realm, ParkedRealm] | undefined
+      for (const [bidi, bucket] of parked) {
+        if (state.realms.has(bidi as Script.Realm) || bucket.ended !== undefined || bucket.messages.length === 0) {
+          continue
+        }
+        oldest ??= [bidi as Script.Realm, bucket]
+        count += bucket.messages.length
+      }
+      return count >= maxParked ? oldest : undefined
+    }
+    const park = (event: Script.MessageParameters, deferred: boolean, unannounced: boolean): void => {
+      const bidi = event.source.realm
+      let bucket = parked.get(bidi)
+      if (bucket === undefined) {
+        bucket = { messages: [], overflow: false }
+        parked.set(bidi, bucket)
+      }
+      if (unannounced && !bucket.overflow && bucket.messages.length < maxParked) {
+        // The longest parked is the likeliest to have ended unseen, so it makes room, the sender too if it is that
+        const oldest = oldestIfFull()
+        if (oldest !== undefined) overflow(...oldest)
+      }
+      if (bucket.overflow || bucket.messages.length >= maxParked) {
+        const handles = parkedHandles(bucket.messages)
+        if (event.data.type === "object" && event.data.handle !== undefined) handles.push(event.data.handle)
+        overflow(bidi, bucket, handles)
+        return
+      }
+      bucket.messages.push({ event, deferred })
+    }
+    /** Records `run` among the events of the held context that holds `realm`, and says whether one does. */
+    const record = (realm: Script.Realm, handles: ReadonlyArray<Script.Handle>, run: () => void): boolean => {
+      const held = Preloads.defer(state, realm, () => {
+        const pending = deferredHandles.get(realm)
+        if (pending !== undefined) {
+          for (const handle of handles) pending.delete(handle)
+          if (pending.size === 0) deferredHandles.delete(realm)
+        }
+        if (!closed) run()
+      })
+      if (held && handles.length > 0) {
+        let pending = deferredHandles.get(realm)
+        if (pending === undefined) {
+          pending = new Set()
+          deferredHandles.set(realm, pending)
+        }
+        for (const handle of handles) pending.add(handle)
+      }
+      return held
+    }
     const messages = yield* state.root().subscribe(Script.message).pipe(Scope.provide(bridge.scope))
     const deliver = (event: Script.MessageParameters, deferred = false): Effect.Effect<void> | undefined => {
       if (closed) return
-      const realm = state.realms.get(event.source.realm)
-      if (realm === undefined || realm.ended) {
+      const sourceRealm = event.source.realm
+      const realm = state.realms.get(sourceRealm)
+      if (realm?.ended === true) return
+      if (realm === undefined) {
+        if (deferred) return
         // A realm of a context held as a possible preload: delivered where it came, if a tab holds the context
-        if (realm === undefined && !deferred) {
-          const sourceRealm = event.source.realm
-          const rawHandle = event.data.type === "object" ? event.data.handle : undefined
-          const held = Preloads.defer(state, sourceRealm, () => {
-            if (rawHandle !== undefined) {
-              const handles = deferredHandles.get(sourceRealm)
-              if (handles !== undefined) {
-                handles.delete(rawHandle)
-                if (handles.size === 0) deferredHandles.delete(sourceRealm)
-              }
-            }
-            if (closed) return
-            deliver(event, true)
-          })
-          if (held && rawHandle !== undefined) {
-            let handles = deferredHandles.get(sourceRealm)
-            if (handles === undefined) {
-              handles = new Set()
-              deferredHandles.set(sourceRealm, handles)
-            }
-            handles.add(rawHandle)
-          }
-        }
+        const handles = event.data.type === "object" && event.data.handle !== undefined ? [event.data.handle] : []
+        if (record(sourceRealm, handles, () => void deliver(event, true))) return
+        if (
+          !endedRealms.has(sourceRealm) && !state.realmAliases.has(sourceRealm) &&
+          !state.displacedRealms.has(sourceRealm)
+        ) park(event, false, true)
         return
       }
       if (realm.pending || !realm.delivered) {
-        let bucket = parked.get(realm.bidi)
-        if (bucket === undefined) {
-          bucket = { messages: [], overflow: false }
-          parked.set(realm.bidi, bucket)
-        }
-        if (bucket.overflow || bucket.messages.length >= maxParked) {
-          const handles = parkedHandles(bucket.messages)
-          if (event.data.type === "object" && event.data.handle !== undefined) handles.push(event.data.handle)
-          bucket.messages.length = 0
-          bucket.overflow = true
-          disownHandles(state, realm.bidi, handles)
-          return
-        }
-        bucket.messages.push({ event, deferred })
+        park(event, deferred, false)
         return
       }
       if (parked.has(realm.bidi)) flushRealm(realm, "start")
@@ -271,9 +330,31 @@ export const prepare = Effect.fnUntraced(
       ),
       Effect.forkIn(bridge.scope)
     )
+    const destroyed = (bidi: Script.Realm) => {
+      rememberEnded(bidi)
+      // A realm the model has, or had and is replaying, ends through `ended`
+      if (!state.realms.has(bidi) && parked.get(bidi)?.ended === undefined) parked.delete(bidi)
+    }
+    const claimed = (bidi: Script.Realm) => {
+      const bucket = parked.get(bidi)
+      if (bucket === undefined) return
+      let held: boolean
+      if (bucket.overflow) {
+        // The replayed realm fails for what it lost, as it would have outside the recording
+        held = record(bidi, [], () => void parked.set(bidi, { messages: [], overflow: true }))
+      } else {
+        held = true
+        for (const { event } of bucket.messages) {
+          const handles = event.data.type === "object" && event.data.handle !== undefined ? [event.data.handle] : []
+          held = record(bidi, handles, () => void deliver(event, true)) && held
+        }
+      }
+      if (held) parked.delete(bidi)
+    }
     // Every way the adapter ends a realm, with or without `script.realmDestroyed`, with the reason it chose
     const ended = (realm: RealmEntry, reason: L1Target.CloseReason) => {
       if (closed) return
+      rememberEnded(realm.bidi)
       failed.delete(realm.id)
       const bucket = parked.get(realm.bidi)
       if (bucket !== undefined) {
@@ -312,6 +393,8 @@ export const prepare = Effect.fnUntraced(
     yield* Effect.acquireRelease(
       Effect.sync(() => {
         state.realmEnds.add(ended)
+        state.realmDestructions.add(destroyed)
+        state.realmClaims.add(claimed)
         if (bridge.reconnects === true) state.hostBridges.add(connect)
         const table = flushers ??= new WeakMap()
         let list = table.get(state)
@@ -353,6 +436,8 @@ export const prepare = Effect.fnUntraced(
           pendingDeliveries.clear()
           for (const [bidi, handles] of toDisown) disownHandles(state, bidi, handles)
           state.realmEnds.delete(ended)
+          state.realmDestructions.delete(destroyed)
+          state.realmClaims.delete(claimed)
           state.hostBridges.delete(connect)
           const list = flushers?.get(state)
           if (list !== undefined) {

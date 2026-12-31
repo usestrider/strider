@@ -2049,7 +2049,7 @@ export const SharedWorkerRealmInfo = /*#__PURE__*/ Schema.suspend(() =>
  */
 export interface Source {
   readonly realm: Realm
-  readonly context?: BrowsingContext.BrowsingContext | undefined
+  readonly context?: BrowsingContext.BrowsingContext | null | undefined
   readonly userContext?: Browser.UserContext | undefined
 }
 
@@ -2063,7 +2063,7 @@ export interface Source {
 export const Source = /*#__PURE__*/ Schema.suspend(() =>
   Schema.Struct({
     realm: Realm,
-    context: Schema.optional(BrowsingContext.BrowsingContext),
+    context: Schema.optional(Schema.Union([BrowsingContext.BrowsingContext, Schema.Null])),
     userContext: Schema.optional(Browser.UserContext)
   }).annotate({ identifier: "script.Source" })
 ) as any as Schema.Codec<Source>

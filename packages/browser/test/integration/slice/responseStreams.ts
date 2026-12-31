@@ -24,6 +24,7 @@ const textBodies = {
 const site = Effect.gen(function*() {
   const releases = new Map<string, () => void>()
   const writes = new Map<string, (text: string) => void>()
+  const pending = yield* Deferred.make<void>()
   let stylesheets = 0
   const server = http.createServer((request, response) => {
     if (request.url === "/document-empty") {
@@ -47,6 +48,10 @@ const site = Effect.gen(function*() {
         request.url,
         request.url === "/document-broken" ? () => response.destroy() : () => response.end("last")
       )
+    } else if (request.url === "/held.css") {
+      response.writeHead(200, { "content-type": "text/css", "cache-control": "no-store" })
+      response.write("body { color: red }")
+      releases.set(request.url, () => response.end(" p { color: blue }"))
     } else if (request.url === "/held" || request.url === "/broken") {
       response.writeHead(200, { "content-type": "text/plain", "cache-control": "no-store" })
       response.write("first")
@@ -66,6 +71,12 @@ const site = Effect.gen(function*() {
       const body = textBodies[request.url as keyof typeof textBodies]
       response.writeHead(200, { "content-type": body.type, "cache-control": "no-store" })
       response.end(Buffer.from(body.bytes))
+    } else if (request.url === "/pending") {
+      releases.set(request.url, () => {
+        response.writeHead(200, { "content-type": "text/plain", "cache-control": "no-store" })
+        response.end("firstlast")
+      })
+      Deferred.doneUnsafe(pending, Effect.void)
     } else if (request.url === "/whole") {
       response.writeHead(200, { "content-type": "text/plain", "cache-control": "no-store" })
       response.end("whole body")
@@ -85,6 +96,7 @@ const site = Effect.gen(function*() {
   assert(address !== null && typeof address !== "string")
   return {
     origin: `http://127.0.0.1:${address.port}`,
+    pending: Deferred.await(pending),
     stylesheets: () => stylesheets,
     write: (path: string, text: string) => {
       const write = writes.get(path)
@@ -146,6 +158,76 @@ export const responseStreams = (name: string, backend: Layer.Layer<Browser.Brows
   describe(`${name} response streams`, () => {
     layer(SharedContext.layer(backend), { excludeTestServices: true, timeout })((raw) => {
       const it = SharedContext.guard(raw)
+      it.effect("reads a pending fetch after the first decoded subscription closes", () =>
+        Effect.gen(function*() {
+          if (!(yield* supports("network.bodyChunks"))) return
+          const { page, served } = yield* open()
+          yield* request(page, "/pending")
+          yield* served.pending
+          yield* Effect.scoped(
+            Effect.asVoid(NetworkResponse.next(page, { url: "**/whole", body: (message) => message.text }))
+          )
+          const next = yield* NetworkResponse.next(page, { url: "**/pending", body: (message) => message.text })
+          served.release("/pending")
+          assert.strictEqual(yield* read(page), "firstlast")
+          assert.strictEqual((yield* next).body, "firstlast")
+        }), timeout)
+
+      it.effect(
+        "reads a pending fetch up to a later decoded subscription's larger limit",
+        () =>
+          Effect.gen(function*() {
+            if (!(yield* supports("network.bodyChunks"))) return
+            const { page, served } = yield* open()
+            yield* request(page, "/pending")
+            yield* served.pending
+            yield* NetworkResponse.next(page, { url: "**/whole", body: (message) => message.text }).pipe(
+              NetworkResponse.withBodyLimit(6),
+              Effect.asVoid
+            )
+            const next = yield* NetworkResponse.next(page, { url: "**/pending", body: (message) => message.text }).pipe(
+              NetworkResponse.withBodyLimit(10)
+            )
+            served.release("/pending")
+            assert.strictEqual(yield* read(page), "firstlast")
+            assert.strictEqual((yield* next).body, "firstlast")
+          }),
+        timeout
+      )
+
+      it.effect("reads a stream past a smaller decoded subscription's limit", () =>
+        Effect.gen(function*() {
+          if (!(yield* supports("network.bodyChunks"))) return
+          const { page, served } = yield* open()
+          const next = yield* NetworkResponse.next(page, { url: "**/held", body: "stream" }).pipe(
+            NetworkResponse.withBodyLimit(10)
+          )
+          yield* request(page, "/held")
+          const response = yield* next
+          yield* NetworkResponse.next(page, { url: "**/whole", body: (message) => message.text }).pipe(
+            NetworkResponse.withBodyLimit(6),
+            Effect.asVoid
+          )
+          served.release("/held")
+          assert.strictEqual(yield* read(page), "firstlast")
+          assert.strictEqual(decode(yield* Stream.runCollect(response.body)), "firstlast")
+        }), timeout)
+
+      it.effect("reads a stream again after decoded collection starts between chunks", () =>
+        Effect.gen(function*() {
+          if (!(yield* supports("network.bodyChunks"))) return
+          const { page, served } = yield* open()
+          const next = yield* NetworkResponse.next(page, { url: "**/held", body: "stream" })
+          yield* request(page, "/held")
+          const response = yield* next
+          const first = yield* Stream.runHead(response.body).pipe(Effect.timeout("5 seconds"))
+          assert.strictEqual(decode(Option.toArray(first)), "first")
+          yield* Effect.asVoid(NetworkResponse.next(page, { url: "**/whole", body: (message) => message.text }))
+          served.release("/held")
+          assert.strictEqual(yield* read(page), "firstlast")
+          assert.strictEqual(decode(yield* Stream.runCollect(response.body)), "firstlast")
+        }), timeout)
+
       it.effect(
         "streams a body that has finished loading whole",
         () =>
@@ -280,6 +362,125 @@ export const responseStreams = (name: string, backend: Layer.Layer<Browser.Brows
             served.release("/held")
             assert.strictEqual(decode(yield* Fiber.join(all).pipe(Effect.timeout("5 seconds"))), "firstlast")
             assert.strictEqual(yield* read(page), "firstlast")
+          }),
+        timeout
+      )
+
+      it.effect(
+        "keeps every byte when decoded collection starts before a body stream is read",
+        () =>
+          Effect.gen(function*() {
+            const { page, served } = yield* open()
+            const next = yield* NetworkResponse.next(page, { url: "**/held", body: "stream" })
+            yield* request(page, "/held")
+            const response = yield* next
+            // The first chunk has come with the headers before the decoded subscription starts
+            yield* Effect.sleep("300 millis")
+            yield* Effect.asVoid(NetworkResponse.next(page, { url: "**/whole", body: (message) => message.text }))
+            served.release("/held")
+            assert.strictEqual(yield* read(page), "firstlast")
+            assert.strictEqual(
+              decode(yield* Stream.runCollect(response.body).pipe(Effect.timeout("5 seconds"))),
+              "firstlast"
+            )
+          }),
+        timeout
+      )
+
+      it.effect(
+        "keeps every byte when decoded collection starts and ends before a body stream is read",
+        () =>
+          Effect.gen(function*() {
+            if (!(yield* supports("network.bodyChunks"))) return
+            const { page, served } = yield* open()
+            const next = yield* NetworkResponse.next(page, { url: "**/held", body: "stream" })
+            yield* request(page, "/held")
+            const response = yield* next
+            yield* Effect.sleep("300 millis")
+            yield* Effect.scoped(Effect.gen(function*() {
+              yield* Effect.asVoid(NetworkResponse.next(page, { url: "**/whole", body: (message) => message.text }))
+              served.write("/held", "middle")
+              yield* Effect.sleep("300 millis")
+            }))
+            served.release("/held")
+            assert.strictEqual(yield* read(page), "firstmiddlelast")
+            assert.strictEqual(
+              decode(yield* Stream.runCollect(response.body).pipe(Effect.timeout("5 seconds"))),
+              "firstmiddlelast"
+            )
+          }),
+        timeout
+      )
+
+      it.effect(
+        "keeps every byte of a stylesheet partly received as decoded collection starts",
+        () =>
+          Effect.gen(function*() {
+            if (!(yield* supports("network.bodyChunks"))) return
+            const { page, served } = yield* open()
+            const next = yield* NetworkResponse.next(page, { url: "**/held.css", body: "stream" })
+            yield* page.evaluateInMainWorld(() => {
+              const link = document.createElement("link")
+              link.rel = "stylesheet"
+              link.href = "/held.css"
+              document.head.append(link)
+            })
+            const response = yield* next
+            yield* Effect.sleep("300 millis")
+            yield* Effect.asVoid(NetworkResponse.next(page, { url: "**/whole", body: (message) => message.text }))
+            served.release("/held.css")
+            assert.strictEqual(
+              decode(yield* Stream.runCollect(response.body).pipe(Effect.timeout("5 seconds"))),
+              "body { color: red } p { color: blue }"
+            )
+          }),
+        timeout
+      )
+
+      it.effect(
+        "keeps every byte of a document that goes on past its commit as decoded collection starts",
+        () =>
+          Effect.gen(function*() {
+            if (!(yield* supports("network.bodyChunks"))) return
+            const { page, served } = yield* open()
+            const next = yield* NetworkResponse.next(page, { url: "**/document-held", body: "stream" })
+            yield* page.goto(`${served.origin}/document-held`, { waitUntil: "commit" })
+            const response = yield* next
+            yield* Effect.sleep("300 millis")
+            yield* Effect.asVoid(NetworkResponse.next(page, { url: "**/whole", body: (message) => message.text }))
+            served.release("/document-held")
+            assert.strictEqual(
+              decode(yield* Stream.runCollect(response.body).pipe(Effect.timeout("5 seconds"))),
+              `${documentPrefix}last`
+            )
+          }),
+        timeout
+      )
+
+      it.effect(
+        "keeps every byte when decoded collection ends and starts again before a body stream is read",
+        () =>
+          Effect.gen(function*() {
+            if (!(yield* supports("network.bodyChunks"))) return
+            const { page, served } = yield* open()
+            const next = yield* NetworkResponse.next(page, { url: "**/held", body: "stream" })
+            const response = yield* Effect.scoped(Effect.gen(function*() {
+              yield* Effect.asVoid(NetworkResponse.next(page, { url: "**/whole", body: (message) => message.text }))
+              yield* request(page, "/held")
+              const response = yield* next
+              served.write("/held", "middle")
+              yield* Effect.sleep("300 millis")
+              return response
+            }))
+            served.write("/held", "after")
+            yield* Effect.sleep("300 millis")
+            yield* Effect.asVoid(NetworkResponse.next(page, { url: "**/whole", body: (message) => message.text }))
+            served.release("/held")
+            assert.strictEqual(yield* read(page), "firstmiddleafterlast")
+            assert.strictEqual(
+              decode(yield* Stream.runCollect(response.body).pipe(Effect.timeout("5 seconds"))),
+              "firstmiddleafterlast"
+            )
           }),
         timeout
       )
