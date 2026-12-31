@@ -19274,3 +19274,249 @@ describe("BidiAdapter traversal that moves an iframe", () => {
       }))
   }
 })
+
+it.effect("delivers a WebSocket message whose realm arrives while the root session is resyncing", () =>
+  Effect.gen(function*() {
+    const browser = yield* makeBrowser
+    const snapshot = yield* Deferred.make<ProtocolClient.Synced>()
+    const handlers = Evaluation.register(Kit.handlers<State.Event>())
+    let state!: State.State
+    const resyncing = yield* Deferred.make<void>()
+    const client = yield* ProtocolClient.make(browser.transport, BidiWire.wire, {
+      fold: (control) => {
+        return {
+          events: handlers.events,
+          apply: (_session, method, params) => Effect.sync(() => handlers.apply(method, params, { state })),
+          lost: (session) =>
+            Effect.sync(() => {
+              control.sync(session, Deferred.await(snapshot))
+              Deferred.doneUnsafe(resyncing, Effect.void)
+            }),
+          ended: () => Effect.void
+        }
+      }
+    })
+    const fixture = yield* withPage({}, {}, client.root)
+    state = fixture.state
+    const received: Array<string> = []
+    const bridge: Adapter.HostBridge = {
+      name: "test-channel",
+      token: "token",
+      scope: yield* Effect.scope,
+      captured: () => Effect.void,
+      receive: (_realm, _payload, _origin, _ownership) => {
+        received.push("message")
+        return true
+      },
+      ended: () => {},
+      failed: () => {}
+    }
+    const preparing = yield* HostBridge.prepare(
+      state,
+      { _tag: "UserContext", context: state.defaultContext },
+      bridge
+    ).pipe(Effect.forkChild)
+    const command = yield* browser.next
+    yield* browser.receive({
+      type: "success",
+      id: command.id,
+      result: { type: "success", realm: "R1", result: { type: "undefined" } }
+    })
+    yield* Fiber.join(preparing)
+    // The adapter's integrity-loss hook holds this same root session until its snapshot completes.
+    yield* browser.receive({ type: "event", method: "script.realmCreated", params: { realm: 42 } })
+    yield* Deferred.await(resyncing)
+    const observed = yield* client.root.subscribe(Script.message)
+    yield* browser.receive({
+      type: "event",
+      method: "script.realmCreated",
+      params: { realm: "R2", context: fixture.page.bidi, type: "window", origin: "null" }
+    })
+    yield* browser.receive({
+      type: "event",
+      method: "script.message",
+      params: { channel: bridge.name, data: { type: "string", value: "{}" }, source: { realm: "R2" } }
+    })
+    yield* observed.pipe(Stream.take(1), Stream.runDrain)
+    yield* Effect.yieldNow
+    yield* Deferred.succeed(snapshot, { through: 0, apply: Effect.void })
+    yield* client.root.drainObserved
+    assert.isTrue(state.realms.has("R2" as Script.Realm))
+    assert.deepStrictEqual(received, ["message"])
+  }).pipe(Effect.scoped))
+
+/**
+ * A host bridge on a root session fed by a fake browser, for realms whose messages come before they're announced, with
+ * a null context, as a `window.open()` popup's do on Firefox 158.
+ */
+const unannouncedBridge = Effect.fnUntraced(function*() {
+  const browser = yield* makeBrowser
+  const handlers = Evaluation.register(Kit.handlers<State.Event>())
+  let state!: State.State
+  const client = yield* ProtocolClient.make(browser.transport, BidiWire.wire, {
+    fold: () => ({
+      events: handlers.events,
+      apply: (_session, method, params) =>
+        Effect.sync(() => handlers.apply(method, params, { state })).pipe(
+          Effect.andThen(Effect.suspend(() => state.buffer.flush))
+        ),
+      lost: () => Effect.void,
+      ended: () => Effect.void
+    })
+  })
+  const fixture = yield* withPage({}, {}, client.root)
+  state = fixture.state
+  const received: Array<string> = []
+  const failures: Array<Target.RealmId> = []
+  const disowned: Array<unknown> = []
+  const gate = yield* Deferred.make<void>()
+  const barriers = new Map<string, Deferred.Deferred<void>>()
+  const scope = yield* Scope.make()
+  yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+  const bridge: Adapter.HostBridge = {
+    name: "test-channel",
+    token: "test-token",
+    scope,
+    captured: (realm) =>
+      // The known realm's capture holds the bridge until the gate opens; an unannounced one's is recorded
+      realm === fixture.realm.id
+        ? Deferred.await(gate)
+        : Effect.sync(() => void received.push("captured")),
+    receive: (realm, payload) => {
+      state.buffer.start(Effect.flatMap(payload, (value) =>
+        Effect.sync(() => {
+          const barrier = barriers.get(value)
+          if (barrier === undefined) received.push(value)
+          else Deferred.doneUnsafe(barrier, Effect.void)
+        })))
+      return true
+    },
+    ended: () => {},
+    failed: (realm) => void failures.push(realm)
+  }
+  const preparing = yield* HostBridge.prepare(state, { _tag: "Browser" }, bridge).pipe(Effect.forkChild)
+  const command = yield* browser.next
+  yield* browser.receive({
+    type: "success",
+    id: command.id,
+    result: { type: "success", realm: fixture.realm.bidi, result: { type: "undefined" } }
+  })
+  yield* Fiber.join(preparing)
+  yield* Effect.gen(function*() {
+    while (true) {
+      const command = yield* browser.next
+      assert.strictEqual(command.method, "script.disown")
+      disowned.push(command.params)
+      yield* browser.receive({ type: "success", id: command.id, result: {} })
+    }
+  }).pipe(Effect.forkScoped)
+  const message = (data: unknown, realm = "early", context: string | null = null) =>
+    browser.receive({
+      type: "event",
+      method: "script.message",
+      params: { channel: bridge.name, data, source: { realm, context } }
+    })
+  const string = (value: string) => ({ type: "string", value })
+  const object = (handle: string) => ({ type: "object", handle })
+  /** Waits until the bridge has read every message sent before. */
+  const drain = Effect.fnUntraced(function*(name: string) {
+    const barrier = yield* Deferred.make<void>()
+    barriers.set(name, barrier)
+    yield* message(string(name), fixture.realm.bidi, fixture.page.bidi)
+    yield* Deferred.await(barrier)
+  })
+  const announce = browser.receive({
+    type: "event",
+    method: "script.realmCreated",
+    params: { realm: "early", type: "dedicated-worker", origin: "null", owners: [fixture.realm.bidi] }
+  })
+  const destroy = browser.receive({ type: "event", method: "script.realmDestroyed", params: { realm: "early" } })
+  const settle = Effect.gen(function*() {
+    for (let turn = 0; turn < 20; turn++) yield* Effect.yieldNow
+  })
+  return {
+    browser,
+    state,
+    fixture,
+    scope,
+    gate,
+    received,
+    failures,
+    disowned,
+    message,
+    string,
+    object,
+    drain,
+    announce,
+    destroy,
+    settle
+  }
+})
+
+it.effect("delivers a reference and a string sent before their realm is announced once each, in order", () =>
+  Effect.gen(function*() {
+    const bridge = yield* unannouncedBridge()
+    yield* bridge.message(bridge.object("reference"))
+    yield* bridge.message(bridge.string("ready"))
+    yield* bridge.drain("read")
+    assert.deepStrictEqual(bridge.received, [])
+    yield* bridge.announce
+    yield* bridge.drain("delivered")
+    yield* bridge.settle
+    assert.deepStrictEqual(bridge.received, ["captured", "ready"])
+    assert.deepStrictEqual(bridge.failures, [])
+  }).pipe(Effect.scoped))
+
+for (const reads of ["before", "after"] as const) {
+  it.effect(`keeps nothing of a realm destroyed unannounced, read ${reads} the fold took its destruction`, () =>
+    Effect.gen(function*() {
+      const bridge = yield* unannouncedBridge()
+      if (reads === "after") {
+        yield* bridge.message(bridge.object("gate"), bridge.fixture.realm.bidi, bridge.fixture.page.bidi)
+      }
+      yield* bridge.message(bridge.object("reference"))
+      yield* bridge.message(bridge.string("ready"))
+      if (reads === "before") yield* bridge.drain("read")
+      yield* bridge.destroy
+      yield* bridge.settle
+      yield* Deferred.succeed(bridge.gate, undefined)
+      yield* bridge.drain("destroyed")
+      // No browser announces a destroyed realm: it would deliver whatever was still kept
+      yield* bridge.announce
+      yield* bridge.drain("announced")
+      yield* Scope.close(bridge.scope, Exit.void)
+      yield* bridge.settle
+      assert.deepStrictEqual(bridge.received, [])
+      assert.deepStrictEqual(bridge.disowned, [])
+    }).pipe(Effect.scoped))
+}
+
+for (
+  const [bound, realms] of [["one realm's", ["early"]], ["all unannounced realms'", ["other", "early"]]] as const
+) {
+  it.effect(`fails a realm that loses a message to ${bound} bound, and delivers nothing of it`, () =>
+    Effect.gen(function*() {
+      const bridge = yield* unannouncedBridge()
+      // 4096 messages fill the bound, so the announced realm loses its last
+      for (let i = 0; i < 4095; i++) yield* bridge.message(bridge.string("kept"), realms[0])
+      yield* bridge.message(bridge.object("reference"))
+      yield* bridge.message(bridge.string("lost"))
+      yield* bridge.drain("read")
+      yield* bridge.announce
+      yield* bridge.drain("delivered")
+      yield* bridge.settle
+      assert.deepStrictEqual(bridge.received, [])
+      assert.deepStrictEqual(bridge.failures, [bridge.state.realms.get("early" as Script.Realm)!.id])
+      assert.deepStrictEqual(bridge.disowned, [{ handles: ["reference"], target: { realm: "early" } }])
+    }).pipe(Effect.scoped))
+}
+
+it.effect("disowns what it keeps for an unannounced realm when the bridge closes", () =>
+  Effect.gen(function*() {
+    const bridge = yield* unannouncedBridge()
+    yield* bridge.message(bridge.object("reference"))
+    yield* bridge.drain("read")
+    yield* Scope.close(bridge.scope, Exit.void)
+    yield* bridge.settle
+    assert.deepStrictEqual(bridge.disowned, [{ handles: ["reference"], target: { realm: "early" } }])
+  }).pipe(Effect.scoped))

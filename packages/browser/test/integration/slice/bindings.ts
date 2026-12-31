@@ -912,6 +912,28 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
           yield* Expect.toHaveText(popup.locator("#out"), "resolved 5")
         })))
 
+      it.effect("a context binding answers in a window.open() popup, its opener and a later page", () =>
+        Effect.scoped(Effect.gen(function*() {
+          // Stock WebKit blocks the popup.
+          if (!(yield* supports("popups.opener"))) return
+          const { origin } = yield* site
+          const context = yield* Browser.newContext()
+          yield* context.exposeBinding("add", numbers, ([a, b]) => Effect.succeed(a + b))
+          const page = yield* context.newPage
+          yield* page.goto(fixtureUrl(origin, "<p>ready</p>"), { waitUntil: "load" })
+          // A key press, so that the popup isn't blocked
+          yield* page.keyboard.press("a")
+          yield* page.evaluateInMainWorld(() => void ((window as any).popup = window.open()))
+          assert.strictEqual(
+            yield* page.evaluateInMainWorld(() => (window as any).popup.add(2, 3) as Promise<number>),
+            5
+          )
+          assert.strictEqual(yield* outcome(page, "add", [2, 3]), "resolved 5")
+          const later = yield* context.newPage
+          yield* later.goto(fixtureUrl(origin, "<p>later</p>"), { waitUntil: "load" })
+          assert.strictEqual(yield* outcome(later, "add", [2, 3]), "resolved 5")
+        })))
+
       it.effect("refuses a name the page or its context already exposes", () =>
         Effect.scoped(Effect.gen(function*() {
           const context = yield* Browser.newContext()
