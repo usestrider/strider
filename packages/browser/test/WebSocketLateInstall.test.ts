@@ -1,6 +1,6 @@
 /** An installation the page answers after `Protocol.CommandTimeout`, on the CDP adapter, which has that limit. */
 import { assert, it } from "@effect/vitest"
-import { Deadline, type Target } from "@usestrider/browser"
+import { Deadline, Page, type Target } from "@usestrider/browser"
 import * as Deferred from "effect/Deferred"
 import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
@@ -201,3 +201,36 @@ it.live("releases the reference of a late take-out the page doesn't answer", () 
     yield* Effect.sleep("500 millis")
     assert.isTrue(sent.some((command) => command.method === "Runtime.releaseObject"))
   }).pipe(short, Effect.scoped))
+
+/** A primitive result and a thrown string have no remote object to lose with the context. */
+for (const kind of ["result", "exception"] as const) {
+  it.live(`keeps a primitive ${kind} when the CDP context ends before the handle call answers`, () =>
+    Effect.gen(function*() {
+      const { answer, browser, held, page, realm, removed } = yield* connected
+      const evaluation = yield* page.evaluateHandleInMainWorld(
+        kind === "result" ? () => 42 : () => {
+          throw "page failure"
+        }
+      ).pipe(Effect.forkScoped)
+      const command = yield* Deferred.await(held)
+      yield* browser.receive({
+        sessionId: "S1",
+        method: "Runtime.executionContextDestroyed",
+        params: { executionContextId: 1, executionContextUniqueId: "main" }
+      })
+      assert.strictEqual(yield* Deferred.await(removed), realm)
+      if (kind === "result") {
+        yield* answer(command, { result: { type: "number", value: 42 } })
+        assert.strictEqual(String(yield* Fiber.join(evaluation)), `JSHandle(${realm} 42)`)
+      } else {
+        const exception = { type: "string", value: "page failure" }
+        yield* answer(command, {
+          result: exception,
+          exceptionDetails: { exceptionId: 1, text: "Uncaught", lineNumber: 0, columnNumber: 0, exception }
+        })
+        const error = yield* Effect.flip(Fiber.join(evaluation))
+        assert(Page.isPageError(error) && error.reason._tag === "EvaluationThrown", String(error))
+        assert.strictEqual(error.reason.exception.message, "page failure")
+      }
+    }).pipe(Effect.scoped))
+}
