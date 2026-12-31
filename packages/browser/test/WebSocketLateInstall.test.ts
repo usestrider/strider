@@ -288,3 +288,23 @@ it.live("lets a third registration install when the release of a second referenc
     )
     assert.isTrue(Exit.isSuccess(third), String(third))
   }).pipe(short, Effect.scoped))
+
+it.live("keeps a CDP value returned after context destruction with an unlimited operation budget", () =>
+  Effect.gen(function*() {
+    const { answer, browser, held, page, realm, removed } = yield* connected
+    const evaluation = yield* page.evaluateInMainWorld(() => 42).pipe(
+      Deadline.within(Infinity),
+      Effect.forkScoped
+    )
+    const command = yield* Deferred.await(held)
+    yield* browser.receive({
+      sessionId: "S1",
+      method: "Runtime.executionContextDestroyed",
+      params: { executionContextId: 1, executionContextUniqueId: "main" }
+    })
+    assert.strictEqual(yield* Deferred.await(removed), realm)
+    yield* answer(command, {
+      result: { type: "number", value: 42, deepSerializedValue: { type: "number", value: 42 } }
+    })
+    assert.strictEqual(yield* Fiber.join(evaluation), 42)
+  }).pipe(Effect.scoped))
