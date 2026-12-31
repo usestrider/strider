@@ -168,7 +168,7 @@ export interface NavigableEntry extends Kit.NavigableNode<NavigableEntry> {
     | undefined
   readonly navigations: Map<string, NavigationEntry>
   /** The navigation each command waiting to start replaced, by the command's expectation. */
-  readonly replaced: WeakMap<Kit.Expected, NavigationEntry>
+  readonly replaced: WeakMap<Pick<Kit.Expected, "id">, NavigationEntry>
   /** Identities whose start came too late to replace newer work: a commit under one is still its own. */
   readonly droppedStarts: Set<string>
   /** The commands waiting to start whose document request Firefox sent under another navigation's identity. */
