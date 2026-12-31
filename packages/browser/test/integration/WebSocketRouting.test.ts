@@ -1057,9 +1057,8 @@ for (const [name, backend] of backends) {
         60_000
       )
 
-      // Stock WebKit refuses popups. Firefox sends a script-opened popup's first messages before announcing it, so its
-      // route never reaches the host there.
-      if (name === "Chromium") {
+      // Stock WebKit refuses popups.
+      if (name !== "WebKit") {
         it.effect(
           "routes nothing in a popup opened as a context route's removal closes its socket",
           () =>
