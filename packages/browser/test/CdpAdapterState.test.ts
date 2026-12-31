@@ -26919,7 +26919,7 @@ describe("CDP bodies under way as Chromium starts keeping them", () => {
     })
   })
 
-  const underWay = Effect.fnUntraced(function*(type: string, maxBytes = 1024) {
+  const underWay = Effect.fnUntraced(function*(type: string, maxBytes = 1024, duringSwitch = false) {
     const log: Array<string> = []
     const streamed = yield* Deferred.make<string, Protocol.ProtocolError>()
     const copy = { body: "" }
@@ -26928,6 +26928,7 @@ describe("CDP bodies under way as Chromium starts keeping them", () => {
       send: (command: Protocol.Command<string, unknown, unknown>) =>
         Effect.sync(() => {
           log.push(command.method)
+          if (duringSwitch && command.method === durableCommand) start()
           return command.method === "Network.getResponseBody" ? { body: copy.body, base64Encoded: false } : {}
         }),
       start: (command: Protocol.Command<string, unknown, unknown>) =>
@@ -26941,7 +26942,8 @@ describe("CDP bodies under way as Chromium starts keeping them", () => {
     const { page, state, target, where } = yield* withBodyTarget("page", wire)
     const handlers = Network.register(Kit.handlers<State.Event>())
     const event = { state, target, received: 0 }
-    handlers.apply("Network.requestWillBeSent", { ...sent(url), type }, event)
+    const start = () => handlers.apply("Network.requestWillBeSent", { ...sent(url), type }, event)
+    if (!duringSwitch) start()
     const collect = Effect.gen(function*() {
       const registration = state.ids.registration()
       state.registry.add(where, heldBodies(maxBytes), registration)
@@ -27045,6 +27047,20 @@ describe("CDP bodies under way as Chromium starts keeping them", () => {
       data("last", false)
       finish()
       assert.strictEqual(yield* read, "body.notCollected")
+    }))
+
+  it.effect("refuses a suffix when a request starts during the switch and the renderer buffered no prefix", () =>
+    Effect.gen(function*() {
+      const { collect, data, finish, log, read, respond, streamed } = yield* underWay("Fetch", 1024, true)
+      yield* collect
+      respond()
+      data("first", false)
+      yield* Deferred.succeed(streamed, "")
+      data("last")
+      finish()
+      const body = yield* read
+      assert.deepStrictEqual(log.slice(0, 2), [durableCommand, streamCommand])
+      assert.strictEqual(body, "body.notCollected")
     }))
 
   it.effect("keeps no more than the collection's limit", () =>
