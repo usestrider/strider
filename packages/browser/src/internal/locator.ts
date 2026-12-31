@@ -1848,13 +1848,17 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       yield* Access.check(this.owner.grant)
       const record = yield* Operation.record
       const { runtime, page, grant } = this.owner
-      const found = yield* Runtime.frameAt(runtime, page, inside, record.id, record.budget.at).pipe(
-        Effect.mapError((failure) =>
-          failure._tag === "Deadline"
-            ? deadlineTimeout(record, failure)
-            : this.sendFailure(operation, failure, record)
+      const lookup = Runtime.frameAt(runtime, page, inside, record.id, record.budget.at)
+      // The whole lookup, since finding the frame may first wait for the engine, which other operations share
+      const found = yield* (runtime.model.adapter.answersUnderDialog
+        ? lookup
+        : Effect.raceFirst(lookup, Runtime.promptBlocked(page))).pipe(
+          Effect.mapError((failure) =>
+            failure._tag === "Deadline"
+              ? deadlineTimeout(record, failure)
+              : this.sendFailure(operation, failure, record)
+          )
         )
-      )
       if (found._tag === "Answer") return yield* this.unmatched(operation, found.response, record.id)
       if (found._tag === "Missing") {
         return yield* Effect.fail(

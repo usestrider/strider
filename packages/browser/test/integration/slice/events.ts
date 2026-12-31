@@ -39,7 +39,9 @@ import { TestClock } from "effect/testing"
 import { site } from "../adapter/harness.ts"
 import {
   answersAlertInSameProcessPopup,
+  answersUnderDialog,
   completesModifiedClosingClick,
+  fullySupports,
   supports,
   workerEndsWithSelfClosedPage
 } from "./capabilities.ts"
@@ -1290,7 +1292,7 @@ export const events = (name: string, backend: Layer.Layer<Browser.Browser, unkno
 
       it.effect("fails at once on a page whose dialog nothing will decide", () =>
         Effect.gen(function*() {
-          const { url } = yield* fixture(() => asking("confirm('Stop?')"))
+          const { url } = yield* fixture(() => `${asking("confirm('Stop?')")}<iframe></iframe>`)
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* Browser.newPage({ dialogs: "leaveOpen" })
             yield* page.goto(url)
@@ -1317,6 +1319,21 @@ export const events = (name: string, backend: Layer.Layer<Browser.Browser, unkno
             for (const call of calls) {
               const began = Date.now()
               const blocked = yield* call.pipe(Deadline.within("5 seconds"), Effect.flip)
+              assert.include(String(blocked), "Stop?")
+              assert.isBelow(Date.now() - began, 2000)
+            }
+            const resolve = page.frame(page.locator("iframe")).resolve.pipe(Deadline.within("5 seconds"))
+            if (answersUnderDialog[name as keyof typeof answersUnderDialog]) {
+              yield* resolve
+            } else {
+              const blocked = yield* resolve.pipe(Effect.flip)
+              assert(Locator.isLocatorError(blocked) && blocked.reason._tag === "PromptBlocking", String(blocked))
+            }
+            // Where cookies are listed only through a page, an export waits at that read, before any document's
+            if (yield* fullySupports("cookies")) {
+              const began = Date.now()
+              const blocked = yield* Effect.flatMap(page.context.control, (context) =>
+                context.exportStorageState.pipe(Deadline.within("5 seconds"), Effect.flip))
               assert.include(String(blocked), "Stop?")
               assert.isBelow(Date.now() - began, 2000)
             }
