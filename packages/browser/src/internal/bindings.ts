@@ -620,8 +620,7 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
       runtime.model.scope
     )
     const remove = registration.remove
-    // Not `Effect.addFinalizer`, which would run it with the services here rather than those of the fiber that closes
-    yield* Scope.addFinalizer(yield* Effect.scope, registration.finalizer)
+    yield* registration.addFinalizer
     yield* intake
     yield* Effect.gen(function*() {
       yield* adapter.declare(

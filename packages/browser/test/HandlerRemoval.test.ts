@@ -330,7 +330,10 @@ const listening = () => {
   return { messages, loggers: new Set([logger]) }
 }
 
-const registered = {
+const registered: Record<string, {
+  readonly register: Effect.Effect<unknown, unknown, Browser.Browser | Scope.Scope>
+  readonly failure: string
+}> = {
   route: {
     register: Effect.flatMap(
       Browser.newContext(),

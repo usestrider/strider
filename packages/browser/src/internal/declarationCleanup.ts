@@ -55,7 +55,7 @@ const Running = Context.Reference<ReadonlySet<symbol>>(
  * the registration is gone. Once they have ended, `end` releases what they were using.
  *
  * A handler can't wait for a removal that waits for it, as where its finalizer asks for one. So `remove`, called in
- * any registration's handler, returns once this one is gone, as does `finalizer`, for the scope the registration was
+ * any registration's handler, returns once this one is gone, as does the finalizer of the scope the registration was
  * made in, where one of its own handlers closes it. Elsewhere both return once `end` has run.
  */
 export const registration = (
@@ -101,13 +101,25 @@ export const registration = (
         )
       })
     )
+  const finalizer = run((running) => running.has(id))
   return {
     /** Where each handler's fiber is forked, or added: the removal interrupts them. */
     handlers,
     /** Marks what a handler runs as this registration's. Apply it inside the services the handler is given. */
     handler: Effect.updateService(Running, (running: ReadonlySet<symbol>) => new Set([...running, id])),
     remove: run((running) => running.size > 0),
-    finalizer: run((running) => running.has(id))
+    /**
+     * Removes the registration as the scope this runs in closes, returning as `finalizer` does above. The removal runs
+     * with the services here, as under `Effect.addFinalizer`, but for the handlers the closing fiber runs in.
+     */
+    addFinalizer: Effect.contextWith((services: Context.Context<never>) =>
+      Effect.flatMap(Effect.scope, (closing) =>
+        Scope.addFinalizer(
+          closing,
+          Effect.flatMap(Running, (running) =>
+            finalizer.pipe(Effect.provideService(Running, running), Effect.provideContext(services)))
+        ))
+    )
   }
 }
 

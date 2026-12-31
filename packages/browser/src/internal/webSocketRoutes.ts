@@ -1327,8 +1327,7 @@ export const register = <E, R>(
     )
     const registration = DeclarationCleanup.registration(cleanup, detach(true), teardown, runtime.model.scope)
     const remove = registration.remove
-    // Not `Effect.addFinalizer`, which would run it with the services here rather than those of the fiber that closes
-    yield* Scope.addFinalizer(yield* Effect.scope, registration.finalizer)
+    yield* registration.addFinalizer
     yield* intake
     yield* faultIntake
     yield* Effect.gen(function*() {
