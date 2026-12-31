@@ -13,7 +13,7 @@ import type * as Protocol from "../../protocol/Protocol.ts"
 import * as L1Target from "../../Target.ts"
 import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
-import { siteOfFrame } from "../frameSite.ts"
+import { isPublicSuffix } from "../cookiePublicSuffix.ts"
 import * as Keys from "../keys.ts"
 import * as Matrix from "../matrix.ts"
 import * as Operation from "../operation.ts"
@@ -77,7 +77,7 @@ const matrixOf = (target: PointerTarget): Matrix.Matrix =>
  */
 const delivered = (target: PointerTarget): PointerTarget => {
   let at = target
-  while (at.above !== undefined && siteOfFrame(at.navigable) === siteOfFrame(at.above.navigable)) at = at.above
+  while (at.above !== undefined && siteOfContext(at.navigable) === siteOfContext(at.above.navigable)) at = at.above
   return at
 }
 
@@ -120,7 +120,7 @@ const framelessContext = Effect.fnUntraced(function*(state: State, page: Navigab
     if (moved?.type !== "boolean" || !moved.value) {
       // A frame of the context's site that holds no cross-site one is reached from the context, as Firefox places the
       // point, so no plane is needed
-      if (siteOfFrame(child) === siteOfFrame(sent.navigable) && !crossesSite(child)) break
+      if (siteOfContext(child) === siteOfContext(sent.navigable) && !crossesSite(child)) break
       const document = sent.navigable.document
       if (document === undefined || element?.type !== "node" || element.sharedId === undefined) break
       const plane = yield* Geometry.read(state, { document: document.id, binding: element.sharedId }, "frame").pipe(
@@ -215,6 +215,24 @@ const frameBoxes = Effect.fnUntraced(function*(state: State, page: NavigableEntr
   return boxes
 })
 
+/**
+ * The site of a context's document, which is what Firefox puts in one process: a document at `about:` or `data:` is in
+ * its parent's.
+ */
+const siteOfContext = (navigable: NavigableEntry): string | undefined => {
+  const url = navigable.document?.url
+  const parsed = url === undefined || url.startsWith("about:") || url.startsWith("data:") ? null : URL.parse(url)
+  if (parsed === null) return navigable.parent === undefined ? undefined : siteOfContext(navigable.parent)
+  const origin = URL.parse(parsed.origin)
+  if (origin === null) return parsed.protocol
+  const host = origin.hostname
+  if (/^[\d.]+$/.test(host) || host.startsWith("[")) return `${origin.protocol}//${host}`
+  const labels = host.split(".")
+  let from = labels.length - 1
+  while (from > 0 && isPublicSuffix(labels.slice(from).join("."))) from--
+  return `${origin.protocol}//${labels.slice(from).join(".")}`
+}
+
 /** Where pointer input goes for a frame its caller names, with the contexts above it from the frame's path. */
 const namedTarget = (
   state: State,
@@ -241,13 +259,13 @@ const namedTarget = (
  */
 const keyContext = (frame: NavigableEntry): NavigableEntry => {
   let at = frame
-  while (at.parent !== undefined && siteOfFrame(at) === siteOfFrame(at.parent)) at = at.parent
+  while (at.parent !== undefined && siteOfContext(at) === siteOfContext(at.parent)) at = at.parent
   return at
 }
 
 /** Whether a context holds, at any depth, a frame of another site than its parent's. */
 const crossesSite = (navigable: NavigableEntry): boolean =>
-  [...navigable.children].some((child) => siteOfFrame(child) !== siteOfFrame(navigable) || crossesSite(child))
+  [...navigable.children].some((child) => siteOfContext(child) !== siteOfContext(navigable) || crossesSite(child))
 
 /** The elements that hold a frame. */
 const frameElements = new Set(["iframe", "frame", "object", "embed"])

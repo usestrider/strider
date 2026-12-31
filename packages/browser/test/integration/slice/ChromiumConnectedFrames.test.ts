@@ -364,7 +364,7 @@ describe("Chromium connected frames", () => {
           yield* control.status.waitFor((status) => status._tag === "Open" && Option.isSome(status.prompt))
           return tab
         })
-        // A same-site one blocks the page's process, out of process or not
+        // One of the page's own origin blocks its process, out of process or not
         yield* refusedInspect(yield* framedAlert("same-site", origin))
         yield* refusedInspect(yield* framedAlert("nested", crossSite, origin))
         // A sandboxed one of the page's own site runs apart from it

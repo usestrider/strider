@@ -24,7 +24,6 @@ import * as BrowserClock from "../browserClock.ts"
 import * as ConsoleFormat from "../consoleFormat.ts"
 import * as EpochTime from "../epochTime.ts"
 import * as Argument from "../evaluationArgument.ts"
-import { siteOfFrame } from "../frameSite.ts"
 import * as Groups from "../objectGroups.ts"
 import * as Operation from "../operation.ts"
 import * as ProtocolClient from "../protocolClient.ts"
@@ -1121,22 +1120,31 @@ export const realm = Effect.fnUntraced(function*(state: State, id: L1Target.Docu
   return entry.id
 })
 
-/** Whether a frame's document has an opaque origin, as a sandboxed iframe's does: its context's origin says so. */
-const opaqueOrigin = (frame: FrameEntry) =>
-  [...frame.document?.realms ?? []].some((realm) =>
-    !realm.ended && realm.target === frame.owner && (realm.origin === "://" || realm.origin === "null")
+/**
+ * The origin of a frame's document, as its main world on the frame's session reports it: `undefined` where there is
+ * none, or it is opaque. Isolated worlds can report `://` for a document whose origin isn't opaque.
+ */
+const originOf = (frame: FrameEntry) => {
+  const main = [...frame.document?.realms ?? []].find((realm) =>
+    !realm.ended && realm.target === frame.owner && realm.world._tag === "Main"
   )
+  return main?.origin === "://" || main?.origin === "null" ? undefined : main?.origin
+}
 
 /**
- * Whether a frame that opened a dialog blocks the process that runs `frame`. Its own session does. Another session
- * shares that process when it is of the same site, unless its origin is opaque, which Chromium isolates.
+ * Whether a frame that opened a dialog is known to block the process that runs `frame`: it has the same session, or
+ * the same origin. Frames of one site can run in different processes, and the protocol doesn't say which process a
+ * blocked frame runs in.
  */
-const blocks = (opener: FrameEntry, frame: FrameEntry) =>
-  opener.owner === frame.owner || (!opaqueOrigin(opener) && siteOfFrame(opener) === siteOfFrame(frame))
+const blocks = (opener: FrameEntry, frame: FrameEntry) => {
+  if (opener.owner === frame.owner) return true
+  const origin = originOf(opener)
+  return origin !== undefined && origin === originOf(frame)
+}
 
 /**
  * Chromium makes no world in a process a dialog blocks. Every dialog is reported on the page's session, so the frame
- * that opened it says which process that is. A dialog whose frame isn't known counts as blocking.
+ * that opened it says which process that is. A dialog whose frame isn't known doesn't count: the world may be made.
  */
 export const worldHeld = (state: State, id: L1Target.DocumentId, world: Adapter.World) => {
   const document = state.documents.get(id)
@@ -1145,7 +1153,7 @@ export const worldHeld = (state: State, id: L1Target.DocumentId, world: Adapter.
   }
   return [...state.obligations.values()].some((obligation) =>
     obligation._tag === "Prompt" && obligation.target.page === document.frame.page &&
-    (obligation.frame === undefined || blocks(obligation.frame, document.frame))
+    obligation.frame !== undefined && blocks(obligation.frame, document.frame)
   )
 }
 
