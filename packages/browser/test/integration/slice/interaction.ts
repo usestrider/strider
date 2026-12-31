@@ -3513,6 +3513,61 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
       )
 
       it.effect(
+        "starts stability over when a locator handler outlasts the round that called it",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() => `<button id="go">Go</button><div hidden>Overlay</div>`)
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            const button = page.locator("#go")
+            assert(button instanceof LocatorImpl)
+            let handled = false
+            yield* page.addLocatorHandler(page.locator("div"), () =>
+              Effect.gen(function*() {
+                // Let the one-second round end while its callback has the page.
+                yield* Effect.sleep("1100 millis")
+                yield* page.evaluateInMainWorld(() => {
+                  document.querySelector("div")!.hidden = true
+                })
+                handled = true
+              }))
+            const adapter = button.owner.runtime.model.adapter
+            const original = adapter.evaluate
+            let before = 0
+            let after = 0
+            let final = false
+            const evaluate: typeof original = Effect.fnUntraced(function*(realm, call) {
+              const argument = call.arguments[0]
+              const command = call.functionDeclaration === Engine.cooperate && argument?._tag === "Value" &&
+                  argument.value.type === "string"
+                ? JSON.parse(argument.value.value) as Engine.CooperativeCommand
+                : undefined
+              if (command?.command === "start" && command.final) final = true
+              const result = yield* original(realm, call)
+              if (!final && command?.command === "resume" && command.decision === "continue") {
+                if (handled) after++
+                else if (++before === 3) {
+                  // Show the trigger between samples, with the button still at the same coordinates.
+                  yield* page.evaluateInMainWorld(() => {
+                    document.querySelector("div")!.hidden = false
+                  }).pipe(Effect.orDie)
+                }
+              }
+              return result
+            })
+            yield* Effect.acquireRelease(
+              Effect.sync(() => Object.assign(adapter, { evaluate })),
+              () => Effect.sync(() => Object.assign(adapter, { evaluate: original }))
+            )
+            yield* button.click({ checks: { stable: { frames: 4 } } })
+            assert.isTrue(handled)
+            // The readiness check needs a fresh baseline and four further samples before the input permit.
+            assert.isAtLeast(after, 5)
+          })),
+        timeout
+      )
+
+      it.effect(
         "clicks a still button when its rendering updates come too far apart for one round to settle it",
         () =>
           Effect.scoped(Effect.gen(function*() {
