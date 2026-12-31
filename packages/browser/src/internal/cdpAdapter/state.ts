@@ -1068,13 +1068,14 @@ export interface RequestEntry {
   /**
    * The target whose session answers for the request's body: the one that sent it or, for a frame's document
    * request, the target that owns the frame now (`handOver`): the out-of-process frame's own once it attaches, and
-   * the parent's again if it rejoins the parent's process. Events of the request on a session it moved from still
-   * find it until it ends (`RequestTable`).
+   * the parent's again if it rejoins the parent's process; or, for a dedicated worker the back/forward cache restored,
+   * the entry it is attached again as. Events of the request on a session it moved from still find it until it ends
+   * (`RequestTable`).
    */
   target: TargetEntry
   /**
    * The target whose session its response came on, which keeps its body, where that isn't `target`: a dedicated
-   * worker's, for its script (`requestKey`).
+   * worker's, for its script (`requestKey`). One the back/forward cache restores is the entry it is attached again as.
    */
   responder?: TargetEntry | undefined
   readonly requestId: string
@@ -1083,6 +1084,10 @@ export interface RequestEntry {
   /** When the browser started the current hop, by its wall clock, in milliseconds since the epoch. */
   wallTime: number
   url: string
+  /**
+   * The entry of the frame that sent it, as listed when it was sent. The back/forward cache lists a restored frame as a
+   * new entry, so what names the frame now looks it up (`senderOf`).
+   */
   readonly frame: FrameEntry | undefined
   /** The frame's document that started a subresource request, including a load started before commit. */
   readonly document?: { readonly loaderId: string; readonly generation: number } | undefined
@@ -1096,9 +1101,9 @@ export interface RequestEntry {
   readonly navigation: NavigationEntry | undefined
   /**
    * The dedicated worker that sent it, when its events come on its page's session instead: Chromium reports a
-   * worker's CORS preflight there.
+   * worker's CORS preflight there. One the back/forward cache restores is the entry it is attached again as.
    */
-  readonly worker?: TargetEntry | undefined
+  worker?: TargetEntry | undefined
   /** How its latest hop started, from its `Network.requestWillBeSent`, which a paused hop's snapshot reads. */
   cause?: Option.Option<NetworkRequest.Cause> | undefined
   /** Completes when the last hop finishes loading, or fails with the browser's error text. */
@@ -1298,16 +1303,17 @@ export interface DragEntry {
  * removed, its target or the worker it was sent for ended, or the document it was sent under was replaced. Chromium can
  * go on with such a request, as with a `keepalive` fetch, and may report no end for it.
  *
- * The sending document and worker are looked up by Chromium's ids, as they stand now: the back/forward cache restores a
- * frame, its document, and a dedicated worker under the ids they had, as new entries, and a request they sent is then no
- * longer let go. Until a restore has listed the frame, its request reads as let go, and so does a request of an incoming
- * document until that document's commit is seen.
+ * The back/forward cache restores a frame, its document, and a dedicated worker under the ids they had, as new entries,
+ * and a request they sent is then no longer let go. The sending document is looked up by Chromium's ids, as they stand
+ * now; a restored worker's unfinished requests move to its new entry as it is attached. Until a restore has listed the
+ * frame or attached the worker, its request reads as let go, and so does a request of an incoming document until that
+ * document's commit is seen.
  */
 export const letGoOf = (state: State, request: RequestEntry): "aborted" | "committed" | undefined => {
   if (Deferred.isDoneUnsafe(request.finished)) return "aborted"
   const { frame, sentUnder, target } = request
   const worker = request.worker ?? (target.kind === "worker" ? target : undefined)
-  if (worker !== undefined && state.targetsById.get(worker.targetId)?.ended !== false) return "committed"
+  if (worker?.ended === true) return "committed"
   if (target.kind !== "worker" && target.ended) return "committed"
   if (sentUnder === undefined) return frame?.removed === true ? "committed" : undefined
   const sender = state.frames.get(sentUnder.frameId)
@@ -1924,9 +1930,31 @@ export const frameOf = (state: State, frameId: string | undefined) =>
   frameId === undefined ? undefined : state.frames.get(frameId)
 
 /**
- * What started a request, for its sent event and its paused snapshots alike: the document of the frame it names;
- * else the worker realm of the target it was sent on, which a pause on its page's session isn't, with the frame that started a dedicated worker; else `fallback`, the frame a
- * pause names before the request's own event has; else nothing.
+ * The frame and the dedicated worker that sent a request, as they are listed now, looked up by Chromium's ids: the
+ * back/forward cache restores each under the id it had, as a new entry. `gone` says the request's frame or worker is
+ * listed no longer, or not yet again.
+ */
+export const senderOf = (
+  state: State,
+  request: {
+    readonly target?: TargetEntry | undefined
+    readonly worker?: TargetEntry | undefined
+    readonly frame: FrameEntry | undefined
+  }
+) => {
+  const sentBy = request.worker ?? (request.target?.kind === "worker" ? request.target : undefined)
+  const frame = frameOf(state, request.frame?.frameId)
+  const worker = sentBy === undefined ? undefined : state.targetsById.get(sentBy.targetId)
+  const gone = (request.frame !== undefined && frame === undefined) || (sentBy !== undefined && worker === undefined)
+  return { frame, worker, gone }
+}
+
+/**
+ * What started a request, for its sent event and its paused snapshots alike: the document of the frame that sent it;
+ * else the realm of the worker that sent it, or of the target it was sent on, which a pause on its page's session
+ * isn't, with the frame that started a dedicated worker; else `fallback`, the frame a pause names before the
+ * request's own event has; else nothing. The frame and the worker are the ones listed now (`senderOf`), and a request
+ * whose own is listed no longer names nothing.
  */
 export const requestInitiator = (
   state: State,
@@ -1941,10 +1969,13 @@ export const requestInitiator = (
     | undefined,
   fallback: { readonly id: L1Target.NavigableId } | undefined
 ): NetworkRequest.Initiator => {
-  if (request?.frame !== undefined) {
-    return { _tag: "Document", navigable: request.frame.id, navigation: Option.fromUndefinedOr(request.navigation?.id) }
+  const sender = request === undefined ? undefined : senderOf(state, request)
+  if (sender?.frame !== undefined) {
+    const navigation = Option.fromUndefinedOr(request!.navigation?.id)
+    return { _tag: "Document", navigable: sender.frame.id, navigation }
   }
-  const sentOn = request?.worker ?? request?.target ?? target
+  if (sender?.gone === true) return { _tag: "Unattributed" }
+  const sentOn = sender?.worker ?? request?.target ?? target
   if (sentOn.realm !== undefined) {
     return {
       _tag: "Worker",
@@ -2193,7 +2224,8 @@ export const workerCollectorOwner = (target: TargetEntry) => `worker:${target.ta
 
 /**
  * The context whose request timing and sizes a request is kept in, with the owner whose end drops them: its frame's
- * page's context, under the frame's navigable, or for a worker's request, which has no frame, the worker's context,
+ * page's context, under the navigable the frame is listed as now (`senderOf`), or its page's where it is listed no
+ * longer; or for a worker's request, which has no frame, the worker's context,
  * its page's for a dedicated worker and the context it serves for a service or shared worker, under the worker,
  * which for a preflight reported on its page's session is the worker it names (`RequestEntry.worker`).
  */
@@ -2201,7 +2233,10 @@ export const collecting = (
   state: State,
   request: RequestEntry
 ): { readonly context: ContextEntry; readonly owner: string } | undefined => {
-  if (request.frame !== undefined) return { context: request.frame.page.context, owner: request.frame.id }
+  if (request.frame !== undefined) {
+    const { page } = request.frame
+    return { context: page.context, owner: senderOf(state, request).frame?.id ?? page.id }
+  }
   // A dedicated worker's CORS preflight is reported on its page's session, and is still the worker's
   const worker = request.worker ?? request.target
   const context = workerContext(state, worker)

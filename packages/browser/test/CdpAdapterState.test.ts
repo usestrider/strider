@@ -13356,11 +13356,13 @@ describe("CDP request attribution snapshots", () => {
       const worker: State.TargetEntry = {
         ...target,
         kind: "worker",
+        targetId: "W1",
         attachedBy: target,
         ownerFrameId: "T1",
         session: { ...session, key: "worker" as Protocol.SessionKey }
       }
       state.targets.set(worker.session, worker)
+      state.targetsById.set(worker.targetId, worker)
       worker.realm = Tree.addRealm(state, {
         uniqueId: "worker-realm",
         contextId: 1,
@@ -13669,7 +13671,8 @@ describe("CDP request attribution snapshots", () => {
         patterns: ["*"],
         phases: ["request"]
       }, state.ids.registration())
-      const worker: State.TargetEntry = { ...target, kind: "worker", page, ownerFrameId: "iframe" }
+      const worker: State.TargetEntry = { ...target, kind: "worker", targetId: "W1", page, ownerFrameId: "iframe" }
+      state.targetsById.set(worker.targetId, worker)
       worker.realm = Tree.addRealm(state, {
         uniqueId: "worker-realm",
         contextId: 1,
@@ -13979,10 +13982,12 @@ describe("CDP CORS preflight attribution", () => {
         ...target,
         page,
         kind: "worker",
+        targetId: "W1",
         ownerFrameId: "T1",
         session: { ...session, key: "worker" as Protocol.SessionKey }
       }
       state.targets.set(worker.session, worker)
+      state.targetsById.set(worker.targetId, worker)
       worker.realm = Tree.addRealm(state, {
         uniqueId: "worker-realm",
         contextId: 1,
@@ -14014,10 +14019,12 @@ describe("CDP CORS preflight attribution", () => {
         ...target,
         page,
         kind: "worker",
+        targetId: "W1",
         ownerFrameId: "T1",
         session: { ...session, key: "worker" as Protocol.SessionKey }
       }
       state.targets.set(worker.session, worker)
+      state.targetsById.set(worker.targetId, worker)
       worker.realm = Tree.addRealm(state, {
         uniqueId: "worker-realm",
         contextId: 1,
@@ -19770,6 +19777,7 @@ describe("CDP carried header lifetime", () => {
       session: { ...session, key: targetId as Protocol.SessionKey }
     }
     state.targets.set(worker.session, worker)
+    state.targetsById.set(targetId, worker)
     yield* Declare.declare(state, { _tag: "Page", page: page.id }, {
       _tag: "Intercept",
       patterns: [`${origin}/landed`],
@@ -26670,6 +26678,114 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       assert.isTrue(facts.some((fact) => fact._tag === "RequestFinished" && fact.hop === hop))
     }).pipe(Effect.scoped))
 
+  it.effect("names a restored iframe as the sender of its fetch's redirect", () =>
+    Effect.gen(function*() {
+      const frameTree = tree(node("same"))
+      const reading = {
+        ...session,
+        sendSequenced: () => Effect.succeed({ result: { frameTree }, received: 7 })
+      } as unknown as ProtocolClient.Session
+      const { facts, page, state, target } = yield* withPage(reading)
+      Object.assign(target, { page })
+      // A route on every URL, so each pause is reported
+      state.registry.add(
+        { _tag: "Page", page: page.id },
+        { _tag: "Intercept", patterns: ["*"], phases: ["request"] },
+        state.ids.registration()
+      )
+      const handlers = Navigation.register(Network.register(Obligations.register(Kit.handlers<State.Event>())))
+      const apply = (method: string, params: object) => {
+        target.event.received++
+        handlers.apply(method, params, target.event)
+      }
+      apply("Page.frameNavigated", { frame: frameTree.frame, type: "Navigation" })
+      apply("Page.frameAttached", { frameId: "same", parentFrameId: "T1" })
+      apply("Page.frameNavigated", {
+        frame: { ...frameInfo("same", "loader-same"), parentId: "T1" },
+        type: "Navigation"
+      })
+      const child = { frameId: "same", loaderId: "loader-same", documentURL: `${url}same` }
+      apply("Network.requestWillBeSent", { ...sent(`${url}held`), ...child })
+      const left = state.frames.get("same")!.id
+      apply("Page.frameNavigated", { frame: frameInfo("T1", "L2", `${url}away`), type: "Navigation" })
+      apply("Page.frameNavigated", { frame: frameTree.frame, type: "BackForwardCacheRestore" })
+      yield* state.buffer.flush
+      yield* Navigation.restored(state, state.frames.get("T1")!.document!.id)
+      const restored = state.frames.get("same")!.id
+      assert.notStrictEqual(restored, left)
+      // Chromium 155 reports the redirect's request event before its pause
+      const redirected = sent(`${url}landed`, { location: "/landed" })
+      apply("Network.requestWillBeSent", { ...redirected, ...child })
+      apply("Fetch.requestPaused", {
+        requestId: "job.1",
+        redirectedRequestId: "job.0",
+        networkId: "R1",
+        frameId: "same",
+        resourceType: "Fetch",
+        request: redirected.request
+      })
+      yield* state.buffer.flush
+      const senders = facts.flatMap((fact) =>
+        fact._tag === "RequestSent" && fact.request.url === `${url}landed`
+          ? [["sent", fact.request.initiator]]
+          : fact._tag === "ObligationOpened" && fact.subject._tag === "PausedRequest"
+          ? [["paused", fact.subject.request.initiator]]
+          : []
+      )
+      assert.deepStrictEqual(
+        senders.map(([when, initiator]) => [when, (initiator as { navigable?: unknown }).navigable]),
+        [["sent", restored], ["paused", restored]]
+      )
+    }).pipe(Effect.scoped))
+
+  /** A same-origin iframe's fetch in flight as its page is left and restored. */
+  const restoredFetch = Effect.fnUntraced(function*() {
+    const frameTree = tree(node("same"))
+    const reading = {
+      ...session,
+      sendSequenced: () => Effect.succeed({ result: { frameTree }, received: 7 })
+    } as unknown as ProtocolClient.Session
+    const { facts, page, state, target } = yield* withPage(reading, false, true)
+    Object.assign(target, { page })
+    const handlers = Navigation.register(Network.register(Obligations.register(Kit.handlers<State.Event>())))
+    const apply = (method: string, params: object) => {
+      target.event.received++
+      handlers.apply(method, params, target.event)
+    }
+    apply("Page.frameNavigated", { frame: frameTree.frame, type: "Navigation" })
+    apply("Page.frameAttached", { frameId: "same", parentFrameId: "T1" })
+    apply("Page.frameNavigated", { frame: { ...frameInfo("same", "loader-same"), parentId: "T1" }, type: "Navigation" })
+    const child = { frameId: "same", loaderId: "loader-same", documentURL: `${url}same` }
+    apply("Network.requestWillBeSent", { ...sent(`${url}held`), ...child })
+    apply("Page.frameNavigated", { frame: frameInfo("T1", "L2", `${url}away`), type: "Navigation" })
+    apply("Page.frameNavigated", { frame: frameTree.frame, type: "BackForwardCacheRestore" })
+    yield* state.buffer.flush
+    yield* Navigation.restored(state, state.frames.get("T1")!.document!.id)
+    const remove = () => apply("Page.frameDetached", { frameId: "same", reason: "remove" })
+    return { apply, child, facts, page, remove, state }
+  })
+
+  it.effect("drops the sizes of a restored iframe's redirected fetch as the iframe is removed", () =>
+    Effect.gen(function*() {
+      const { apply, child, page, remove, state } = yield* restoredFetch()
+      const restored = state.frames.get("same")!.id
+      apply("Network.requestWillBeSent", { ...sent(`${url}landed`, { location: "/landed" }), ...child })
+      assert.deepStrictEqual([...page.context.requestSizes!.values()].map((sizes) => sizes.owner), [restored])
+      remove()
+      assert.strictEqual(page.context.requestSizes!.size, 0)
+    }).pipe(Effect.scoped))
+
+  it.effect("releases a restored iframe's held response as the iframe is removed", () =>
+    Effect.gen(function*() {
+      const { apply, child, facts, remove, state } = yield* restoredFetch()
+      apply("Network.responseReceived", { ...landedAs(), ...child })
+      yield* state.buffer.flush
+      assert.isFalse(facts.some((fact) => fact._tag === "ResponseReceived"))
+      remove()
+      yield* state.buffer.flush
+      assert.isTrue(facts.some((fact) => fact._tag === "ResponseReceived"))
+    }).pipe(Effect.scoped))
+
   it.effect("forgets a restored iframe's fetch once its page is left again", () =>
     Effect.gen(function*() {
       const frameTree = tree(node("same"))
@@ -26784,6 +26900,17 @@ describe("CDP records of requests with no reported end", () => {
     }
     const end = (ending: State.TargetEntry) =>
       Targets.ended(state, ending.session, new Protocol.SessionEnded({ why: "detached" }))
+    /** Attaches a dedicated worker the adapter's own way, as a restore attaches one again. */
+    const reattach = (targetId: string, sessionId: string, parent = target, send = session.send) => {
+      const attachedOn = { ...session, key: sessionId as Protocol.SessionKey, send } as ProtocolClient.Session
+      Object.assign(state, { control: { ...control, session: () => attachedOn } })
+      Targets.register(Kit.handlers<State.Event>()).apply("Target.attachedToTarget", {
+        sessionId: attachedOn.key,
+        waitingForDebugger: false,
+        targetInfo: { targetId, type: "worker", title: "", url: `${origin}/worker.js`, attached: true }
+      }, { state, target: parent, received: 0 })
+      return state.targets.get(attachedOn)!
+    }
     /** Asserts the record is there, lets `leave` happen, then ends more requests than the history holds. */
     const forgets = Effect.fnUntraced(function*(key: string, leave: () => void) {
       const request = state.requests.get(key)
@@ -26799,7 +26926,7 @@ describe("CDP records of requests with no reported end", () => {
     const fill = () => {
       for (let i = 0; i < Retired.finishedRequests; i++) state.retire(`later ${Math.random()}`)
     }
-    return { attach, commit, end, event, facts, fill, forgets, handlers, page, state, target }
+    return { attach, commit, end, event, facts, fill, forgets, handlers, page, reattach, state, target }
   })
 
   it.effect("stops counting requests forgotten between stream writes as body collection starts", () =>
@@ -27200,7 +27327,7 @@ describe("CDP records of requests with no reported end", () => {
 
   it.effect("reports a restored worker's own fetch ending on its new session after the history fills", () =>
     Effect.gen(function*() {
-      const { attach, commit, end, facts, fill, handlers, state } = yield* left()
+      const { attach, commit, end, facts, fill, handlers, reattach, state } = yield* left()
       const worker = attach("worker", "W1")
       const url = `${origin}/held`
       handlers.apply("Network.requestWillBeSent", {
@@ -27214,7 +27341,7 @@ describe("CDP records of requests with no reported end", () => {
       commit("L2")
       commit("L1")
       // Chromium reattaches the same worker on another session before its fetch answers.
-      const restored = attach("worker", "W1", "restored")
+      const restored = reattach("W1", "restored")
       fill()
       const event = { state, target: restored, received: 1 }
       const response = landedAs({ hasExtraInfo: false, fromDiskCache: false })
@@ -27232,9 +27359,171 @@ describe("CDP records of requests with no reported end", () => {
       assert.isFalse(state.hops.has(hop))
     }).pipe(Effect.scoped))
 
+  it.effect("names the page on a redirect reported after its iframe was removed", () =>
+    Effect.gen(function*() {
+      const { facts, page, state, target } = yield* left()
+      const handlers = Navigation.register(Network.register(Kit.handlers<State.Event>()))
+      const event = { state, target, received: 0 }
+      handlers.apply("Page.frameAttached", { frameId: "F2", parentFrameId: "T1" }, event)
+      const frame = { frameId: "F2" }
+      handlers.apply("Network.requestWillBeSent", { ...sent(`${origin}/held`), ...frame }, event)
+      handlers.apply("Page.frameDetached", { frameId: "F2", reason: "remove" }, event)
+      const redirected = sent(`${origin}/landed`, { from: "/held", location: "/landed" })
+      handlers.apply("Network.requestWillBeSent", { ...redirected, ...frame }, event)
+      yield* state.buffer.flush
+      const landed = facts.flatMap((fact) =>
+        fact._tag === "RequestSent" && fact.request.url === `${origin}/landed` ? [fact] : []
+      )
+      assert.deepStrictEqual(landed.map((fact) => [fact.request.initiator._tag, fact.page]), [[
+        "Unattributed",
+        page.id
+      ]])
+    }).pipe(Effect.scoped))
+
+  it.effect("names a restored worker's new realm as the sender of its fetch's redirect", () =>
+    Effect.gen(function*() {
+      const { attach, commit, end, facts, page, reattach, state, target } = yield* left()
+      // A route on every URL, so each pause is reported
+      state.registry.add(
+        { _tag: "Page", page: page.id },
+        { _tag: "Intercept", patterns: ["*"], phases: ["request"] },
+        state.ids.registration()
+      )
+      const handlers = Navigation.register(
+        Network.register(Obligations.register(Evaluation.register(Kit.handlers<State.Event>())))
+      )
+      const realm = (worker: State.TargetEntry, uniqueId: string) => {
+        handlers.apply("Runtime.executionContextCreated", {
+          context: { id: 1, uniqueId, origin: `${origin}/worker.js`, name: "" }
+        }, { state, target: worker, received: 0 })
+        return worker.realm!.id
+      }
+      const worker = attach("worker", "W1")
+      const ended = realm(worker, "first")
+      const held = { loaderId: "", frameId: undefined }
+      handlers.apply("Network.requestWillBeSent", { ...sent(`${origin}/held`), ...held }, {
+        state,
+        target: worker,
+        received: 0
+      })
+      end(worker)
+      commit("L2")
+      commit("L1")
+      const restored = reattach("W1", "restored")
+      const current = realm(restored, "restored")
+      assert.notStrictEqual(current, ended)
+      // Chromium 155 reports the redirect's request event on the worker's session, then pauses it on the page's
+      const redirected = sent(`${origin}/landed`, { from: "/held", location: "/landed" })
+      handlers.apply("Network.requestWillBeSent", { ...redirected, ...held }, { state, target: restored, received: 0 })
+      handlers.apply("Fetch.requestPaused", {
+        requestId: "job.1",
+        redirectedRequestId: "job.0",
+        networkId: "R1",
+        frameId: "T1",
+        resourceType: "Fetch",
+        request: redirected.request
+      }, { state, target, received: 0 })
+      yield* state.buffer.flush
+      const senders = facts.flatMap((fact): Array<readonly [string, Request.Initiator]> =>
+        fact._tag === "RequestSent" && fact.request.url === `${origin}/landed`
+          ? [["sent", fact.request.initiator]]
+          : fact._tag === "ObligationOpened" && fact.subject._tag === "PausedRequest"
+          ? [["paused", fact.subject.request.initiator]]
+          : []
+      )
+      assert.deepStrictEqual(
+        senders.map(([when, initiator]) => [when, initiator._tag === "Worker" ? initiator.realm : initiator._tag]),
+        [["sent", current], ["paused", current]]
+      )
+      // The pause is on the still-open page, but the worker ends before the route decides.
+      assert.strictEqual(state.obligations.size, 1)
+      end(restored)
+      yield* state.buffer.flush
+      assert.strictEqual(state.obligations.size, 0)
+    }).pipe(Effect.scoped))
+
+  for (const depth of ["dedicated", "nested"] as const) {
+    it.effect(`reads the body of a restored ${depth} worker's redirected POST on its new session`, () =>
+      Effect.gen(function*() {
+        const { commit, end, facts, handlers, reattach, state, target } = yield* left()
+        const asked: Array<string | undefined> = []
+        const on = (sessionId: string): ProtocolClient.Session["send"] => (command) =>
+          Effect.sync(() => {
+            if (command.method === "Network.getRequestPostData") asked.push(sessionId)
+            return { postData: "body" } as never
+          })
+        /** The worker that sends, after the one that started it where it is nested. */
+        const attach = (session: string) => {
+          const outer = reattach("W1", `outer-${session}`, target, on(`outer-${session}`))
+          return depth === "dedicated"
+            ? [outer]
+            : [outer, reattach("W2", `inner-${session}`, outer, on("inner-" + session))]
+        }
+        const before = attach("first")
+        const post = (from?: string) => {
+          const redirect = from === undefined ? undefined : { from, location: "/landed" }
+          const event = sent(`${origin}${from === undefined ? "/held" : "/landed"}`, redirect)
+          return {
+            ...event,
+            loaderId: "",
+            frameId: undefined,
+            request: { ...event.request, method: "POST", hasPostData: true }
+          }
+        }
+        handlers.apply("Network.requestWillBeSent", post(), { state, target: before.at(-1)!, received: 0 })
+        for (const worker of before.toReversed()) end(worker)
+        commit("L2")
+        commit("L1")
+        const restored = attach("restored").at(-1)!
+        handlers.apply("Network.requestWillBeSent", post("/held"), { state, target: restored, received: 0 })
+        yield* state.buffer.flush
+        const landed = facts.flatMap((fact) =>
+          fact._tag === "RequestSent" && fact.request.url === `${origin}/landed` ? [fact.request.hop] : []
+        )
+        assert.lengthOf(landed, 1)
+        yield* Network.requestBody(state, landed[0]!)
+        assert.deepStrictEqual(asked, [restored.session.key])
+      }).pipe(Effect.scoped))
+  }
+
+  it.effect("names no frame but its page on a redirect reported before its iframe was removed", () =>
+    Effect.gen(function*() {
+      const { facts, page, state, target } = yield* left()
+      // A route on every URL, so each pause is reported
+      state.registry.add(
+        { _tag: "Page", page: page.id },
+        { _tag: "Intercept", patterns: ["*"], phases: ["request"] },
+        state.ids.registration()
+      )
+      const handlers = Navigation.register(Network.register(Obligations.register(Kit.handlers<State.Event>())))
+      const event = { state, target, received: 0 }
+      handlers.apply("Page.frameAttached", { frameId: "F2", parentFrameId: "T1" }, event)
+      const frame = { frameId: "F2" }
+      handlers.apply("Network.requestWillBeSent", { ...sent(`${origin}/held`), ...frame }, event)
+      const redirected = sent(`${origin}/landed`, { from: "/held", location: "/landed" })
+      handlers.apply("Network.requestWillBeSent", { ...redirected, ...frame }, event)
+      handlers.apply("Page.frameDetached", { frameId: "F2", reason: "remove" }, event)
+      handlers.apply("Fetch.requestPaused", {
+        requestId: "job.1",
+        redirectedRequestId: "job.0",
+        networkId: "R1",
+        frameId: "F2",
+        resourceType: "Fetch",
+        request: redirected.request
+      }, event)
+      yield* state.buffer.flush
+      const paused = facts.flatMap((fact) =>
+        fact._tag === "ObligationOpened" && fact.subject._tag === "PausedRequest" ? [fact.subject] : []
+      )
+      assert.deepStrictEqual(
+        paused.map((subject) => ({ initiator: subject.request.initiator, page: subject.page })),
+        [{ initiator: { _tag: "Unattributed" }, page: page.id }]
+      )
+    }).pipe(Effect.scoped))
+
   it.effect("keeps a preflight of a restored dedicated worker until it ends or the worker goes again", () =>
     Effect.gen(function*() {
-      const { attach, end, event, facts, fill, handlers, state, target } = yield* left()
+      const { attach, end, event, facts, fill, handlers, reattach, state, target } = yield* left()
       const url = "http://localhost:8000/held"
       const preflight = (requestId: string, initiator: string) =>
         handlers.apply("Network.requestWillBeSent", {
@@ -27262,7 +27551,7 @@ describe("CDP records of requests with no reported end", () => {
       const hop = state.requests.get(ending)!.hop
       // Cached with its page, then restored: the same worker, attached again
       end(worker)
-      const restored = attach("worker", "W1")
+      const restored = reattach("W1", "restored")
       fill()
       assert.isTrue(state.requests.has(ending), "its record is dropped while the worker is back")
       handlers.apply("Network.loadingFinished", { requestId: "ending", timestamp: 1, encodedDataLength: 0 }, event)

@@ -173,6 +173,22 @@ const reserveId = (state: State, targetId: string, popup: L1Target.NavigableId):
   return id
 }
 
+/**
+ * Moves the unfinished requests of a dedicated worker's ended entry to the one it is attached again as, as the
+ * back/forward cache restores it, so what reads them finds its live session.
+ */
+const takeOverRequests = (state: State, worker: TargetEntry) => {
+  const before = (entry: TargetEntry | undefined) =>
+    entry !== undefined && entry.ended && entry.kind === "worker" && entry.targetId === worker.targetId
+  // A copy: a moved request is put back in the table
+  for (const request of Array.from(state.requests.values())) {
+    if (Deferred.isDoneUnsafe(request.finished)) continue
+    if (before(request.worker)) request.worker = worker
+    if (before(request.responder)) request.responder = worker
+    if (before(request.target)) state.requests.move(request, worker)
+  }
+}
+
 const attached = (
   state: State,
   parent: TargetEntry | undefined,
@@ -401,6 +417,7 @@ const attached = (
       if (kind === "worker" && params.waitingForDebugger) target.scriptLoaded = Deferred.makeUnsafe<void>()
       state.targets.set(session, target)
       state.targetsById.set(info.targetId, target)
+      if (kind === "worker") takeOverRequests(state, target)
       // Connect does not await dedicated-worker gates. A page can start intercepting before an already-running
       // worker enables Network, and enabling it cannot replay request starts that have already happened.
       if (kind === "worker" && !params.waitingForDebugger) {
@@ -1060,12 +1077,7 @@ const endTarget = (state: State, target: TargetEntry, reason: Protocol.SessionEn
   interceptsWritten(target)
   const { surviving } = dropTargetState(state, target, `cdp: the ${target.kind}'s session ended (${reason.why})`)
   // After a frame's document request is handed back to its parent
-  retireLeft(state, (request) =>
-    request.target === target ||
-    // A restored worker is attached again as a new entry under the same target id
-    (target.kind === "worker" &&
-      (request.worker ?? (request.target.kind === "worker" ? request.target : undefined))?.targetId ===
-        target.targetId))
+  retireLeft(state, (request) => request.target === target || request.worker === target)
   endConnections(state, (connection) => connection.target === target || requestScope(connection.target) === target, {
     withPage: true,
     ended: reason.why

@@ -193,6 +193,35 @@ const downloadSite = (hold: boolean) =>
       })
   )
 
+/**
+ * A site of its own that holds `/pending` until the case answers it: `/app` has a same-origin iframe that fetches it
+ * and shows what it got, and every other path answers `server`.
+ */
+const heldSite = Effect.acquireRelease(
+  Effect.callback<{ server: http.Server; origin: string; held: Promise<http.ServerResponse> }>((resume) => {
+    let resolve: (response: http.ServerResponse) => void
+    const held = new Promise<http.ServerResponse>((done) => resolve = done)
+    const pages: Record<string, string> = {
+      "/app": `<iframe src="/inner"></iframe>`,
+      "/inner": `<script>fetch("/pending").then((r) => r.text()).then((text) => document.body.append(text))</script>`
+    }
+    const server = http.createServer((request, response) => {
+      if (request.url === "/pending") return resolve(response)
+      response.writeHead(200, { "content-type": "text/html; charset=utf-8" })
+      response.end(pages[request.url!] ?? "server")
+    })
+    server.listen(0, "127.0.0.1", () => {
+      const { port } = server.address() as net.AddressInfo
+      resume(Effect.succeed({ server, origin: `http://127.0.0.1:${port}`, held }))
+    })
+  }),
+  ({ server }) =>
+    Effect.callback<void>((resume) => {
+      server.closeAllConnections()
+      server.close(() => resume(Effect.void))
+    })
+)
+
 /** That closing `scope` succeeded; if it failed on the downloads directory, what that directory still held. */
 const closesCleanly = Effect.fnUntraced(function*(scope: Scope.Closeable) {
   const exit = yield* Effect.exit(Scope.close(scope, Exit.void))
@@ -2684,6 +2713,29 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
             )
           }))
         }), timeout)
+
+      // Only Chromium restores this page with its fetch in flight: Firefox 158 and stock WebKit 2.54.1 load it again
+      if (name === "Chromium") {
+        it.effect(
+          "routes the redirect of an iframe's fetch in flight as its page is restored",
+          () =>
+            Effect.gen(function*() {
+              const { held, origin } = yield* heldSite
+              yield* Effect.scoped(Effect.gen(function*() {
+                const page = yield* SharedContext.newPage
+                yield* page.route(`${origin}/landed`, () => Route.fulfill(HttpServerResponse.text("routed")))
+                yield* page.goto(`${origin}/app`, { waitUntil: "load" })
+                const response = yield* Effect.promise(() => held)
+                yield* page.goto(`${origin}/other`, { waitUntil: "load" })
+                assert.strictEqual(Option.getOrThrow(yield* page.back())._tag, "Restored")
+                response.writeHead(302, { location: "/landed" })
+                response.end()
+                yield* Expect.toHaveText(page.frame(page.locator("iframe")).locator("body"), "routed")
+              }))
+            }),
+          timeout
+        )
+      }
 
       // Chromium pauses a keepalive request's redirect even after the frame that sent it has detached; Firefox 158
       // sends no request for a keepalive fetch started by a removed iframe's pagehide handler
