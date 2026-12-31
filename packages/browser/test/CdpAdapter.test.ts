@@ -9035,7 +9035,10 @@ describe("CDP popup attachment", () => {
     return { adapter, browser, commands, withheld, attach, attachIframe, viewports, added, frameIds }
   })
 
-  const assertLost = (result: Exit.Exit<unknown, Adapter.AdapterError>, expected: "ConnectionLost") => {
+  const assertLost = (
+    result: Exit.Exit<unknown, Adapter.AdapterError>,
+    expected: "ConnectionLost" | "ModelUnavailable"
+  ) => {
     assert.isTrue(Exit.isFailure(result), "the input succeeded")
     const error = Option.getOrThrow(Exit.findErrorOption(result))
     assert.strictEqual(error.reason._tag === "Gone" && error.reason.reason._tag, expected, error.message)
@@ -9153,37 +9156,61 @@ describe("CDP popup attachment", () => {
       }).pipe(Effect.scoped)
     ))
 
-  it.effect("fails a drop when the connection goes under the intercepted drag's release", () =>
-    withProtocolScheduler((drain) =>
-      Effect.gen(function*() {
-        const { adapter, attach, browser, commands, withheld } = yield* popupHarness("attached", {})
-        const page = yield* attach("S1", "T1", false)
-        yield* drain
-        const input = Input.make()
-        input.position = point
-        const dispatch = (events: ReadonlyArray<Adapter.InputEvent>) =>
-          adapter.dispatchInput(page, events, undefined, [page])
-        yield* dispatch([Input.buttonDown(input, "left")])
-        input.buttons.add("left")
-        const to = { x: 50, y: 10 }
-        yield* dispatch(Input.move(input, to, 1))
-        input.position = to
-        yield* browser.receive({
-          sessionId: "S1",
-          method: "Input.dragIntercepted",
-          params: { data: { items: [], dragOperationsMask: 1 } }
-        })
-        yield* drain
-        withheld.add("Input.dispatchDragEvent:drop")
-        const acting = yield* dispatch([Input.buttonUp(input, "left")]).pipe(Effect.exit, Effect.forkScoped)
-        yield* drain
-        assert.include(commands.at(-1)!.params, { type: "drop" })
-        assert.isUndefined(acting.pollUnsafe())
-        yield* browser.lose("test disconnect")
-        yield* drain
-        assertLost(yield* Fiber.join(acting), "ConnectionLost")
-      }).pipe(Effect.scoped)
-    ))
+  for (
+    const [lost, reason] of [
+      ["the connection goes", "ConnectionLost"],
+      ["the page loses its model", "ModelUnavailable"]
+    ] as const
+  ) {
+    it.effect(`fails a drop when ${lost} under the intercepted drag's release`, () =>
+      withProtocolScheduler((drain) =>
+        Effect.gen(function*() {
+          const { adapter, attach, browser, commands, withheld } = yield* popupHarness("attached", {})
+          const page = yield* attach("S1", "T1", false)
+          yield* drain
+          const input = Input.make()
+          input.position = point
+          const dispatch = (events: ReadonlyArray<Adapter.InputEvent>) =>
+            adapter.dispatchInput(page, events, undefined, [page])
+          yield* dispatch([Input.buttonDown(input, "left")])
+          input.buttons.add("left")
+          const to = { x: 50, y: 10 }
+          yield* dispatch(Input.move(input, to, 1))
+          input.position = to
+          yield* browser.receive({
+            sessionId: "S1",
+            method: "Input.dragIntercepted",
+            params: { data: { items: [], dragOperationsMask: 1 } }
+          })
+          yield* drain
+          withheld.add("Input.dispatchDragEvent:drop")
+          const acting = yield* dispatch([Input.buttonUp(input, "left")]).pipe(Effect.exit, Effect.forkScoped)
+          yield* drain
+          assert.include(commands.at(-1)!.params, { type: "drop" })
+          assert.isUndefined(acting.pollUnsafe())
+          if (reason === "ConnectionLost") {
+            yield* browser.lose("test disconnect")
+          } else {
+            // An undecodable event starts a resync. Refusing the fresh tree ends the page session.
+            withheld.add("Page.getFrameTree")
+            yield* browser.receive({ sessionId: "S1", method: "Page.frameNavigated", params: { frame: {} } })
+            yield* drain
+            const tree = commands.at(-1)!
+            assert.strictEqual(tree.method, "Page.getFrameTree")
+            assert.strictEqual(tree.sessionId, "S1")
+            yield* browser.receive({
+              sessionId: "S1",
+              id: tree.id,
+              error: { code: -32000, message: "Frame tree unavailable" }
+            })
+          }
+          yield* drain
+          // The pending drop and the next input must agree on why the page is gone.
+          assertLost(yield* Effect.exit(dispatch(Input.move(Input.make(), point, 1))), reason)
+          assertLost(yield* Fiber.join(acting), reason)
+        }).pipe(Effect.scoped)
+      ))
+  }
 
   for (
     const [title, last, frequent] of [
