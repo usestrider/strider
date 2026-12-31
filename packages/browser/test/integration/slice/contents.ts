@@ -8069,7 +8069,8 @@ document.getElementById("form").addEventListener("submit", (event) => {
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* SharedContext.newPage
               // A route keeps a session on the cached frame
-              yield* page.route("https://unused.test/**", () => Route.fulfill(HttpServerResponse.text("unused")))
+              yield* page.route("https://unused.test/**", () =>
+                Route.fulfill(HttpServerResponse.text("unused")))
               yield* page.goto(fixtureUrl(origin, `<iframe src="${child}"></iframe>`), { waitUntil: "load" })
               const restore = Effect.fnUntraced(function*(nth: number) {
                 yield* page.goto(fixtureUrl(origin, `away ${nth}`), { waitUntil: "load" })
@@ -8078,7 +8079,9 @@ document.getElementById("form").addEventListener("submit", (event) => {
                 )
                 assert.strictEqual(Option.getOrThrow(yield* page.back({ waitUntil: "load" }))._tag, "Restored")
                 yield* after
-                return (yield* ConsoleMessage.history(page)).entries.map((message) => message.text)
+                return (yield* ConsoleMessage.history(page)).entries.map((message) =>
+                  message.text
+                )
               })
               assert.deepStrictEqual(yield* restore(1), ["added 1", "existing 1", "after 1"])
               assert.deepStrictEqual(yield* restore(2), ["added 1", "existing 1", "after 1", "added 2", "after 2"])
@@ -8417,7 +8420,9 @@ document.getElementById("form").addEventListener("submit", (event) => {
             )
             if (yield* supports("isolatedWorlds")) {
               assert.strictEqual(
-                yield* frame.evaluate(() => Reflect.get(window, "innerGlobal") ?? null),
+                yield* frame.evaluate(() =>
+                  Reflect.get(window, "innerGlobal") ?? null
+                ),
                 null
               )
               assert.strictEqual(
