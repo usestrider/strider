@@ -11,6 +11,7 @@ import * as Option from "effect/Option"
 import * as Scheduler from "effect/Scheduler"
 import * as Schema from "effect/Schema"
 import * as Scope from "effect/Scope"
+import * as TestClock from "effect/testing/TestClock"
 import * as Adapter from "../src/internal/adapter.ts"
 import * as BrowserImpl from "../src/internal/browser.ts"
 import * as Fake from "../src/internal/fake.ts"
@@ -673,6 +674,49 @@ it.effect("allows only one of two concurrent registrations to take a binding nam
         assert.isDefined(conflict)
         const error = yield* Effect.flip(conflict)
         assert.isTrue(Binding.isBindingError(error) && error.reason._tag === "NameTaken")
+      }),
+    answers,
+    { capture: false }
+  ))
+
+it.effect("starts every binding call's release once even if another stalls or dies", () =>
+  harness(
+    (getBridge) =>
+      Effect.gen(function*() {
+        const context = yield* Browser.newContext()
+        const binding = yield* context.exposeBinding("answer", schemas, () => Effect.succeed(42))
+        const reading = yield* Deferred.make<void>()
+        const released: Array<number> = []
+        const page = Target.NavigableId.make("page")
+        for (const id of [1, 2, 3, 4, 5]) {
+          assert.isTrue(
+            getBridge().receive(
+              realm,
+              id === 2
+                ? Deferred.succeed(reading, undefined).pipe(Effect.andThen(Effect.never))
+                : Effect.succeed(JSON.stringify(["document", id, { type: "array", value: [] }])),
+              { _tag: "Frame", page, frame: page },
+              {
+                isAlive: () => true,
+                release: Effect.suspend(() => {
+                  released.push(id)
+                  if (id === 3) return Effect.never
+                  if (id === 4) return Effect.die("release failed")
+                  return Effect.void
+                })
+              }
+            )
+          )
+        }
+        yield* Deferred.await(reading)
+        const removal = yield* Effect.forkChild(binding.remove)
+        yield* settle
+        const beforeTimeout = [...released]
+        yield* TestClock.adjust("1 minute")
+        yield* Fiber.join(removal)
+        yield* binding.remove
+        assert.deepStrictEqual(beforeTimeout.sort(), [1, 2, 3, 4, 5])
+        assert.deepStrictEqual(released.sort(), [1, 2, 3, 4, 5])
       }),
     answers,
     { capture: false }
