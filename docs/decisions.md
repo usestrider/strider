@@ -3672,3 +3672,7 @@ caret, where Strider moves it along the line as on other systems, so a script th
 both. `PageUp` and `PageDown` don't: on macOS they scroll and leave the caret, as on a Mac keyboard, and elsewhere
 they move it. Rejected: matching by place, as Playwright does; and sending commands on every system, where Chromium's
 table already has its shortcuts.
+
+## A binding call's arguments go with the call
+
+A call of an exposed function takes its arguments by value in the page as it is made, and sends them in the message that reports it, the calls of one burst in one message. Reading them back from the document afterwards was rejected: a document that has gone takes them with it, which lost calls made just before a navigation, not only those from `pagehide`. Sending them only once a document is leaving was rejected too, since a page isn't told it is leaving until after such a call. The cost is a longer script in every document, with a serializer of its own in place of the browser's, shared with the WebKit helper.
