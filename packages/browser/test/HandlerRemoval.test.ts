@@ -8,6 +8,7 @@ import * as Fiber from "effect/Fiber"
 import * as Headers from "effect/http/Headers"
 import * as Logger from "effect/Logger"
 import * as Option from "effect/Option"
+import * as Scheduler from "effect/Scheduler"
 import * as Schema from "effect/Schema"
 import * as Scope from "effect/Scope"
 import * as Adapter from "../src/internal/adapter.ts"
@@ -550,6 +551,38 @@ it.effect("releases queued binding calls when removal interrupts the first call'
         yield* Deferred.succeed(first.release, undefined)
         yield* Fiber.join(removing)
         assert.deepStrictEqual(released.sort(), [1, 2, 3])
+      }),
+    answers,
+    { capture: false }
+  ))
+
+it.effect("frees the name after interrupting binding registration and closing its scope", () =>
+  harness(
+    () =>
+      Effect.gen(function*() {
+        const context = yield* Browser.newContext()
+        const base = yield* Scheduler.Scheduler
+        const register = context.exposeBinding("answer", schemas, () => Effect.succeed(42))
+        // Yield once at each successive step of registration, up to its first asynchronous wait.
+        for (let step = 1; step <= 256; step++) {
+          let checks = 0
+          const scheduler: Scheduler.Scheduler = {
+            executionMode: base.executionMode,
+            makeDispatcher: () => base.makeDispatcher(),
+            shouldYield: () => ++checks === step
+          }
+          const scope = yield* Scope.make()
+          const caller = yield* register.pipe(
+            Scope.provide(scope),
+            Effect.provideService(Scheduler.Scheduler, scheduler),
+            Effect.forkChild({ startImmediately: true })
+          )
+          const yielded = checks >= step
+          yield* Fiber.interrupt(caller)
+          yield* Scope.close(scope, Exit.void)
+          yield* Effect.scoped(register)
+          if (!yielded) break
+        }
       }),
     answers,
     { capture: false }
