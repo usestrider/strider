@@ -523,6 +523,11 @@ export const withBodyLimit: {
  * On Chromium, a popup's initial document, when a service worker serves it, has no body to read: reading it fails
  * with `BodyUnavailable`, `why: "evicted"`.
  *
+ * Chromium earlier than 157 can report a complete response as aborted, when the page reads a `Cache-Control: no-store`
+ * body with `response.body.getReader()` and the body's end arrives after its last bytes, or never reads an empty body.
+ * Its body then fails with `BodyUnavailable`, `why: "failed"`, a `body: "stream"` possibly after giving every byte,
+ * although the page got the whole response. Chromium 157 fixes it.
+ *
  * On stock WebKit, a 401 response waits for its body before it is delivered. On Firefox, a challenged 401 or 407
  * that Firefox declines without prompting (such as `fetch` with `credentials: "omit"`) is likewise delivered once
  * its body ends, the request fails, or its page closes.
@@ -629,6 +634,11 @@ export const next: {
  *
  * On Chromium, a popup's initial document, when a service worker serves it, has no body to read: reading it fails
  * with `BodyUnavailable`, `why: "evicted"`.
+ *
+ * Chromium earlier than 157 can report a complete response as aborted, when the page reads a `Cache-Control: no-store`
+ * body with `response.body.getReader()` and the body's end arrives after its last bytes, or never reads an empty body.
+ * Its body then fails with `BodyUnavailable`, `why: "failed"`, a `body: "stream"` possibly after giving every byte,
+ * although the page got the whole response. Chromium 157 fixes it.
  *
  * On stock WebKit, a 401 response waits for its body before it is delivered. On Firefox, a challenged 401 or 407
  * that Firefox declines without prompting (such as `fetch` with `credentials: "omit"`) is likewise delivered once

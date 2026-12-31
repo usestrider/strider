@@ -193,6 +193,14 @@ subscription with [`body`](/docs/events/network#decoding-bodies) collects it. A 
 collected by reading its body as it finishes loading, so a navigation that commits within that moment still drops it.
 A popup's initial document, when a service worker serves it, has no body.
 
+**Chromium earlier than 157 can report a complete response as aborted.** It happens when the page reads a
+`Cache-Control: no-store` body with `response.body.getReader()` and the end of the body arrives after its last
+bytes, as a streamed reply's can, and when the page never reads an empty body. The page did get the whole response,
+but [`NetworkRequestEnd`](/docs/events/request-ends) reports `Failed` with `net::ERR_ABORTED` and `canceled` set, a
+[decoded or streamed body](/docs/events/network#decoding-bodies) fails with `BodyUnavailable`, `why: "failed"`, and a
+[HAR recording](/docs/tools/recordings#har-files) marks its entry with that error and keeps no body. Chromium 157
+fixes it.
+
 **Frames of one site can share emulation.** Chromium holds some settings for a whole renderer process, or for a
 page's part of it, and resets them as a frame or page that shares it goes away. Strider then sends them again. A
 script that runs in between sees the browser's own values, and runs even where JavaScript is disabled. Pages of one
