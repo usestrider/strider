@@ -545,6 +545,9 @@ Adapter responsibilities:
   live message arriving while that queue is still draining queued behind it), dropping parked messages while disowning
   parked object handles if a pending realm ends before commit, and disowning any still-pending parked, queued, or
   `Preloads.defer` capture handles when the bridge scope closes.
+  An exposed function (`exposeBinding`) sends each call with its arguments, as the text of one message. On WebKit
+  that text is a second console argument beside the object that marks the bridge, so it is read from the message
+  itself, not from a document that may have gone.
   Installation returns a frozen routing holder rather than publishing one on the page global. Current-document
   evaluations retain that result as a remote handle; preloads transfer the holder to the opted-in backend bridge
   (CDP/WebKit console arguments, BiDi root-owned channel values). Early CDP captures wait with binding envelopes

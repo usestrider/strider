@@ -74,12 +74,17 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
             }, ([value]) => Effect.succeed(value))
             const values = yield* page.evaluateInMainWorld(() =>
               Promise.all(
-                [Object("ab"), Object(1), Object(true), new Intl.NumberFormat()].map((value) =>
-                  (window as any).readValue(value).catch((error: Error) => error.message)
-                )
+                [
+                  Object("ab"),
+                  Object(1),
+                  Object(true),
+                  new Intl.NumberFormat(),
+                  new DataView(new ArrayBuffer(1)),
+                  Object.create(Array.prototype)
+                ].map((value) => (window as any).readValue(value).catch((error: Error) => error.message))
               )
             )
-            assert.deepStrictEqual(values, [{ 0: "a", 1: "b" }, {}, {}, {}])
+            assert.deepStrictEqual(values, [{ 0: "a", 1: "b" }, {}, {}, {}, {}, {}])
           }).pipe(Effect.scoped))
 
         it.effect("carries plain objects with a built-in Symbol.toStringTag as objects", () =>
@@ -274,13 +279,17 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
                 throw new Error("argument getter failed")
               }
             }
+            // A node whose description has a part that can't be written down for the host
+            const unwritable = document.createElement("p")
+            Object.defineProperty(unwritable, "localName", { value: () => "p" })
             return Promise.allSettled([
+              (window as any).readArgument(unwritable),
               (window as any).readArgument(bad),
               (window as any).readArgument({ value: 1 })
             ]).then((results) => results.map((result) => result.status))
           })
           // Only the call whose argument can't be read is rejected
-          assert.deepStrictEqual(settled, ["rejected", "fulfilled"])
+          assert.deepStrictEqual(settled, ["rejected", "rejected", "fulfilled"])
           assert.strictEqual(yield* outcome(page, "readArgument", [{ value: 2 }]), "resolved 1")
         }).pipe(Effect.scoped))
 

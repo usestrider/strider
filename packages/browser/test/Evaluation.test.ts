@@ -547,19 +547,26 @@ describe("Evaluation argument reconstruction", () => {
     assert.deepStrictEqual(Array.from(result), ["page:kinds", "page:args", "page:helper", "page:fn", "page:arguments"])
   })
 
-  it("serializes a built-in object, or an instance of a class extending one, as a platform object", () => {
-    // Node's URL and EventTarget are written in script; the context's own Intl.Collator is built in
+  it("serializes a browser's object, or an instance of a class extending one, as a platform object", () => {
+    // A bound function reads as native code, as a browser's constructor does; the context's own Intl.Collator is one
+    // of the language's built-ins
     const kinds = runInNewContext(`(() => {
       const helper = ${Utility.source}
-      Function.prototype.toString = () => "function () { [native code] }"
+      const Widget = (function() {}).bind()
+      Widget.prototype = { constructor: Widget }
+      const widget = Object.create(Widget.prototype)
+      class Gadget {}
+      Object.setPrototypeOf(Gadget.prototype, Widget.prototype)
       class Plain {}
       class Collator extends Intl.Collator {}
       const kind = (value) => JSON.parse(helper.run(() => value, [], [], "value", false)).value
-      return [new Intl.Collator(), new Collator(), new Plain(), { a: 1 }, Object.create(null)].map(kind)
+      return [widget, new Gadget(), new Intl.Collator(), new Collator(), new Plain(), { a: 1 }, Object.create(null)].map(kind)
     })()`)
     assert.deepStrictEqual(JSON.parse(JSON.stringify(kinds)), [
       { type: "platformobject" },
       { type: "platformobject" },
+      { type: "object", value: [] },
+      { type: "object", value: [] },
       { type: "object", value: [] },
       { type: "object", value: [["a", { type: "number", value: 1 }]] },
       { type: "object", value: [] }

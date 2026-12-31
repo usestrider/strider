@@ -560,6 +560,8 @@ export interface UserContext extends ObservedUserContext {
    * - when an iframe navigates, those of a cross-site iframe on Chromium, and now and then on Firefox
    * - when an iframe is removed, those of a cross-site iframe on Firefox.
    *
+   * A handler that fails after the calling document has gone has no promise to reject, so its failure is logged.
+   *
    * **Example** (Reading a value the test holds)
    *
    * ```ts import.meta.vitest

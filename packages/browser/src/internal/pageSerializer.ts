@@ -72,11 +72,12 @@ export const source = String.raw`(constructorOf) => {
     }
   }
 
-  // The language's own built-ins, which cross by their own properties where they aren't told apart above
-  const language = " Object Function String Number Boolean Symbol BigInt Date RegExp Map Set WeakMap WeakSet WeakRef " +
+  // The language's own built-ins, and WebAssembly's, which cross by their own properties where they aren't told apart above
+  const language = " Object Array Function String Number Boolean Symbol BigInt Date RegExp Map Set WeakMap WeakSet WeakRef " +
     "FinalizationRegistry Error EvalError RangeError ReferenceError SyntaxError TypeError URIError AggregateError " +
     "Iterator Collator DateTimeFormat DisplayNames DurationFormat ListFormat Locale NumberFormat PluralRules " +
-    "RelativeTimeFormat Segmenter "
+    "RelativeTimeFormat Segmenter DataView Instant ZonedDateTime PlainDate PlainTime PlainDateTime PlainYearMonth " +
+    "PlainMonthDay Duration Memory Module Instance Table Global Tag Exception "
 
   // The nearest constructor of the browser's on the prototype chain, other than the root prototype's Object. A
   // user's class is written in script, unless it extends one of these, such as EventTarget.
@@ -106,14 +107,18 @@ export const source = String.raw`(constructorOf) => {
     if (is_(mapSize, value)) return "map"
     if (is_(setSize, value)) return "set"
     if (is_(getTime, value)) return "date"
+    // Where there is no Date to read one with, a date is still known by its tag, and serializing it says why not
+    if (getTime === undefined && tag(value) === "Date") return "date"
     // The prototype itself answers for a source, as a RegExp does
     if (value !== RegExp.prototype && is_(regExpSource, value)) return "regexp"
     if (isError(value)) return "error"
     if (is_(weakMapHas, value)) return "weakmap"
     if (is_(weakSetHas, value)) return "weakset"
-    if (isView(value)) return "typedarray"
+    // A DataView is a view too, but crosses as an object
+    if (isView(value) && builtinOf(value) !== "DataView") return "typedarray"
     if (is_(bufferLength, value)) return "arraybuffer"
-    if (tag(value) === "Generator" && prototypeOf(prototypeOf(value)) === generatorPrototype) return "generator"
+    const inherited = prototypeOf(value) && prototypeOf(prototypeOf(value))
+    if (inherited === generatorPrototype) return "generator"
     if (isForeignWindow(value)) return "window"
     // The browser's own objects, such as a URL, keep their fields in getters, so have no data of their own
     const builtin = builtinOf(value)
