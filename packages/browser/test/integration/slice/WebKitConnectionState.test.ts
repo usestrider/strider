@@ -3,9 +3,12 @@
  * mode, and one started with its inspector server and attached to.
  */
 import * as NodeServices from "@effect/platform-node/NodeServices"
+import * as NodeSocket from "@effect/platform-node/NodeSocket"
 import { assert, it } from "@effect/vitest"
-import { Browser, BrowserWorker, Ledger } from "@usestrider/browser"
+import { Browser, BrowserWorker, Deadline, Ledger } from "@usestrider/browser"
+import { Protocol } from "@usestrider/browser/protocol"
 import { WebKit } from "@usestrider/browser/webkit"
+import * as Context from "effect/Context"
 import * as Effect from "effect/Effect"
 import * as Layer from "effect/Layer"
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner"
@@ -107,5 +110,39 @@ it.live("an externally killed MiniBrowser ends only its independent context and 
       yield* mainPage.goto(`${fixture.origin}/hello`)
       assert.strictEqual((yield* mainPage.status)._tag, "Open")
     }).pipe(Effect.provide(colliding))
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+}, 60_000)
+
+it.live("a page busy for longer than the command timeout as a client connects answers afterwards", () => {
+  const busy = `<script>
+setTimeout(() => {
+  const end = Date.now() + 6000
+  while (Date.now() < end) {}
+}, 1000)
+</script>`
+  return Effect.gen(function*() {
+    const { origin } = yield* site
+    const { endpoint } = yield* startMiniBrowser(`${origin}/fixture?html=${encodeURIComponent(busy)}`)
+    yield* Effect.sleep("2 seconds")
+    const context = yield* Layer.build(
+      WebKit.layerAttach(endpoint).pipe(Layer.provide(NodeSocket.layerWebSocketConstructor))
+    ).pipe(
+      Protocol.withCommandTimeout("1 second")
+    )
+    const pages = yield* Context.get(context, Browser.Browser).pages
+    assert.strictEqual(pages.length, 1, "the connecting client lists the page")
+    const page = yield* pages[0]!.control
+    const unanswered = <A, E, R>(call: Effect.Effect<A, E, R>) =>
+      call.pipe(
+        Deadline.within("500 millis"),
+        Effect.flip,
+        Effect.map((error) => assert.match(String(error), /hasn't answered since Strider attached/))
+      )
+    yield* unanswered(page.evaluateInMainWorld(() => 1))
+    yield* unanswered(page.goto(origin, { waitUntil: "load" }))
+    assert.strictEqual(
+      yield* page.evaluateInMainWorld(() => document.readyState).pipe(Deadline.within("10 seconds")),
+      "complete"
+    )
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
 }, 60_000)

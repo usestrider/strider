@@ -16,6 +16,7 @@ import {
 } from "@usestrider/browser"
 import * as Context from "effect/Context"
 import * as Deferred from "effect/Deferred"
+import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
@@ -47,6 +48,7 @@ import * as Input from "../src/internal/input.ts"
 import * as Keys from "../src/internal/keys.ts"
 import type * as Launch from "../src/internal/launch.ts"
 import * as Matrix from "../src/internal/matrix.ts"
+import * as Model from "../src/internal/model.ts"
 import * as ProtocolClient from "../src/internal/protocolClient.ts"
 import * as Readable from "../src/internal/readable.ts"
 import type * as Page from "../src/Page.ts"
@@ -57,12 +59,16 @@ import { makeBrowser, type Sent } from "./utils/FakeBrowser.ts"
 import { onTestClock, withProtocolScheduler } from "./utils/ProtocolScheduler.ts"
 
 describe("CDP page resynchronization", () => {
-  it.effect("installs a fresh frame tree when an already-ready page loses event integrity", () =>
+  it.effect.each([
+    { title: "installs a fresh frame tree when an already-ready page loses event integrity", dialog: false },
+    { title: "cancels a reload refused by a beforeunload dialog during resync", dialog: true }
+  ])("$title", ({ dialog }) =>
     withProtocolScheduler((drain) =>
       Effect.gen(function*() {
         const browser = yield* makeBrowser
         const facts: Array<Adapter.Fact> = []
         let loader = "initial"
+        let resync = false
         yield* Effect.gen(function*() {
           while (true) {
             const command = yield* browser.next
@@ -88,8 +94,34 @@ describe("CDP page resynchronization", () => {
                   }
                 }
               }
+              : command.method === "Page.createIsolatedWorld" ?
+              { executionContextId: 7 }
+              : command.method === "Runtime.evaluate" ?
+              { result: { type: "string", value: "complete" } }
+              : command.method === "Runtime.getIsolateId" ?
+              { id: "main" }
               : {}
             yield* browser.receive({ id: command.id, sessionId: command.sessionId, result })
+            if (dialog && resync && command.method === "Page.getFrameTree") {
+              const event = (method: string, params: object) => browser.receive({ sessionId: "S1", method, params })
+              const frameId = "T1"
+              const url = "https://example.test/initial"
+              yield* event("Page.frameStartedNavigating", {
+                frameId,
+                url,
+                loaderId: "reload",
+                navigationType: "reload"
+              })
+              yield* event("Page.javascriptDialogOpening", {
+                frameId,
+                url,
+                type: "beforeunload",
+                message: "",
+                hasBrowserHandler: true
+              })
+              yield* event("Page.javascriptDialogClosed", { frameId, result: false, userInput: "" })
+              yield* event("Page.frameStoppedLoading", { frameId })
+            }
           }
         }).pipe(Effect.forkScoped)
         yield* CdpAdapter.connect(browser.transport, {
@@ -115,10 +147,19 @@ describe("CDP page resynchronization", () => {
         })
         yield* drain
         assert.isTrue(facts.some((fact) => fact._tag === "PageReady"))
-        loader = "replacement"
+        resync = true
+        if (!dialog) loader = "replacement"
         // An undecodable frame event invalidates the fold; the fresh tree is the only evidence of the new document.
         yield* browser.receive({ sessionId: "S1", method: "Page.frameNavigated", params: { frame: {} } })
         yield* drain
+        if (dialog) {
+          assert.isTrue(facts.some((fact) => fact._tag === "PromptClosed"))
+          assert.isTrue(facts.some((fact) => fact._tag === "NavigationStarted"))
+          assert.deepStrictEqual(facts.flatMap((fact) => fact._tag === "NavigationEnded" ? [fact.outcome] : []), [
+            { _tag: "Canceled", reason: "beforeunload" }
+          ])
+          return
+        }
         const commits = facts.filter((fact) => fact._tag === "DocumentCommitted")
         assert.lengthOf(commits, 2)
         assert.strictEqual(commits[1]!.url, "https://example.test/replacement")
@@ -3300,7 +3341,10 @@ const sentHeaders = Effect.fnUntraced(
           continue
         }
         if (
-          command.method === "Page.getLayoutMetrics" || command.method === "Page.createIsolatedWorld" ||
+          command.method === "Page.getLayoutMetrics" ||
+          // Attaching reads the running document in a world of its own, which the case does not prepare a capture in
+          (command.method === "Page.createIsolatedWorld" &&
+            !String(command.params?.worldName).includes("__strider_readiness")) ||
           (command.method === "Runtime.callFunctionOn" && command.params?.uniqueContextId === "capture-utility") ||
           (command.method === "Emulation.setDefaultBackgroundColorOverride" && command.params?.color === undefined)
         ) {
@@ -5834,7 +5878,14 @@ describe("Chromium video writer lifetime", () => {
       // No realm has been announced. Navigation can replace it while the page session survives.
       const preparation = yield* Queue.take(h.preparation)
       assert.strictEqual(preparation.method, "Page.getLayoutMetrics")
-      assert.notInclude(h.commands.map((command) => command.method), "Page.createIsolatedWorld")
+      // Past the world the attach read the running document in
+      assert.deepStrictEqual(
+        h.commands.filter((command) =>
+          command.method === "Page.createIsolatedWorld" &&
+          !String(command.params?.worldName).includes("__strider_readiness")
+        ),
+        []
+      )
     }).pipe(onTestClock))
 
   it.effect("keeps idle images until the recording scope closes", () =>
@@ -13389,4 +13440,169 @@ describe("CDP settings that frames of a renderer share", () => {
         assert.deepStrictEqual(since().filter((command) => command.method.startsWith("Emulation.")), [])
       })
     ))
+})
+
+describe("CDP setup of a tab that was already open", () => {
+  // Attaches as a tab's renderer is blocked: nothing sent on its session is answered
+  const connectedToBlockedTab = Effect.fnUntraced(function*(type: "page" | "service_worker") {
+    const browser = yield* makeBrowser
+    const facts: Array<Adapter.Fact> = []
+    const attach = browser.receive({
+      method: "Target.attachedToTarget",
+      params: {
+        sessionId: "S1",
+        targetInfo: { targetId: "T1", type, title: "", url: "https://example.test/", attached: true },
+        waitingForDebugger: false
+      }
+    })
+    yield* Effect.gen(function*() {
+      let attached = false
+      while (true) {
+        const command = yield* browser.next
+        if (command.sessionId === "S1") continue
+        if (type === "service_worker" && command.method === "Target.setAutoAttach" && !attached) {
+          attached = true
+          yield* attach
+        }
+        const result = command.method === "Browser.getVersion"
+          ? {
+            protocolVersion: "1.3",
+            product: "Chrome/155.0.8059.79",
+            revision: "test",
+            userAgent: "HeadlessChrome",
+            jsVersion: "test"
+          }
+          : command.method === "Target.getBrowserContexts"
+          ? { browserContextIds: [] }
+          : {}
+        yield* browser.receive({ id: command.id, sessionId: command.sessionId, result })
+      }
+    }).pipe(Effect.forkScoped)
+    const connecting = yield* CdpAdapter.connect(browser.transport, {
+      ownership: "attached",
+      sink: (fact) => Effect.sync(() => void facts.push(fact))
+    }).pipe(Effect.forkScoped)
+    return { browser, facts, connecting, attach }
+  })
+
+  const pageEnded = (facts: ReadonlyArray<Adapter.Fact>) => facts.some((fact) => fact._tag === "NavigableRemoved")
+
+  const settle = Effect.sleep("500 millis")
+  const short = Effect.provideService(Protocol.CommandTimeout, Duration.millis(100))
+
+  for (const end of ["it closes", "its events pass the cap"] as const) {
+    it.live(`keeps it past the command timeout, until ${end}`, () =>
+      Effect.gen(function*() {
+        const { attach, browser, connecting, facts } = yield* connectedToBlockedTab("page")
+        yield* Fiber.join(connecting)
+        yield* attach
+        yield* settle
+        // Attached after the connect, and marked so its calls say it hasn't answered
+        assert.deepStrictEqual(facts.flatMap((fact) => fact._tag === "PageAdded" ? [fact.running] : []), [true])
+        assert.isFalse(pageEnded(facts), JSON.stringify(facts.map((fact) => fact._tag)))
+        if (end === "it closes") {
+          yield* browser.receive({ method: "Target.detachedFromTarget", params: { sessionId: "S1" } })
+        } else {
+          for (let index = 0; index <= 10_000; index++) {
+            yield* browser.receive({ sessionId: "S1", method: "Page.frameResized", params: {} })
+          }
+        }
+        yield* settle
+        assert.isTrue(pageEnded(facts), JSON.stringify(facts.map((fact) => fact._tag)))
+      }).pipe(short, Effect.scoped))
+  }
+
+  it.live("doesn't hold up a connect past the limit for a service worker that doesn't answer", () =>
+    Effect.gen(function*() {
+      const { connecting } = yield* connectedToBlockedTab("service_worker")
+      yield* Fiber.join(connecting).pipe(Effect.timeout("5 seconds"))
+    }).pipe(short, Effect.scoped))
+})
+
+describe("CDP setup of a cross-site iframe that was already there", () => {
+  it.live("holds no call on it once its session passes the held-event cap", () =>
+    Effect.gen(function*() {
+      const browser = yield* makeBrowser
+      const sent: Array<string> = []
+      yield* Effect.gen(function*() {
+        while (true) {
+          const command = yield* browser.next
+          sent.push(command.method)
+          // The iframe's renderer is blocked: nothing sent on its session is answered
+          if (command.sessionId === "S2") continue
+          const result = command.method === "Browser.getVersion"
+            ? {
+              protocolVersion: "1.3",
+              product: "Chrome/155.0.8059.79",
+              revision: "test",
+              userAgent: "HeadlessChrome",
+              jsVersion: "test"
+            }
+            : command.method === "Target.getBrowserContexts"
+            ? { browserContextIds: [] }
+            : command.method === "Page.getFrameTree"
+            ? {
+              frameTree: {
+                frame: {
+                  id: "T1",
+                  loaderId: "L1",
+                  url: "https://example.test/",
+                  securityOrigin: "https://example.test",
+                  mimeType: "text/html"
+                }
+              }
+            }
+            : command.method === "Page.createIsolatedWorld"
+            ? { executionContextId: 7 }
+            : command.method === "Runtime.evaluate"
+            ? { result: { type: "string", value: "complete" } }
+            : command.method === "Runtime.getIsolateId"
+            ? { id: "main" }
+            : command.method === "Page.navigate"
+            ? { frameId: "T2", errorText: "net::ERR_ABORTED" }
+            : {}
+          yield* browser.receive({ id: command.id, sessionId: command.sessionId, result })
+        }
+      }).pipe(Effect.forkScoped)
+      const model = yield* Model.make()
+      const connection = yield* CdpAdapter.connect(browser.transport, { ownership: "attached", sink: model.sink })
+      const api = yield* BrowserImpl.make(yield* model.attach(connection))
+      const attach = (sessionId: string, targetInfo: object) =>
+        browser.receive({
+          method: "Target.attachedToTarget",
+          params: {
+            sessionId,
+            targetInfo: { title: "", attached: true, ...targetInfo },
+            waitingForDebugger: false
+          }
+        })
+      yield* attach("S1", { targetId: "T1", type: "page", url: "https://example.test/" })
+      // Chromium attaches an iframe once its page is set up
+      yield* Effect.sleep("300 millis")
+      yield* attach("S2", {
+        targetId: "T2",
+        type: "iframe",
+        url: "https://cross.test/",
+        parentFrameId: "T1"
+      })
+      yield* Effect.sleep("300 millis")
+      const page = yield* (yield* api.defaultContext.pages)[0]!.control
+      const tree = yield* page.frames.waitFor((tree) => tree.children.length === 1)
+      const frame = yield* page.frameById(tree.children[0]!.id)
+      const goto = frame.goto("https://cross.test/next").pipe(Deadline.within("500 millis"), Effect.flip)
+      const evaluate = frame.evaluate(() => 1).pipe(Deadline.within("500 millis"), Effect.flip)
+      const unanswered = /hasn't answered since Strider attached/
+
+      assert.match(String(yield* goto), unanswered)
+      assert.match(String(yield* evaluate), unanswered)
+      assert.notInclude(sent, "Page.navigate")
+
+      for (let index = 0; index <= 10_000; index++) {
+        yield* browser.receive({ sessionId: "S2", method: "Page.frameResized", params: {} })
+      }
+      yield* Effect.sleep("300 millis")
+      assert.notMatch(String(yield* goto), unanswered)
+      assert.include(sent, "Page.navigate")
+      assert.notMatch(String(yield* evaluate), unanswered)
+    }).pipe(Effect.scoped))
 })

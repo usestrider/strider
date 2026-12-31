@@ -282,6 +282,8 @@ export interface DocumentEntry {
   /** Reported parsed, since it was committed or last opened again. */
   interactive: boolean
   complete: boolean
+  /** Completed once another document replaces it, or its navigable is removed. */
+  readonly left: Deferred.Deferred<void>
 }
 
 export interface RealmEntry extends Kit.RealmNode {
@@ -484,8 +486,8 @@ export interface RequestEntry {
    */
   answering?: PendingAnswer | undefined
   /**
-   * Firefox's `fromCache` for the current hop's response, true for its cache and a service worker alike: a body it
-   * refuses for such a response is one it didn't keep from its cache.
+   * Firefox's `fromCache` for the current hop's response, true for its cache and a service worker alike: where it has
+   * no data for such a response's body, the hint mentions the cache.
    */
   fromCache: boolean
   /**
@@ -731,7 +733,10 @@ export interface State extends Kit.Ending {
    */
   readonly siteIcons: Map<string, string | null>
   readonly hops: Map<NetworkRequest.HopId, RequestEntry>
-  /** Retires a finished request by its BiDi id: finished requests stay answerable while there is room (Q177). */
+  /**
+   * Retires a request by its BiDi id, once it finishes or its navigable is removed, which Firefox may report no end
+   * for: such requests stay answerable while there is room (Q177).
+   */
   readonly retire: (key: string) => void
   readonly obligations: Map<Adapter.ObligationId, ObligationEntry>
   readonly downloads: Map<string, DownloadEntry>
@@ -867,8 +872,11 @@ export const make = (options: {
     hops,
     retire: Retired.make((key: string) => {
       const request = requests.get(key)
-      // A completed redirect may have resumed since it entered the retirement queue.
-      if (request === undefined || !Deferred.isDoneUnsafe(request.finished)) return
+      // A completed redirect may have resumed since it entered the retirement queue. A removed navigable's request
+      // may never finish
+      if (request === undefined || !Deferred.isDoneUnsafe(request.finished) && request.navigable?.removed !== true) {
+        return
+      }
       requests.delete(key)
       for (let hop = 0; hop <= request.redirects; hop++) hops.delete(options.ids.hop(request.id, hop))
       // A document request whose navigation never started leaves with it, whatever the navigable does next

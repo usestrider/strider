@@ -240,8 +240,14 @@ const bodyError = (runtime: Runtime.Runtime, url: Url.Url, error: Adapter.Adapte
     ? unavailable(url, "failed", `The request failed after its response started: ${error.message}`)
     : error.reason._tag === "Unsupported" && error.reason.capability === "body.overLimit"
     ? unavailable(url, "overLimit", error.reason.hint)
-    : error.reason._tag === "Unsupported" && error.reason.capability === "network.responseBody.fromCache"
+    : error.reason._tag === "Unsupported" && error.reason.capability === "body.undecodable"
+    ? unavailable(url, "failed", error.reason.hint)
+    : error.reason._tag === "Unsupported" &&
+        ["body.notCollected", "network.responseBody.fromCache"].includes(error.reason.capability)
     ? unavailable(url, "notCollected", error.reason.hint)
+    : error.reason._tag === "Unsupported" &&
+        ["body.forgotten", "body.evicted", "body.refused"].includes(error.reason.capability)
+    ? unavailable(url, "evicted", error.reason.hint)
     : error.reason._tag === "Unsupported" && error.reason.capability === "network.responseBody.terminalRedirect"
     ? responseError(url, new Reason.Unsupported({ ...error.reason, backend: runtime.backend }))
     : unavailable(

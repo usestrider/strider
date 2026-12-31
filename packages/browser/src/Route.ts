@@ -471,9 +471,12 @@ export interface ResponseChange {
  * headers the browser sends that hop. The headers the change leaves alone follow the browser's redirect rules: a
  * POST that a 303 turns into a GET drops its body's headers, unless the change set one. A route that matches a later
  * hop sees the change and changes on top of it. While a request carries a change, its page pauses every request,
- * until the request finishes or fails, the page closes, or Strider's bounded request history lets it go. On Chromium,
- * where the request is one of the first an iframe's document makes as the iframe moves from another site to the
- * page's own, every page pauses every request until that request is answered or ends.
+ * until the request finishes or fails or the page closes; on Firefox, also until Strider's bounded request history
+ * lets it go. Chromium can go on with a `keepalive` fetch its page reports as failed, as when the document that sent
+ * it is replaced, and the change stays with it: there the page pauses every request until Chromium is done with the
+ * fetch and the page makes another request. On Chromium, where the request is one of the first an iframe's document
+ * makes as the iframe moves from another site to the page's own, every page pauses every request until that request
+ * is answered or ends.
  *
  * **Gotchas**
  *
@@ -485,6 +488,9 @@ export interface ResponseChange {
  * (`interception.redirects`). On Firefox, a 301, 302, 303, 307 or 308 with a `Location` that a `redirect: "manual"`
  * fetch doesn't follow looks like one it follows, so after a header change on such a request the page keeps pausing
  * every request until it closes or the request history lets the request go.
+ *
+ * On Chromium, a header change doesn't reach the redirects of a `keepalive` fetch still in flight as its page closes,
+ * or as the iframe from another site that sent it is replaced or removed: they go out without it.
  *
  * On Firefox, a request whose headers the change alters sends the cookies it had when it paused: a cookie set through
  * `page.context.cookies` while the route ran isn't sent with it.

@@ -448,6 +448,8 @@ export const removeNavigable = (
       if (request.challenge?.pendingContinue === true) request.challenge = undefined
       // A held challenge that was already continued or never paused did arrive before the page ended
       else settleChallenge(state, request)
+      // Firefox may report no end for it
+      if (!Deferred.isDoneUnsafe(request.finished)) state.retire(key)
     }
     for (const [key, context] of state.siteIcons) {
       if (context === navigable.bidi) state.siteIcons.delete(key)
@@ -480,6 +482,7 @@ export const removeNavigable = (
       endDocumentDisplaced(state, navigable.document, reason)
       for (const realm of Array.from(navigable.document.realms)) removeRealm(state, realm, reason)
       state.documents.delete(navigable.document.id)
+      Deferred.doneUnsafe(navigable.document.left, Effect.void)
     }
     // Include pending realms and old-document realms whose destruction was delayed past replacement.
     for (const realm of Array.from(state.realms.values())) {
@@ -581,7 +584,8 @@ export const commit = (
     displacedMain: false,
     hadMainRealm: false,
     interactive: false,
-    complete: false
+    complete: false,
+    left: Deferred.makeUnsafe<void>()
   }
   state.documents.set(document.id, document)
   navigable.document = document
@@ -602,6 +606,7 @@ export const commit = (
     old.emittedLogs.console.clear()
     old.emittedLogs.javascript.clear()
     state.documents.delete(old.id)
+    Deferred.doneUnsafe(old.left, Effect.void)
     const left: PastDocument = { id: old.id, urls: old.urls }
     navigable.past.set(old.url, left)
     navigable.started.set(old.startUrl, left)
@@ -1054,9 +1059,11 @@ export const addNavigable = (state: State, info: {
     undefined,
     "bidi:browsingContext.contextCreated"
   )
-  state.buffer.later(
-    askReadiness(state, document).pipe(SetupWait.waitingUntil(setupUntil(state, document.navigable)))
-  )
+  // A document already there as Strider attached may belong to a page that is blocked and answers only later
+  const readinessUntil = adopted
+    ? Option.orElse(state.setupWait.running(), () => state.setupWait.asked(document.navigable.context.id))
+    : setupUntil(state, document.navigable)
+  state.buffer.later(askReadiness(state, document).pipe(SetupWait.waitingUntil(readinessUntil)))
   // BiDi scopes declarations natively, so a new page is ready as it appears, but for Firefox's scripts-off
   // switch, which an observer sets outside BiDi: it is held, published and returned once the switch is confirmed off
   if (parent === undefined) {
@@ -1083,7 +1090,8 @@ const setupUntil = (state: State, navigable: NavigableEntry) =>
  * second time, and no cross-document navigation has started since it was asked: one that started may have
  * replaced the document the answer read, and the next document's own events report its readiness. It is read in
  * Strider's sandbox, which runs with the page's scripts off; a failure, such as a context that closed, reports
- * nothing.
+ * nothing. A page that is blocked may never reply, and a BiDi session's commands don't end with their context, so
+ * the wait ends when the document is replaced or its context removed.
  */
 const askReadiness = (state: State, document: DocumentEntry) => {
   const navigable = document.navigable
@@ -1112,7 +1120,8 @@ const askReadiness = (state: State, document: DocumentEntry) => {
           state.buffer.emit({ _tag: "DocumentReadiness", document: document.id, readiness: "complete" })
         }
       })
-    )
+    ),
+    Effect.raceFirst(Deferred.await(document.left))
   )
 }
 

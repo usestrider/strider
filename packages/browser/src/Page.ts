@@ -2107,8 +2107,8 @@ export interface Page extends ReadonlyPage {
    *
    * **Details**
    *
-   * In the page, the function returns a promise. Its arguments cross by value, as `evaluateInMainWorld`'s do, and are decoded
-   * by `arguments`; the handler's value is encoded by `result` and resolves the promise. A decoding failure or a failed handler rejects
+   * In the page, the function returns a promise. Its arguments cross by value, as `evaluateInMainWorld`'s do, as they are when the
+   * call is made, and are decoded by `arguments`; the handler's value is encoded by `result` and resolves the promise. A decoding failure or a failed handler rejects
    * it with an `Error` carrying the message; a defect or an interruption rejects it with a fixed message and is
    * logged. The function is in the main world of documents already open and of every document after, before their
    * own scripts, and not in workers. Removing it deletes it from open documents and rejects the calls still
@@ -2123,7 +2123,16 @@ export interface Page extends ReadonlyPage {
    *
    * **Gotchas**
    *
-   * A call made from a `pagehide` handler doesn't reach the host's handler, in any browser.
+   * A call reaches the handler even if its document goes away right after, as one made just before the page
+   * navigates or its iframe is removed does. There is then no document to answer, so its promise never settles. Some
+   * calls made from a `pagehide` handler are still lost, as the browser doesn't deliver them:
+   *
+   * - when the page closes, all of them on Firefox and WebKit, and those of its iframes on Chromium
+   * - when the page navigates, all of them on Chromium
+   * - when an iframe navigates, those of a cross-site iframe on Chromium, and now and then on Firefox
+   * - when an iframe is removed, those of a cross-site iframe on Firefox.
+   *
+   * A handler that fails after the calling document has gone has no promise to reject, so its failure is logged.
    *
    * **Example** (Reading a value the test holds)
    *

@@ -363,6 +363,15 @@ has to end it. But a page the browser doesn't identify as a popup may wait as lo
 context, as any new page on stock WebKit may. Rejected: giving setup the operation's deadline in place of
 `CommandTimeout`, which would give a first tab less time after a short launch than it has otherwise.
 
+A tab or iframe already running when Strider attaches waits for its setup until it answers or ends, whatever
+`CommandTimeout` is. A dialog or a busy script blocks its renderer for as long as it lasts, and nothing attaches to a
+target again once its setup is given up, so a limit loses a healthy tab for good. A popup
+already running is one of these: only a popup held for its setup keeps the limit. On Chromium and attached stock
+WebKit, operations that wait for the initial setup time out meanwhile, saying it hasn't answered; on Firefox only
+the readiness waits. The events held for it are capped, and the connect's handshake and the service and shared
+workers it waits for keep the limit, so the connect still ends. Rejected: a longer limit, which only moves the point
+at which the tab is lost.
+
 **Late resources are released.** When a caller stops waiting for a resource-producing protocol command, the
 library uses the protocol client's default late handler to release any resource the reply returns. BiDi script
 success and exception handles are disowned in the realm named by the reply. Consumed successful handles keep their normal
@@ -2473,19 +2482,25 @@ turns into a GET drops its body's headers, unless the route set one itself. A la
 with the change, and the route's own change, measured from what it saw, goes on top. A redirect can go anywhere, so
 while a page has a request carrying a change, the page pauses every request at the request stage (on Firefox, one
 intercept per page, shared by its records), following [Pay for what you use](#pay-for-what-you-use): a page pays
-only while it has such a request. The exception is one of the first requests of a
-Chromium iframe's document as the iframe moves to its page's renderer: only the browser's session pauses its
-redirects, so every page pays until that request is answered or ends. A record ends at the first of its request's terminal evidence, the page's end, or
-the bounded request history retiring the request, and one whose pause can't be installed is rolled back. On
+only while it has such a request. The exception is one of the first requests of a Chromium iframe's document as the
+iframe moves to its page's renderer: only the browser's session pauses its redirects, so every page pays until that
+request is answered or ends. A record ends at the first of its request's terminal evidence, the page's end, or, on
+Firefox, the bounded request history retiring the request, and one whose pause can't be installed is rolled back. On
 Firefox, a redirect another hop may follow (a 301, 302, 303, 307 or 308 with a `Location`) that a fetch completes
-without following looks like one it follows, which
-[Bounded redirect evidence](#bounded-redirect-evidence) leaves unsettled, so its record lasts until the page ends or
-the history retires the request, a retention bound rather than evidence that it ended: the page pays a pause per
-request until then, and nothing grows without bound.
-Pausing every request whenever a page has a route, as Playwright does, was rejected: it charges each request of a
-page with one narrow route a round trip. Re-applying the whole header map was rejected because it restores the
-headers a redirect drops. Ending a record after a timeout was rejected because it could drop the change before a
-late successor. Stock WebKit pauses only a redirect's first hop, so there the change reaches only that hop.
+without following looks like one it follows, which [Bounded redirect evidence](#bounded-redirect-evidence) leaves
+unsettled, so its record lasts until the page ends or the history retires the request, a retention bound rather than
+evidence that it ended: the page pays a pause per request until then, and nothing grows without bound. Pausing every
+request whenever a page has a route, as Playwright does, was rejected: it charges each request of a page with one
+narrow route a round trip. Re-applying the whole header map was rejected because it restores the headers a redirect
+drops. On Chromium, a page's report that a request was aborted isn't the request's end: the browser goes on with a
+`keepalive` fetch after its document, and reports nothing at all for one whose page navigates. So a record is marked
+at an abort or at its target's next commit, and Chromium is asked whether it still has a marked one, as the abort is
+reported and again as later requests pause: its interception job is there, or a redirect has moved it to the next
+one. Asking about every record at every pause was rejected, as a route on every URL that sets a header would ask
+about each request in flight for each new one. Keeping an aborted record until the history retires it was rejected,
+since a page that aborts fetches as its user types would pause every request nearly all the time. Ending a record
+after a timeout was rejected because it could drop the change before a late successor. Stock WebKit pauses only a
+redirect's first hop, so there the change reaches only that hop.
 
 ## Routes see every redirect hop the browser pauses
 
@@ -3672,3 +3687,7 @@ caret, where Strider moves it along the line as on other systems, so a script th
 both. `PageUp` and `PageDown` don't: on macOS they scroll and leave the caret, as on a Mac keyboard, and elsewhere
 they move it. Rejected: matching by place, as Playwright does; and sending commands on every system, where Chromium's
 table already has its shortcuts.
+
+## A binding call's arguments go with the call
+
+A call of an exposed function takes its arguments by value in the page as it is made, and sends them at once, a message a call. Reading them back from the document afterwards was rejected: a document that has gone takes them with it, which lost calls made just before a navigation, not only those from `pagehide`. Sending a burst in one message from a microtask was rejected, as the microtask doesn't run when an iframe is removed, and the listeners that would send it sooner can be removed by `document.open()`. Where the channel is replaced in a restored document, as on Firefox, the page sends an unanswered call again and the host ignores one it has received, since only the host knows what arrived. The cost is a longer script in every document, with a serializer of its own in place of the browser's, shared with the WebKit helper.

@@ -1180,7 +1180,7 @@ export const plain = (value: Adapter.RemoteValue): unknown => {
         (value.value ?? []).map(([key, item]) => [typeof key === "string" ? key : String(plain(key)), plain(item)])
       )
     case "date":
-      return value.value
+      return typeof value.value === "number" ? new Date(value.value).toISOString() : value.value
     default:
       return null
   }

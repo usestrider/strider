@@ -6,9 +6,11 @@
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import * as NodeSocket from "@effect/platform-node/NodeSocket"
 import { assert, describe, it } from "@effect/vitest"
-import { Browser, Deadline, Expect, type Page } from "@usestrider/browser"
+import { Browser, Deadline, Dialog, Expect, type Frame, type Page } from "@usestrider/browser"
 import { Chromium } from "@usestrider/browser/chromium"
+import { Protocol } from "@usestrider/browser/protocol"
 import * as Context from "effect/Context"
+import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
@@ -17,8 +19,48 @@ import { chromiumStartable } from "./connectionState.ts"
 
 const timeout = 60_000
 
+const loadedDocument = (frame: Frame.ReadonlyFrame) =>
+  frame.status.waitFor((status) =>
+    status._tag === "Attached" && Option.exists(status.document, (document) => document.readiness === "complete")
+  ).pipe(Deadline.within("5 seconds"))
+
 const fixtureUrl = (origin: string, html: string) => `${origin}/fixture?html=${encodeURIComponent(html)}`
 const frame = (url: string) => `<iframe src="${url}"></iframe>`
+
+/**
+ * A page at `url`, which opens an alert, held open by the client that loaded it until `dismiss`, and a second client
+ * that connected meanwhile, with a command timeout of 1 second, and has waited past it.
+ */
+const connectedPastDialog = Effect.fnUntraced(function*(endpoint: string, url: string) {
+  const first = yield* connect(endpoint)
+  const loaded = yield* first.newPage()
+  // Closes the browser's own window, so the page is the one the second client has to list
+  yield* Effect.forEach(
+    yield* first.pages,
+    (page) => page.id === loaded.id ? Effect.void : Effect.flatMap(page.control, (other) => other.close())
+  )
+  const opened = yield* Deferred.make<void>()
+  const release = yield* Deferred.make<void>()
+  yield* Dialog.handle(loaded, (dialog) =>
+    Deferred.succeed(opened, undefined).pipe(
+      Effect.andThen(Deferred.await(release)),
+      Effect.andThen(Dialog.acceptAll(dialog))
+    ))
+  yield* loaded.goto(url, { waitUntil: "load" })
+  yield* Deferred.await(opened).pipe(Effect.timeout("5 seconds"))
+  const second = yield* connect(endpoint).pipe(Protocol.withCommandTimeout("1 second"))
+  yield* Effect.sleep("3 seconds")
+  return { second, dismiss: Deferred.succeed(release, undefined) }
+})
+
+const alerts = `<script>setTimeout(() => alert("x"), 100)</script>`
+
+/** The connecting client's handle on the browser's one page, which it still lists. */
+const onlyPage = Effect.fnUntraced(function*(browser: Context.Service.Shape<typeof Browser.Browser>) {
+  const pages = yield* browser.pages
+  assert.strictEqual(pages.length, 1, "the connecting client still lists the page")
+  return yield* pages[0]!.control
+})
 
 /** A frame tree's URLs, in document order. */
 interface Shape {
@@ -31,6 +73,14 @@ const startable = chromiumStartable((endpoint) => Chromium.layerConnect(endpoint
 const connect = (endpoint: string) =>
   Layer.build(startable.attach(endpoint).pipe(Layer.provide(NodeSocket.layerWebSocketConstructor))).pipe(
     Effect.map((context) => Context.get(context, Browser.Browser))
+  )
+
+/** Checks that a call on what a dialog blocks times out, saying the page hasn't answered. */
+const unansweredByDialog = <A, E, R>(call: Effect.Effect<A, E, R>) =>
+  call.pipe(
+    Deadline.within("1 second"),
+    Effect.flip,
+    Effect.map((error) => assert.match(String(error), /hasn't answered since Strider attached.*dialog/i))
   )
 
 describe("Chromium connected frames", () => {
@@ -99,6 +149,126 @@ describe("Chromium connected frames", () => {
         const reloaded = yield* page.reload().pipe(Deadline.within("2 seconds"))
         assert(reloaded._tag === "Committed" && Option.isSome(reloaded.response), String(reloaded))
         assert.strictEqual(reloaded.response.value.status, 404)
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+    timeout
+  )
+
+  it.live(
+    "a client that connects reads a reopened page and its frames as loading until they close",
+    () =>
+      Effect.gen(function*() {
+        const { crossSite, origin } = yield* site
+        const sameSite = fixtureUrl(origin, "<p>same</p>")
+        const cross = fixtureUrl(crossSite, "<p>cross</p>")
+        const { endpoint } = yield* startable.start
+        const first = yield* connect(endpoint)
+        const loaded = yield* first.newPage()
+        const url = fixtureUrl(origin, "<p>main</p>")
+        yield* loaded.goto(url, { waitUntil: "load" })
+
+        // Reopening the page drops its frames, so it writes the frames the case then reopens
+        yield* loaded.evaluateInMainWorld((html) => {
+          document.open()
+          document.write(html)
+        }, `${frame(sameSite)}${frame(cross)}`)
+        const tree = yield* loaded.frames.waitFor((tree) =>
+          tree.children.length === 2 && tree.children[0]!.url === sameSite && tree.children[1]!.url === cross
+        )
+        const frames = yield* Effect.forEach(tree.children, (child) => loaded.frameById(child.id))
+        for (const child of frames) {
+          yield* loadedDocument(child)
+          yield* child.evaluateInMainWorld(() => {
+            document.open()
+            document.write("<p>reopened</p>")
+          })
+        }
+
+        const second = yield* connect(endpoint)
+        const tabs = yield* Effect.filter(yield* second.pages, (page) => Effect.map(page.url, (each) => each === url))
+        const tab = yield* tabs[0]!.control
+        const seen = yield* tab.frames.waitFor((tree) =>
+          tree.children.length === 2 && tree.children[0]!.url === sameSite && tree.children[1]!.url === cross
+        ).pipe(Deadline.within("5 seconds"))
+        const connected = yield* Effect.forEach(
+          [seen, ...seen.children],
+          (each) => tab.frameById(each.id)
+        )
+        const readiness = Effect.forEach(connected, (each) =>
+          Effect.map(each.status, (status) =>
+            status._tag === "Attached"
+              ? Option.match(status.document, {
+                onNone: () =>
+                  "none",
+                onSome: (d) => d.readiness
+              })
+              : status._tag))
+        assert.deepStrictEqual(yield* readiness, ["loading", "loading", "loading"])
+
+        for (const child of frames) {
+          yield* child.evaluateInMainWorld(() =>
+            document.close()
+          )
+        }
+        yield* loaded.evaluateInMainWorld(() => document.close())
+        for (const each of connected) yield* loadedDocument(each)
+        assert.deepStrictEqual(yield* readiness, ["complete", "complete", "complete"])
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+    timeout
+  )
+
+  it.live(
+    "a page whose dialog was open for longer than the command timeout works once it closes",
+    () =>
+      Effect.gen(function*() {
+        const { origin } = yield* site
+        const { endpoint } = yield* startable.start
+        const { dismiss, second } = yield* connectedPastDialog(
+          endpoint,
+          fixtureUrl(origin, `<p>main</p>${alerts}`)
+        )
+        const page = yield* onlyPage(second)
+        yield* unansweredByDialog(page.evaluate(() => document.readyState))
+        yield* unansweredByDialog(page.goto(origin))
+        yield* unansweredByDialog(page.reload())
+        // Even an unconditional predicate cannot run until the page reports its first document.
+        yield* unansweredByDialog(page.url.waitFor(() => true))
+        yield* unansweredByDialog(page.locator("p").readText)
+        yield* dismiss
+        assert.strictEqual(
+          yield* page.evaluate(() => document.readyState).pipe(Deadline.within("5 seconds")),
+          "complete"
+        )
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+    timeout
+  )
+
+  it.live(
+    "a cross-site iframe whose dialog was open for longer than the command timeout works once it closes",
+    () =>
+      Effect.gen(function*() {
+        const { crossSite, origin } = yield* site
+        const child = fixtureUrl(crossSite, `<p>child</p>${alerts}`)
+        const { endpoint } = yield* startable.start
+        const { dismiss, second } = yield* connectedPastDialog(
+          endpoint,
+          fixtureUrl(origin, frame(child))
+        )
+        const page = yield* onlyPage(second)
+        const blocked = yield* page.frames.waitFor((tree) => tree.children.length === 1).pipe(
+          Deadline.within("5 seconds")
+        )
+        const held = yield* page.frameById(blocked.children[0]!.id)
+        yield* unansweredByDialog(held.evaluate(() => document.readyState))
+        yield* unansweredByDialog(held.goto(origin, { waitUntil: "load" }))
+        yield* dismiss
+        const tree = yield* page.frames.waitFor((tree) => tree.children[0]?.url === child).pipe(
+          Deadline.within("5 seconds")
+        )
+        const iframe = yield* page.frameById(tree.children[0]!.id)
+        assert.strictEqual(
+          yield* iframe.evaluate(() => document.querySelector("p")?.textContent).pipe(Deadline.within("5 seconds")),
+          "child"
+        )
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
     timeout
   )

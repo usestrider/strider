@@ -80,7 +80,9 @@ const pageProxyCreated = (state: State, params: Envelope.PageProxyCreatedParams)
   const launchedPopup = state.automation !== undefined && !state.attachedAtConnect && pending === 0
   if (launchedCreated) state.creating.set(params.browserContextId, pending - 1)
   // The counts above don't say which page is which, so any page announced during a `newPage` may be the one it asked for
-  const setupUntil = state.attachedAtConnect ? state.setupWait.atLaunch() : state.setupWait.asked(context.id)
+  // An attached browser makes no page for Strider, so each one it announces is already running
+  const running = state.automation === undefined || state.attachedAtConnect
+  const setupUntil = running ? state.setupWait.running() : state.setupWait.asked(context.id)
   const page: PageEntry = {
     event: undefined as unknown as Event,
     setupUntil,
@@ -126,7 +128,8 @@ const pageProxyCreated = (state: State, params: Envelope.PageProxyCreatedParams)
       : launchedCreated
       ? { _tag: "Created" }
       : { _tag: "Opened", opener: Option.none() },
-    url: Urls.reported("about:blank")
+    url: Urls.reported("about:blank"),
+    ...(running ? { running } : {})
   })
   // The proxy has no snapshot. Fold its events in order as they arrive so initial target setup can start
   // while the pause request for future targets is still pending.
@@ -210,8 +213,9 @@ export const endedEvent = (
         target.provisional && !page.ended && request.frame !== undefined && !Deferred.isDoneUnsafe(request.finished)
       ) {
         failProvisionalRequest(state, key, request)
-      } else {
+      } else if (!Deferred.isDoneUnsafe(request.finished)) {
         Deferred.doneUnsafe(request.finished, Effect.fail("Target ended"))
+        state.retire(key)
       }
     }
     if (target.provisional && !page.ended) {

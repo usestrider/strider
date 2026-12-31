@@ -101,7 +101,8 @@ export interface Schemas<A extends ReadonlyArray<unknown>, B> {
  * **Details**
  *
  * The value it succeeds with resolves the page's promise. A failure rejects it with an `Error` carrying the
- * failure's message; a defect or an interruption rejects it with a fixed message and is logged.
+ * failure's message; a defect or an interruption rejects it with a fixed message and is logged. Where the calling
+ * document has gone, there is no promise to settle, and a failure is logged.
  *
  * **Example** (A handler shared by two pages)
  *

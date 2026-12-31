@@ -12,6 +12,7 @@ import * as Stream from "effect/Stream"
 import * as zlib from "node:zlib"
 import * as Access from "../src/internal/access.ts"
 import type * as Adapter from "../src/internal/adapter.ts"
+import * as Kit from "../src/internal/adapterKit.ts"
 import * as ContentCoding from "../src/internal/contentCoding.ts"
 import * as Events from "../src/internal/events.ts"
 import * as Handles from "../src/internal/handles.ts"
@@ -35,7 +36,7 @@ const response = new NetworkResponse.NetworkResponse({
 })
 
 const setup = (
-  body: Effect.Effect<unknown, never>,
+  body: Effect.Effect<unknown, Adapter.AdapterError>,
   grant: Option.Option<Access.Grant>,
   channel = Events.make<Model.ResponseEvent>({ _tag: "Browser" }, () => 10),
   responseBodyChunks?: Adapter.AdapterConnection["responseBodyChunks"],
@@ -282,6 +283,29 @@ it.live("releases an active chunk reader from a response stream when its subscri
     assert.strictEqual(world.released(), 1)
     yield* Deferred.await(cancelled).pipe(Effect.timeout("500 millis"))
   })))
+
+describe("a body the adapter can't hand over", () => {
+  for (
+    const [capability, why] of [
+      ["body.undecodable", "failed"],
+      ["body.notCollected", "notCollected"],
+      ["network.responseBody.fromCache", "notCollected"],
+      ["body.forgotten", "evicted"],
+      ["body.evicted", "evicted"],
+      ["body.refused", "evicted"]
+    ] as const
+  ) {
+    it.live(`is ${why} with the adapter's hint for ${capability}`, () =>
+      Effect.scoped(Effect.gen(function*() {
+        const world = setup(Effect.fail(Kit.unsupported(capability, "what the adapter says")), Option.none())
+        const wait = yield* NetworkResponse.next(world.page, { url: "**/data", body: (message) => message.text })
+        yield* world.publish
+        const error = yield* Effect.flip(wait)
+        assert(NetworkResponse.isResponseError(error))
+        assert.deepInclude(error.reason, { _tag: "BodyUnavailable", why, hint: "what the adapter says" })
+      })))
+  }
+})
 
 describe("the body of a response a route fulfilled", () => {
   const asked = Effect.die("the browser was asked for the body")

@@ -54,7 +54,8 @@ const setup = Effect.fnUntraced(function*() {
         root: () => {
           throw new Error("Unexpected browser command")
         },
-        release: () => {}
+        release: () => {},
+        forgetting: () => {}
       })
       return {
         events: handlers.events,

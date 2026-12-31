@@ -276,6 +276,8 @@ export type Fact =
      * wait on its opener's popups with the failure.
      */
     readonly held?: boolean | undefined
+    /** Already running as Strider attached to it, so it may be blocked and stay opening until it answers. */
+    readonly running?: true | undefined
   }
   | { readonly _tag: "PageReady"; readonly page: Target.NavigableId }
   | { readonly _tag: "PageInitializationFailed"; readonly page: Target.NavigableId; readonly description: string }
@@ -284,6 +286,15 @@ export type Fact =
     readonly frame: Target.NavigableId
     readonly parent: Target.NavigableId
     readonly page: Target.NavigableId
+  }
+  | {
+    /**
+     * A frame attached while already running has yet to answer its setup (`pending`), as it may for as long as it is
+     * blocked, or that setup has ended: with its document, or with none, as when its renderer or its session is gone.
+     */
+    readonly _tag: "FramePending"
+    readonly frame: Target.NavigableId
+    readonly pending: boolean
   }
   | {
     readonly _tag: "NavigableRemoved"
@@ -570,7 +581,12 @@ export type RemoteValue =
     readonly handle?: HandleId | undefined
     readonly value: { readonly pattern: string; readonly flags?: string | undefined }
   }
-  | { readonly type: "date"; readonly handle?: HandleId | undefined; readonly value: string }
+  | {
+    readonly type: "date"
+    readonly handle?: HandleId | undefined
+    /** The date's text, or its time in milliseconds, as the page's serializer sends it. */
+    readonly value: string | number
+  }
   | {
     readonly type: "node"
     readonly handle?: HandleId | undefined
@@ -1680,6 +1696,7 @@ export interface AdapterConnection {
     setting: PermissionSetting
   ) => Effect.Effect<void, AdapterError>
   readonly resetPermissions: (context: UserContext.Id) => Effect.Effect<void, AdapterError>
+  /** A hop's response body. Where it can't be given, an `Unsupported` failure's `capability` says why. */
   readonly responseBody: (hop: NetworkRequest.HopId) => Effect.Effect<Uint8Array, AdapterError>
   /**
    * A hop's body as the browser receives it: the bytes so far, then each chunk, ending when the hop has loaded. Only
@@ -1688,13 +1705,14 @@ export interface AdapterConnection {
    */
   readonly responseBodyChunks?: ((hop: NetworkRequest.HopId) => Stream.Stream<Uint8Array, AdapterError>) | undefined
   /**
-   * The body a hop's request sent; `None` without one (Q164). Kept only where `BodyCollection` was
-   * declared before the request started; `Unsupported` (`body.notCollected`, `body.redirect`) where it wasn't kept.
+   * The body a hop's request sent, up to `maxBytes`, kept only where a `BodyCollection` covered the request. It is
+   * `Unavailable`, or the read fails, where it can't be given.
    */
   readonly captureRequestBody: (
     request: NetworkRequest.NetworkRequest,
     maxBytes: number
   ) => Effect.Effect<RequestBody, AdapterError>
+  /** The body a hop's request sent; `None` where the backend reports none (Q164). Fails where it can't be read. */
   readonly requestBody: (hop: NetworkRequest.HopId) => Effect.Effect<Option.Option<Uint8Array>, AdapterError>
   /** The body of a paused request, as it was sent; `None` without one. */
   readonly pausedRequestBody: (obligation: ObligationId) => Effect.Effect<Option.Option<Uint8Array>, AdapterError>

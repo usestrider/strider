@@ -23,6 +23,7 @@ import type * as ProtocolClient from "../protocolClient.ts"
 import * as Sizes from "../requestSizes.ts"
 import * as Timing from "../requestTiming.ts"
 import * as Urls from "../urls.ts"
+import * as Carried from "./carried.ts"
 import { carryIntercepts } from "./declare.ts"
 import { postData, resourceTypes } from "./mapping.ts"
 import * as Moving from "./moving.ts"
@@ -32,6 +33,7 @@ import {
   credentialsScope,
   dropCollectors,
   dropPending,
+  dropProxyAuthOn,
   dropUnroutedAuthPauses,
   type Event,
   type ExtraInfo,
@@ -64,7 +66,7 @@ const notKept = (state: State, hop: NetworkRequest.HopId) =>
   Kit.missing(
     state.ids,
     hop,
-    () => Kit.unsupported("body.notCollected", "Strider no longer keeps this request: it keeps the last ones finished")
+    () => Kit.unsupported("body.forgotten", "Strider no longer keeps this request: it keeps the last ones finished")
   )
 
 /** A request's body is kept as its event carried it where a body collection covers the page and it fits. */
@@ -206,14 +208,6 @@ export const eventScopes = (state: State): NonNullable<ProtocolClient.Fold["even
 
 // ── Events ────────────────────────────────────────────────────────────────────────────────────────────────
 
-/** A request's chain carries no header change once it ends, and its target pauses only what it declared again. */
-const dropCarried = (state: State, networkId: string) => {
-  const carried = state.carried.get(networkId)
-  if (carried === undefined) return
-  state.carried.delete(networkId)
-  state.buffer.later(carryIntercepts(state, carried.target).pipe(Effect.ignore))
-}
-
 /**
  * The credential-attempt maps a request's `Network` id can sit in: every scope when a shared worker's main script
  * reports on the worker after pausing on its creating page or frame, otherwise the target's own credentials scope.
@@ -257,13 +251,13 @@ const dropAttempted = (state: State, target: TargetEntry, networkId: string) => 
  * A request's proxy-authentication records end with it: those of the target it ends on, and of the targets its
  * current hop was sent and paused on, which a handover to another session leaves behind.
  */
-const dropProxyAuth = (target: TargetEntry, request: RequestEntry | undefined, requestId: string) => {
-  for (const holder of new Set([target, request?.attribution.target, request?.attribution.pausedOn])) {
-    for (const [id, auth] of holder?.proxyAuth ?? []) {
-      if (auth.networkId === requestId) holder!.proxyAuth!.delete(id)
-    }
-  }
-}
+const dropProxyAuth = (target: TargetEntry, request: RequestEntry | undefined, networkId: string) =>
+  dropProxyAuthOn(
+    new Set(
+      [target, request?.attribution.target, request?.attribution.pausedOn].filter((holder) => holder !== undefined)
+    ),
+    networkId
+  )
 
 /**
  * Ends open auth obligations for a request that has failed or finished, or preserves the terminal evidence on an
@@ -302,6 +296,19 @@ const endCommitWait = (state: State, request: RequestEntry) => {
 }
 
 /**
+ * Drops what a request's end would have, as the request is forgotten. One Chromium reported no end for can still have
+ * its attempt record, which keeps interception on, and the rest of what waits for that end; a finished one has none.
+ */
+export const forgetting = (state: State, request: RequestEntry) => {
+  const key = requestKey(request.target, request.requestId)
+  dropAttempted(state, request.target, request.requestId)
+  state.routeFailed.delete(key)
+  state.unreported.delete(key)
+  state.earlyHeaders.delete(key)
+  endCommitWait(state, request)
+}
+
+/**
  * Whether a navigation's document request failed after the site answered it with an error status and an empty body,
  * which Chromium fails `net::ERR_HTTP_RESPONSE_CODE_FAILURE` and shows as an error page that is that response's
  * document. A proxy that refuses the request's credentials answers 407 and fails it with the same error, but its
@@ -324,7 +331,9 @@ const fail = (
   const key = requestKey(target, requestId)
   // A pause still waiting for this request's event won't get it
   resumeUndecided(state, target, requestId)
-  dropCarried(state, requestId)
+  // A page's abort isn't the request's end, as a route's failing it is
+  if (canceled && !state.routeFailed.has(key)) Carried.aborted(state, requestId)
+  else Carried.drop(state, requestId)
   const request = state.requests.get(key)
   if (request !== undefined && !Deferred.isDoneUnsafe(request.finished) && request.workerScript) {
     unannouncedRedirects(state, request, undefined)
@@ -782,6 +791,13 @@ export const register = (handlers: Kit.Handlers<Event>) => {
           attribution.hop = undefined
           attribution.request = undefined
         }
+        // A request with no loader, as a dedicated worker's script, is its frame's current document's
+        const loaderId = params.loaderId !== "" ? params.loaderId : current?.loaderId
+        const sentUnder = precedes !== undefined
+          ? precedes.sentUnder
+          : params.type === "Document" || frame === undefined || loaderId === undefined
+          ? undefined
+          : { frameId: frame.frameId, loaderId }
         request = {
           id,
           target,
@@ -797,6 +813,7 @@ export const register = (handlers: Kit.Handlers<Event>) => {
               generation: current?.loaderId === params.loaderId ? current.generation : 0
             }
             : undefined,
+          sentUnder,
           navigation,
           worker,
           finished: Deferred.makeUnsafe(),
@@ -934,7 +951,7 @@ export const register = (handlers: Kit.Handlers<Event>) => {
       if (awaited(Network.loadingFinished.method, params.requestId, params, event)) return
       const key = requestKey(target, params.requestId)
       resumeUndecided(state, target, params.requestId)
-      dropCarried(state, params.requestId)
+      Carried.drop(state, params.requestId)
       dropPending(state, key)
       dropAttempted(state, target, params.requestId)
       state.unreported.delete(key)
@@ -981,7 +998,9 @@ export const register = (handlers: Kit.Handlers<Event>) => {
     .on(Network.loadingFailed, (params, event) => {
       const { received, state, target } = event
       if (target === undefined) return
-      Moving.failed(state, params.requestId)
+      // A request with a carried change that the page aborted can go on, so a moving iframe's parent waits for its
+      // redirects until the change ends
+      if (!(params.canceled === true && state.carried.has(params.requestId))) Moving.failed(state, params.requestId)
       if (awaited(Network.loadingFailed.method, params.requestId, params, event)) return
       // A request the browser blocks itself, as by a content security policy or as mixed content, has an empty
       // `errorText` and its cause in `blockedReason` (`csp`, `mixed-content`, …)
@@ -1015,6 +1034,9 @@ export const register = (handlers: Kit.Handlers<Event>) => {
       // The handshake's events name no frame: an out-of-process frame's socket is its own, and a page's could be any
       // frame of the page's process, so its frame is unknown and the request names only its page
       const frame = target.frame
+      // A page's handshake names no frame, so only its main document's replacement shows it was left
+      const main = frame ?? (target.kind === "page" ? state.frames.get(target.page?.targetId ?? "") : undefined)
+      const loaderId = main?.document?.loaderId
       const id = created.request
       const wallTime = Kit.wallTime(params.wallTime * 1000)
       const request: RequestEntry = {
@@ -1026,6 +1048,7 @@ export const register = (handlers: Kit.Handlers<Event>) => {
         wallTime,
         url,
         frame,
+        sentUnder: main === undefined || loaderId === undefined ? undefined : { frameId: main.frameId, loaderId },
         navigation: undefined,
         finished: Deferred.makeUnsafe(),
         servedFromCache: false,
