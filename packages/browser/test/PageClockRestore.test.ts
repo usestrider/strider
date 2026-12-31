@@ -267,6 +267,31 @@ describe("PageClock restore", () => {
       assert.deepStrictEqual(document.run(now), [wall, performed])
     })))
 
+  it.effect("keeps the time origin of a pause when the clock resumes while cached", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const { cache, clock, document, restore } = setup()
+      yield* clock.install(fixed)
+      yield* cache
+      yield* clock.pauseAt(121_000)
+      yield* clock.resume
+      yield* restore
+      // The fixed clock read 1000 when it paused, so its origin was at or before 1000.
+      const origin = document.run<number>("performance.timeOrigin")
+      assert(origin <= 1000, String(origin))
+    })))
+
+  it.effect("keeps the time origin of a pause when the wall time is set back while cached", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const { cache, clock, document, restore } = setup()
+      yield* clock.install(fixed)
+      yield* cache
+      yield* clock.pauseAt(121_000)
+      yield* clock.setTime(1000)
+      yield* restore
+      // Setting the time back moves only Date, leaving the performance timeline at the pause.
+      assert.deepStrictEqual(document.run("[Date.now(), performance.timeOrigin + performance.now()]"), [1000, 121_000])
+    })))
+
   for (const mode of ["offset", "fixed"] as const) {
     for (const resumed of [false, true]) {
       it.effect(
