@@ -1587,6 +1587,67 @@ describe("BiDi input that closes its page", () => {
     assert.strictEqual(error !== undefined && "reason" in error ? error.reason._tag : undefined, "Gone")
   }
 
+  /**
+   * Dispatches `events` where the connection drops under the first command `under` picks: the command fails with the
+   * session's end, after the adapter has removed its pages or before it has.
+   */
+  const dropping = (
+    events: ReadonlyArray<object>,
+    under: (actions: ReadonlyArray<string>) => boolean,
+    removed: "before" | "after"
+  ) =>
+    Effect.gen(function*() {
+      let adapter: BidiState.State
+      const { page, state } = yield* crossSiteFrame((command, event) =>
+        Effect.gen(function*() {
+          if (command.method !== "input.performActions") return yield* unfocused(command, event)
+          if (!under(command.params.actions[0].actions.map((each: { type: string }) => each.type))) return {}
+          if (removed === "before") {
+            for (const navigable of Array.from(adapter.navigables.values())) {
+              if (navigable.parent === undefined) {
+                Tree.removeNavigable(adapter, navigable, new L1Target.ConnectionLost({}), "test")
+              }
+            }
+            yield* adapter.buffer.flush
+          }
+          return yield* Effect.fail(
+            new Protocol.ProtocolError({ reason: new Protocol.SessionEnded({ why: "connectionLost" }) })
+          )
+        })
+      )
+      adapter = state
+      return yield* dispatchInput(state, page.id, events as ReadonlyArray<Adapter.InputEvent>, undefined, [page.id])
+        .pipe(Effect.exit)
+    })
+
+  const lifting = (actions: ReadonlyArray<string>) => actions.join() === "pointerUp"
+  const releasingKey = (actions: ReadonlyArray<string>) => actions.includes("keyUp")
+
+  for (const removed of ["before", "after"] as const) {
+    for (
+      const [title, events, under] of [
+        ["a tap's touch up", tap, lifting],
+        ["a tap's touch up, with Shift", shiftTap, lifting],
+        ["Shift's release, after its click was answered", shiftClick, releasingKey],
+        ["a click", click, (actions: ReadonlyArray<string>) => actions.includes("pointerUp")]
+      ] as const
+    ) {
+      it.effect(`fails ${title} when the connection drops under it, pages removed ${removed} it fails`, () =>
+        Effect.gen(function*() {
+          const exit = yield* dropping(events, under, removed)
+          assert.isTrue(Exit.isFailure(exit), "the input succeeded")
+          const error = Option.getOrThrow(Exit.findErrorOption(exit))
+          assert.strictEqual(error.reason._tag === "Gone" && error.reason.reason._tag, "ConnectionLost", error.message)
+        }))
+    }
+  }
+
+  it.effect("completes a Shift-click whose page closes before Shift's release", () =>
+    Effect.gen(function*() {
+      const { exit } = yield* dispatching("page", shiftClick, closedBefore((action) => action === "keyUp"))
+      succeeded(exit)
+    }))
+
   for (const into of ["page", "frame"] as const) {
     it.effect(`completes a tap in the ${into} whose touch down closes the page`, () =>
       Effect.gen(function*() {
