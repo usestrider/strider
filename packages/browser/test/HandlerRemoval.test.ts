@@ -518,3 +518,39 @@ for (const trigger of ["removal", "realm end"] as const) {
       yield* Fiber.join(run)
     }))
 }
+
+it.effect("releases queued binding calls when removal interrupts the first call's release", () =>
+  harness(
+    (getBridge) =>
+      Effect.gen(function*() {
+        const context = yield* Browser.newContext()
+        const binding = yield* context.exposeBinding("answer", schemas, () => Effect.succeed(42))
+        const first = yield* held
+        const released: Array<number> = []
+        const page = Target.NavigableId.make("page")
+        // WebKit sends the call inline and keeps an object to release for each one.
+        for (const id of [1, 2, 3]) {
+          assert.isTrue(
+            getBridge().receive(
+              realm,
+              Effect.succeed(JSON.stringify(["document", id, { type: "array", value: [] }])),
+              { _tag: "Frame", page, frame: page },
+              {
+                isAlive: () => true,
+                release: Effect.sync(() => void released.push(id)).pipe(
+                  Effect.andThen(id === 1 ? first.finalizer : Effect.void)
+                )
+              }
+            )
+          )
+        }
+        yield* Deferred.await(first.started)
+        const removing = yield* Effect.forkChild(binding.remove)
+        yield* settle
+        yield* Deferred.succeed(first.release, undefined)
+        yield* Fiber.join(removing)
+        assert.deepStrictEqual(released.sort(), [1, 2, 3])
+      }),
+    answers,
+    { capture: false }
+  ))
