@@ -24771,6 +24771,51 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       })
     ))
 
+  it.live("keeps a restored iframe loading when its kept session hears documentOpened before the page clears contexts", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* cached(h)
+        const since = h.facts.length
+        yield* h.emit("Page.frameStartedNavigating", {
+          frameId: "T1",
+          loaderId: "traversal",
+          url,
+          navigationType: "historyDifferentDocument"
+        })
+        yield* h.emit("Target.attachedToTarget", {
+          sessionId: "again-child",
+          waitingForDebugger: false,
+          targetInfo: { targetId: "child", type: "iframe", title: "", url: child, attached: true, parentFrameId: "T1" }
+        })
+        yield* h.emit("Page.frameStoppedLoading", { frameId: "T1" })
+        // Chromium 155 can deliver the iframe's pageshow before the page's executionContextsCleared.
+        yield* h.emit("Page.documentOpened", {
+          frame: { ...frameInfo("child", "loader-child", child), parentId: "T1" }
+        }, "kept-child")
+        yield* h.emit("Page.lifecycleEvent", {
+          frameId: "child",
+          loaderId: "loader-child",
+          name: "init",
+          timestamp: 1
+        }, "kept-child")
+        yield* h.emit("Runtime.executionContextsCleared", {})
+        yield* h.emit("Runtime.executionContextCreated", context(2, "T1"))
+        yield* h.restore
+        yield* h.settle
+        assert.deepStrictEqual(h.frames(), [child])
+        const facts = h.facts.slice(since)
+        const commit = facts.find((fact) => fact._tag === "DocumentCommitted" && fact.url === child)
+        assert.strictEqual(commit?._tag, "DocumentCommitted")
+        if (commit?._tag !== "DocumentCommitted") return
+        let readiness = "loading"
+        for (const fact of facts) {
+          if (fact._tag === "DocumentReadiness" && fact.document === commit.document) readiness = fact.readiness
+          if (fact._tag === "DocumentOpened" && fact.document === commit.document) readiness = "loading"
+        }
+        assert.strictEqual(readiness, "loading")
+      })
+    ))
+
   it.live("gives a restored cross-site iframe the session kept for it, with the realm it reported", () =>
     run((h) =>
       Effect.gen(function*() {
