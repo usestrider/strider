@@ -725,7 +725,7 @@ const shim = (
   }
   /**
    * Brings the document to a newer state of the timeline: it takes the state's mode, and what it missed passes in one
-   * jump. It runs none of the page's code, which `fireLate` does after. A later install's time is taken as it is, then
+   * jump. It then fires each due timer once. A later install's time is taken as it is, then
    * what passed since that install. A running document counted the real time itself, a pause's included, which is
    * taken off again: back, if the timeline moved less than it paused.
    */
