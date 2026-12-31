@@ -1,0 +1,235 @@
+/**
+ * Firefox 158 can run a context's preload scripts in a new tab's first document, and answer a change to them, before
+ * it sends `browsingContext.contextCreated` for that tab, though `browsingContext.getTree` already lists it. What a
+ * context adds to or removes from its documents must reach such a tab too. Played over a fake transport.
+ */
+import { assert, describe, it } from "@effect/vitest"
+import { Browser, type UserContext } from "@usestrider/browser"
+import * as Effect from "effect/Effect"
+import * as Schema from "effect/Schema"
+import type * as Scope from "effect/Scope"
+import * as BidiAdapter from "../src/internal/bidiAdapter.ts"
+import * as BrowserImpl from "../src/internal/browser.ts"
+import * as BrowserClock from "../src/internal/browserClock.ts"
+import { makeBrowser, type Sent } from "./utils/FakeBrowser.ts"
+
+/**
+ * A Firefox with one new context. After `openLateTab`, a second tab exists in it, listed by every tree, whose
+ * `contextCreated` and realm are sent only once the next preload script change has been answered. Its document has
+ * run the preload scripts registered as it opened, each of which sends over its channel, if it has one.
+ */
+const firefox = Effect.gen(function*() {
+  const browser = yield* makeBrowser
+  /** The functions sent to each realm, in order. */
+  const calls: Array<{ readonly realm: string; readonly source: string }> = []
+  const tabs: Array<string> = []
+  let late: "none" | "waiting" | "due" | "announced" = "none"
+  let preloads = 0
+  /** The preload scripts registered, each with its channel's name, and those the late tab's document ran. */
+  const registered = new Map<string, string | undefined>()
+  let ran: ReadonlyArray<string | undefined> = []
+
+  const info = (context: string) => ({
+    context,
+    userContext: "U1",
+    originalOpener: null,
+    parent: null,
+    children: [],
+    clientWindow: "window",
+    url: "about:blank"
+  })
+  const event = (method: string, params: unknown) => browser.receive({ type: "event", method, params })
+  const announce = Effect.fnUntraced(function*(context: string) {
+    yield* event("browsingContext.contextCreated", { ...info(context), children: null })
+    yield* event("script.realmCreated", { realm: `realm-${context}`, context, type: "window", origin: "null" })
+  })
+  /** Sends the late tab's events, if they are still held back. */
+  const announceLate = Effect.suspend(() => {
+    if (late === "none" || late === "announced") return Effect.void
+    late = "announced"
+    return Effect.andThen(
+      announce("late"),
+      Effect.forEach(ran.filter((channel) => channel !== undefined), (channel) =>
+        event("script.message", {
+          channel,
+          data: { type: "object", handle: "handle-late" },
+          source: { realm: "realm-late", context: "late" }
+        }), { discard: true })
+    )
+  })
+
+  const answer = Effect.fnUntraced(function*(command: Sent) {
+    const params = command.params as any
+    const reply = (result: unknown) => browser.receive({ type: "success", id: command.id, result })
+    switch (command.method) {
+      case "session.new":
+        return yield* reply({
+          sessionId: "session",
+          capabilities: {
+            acceptInsecureCerts: false,
+            browserName: "firefox",
+            browserVersion: "158.0",
+            platformName: "linux",
+            setWindowRect: false,
+            userAgent: "Firefox/158.0"
+          }
+        })
+      case "session.subscribe":
+        return yield* reply({ subscription: "subscription" })
+      case "browser.createUserContext":
+        return yield* reply({ userContext: "U1" })
+      case "browsingContext.create": {
+        const context = `tab-${tabs.length + 1}`
+        tabs.push(context)
+        yield* announce(context)
+        return yield* reply({ context })
+      }
+      case "browsingContext.getTree": {
+        const all = [...tabs, ...(late === "none" ? [] : ["late"])]
+        const listed = params.root === undefined ? all : all.filter((context) => context === params.root)
+        yield* reply({ contexts: listed.map(info) })
+        // Announced some time after a tree has listed it, so that asking for the tree alone isn't enough
+        if (late === "due" && params.root === undefined) {
+          yield* Effect.sleep("20 millis").pipe(Effect.andThen(announceLate), Effect.forkDetach)
+        }
+        return
+      }
+      case "script.getRealms":
+        return yield* reply({ realms: [] })
+      case "script.addPreloadScript": {
+        const script = `preload-${++preloads}`
+        registered.set(script, params.arguments?.[0]?.value?.channel)
+        yield* reply({ script })
+        if (late === "waiting") late = "due"
+        return
+      }
+      case "script.removePreloadScript":
+        registered.delete(params.script)
+        yield* reply({})
+        if (late === "waiting") late = "due"
+        return
+      case "script.callFunction":
+      case "script.evaluate": {
+        const realm: string = params.target.realm ?? `realm-${params.target.context}`
+        calls.push({ realm, source: params.functionDeclaration ?? params.expression })
+        return yield* reply({
+          type: "success",
+          realm,
+          result: params.expression === undefined
+            ? params.resultOwnership === "root" ? { type: "object", handle: "handle" } : { type: "undefined" }
+            : { type: "string", value: "complete" }
+        })
+      }
+      case "network.addIntercept":
+        return yield* reply({ intercept: "intercept" })
+      case "network.addDataCollector":
+        return yield* reply({ collector: "collector" })
+      default:
+        return yield* reply({})
+    }
+  })
+
+  yield* Effect.gen(function*() {
+    while (true) yield* answer(yield* browser.next)
+  }).pipe(Effect.forkScoped)
+
+  const layer = BrowserImpl.layer((sink) => BidiAdapter.connect(browser.transport, { sink, ownership: "attached" }))
+    .pipe(BrowserClock.layerLive)
+
+  return {
+    layer,
+    openLateTab: Effect.sync(() => {
+      late = "waiting"
+      ran = [...registered.values()]
+    }),
+    announceLate,
+    /** What the late tab's document was sent. */
+    sentToLateTab: () => calls.filter((call) => call.realm === "realm-late").map((call) => call.source),
+    sentTo: (realm: string) => calls.filter((call) => call.realm === realm).map((call) => call.source)
+  }
+})
+
+/**
+ * Runs `change` with a tab unannounced, then announces it if nothing has, and returns what the first tab's document
+ * and the late tab's were sent from the change on.
+ */
+const acrossLateTab = Effect.fnUntraced(function*(
+  setup: (context: UserContext.UserContext) => Effect.Effect<
+    Effect.Effect<unknown, unknown, Scope.Scope>,
+    unknown,
+    Scope.Scope
+  >
+) {
+  const fake = yield* firefox
+  return yield* Effect.gen(function*() {
+    const browser = yield* Browser.Browser
+    const context = yield* browser.newContext()
+    yield* context.newPage
+    const change = yield* setup(context)
+    const before = fake.sentTo("realm-tab-1").length
+    yield* fake.openLateTab
+    yield* change
+    yield* fake.announceLate
+    yield* Effect.sleep("100 millis")
+    return { first: fake.sentTo("realm-tab-1").slice(before), late: fake.sentToLateTab() }
+  }).pipe(Effect.scoped, Effect.provide(fake.layer))
+}, Effect.scoped)
+
+/** The late tab's document got what the first tab's did. */
+const reached = (
+  { first, late }: { readonly first: ReadonlyArray<string>; readonly late: ReadonlyArray<string> },
+  marker: RegExp
+) => {
+  assert.isTrue(first.some((source) => marker.test(source)), `the first tab was not sent ${marker}: ${first}`)
+  assert.isTrue(late.some((source) => marker.test(source)), `the late tab was not sent ${marker}: ${late}`)
+}
+
+describe("a tab Firefox announces after answering a preload script change", () => {
+  it.live("loses a context's binding as it is removed", () =>
+    Effect.gen(function*() {
+      const sent = yield* acrossLateTab((context) =>
+        Effect.map(
+          context.exposeBinding("late", { arguments: Schema.Tuple([]), result: Schema.Void }, () => Effect.void),
+          (binding) => binding.remove
+        )
+      )
+      reached(sent, /\?\.remove\(\)/)
+    }))
+
+  it.live("gets a context's binding as it is added", () =>
+    Effect.gen(function*() {
+      const sent = yield* acrossLateTab((context) =>
+        Effect.succeed(
+          context.exposeBinding("late", { arguments: Schema.Tuple([]), result: Schema.Void }, () => Effect.void)
+        )
+      )
+      reached(sent, /"late"/)
+    }))
+
+  it.live("loses a context's WebSocket route as it is removed", () =>
+    Effect.gen(function*() {
+      const sent = yield* acrossLateTab((context) =>
+        Effect.map(
+          context.routeWebSocket("**", () => Effect.die("no socket is opened"), { implementation: "script" }),
+          (route) => route.remove
+        )
+      )
+      reached(sent, /"remove"/)
+    }))
+
+  it.live("loses a context's WebSocket observation as it is removed", () =>
+    Effect.gen(function*() {
+      const sent = yield* acrossLateTab((context) =>
+        Effect.map(context.observeWebSockets({ implementation: "script" }), (observation) => observation.remove)
+      )
+      reached(sent, /"remove"/)
+    }))
+
+  it.live("gets a context's clock as it is installed", () =>
+    Effect.gen(function*() {
+      const sent = yield* acrossLateTab((context) =>
+        Effect.succeed(context.clock.install({ mode: "controlled", at: "2026-01-01T09:00:00Z" }))
+      )
+      reached(sent, /function\(\) \{ return /)
+    }))
+})
