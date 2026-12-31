@@ -6,6 +6,7 @@ import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as Headers from "effect/http/Headers"
+import * as Logger from "effect/Logger"
 import * as Option from "effect/Option"
 import * as Schema from "effect/Schema"
 import * as Scope from "effect/Scope"
@@ -321,6 +322,49 @@ it.effect("finishes route removal called by a fromPage handler's finalizer", () 
       yield* Deferred.await(done)
       yield* route.remove
     }), answers))
+
+/** A logger, and the messages it got. */
+const listening = () => {
+  const messages: Array<string> = []
+  const logger = Logger.make((options) => void messages.push(String(options.message)))
+  return { messages, loggers: new Set([logger]) }
+}
+
+const registered = {
+  route: {
+    register: Effect.flatMap(
+      Browser.newContext(),
+      (context) => context.routeWebSocket("**", (socket) => socket.open({}), { implementation: "script" })
+    ),
+    failure: "WebSocket routing unregistration failed"
+  },
+  binding: {
+    register: Effect.flatMap(
+      Browser.newContext(),
+      (context) => context.exposeBinding("answer", schemas, () => Effect.succeed(42))
+    ),
+    failure: `Binding "answer" unregistration failed`
+  }
+}
+
+for (const [kind, { failure, register }] of Object.entries(registered)) {
+  it.effect(`logs a ${kind}'s failed cleanup as its registration's services say, however its scope is closed`, () => {
+    const own = listening()
+    const closer = listening()
+    return harness(
+      () =>
+        Effect.gen(function*() {
+          const scope = yield* Scope.make()
+          yield* register.pipe(Scope.provide(scope), Effect.provideService(Logger.CurrentLoggers, own.loggers))
+          yield* Scope.close(scope, Exit.void).pipe(Effect.provideService(Logger.CurrentLoggers, closer.loggers))
+          assert.isTrue(own.messages.some((message) => message.includes(failure)))
+          assert.isFalse(closer.messages.some((message) => message.includes(failure)))
+        }),
+      answers,
+      { onUnregister: Effect.die("unregistration") }
+    )
+  })
+}
 
 /**
  * A fake connection that takes every decision, and what sends it the obligations a browser would, each with a page's
