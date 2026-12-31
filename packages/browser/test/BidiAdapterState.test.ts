@@ -19353,7 +19353,7 @@ it.effect("delivers a WebSocket message whose realm arrives while the root sessi
  * A host bridge on a root session fed by a fake browser, for realms whose messages come before they're announced, with
  * a null context, as a `window.open()` popup's do on Firefox 158.
  */
-const unannouncedBridge = Effect.fnUntraced(function*() {
+const unannouncedBridge = Effect.fnUntraced(function*(resyncFromTree = false) {
   const browser = yield* makeBrowser
   const handlers = Evaluation.register(Contexts.register(Kit.handlers<State.Event>()))
   let state!: State.State
@@ -19364,7 +19364,21 @@ const unannouncedBridge = Effect.fnUntraced(function*() {
         Effect.sync(() => handlers.apply(method, params, { state, received })).pipe(
           Effect.andThen(Effect.suspend(() => state.buffer.flush))
         ),
-      lost: (session) => Effect.sync(() => control.sync(session, Effect.succeed({ through: 0, apply: Effect.void }))),
+      lost: (session) =>
+        Effect.sync(() => {
+          if (!resyncFromTree) return control.sync(session, Effect.succeed({ through: 0, apply: Effect.void }))
+          // As in the adapter, the tree covers events through its reply's receive sequence.
+          control.sync(
+            session,
+            Effect.map(session.sendSequenced(BrowsingContext.getTree({})), ({ received, result }) => ({
+              through: received,
+              apply: Effect.suspend(() => {
+                Tree.reconcile(state, result)
+                return state.buffer.flush
+              })
+            }))
+          )
+        }),
       ended: () => Effect.void
     })
   })
@@ -19533,6 +19547,36 @@ it.effect("disowns what it keeps for an unannounced realm when the bridge closes
     yield* Scope.close(bridge.scope, Exit.void)
     yield* bridge.settle
     assert.deepStrictEqual(bridge.disowned, [{ handles: ["reference"], target: { realm: "early" } }])
+  }).pipe(Effect.scoped))
+
+it.effect("frees the shared bridge limit when a resync snapshot covers an unannounced realm's destruction", () =>
+  Effect.gen(function*() {
+    const bridge = yield* unannouncedBridge(true)
+    // Fill the shared limit without overflowing it. The realm ends before Firefox announces it.
+    for (let i = 0; i < 4096; i++) yield* bridge.message(bridge.string("kept"), "temporary")
+    yield* bridge.drain("parked")
+    yield* bridge.browser.receive({ type: "event", method: "script.realmCreated", params: { realm: 42 } })
+    yield* bridge.browser.receive({ type: "event", method: "script.realmDestroyed", params: { realm: "temporary" } })
+    yield* bridge.answer("browsingContext.getTree", {
+      contexts: [{
+        context: bridge.fixture.page.bidi,
+        userContext: "default",
+        originalOpener: null,
+        parent: null,
+        children: [],
+        clientWindow: "window",
+        url: "about:blank"
+      }]
+    })
+    yield* bridge.state.root().drainObserved
+    yield* bridge.message(bridge.object("reference"))
+    yield* bridge.message(bridge.string("ready"))
+    yield* bridge.drain("read")
+    yield* bridge.announce
+    yield* bridge.drain("delivered")
+    yield* bridge.settle
+    assert.deepStrictEqual(bridge.failures, [])
+    assert.deepStrictEqual(bridge.received, ["captured", "ready"])
   }).pipe(Effect.scoped))
 
 it.effect("keeps known bridge realms working when script.realmDestroyed fails to decode", () =>
