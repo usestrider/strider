@@ -690,13 +690,13 @@ export const traverse = Effect.fnUntraced(function*(
 ) {
   const page = yield* pageOf(state, id)
   const frame = state.navigables.get(page.id)!
-  // A cached document's sessions must hear its requests before it is restored, so before the history is read
-  yield* cachedListening(state, page)
   const history = yield* Kit.protocol(
     whileSwapping(Page.getNavigationHistory().pipe(Protocol.on(page.target.session)))
   )
   const entry = history.entries[history.currentIndex + delta]
   if (entry === undefined) return Option.none<PageNavigation.Id>()
+  // A cached document's sessions must hear its requests before it is restored. The entry's id stays right meanwhile
+  yield* cachedListening(state, page, entry.url)
   const navigation = yield* sendExpected(
     state,
     frame,

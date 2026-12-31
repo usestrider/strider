@@ -175,6 +175,8 @@ export interface KeptFrame {
   readonly parentFrameId: string | undefined
   /** The loader of the page's document the iframe is in. */
   readonly loaderId: string | undefined
+  /** That document's URL as it was last left. Unknown where the page showed another by then. */
+  url?: string | undefined
   /** The first session attached since, which is set up and becomes the iframe's. */
   session?: ProtocolClient.Session | undefined
   target?: TargetEntry | undefined

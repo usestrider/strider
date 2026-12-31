@@ -582,10 +582,17 @@ const keep = (state: State, target: TargetEntry) => {
     page,
     targetId: target.targetId,
     parentFrameId: target.frame?.parent?.frameId,
-    loaderId: target.under
+    loaderId: target.under,
+    url: urlLeft(state, page, target.under)
   }
   state.keptFrames.set(target.targetId, kept)
   askCached(state, page, target.under)
+}
+
+/** The URL of the page's document of `loaderId`, or undefined where the page shows another by now. */
+const urlLeft = (state: State, page: PageEntry, loaderId: string | undefined): string | undefined => {
+  const document = state.navigables.get(page.id)?.document
+  return document !== undefined && document.loaderId === loaderId ? document.url : undefined
 }
 
 /**
@@ -655,14 +662,15 @@ const ask = (state: State, kept: KeptFrame): Effect.Effect<void> => {
 }
 
 /**
- * Waits until the sessions asked for on the iframes and workers of a page's cached documents are listening: each
- * iframe's attach and setup, each cached worker's first setup, and what is attached again as a page is left again. A
+ * Waits until the sessions asked for on the iframes and workers of the document a page goes back, or forward, to are
+ * listening. That is any cached document left at `url`, or at a URL not known. The wait covers each iframe's attach and setup, each cached worker's first setup, and what is attached again as a page is left again. A
  * worker is reported before the answer that sets up what started it, so each round looks for those the last one
  * reported. It ends early for what goes, and altogether once the page ends or a dialog is open. It can't hold back a
  * page that goes back by itself.
  */
-export const cachedListening = (state: State, page: PageEntry): Effect.Effect<void> =>
+export const cachedListening = (state: State, page: PageEntry, url: string): Effect.Effect<void> =>
   Effect.suspend(() => {
+    const restorable = Kit.normalize(url)
     const seen = new Set<object>()
     const until = (over: () => boolean) => state.buffer.waitFor(() => over() ? true : undefined)
     const round: Effect.Effect<void> = Effect.suspend(() => {
@@ -674,8 +682,10 @@ export const cachedListening = (state: State, page: PageEntry): Effect.Effect<vo
       }
       const listening = (target: TargetEntry, done: Effect.Effect<unknown>) =>
         Effect.andThen(done, target.session.drainObserved)
+      const loaders = new Set<string | undefined>()
       for (const kept of state.keptFrames.values()) {
-        if (kept.page !== page) continue
+        if (kept.page !== page || (kept.url !== undefined && Kit.normalize(kept.url) !== restorable)) continue
+        loaders.add(kept.loaderId)
         if (kept.asking !== undefined && !Deferred.isDoneUnsafe(kept.asking)) {
           wait(kept.asking, Deferred.await(kept.asking), () => state.keptFrames.get(kept.targetId) !== kept)
         }
@@ -690,6 +700,7 @@ export const cachedListening = (state: State, page: PageEntry): Effect.Effect<vo
       for (const target of state.targets.values()) {
         const done = target.listening
         if (target.page !== page || target.cached !== true || target.ended || done === undefined) continue
+        if (!loaders.has(target.under)) continue
         wait(done, listening(target, Deferred.await(done)), () => target.ended)
       }
       if (waiting.length === 0) return Effect.void
@@ -924,6 +935,7 @@ const cacheAgain = (state: State, kept: KeptFrame) => {
     return effect.pipe(Effect.ignore, Effect.ensuring(Deferred.succeed(done, undefined)))
   }
   kept.recaching = recaching
+  kept.url = urlLeft(state, kept.page, kept.loaderId)
   for (const targetId of endWorkers(state, target)) {
     state.buffer.later(
       answered(Target.attachToTarget({ targetId, flatten: true }).pipe(Protocol.on(target.session)))

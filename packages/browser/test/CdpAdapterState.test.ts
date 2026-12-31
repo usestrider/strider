@@ -25193,6 +25193,8 @@ describe("CDP frames of a page the back/forward cache restores", () => {
     const reads = yield* Queue.unbounded<number>()
     const trees: { current: Tree; held: boolean } = { current: tree(), held: false }
     const sent: Array<{ method: string; sessionId: string | undefined; params: any }> = []
+    /** The URLs of the history's entries, the last of them the current one. */
+    const history: { urls: ReadonlyArray<string> } = { urls: [url, url] }
     /** How Chromium answers `Target.attachToTarget`: at once, refusing, or once the test calls `answer`. */
     const attaching: {
       mode: "attach" | "refuse" | "hold"
@@ -25257,7 +25259,10 @@ describe("CDP frames of a page the back/forward cache restores", () => {
           if (command.sessionId === "P") {
             if (trees.held) yield* Queue.offer(reads, command.id)
             else yield* reply({ frameTree: trees.current })
-          } else if (command.sessionId === "inner" && trees.held) {
+          } else if (
+            (command.sessionId === "inner" && trees.held) ||
+            attaching.held?.includes(`${command.sessionId} Page.getFrameTree`) === true
+          ) {
             yield* Queue.offer(reads, command.id)
           } else {
             const id = command.sessionId!.replace(/^(kept|again|third)-/, "")
@@ -25307,8 +25312,14 @@ describe("CDP frames of a page the back/forward cache restores", () => {
             ? { browserContextIds: [] }
             : command.method === "Page.getNavigationHistory"
             ? {
-              currentIndex: 1,
-              entries: [1, 2].map((id) => ({ id, url, userTypedURL: url, title: "", transitionType: "link" }))
+              currentIndex: history.urls.length - 1,
+              entries: history.urls.map((address, id) => ({
+                id,
+                url: address,
+                userTypedURL: address,
+                title: "",
+                transitionType: "link"
+              }))
             }
             : {}
         )
@@ -25399,7 +25410,8 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       messages,
       adapter,
       sent,
-      attaching
+      attaching,
+      history
     }
   })
 
@@ -25982,6 +25994,81 @@ describe("CDP frames of a page the back/forward cache restores", () => {
         yield* back(h)
         assert.isFalse(traversed(h))
         yield* answerHeld(h, "kept-W")
+        assert.isTrue(traversed(h))
+      })
+    ))
+
+  it.live("goes back at once where the unfinished setup is another cached document's", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        // The iframe's document is two entries back
+        h.history.urls = [url, `${url}between`, `${url}now`]
+        h.attaching.held = ["kept-child Network.enable"]
+        yield* h.attachIframe("child", "T1")
+        yield* h.settle
+        yield* h.emit("Network.requestWillBeSent", { ...childSent(`${child}slow`), requestId: "slow" }, "child")
+        yield* leave(h)
+        yield* back(h)
+        assert.isTrue(traversed(h))
+        yield* answerHeld(h, "kept-child")
+      })
+    ))
+
+  it.live("waits for a cached iframe whose page changed its URL with pushState before it was left", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        h.history.urls = [`${url}pushed`, url]
+        h.attaching.held = ["kept-child Network.enable"]
+        yield* h.attachIframe("child", "T1")
+        yield* h.settle
+        yield* h.emit("Network.requestWillBeSent", { ...childSent(`${child}slow`), requestId: "slow" }, "child")
+        yield* h.emit("Page.navigatedWithinDocument", {
+          frameId: "T1",
+          url: `${url}pushed`,
+          navigationType: "historyApi"
+        })
+        yield* leave(h)
+        yield* back(h)
+        assert.isFalse(traversed(h))
+        yield* answerHeld(h, "kept-child")
+        assert.isTrue(traversed(h))
+      })
+    ))
+
+  it.live("goes back only once the attach asked for on a cached iframe is answered", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        h.attaching.mode = "hold"
+        yield* leftWithWorker(h)
+        yield* back(h)
+        assert.isFalse(traversed(h))
+        yield* h.attaching.answer[0]!
+        yield* h.settle
+        assert.isTrue(traversed(h))
+      })
+    ))
+
+  it.live("goes back only once the attach asked for on a worker, as its page is left a second time, is answered", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* leftTwice(h, () => h.attaching.mode = "hold")
+        yield* back(h)
+        assert.isFalse(traversed(h))
+        yield* h.attaching.answer.at(-1)!
+        yield* h.settle
+        assert.isTrue(traversed(h))
+      })
+    ))
+
+  it.live("goes back only once the frame tree read as its page is left a second time is answered", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* leftTwice(h, () => h.attaching.held = ["kept-child Page.getFrameTree"])
+        yield* back(h)
+        assert.isFalse(traversed(h))
+        const id = yield* h.pendingRead
+        yield* h.browser.receive({ id, sessionId: "kept-child", result: { frameTree: node("child", child) } })
+        yield* h.settle
         assert.isTrue(traversed(h))
       })
     ))
