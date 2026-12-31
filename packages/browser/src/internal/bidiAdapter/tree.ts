@@ -937,6 +937,12 @@ export const startNavigation = (
     navigation.overlaps = held.from
     held.from.overlaps = navigation
   }
+  // Firefox can label the document request of the one this command replaced as this one's too
+  const replaced = expected === null || expected === undefined ? undefined : navigable.replaced.get(expected)
+  if (replaced !== undefined && navigation.overlaps === undefined) {
+    navigation.overlaps = replaced
+    replaced.overlaps = navigation
+  }
   if (!sameDocument) navigation.start = ++navigable.crossDocumentStarts
   navigable.navigations.set(bidi, navigation)
   state.navigations.set(bidi, navigation)
@@ -1014,6 +1020,8 @@ export const addNavigable = (state: State, info: {
     commandNavigations: new Map(),
     pendingTerminals: [],
     failedNavigation: undefined,
+    replaced: new WeakMap(),
+    droppedStarts: new Set(),
     past: new Map(),
     started: new Map(),
     navigations: new Map(),
