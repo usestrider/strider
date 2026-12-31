@@ -6021,7 +6021,8 @@ export const declarations = (
             const { inEach, leaveWhile } = yield* cached(page, origin, crossSite)
             yield* inEach(setTimers)
             yield* inEach(() => {
-              setTimeout(() => Reflect.set(window, "seen", Date.now()), 60_000)
+              setTimeout(() =>
+                Reflect.set(window, "seen", Date.now()), 60_000)
               return true
             })
             yield* leaveWhile(Effect.andThen(context.clock.resume, context.clock.adjust("2 minutes")))
@@ -6031,7 +6032,11 @@ export const declarations = (
               assert.deepStrictEqual(fired, [1, 1])
             }
             // A timer due on the restore reads the time the clock has now, not the one the page was left at
-            for (const seen of yield* inEach(() => Reflect.get(window, "seen") as number)) {
+            for (
+              const seen of yield* inEach(() =>
+                Reflect.get(window, "seen") as number
+              )
+            ) {
               assert(seen >= start + 120_000, String(seen - start))
             }
             const read = page.evaluateInMainWorld(async () => {

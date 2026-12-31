@@ -144,7 +144,10 @@ export interface PageClock {
    * return before it while a dialog is open. After a restore the page starts itself, such as by `history.back()`, it
    * happens soon after, except on Firefox, where such a restore goes unnoticed and the page doesn't catch up. The
    * restored page's own `pageshow` runs first, before the clock catches up. A running clock's timer that came due
-   * in real time while the page was cached can fire before that too, even if the clock was paused meanwhile.
+   * in real time while the page was cached can fire before that too, even if the clock was paused meanwhile. A timer
+   * that fires as the clock catches up reads the clock's time and mode now, the ones the page has once the traversal
+   * returns, not those it would have read when it came due. With a context's clock, `page.back()` and
+   * `page.forward()` also wait for a clock operation still running in another page, each up to its own deadline.
    *
    * **Example** (Freezing the date)
    *

@@ -114,5 +114,7 @@ Strider's deadlines, and `TestClock` doesn't touch the page.
 A page restored from the back/forward cache, as by `page.back()`, catches up with a clock installed or moved while
 it was cached: it takes the clock's time and mode, and each timer that came due meanwhile fires once, an interval
 too, as with `setTime`. The page's own `pageshow` runs before that, and so can a running clock's timer that came due
-in real time while the page was cached, even if the clock was paused meanwhile. Firefox doesn't catch up a page that
-restores itself, such as by `history.back()`.
+in real time while the page was cached, even if the clock was paused meanwhile. A timer that fires as the clock catches
+up reads the clock's time and mode now, not those it would have read when it came due. With a context's clock,
+`page.back()` also waits for a clock operation still running in another page, up to its own deadline. Firefox doesn't
+catch up a page that restores itself, such as by `history.back()`.

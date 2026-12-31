@@ -38,12 +38,12 @@
  *   the operation then fails with the first error. A document runs its controls one after another, since a host
  *   deadline can leave one running when the next arrives.
  * - **A page restored from the back/forward cache** ran nothing while it was cached and runs no init script again, so a
- *   restore step brings its documents to the timeline: one jump by the time they missed, so each timer that came due
- *   fires once, then the timeline's mode and time. For that the timeline counts what operations have moved it forward
- *   and the real time it has spent running and paused, and each document records how much of each it has had. A
- *   document whose clock was running counts real time while cached, so what the timeline spent paused is taken off
- *   it, which can take its `performance.now()` back. An operation carries what its documents should have had before it, so one that
- *   reaches a restored document before the step does catches it up first.
+ *   restore step brings its documents to the timeline: they take its mode and time, moved by what they missed, then
+ *   each timer that came due fires once, reading the clock as it is now. For that the timeline counts what operations
+ *   have moved it forward and the real time it has spent running and paused, and each document records how much of
+ *   each it has had. A document whose clock was running counts real time while cached, so what the timeline spent
+ *   paused is taken off it, which can take its `performance.now()` back. An operation carries what its documents
+ *   should have had before it, so one that reaches a restored document before the step does catches it up first.
  * - **Workers**, when installed with `workers: true`: the init script runs in the scope's dedicated
  *   workers too, and each operation reaches the current ones as it reaches documents.
  */
@@ -438,10 +438,13 @@ const shim = (
     if (state.mode === "controlled") ticks = Math.max(ticks, end)
     else skip(Math.max(0, by - moved))
   }
-  /** Jumps the timeline forward by `by`: each due timer runs once, as on waking from sleep. */
-  const jump = async (by: number) => {
+  /** Moves the timeline by `by`, running nothing. */
+  const move = (by: number) => {
     if (state.mode === "controlled") ticks += by
     else skip(by)
+  }
+  /** Runs each due timer once, in the order they came due. */
+  const fire = async () => {
     const to = perf()
     const list = [...timers.values()].filter((timer) => timer.at <= to).sort((a, b) => a.at - b.at || a.id - b.id)
     for (const timer of list) {
@@ -451,6 +454,11 @@ const shim = (
       else timer.at = perf() + timer.every
       await step(timer)
     }
+  }
+  /** Jumps the timeline forward by `by`: each due timer runs once, as on waking from sleep. */
+  const jump = async (by: number) => {
+    move(by)
+    await fire()
   }
   const clear = (id: unknown) => {
     const key = Number(id)
@@ -469,9 +477,10 @@ const shim = (
   }
   /**
    * Controlled time from `at`, the timeline moved by `shift`: each timer keeps the delay it has left, rounded up to
-   * a whole millisecond, and the running clock's frames wait for the next frame of controlled time.
+   * a whole millisecond, and the running clock's frames wait for the next frame of controlled time. One already due is
+   * due at `at`, or with `keepDue` stays where it came due, so that those a catch-up fires keep their order.
    */
-  const toControlled = (at: number, shift: number) => {
+  const toControlled = (at: number, shift: number, keepDue = false) => {
     if (driver !== undefined) realClearTimeout(driver)
     driver = undefined
     armedAt = Infinity
@@ -479,7 +488,10 @@ const shim = (
     frameDriver = undefined
     ticks = at
     skew = 0
-    for (const timer of timers.values()) timer.at = Math.max(at, Math.ceil(timer.at + shift))
+    for (const timer of timers.values()) {
+      const due = timer.at + shift
+      timer.at = due > at ? Math.ceil(due) : keepDue ? due : at
+    }
     for (const timer of frameQueue.values()) {
       timer.at = (Math.floor(at / 16) + 1) * 16
       timers.set(timer.id, timer)
@@ -674,6 +686,13 @@ const shim = (
     else if (state.mode === "fixed") state = { mode: "fixed", wall: to }
   }
 
+  /** Takes `next` at the time the document's clock shows now. */
+  const anchor = (next: State) => {
+    // A controlled document keeps the time that passed in it: the timeline's wall time is now `next.wall`
+    state = next.mode === "controlled" ? { mode: "controlled", wall: next.wall - ticks } : next
+    // An offset clock's wall time is anchored to the real one here, then runs on its timeline
+    if (next.mode === "offset") base = Math.round(realNow() + next.by - perf())
+  }
   /**
    * The timeline is `next` from here. A clock that becomes controlled counts its time from 0 when it's another
    * install's (`fresh`), and carries on from where it is when it was paused.
@@ -681,19 +700,17 @@ const shim = (
   const become = (next: State, fresh: boolean) => {
     if (state.mode === "controlled" && next.mode !== "controlled") toRunning()
     if (state.mode !== "controlled" && next.mode === "controlled") {
-      if (fresh) toControlled(0, -perf())
-      else toControlled(Math.ceil(perf()), 0)
+      if (fresh) toControlled(0, -perf(), true)
+      else toControlled(Math.ceil(perf()), 0, true)
       origin = next.wall - ticks
     }
-    // A controlled document keeps the time that passed in it: the timeline's wall time is now `next.wall`
-    state = next.mode === "controlled" ? { mode: "controlled", wall: next.wall - ticks } : next
-    // An offset clock's wall time is anchored to the real one here, then runs on its timeline
-    if (next.mode === "offset") base = Math.round(realNow() + next.by - perf())
+    anchor(next)
   }
   /**
-   * Brings the document to a newer state of the timeline: what it missed passes in one jump, then it takes the state.
-   * A later install's time is taken as it is, then what passed since that install. A running document counted the real
-   * time itself, a pause's included, which the jump takes off again: back, if the timeline moved less than it paused.
+   * Brings the document to a newer state of the timeline: it takes the state's mode, what it missed passes in one jump,
+   * and only then does what is due fire, so that each timer reads the clock as it is now. A later install's time is
+   * taken as it is, then what passed since that install. A running document counted the real time itself, a pause's
+   * included, which is taken off again: back, if the timeline moved less than it paused.
    */
   const catchUp = async (next: State, at: number, to: Marks) => {
     if (at <= current) return
@@ -708,12 +725,21 @@ const shim = (
     }
     const missed = to.skipped - had.skipped + (counted ? had.paused - to.paused : to.ran - had.ran)
     had = to
-    // Back, a timer set or rearmed since the restore, on the time the pause inflated, would wait the pause too
+    // Back goes before the mode changes, or a timer not due yet would be taken as due, and lose the delay it has left
     if (missed < 0) {
-      for (const timer of timers.values()) timer.at = Math.min(timer.at, perf() + missed + timer.wait)
+      move(missed)
+      // A timer set or rearmed since the restore, on the time the pause inflated, would wait the pause too
+      for (const timer of timers.values()) timer.at = Math.min(timer.at, perf() + timer.wait)
     }
-    if (missed !== 0) await jump(missed)
+    const pauses = state.mode !== "controlled" && next.mode === "controlled"
     become(next, false)
+    if (missed > 0) {
+      move(missed)
+      // The time the state gives is where the document's clock is after the move, not before it
+      anchor(next)
+      if (pauses && next.mode === "controlled") origin = next.wall - ticks
+    }
+    if (missed !== 0) await fire()
   }
   /** Runs an operation, in a document that first takes what it missed before it. */
   const operate = (sync: Sync, control: () => void | Promise<void>, budget: number) =>

@@ -498,7 +498,7 @@ Adapter responsibilities:
   - Preload bundles compile to one entry point per world, so the adapter owns their order.
   - Intercepts compile to reconciled backend patterns.
   - Overrides are serialized per physical scope.
-  - The page clock compiles to an environment-phase script that replays the clock's operation log.
+  - The page clock compiles to an environment-phase script that starts a document from the timeline's state.
 - **Obligation delivery** to the protocol (`Fetch.*`, `network.*`, `handleJavaScriptDialog`, `handleUserPrompt`, `Dialog.*`).
 - **Capability evidence.** Probe only in owned, disposable targets or with read-only checks, never by mutating adopted pages. Cache results per backend revision and configuration, in a `Cache`.
 - **Domain enablement** goes through an `RcMap` keyed by session and domain: the first subscriber enables a domain, and the last scope to close disables it (principle 8).
