@@ -39,8 +39,10 @@ import * as Allocation from "./webSocketAllocation.ts"
 import * as WebSocketDecision from "./webSocketDecision.ts"
 import * as Shim from "./webSocketShim.ts"
 
-// A context shares one constructor shim per realm across registrations.
-/** Each realm's installations, in turn: each is given the script the one before it made. */
+/**
+ * A context's registrations share one constructor shim per realm, so those installing in a realm take turns: each is
+ * given the shim the one before it made.
+ */
 const installationLocks = new WeakMap<
   Model.ContextEntry,
   Map<Target.RealmId, { readonly semaphore: Semaphore.Semaphore; users: number }>
@@ -140,6 +142,8 @@ export const realmRemoval = (runtime: Runtime.Runtime, options: {
     yield* visit(realms, (page) => page === undefined || !pages.includes(page))
   })
   return {
+    /** Takes a page as one that doesn't answer, which isn't asked for what the browser has sent. */
+    gaveUp: (page: Model.PageEntry) => void unanswered.add(page),
     known: (pages: ReadonlyArray<Model.PageEntry>) =>
       Effect.suspend(() => {
         // Those noticed by now: documents go on getting the script until it is unregistered
@@ -189,18 +193,22 @@ export const installation = (runtime: Runtime.Runtime, options: {
   /** How long, in milliseconds, the removal waits for the step under way. */
   readonly budget: number
 }) => {
-  let underWay: Deferred.Deferred<void> | undefined
+  let underWay: { readonly done: Deferred.Deferred<void>; readonly page: Model.PageEntry | undefined } | undefined
   let passed = false
   const report = (cause: Cause.Cause<unknown>) =>
     gone(Option.getOrUndefined(Cause.findErrorOption(cause)))
       ? Effect.void
       : Handlers.report(options.failure, cause)
   return {
-    /** Sends a step, unless the registration is no longer in force. */
-    step: <A, E, R>(send: Effect.Effect<A, E, R>): Effect.Effect<Option.Option<A>, E, R> =>
+    /** Sends a step, to `page` where it installs in one of its documents, unless the registration is no longer in force. */
+    step: <A, E, R>(
+      send: Effect.Effect<A, E, R>,
+      page?: Model.PageEntry
+    ): Effect.Effect<Option.Option<A>, E, R> =>
       Effect.suspend((): Effect.Effect<Option.Option<A>, E, R> => {
         if (!options.inForce()) return Effect.succeedNone
-        const done = underWay = Deferred.makeUnsafe<void>()
+        const done = Deferred.makeUnsafe<void>()
+        underWay = { done, page }
         return send.pipe(
           Effect.asSome,
           Effect.tapCause((cause) => passed ? report(cause) : Effect.void),
@@ -227,18 +235,26 @@ export const installation = (runtime: Runtime.Runtime, options: {
         return (owner === undefined ? Effect.asVoid(removal) : Effect.asVoid(runtime.model.inPage(owner, removal)))
           .pipe(
             Effect.catchCause(report),
-            Effect.ensuring(Effect.ignore(adapter.releaseHandles([handle])))
+            // Built only once the removal has run: an adapter may drop the handle as the release is made
+            Effect.ensuring(Effect.suspend(() => Effect.ignore(adapter.releaseHandles([handle]))))
           )
       }),
-    /** Waits, for the removal, for the step under way. */
-    settled: Effect.flatMap(BrowserClock.CurrentClock, (clock) =>
-      (underWay === undefined
-        ? Effect.void
-        : Deferred.await(underWay).pipe(BrowserClock.timeoutOn(clock, options.budget), Effect.asVoid)).pipe(
-          Effect.ensuring(Effect.sync(() => {
-            passed = true
-          }))
-        ))
+    /**
+     * Waits, for the removal, for the step under way, as long as for the reply to a command and no longer than
+     * `budget`. Gives the page of one that hasn't answered by then.
+     */
+    settled: Effect.gen(function*() {
+      const step = underWay
+      if (step === undefined) {
+        passed = true
+        return undefined
+      }
+      const clock = yield* BrowserClock.CurrentClock
+      const millis = Math.min(options.budget, Duration.toMillis(yield* Protocol.CommandTimeout))
+      const answered = yield* Deferred.await(step.done).pipe(BrowserClock.timeoutOn(clock, millis))
+      passed = true
+      return Option.isNone(answered) ? step.page : undefined
+    })
   }
 }
 
@@ -1406,7 +1422,8 @@ export const register = <E, R>(
       yield* Queue.clear(incoming)
       // Then so that no document opened from here on runs the script, and out of those that did meanwhile
       yield* unregister
-      yield* installing.settled
+      const stuck = yield* installing.settled
+      if (stuck !== undefined) removal.gaveUp(stuck)
       // Listed after unregistering, so that a popup opened until then is among them
       yield* removal.since(yield* pagesNow)
     }).pipe(
@@ -1473,7 +1490,7 @@ export const register = <E, R>(
                 )
               )
               return BoundedAdapter.following(
-                installing.step(evaluation).pipe(inTurnIn(entry, realm)),
+                installing.step(evaluation, each).pipe(inTurnIn(entry, realm)),
                 "the call into the page",
                 runtime.model.scope
               )

@@ -44,6 +44,7 @@ import type * as UserContext from "../UserContext.ts"
 import * as Adapter from "./adapter.ts"
 import * as Operation from "./operation.ts"
 import * as ProtocolClient from "./protocolClient.ts"
+import * as SetupWait from "./setupWait.ts"
 
 type Connection = Adapter.AdapterConnection
 
@@ -288,19 +289,20 @@ const creating = <A, E, R>(
   })
 
 /**
- * `call`, whose answer is taken even where the caller stops waiting for it: it runs in a fiber of `scope`, apart from
- * the operation, its commands waiting for their replies at least until the operation's deadline, or for
- * `Protocol.CommandTimeout` where that is longer. The caller waits for it as for a read.
+ * `call`, whose answer is taken however late it comes, even where the caller has stopped waiting for it: it runs in a
+ * fiber of `scope`, apart from the operation, its commands waiting until they are answered or what they were sent to
+ * ends, whatever `Protocol.CommandTimeout` is. The caller waits for it as for a read.
  */
 export const following = <A, E, R>(
   call: Effect.Effect<A, E, R>,
   what: string,
   scope: Scope.Scope
 ): Effect.Effect<A, E | Deadline.Timeout, R> =>
-  Effect.flatMap(Operation.current, (current) => {
-    const floor = Option.map(current, (record) => record.budget.at)
-    return call.pipe(
-      Effect.provideService(ProtocolClient.CommandFloor, floor),
+  Effect.flatMap(Operation.current, (current) =>
+    call.pipe(
+      // A deadline, not a floor: an adapter that bounds what follows a reply by the same instant has no limit either
+      Effect.provideService(ProtocolClient.CommandDeadline, SetupWait.untilEnded),
+      Effect.provideService(ProtocolClient.Unanswered, undefined),
       Operation.detached,
       Effect.interruptible,
       Effect.forkIn(scope, { startImmediately: true }),
@@ -308,13 +310,9 @@ export const following = <A, E, R>(
         if (Option.isNone(current)) return Fiber.join(fiber)
         const record = current.value
         const kind = read(what)
-        const answer = Fiber.join(fiber).pipe(
-          Effect.mapError((error) => noReply(error) ? record.timeout(hint(record, kind)()) : error)
-        )
-        return noting(record, kind, record.bound(answer, hint(record, kind)))
+        return noting(record, kind, record.bound(Fiber.join(fiber), hint(record, kind)))
       })
-    )
-  })
+    ))
 
 /** The writes that apply an action's input to the page, which a trace captures the action phase of first. */
 const appliesInput: ReadonlySet<Method> = new Set<Method>(["dispatchInput", "setInputFiles"])

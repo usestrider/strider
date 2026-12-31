@@ -403,6 +403,7 @@ export const observe = (
         // are listed after unregistering, so that a popup opened until then is among them.
         Effect.andThen(unregister),
         Effect.andThen(installing.settled),
+        Effect.tap((stuck) => Effect.sync(() => stuck === undefined ? undefined : removal.gaveUp(stuck))),
         Effect.andThen(pagesNow),
         Effect.flatMap(removal.since)
       )
@@ -460,7 +461,7 @@ export const observe = (
               )
             )
             return BoundedAdapter.following(
-              installing.step(evaluation),
+              installing.step(evaluation, each),
               "the call into the page",
               runtime.model.scope
             )
