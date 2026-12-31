@@ -449,7 +449,7 @@ const hopOf = (state: State, hop: NetworkRequest.HopId): Effect.Effect<RequestEn
     state.ids,
     state.hops,
     hop,
-    () => Kit.unsupported("body.notCollected", "Strider no longer keeps this request: it keeps the last ones finished")
+    () => Kit.unsupported("body.forgotten", "Strider no longer keeps this request: it keeps the last ones finished")
   )
 
 // A collector keeps every body in its scope; Firefox frees one once no collector owns it, so a collection that leaves
@@ -465,20 +465,33 @@ const disownSkipped = (state: State, request: RequestEntry, type: NetworkRequest
   }
 }
 
-const notCollected = (error: Parameters<typeof Kit.protocolError>[0]) =>
-  error.reason._tag === "Rejected"
-    ? Kit.unsupported(
-      "body.notCollected",
-      "Declare BodyCollection before the request starts; BiDi keeps no body otherwise"
-    )
-    : Kit.protocolError(error)
-
 // Firefox keeps no data for a response it serves from its cache, though a collector covers it
 const notKept = () =>
   Kit.unsupported(
     "network.responseBody.fromCache",
     "Firefox keeps no body for a response served from its cache"
   )
+
+/** Why Firefox refused `network.getData`, by the code and message of its error. */
+const refusedData = (error: Parameters<typeof Kit.protocolError>[0], fromCache: boolean) => {
+  if (error.reason._tag !== "Rejected") return Kit.protocolError(error)
+  const { code, description = "" } = error.reason
+  // Firefox reports such a load as finished, and decodes the body only when asked for it, from its cache too
+  if (code === "unknown error" && description.includes("NS_ERROR_INVALID_CONTENT_ENCODING")) {
+    return Kit.unsupported("body.undecodable", "The browser couldn't decode it by its Content-Encoding")
+  }
+  // Its other unavailable data, of an aborted load, is no matter of room
+  if (code === "unavailable network data" && description.includes("(reason: evicted)")) {
+    return Kit.unsupported("body.evicted", "The browser dropped it to make room for later bodies")
+  }
+  if (code !== "no such network data") {
+    return Kit.unsupported("body.refused", `The browser couldn't hand it over: ${description}`)
+  }
+  return fromCache ? notKept() : Kit.unsupported(
+    "body.notCollected",
+    "The browser kept no body: nothing was collecting this page's bodies while the request was in flight"
+  )
+}
 
 const terminalRedirect = () =>
   Kit.unsupported(
@@ -500,7 +513,7 @@ export const responseBody = Effect.fnUntraced(function*(state: State, hop: Netwo
   }
   if (request.terminalRedirect) return yield* Effect.fail(terminalRedirect())
   const result = yield* state.send(Network.getData({ dataType: "response", request: request.bidi })).pipe(
-    Effect.mapError((error) => request.fromCache && error.reason._tag === "Rejected" ? notKept() : notCollected(error)),
+    Effect.mapError((error) => refusedData(error, request.fromCache)),
     Effect.result
   )
   // The native request id is reused: a successor can arrive while getData is in flight.
@@ -516,7 +529,7 @@ export const requestBody = Effect.fnUntraced(function*(state: State, hop: Networ
   const size = request.bodySizes[state.ids.redirectsOf(hop)]
   if (size === 0) return Option.none<Uint8Array>()
   const { bytes } = yield* state.send(Network.getData({ dataType: "request", request: request.bidi })).pipe(
-    Effect.mapError(notCollected)
+    Effect.mapError((error) => refusedData(error, false))
   )
   return Option.some(yield* bytesOf(bytes, "network.getData"))
 })
