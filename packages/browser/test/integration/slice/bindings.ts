@@ -457,6 +457,14 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
             const { origin } = yield* site
             const page = yield* newPage
             const told: Array<string> = []
+            yield* page.goto(fixtureUrl(origin, "<p>one</p>"), { waitUntil: "load" })
+            // Added before the binding, so ahead of anything the binding adds to this open document
+            yield* page.evaluateInMainWorld(() => {
+              const global = window as any
+              addEventListener("pageshow", () => {
+                global.shown = global.told("shown").then(() => "answered")
+              })
+            })
             yield* page.exposeBinding(
               "told",
               { arguments: Schema.Tuple([Schema.String]), result: Schema.Undefined },
@@ -467,13 +475,8 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
                   return text === "waiting" ? Effect.never : Effect.succeed(undefined)
                 })
             )
-            yield* page.goto(fixtureUrl(origin, "<p>one</p>"), { waitUntil: "load" })
             yield* page.evaluateInMainWorld(() => {
-              const global = window as any
-              global.told("waiting")
-              addEventListener("pageshow", () => {
-                global.shown = global.told("shown").then(() => "answered")
-              })
+              ;(window as any).told("waiting")
             })
             yield* leaveFromPage(page, fixtureUrl(origin, "other"))
             assert.strictEqual(Option.getOrThrow(yield* page.back())._tag, "Restored")
