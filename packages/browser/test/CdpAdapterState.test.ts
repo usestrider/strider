@@ -19452,11 +19452,13 @@ describe("CDP carried header lifetime", () => {
   const continued = Effect.fnUntraced(function*() {
     const jobs = new Set(["job-1.0"])
     const asked: Array<string> = []
+    const answered: Array<unknown> = []
     const wire = {
       ...session,
       start: () => Effect.succeed(Effect.succeed({})),
       send: (command: { method: string; params: { requestId?: string } }) =>
         Effect.suspend(() => {
+          if (command.method === "Fetch.continueWithAuth") answered.push(command.params)
           if (command.method !== "Fetch.getResponseBody") return Effect.succeed({})
           asked.push(command.params.requestId!)
           return Effect.fail(
@@ -19548,6 +19550,7 @@ describe("CDP carried header lifetime", () => {
     yield* change("job-1.0", "R")
     assert.isTrue(target.catchesAllRequests)
     return {
+      answered,
       asked,
       change,
       commit,
@@ -19773,6 +19776,91 @@ describe("CDP carried header lifetime", () => {
         assert.isTrue(facts.some((fact) => fact._tag === "HopWithdrawn" && fact.hop === hop))
       }).pipe(Effect.scoped))
   }
+
+  const proxy = {
+    server: "proxy.test:8080",
+    scheme: "http" as const,
+    bypass: [],
+    credentials: { username: "proxy-user", password: Redacted.make("fixture-password") }
+  }
+  /** Each map a pause can leave an authentication record in, and whether it takes proxy credentials to write it. */
+  const records = [
+    { record: "unroutedAuthPauses" as const, proxied: false },
+    { record: "proxyAuth" as const, proxied: true }
+  ]
+
+  for (const { proxied, record } of records) {
+    it.effect(`drops a released redirect's ${record} entry when Chromium lets go of its changed request`, () =>
+      Effect.gen(function*() {
+        const { fail, jobs, page, pause, state, target } = yield* continued()
+        if (proxied) page.context.proxy = proxy
+        yield* fail(true)
+        jobs.delete("job-1.0")
+        jobs.add("job-1.1")
+        yield* pause("job-1.1", `${origin}/elsewhere`, "R", "job-1.0")
+        assert.isTrue(target[record]?.has("job-1.1"))
+        jobs.clear()
+        yield* pause("job-2.0", `${origin}/unrelated`, "other")
+        assert.strictEqual(state.carried.size, 0)
+        assert.isFalse(target[record]?.has("job-1.1"))
+      }).pipe(Effect.scoped))
+
+    for (const kept of ["kept", "already dropped"]) {
+      it.effect(`drops a released redirect's ${record} entry as the history drops its key, its record ${kept}`, () =>
+        Effect.gen(function*() {
+          const { fail, page, pause, state, target } = yield* continued()
+          if (proxied) page.context.proxy = proxy
+          const evict = () => {
+            for (let i = 0; i < Retired.finishedRequests; i++) state.retire(`later ${record} ${kept} ${i}`)
+          }
+          // No header change is carried, so nothing asks Chromium about it
+          state.carried.delete("R")
+          yield* fail(true)
+          if (kept === "already dropped") evict()
+          yield* pause("job-1.1", `${origin}/elsewhere`, "R", "job-1.0")
+          assert.isTrue(target[record]?.has("job-1.1"))
+          evict()
+          assert.isFalse(target[record]?.has("job-1.1"))
+        }).pipe(Effect.scoped))
+    }
+
+    it.effect(`keeps a live request's ${record} entry when Chromium lets go of a change a commit marked`, () =>
+      Effect.gen(function*() {
+        const { commit, jobs, page, pause, state, target } = yield* continued()
+        if (proxied) page.context.proxy = proxy
+        const key = State.requestKey(target, "R")
+        yield* commit
+        state.requests.set(key, { ...state.requests.get(key)!, document: undefined })
+        yield* pause("job-1.1", `${origin}/elsewhere`, "R", "job-1.0")
+        jobs.clear()
+        yield* pause("job-2.0", `${origin}/unrelated`, "other")
+        assert.strictEqual(state.carried.size, 0)
+        assert.isTrue(target[record]?.has("job-1.1"))
+      }).pipe(Effect.scoped))
+  }
+
+  it.effect("provides the proxy's credentials to a released redirect it challenges", () =>
+    Effect.gen(function*() {
+      const { answered, event, fail, handlers, jobs, page, pause, settle } = yield* continued()
+      page.context.proxy = proxy
+      yield* fail(true)
+      jobs.delete("job-1.0")
+      jobs.add("job-1.1")
+      yield* pause("job-1.1", `${origin}/elsewhere`, "R", "job-1.0")
+      yield* pause("job-2.0", `${origin}/unrelated`, "other")
+      handlers.apply("Fetch.authRequired", {
+        requestId: "job-1.1",
+        frameId: "T1",
+        resourceType: "Fetch",
+        request: sent(`${origin}/elsewhere`).request,
+        authChallenge: { source: "Proxy", origin: `http://${proxy.server}`, scheme: "basic", realm: "proxy" }
+      }, event)
+      yield* settle
+      assert.deepStrictEqual(answered, [{
+        requestId: "job-1.1",
+        authChallengeResponse: { response: "ProvideCredentials", ...proxy.credentials }
+      }])
+    }).pipe(Effect.scoped))
 
   it.effect("keeps a released redirect's hop as it pauses again for its response", () =>
     Effect.gen(function*() {
