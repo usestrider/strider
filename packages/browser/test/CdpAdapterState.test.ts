@@ -25082,6 +25082,7 @@ describe("CDP frames of a page the back/forward cache restores", () => {
     /** How Chromium answers `Target.attachToTarget`: at once, refusing, or once the test calls `answer`. */
     const attaching: {
       mode: "attach" | "refuse" | "hold"
+      refuseTarget?: string
       answer: Array<Effect.Effect<void>>
       /** What a session replays before its reply to an enabling command, by `session method`. */
       replays: Record<string, ReadonlyArray<readonly [string, object]>>
@@ -25123,7 +25124,7 @@ describe("CDP frames of a page the back/forward cache restores", () => {
             waitingForDebugger: false,
             targetInfo: info(targetId, targetId === "W" ? "worker" : "iframe", { url: `https://${targetId}.test/` })
           }, command.sessionId).pipe(Effect.andThen(reply({ sessionId })))
-          if (attaching.mode === "attach") yield* answer
+          if (attaching.mode === "attach" && attaching.refuseTarget !== targetId) yield* answer
           else if (attaching.mode === "hold") attaching.answer.push(answer)
           else {yield* browser.receive({
               id: command.id,
@@ -26460,6 +26461,54 @@ describe("CDP frames of a page the back/forward cache restores", () => {
         yield* h.restore
         yield* h.settle
         assert.deepStrictEqual(h.frames(), ["https://inner.test/", "https://outer.test/"])
+      })
+    ))
+
+  it.live("lists both restored cross-site iframes when only the outer attach fails", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        h.attaching.refuseTarget = "outer"
+        yield* h.attachIframe("outer", "T1")
+        yield* h.settle
+        const both = ["https://inner.test/", "https://outer.test/"]
+        assert.deepStrictEqual(h.frames(), both)
+        yield* h.emit("Network.requestWillBeSent", {
+          ...childSent("https://inner.test/held"),
+          frameId: "inner",
+          loaderId: "loader-inner",
+          documentURL: "https://inner.test/"
+        }, "inner")
+        yield* h.settle
+        yield* leave(h, "outer")
+        // The restore brings back the outer iframe, whose auto-attach then brings back the inner one
+        h.attaching.replays["again-outer Target.setAutoAttach"] = [["Target.attachedToTarget", {
+          sessionId: "again-inner",
+          waitingForDebugger: false,
+          targetInfo: {
+            targetId: "inner",
+            type: "iframe",
+            title: "",
+            url: "https://inner.test/",
+            attached: true,
+            parentFrameId: "outer"
+          }
+        }]]
+        yield* h.leaveAndReturn
+        yield* h.emit("Target.attachedToTarget", {
+          sessionId: "again-outer",
+          waitingForDebugger: false,
+          targetInfo: {
+            targetId: "outer",
+            type: "iframe",
+            title: "",
+            url: "https://outer.test/",
+            attached: true,
+            parentFrameId: "T1"
+          }
+        })
+        yield* h.restore
+        yield* h.settle
+        assert.deepStrictEqual(h.frames(), both)
       })
     ))
 
