@@ -3,6 +3,7 @@ import * as Context from "effect/Context"
 import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
+import * as Fiber from "effect/Fiber"
 import * as Option from "effect/Option"
 import type * as MonotonicInstant from "../../MonotonicInstant.ts"
 import * as Protocol from "../../protocol/Protocol.ts"
@@ -38,16 +39,18 @@ export const bounded = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
   })))
 
 /**
- * Runs `each` over the items all at once, started in their order, under one shared five-second budget, so a stalled
- * browser holds teardown for that budget in total, not once per item, and an unanswered item doesn't keep the next
- * from being sent. Inside `bounded`, it gets only what is left of that budget. An item unfinished when it ends fails
- * with the same no-reply error.
+ * Runs `each` over the items in their order, under one shared five-second budget, so a stalled browser holds teardown
+ * for that budget in total, not once per item. Each item starts once the one before it has settled, for
+ * {@link Adapter.turnsMillis} in all; then all that are left start at once, so an unanswered item doesn't keep the
+ * next from being sent. Inside `bounded`, it gets only what is left of that budget. An item unfinished when it ends
+ * fails with the same no-reply error.
  */
 export const boundedEach = <T, A, E, R>(items: ReadonlyArray<T>, each: (item: T) => Effect.Effect<A, E, R>) =>
   Operation.detached(Effect.uninterruptible(Effect.gen(function*() {
     const own = yield* BrowserClock.after(millis)
     const at = Option.match(yield* Until, { onNone: () => own, onSome: (outer) => outer < own ? outer : own })
-    return yield* Effect.forEach(items, (item) =>
+    const together = yield* BrowserClock.after(Adapter.turnsMillis)
+    const run = (item: T) =>
       each(item).pipe(
         Effect.interruptible,
         Effect.provideService(ProtocolClient.CommandDeadline, Option.some(at)),
@@ -64,7 +67,14 @@ export const boundedEach = <T, A, E, R>(items: ReadonlyArray<T>, each: (item: T)
               })
             )
         )
-      ), { concurrency: "unbounded" })
+      )
+    const started: Array<Fiber.Fiber<Exit.Exit<A, E | Protocol.ProtocolError>>> = []
+    for (const item of items) {
+      const fiber = yield* Effect.forkChild(run(item), { startImmediately: true })
+      started.push(fiber)
+      if ((yield* BrowserClock.left(together)) > 0) yield* Fiber.await(fiber).pipe(BrowserClock.until(together))
+    }
+    return yield* Effect.forEach(started, Fiber.join)
   })))
 
 /** An ended transport cannot accept restoration, and is already the caller's failure. */

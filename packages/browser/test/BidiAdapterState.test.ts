@@ -12079,7 +12079,9 @@ for (const front of [false, true]) {
         ),
         Effect.forkChild({ startImmediately: true })
       )
-      // Once all are sent, the one budget they share runs out
+      // Unanswered, they are all sent once their turns run out, and then the one budget they share does
+      while (browser.removals.length < 1) yield* Effect.yieldNow
+      yield* TestClock.adjust("40 millis")
       while (browser.removals.length < 3) yield* Effect.yieldNow
       yield* TestClock.adjust("5 seconds")
       yield* Fiber.join(adding)
@@ -13775,7 +13777,6 @@ it.effect("does not retain a preload removed before its reply timed out", () =>
     const replacing = yield* Declare.declare(state, { _tag: "Browser" }, preload("second")).pipe(Effect.forkChild)
     yield* Deferred.await(removed)
     yield* TestClock.adjust("5 seconds")
-    for (let i = 0; i < 50; i++) yield* Effect.yieldNow
     yield* Fiber.join(replacing)
     assert.deepStrictEqual(state.preloads.map(({ script }) => script).sort(), [...native].sort())
     // The next reconciliation asks again, and Firefox's "no such script" settles the removal.

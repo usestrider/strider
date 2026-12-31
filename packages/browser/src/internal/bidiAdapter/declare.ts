@@ -68,8 +68,10 @@ const noSuchScript = (cause: Cause.Cause<Protocol.ProtocolError>) =>
  * Firefox's "no such script" settles it as removed.
  *
  * Firefox runs preload scripts in the order they were added, and takes one off as it handles the removal, before it
- * answers. So the removals are all sent before any answer, last to first: a document opened partway finds the start
- * of the old order left, which the new scripts complete, and a slow answer doesn't leave a script installed.
+ * answers. So the removals are sent last to first: a document opened partway finds the start of the old order left,
+ * which the new scripts complete. They take turns, since on Linux Firefox holds an answer written straight after
+ * another until the first is acknowledged, about 40 ms, unless a request arrives to carry that acknowledgment. The
+ * turns are limited, so a slow answer doesn't leave a script installed.
  */
 const removePreloads = Effect.fnUntraced(function*(
   state: State,
