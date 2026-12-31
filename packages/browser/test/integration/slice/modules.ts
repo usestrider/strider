@@ -196,28 +196,39 @@ const downloadSite = (hold: boolean) =>
 
 /**
  * A site of its own that holds `/pending` until the case answers it: `/app` has a same-origin iframe that fetches it
- * and shows what it got, `/cross-site` has that iframe on another site, holding a quiet iframe on a third, and every other
- * path answers `server`.
+ * and shows what it got, `/cross-site` has that iframe on another site, holding a quiet iframe on a third, `/cross-site-worker`
+ * has an iframe on another site whose dedicated worker fetches it (`/worker`), and every other path answers `server`.
  */
 const heldSite = Effect.gen(function*() {
   let resolve: (response: http.ServerResponse) => void
   const held = new Promise<http.ServerResponse>((done) => resolve = done)
+  let resolveAgain: (response: http.ServerResponse) => void
+  const heldAgain = new Promise<http.ServerResponse>((done) => resolveAgain = done)
   const pages: Record<string, string> = {
     "/app": `<iframe src="/inner"></iframe>`,
-    "/inner": `<script>fetch("/pending").then((r) => r.text()).then((text) => document.body.append(text))</script>`
+    "/inner": `<script>fetch("/pending").then((r) => r.text()).then((text) => document.body.append(text))</script>`,
+    "/worker": `<script>
+const get = (path) => 'fetch("' + location.origin + path + '").then((r) => r.text()).then((text) => { postMessage(text)'
+const again = location.search === "?again" ? '; ' + get("/again") + ' })' : ''
+const source = get("/pending") + again + ' })'
+const worker = new Worker(URL.createObjectURL(new Blob([source])))
+worker.onmessage = (event) => document.body.append(event.data)
+</script>`
   }
   const server = http.createServer((request, response) => {
     if (request.url === "/pending") return resolve(response)
+    if (request.url === "/again") return resolveAgain(response)
     response.writeHead(200, { "content-type": "text/html; charset=utf-8" })
     const { port } = server.address() as net.AddressInfo
     const crossSite: Record<string, string> = {
       "/cross-site": `<iframe src="http://localhost:${port}/middle"></iframe>`,
+      "/cross-site-worker": `<iframe src="http://localhost:${port}/worker?again"></iframe>`,
       "/middle": `<iframe src="http://a.localhost:${port}/quiet"></iframe>${pages["/inner"]}`
     }
-    response.end(crossSite[request.url!] ?? pages[request.url!] ?? "server")
+    response.end(crossSite[request.url!] ?? pages[request.url!.split("?")[0]!] ?? "server")
   })
   const port = yield* listenOnLoopback(server)
-  return { origin: `http://127.0.0.1:${port}`, held }
+  return { origin: `http://127.0.0.1:${port}`, held, heldAgain }
 })
 
 /** That closing `scope` succeeded; if it failed on the downloads directory, what that directory still held. */
@@ -2760,6 +2771,41 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
                   (yield* page.frames).children.map((child) => child.children.map((frame) => String(frame.url))),
                   [[`${origin.replace("127.0.0.1", "a.localhost")}/quiet`]]
                 )
+              }))
+            }),
+          timeout
+        )
+      }
+
+      if (name === "Chromium") {
+        it.effect(
+          "reports the end of a fetch of a cross-site iframe's worker in flight as its page is restored",
+          () =>
+            Effect.gen(function*() {
+              const { held, heldAgain, origin } = yield* heldSite
+              yield* Effect.scoped(Effect.gen(function*() {
+                const page = yield* SharedContext.newPage
+                const sent = yield* NetworkRequest.next(page, { url: "**/pending" })
+                const sentAgain = yield* NetworkRequest.next(page, { url: "**/again" })
+                yield* page.goto(`${origin}/cross-site-worker`, { waitUntil: "load" })
+                const response = yield* Effect.promise(() => held)
+                const end = yield* NetworkRequest.end(page, yield* sent)
+                yield* page.goto(`${origin}/other`, { waitUntil: "load" })
+                assert.lengthOf(yield* page.workers, 0)
+                response.end("answered")
+                assert.strictEqual(Option.getOrThrow(yield* page.back())._tag, "Restored")
+                assert.lengthOf(yield* page.workers, 1)
+                yield* Expect.toHaveText(page.frame(page.locator("iframe")).locator("body"), /answered/)
+                assert.strictEqual((yield* end.pipe(Deadline.within("5 seconds")))._tag, "Finished")
+                // Sent as the page was restored, and left in flight as it's left again
+                const again = yield* Effect.promise(() => heldAgain)
+                const endAgain = yield* NetworkRequest.end(page, yield* sentAgain)
+                yield* page.goto(`${origin}/other`, { waitUntil: "load" })
+                assert.lengthOf(yield* page.workers, 0)
+                again.end("again")
+                assert.strictEqual(Option.getOrThrow(yield* page.back())._tag, "Restored")
+                assert.lengthOf(yield* page.workers, 1)
+                assert.strictEqual((yield* endAgain.pipe(Deadline.within("5 seconds")))._tag, "Finished")
               }))
             }),
           timeout

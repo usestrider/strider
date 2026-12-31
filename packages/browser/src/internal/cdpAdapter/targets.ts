@@ -131,6 +131,15 @@ const initialProgress = (method: string) =>
 const crash = (method: string) => method === Inspector.targetCrashed.method
 const dialogsOrCrash = (method: string) => crash(method) || dialogs(method)
 const initialProgressOrCrash = (method: string) => crash(method) || initialProgress(method)
+/**
+ * What a cached iframe's session folds at once. Its dedicated worker's requests are heard only on a session enabled
+ * before the page is restored, so the worker's attach can't wait for the iframe's setup.
+ */
+const keptProgress = (method: string, params: unknown) =>
+  initialProgressOrCrash(method) || (method === Target.attachedToTarget.method &&
+    // As received: an attach that won't decode isn't selected, and fails as it's folded
+    (params as { readonly targetInfo?: { readonly type?: unknown } | null } | null | undefined)?.targetInfo?.type ===
+      "worker")
 
 const newTarget = (
   state: State,
@@ -386,8 +395,11 @@ const attached = (
         )
         return
       }
+      // A worker attached under a target whose document is cached is cached with it: its owner is that document,
+      // whatever the page shows now
+      const cached = kind === "worker" && parent?.cached === true
       if (kind === "worker" && parent !== undefined && parentPage !== undefined) {
-        const loaderId = state.navigables.get(parentPage.id)?.document?.loaderId
+        const loaderId = cached ? parent.under : state.navigables.get(parentPage.id)?.document?.loaderId
         const owner = state.workerOwners.get(info.targetId)
         // A target may also auto-attach while a restore is recovering it. Keep one session, belonging to the
         // document that started the worker, even if another traversal superseded the attachment command.
@@ -408,7 +420,9 @@ const attached = (
       const target: TargetEntry = {
         ...newTarget(state, kind, info, session, kind === "worker" ? parentPage : undefined, undefined),
         ownerFrameId: kind === "worker" ? info.parentFrameId : undefined,
-        attachedBy: kind === "worker" ? parent : undefined
+        attachedBy: kind === "worker" ? parent : undefined,
+        under: cached ? parent.under : undefined,
+        cached
       }
       target.event.target = target
       // Made before the worker's main script can pause, which Chromium reports after the attach, and for a service
@@ -439,17 +453,16 @@ const attached = (
       if (kind === "worker") takeOverRequests(state, target)
       // Connect does not await dedicated-worker gates. A page can start intercepting before an already-running
       // worker enables Network, and enabling it cannot replay request starts that have already happened.
-      if (kind === "worker" && !params.waitingForDebugger) {
-        target.workerReady = Deferred.makeUnsafe()
-        markRequestEventGap(state, target)
-      }
+      // A cached one isn't ready until the restore has set it up (`adoptWorkers`)
+      if (kind === "worker" && (cached || !params.waitingForDebugger)) target.workerReady = Deferred.makeUnsafe()
+      if (kind === "worker" && !params.waitingForDebugger) markRequestEventGap(state, target)
       const context = target.page?.context ?? (info.browserContextId === undefined
         ? undefined
         : state.contextsByCdp.get(info.browserContextId))
       if (context !== undefined) state.workerContexts.set(target, context)
-      const gateEffect = context !== undefined
-        ? context.workerGate(state, target, params.waitingForDebugger)
-        : workerGate(state, target, params.waitingForDebugger)
+      const gateEffect = cached
+        ? cachedWorkerGate(target, params.waitingForDebugger)
+        : gateWorker(state, target, params.waitingForDebugger)
       if (state.attachedAtConnect && kind !== "worker") {
         // A connect-time service or shared worker is listed once its sync is done, so `connect` waits for it
         state.connectWorkers.push(session)
@@ -459,24 +472,13 @@ const attached = (
         // service/shared workers unhold their session immediately and run the gate in `Synced.after`. Holding the
         // session until every concurrent gate reply returns parks post-resume worker events in `ingest.held` while
         // replies on other sessions advance past them.
-        const runGate = gateEffect.pipe(
-          Effect.flatMap((synced) => synced.after ?? Effect.void),
-          Effect.catchCause((cause) =>
-            Cause.hasInterruptsOnly(cause)
-              ? Effect.void
-              : Effect.sync(() => state.control.end(session, "modelUnavailable"))
-          ),
-          Effect.ensuring(Effect.sync(() => {
-            if (target.workerReady !== undefined) Deferred.doneUnsafe(target.workerReady, Effect.void)
-          }))
-        )
         state.control.sync(
           session,
           Effect.succeed(
             {
               through: 0,
               apply: Effect.void,
-              after: runGate
+              after: runWorkerGate(state, target, gateEffect, !cached)
             } satisfies ProtocolClient.Synced
           )
         )
@@ -497,6 +499,70 @@ const attached = (
       )
       return
     }
+  }
+}
+
+/** A worker's setup, under what its context declares where it has one (`workerGate`). */
+const gateWorker = (state: State, target: TargetEntry, waiting: boolean) => {
+  const context = state.workerContexts.get(target)
+  return context !== undefined
+    ? context.workerGate(state, target, waiting)
+    : workerGate(state, target, waiting)
+}
+
+/**
+ * What a cached worker's session is sent: enough to hear its requests and the workers it started. Nothing reports a
+ * realm, so the worker isn't listed while another document shows. The rest of its setup waits for the restore
+ * (`adoptWorkers`).
+ */
+const cachedWorkerGate = (target: TargetEntry, waiting: boolean) => {
+  const on = Protocol.on(target.session)
+  return Effect.succeed(
+    {
+      through: 0,
+      apply: Effect.void,
+      after: Effect.all([
+        Network.enable({}).pipe(on, Effect.ignore),
+        autoAttach.pipe(on, Effect.ignore),
+        resume(target.session, waiting)
+      ], { concurrency: "unbounded", discard: true })
+    } satisfies ProtocolClient.Synced
+  )
+}
+
+/**
+ * Runs a worker's gate on its unheld session. The worker is ready once its full gate has run; a cached worker's gate
+ * (`cachedWorkerGate`) leaves it waiting for the one at the restore, or for its session's end.
+ */
+const runWorkerGate = <E>(
+  state: State,
+  target: TargetEntry,
+  gate: Effect.Effect<ProtocolClient.Synced, E>,
+  full: boolean
+) =>
+  gate.pipe(
+    Effect.flatMap((synced) => synced.after ?? Effect.void),
+    Effect.catchCause((cause) =>
+      Cause.hasInterruptsOnly(cause)
+        ? Effect.void
+        : Effect.sync(() => state.control.end(target.session, "modelUnavailable"))
+    ),
+    Effect.ensuring(Effect.sync(() => {
+      if (full && target.workerReady !== undefined) {
+        Deferred.doneUnsafe(target.workerReady, Effect.void)
+      }
+    }))
+  )
+
+/** Sets up the workers cached with a restored iframe, and those they started, on the sessions they have. */
+const adoptWorkers = (state: State, parent: TargetEntry) => {
+  for (const worker of state.targets.values()) {
+    if (worker.kind !== "worker" || worker.attachedBy !== parent || worker.cached !== true || worker.ended) continue
+    worker.cached = false
+    state.buffer.later(
+      Effect.forkIn(runWorkerGate(state, worker, gateWorker(state, worker, false), true), state.cleanupScope)
+    )
+    adoptWorkers(state, worker)
   }
 }
 
@@ -695,7 +761,7 @@ const attachedKept = (
   state.control.sync(
     session,
     snapshot(state, target, kept.page, false, true, true, Effect.void, true).pipe(Effect.scoped),
-    initialProgressOrCrash
+    keptProgress
   )
   if (kept.restored === true) adopt(state, kept)
 }
@@ -742,6 +808,7 @@ const adopt = (state: State, kept: KeptFrame, heard?: Array<Deferrable>): boolea
   if (heard === undefined) { for (const event of said) event.fold() }
   else heard.push(...said)
   state.buffer.later(Effect.forkIn(applyMissedFocus(state, target), state.cleanupScope))
+  adoptWorkers(state, target)
   return true
 }
 
@@ -763,9 +830,10 @@ const adoptKept = (state: State, page: PageEntry, loaderId: string | undefined, 
 
 /**
  * Ends the workers attached under a target whose document is cached again, the innermost first. Each is still
- * remembered as its document's, so the next restore attaches it anew.
+ * remembered as its document's. Returns the ones the target attached itself.
  */
 const endWorkers = (state: State, parent: TargetEntry) => {
+  const ended: Array<Target.TargetID> = []
   for (const worker of Array.from(state.targets.values())) {
     if (worker.kind !== "worker" || worker.attachedBy !== parent) continue
     endWorkers(state, worker)
@@ -774,12 +842,18 @@ const endWorkers = (state: State, parent: TargetEntry) => {
     endTarget(state, worker, new Protocol.SessionEnded({ why: "detached" }))
     if (owner !== undefined) state.workerOwners.set(worker.targetId as Target.TargetID, owner)
     state.buffer.later(Target.detachFromTarget({ sessionId }).pipe(Protocol.on(parent.session), Effect.ignore))
+    ended.push(worker.targetId as Target.TargetID)
   }
+  return ended
 }
 
 /**
  * A restored iframe's idle session detached: its page was left again, or the iframe moved to its parent's renderer. The
  * kept session, still attached, isn't told of a page being left; for a move, its own detach follows.
+ *
+ * Its dedicated workers' sessions, which would go on reporting their realms, are ended, and the workers are attached
+ * again on the kept session as cached ones, which hear their requests. A worker one of them started comes with its
+ * auto-attach. The attach fails for a worker that is gone, as when the iframe is moving.
  */
 const cacheAgain = (state: State, kept: KeptFrame) => {
   const target = kept.target
@@ -789,7 +863,11 @@ const cacheAgain = (state: State, kept: KeptFrame) => {
   for (const inside of state.keptFrames.values()) {
     if (inside.page === kept.page && inside.parentFrameId === kept.targetId) cacheAgain(state, inside)
   }
-  endWorkers(state, target)
+  for (const targetId of endWorkers(state, target)) {
+    state.buffer.later(
+      Target.attachToTarget({ targetId, flatten: true }).pipe(Protocol.on(target.session), Effect.ignore)
+    )
+  }
   dropInput(state, target)
   const frame = target.frame
   if (frame !== undefined && !frame.removed && frame.parent !== undefined && frame.owner === target) {
