@@ -3346,6 +3346,21 @@ export const engine = (backend: Backend) =>
             }), timeout)
         }
 
+        // The scroll to the end leaves the target free until the page's scroll handler covers it there, and uncovers
+        // the centre, which looked covered
+        it.effect("goes on through the alignments when a scroll handler covers the one that looked free", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(
+              backend,
+              `<!doctype html><style>body{margin:0}div.cover{position:fixed;left:0;width:200px;background:red}</style><div id="s" style="width:200px;height:200px;overflow:auto"><div style="height:1000px"></div><button id="go" style="display:block;width:100%;height:40px;border:0;padding:0">Go</button><div style="height:1000px"></div></div><div class="cover" style="top:0;height:60px"></div><div class="cover" id="middle" style="top:60px;height:80px"></div><div class="cover" id="bottom" style="top:140px;height:60px;display:none"></div><script>s.scrollTop=920;s.onscroll=()=>{if(s.scrollTop===840){bottom.style.display="block";middle.style.display="none"}}</script>`
+            )
+            const response = yield* send({ ...point(2), cap: 10_000 })
+            assert(response._tag === "Ready", JSON.stringify(response))
+            const scrollTop = yield* call(`() => String(document.getElementById("s").scrollTop)`, [])
+            assert(scrollTop._tag === "Value" && scrollTop.value.type === "string")
+            assert.strictEqual(scrollTop.value.value, "920")
+          }), timeout)
+
         it.effect("refuses an action when rendering never arrives, even with an initial rectangle", () =>
           Effect.gen(function*() {
             const { send } = yield* open(
@@ -3645,7 +3660,7 @@ export const engine = (backend: Backend) =>
               globalThis[Symbol.for("@usestrider/browser/clock/real")].requestAnimationFrame = () => 0
             }`
           )
-          return Effect.fnUntraced(function*(selector: string, samples?: Engine.MeasureSamples) {
+          return Effect.fnUntraced(function*(selector: string, samples?: Engine.StabilitySamples) {
             const result = yield* call(
               `async (json) => {
                 const pending = globalThis[Symbol.for(${JSON.stringify(Engine.installKey)})].run(json)
@@ -9842,7 +9857,6 @@ document.getElementById("outer").attachShadow({ mode: "open" }).innerHTML =
                 reason: { _tag: "NoMatch" },
                 history: [],
                 scrolled: false,
-                alignment: 0,
                 checked: false
               },
               value: { _tag: "Read", value: "Red" }

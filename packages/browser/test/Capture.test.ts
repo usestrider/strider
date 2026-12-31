@@ -124,7 +124,7 @@ const unmeasured = {
   checked: true
 }
 
-const samples: Engine.MeasureSamples = {
+const samples: Engine.StabilitySamples = {
   element: "1:1",
   box: { x: 0.1, y: 0, width: 10, height: 10 },
   still: 2,

@@ -1406,7 +1406,7 @@ export type FrameBox = {
   readonly height: number
 }
 
-type FrameSamples = ReadonlyArray<Engine.MeasureSamples | undefined>
+type FrameSamples = ReadonlyArray<Engine.StabilitySamples | undefined>
 
 /** What earlier rounds saw of the iframes on the way. */
 export interface FrameEvidence {
@@ -2067,7 +2067,7 @@ const sampleFrames = Effect.fnUntraced(function*(
     )
   }, { concurrency: "unbounded" })
   const seen: Array<FrameBox> = []
-  const samples: Array<Engine.MeasureSamples | undefined> = []
+  const samples: Array<Engine.StabilitySamples | undefined> = []
   let moving: Extract<Engine.Response, { _tag: "NotReady" }> | undefined
   for (const [index, { answer, gone }] of answers.entries()) {
     if (answer?._tag === "Ready" && answer.box !== undefined) {

@@ -548,12 +548,14 @@ export type Request =
     readonly stability?: string
     /**
      * Where the cycle of scroll alignments for a covered target stands, as an earlier round of the action
-     * answered it (`NotReady.alignment`).
-     * @default 0
+     * answered it (`NotReady.alignment`). Absent until a round finds the target covered.
      */
     readonly alignment?: number
-    /** For `Measure`: the samples the capture's last round answered (`NotReady.samples`), for this one to go on from. */
-    readonly samples?: MeasureSamples
+    /**
+     * The samples the last round of the attempt, or of the capture, answered (`NotReady.samples`), for this one to go
+     * on from.
+     */
+    readonly samples?: StabilitySamples
   }
   /**
    * Removes the guard an action armed, and says whether it stopped the gesture: only the guard `guard` names, so a
@@ -838,11 +840,11 @@ const NormalizedStep = Schema.Union([
 ])
 
 /**
- * What a measure's round that ended not ready has sampled of the element's box. The capture carries it to its next
- * round, and the engine keeps none of it, so samples taken on a timer the browser throttles, as in an iframe out of
- * view, add up across rounds.
+ * What a round that ended not ready has sampled of the element's box. The action or capture carries it to its next
+ * round, and the engine keeps none of it, so samples add up across rounds too short to take them all, as when frames
+ * come far apart or a timer is throttled in an iframe out of view.
  */
-export const MeasureSamples = Schema.Struct({
+export const StabilitySamples = Schema.Struct({
   /** The element sampled, by an id only the engine that gave it knows. */
   element: Schema.String,
   /** Its box at the last sample. */
@@ -856,7 +858,7 @@ export const MeasureSamples = Schema.Struct({
   /** When the last sample was taken, by the page's clock, so a timer sample waits a full interval from it. */
   sampledAt: Schema.Number
 })
-export type MeasureSamples = typeof MeasureSamples.Type
+export type StabilitySamples = typeof StabilitySamples.Type
 
 export const Response = Schema.Union([
   Schema.TaggedStruct("Validation", { lines: Schema.Array(Schema.String) }),
@@ -903,8 +905,8 @@ export const Response = Schema.Union([
      * even with rendered disabled; an observed blocker or established instability does.
      */
     checked: Schema.Boolean,
-    /** For `Measure`, once it has sampled a box: what the next round goes on from, if the capture sends it back. */
-    samples: Schema.optionalKey(MeasureSamples)
+    /** Once a round that checks stability has sampled a box: what the next round goes on from, if it is sent back. */
+    samples: Schema.optionalKey(StabilitySamples)
   }),
   Schema.TaggedStruct("Final", { final: Final }),
   Schema.TaggedStruct("Guarded", {
@@ -7761,18 +7763,31 @@ export function engine(
    */
   const coverAlignments = ["end", "center", "start"] as const
   // It leaves `scrolled`, which says the target was scrolled into view, and allows that scroll once a round.
-  // With an explicit position, the point is aligned rather than the element.
+  // With an explicit position, the point is aligned rather than the element. An action's first covered check tries
+  // every alignment at once, with no rendering update between them, and stays at the first where the pointer would hit
+  // the target, or at the first of the cycle when none would. A later one takes the next alignment without looking, so
+  // a cover a page's script moves after a scroll has its updates to move at every alignment.
   const scrollAside = (
     element: Element,
     position: { readonly x: number; readonly y: number } | null,
     inherited: Clip | undefined,
     frameOrigin: { readonly x: number; readonly y: number } | undefined,
-    state: { alignment: number }
+    state: { alignment: number | undefined }
   ) => {
-    const alignment = coverAlignments[state.alignment % coverAlignments.length]!
-    if (position === null) scrollIntoView(element, alignment, alignment)
-    else scrollToPoint(element, position, inherited, frameOrigin, alignment)
-    state.alignment = (state.alignment + 1) % coverAlignments.length
+    const scrollTo = (index: number) => {
+      const alignment = coverAlignments[index]!
+      if (position === null) scrollIntoView(element, alignment, alignment)
+      else scrollToPoint(element, position, inherited, frameOrigin, alignment)
+      state.alignment = (index + 1) % coverAlignments.length
+    }
+    if (state.alignment !== undefined) return scrollTo(state.alignment)
+    for (let index = 0; index < coverAlignments.length; index++) {
+      scrollTo(index)
+      const point = actionPoints(element, position, inherited, true)[0]
+      const hit = point === undefined ? null : hitTarget(point.x, point.y)
+      if (hit !== null && flatContains(pointerRecipient(element), hit)) return
+    }
+    scrollTo(0)
   }
 
   /**
@@ -9029,14 +9044,14 @@ export function engine(
   const createAction = (request: Extract<Request, { op: "act" }>) => {
     const previous = stability !== null && request.stability === stability.token ? stability : null
     stability = null
-    return {
+    const state = {
       previous,
       end: now() + request.cap,
       history: [] as Array<NotReady>,
       seen: new Set<string>(),
       last: { _tag: "NoMatch" } as NotReady,
       scrolled: false,
-      alignment: request.alignment ?? 0,
+      alignment: request.alignment,
       frames: 0,
       sampled: false,
       /** Set once a measure's document rendered no frame for `measureInterval`: later samples wait on the timer. */
@@ -9054,6 +9069,11 @@ export function engine(
       stopped: false,
       cancelObservation: undefined as (() => void) | undefined
     }
+    // A blocked frame's round takes no rendering update, so it has no new sample to add to the carried ones
+    if (request.samples !== undefined && request.diagnoseBlockedFrame !== true) {
+      resumeSamples(request, state, request.samples)
+    }
+    return state
   }
   type ActionState = ReturnType<typeof createAction>
   /** Starts the stability check's samples over. */
@@ -9070,15 +9090,28 @@ export function engine(
     }
     state.last = reason
   }
-  const actionTimeout = (_request: Extract<Request, { op: "act" }>, state: ActionState): Response => ({
-    _tag: "NotReady",
-    reason: state.last,
-    history: state.history,
-    scrolled: state.scrolled,
-    alignment: state.alignment,
-    // Sampling a stability baseline is progress, not failure evidence. Only noteAction records evidence.
-    checked: state.history.length > 0
-  })
+  const actionTimeout = (request: Extract<Request, { op: "act" }>, state: ActionState): Response => {
+    const { box, tracked } = state
+    return {
+      _tag: "NotReady",
+      reason: state.last,
+      history: state.history,
+      scrolled: state.scrolled,
+      ...(state.alignment === undefined ? {} : { alignment: state.alignment }),
+      // Sampling a stability baseline is progress, not failure evidence. Only noteAction records evidence.
+      checked: state.history.length > 0,
+      ...(request.checks.stable === 0 || tracked === null || box === null ? {} : {
+        samples: {
+          element: sampledId(tracked),
+          box: { x: box.x, y: box.y, width: box.width, height: box.height },
+          still: state.still,
+          taken: state.taken,
+          timed: state.timed,
+          sampledAt: state.sampledAt
+        }
+      })
+    }
+  }
 
   const actionFrameTimeout = (request: Extract<Request, { op: "act" }>, state: ActionState): Response => {
     if (request.checks.rendered && state.frames === 0 && request.cap >= 100) {
@@ -9346,25 +9379,25 @@ export function engine(
   }
 
   /**
-   * The id a measure's samples name each element by. It carries the engine's `generation`, so another document's
+   * The id a round's samples name each element by. It carries the engine's `generation`, so another document's
    * engine doesn't know it, and it isn't one of the `refs` a snapshot hands out.
    */
-  const measuredIds = new WeakMap<Element, string>()
-  let measuredCount = 0
-  const measuredId = (element: Element): string => {
-    let id = measuredIds.get(element)
+  const sampledIds = new WeakMap<Element, string>()
+  let sampledCount = 0
+  const sampledId = (element: Element): string => {
+    let id = sampledIds.get(element)
     if (id === undefined) {
-      id = `${generation}:${++measuredCount}`
-      measuredIds.set(element, id)
+      id = `${generation}:${++sampledCount}`
+      sampledIds.set(element, id)
     }
     return id
   }
 
   /** Goes on from an earlier round's samples, if the one match is still the element they are of. */
-  const resumeMeasure = (
+  const resumeSamples = (
     request: Extract<Request, { op: "act" }>,
     state: ActionState,
-    samples: MeasureSamples
+    samples: StabilitySamples
   ) => {
     treeScope = {}
     let found: ReadonlyArray<Element>
@@ -9375,7 +9408,7 @@ export function engine(
       treeScope = null
     }
     const element = found[0]
-    if (found.length !== 1 || element === undefined || measuredIds.get(element) !== samples.element) return
+    if (found.length !== 1 || element === undefined || sampledIds.get(element) !== samples.element) return
     state.tracked = element
     state.box = samples.box
     state.still = samples.still
@@ -9386,25 +9419,7 @@ export function engine(
     state.sampled = true
   }
 
-  const act = async (request: Extract<Request, { op: "act" }>): Promise<Response> => {
-    const state = createAction(request)
-    const measure = request.action._tag === "Measure"
-    if (measure && request.samples !== undefined) resumeMeasure(request, state, request.samples)
-    const response = await actRounds(request, state)
-    const { box, tracked } = state
-    if (!measure || response._tag !== "NotReady" || tracked === null || box === null) return response
-    return {
-      ...response,
-      samples: {
-        element: measuredId(tracked),
-        box: { x: box.x, y: box.y, width: box.width, height: box.height },
-        still: state.still,
-        taken: state.taken,
-        timed: state.timed,
-        sampledAt: state.sampledAt
-      }
-    }
-  }
+  const act = (request: Extract<Request, { op: "act" }>): Promise<Response> => actRounds(request, createAction(request))
 
   /**
    * Whether a call applying an action in a frame ends at the blocker it found, so the action is routed again: how the
@@ -12442,7 +12457,12 @@ function cooperativeEngine(helpers: ReturnType<ReturnType<typeof engine>["cooper
         })
         session.expireEvidence = () => cancelFrame(frame)
       }
-      if (command.request.op === "act" && command.request.checks.rendered && command.request.checks.stable === 0) {
+      // A round that goes on from carried samples takes its first one after a rendering update
+      if (
+        command.request.op === "act" &&
+        (command.request.checks.rendered && command.request.checks.stable === 0 ||
+          command.request.samples !== undefined)
+      ) {
         if (!(await wait(session, false))) return stopped(session)
       }
       return check(session)
@@ -12496,7 +12516,8 @@ function cooperativeEngine(helpers: ReturnType<ReturnType<typeof engine>["cooper
     if (command.frameInert !== undefined) session.request = { ...session.request, frameInert: command.frameInert }
     if (command.decision === "invalidate" && session.request.op === "act") {
       // Do not consume a stale shared capture token when a callback has changed DOM/focus/scroll.
-      const { clip: _clip, frameOrigin: _frameOrigin, stability: _capture, ...fresh } = session.request
+      const { clip: _clip, frameOrigin: _frameOrigin, samples: _samples, stability: _capture, ...fresh } =
+        session.request
       session.request = {
         ...fresh,
         ...(command.clip === undefined ? {} : { clip: command.clip }),
