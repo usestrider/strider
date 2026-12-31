@@ -15,12 +15,14 @@ import * as Stream from "effect/Stream"
 import * as SubscriptionRef from "effect/SubscriptionRef"
 import * as Deadline from "../Deadline.ts"
 import * as Diagnostics from "../Diagnostics.ts"
+import * as Protocol from "../protocol/Protocol.ts"
 import * as Reason from "../Reason.ts"
 import * as Target from "../Target.ts"
 import * as Url from "../Url.ts"
 import * as WebSocketRoute from "../WebSocketRoute.ts"
 import * as Adapter from "./adapter.ts"
 import * as BaseUrl from "./baseUrl.ts"
+import * as BoundedAdapter from "./boundedAdapter.ts"
 import * as BrowserClock from "./browserClock.ts"
 import * as Events from "./events.ts"
 import * as Handlers from "./handlers.ts"
@@ -46,19 +48,32 @@ const installations = new WeakMap<
   }>
 >()
 
+/** Whether a command to the page got no reply, as it came from the adapter or as a route reports it. */
+const gotNoReply = (error: unknown): boolean =>
+  BoundedAdapter.noReply(error) || (WebSocketRoute.isWebSocketRouteError(error) &&
+    error.reason._tag === "BackendFailure" && Protocol.isProtocolError(error.reason.cause) &&
+    error.reason.cause.reason._tag === "NoReply")
+
+/** Whether the realm, or what holds it, is gone, which takes its script with it. */
+const gone = (error: unknown): boolean =>
+  Target.isTargetGone(error) || (error instanceof Adapter.AdapterError && error.reason._tag === "Gone")
+
 /**
  * Takes a script out of the realms noticed of it, page by page, in two passes around the end of its registration:
  * `known` visits those noticed before, so that no page keeps the script while the registration ends, which waits for
  * every page; `since` visits those noticed after, once the adapter has delivered what the browser sent. A page that
- * doesn't answer is given up at its first realm and isn't asked for what the browser has sent, and those with a dialog
- * open come last and together, so that several cost one wait.
+ * doesn't answer a command is given up at its first such realm and isn't asked for what the browser has sent, and
+ * those with a dialog open come last and together, so that several cost one wait. Any other failure leaves the walk
+ * going on.
  */
 export const realmRemoval = (runtime: Runtime.Runtime, options: {
   /** The realms noticed, read again on each pass. */
   readonly realms: () => Iterable<Target.RealmId>
   readonly pageOf: (realm: Target.RealmId) => Model.PageEntry | undefined
-  /** Takes the script out of one realm, returning whether its page answered. */
-  readonly remove: (realm: Target.RealmId) => Effect.Effect<boolean>
+  /** Takes the script out of one realm. */
+  readonly remove: (realm: Target.RealmId) => Effect.Effect<void, unknown>
+  /** What a failed removal is reported as. */
+  readonly failure: string
   /** How long, in milliseconds, a page still opening is waited for. */
   readonly budget: number
 }) => {
@@ -71,7 +86,13 @@ export const realmRemoval = (runtime: Runtime.Runtime, options: {
     for (const realm of realms()) {
       if (visited.has(realm) || !owns(options.pageOf(realm))) continue
       visited.add(realm)
-      if (!(yield* options.remove(realm))) return false
+      const result = yield* options.remove(realm).pipe(Effect.exit)
+      if (Exit.isSuccess(result)) continue
+      if (Cause.hasInterruptsOnly(result.cause)) return yield* Effect.interrupt
+      const error = Option.getOrUndefined(Exit.findErrorOption(result))
+      if (gone(error)) continue
+      yield* Handlers.report(options.failure, result.cause)
+      if (gotNoReply(error)) return false
     }
     return true
   })
@@ -1245,7 +1266,6 @@ export const register = <E, R>(
       live = false
       const acknowledged = new Set<Target.RealmId>()
       const goneRealms = new Map<Target.RealmId, Target.CloseReason>()
-      // Returns whether the realm's page answered
       const removeFrom = Effect.fnUntraced(function*(realm: Target.RealmId) {
         const state = realmStates.get(realm)
         const removal = evaluate(realm, Shim.command(token, { type: "remove" }), state)
@@ -1256,28 +1276,23 @@ export const register = <E, R>(
         // Held by a closing page, the removal stays unconfirmed
         if (Exit.isSuccess(result)) {
           if (!result.value) acknowledged.add(realm)
-        } else if (Cause.hasInterruptsOnly(result.cause)) return yield* Effect.interrupt
-        else {
-          const error = Option.getOrUndefined(Exit.findErrorOption(result))
-          if (Target.isTargetGone(error)) {
-            if (error.target._tag === "Realm" && error.target.id === realm) {
-              goneRealms.set(realm, error.reason)
-              if (state !== undefined) {
-                state.reason ??= endReason(state, error.reason)
-                state.retired = true
-              }
-            }
-          } else {
-            yield* Handlers.report("WebSocket routing cleanup could not confirm draining", result.cause)
-            return false
+          return
+        }
+        const error = Option.getOrUndefined(Exit.findErrorOption(result))
+        if (Target.isTargetGone(error) && error.target._tag === "Realm" && error.target.id === realm) {
+          goneRealms.set(realm, error.reason)
+          if (state !== undefined) {
+            state.reason ??= endReason(state, error.reason)
+            state.retired = true
           }
         }
-        return true
+        return yield* Effect.failCause(result.cause)
       })
       const removal = realmRemoval(runtime, {
         realms: () => realms,
         pageOf: (realm) => realmStates.get(realm)?.page ?? ownerPage(realm),
         remove: removeFrom,
+        failure: "WebSocket routing cleanup could not confirm draining",
         budget: Duration.toMillis(budget)
       })
       const pagesNow = page === undefined

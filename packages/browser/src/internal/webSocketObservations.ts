@@ -2,11 +2,13 @@
  * Watching a context's or a page's WebSockets through the page script (`webSocketShim.ts`), whose reports become
  * the model's connections, as a browser's own reports do.
  */
+import * as Cause from "effect/Cause"
 import * as Deferred from "effect/Deferred"
 import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import * as Encoding from "effect/encoding/Base64"
 import * as Exit from "effect/Exit"
+import * as Fiber from "effect/Fiber"
 import * as Option from "effect/Option"
 import * as Queue from "effect/Queue"
 import * as Result from "effect/Result"
@@ -343,17 +345,32 @@ export const observe = (
     const unregister = Effect.suspend(() => Scope.close(registration, Exit.void)).pipe(
       Effect.catchCause((cause) => Handlers.report("WebSocket observation unregistration failed", cause))
     )
-    const removeFrom = (realm: Target.RealmId) =>
-      command(realm, { type: "remove" }).pipe(
-        Effect.as(true),
-        Effect.catchCause((cause) => Effect.as(Handlers.report("WebSocket observation removal failed", cause), false))
+    /** Releases what the registration holds, once, whether or not its removal ran. */
+    let tornDown: Deferred.Deferred<void> | undefined
+    const teardown = Effect.suspend(() => {
+      if (tornDown !== undefined) return Deferred.await(tornDown)
+      const done = tornDown = Deferred.makeUnsafe<void>()
+      live = false
+      return unregister.pipe(
+        Effect.ensuring(Effect.suspend(() => {
+          accepting = false
+          return Scope.close(bridgeScope, Exit.void)
+        })),
+        Effect.ensuring(Effect.suspend(() => Effect.forEach([...handles.keys()], release, { discard: true }))),
+        Effect.ensuring(Scope.close(scope, Exit.void)),
+        Effect.ensuring(Effect.suspend(() => Effect.forEach([...owned], (release) => release, { discard: true }))),
+        Effect.ensuring(Deferred.succeed(done, undefined)),
+        Operation.detached,
+        Effect.uninterruptible
       )
+    })
     const cleanup = Effect.suspend(() => {
       live = false
       const removal = Routes.realmRemoval(runtime, {
         realms: () => handles.keys(),
         pageOf: (realm) => Option.getOrUndefined(runtime.model.realmPage(realm)),
-        remove: removeFrom,
+        remove: (realm) => command(realm, { type: "remove" }),
+        failure: "WebSocket observation removal failed",
         budget: Duration.toMillis(budget)
       })
       const pagesNow = page === undefined
@@ -380,23 +397,33 @@ export const observe = (
         // are listed after unregistering, so that a popup opened until then is among them.
         Effect.andThen(unregister),
         Effect.andThen(pagesNow),
-        Effect.flatMap(removal.since),
-        Effect.ensuring(unregister),
-        Effect.ensuring(Effect.suspend(() => {
-          accepting = false
-          return Scope.close(bridgeScope, Exit.void)
-        })),
-        Effect.ensuring(Effect.suspend(() => Effect.forEach([...handles.keys()], release, { discard: true }))),
-        Effect.ensuring(Scope.close(scope, Exit.void)),
-        Effect.ensuring(Effect.suspend(() => Effect.forEach([...owned], (release) => release, { discard: true })))
+        Effect.flatMap(removal.since)
       )
-    }).pipe(Operation.detached)
-    let removing: Deferred.Deferred<void> | undefined
-    const remove = Effect.suspend(() => {
-      if (removing !== undefined) return Deferred.await(removing)
-      const done = removing = Deferred.makeUnsafe<void>()
-      return cleanup.pipe(Effect.ensuring(Deferred.succeed(done, undefined)))
-    })
+    }).pipe(Effect.ensuring(teardown), Operation.detached)
+    // Runs apart from its callers, so that interrupting one neither cuts it short nor lets another return early
+    let removing: Fiber.Fiber<void, never> | undefined
+    const joinRemoval = (fiber: Fiber.Fiber<void, never>) =>
+      Fiber.await(fiber).pipe(
+        Effect.flatMap((exit) =>
+          Exit.isSuccess(exit)
+            ? Effect.void
+            // As when its scope had already closed, so that it never started
+            : Cause.hasInterruptsOnly(exit.cause)
+            ? teardown
+            : Effect.failCause(exit.cause)
+        )
+      )
+    const remove: Effect.Effect<void> = Effect.suspend(() =>
+      removing === undefined
+        ? cleanup.pipe(
+          Effect.forkIn(runtime.model.scope),
+          Effect.flatMap((fiber) => {
+            removing = fiber
+            return joinRemoval(fiber)
+          })
+        )
+        : joinRemoval(removing)
+    )
     yield* Effect.addFinalizer(() => remove)
     const declarationScope: Adapter.DeclarationScope = page === undefined
       ? { _tag: "UserContext", context: entry.id }
@@ -515,9 +542,11 @@ export const register = (
     watching.set(owner, (watching.get(owner) ?? 0) + 1)
     let removed = false
     const release = Effect.suspend(() => {
-      if (removed) return Effect.void
-      removed = true
-      watching.set(owner, (watching.get(owner) ?? 1) - 1)
+      // Counted out once; every caller waits for the removal
+      if (!removed) {
+        removed = true
+        watching.set(owner, (watching.get(owner) ?? 1) - 1)
+      }
       return remove
     })
     yield* Effect.addFinalizer(() => release)

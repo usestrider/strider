@@ -1119,9 +1119,9 @@ for (const [name, backend] of backends) {
               }
               const route = yield* page.routeWebSocket("**/ws-echo", answer("removed"), options)
               if (keep) yield* page.routeWebSocket("**/ws-kept", answer("kept"), options)
-              // Two timers, offset, each add an iframe every few milliseconds until there are 60, and one goes on at a slower
-              // rate, at most 500 in all: a removal takes Firefox some 40 ms a document, so at the fast rate it would not
-              // return before the page stopped. Resolves once five are in.
+              // Two timers, offset, each add an iframe every few milliseconds until there are 30, and one goes on every
+              // 100 ms, at most 500 in all: a removal takes Firefox some 40 ms a document, so at the fast rate it would
+              // still be at work as the page reached 500. Resolves once five are in.
               yield* page.evaluateInMainWorld(() =>
                 new Promise<void>((resolve) => {
                   const state = window as any
@@ -1130,8 +1130,8 @@ for (const [name, backend] of backends) {
                     if (state.stop === true || state.added >= 500) return
                     document.body.append(document.createElement("iframe"))
                     if (++state.added === 5) resolve()
-                    if (state.added < 60) setTimeout(add, 5, timer)
-                    else if (timer === 0) setTimeout(add, 25, timer)
+                    if (state.added < 30) setTimeout(add, 5, timer)
+                    else if (timer === 0) setTimeout(add, 100, timer)
                   }
                   add(0)
                   setTimeout(add, 2, 1)

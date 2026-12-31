@@ -11,7 +11,7 @@ import * as Option from "effect/Option"
 import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
 import * as TestClock from "effect/testing/TestClock"
-import type * as Adapter from "../src/internal/adapter.ts"
+import * as Adapter from "../src/internal/adapter.ts"
 import * as Kit from "../src/internal/adapterKit.ts"
 import * as Handles from "../src/internal/handles.ts"
 import * as Operation from "../src/internal/operation.ts"
@@ -1783,3 +1783,56 @@ it.effect("keeps the closed browser's reason when a message handler fails about 
     () =>
       Effect.succeed({ _tag: "Value", value: { type: "undefined" } })
   ))
+
+it.effect("goes on to the next document when the browser rejects a route's removal from one", () => {
+  const first = Target.RealmId.make("first")
+  const second = Target.RealmId.make("second")
+  const visited: Array<Target.RealmId> = []
+  return harness(
+    (getBridge, emit) =>
+      Effect.gen(function*() {
+        const context = yield* Browser.newContext()
+        const registration = yield* context.routeWebSocket("**", (socket) => socket.fail, { implementation: "script" })
+        const page = yield* context.newPage
+        const pageState = yield* Handles.page(page).entry.state.get
+        if (pageState.status._tag !== "Open") return yield* Effect.die("expected open page")
+        for (const realm of [first, second]) {
+          yield* emit({
+            _tag: "RealmAdded",
+            realm,
+            origin: "null",
+            kind: {
+              _tag: "Window",
+              navigable: page.id,
+              document: pageState.status.document.id,
+              world: { _tag: "Main" }
+            }
+          })
+          yield* getBridge().captured(realm, `${realm}-shim` as Adapter.HandleId)
+        }
+        yield* registration.remove
+        assert.deepStrictEqual(visited, [first, second])
+      }),
+    (realm) =>
+      Effect.suspend(() => {
+        visited.push(realm)
+        return realm === first
+          ? Effect.fail(
+            new Adapter.AdapterError({
+              reason: {
+                _tag: "Protocol",
+                error: new Protocol.ProtocolError({
+                  reason: new Protocol.Rejected({
+                    method: "Runtime.callFunctionOn",
+                    reason: "Unrecognized",
+                    code: -32000,
+                    description: "rejected"
+                  })
+                })
+              }
+            })
+          )
+          : Effect.succeed({ _tag: "Value" as const, value: { type: "undefined" as const } })
+      })
+  )
+})
