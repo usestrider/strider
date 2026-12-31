@@ -26873,6 +26873,175 @@ describe("CDP records of requests with no reported end", () => {
       assert.lengthOf(facts.filter((fact) => fact._tag === "ConnectionClosed"), 1)
     }).pipe(Effect.scoped))
 
+  /** `left`, with a socket opened and an EventSource opened on any of its targets. */
+  const connected = Effect.fnUntraced(function*() {
+    const context = yield* left()
+    const { event, facts, handlers, state } = context
+    const socket = (on: State.TargetEntry = context.target, requestId = "S1") =>
+      handlers.apply("Network.webSocketCreated", { requestId, url: "ws://localhost/ws" }, { ...event, target: on })
+    const stream = (requestId = "R1") => {
+      handlers.apply("Network.requestWillBeSent", {
+        ...sent(`${origin}/events`),
+        requestId,
+        type: "EventSource"
+      }, event)
+      message(requestId)
+    }
+    const message = (requestId = "R1") =>
+      handlers.apply(
+        "Network.eventSourceMessageReceived",
+        { requestId, timestamp: 1, eventName: "message", eventId: "", data: "one" },
+        event
+      )
+    const ends = () =>
+      Effect.as(state.buffer.flush, 0).pipe(
+        Effect.map(() =>
+          facts.flatMap((fact) =>
+            fact._tag === "ConnectionClosed" ? ["closed"] : fact._tag === "ConnectionFailed" ? [fact.error] : []
+          )
+        )
+      )
+    const opened = () => facts.filter((fact) => fact._tag === "ConnectionOpened").length
+    const kept = () => state.connections.size + state.webSocketUrls.size
+    return { ...context, ends, kept, message, opened, socket, stream }
+  })
+
+  it.effect("keeps a connection opened before its document's commit until the next one", () =>
+    Effect.gen(function*() {
+      const { commit, ends, kept, socket, state, target } = yield* connected()
+      const frame = state.frames.get(target.targetId)!
+      frame.document = undefined
+      socket()
+      commit("L2")
+      assert.deepStrictEqual(yield* ends(), [])
+      commit("L3")
+      assert.deepStrictEqual(yield* ends(), ["closed"])
+      assert.strictEqual(kept(), 0)
+    }).pipe(Effect.scoped))
+
+  it.effect("keeps a page's connections through a same-document navigation and an iframe's commit", () =>
+    Effect.gen(function*() {
+      const { ends, event, handlers, socket, state } = yield* connected()
+      socket()
+      handlers.apply("Page.navigatedWithinDocument", {
+        frameId: "T1",
+        url: `${origin}/#next`,
+        navigationType: "fragment"
+      }, event)
+      handlers.apply("Page.frameAttached", { frameId: "F2", parentFrameId: "T1" }, event)
+      for (const loaderId of ["C1", "C2"]) {
+        handlers.apply("Page.frameNavigated", {
+          frame: {
+            id: "F2",
+            parentId: "T1",
+            loaderId,
+            url: origin,
+            securityOrigin: origin,
+            mimeType: "text/html"
+          },
+          type: "Navigation"
+        }, event)
+      }
+      assert.deepStrictEqual(yield* ends(), [])
+      assert.strictEqual(state.connections.size, 1)
+    }).pipe(Effect.scoped))
+
+  it.effect("ends the connections of a worker and a cross-site iframe as each goes", () =>
+    Effect.gen(function*() {
+      const { attach, end, ends, event, handlers, kept, socket, state } = yield* connected()
+      const worker = attach("worker", "W1")
+      socket(worker)
+      end(worker)
+      assert.deepStrictEqual(yield* ends(), ["closed"])
+      handlers.apply("Page.frameAttached", { frameId: "F2", parentFrameId: "T1" }, event)
+      const iframe = attach("iframe", "F2")
+      const frame = state.frames.get("F2")!
+      frame.owner = iframe
+      Object.assign(iframe, { frame })
+      socket(iframe)
+      handlers.apply("Page.frameDetached", { frameId: "F2", reason: "remove" }, event)
+      end(iframe)
+      assert.deepStrictEqual(yield* ends(), ["closed", "closed"])
+      assert.strictEqual(kept(), 0)
+    }).pipe(Effect.scoped))
+
+  for (
+    const [name, leave] of [
+      ["its page closes", (context: { page: State.PageEntry }) => {
+        context.page.closing = new Target.PageClosed({ by: "script" })
+      }],
+      ["its context is removed", (context: { page: State.PageEntry }) => {
+        context.page.context.removing = true
+      }]
+    ] as const
+  ) {
+    it.effect(`leaves a connection to its page's own end as ${name}`, () =>
+      Effect.gen(function*() {
+        const { attach, end, ends, kept, page, socket, target } = yield* connected()
+        const worker = attach("worker", "W1")
+        socket(worker)
+        socket(target, "S2")
+        leave({ page })
+        end(worker)
+        end(target)
+        assert.deepStrictEqual(yield* ends(), [])
+        assert.strictEqual(kept(), 0)
+      }).pipe(Effect.scoped))
+  }
+
+  it.effect("leaves a connection to a lost connection's own end", () =>
+    Effect.gen(function*() {
+      const { attach, ends, kept, socket, state } = yield* connected()
+      const worker = attach("worker", "W1")
+      socket(worker)
+      Targets.ended(state, worker.session, new Protocol.SessionEnded({ why: "connectionLost" }))
+      assert.deepStrictEqual(yield* ends(), [])
+      assert.strictEqual(kept(), 0)
+    }).pipe(Effect.scoped))
+
+  it.effect("still reports a socket's error as it is left", () =>
+    Effect.gen(function*() {
+      const { commit, ends, event, handlers, socket } = yield* connected()
+      socket()
+      handlers.apply("Network.webSocketFrameError", { requestId: "S1", timestamp: 1, errorMessage: "broken" }, event)
+      commit("L2")
+      assert.deepStrictEqual(yield* ends(), ["broken", "closed"])
+    }).pipe(Effect.scoped))
+
+  it.effect("ends an EventSource with its request, which a late message doesn't reopen", () =>
+    Effect.gen(function*() {
+      const { ends, event, handlers, kept, message, opened, stream } = yield* connected()
+      const failed = (requestId: string, errorText: string, canceled: boolean) =>
+        handlers.apply(
+          "Network.loadingFailed",
+          { requestId, timestamp: 2, type: "EventSource", errorText, canceled },
+          event
+        )
+      stream("R1")
+      handlers.apply("Network.loadingFinished", { requestId: "R1", timestamp: 2, encodedDataLength: 4 }, event)
+      message("R1")
+      stream("R2")
+      failed("R2", "net::ERR_ABORTED", true)
+      message("R2")
+      assert.deepStrictEqual(yield* ends(), ["closed", "closed"])
+      stream("R3")
+      failed("R3", "net::ERR_CONNECTION_RESET", false)
+      assert.deepStrictEqual(yield* ends(), ["closed", "closed", "net::ERR_CONNECTION_RESET", "closed"])
+      assert.strictEqual(opened(), 3)
+      assert.strictEqual(kept(), 0)
+    }).pipe(Effect.scoped))
+
+  it.effect("ends an EventSource its page's replaced document leaves open", () =>
+    Effect.gen(function*() {
+      const { commit, ends, kept, message, opened, stream } = yield* connected()
+      stream()
+      commit("L2")
+      message()
+      assert.deepStrictEqual(yield* ends(), ["closed"])
+      assert.strictEqual(opened(), 1)
+      assert.strictEqual(kept(), 0)
+    }).pipe(Effect.scoped))
+
   it.effect("forgets a CORS preflight in flight as its page navigates", () =>
     Effect.gen(function*() {
       const { commit, event, forgets, handlers, target } = yield* left()

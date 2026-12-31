@@ -12,7 +12,7 @@ it.effect("keeps each WebKit hop's wall time in request and pause snapshots", ()
     const facts: Array<Adapter.Fact> = []
     const buffer = yield* Kit.makeFactBuffer((fact) => Effect.sync(() => void facts.push(fact)))
     const session = { key: "session" } as State.TargetEntry["session"]
-    const page = { id: ids.navigable() } as State.PageEntry
+    const page = { id: ids.navigable(), main: {} } as State.PageEntry
     const target = { page, session } as State.TargetEntry
     const state = {
       ids,
@@ -71,7 +71,7 @@ it.effect("dates WebKit WebSocket handshakes from params.walltime and falls back
     const facts: Array<Adapter.Fact> = []
     const buffer = yield* Kit.makeFactBuffer((fact) => Effect.sync(() => void facts.push(fact)))
     const session = { key: "session" } as State.TargetEntry["session"]
-    const page = { id: ids.navigable() } as State.PageEntry
+    const page = { id: ids.navigable(), main: {} } as State.PageEntry
     const target = { page, session } as State.TargetEntry
     const requests = new Map<string, State.RequestEntry>()
     const state = {
@@ -79,6 +79,7 @@ it.effect("dates WebKit WebSocket handshakes from params.walltime and falls back
       buffer,
       requests,
       hops: new Map(),
+      targets: new Map(),
       connections: new Map(),
       webSocketUrls: new Map()
     } as unknown as State.State
