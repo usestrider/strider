@@ -306,12 +306,12 @@ describe("WebKit requests a target's end leaves", () => {
     }
     document()
     const socket = (requestId = "3") => f.send("Network.webSocketCreated", { requestId, url: "ws://localhost/held" })
-    const commit = (into: State.FrameEntry = frame) =>
+    const commit = (into: State.FrameEntry = frame, loaderId = "new") =>
       f.state.buffer.run(() => {
         Tree.commit(
           f.state,
           into,
-          { loaderId: "new", url: "http://localhost/next", origin: "http://localhost" },
+          { loaderId, url: "http://localhost/next", origin: "http://localhost" },
           { _tag: "InitialBlank" },
           "test"
         )
@@ -332,7 +332,7 @@ describe("WebKit requests a target's end leaves", () => {
       target.provisional = false
       yield* commit()
       assert.strictEqual(ends(), 0)
-      yield* commit()
+      yield* commit(undefined, "next")
       assert.strictEqual(ends(), 1)
       assert.strictEqual(kept(), 0)
     }).pipe(Effect.scoped))
@@ -376,13 +376,13 @@ describe("WebKit requests a target's end leaves", () => {
 
   it.effect("reports the socket end when only the page target loses its model", () =>
     Effect.gen(function*() {
-      const { end, ends, kept, page, socket } = yield* connected()
+      const { closed, end, kept, page, socket } = yield* connected()
       Deferred.doneUnsafe(page.ready, Effect.void)
       yield* socket()
       // A failed resource tree resync ends the target session while its page proxy stays open.
       yield* end("modelUnavailable")
       assert.isFalse(page.ended)
-      assert.strictEqual(ends(), 1)
+      assert.deepStrictEqual(closed(), [new L1Target.ModelUnavailable({})])
       assert.strictEqual(kept(), 0)
     }).pipe(Effect.scoped))
 

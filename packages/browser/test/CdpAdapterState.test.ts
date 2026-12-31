@@ -27045,14 +27045,18 @@ describe("CDP records of requests with no reported end", () => {
 
   it.effect("reports the socket end when only the worker's session loses its model", () =>
     Effect.gen(function*() {
-      const { attach, ends, kept, page, socket, state } = yield* connected()
+      const { attach, facts, kept, page, socket, state } = yield* connected()
       const worker = attach("worker", "W1")
       socket(worker)
       // A failed resync ends this session and its children, leaving the parent session running.
       Targets.ended(state, worker.session, new Protocol.SessionEnded({ why: "modelUnavailable" }))
       assert.isFalse(page.ended)
       assert.strictEqual(kept(), 0)
-      assert.deepStrictEqual(yield* ends(), ["closed"])
+      yield* state.buffer.flush
+      assert.deepStrictEqual(
+        facts.flatMap((fact) => fact._tag === "ConnectionClosed" ? [fact.reason] : []),
+        [new Target.ModelUnavailable({})]
+      )
     }).pipe(Effect.scoped))
 
   it.effect("leaves a connection to a lost connection's own end", () =>
@@ -27108,26 +27112,32 @@ describe("CDP records of requests with no reported end", () => {
       assert.strictEqual(kept(), 0)
     }).pipe(Effect.scoped))
 
-  it.effect("does not reopen an EventSource for another message on the same request after a cache restore", () =>
+  it.effect("reports an EventSource that goes on after a cache restore as a new connection", () =>
     Effect.gen(function*() {
-      const { commit, ends, event, handlers, kept, opened, stream } = yield* connected()
+      const { commit, ends, event, handlers, kept, message, opened, stream } = yield* connected()
+      const restore = () =>
+        handlers.apply("Page.frameNavigated", {
+          frame: { id: "T1", loaderId: "L1", url: origin, securityOrigin: origin, mimeType: "text/html" },
+          type: "BackForwardCacheRestore"
+        }, event)
       stream()
       commit("L2")
+      message()
       assert.deepStrictEqual(yield* ends(), ["closed"])
-      // Chromium restores the first loader and reports the next message without a new request.
-      handlers.apply("Page.frameNavigated", {
-        frame: { id: "T1", loaderId: "L1", url: origin, securityOrigin: origin, mimeType: "text/html" },
-        type: "BackForwardCacheRestore"
-      }, event)
-      handlers.apply("Network.eventSourceMessageReceived", {
-        requestId: "R1",
-        timestamp: 2,
-        eventName: "message",
-        eventId: "",
-        data: "two"
-      }, event)
-      yield* ends()
       assert.strictEqual(opened(), 1)
+      // Chromium restores the first loader and reports the next message without a new request
+      restore()
+      message()
+      assert.deepStrictEqual(yield* ends(), ["closed"])
+      assert.strictEqual(opened(), 2)
+      commit("L3")
+      assert.deepStrictEqual(yield* ends(), ["closed", "closed"])
+      assert.strictEqual(kept(), 0)
+      restore()
+      message()
+      handlers.apply("Network.loadingFinished", { requestId: "R1", timestamp: 3, encodedDataLength: 4 }, event)
+      assert.deepStrictEqual(yield* ends(), ["closed", "closed", "closed"])
+      assert.strictEqual(opened(), 3)
       assert.strictEqual(kept(), 0)
     }).pipe(Effect.scoped))
 

@@ -1067,7 +1067,8 @@ const endTarget = (state: State, target: TargetEntry, reason: Protocol.SessionEn
       (request.worker ?? (request.target.kind === "worker" ? request.target : undefined))?.targetId ===
         target.targetId))
   endConnections(state, (connection) => connection.target === target || requestScope(connection.target) === target, {
-    withPage: true
+    withPage: true,
+    ended: reason.why
   })
   for (const held of surviving) state.buffer.later(carryIntercepts(state, held).pipe(Effect.ignore))
   state.targets.delete(session)

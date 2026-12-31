@@ -194,10 +194,10 @@ export interface NetworkConnection extends Pipeable.Pipeable, Inspectable.Inspec
    *
    * A page leaves a connection as it loads another document, as an iframe that opened it loads another document or
    * is removed, or as the worker that opened it ends. The connection stays open through a same-document navigation. A
-   * page the browser keeps in its back/forward cache counts as left: `closed` completes at the navigation, and
-   * nothing more of the connection is reported if the page is restored.
-   * On WebKit, a WebSocket opened by a worker of a removed iframe is the exception: it stays open until the page
-   * loads another document.
+   * page the browser keeps in its back/forward cache counts as left: `closed` completes at the navigation. Once the
+   * page is restored, a WebSocket has nothing more to report, and an EventSource that goes on is a new connection. On
+   * WebKit, a WebSocket opened by a worker of a removed iframe is the exception: `closed` waits until the page loads
+   * another document. A connection Strider can no longer observe ends `ModelUnavailable`.
    *
    * An EventSource's connection ends as its request does: `NetworkConnectionClosed` when the page calls `close()` or
    * the server ends the stream, `NetworkConnectionFailed` when the request fails. An EventSource that reconnects

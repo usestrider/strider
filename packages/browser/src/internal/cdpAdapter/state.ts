@@ -1284,12 +1284,17 @@ export interface ConnectionEntry {
  * Ends the connections `left` picks, whose document or target its caller's event left: Chromium reports no
  * `Network.webSocketClosed` for a socket left this way, nor an end for an EventSource's request. With `error`, one
  * ends on it. With `withPage`, as where a target or a request ended, one of a closing page ends for the page's reason;
- * a commit and a frame's removal show the page is alive. An ended page and a lost connection end their own.
+ * a commit and a frame's removal show the page is alive. `ended` is why the session that ended did: where it lost the
+ * model, the connection ends for that, unless its page is closing. An ended page and a lost connection end their own.
  */
 export const endConnections = (
   state: State,
   left: (connection: ConnectionEntry) => boolean,
-  options?: { readonly error?: string | undefined; readonly withPage?: boolean | undefined }
+  options?: {
+    readonly error?: string | undefined
+    readonly withPage?: boolean | undefined
+    readonly ended?: Protocol.SessionEnded["why"] | undefined
+  }
 ) => {
   for (const [key, connection] of state.connections) {
     if (!left(connection)) continue
@@ -1298,14 +1303,17 @@ export const endConnections = (
     const { target } = connection
     const page = target.page ?? target.frame?.page
     // A page target's session ends only with its page
-    if (target.lost === true || (target.kind === "page" && target.ended) || page?.ended === true) continue
+    if (options?.ended === "connectionLost" || (target.kind === "page" && target.ended) || page?.ended === true) {
+      continue
+    }
     if (options?.error !== undefined) {
       state.buffer.emit({ _tag: "ConnectionFailed", connection: connection.id, error: options.error })
     }
     state.buffer.emit({
       _tag: "ConnectionClosed",
       connection: connection.id,
-      reason: options?.withPage === true && page !== undefined ? closingReason(state, page) : undefined
+      reason: (options?.withPage === true && page !== undefined ? closingReason(state, page) : undefined) ??
+        (options?.ended === "modelUnavailable" ? new L1Target.ModelUnavailable({}) : undefined)
     })
   }
 }

@@ -208,13 +208,11 @@ export const endedEvent = (
       settleReady(state, page, Option.some(new Protocol.ProtocolError({ reason })))
     }
     if (target.transferred !== undefined) settleTransferred(state, target, evidence)
-    // A target its page has moved on from takes its sockets with it. One the page still has is left to the commit
-    // that replaces its document, or to the page's end
-    if (page.target !== target) {
-      endConnections(state, (connection) => connection.session === session, {
-        lost: reason.why === "connectionLost" || reason.why === "modelUnavailable",
-        withPage: true
-      })
+    // A target its page has moved on from takes its sockets with it, as one that lost the model does, which may end
+    // while the page goes on. Another the page still has is left to the commit that replaces its document, or to the
+    // page's end
+    if (page.target !== target || reason.why === "modelUnavailable") {
+      endConnections(state, (connection) => connection.session === session, { withPage: true, ended: reason.why })
     }
     for (const [key, request] of Array.from(state.requests)) {
       if (request.session !== session) continue
