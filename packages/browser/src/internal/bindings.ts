@@ -359,7 +359,8 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
     const environment = yield* Effect.context<never>()
     const budget = yield* Deadline.DefaultBudget
     const clock = yield* BrowserClock.CurrentClock
-    const scope = yield* Scope.fork(yield* Effect.scope)
+    // Not the caller's child: closing that must not wait for a handler where one of them is what closes it
+    const scope = yield* Scope.make()
     // Apart from the bridge's, to unregister the init script before the function is removed from open documents,
     // while the calls made meanwhile still find their channel
     const declarationScope = yield* Scope.fork(scope)
@@ -447,6 +448,7 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
         }
         const exit = yield* Effect.suspend(() => handler(args.value, source)).pipe(
           Effect.flatMap(Schema.encodeEffect(schemas.result)),
+          registration.handler,
           Effect.provideContext(services),
           Effect.exit
         )
@@ -539,10 +541,10 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
             if (departed.size > departedLimit) forget(departed.values().next().value!)
           })
         ),
-        Effect.forkIn(scope)
+        Effect.forkIn(registration.handlers)
       )
     })
-    yield* Stream.fromQueue(incoming).pipe(
+    const intake = Stream.fromQueue(incoming).pipe(
       // In the order they came, so that a call sent again is checked before an answer sent since drops its record
       Stream.runForEach((call) =>
         call.payload.pipe(
@@ -605,22 +607,22 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
         else yield* removeFrom(each)
       }
       yield* Effect.forEach(blocked, removeFrom, { concurrency: "unbounded", discard: true })
-    }).pipe(
-      Effect.ensuring(
-        Scope.close(scope, Exit.void).pipe(
-          Effect.catchCause((cause) => Handlers.report(`Binding "${name}" teardown failed`, cause))
-        )
-      ),
-      Operation.detached
-    )
-    const remove = DeclarationCleanup.once(
+    }).pipe(Operation.detached)
+    const registration = DeclarationCleanup.registration(
       cleanup,
+      Effect.sync(() => {
+        live = false
+        owned.delete(name)
+      }),
       Scope.close(scope, Exit.void).pipe(
         Effect.catchCause((cause) => Handlers.report(`Binding "${name}" teardown failed`, cause))
       ),
       runtime.model.scope
     )
-    yield* Effect.addFinalizer(() => remove)
+    const remove = registration.remove
+    // Not `Effect.addFinalizer`, which would run it with the services here rather than those of the fiber that closes
+    yield* Scope.addFinalizer(yield* Effect.scope, registration.finalizer)
+    yield* intake
     yield* Effect.gen(function*() {
       yield* adapter.declare(
         page === undefined ? { _tag: "UserContext", context: context.id } : { _tag: "Page", page: page.id },
