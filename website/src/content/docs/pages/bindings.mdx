@@ -100,7 +100,12 @@ On WebKit, a context binding reaches a new popup as soon as it can, which may be
 ## Removing a binding
 
 A binding lasts as long as its scope. `remove` ends it early: it deletes the function from open documents, and
-calls still waiting for their answer reject. A document can have at most 4096 calls waiting on one binding; the next one rejects.
+calls still waiting for their answer reject. A document can have at most 4096 calls waiting on one binding; the next
+one rejects.
+
+`remove` also interrupts the handlers still running, and returns once they have ended. Called in the handler of a
+binding, this one or another, or of a WebSocket route, it returns as soon as the binding is gone, so a finalizer can
+call it. Called directly in one of its binding's handlers, it ends that handler there.
 
 ```ts
 import { Page } from "@usestrider/browser"

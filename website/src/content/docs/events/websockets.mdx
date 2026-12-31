@@ -159,6 +159,10 @@ owns with code 1000 and leaves other routes in force. Once it returns, no docume
 it was being removed included. Navigation, a closed page, and the end of a frame or worker close the sockets they own
 as well.
 
+`remove` also interrupts the handlers still running, and returns once they have ended. Called in the handler of a
+WebSocket route, this one or another, or of a binding, it returns as soon as the route is gone, so a finalizer can
+call it. Called directly in one of its route's handlers, it ends that handler there.
+
 ```ts
 import { Page } from "@usestrider/browser"
 import { Effect } from "effect"

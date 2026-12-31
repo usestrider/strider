@@ -622,6 +622,29 @@ export interface Connection {
  *
  * Once it is removed, no document has the route, one opened while it was being removed included.
  *
+ * `remove` interrupts the handlers still running. Called in the handler of a WebSocket route, this one or another,
+ * or of a binding, it returns once the route is gone, without waiting for them; a fiber such a handler starts counts
+ * as in it. Called anywhere else, it returns once they have ended. A handler of this route that calls it is
+ * interrupted by it, though its finalizers run on. Closing the route's scope waits for the handlers to end, unless
+ * one of them is closing it.
+ *
+ * **Example** (Removing a route early)
+ *
+ * ```ts import.meta.vitest
+ * import { Page, WebSocketRoute } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const mockOnce = Effect.fn("mockOnce")(function*(page: Page.Page) {
+ *   const route: WebSocketRoute.Registration = yield* page.routeWebSocket(
+ *     "wss://chat.example.com/socket",
+ *     (connection) => connection.open({}),
+ *     { implementation: "script" }
+ *   )
+ *   yield* page.goto("https://chat.example.com")
+ *   yield* route.remove
+ * })
+ * ```
+ *
  * @stability unstable
  * @category models
  * @since 0.1.0
