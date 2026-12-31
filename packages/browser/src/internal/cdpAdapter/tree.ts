@@ -38,6 +38,7 @@ import {
   removeCloseRequest,
   restorePending,
   retireFrame,
+  retireLeft,
   settlePendingLoss,
   type State,
   type TargetEntry
@@ -285,6 +286,7 @@ export const removeFrame = (
     retireFrame(state, frame.page.context, frame.frameId)
     // A page's document ends with its target; a subframe's can outlive its target's events
     if (frame.parent !== undefined) endRemovedDocument(state, frame, received)
+    retireLeft(state, (request) => request.frame === frame || request.sentUnder?.frame === frame)
     if (frame.document !== undefined) {
       for (const realm of frame.document.realms) removeRealm(state, realm, reason)
       state.documents.delete(frame.document.id)
@@ -410,6 +412,9 @@ export const commit = (
     Deferred.doneUnsafe(committed, Effect.void)
   }
   frame.document = document
+  if (old !== undefined && old.loaderId !== snapshot.loaderId) {
+    retireLeft(state, ({ sentUnder }) => sentUnder?.frame === frame && sentUnder.loaderId === old.loaderId)
+  }
   // A redirect waiting to learn whether a worker sent it won't, where the document that sent it has been replaced
   for (const [key, undecided] of state.undecidedPauses) {
     const request = state.requests.get(key)

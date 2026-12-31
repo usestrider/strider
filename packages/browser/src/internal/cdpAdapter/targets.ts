@@ -86,6 +86,7 @@ import {
   requestScope,
   restorePending,
   type Restoring,
+  retireLeft,
   settlePendingLoss,
   settleWithoutWorkers,
   sizesOf,
@@ -1022,6 +1023,8 @@ const endTarget = (state: State, target: TargetEntry, reason: Protocol.SessionEn
   release(target)
   interceptsWritten(target)
   const { surviving } = dropTargetState(state, target, `cdp: the ${target.kind}'s session ended (${reason.why})`)
+  // After a frame's document request is handed back to its parent
+  retireLeft(state, (request) => request.target === target || request.worker === target)
   for (const held of surviving) state.buffer.later(carryIntercepts(state, held).pipe(Effect.ignore))
   state.targets.delete(session)
   state.buffer.later(restoreSettings(state, target))

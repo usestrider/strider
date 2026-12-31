@@ -296,6 +296,19 @@ const endCommitWait = (state: State, request: RequestEntry) => {
 }
 
 /**
+ * Drops what a request's end would have, as the request is forgotten. One Chromium reported no end for can still have
+ * its attempt record, which keeps interception on, and the rest of what waits for that end; a finished one has none.
+ */
+export const forgetting = (state: State, request: RequestEntry) => {
+  const key = requestKey(request.target, request.requestId)
+  dropAttempted(state, request.target, request.requestId)
+  state.routeFailed.delete(key)
+  state.unreported.delete(key)
+  state.earlyHeaders.delete(key)
+  endCommitWait(state, request)
+}
+
+/**
  * Whether a navigation's document request failed after the site answered it with an error status and an empty body,
  * which Chromium fails `net::ERR_HTTP_RESPONSE_CODE_FAILURE` and shows as an error page that is that response's
  * document. A proxy that refuses the request's credentials answers 407 and fails it with the same error, but its
@@ -778,6 +791,13 @@ export const register = (handlers: Kit.Handlers<Event>) => {
           attribution.hop = undefined
           attribution.request = undefined
         }
+        // A request with no loader, as a dedicated worker's script, is its frame's current document's
+        const loaderId = params.loaderId !== "" ? params.loaderId : current?.loaderId
+        const sentUnder = precedes !== undefined
+          ? precedes.sentUnder
+          : params.type === "Document" || frame === undefined || loaderId === undefined
+          ? undefined
+          : { frame, loaderId }
         request = {
           id,
           target,
@@ -793,6 +813,7 @@ export const register = (handlers: Kit.Handlers<Event>) => {
               generation: current?.loaderId === params.loaderId ? current.generation : 0
             }
             : undefined,
+          sentUnder,
           navigation,
           worker,
           finished: Deferred.makeUnsafe(),
@@ -1013,6 +1034,9 @@ export const register = (handlers: Kit.Handlers<Event>) => {
       // The handshake's events name no frame: an out-of-process frame's socket is its own, and a page's could be any
       // frame of the page's process, so its frame is unknown and the request names only its page
       const frame = target.frame
+      // A page's handshake names no frame, so only its main document's replacement shows it was left
+      const main = frame ?? (target.kind === "page" ? state.frames.get(target.page?.targetId ?? "") : undefined)
+      const loaderId = main?.document?.loaderId
       const id = created.request
       const wallTime = Kit.wallTime(params.wallTime * 1000)
       const request: RequestEntry = {
@@ -1024,6 +1048,7 @@ export const register = (handlers: Kit.Handlers<Event>) => {
         wallTime,
         url,
         frame,
+        sentUnder: main === undefined || loaderId === undefined ? undefined : { frame: main, loaderId },
         navigation: undefined,
         finished: Deferred.makeUnsafe(),
         servedFromCache: false,
