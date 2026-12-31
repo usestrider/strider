@@ -1,6 +1,9 @@
 /** What a declaration's release shares across adapters: how long its caller waits for it, and whether it confirmed. */
+import * as Cause from "effect/Cause"
 import * as Context from "effect/Context"
+import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
+import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as Option from "effect/Option"
 import type * as Scope from "effect/Scope"
@@ -36,3 +39,32 @@ export const owned = Effect.fnUntraced(function*<A>(effect: Effect.Effect<A>, sc
     Effect.catchTag("Timeout", () => Effect.sync(unconfirmed))
   )
 })
+
+/**
+ * A removal that runs `cleanup` once, in `scope`, however many call it, and returns to each once it has run. Where
+ * the scope closes before `cleanup` finishes, or before it starts, `release` lets go of what is held instead.
+ */
+export const once = (
+  cleanup: Effect.Effect<void>,
+  release: Effect.Effect<void>,
+  scope: Scope.Scope
+): Effect.Effect<void> => {
+  let result: Deferred.Deferred<void> | undefined
+  // Uninterruptible from publishing the result until something is bound to complete it
+  return Effect.uninterruptibleMask((restore) => {
+    if (result !== undefined) return restore(Deferred.await(result))
+    const done = result = Deferred.makeUnsafe<void>()
+    return cleanup.pipe(
+      Effect.forkIn(scope),
+      // Completed apart from the callers, so that it is even where all of them are interrupted
+      Effect.flatMap((fiber) =>
+        Fiber.await(fiber).pipe(
+          Effect.flatMap((exit) => Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause) ? release : exit),
+          Effect.onExit((exit) => Deferred.done(done, exit)),
+          Effect.forkDetach
+        )
+      ),
+      Effect.andThen(restore(Deferred.await(done)))
+    )
+  })
+}

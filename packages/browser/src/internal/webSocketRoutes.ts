@@ -5,7 +5,6 @@ import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import * as Encoding from "effect/encoding/Base64"
 import * as Exit from "effect/Exit"
-import * as Fiber from "effect/Fiber"
 import * as Option from "effect/Option"
 import * as Queue from "effect/Queue"
 import * as Schema from "effect/Schema"
@@ -24,6 +23,7 @@ import * as Adapter from "./adapter.ts"
 import * as BaseUrl from "./baseUrl.ts"
 import * as BoundedAdapter from "./boundedAdapter.ts"
 import * as BrowserClock from "./browserClock.ts"
+import * as DeclarationCleanup from "./declarationCleanup.ts"
 import * as Events from "./events.ts"
 import * as Handlers from "./handlers.ts"
 import * as InitScripts from "./initScripts.ts"
@@ -1316,28 +1316,7 @@ export const register = <E, R>(
       Effect.onExit((exit) => runTeardown(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause))),
       Operation.detached
     )
-    let removing: Fiber.Fiber<void, never> | undefined
-    const joinRemoval = (fiber: Fiber.Fiber<void, never>) =>
-      Fiber.await(fiber).pipe(
-        Effect.flatMap((exit) =>
-          Exit.isSuccess(exit)
-            ? Effect.void
-            : Cause.hasInterruptsOnly(exit.cause)
-            ? runTeardown(true)
-            : Effect.failCause(exit.cause)
-        )
-      )
-    const remove: Effect.Effect<void> = Effect.suspend(() =>
-      removing === undefined
-        ? cleanup.pipe(
-          Effect.forkIn(runtime.model.scope),
-          Effect.flatMap((fiber) => {
-            removing = fiber
-            return joinRemoval(fiber)
-          })
-        )
-        : joinRemoval(removing)
-    )
+    const remove = DeclarationCleanup.once(cleanup, runTeardown(true), runtime.model.scope)
     yield* Effect.addFinalizer(() => remove)
     yield* Effect.gen(function*() {
       const scope: Adapter.DeclarationScope = page === undefined

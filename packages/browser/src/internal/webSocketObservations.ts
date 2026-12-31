@@ -2,13 +2,11 @@
  * Watching a context's or a page's WebSockets through the page script (`webSocketShim.ts`), whose reports become
  * the model's connections, as a browser's own reports do.
  */
-import * as Cause from "effect/Cause"
 import * as Deferred from "effect/Deferred"
 import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import * as Encoding from "effect/encoding/Base64"
 import * as Exit from "effect/Exit"
-import * as Fiber from "effect/Fiber"
 import * as Option from "effect/Option"
 import * as Queue from "effect/Queue"
 import * as Result from "effect/Result"
@@ -23,6 +21,7 @@ import * as Url from "../Url.ts"
 import * as WebSocketObservation from "../WebSocketObservation.ts"
 import * as Adapter from "./adapter.ts"
 import * as BrowserClock from "./browserClock.ts"
+import * as DeclarationCleanup from "./declarationCleanup.ts"
 import * as Events from "./events.ts"
 import * as Handlers from "./handlers.ts"
 import * as InitScripts from "./initScripts.ts"
@@ -401,29 +400,7 @@ export const observe = (
       )
     }).pipe(Effect.ensuring(teardown), Operation.detached)
     // Runs apart from its callers, so that interrupting one neither cuts it short nor lets another return early
-    let removing: Fiber.Fiber<void, never> | undefined
-    const joinRemoval = (fiber: Fiber.Fiber<void, never>) =>
-      Fiber.await(fiber).pipe(
-        Effect.flatMap((exit) =>
-          Exit.isSuccess(exit)
-            ? Effect.void
-            // As when its scope had already closed, so that it never started
-            : Cause.hasInterruptsOnly(exit.cause)
-            ? teardown
-            : Effect.failCause(exit.cause)
-        )
-      )
-    const remove: Effect.Effect<void> = Effect.suspend(() =>
-      removing === undefined
-        ? cleanup.pipe(
-          Effect.forkIn(runtime.model.scope),
-          Effect.flatMap((fiber) => {
-            removing = fiber
-            return joinRemoval(fiber)
-          })
-        )
-        : joinRemoval(removing)
-    )
+    const remove = DeclarationCleanup.once(cleanup, teardown, runtime.model.scope)
     yield* Effect.addFinalizer(() => remove)
     const declarationScope: Adapter.DeclarationScope = page === undefined
       ? { _tag: "UserContext", context: entry.id }
