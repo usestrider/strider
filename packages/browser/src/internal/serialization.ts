@@ -102,10 +102,11 @@ const encode = (
     if (Array.isArray(object)) {
       return {
         type: "array",
-        // A copy has no empty slots, which `map` would skip, and no field of the caller's named `map`
-        value: Array.from(object).map((item, index) =>
-          encode(skipped(item, replace) ? undefined : item, `${path}[${index}]`, seen, replace, reference)
-        )
+        // By index, so empty slots are read and no method or iterator of the caller's array is called
+        value: Array.from({ length: object.length }, (_, index) => {
+          const item = object[index]
+          return encode(skipped(item, replace) ? undefined : item, `${path}[${index}]`, seen, replace, reference)
+        })
       }
     }
     if (object instanceof Set) {
