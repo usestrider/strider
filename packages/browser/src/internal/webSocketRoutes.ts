@@ -40,14 +40,14 @@ import * as WebSocketDecision from "./webSocketDecision.ts"
 import * as Shim from "./webSocketShim.ts"
 
 /**
- * A context's registrations share one constructor shim per realm, so those installing in a realm take turns: each is
- * given the shim the one before it made.
+ * A realm has one constructor shim, whichever kind of registration made it, so those installing in a realm take turns:
+ * each is given the shim the one before it made.
  */
 const installationLocks = new WeakMap<
   Model.ContextEntry,
   Map<Target.RealmId, { readonly semaphore: Semaphore.Semaphore; users: number }>
 >()
-const inTurnIn =
+export const inTurnIn =
   (entry: Model.ContextEntry, realm: Target.RealmId) =>
   <A, E, R>(self: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
     Effect.suspend(() => {
@@ -62,12 +62,10 @@ const inTurnIn =
         }))
       )
     })
+/** Each realm's shim as its context's registrations hold it: one reference, and the tokens of those that use it. */
 const installations = new WeakMap<
   Model.ContextEntry,
-  Map<Target.RealmId, {
-    handle: Adapter.HandleId
-    users: Set<string>
-  }>
+  Map<Target.RealmId, { readonly handle: Adapter.HandleId; readonly users: Set<string> }>
 >()
 
 /** Whether a command to the page got no reply, as it came from the adapter or as a route reports it. */
@@ -224,13 +222,14 @@ export const installation = (runtime: Runtime.Runtime, options: {
       Effect.suspend((): Effect.Effect<void, E, R> => {
         if (!passed) return capture
         const adapter = runtime.model.adapter
+        // Cleanup, so bounded as any removal is, unlike the installation this runs after
         const removal = adapter.evaluate(realm, {
           functionDeclaration: Shim.command(options.token, { type: "remove" }),
           arguments: [{ _tag: "Handle", handle }],
           awaitPromise: true,
           result: "value",
           userActivation: false
-        })
+        }).pipe(Operation.detached)
         const owner = Option.getOrUndefined(runtime.model.realmPage(realm))
         return (owner === undefined ? Effect.asVoid(removal) : Effect.asVoid(runtime.model.inPage(owner, removal)))
           .pipe(
@@ -260,9 +259,40 @@ export const installation = (runtime: Runtime.Runtime, options: {
   }
 }
 
-/** The reference routing holds to a realm's script, which an observation of a loaded document joins. */
-export const installed = (entry: Model.ContextEntry, realm: Target.RealmId): Adapter.HandleId | undefined =>
-  installations.get(entry)?.get(realm)?.handle
+/**
+ * The shims of a context's realms, which its routes and observations share: each uses the reference the first to hold
+ * one was given, and the last to leave releases it.
+ */
+export const realmShims = (runtime: Runtime.Runtime, entry: Model.ContextEntry) => {
+  let held = installations.get(entry)
+  if (held === undefined) installations.set(entry, held = new Map())
+  const shims = held
+  const adapter = runtime.model.adapter
+  return {
+    get: (realm: Target.RealmId) => shims.get(realm),
+    /** Counts `token` as using the realm's shim, which `handle` refers to; a second reference is released. */
+    join: (realm: Target.RealmId, token: string, handle: Adapter.HandleId): Effect.Effect<void> => {
+      const shim = shims.get(realm)
+      if (shim === undefined) {
+        shims.set(realm, { handle, users: new Set([token]) })
+        return Effect.void
+      }
+      shim.users.add(token)
+      return shim.handle === handle ? Effect.void : adapter.releaseHandles([handle])
+    },
+    /** Stops counting `token`, releasing the reference in `page` once nothing uses it. */
+    leave: (realm: Target.RealmId, token: string, page: Model.PageEntry | undefined) =>
+      Effect.suspend(() => {
+        const shim = shims.get(realm)
+        if (shim === undefined) return Effect.void
+        shim.users.delete(token)
+        if (shim.users.size > 0) return Effect.void
+        shims.delete(realm)
+        const releasing = adapter.releaseHandles([shim.handle])
+        return page === undefined ? releasing : Effect.asVoid(runtime.model.inPage(page, releasing))
+      })
+  }
+}
 
 const MiB = Allocation.messageBytes
 const overflowHints: Record<WebSocketRoute.Overflow["limit"], string> = {
@@ -439,12 +469,7 @@ export const register = <E, R>(
         reason: reason ?? new Target.RealmDestroyed({}),
         diagnostics: Operation.diagnosticsNow()
       })
-    let holders = installations.get(entry)
-    if (holders === undefined) {
-      holders = new Map()
-      installations.set(entry, holders)
-    }
-    const shared = holders
+    const shims = realmShims(runtime, entry)
     const captured = new Map<Target.RealmId, Deferred.Deferred<void>>()
     const reference = (realm: Target.RealmId) => {
       let ready = captured.get(realm)
@@ -456,14 +481,7 @@ export const register = <E, R>(
     }
     const release = (realm: Target.RealmId) => {
       captured.delete(realm)
-      const holder = shared.get(realm)
-      if (holder === undefined) return Effect.void
-      holder.users.delete(token)
-      if (holder.users.size > 0) return Effect.void
-      shared.delete(realm)
-      const releasing = adapter.releaseHandles([holder.handle])
-      const owner = ownerPage(realm)
-      return owner === undefined ? releasing : Effect.asVoid(runtime.model.inPage(owner, releasing))
+      return shims.leave(realm, token, ownerPage(realm))
     }
     const unconfirmed = new Map<Target.RealmId, Array<Admission.Lease>>()
     type Incoming = {
@@ -566,7 +584,7 @@ export const register = <E, R>(
         if (isRealmRetired(realm, current)) {
           return Effect.fail(realmGone(realm, endReason(current)))
         }
-        const holder = shared.get(realm)
+        const holder = shims.get(realm)
         return holder === undefined || !holder.users.has(token)
           ? Effect.fail(
             fail(
@@ -1160,19 +1178,10 @@ export const register = <E, R>(
             return adapter.releaseHandles([handle])
           }
           realmState(realm)
-          const previous = shared.get(realm)
-          if (previous === undefined) shared.set(realm, { handle, users: new Set([token]) })
-          else {
-            previous.users.add(token)
-            const duplicate = handle
-            handle = previous.handle
-            realms.add(realm)
-            Deferred.doneUnsafe(reference(realm), Effect.void)
-            return duplicate === handle ? Effect.void : adapter.releaseHandles([duplicate])
-          }
+          const joined = shims.join(realm, token, handle)
           realms.add(realm)
           Deferred.doneUnsafe(reference(realm), Effect.void)
-          return Effect.void
+          return joined
         }),
       receive: (realm, payload, origin, ownership) => {
         if (!live || blocked.has(realm) || destroying.has(realm) || !ownership.isAlive()) return false
@@ -1467,7 +1476,7 @@ export const register = <E, R>(
           yield* adapter.realm(document, { _tag: "Main" }).pipe(
             Effect.flatMap((realm) => {
               const evaluation = Effect.suspend(() => {
-                const old = shared.get(realm)
+                const old = shims.get(realm)
                 return adapter.evaluate(realm, {
                   functionDeclaration: `(old) => {
                   const holder = old ?? (${Shim.install.toString()})();

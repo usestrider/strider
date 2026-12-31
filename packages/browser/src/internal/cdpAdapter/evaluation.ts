@@ -1195,6 +1195,15 @@ const runEvaluate = Effect.fnUntraced(function*(
       Effect.asVoid
     )
   })
+  // A handle goes with its realm, so a call that returns one ends with it: Chromium may never answer one. A value's
+  // reply can follow its context's end, so a call that returns one waits for it
+  const inRealm = <A, E, R>(wait: Effect.Effect<A, E, R>) =>
+    call.result !== "handle" ? wait : Effect.raceFirst(
+      wait,
+      state.buffer.waitFor(() => realm.ended ? true : undefined).pipe(
+        Effect.andThen(Effect.suspend(() => Effect.fail(Kit.realmGone(realm, closingOf(state, realm)))))
+      )
+    )
   return yield* Effect.uninterruptibleMask((restore) =>
     Effect.gen(function*() {
       for (const argument of call.arguments) {
@@ -1289,6 +1298,7 @@ const runEvaluate = Effect.fnUntraced(function*(
                 )
               }),
               Effect.mapError(failed),
+              inRealm,
               restore
             )
           )
@@ -1302,7 +1312,7 @@ const runEvaluate = Effect.fnUntraced(function*(
         // Any facts folded before the reply that a held document response kept back must reach the model before the
         // evaluation returns. Handle objects stay in `resultIds` until ownership transfers below, so a deadline,
         // interruption, or realm end releases any un-handed object through `handoff` without registering a handle.
-        yield* Responses.waitDelivered(state, "Runtime.callFunctionOn", { at, timeout }).pipe(restore)
+        yield* Responses.waitDelivered(state, "Runtime.callFunctionOn", { at, timeout }).pipe(inRealm, restore)
       }
       const transferred = call.result === "handle"
         ? reply.exceptionDetails !== undefined
