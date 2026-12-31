@@ -1591,34 +1591,33 @@ describe("BiDi input that closes its page", () => {
    * Dispatches `events` where the connection drops under the first command `under` picks: the command fails with the
    * session's end, after the adapter has removed its pages or before it has.
    */
-  const dropping = (
+  const dropping = Effect.fnUntraced(function*(
     events: ReadonlyArray<object>,
     under: (actions: ReadonlyArray<string>) => boolean,
     removed: "before" | "after"
-  ) =>
-    Effect.gen(function*() {
-      let adapter: BidiState.State
-      const { page, state } = yield* crossSiteFrame((command, event) =>
-        Effect.gen(function*() {
-          if (command.method !== "input.performActions") return yield* unfocused(command, event)
-          if (!under(command.params.actions[0].actions.map((each: { type: string }) => each.type))) return {}
-          if (removed === "before") {
-            for (const navigable of Array.from(adapter.navigables.values())) {
-              if (navigable.parent === undefined) {
-                Tree.removeNavigable(adapter, navigable, new L1Target.ConnectionLost({}), "test")
-              }
+  ) {
+    let adapter: BidiState.State
+    const { page, state } = yield* crossSiteFrame((command, event) =>
+      Effect.gen(function*() {
+        if (command.method !== "input.performActions") return yield* unfocused(command, event)
+        if (!under(command.params.actions[0].actions.map((each: { type: string }) => each.type))) return {}
+        if (removed === "before") {
+          for (const navigable of Array.from(adapter.navigables.values())) {
+            if (navigable.parent === undefined) {
+              Tree.removeNavigable(adapter, navigable, new L1Target.ConnectionLost({}), "test")
             }
-            yield* adapter.buffer.flush
           }
-          return yield* Effect.fail(
-            new Protocol.ProtocolError({ reason: new Protocol.SessionEnded({ why: "connectionLost" }) })
-          )
-        })
-      )
-      adapter = state
-      return yield* dispatchInput(state, page.id, events as ReadonlyArray<Adapter.InputEvent>, undefined, [page.id])
-        .pipe(Effect.exit)
-    })
+          yield* adapter.buffer.flush
+        }
+        return yield* Effect.fail(
+          new Protocol.ProtocolError({ reason: new Protocol.SessionEnded({ why: "connectionLost" }) })
+        )
+      })
+    )
+    adapter = state
+    return yield* dispatchInput(state, page.id, events as ReadonlyArray<Adapter.InputEvent>, undefined, [page.id])
+      .pipe(Effect.exit)
+  })
 
   const lifting = (actions: ReadonlyArray<string>) => actions.join() === "pointerUp"
   const releasingKey = (actions: ReadonlyArray<string>) => actions.includes("keyUp")
