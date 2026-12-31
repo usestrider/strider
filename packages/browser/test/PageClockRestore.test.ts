@@ -197,7 +197,7 @@ describe("PageClock restore", () => {
       assert.strictEqual(document.run("count"), 1)
     })))
 
-  it.effect("leaves a frame waiting when the cached clock moved only before it paused", () =>
+  it.effect("runs a frame once when the cached clock passed its boundary before it paused", () =>
     Effect.scoped(Effect.gen(function*() {
       const { cache, clock, document, restore } = setup()
       // A fixed clock's adjustment doesn't drive a real frame.
@@ -208,7 +208,9 @@ describe("PageClock restore", () => {
       yield* clock.adjust("1 minute")
       yield* clock.pauseAt(1000)
       yield* restore
-      assert.strictEqual(document.run("count"), 0)
+      // On an open page that renders, the next real frame would have run it before the pause. Only a frame that isn't
+      // rendered would keep it waiting, which the clock can't tell apart, so it runs on the restore
+      assert.strictEqual(document.run("count"), 1)
       yield* clock.adjust(16)
       assert.strictEqual(document.run("count"), 1)
     })))

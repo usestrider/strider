@@ -45,9 +45,11 @@
  *   each it has had. A document whose clock was running counts real time while cached, so what the timeline spent
  *   paused is taken off it, which can take its `performance.now()` back. An operation carries what its documents
  *   should have had before it, so one that reaches a restored document before the step does catches it up first.
- *   An install or a declaration only moves a document's time: what is due fires in the restore step or the next
- *   operation, which both have a budget. A clock removed and installed again while a page was cached is taken as the
- *   new one, with what passed since that install; what the removed one did meanwhile isn't applied.
+ *   Only the restore step and operations, which both have a budget, catch a document up and run what is due. An
+ *   install or a declaration gives a document the state and runs nothing. A clock removed and installed again while
+ *   a page was cached is taken as the new one, its time counted from that install; what the removed one did
+ *   meanwhile isn't applied. An animation frame still waiting as the page was left runs once on the restore if the
+ *   clock has passed its next 16 ms boundary since, whichever mode the clock ends in.
  * - **Workers**, when installed with `workers: true`: the init script runs in the scope's dedicated
  *   workers too, and each operation reaches the current ones as it reaches documents.
  */
@@ -454,12 +456,15 @@ const shim = (
     else skip(by)
   }
   /** Runs each due timer once, in the order they came due. */
-  const fire = async () => {
+  const fire = async (waiting: ReadonlyArray<Timer> = []) => {
     const to = perf()
-    const list = [...timers.values()].filter((timer) => timer.at <= to).sort((a, b) => a.at - b.at || a.id - b.id)
+    const list = [...timers.values(), ...waiting].filter((timer) => timer.at <= to).sort((a, b) =>
+      a.at - b.at || a.id - b.id
+    )
     for (const timer of list) {
       // One an earlier timer cleared doesn't run
-      if (timers.get(timer.id) !== timer) continue
+      if (timers.get(timer.id) !== timer && frameQueue.get(timer.id) !== timer) continue
+      frameQueue.delete(timer.id)
       if (timer.every === undefined) timers.delete(timer.id)
       else timer.at = perf() + timer.every
       await step(timer)
@@ -505,7 +510,7 @@ const shim = (
     }
     for (const timer of frameQueue.values()) {
       const next = (Math.floor(at / 16) + 1) * 16
-      timer.at = keepDue && shift === 0 ? Math.min(timer.at, next) : next
+      timer.at = keepDue ? Math.min(timer.at + shift, next) : next
       timers.set(timer.id, timer)
     }
     frameQueue.clear()
@@ -706,35 +711,34 @@ const shim = (
     if (next.mode === "offset") base = Math.round(realNow() + next.by - perf())
   }
   /**
-   * The timeline is `next` from here. A clock that becomes controlled counts its time from 0 when it's another
-   * install's (`fresh`), and carries on from where it is when it was paused.
+   * The timeline is `next` from here. A clock that becomes controlled carries on from where it is, or for another
+   * install counts from 0, `shift` being minus where the document's time was then. `keepDue` is `toControlled`'s.
    */
-  const become = (next: State, fresh: boolean) => {
+  const become = (next: State, shift: number | undefined, keepDue: boolean) => {
     if (state.mode === "controlled" && next.mode !== "controlled") toRunning()
     if (state.mode !== "controlled" && next.mode === "controlled") {
-      if (fresh) toControlled(0, -perf(), true)
-      else toControlled(Math.ceil(perf()), 0, true)
+      if (shift === undefined) toControlled(Math.ceil(perf()), 0, keepDue)
+      else toControlled(0, shift, keepDue)
       origin = next.wall - ticks
     }
     anchor(next)
   }
-  /** Whether a caught-up document may have timers due that nothing has run yet. */
-  let late = false
   /**
    * Brings the document to a newer state of the timeline: it takes the state's mode, and what it missed passes in one
    * jump. It runs none of the page's code, which `fireLate` does after. A later install's time is taken as it is, then
    * what passed since that install. A running document counted the real time itself, a pause's included, which is
    * taken off again: back, if the timeline moved less than it paused.
    */
-  const catchUp = (next: State, at: number, to: Marks) => {
+  const catchUp = async (next: State, at: number, to: Marks) => {
     if (at <= current) return
     current = at
     // Whether this document's time went on with real time while it was out of reach
     let counted = state.mode !== "controlled"
     if (to.install !== had.install) {
       // A controlled install has a running document count from 0 here, whatever it counted before
+      const since = counted ? to.ran + to.paused : 0
       counted &&= to.from.mode !== "controlled"
-      become(to.from, true)
+      become(to.from, since - perf(), true)
       had = { install: to.install, from: to.from, skipped: 0, ran: 0, paused: 0, pause: null }
     }
     const missed = to.skipped - had.skipped + (counted ? had.paused - to.paused : to.ran - had.ran)
@@ -746,7 +750,7 @@ const shim = (
       // A timer set or rearmed since the restore, on the time the pause inflated, would wait the pause too
       for (const timer of timers.values()) timer.at = Math.min(timer.at, perf() + timer.wait)
     }
-    become(next, false)
+    become(next, undefined, true)
     if (missed > 0) {
       move(missed)
       // The time the state gives is where the document's clock is after the move, not before it
@@ -754,22 +758,19 @@ const shim = (
     }
     // `timeOrigin` counts from the last pause, whatever moved the clock or set its time after
     if (pause !== null) origin = pause.wall - (perf() - (to.skipped + to.ran - pause.passed))
-    late = true
+    await fire([...frameQueue.values()])
   }
-  /**
-   * Fires what a catch-up left due. With no time missed too: one left due in the past would be rearmed from there,
-   * and fire once for each period since.
-   */
-  const fireLate = async () => {
-    if (!late) return
-    late = false
-    await fire()
+  /** Takes the state of an install or a declaration, running nothing. */
+  const take = (next: State, at: number, to: Marks) => {
+    if (at <= current) return
+    current = at
+    had = to
+    become(next, -perf(), false)
   }
   /** Runs an operation, in a document that first takes what it missed before it. */
   const operate = (sync: Sync, control: () => void | Promise<void>, budget: number) =>
     queue(async () => {
-      catchUp(sync.state, sync.at - 1, sync.before)
-      await fireLate()
+      await catchUp(sync.state, sync.at - 1, sync.before)
       current = Math.max(current, sync.at)
       had = sync.after
       await control()
@@ -781,12 +782,7 @@ const shim = (
     },
     /** A newer state of the timeline, from another declaration or a restore. */
     set: (next: State, at: number, to: Marks, budget?: number) =>
-      queue(() => {
-        catchUp(next, at, to)
-        // Without a budget it's an install or a declaration, which nothing bounds: it runs none of the page's timers,
-        // and the next operation does
-        return budget === undefined ? undefined : fireLate()
-      }, budget),
+      queue(() => budget === undefined ? take(next, at, to) : catchUp(next, at, to), budget),
     adjust: (by: number, sync: Sync, budget: number) => operate(sync, () => advance(by), budget),
     setTime: (to: number, by: number | null, sync: Sync, budget: number) => operate(sync, () => jumpTo(to, by), budget),
     pauseAt: (to: number, sync: Sync, budget: number) =>
