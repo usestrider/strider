@@ -257,6 +257,7 @@ describe("Chromium connected frames", () => {
         )
         const held = yield* page.frameById(blocked.children[0]!.id)
         yield* unansweredByDialog(held.evaluate(() => document.readyState))
+        yield* unansweredByDialog(held.goto(origin, { waitUntil: "load" }))
         yield* dismiss
         const tree = yield* page.frames.waitFor((tree) => tree.children[0]?.url === child).pipe(
           Deadline.within("5 seconds")

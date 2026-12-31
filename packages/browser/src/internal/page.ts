@@ -219,6 +219,11 @@ export interface Driven<E> {
   /** Run first: whether the handle's access still holds. */
   readonly check: Effect.Effect<void, Target.TargetGone | E>
   /**
+   * Waits, before a navigation is sent, for a navigable that hasn't answered since Strider attached. Absent for a
+   * page, which the adapter waits for.
+   */
+  readonly answered?: Effect.Effect<void> | undefined
+  /**
    * What a realm's end means for this navigable, when an evaluation fails because its realm went away: a frame's
    * removal, rather than its document's. `document` is the one this call's realm was found in. Absent for a page,
    * whose realm errors stand as they are.
@@ -387,6 +392,7 @@ export const navigateIn = <E>(
     const record = yield* Operation.record
     const id = record.id
     const budget = record.budget
+    if (target.answered !== undefined) yield* record.bound(target.answered)
     const preset = yield* Diagnostics.CurrentPreset
     // The furthest stage the browser reported of a navigation, read at the deadline
     const stageOf = (navigation: PageNavigation.Id): Operation.TimeoutHint => {
