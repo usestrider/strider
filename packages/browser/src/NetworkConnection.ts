@@ -186,11 +186,21 @@ export interface NetworkConnection extends Pipeable.Pipeable, Inspectable.Inspec
   >
   /**
    * Waits as long as the connection is open, then gives the reason it ended: `NetworkConnectionClosed` when the
-   * page or the server closed it, and `NetworkConnectionFailed` when it ended on an error, such as a handshake the
-   * server refused, with the browser's message. A page, context or browser that ends before the connection's own
-   * close gives its own reason, such as `PageClosed`, even after an error.
+   * page or the server closed it or the page left it, and `NetworkConnectionFailed` when it ended on an error, such
+   * as a handshake the server refused, with the browser's message. A page, context or browser that ends before the
+   * connection's own close gives its own reason, such as `PageClosed`, even after an error.
    *
    * **Details**
+   *
+   * A page leaves a connection as it loads another document, removes the iframe that opened it, or ends the worker
+   * that did. A same-document navigation leaves nothing. A page the browser keeps in its back/forward cache counts
+   * as left: `closed` completes at the navigation, and nothing more of the connection is reported if the page is
+   * restored. On WebKit, a worker's WebSocket is left only as the worker is terminated or the page loads another
+   * document.
+   *
+   * An EventSource's connection ends as its request does: `NetworkConnectionClosed` when the page calls `close()` or
+   * the server ends the stream, `NetworkConnectionFailed` when the request fails. An EventSource that reconnects
+   * gives a new connection.
    *
    * The reason stays on the connection, so waiting after it ended gives the same reason at once. The messages are
    * each browser's own: Chromium's names the status (`"Error during WebSocket handshake: Unexpected response code:
