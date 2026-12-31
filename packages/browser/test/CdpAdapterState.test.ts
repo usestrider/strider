@@ -26824,6 +26824,40 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       })
     ))
 
+  it.live("reports what a kept iframe logs from a frame it removes in pagehide before the second tree reply", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        h.attaching.held = ["kept-child Page.getFrameTree"]
+        yield* reportedThenLeft(h, true)
+        yield* h.browser.receive({
+          id: yield* h.pendingRead,
+          sessionId: "kept-child",
+          result: { frameTree: node("child", child, node("inner", "about:srcdoc")) }
+        })
+        yield* hear(h, "kept-child", ["Runtime.executionContextCreated", context(7, "inner")])
+        yield* goBack(h)
+        assert.include(h.frames(), "about:srcdoc")
+        yield* leave(h, "again-child")
+        yield* hear(
+          h,
+          "kept-child",
+          consoled("hidden", 8),
+          ["Page.frameDetached", { frameId: "inner", reason: "remove" }],
+          destroyed7
+        )
+        // The kept session heard the call, but by the time Chromium answered the frame was gone.
+        yield* h.browser.receive({
+          id: yield* h.pendingRead,
+          sessionId: "kept-child",
+          result: { frameTree: node("child", child) }
+        })
+        yield* h.settle
+        yield* goBack(h, "third-child")
+        assert.deepStrictEqual(h.messages(), ["hidden"])
+        assert.deepStrictEqual(h.frames(), [child])
+      })
+    ))
+
   it.live("ends at once a listed realm whose context is destroyed as its iframe is cached again", () =>
     run((h) =>
       Effect.gen(function*() {
