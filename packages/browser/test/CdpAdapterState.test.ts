@@ -26754,8 +26754,8 @@ describe("CDP frames of a page the back/forward cache restores", () => {
 
 describe("CDP records of requests with no reported end", () => {
   // The events of each case are those Chromium 155.0.8059.79 sends: it reports no loadingFinished or loadingFailed.
-  const left = Effect.fnUntraced(function*() {
-    const { facts, page, state, target } = yield* withPage()
+  const left = Effect.fnUntraced(function*(wire = session) {
+    const { facts, page, state, target } = yield* withPage(wire)
     Object.assign(target, { page })
     state.targets.set(target.session, target)
     const handlers = Navigation.register(Network.register(Kit.handlers<State.Event>()))
@@ -26801,6 +26801,40 @@ describe("CDP records of requests with no reported end", () => {
     }
     return { attach, commit, end, event, facts, fill, forgets, handlers, page, state, target }
   })
+
+  it.effect("stops counting requests forgotten between stream writes as body collection starts", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const release = yield* Deferred.make<void>()
+        const wire = {
+          ...session,
+          drainObserved: Effect.void,
+          start: () =>
+            Deferred.await(release).pipe(Effect.as(Effect.succeed({ result: { bufferedData: "" }, received: 1 })))
+        } as unknown as ProtocolClient.Session
+        const { commit, event, handlers, page, state, target } = yield* left(wire)
+        for (const requestId of ["first", "second"]) {
+          handlers.apply("Network.requestWillBeSent", { ...sent(`${origin}/held`), requestId }, event)
+        }
+        commit("L2")
+        yield* state.buffer.flush
+        // Both fetches were left without an end by the navigation. Two more loads will evict them.
+        for (let i = 0; i < Retired.finishedRequests - 2; i++) state.retire(`later ${i}`)
+        assert.strictEqual(state.requests.size, 2)
+        state.registry.add({ _tag: "Page", page: page.id }, heldBodies(1024), state.ids.registration())
+        const collecting = yield* Declare.reconcileTarget(state, target, page).pipe(Effect.forkChild)
+        yield* drain
+        for (const requestId of ["a", "b"]) {
+          handlers.apply("Network.requestWillBeSent", { ...sent(origin), loaderId: "L2", requestId }, event)
+          handlers.apply("Network.loadingFinished", { requestId, timestamp: 2, encodedDataLength: 0 }, event)
+        }
+        assert.isFalse(state.requests.has(State.requestKey(target, "second")))
+        yield* Deferred.succeed(release, undefined)
+        yield* Fiber.join(collecting)
+        yield* drain
+        assert.strictEqual(state.streaming.get(wire) ?? 0, 0)
+      }).pipe(Effect.scoped)
+    ))
 
   it.effect("forgets a fetch in flight as its page navigates", () =>
     Effect.gen(function*() {
