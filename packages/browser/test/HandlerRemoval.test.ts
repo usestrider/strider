@@ -1,6 +1,6 @@
 /** Removing a registration from, and around, the handlers it runs. */
 import { assert, it } from "@effect/vitest"
-import { Browser, Dialog, FileChooser, NetworkRequest, type Page, Route, Target } from "@usestrider/browser"
+import { Binding, Browser, Dialog, FileChooser, NetworkRequest, type Page, Route, Target } from "@usestrider/browser"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
@@ -626,3 +626,54 @@ it.effect("finishes removal from a connection scope finalizer as the browser clo
     yield* Fiber.join(run)
     yield* Deferred.await(done)
   }))
+
+it.effect("keeps a replacement binding's name when browser shutdown interrupts the old binding's removal", () =>
+  Effect.gen(function*() {
+    const started = yield* Deferred.make<void>()
+    const check = yield* Deferred.make<Effect.Effect<void, unknown, Scope.Scope>>()
+    const unregister = Effect.suspend(() =>
+      Deferred.isDoneUnsafe(started)
+        ? Effect.void
+        : Deferred.succeed(started, undefined).pipe(Effect.andThen(Effect.interruptible(Effect.never)))
+    )
+    // The registrations live in the test's scope. Leaving the harness closes only the browser layer.
+    yield* harness(
+      () =>
+        Effect.gen(function*() {
+          const context = yield* Browser.newContext()
+          const register = context.exposeBinding("answer", schemas, () => Effect.succeed(42))
+          const old = yield* register
+          yield* Effect.forkChild(old.remove)
+          yield* Deferred.await(started)
+          yield* register
+          yield* Deferred.succeed(
+            check,
+            Effect.gen(function*() {
+              yield* old.remove
+              const error = yield* Effect.flip(register)
+              assert.isTrue(Binding.isBindingError(error) && error.reason._tag === "NameTaken")
+            })
+          )
+        }),
+      answers,
+      { capture: false, onUnregister: unregister }
+    )
+    yield* Effect.flatten(Deferred.await(check))
+  }))
+
+it.effect("allows only one of two concurrent registrations to take a binding name", () =>
+  harness(
+    () =>
+      Effect.gen(function*() {
+        const context = yield* Browser.newContext()
+        const register = context.exposeBinding("answer", schemas, () => Effect.succeed(42))
+        const results = yield* Effect.all([Effect.exit(register), Effect.exit(register)], { concurrency: 2 })
+        assert.lengthOf(results.filter(Exit.isSuccess), 1)
+        const conflict = results.find(Exit.isFailure)
+        assert.isDefined(conflict)
+        const error = yield* Effect.flip(conflict)
+        assert.isTrue(Binding.isBindingError(error) && error.reason._tag === "NameTaken")
+      }),
+    answers,
+    { capture: false }
+  ))
