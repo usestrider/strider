@@ -365,8 +365,10 @@ context, as any new page on stock WebKit may. Rejected: giving setup the operati
 
 A tab or iframe already running when Strider attaches waits for its setup until it answers or ends, whatever
 `CommandTimeout` is. A dialog or a busy script blocks its renderer for as long as it lasts, and nothing attaches to a
-target again once its setup is given up, so a limit loses a healthy tab for good. Calls on it time out meanwhile,
-saying it hasn't answered. The events held for it are capped, and the connect's handshake and the service and shared
+target again once its setup is given up, so a limit loses a healthy tab for good. A popup
+already running is one of these: only a popup held for its setup keeps the limit. On Chromium and attached stock
+WebKit, operations that wait for the initial setup time out meanwhile, saying it hasn't answered; on Firefox only
+the readiness waits. The events held for it are capped, and the connect's handshake and the service and shared
 workers it waits for keep the limit, so the connect still ends. Rejected: a longer limit, which only moves the point
 at which the tab is lost.
 

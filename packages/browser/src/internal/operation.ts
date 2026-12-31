@@ -557,7 +557,8 @@ export class Record implements Operation.Operation {
   /**
    * The operation's `Timeout`, in the phase its record shows, or in `phase` where what it waits for isn't its own
    * doing: an event wait's `waitingForEvent`. Its hint is `hint`, or, where that is `None`, the hint of a call the
-   * browser left unanswered at the deadline (`noteUnanswered`), which says what the operation was waiting on. A stage
+   * browser left unanswered at the deadline (`noteUnanswered`), which says what the operation was waiting on. A wait
+   * for an unanswered page (`awaitingPage`) overrides both, a given hint included. A stage
    * the operation is in (`during`) says the phase too. Its budget is the operation's, or `budget` where the wait ran
    * under a shorter deadline.
    */

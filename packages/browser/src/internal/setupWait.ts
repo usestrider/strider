@@ -11,7 +11,8 @@
  *   whose renderer a dialog or a busy script blocks answers once it is unblocked, and nothing attaches to it again
  *   if its setup is given up. The events held meanwhile are capped (`protocolClient.ts`'s `Limits`), and the
  *   connect's own handshake and its service and shared workers, which it waits for, keep the limit;
- * - anything else, such as a popup: `Protocol.CommandTimeout` alone. No operation asked for it, and its events are
+ * - anything else, such as a popup held for its setup (one already running when it is attached is `running`,
+ *   above): `Protocol.CommandTimeout` alone. No operation asked for it, and its events are
  *   held in memory while its setup runs, so something has to end that.
  *
  * A page not known to be a popup may wait as long as a `newPage` in flight, as one opened with `noopener`, which may
@@ -38,9 +39,15 @@ export const awaitingAttached = <A, E, R>(self: Effect.Effect<A, E, R>): Effect.
     Operation.current,
     Option.match({
       onNone: () => self,
-      onSome: (record) => record.awaitingPage(unanswered, self)
+      onSome: (record) => awaitingAttachedBy(record, self)
     })
   )
+
+/** `awaitingAttached` for an operation that isn't the fiber's `Operation.Current`, as a `waitFor` is. */
+export const awaitingAttachedBy = <A, E, R>(
+  record: Operation.Record,
+  self: Effect.Effect<A, E, R>
+): Effect.Effect<A, E, R> => record.awaitingPage(unanswered, self)
 
 /**
  * How long past the waiter's deadline a setup command still waits, so that the waiter's deadline ends the wait, with

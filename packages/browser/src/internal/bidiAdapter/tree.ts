@@ -480,6 +480,7 @@ export const removeNavigable = (
       endDocumentDisplaced(state, navigable.document, reason)
       for (const realm of Array.from(navigable.document.realms)) removeRealm(state, realm, reason)
       state.documents.delete(navigable.document.id)
+      Deferred.doneUnsafe(navigable.document.left, Effect.void)
     }
     // Include pending realms and old-document realms whose destruction was delayed past replacement.
     for (const realm of Array.from(state.realms.values())) {
@@ -581,7 +582,8 @@ export const commit = (
     displacedMain: false,
     hadMainRealm: false,
     interactive: false,
-    complete: false
+    complete: false,
+    left: Deferred.makeUnsafe<void>()
   }
   state.documents.set(document.id, document)
   navigable.document = document
@@ -602,6 +604,7 @@ export const commit = (
     old.emittedLogs.console.clear()
     old.emittedLogs.javascript.clear()
     state.documents.delete(old.id)
+    Deferred.doneUnsafe(old.left, Effect.void)
     const left: PastDocument = { id: old.id, urls: old.urls }
     navigable.past.set(old.url, left)
     navigable.started.set(old.startUrl, left)
@@ -1085,7 +1088,8 @@ const setupUntil = (state: State, navigable: NavigableEntry) =>
  * second time, and no cross-document navigation has started since it was asked: one that started may have
  * replaced the document the answer read, and the next document's own events report its readiness. It is read in
  * Strider's sandbox, which runs with the page's scripts off; a failure, such as a context that closed, reports
- * nothing.
+ * nothing. A page that is blocked may never reply, and a BiDi session's commands don't end with their context, so
+ * the wait ends when the document is replaced or its context removed.
  */
 const askReadiness = (state: State, document: DocumentEntry) => {
   const navigable = document.navigable
@@ -1114,7 +1118,8 @@ const askReadiness = (state: State, document: DocumentEntry) => {
           state.buffer.emit({ _tag: "DocumentReadiness", document: document.id, readiness: "complete" })
         }
       })
-    )
+    ),
+    Effect.raceFirst(Deferred.await(document.left))
   )
 }
 
