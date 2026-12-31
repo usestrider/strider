@@ -12,8 +12,8 @@
  * `RegExp` is made anew at each place. In an argument, a function or symbol anywhere is an
  * error at its path, as is anything else that can't cross (a function or symbol on its own, a DOM node, a cycle, a
  * value nested deeper than the browser serializes). An invalid `Date` can't cross in an argument, or in a result
- * that is encoded here, a binding's answer or a segment's return value. An argument's caller can have an object cross by reference
- * instead, as a handle does, wherever it is nested.
+ * that is encoded here, a binding's answer or a segment's return value. An argument's caller can have an object
+ * cross by reference instead, as a handle does, wherever it is nested.
  */
 import type * as Adapter from "./adapter.ts"
 
@@ -91,8 +91,9 @@ const encode = (
     throw new Unserializable(path, "Promises and weak collections don't cross by value; return their data instead")
   }
   if (object instanceof Date) {
-    if (Number.isNaN(object.getTime())) throw new Unserializable(path, invalidDate)
-    return { type: "date", value: object.toISOString() }
+    // Through the prototype, since a data field may have a method's name
+    if (Number.isNaN(Date.prototype.getTime.call(object))) throw new Unserializable(path, invalidDate)
+    return { type: "date", value: Date.prototype.toISOString.call(object) }
   }
   if (object instanceof RegExp) return { type: "regexp", value: { pattern: object.source, flags: object.flags } }
   if (seen.has(object)) throw new Unserializable(path, refersToItself)
@@ -101,7 +102,8 @@ const encode = (
     if (Array.isArray(object)) {
       return {
         type: "array",
-        value: (replace === undefined ? object : Array.from(object)).map((item, index) =>
+        // A copy has no empty slots, which `map` would skip, and no field of the caller's named `map`
+        value: Array.from(object).map((item, index) =>
           encode(skipped(item, replace) ? undefined : item, `${path}[${index}]`, seen, replace, reference)
         )
       }

@@ -385,8 +385,8 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
           assert.deepStrictEqual(yield* page.evaluateInMainWorld(() => new Array(1)), [undefined])
           assert.deepStrictEqual(
             yield* page.evaluateInMainWorld(
-              (items: ReadonlyArray<unknown>) => [items.length, items[0], items[1], items[2]],
-              new Array(3)
+              (items: ReadonlyArray<undefined>) => [items.length, items[0], items[1], items[2]],
+              new Array<undefined>(3)
             ),
             [3, undefined, undefined, undefined]
           )
