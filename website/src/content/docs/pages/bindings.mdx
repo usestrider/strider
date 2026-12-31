@@ -42,8 +42,9 @@ It's in the main world only, not in workers.
 
 A call reaches the handler even if its document goes away right after, as one made just before the page navigates or
 its iframe is removed does. There is then no document to answer, so its promise doesn't settle. A document kept in
-the back/forward cache gets the answer once its page is restored, whether the handler answered before or after. Firefox
-doesn't report a restore the page starts itself, such as by `history.back()`, so the promise stays unsettled then.
+the back/forward cache gets the answer once its page is restored, whether the handler answered before or after. On Firefox and
+WebKit, a restore the page starts itself, such as by `history.back()`, goes unnoticed, so the promise stays unsettled
+then.
 Answers are kept for up to 64 departed documents of a binding. Some calls made from a
 `pagehide` handler are still lost, as the browser doesn't deliver them:
 
