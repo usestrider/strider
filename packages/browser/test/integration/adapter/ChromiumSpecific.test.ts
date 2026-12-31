@@ -3161,6 +3161,9 @@ describe("Chromium adapter, CDP only", () => {
                 )
                 if (result._tag === "Failure") assert.match(String(result.failure), /crashed/i)
                 else assert.strictEqual(result.success._tag, "Committed")
+                // Nothing is waiting for the frame's setup, so no call blames a dialog
+                const evaluated = yield* frame.evaluate(() => 1).pipe(Deadline.within("1 second"), Effect.result)
+                assert.notMatch(String(evaluated._tag === "Failure" ? evaluated.failure : ""), /dialog/i)
               }).pipe(Effect.provide(Chromium.layerConnect(`http://127.0.0.1:${port}`)))
             }).pipe(Effect.provide(Chromium.layerConnect(`http://127.0.0.1:${port}`)))
           }),
