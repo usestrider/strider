@@ -2,8 +2,8 @@
  * Page time: the clock a page's scripts read, under your control.
  *
  * One timeline covers a page, or a whole context, across every document and frame, so time doesn't reset when the
- * page navigates: each operation reaches every current document, and a new document starts where the timeline is,
- * at its final time if it opens while an operation runs.
+ * page navigates: each operation reaches every current document, and a new document starts where the timeline is. One
+ * that a timer opens as `adjust`, `setTime`, or `pauseAt` moves the clock starts at the time it is moving to.
  * Readiness checks use the browser's own rendering, so a paused clock never stalls `click`, and nothing advances
  * page time unless you do. Page time never touches Strider's deadlines, and `TestClock` never touches the page.
  * `adjust` and `setTime` mean what they mean on `TestClock`.
@@ -140,9 +140,9 @@ export interface PageClock {
    *
    * **Details**
    *
-   * A document that opens while `adjust`, `setTime`, or `pauseAt` runs, as when one of the page's timers adds an
-   * iframe or redirects, starts at the time the operation moves to, so it's ahead of the page that opened it until the
-   * operation returns. A timer it sets counts from that time.
+   * A document that opens as `adjust`, `setTime`, or `pauseAt` moves the clock, such as an iframe one of the page's
+   * timers adds or a page it redirects to, starts at the time the clock is moving to, so it's ahead of the page that
+   * opened it until the operation returns. A timer it sets counts from that time.
    *
    * A page restored from the back/forward cache catches up with a clock installed or moved while it was cached, its
    * frames included: it takes the clock's time and mode, and each timer that came due meanwhile fires once, an interval

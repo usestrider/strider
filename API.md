@@ -1398,7 +1398,7 @@ type Mode =
 ```
 
 - **Effect's words.** `adjust` and `setTime` mean what they mean on `TestClock`, so a test reads the same whichever clock it moves.
-- **One timeline per scope.** `page.clock` covers every document and frame of the page, because a test's time must not reset when the page navigates. A new document starts from the timeline's state, one that opens while an operation runs at the time that operation moves to, and one restored from the back/forward cache catches up with it. `context.clock` is the same thing, context-wide.
+- **One timeline per scope.** `page.clock` covers every document and frame of the page, because a test's time must not reset when the page navigates. A new document starts from the timeline's state, one that a timer opens as an operation moves the clock at the time the clock is moving to, and one restored from the back/forward cache catches up with it. `context.clock` is the same thing, context-wide.
 - **Actionability keeps working.** Readiness sampling uses native rendering, not the page's clock, so a paused clock does not stall `click`. Nothing advances page time implicitly.
 - **Separate clocks.** Page time never touches library deadlines, and `TestClock` never touches the page.
 - **Clock failures are `PageClock.PageClockError`:** `NotInstalled`, `InvalidInput` (a time that doesn't parse, or a duration that doesn't, isn't finite, or has a part that isn't, for `adjust` a negative one, and for `pauseAt` a time before the clock's when the call starts), `EvaluationThrown` (the first error a page's timer threw), and `BackendFailure`.
