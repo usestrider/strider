@@ -349,18 +349,19 @@ export const observe = (
         Effect.catchCause((cause) => Effect.as(Handlers.report("WebSocket observation removal failed", cause), false))
       )
     const cleanup = Effect.suspend(() => {
-      // First, so that no document opened from here on runs the script. Until that's done it keeps reporting.
-      return unregister.pipe(
-        Effect.andThen(Effect.gen(function*() {
-          live = false
-          yield* Routes.removeFromRealms(runtime, {
-            pages: page === undefined ? (yield* entry.state.get).pages : [page],
-            realms: () => handles.keys(),
-            pageOf: (realm) => Option.getOrUndefined(runtime.model.realmPage(realm)),
-            remove: removeFrom,
-            budget: Duration.toMillis(budget)
-          })
-        })),
+      live = false
+      const removal = Routes.realmRemoval(runtime, {
+        realms: () => handles.keys(),
+        pageOf: (realm) => Option.getOrUndefined(runtime.model.realmPage(realm)),
+        remove: removeFrom,
+        budget: Duration.toMillis(budget)
+      })
+      const pagesNow = page === undefined
+        ? Effect.map(entry.state.get, (state) => state.pages)
+        : Effect.succeed([page])
+      // First from the documents noticed so far, as unregistering waits for every page, one with a dialog open included
+      return pagesNow.pipe(
+        Effect.flatMap(removal.known),
         // What was still open is reported no further: it ends as unobserved, not as closed
         Effect.andThen(Effect.suspend(() =>
           Effect.forEach(
@@ -375,9 +376,13 @@ export const observe = (
           )
         )),
         Effect.ensuring(Effect.sync(() => [...losses.keys()].forEach(regain))),
+        // Then so that no document opened from here on runs the script, and out of those that did meanwhile. The pages
+        // are listed after unregistering, so that a popup opened until then is among them.
+        Effect.andThen(unregister),
+        Effect.andThen(pagesNow),
+        Effect.flatMap(removal.since),
         Effect.ensuring(unregister),
         Effect.ensuring(Effect.suspend(() => {
-          live = false
           accepting = false
           return Scope.close(bridgeScope, Exit.void)
         })),

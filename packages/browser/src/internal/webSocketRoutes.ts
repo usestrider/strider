@@ -47,12 +47,13 @@ const installations = new WeakMap<
 >()
 
 /**
- * Takes a script out of each realm noticed of it, page by page, once its registration has ended: first those noticed
- * so far, then, after the adapter has delivered what the browser sent, those noticed since. A page that doesn't answer
- * is given up at its first realm, and those with a dialog open come last and together, so that several cost one wait.
+ * Takes a script out of the realms noticed of it, page by page, in two passes around the end of its registration:
+ * `known` visits those noticed before, so that no page keeps the script while the registration ends, which waits for
+ * every page; `since` visits those noticed after, once the adapter has delivered what the browser sent. A page that
+ * doesn't answer is given up at its first realm and isn't asked for what the browser has sent, and those with a dialog
+ * open come last and together, so that several cost one wait.
  */
-export const removeFromRealms = Effect.fnUntraced(function*(runtime: Runtime.Runtime, options: {
-  readonly pages: ReadonlyArray<Model.PageEntry>
+export const realmRemoval = (runtime: Runtime.Runtime, options: {
   /** The realms noticed, read again on each pass. */
   readonly realms: () => Iterable<Target.RealmId>
   readonly pageOf: (realm: Target.RealmId) => Model.PageEntry | undefined
@@ -60,9 +61,9 @@ export const removeFromRealms = Effect.fnUntraced(function*(runtime: Runtime.Run
   readonly remove: (realm: Target.RealmId) => Effect.Effect<boolean>
   /** How long, in milliseconds, a page still opening is waited for. */
   readonly budget: number
-}) {
-  const clock = yield* BrowserClock.CurrentClock
+}) => {
   const visited = new Set<Target.RealmId>()
+  const unanswered = new Set<Model.PageEntry>()
   const visit = Effect.fnUntraced(function*(owns: (page: Model.PageEntry | undefined) => boolean) {
     for (const realm of options.realms()) {
       if (visited.has(realm) || !owns(options.pageOf(realm))) continue
@@ -71,34 +72,56 @@ export const removeFromRealms = Effect.fnUntraced(function*(runtime: Runtime.Run
     }
     return true
   })
-  const removeFrom = Effect.fnUntraced(function*(owner: Model.PageEntry) {
-    // A page still opening, such as a popup, has documents the model doesn't hold yet
-    yield* Runtime.openState(owner, Operation.idNow()).pipe(
-      BrowserClock.timeoutOn(clock, options.budget),
-      Effect.ignore
-    )
-    const its = (page: Model.PageEntry | undefined) => page === owner
-    if (!(yield* visit(its))) return
-    // A document can have run the script before the adapter has reported it: bring in what the browser has sent.
-    // Only after the first pass, so that a page that doesn't answer is waited for once.
-    yield* runtime.model.inPage(owner, runtime.model.adapter.settled(owner.id, Option.none())).pipe(
-      Effect.catchCause((cause) =>
-        Cause.hasInterruptsOnly(cause)
-          ? Effect.interrupt
-          : Handlers.report("WebSocket removal could not bring in new documents", cause)
-      )
-    )
-    yield* visit(its)
+  const visitPage = Effect.fnUntraced(function*(owner: Model.PageEntry) {
+    if (yield* visit((page) => page === owner)) return true
+    unanswered.add(owner)
+    // What it has sent so far isn't tried again
+    for (const realm of options.realms()) {
+      if (options.pageOf(realm) === owner) visited.add(realm)
+    }
+    return false
   })
-  const blocked: Array<Model.PageEntry> = []
-  for (const each of options.pages) {
-    if (Option.isSome((yield* each.state.get).dialog)) blocked.push(each)
-    else yield* removeFrom(each)
+  const inTurn = Effect.fnUntraced(function*(
+    pages: ReadonlyArray<Model.PageEntry>,
+    removeFrom: (owner: Model.PageEntry) => Effect.Effect<unknown>
+  ) {
+    const blocked: Array<Model.PageEntry> = []
+    for (const each of pages) {
+      if (Option.isSome((yield* each.state.get).dialog)) blocked.push(each)
+      else yield* removeFrom(each)
+    }
+    yield* Effect.forEach(blocked, removeFrom, { concurrency: "unbounded", discard: true })
+    // What no listed page holds, such as a shared worker's realm
+    yield* visit((page) => page === undefined || !pages.includes(page))
+  })
+  return {
+    known: (pages: ReadonlyArray<Model.PageEntry>) => inTurn(pages, visitPage),
+    since: Effect.fnUntraced(function*(pages: ReadonlyArray<Model.PageEntry>) {
+      const clock = yield* BrowserClock.CurrentClock
+      yield* inTurn(
+        pages,
+        Effect.fnUntraced(function*(owner: Model.PageEntry) {
+          // A page still opening, such as a popup, has documents the model doesn't hold yet
+          yield* Runtime.openState(owner, Operation.idNow()).pipe(
+            BrowserClock.timeoutOn(clock, options.budget),
+            Effect.ignore
+          )
+          // A document can have run the script before the adapter has reported it: bring in what the browser has sent
+          if (!unanswered.has(owner)) {
+            yield* runtime.model.inPage(owner, runtime.model.adapter.settled(owner.id, Option.none())).pipe(
+              Effect.catchCause((cause) =>
+                Cause.hasInterruptsOnly(cause)
+                  ? Effect.interrupt
+                  : Handlers.report("WebSocket removal could not bring in new documents", cause)
+              )
+            )
+          }
+          yield* visitPage(owner)
+        })
+      )
+    })
   }
-  yield* Effect.forEach(blocked, removeFrom, { concurrency: "unbounded", discard: true })
-  // What no listed page holds, such as a shared worker's realm
-  yield* visit((page) => page === undefined || !options.pages.includes(page))
-})
+}
 
 /** The reference routing holds to a realm's script, which an observation of a loaded document joins. */
 export const installed = (entry: Model.ContextEntry, realm: Target.RealmId): Adapter.HandleId | undefined =>
@@ -1208,8 +1231,6 @@ export const register = <E, R>(
       })
     const cleanup = Effect.gen(function*() {
       if (!live) return
-      // First, so that no document opened from here on runs the script. Until that's done the route keeps answering.
-      yield* unregister
       live = false
       const acknowledged = new Set<Target.RealmId>()
       const goneRealms = new Map<Target.RealmId, Target.CloseReason>()
@@ -1242,14 +1263,17 @@ export const register = <E, R>(
         }
         return true
       })
-      yield* removeFromRealms(runtime, {
-        // Listed after unregistering, so that a popup opened until then is among them
-        pages: page === undefined ? (yield* entry.state.get).pages : [page],
+      const removal = realmRemoval(runtime, {
         realms: () => realms,
         pageOf: (realm) => realmStates.get(realm)?.page ?? ownerPage(realm),
         remove: removeFrom,
         budget: Duration.toMillis(budget)
       })
+      const pagesNow = page === undefined
+        ? Effect.map(entry.state.get, (state) => state.pages)
+        : Effect.succeed([page])
+      // First from the documents noticed so far, as unregistering waits for every page, one with a dialog open included
+      yield* removal.known(yield* pagesNow)
       for (const connection of connections.values()) {
         const gone = goneRealms.get(connection.realm)
         if (isRealmRetired(connection.realm, connection.realmState) || gone !== undefined) {
@@ -1258,6 +1282,10 @@ export const register = <E, R>(
         else yield* forget(connection, false, true)
       }
       yield* Queue.clear(incoming)
+      // Then so that no document opened from here on runs the script, and out of those that did meanwhile
+      yield* unregister
+      // Listed after unregistering, so that a popup opened until then is among them
+      yield* removal.since(yield* pagesNow)
     }).pipe(
       Effect.onExit((exit) => runTeardown(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause))),
       Operation.detached

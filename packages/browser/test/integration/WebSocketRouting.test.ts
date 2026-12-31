@@ -6,6 +6,7 @@ import {
   Browser,
   Condition,
   ConsoleMessage,
+  Dialog,
   Expect,
   Popup,
   Route,
@@ -17,6 +18,7 @@ import { Firefox } from "@usestrider/browser/firefox"
 import { WebKit } from "@usestrider/browser/webkit"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
+import * as Fiber from "effect/Fiber"
 import * as HttpServerResponse from "effect/http/HttpServerResponse"
 import * as Layer from "effect/Layer"
 import * as Logger from "effect/Logger"
@@ -24,6 +26,7 @@ import * as Stream from "effect/Stream"
 import { createHash } from "node:crypto"
 import * as http from "node:http"
 import type * as net from "node:net"
+import * as Protocol from "../../src/protocol/Protocol.ts"
 import { site } from "./adapter/harness.ts"
 import { chromium, firefox, webkitgtk } from "./browsers.ts"
 import { socketConnector } from "./sockets.ts"
@@ -1056,6 +1059,48 @@ for (const [name, backend] of backends) {
           60_000
         )
       }
+
+      it.effect(
+        "removing a context route closes another page's socket without waiting for a page with a dialog",
+        () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const context = yield* Browser.newContext()
+            const page = yield* context.newPage
+            const other = yield* context.newPage
+            yield* other.goto(`${origin}/fixture`, { waitUntil: "load" })
+            const route = yield* context.routeWebSocket("**/ws-echo", (connection) => connection.open({}), {
+              implementation: "script",
+              timing: name === "WebKit" ? "bestEffort" : "beforeAuthorScript"
+            })
+            yield* other.evaluateInMainWorld(() =>
+              new Promise<void>((resolve) => {
+                const socket = new WebSocket("ws://" + location.host + "/ws-echo")
+                ;(window as any).socketClosed = new Promise<void>((done) => socket.onclose = () => done())
+                socket.onopen = () => resolve()
+              })
+            )
+            const shown = yield* Deferred.make<void>()
+            const decide = yield* Deferred.make<void>()
+            yield* Dialog.handle(page, (dialog) =>
+              Deferred.succeed(shown, undefined).pipe(
+                Effect.andThen(Deferred.await(decide)),
+                Effect.andThen(Dialog.dismissAll(dialog))
+              ))
+            const alerting = yield* page.evaluateInMainWorld(() => alert("Wait")).pipe(Effect.forkScoped)
+            yield* Deferred.await(shown)
+            const start = performance.now()
+            const removing = yield* route.remove.pipe(Effect.forkScoped)
+            yield* other.evaluateInMainWorld(() => (window as any).socketClosed)
+            const elapsed = performance.now() - start
+            yield* Fiber.join(removing)
+            yield* Deferred.succeed(decide, undefined)
+            yield* Fiber.join(alerting)
+            // Well before the one command timeout that unregistering waits for the page with the dialog
+            assert.isBelow(elapsed, 500)
+          }).pipe(Effect.scoped, Protocol.withCommandTimeout("1 second")),
+        60_000
+      )
 
       for (const keep of [true, false]) {
         it.effect(
