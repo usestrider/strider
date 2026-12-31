@@ -7,8 +7,8 @@
  *
  * A response is reported to the page and context whose request it answers: when it arrives, or, with a `body`,
  * once the body has loaded, up to `BodyLimit`, and been decoded. The body of a response a route fulfilled is the
- * route's, read even where the browser keeps no copy or the page cancels the load, except one with a
- * `Content-Encoding` on Firefox, which is read from the browser.
+ * route's, read even where the browser keeps no copy or the page cancels the load, except where Firefox decodes it,
+ * which is read from the browser (see `CapturedResponse`).
  *
  * @stability unstable
  * @since 0.1.0
@@ -261,8 +261,8 @@ export class NetworkResponse extends Schema.Class<NetworkResponse>("@usestrider/
  * would: it reads only the first of two gzip members, for one. So on Firefox a nonempty body of a fulfilled response
  * with a `Content-Encoding` other than `identity` is what Firefox decoded, read from the browser as a server's body
  * is: textual bytes that aren't valid aren't exact, it can be unavailable, as when it doesn't decode or the page
- * cancels the load, a redirect status without a `Location` is refused, and `BodyLimit` holds it by its encoded size. A
- * HAR or trace records the same body.
+ * cancels the load, `BodyLimit` holds it by its encoded size, and within that limit a redirect status without a
+ * `Location` is refused. A HAR or trace records the same body.
  *
  * **Gotchas**
  *
@@ -488,9 +488,10 @@ export const withBodyLimit: {
  *
  * On Firefox, a terminal response with status 301, 302, 303, 307, or 308 without a `Location` header fails body
  * collection immediately with `Unsupported`, capability `"network.responseBody.terminalRedirect"`: Firefox does not
- * answer the native body command for it. Other statuses remain readable, and Chromium and WebKit can collect these
- * terminal responses' bodies. A response a route fulfilled is read from the route's body, so it isn't refused, except
- * where Firefox decodes that body (see `CapturedResponse`).
+ * answer the native body command for it. A body over `BodyLimit` fails with `BodyUnavailable`, `why: "overLimit"`,
+ * instead. Other statuses remain readable, and Chromium and WebKit can collect these terminal responses' bodies. A
+ * response a route fulfilled is read from the route's body, so it isn't refused, except where Firefox decodes that
+ * body (see `CapturedResponse`).
  *
  * On Firefox and WebKit, a textual body read from the browser is the text the browser decoded, not always the bytes
  * the server sent; a response a route fulfilled gives the route's decoded body exactly, except where Firefox decodes
@@ -597,9 +598,9 @@ export const next: {
  * `why: "streaming"`. Collection also ends when borrowed inspect access is released; an expired grant fails with
  * `TargetGone`. Firefox terminal responses with status 301, 302, 303, 307, or 308 without a `Location` header fail
  * body collection immediately with `Unsupported`, capability `"network.responseBody.terminalRedirect"`, because
- * Firefox does not answer the native body command for them. Other statuses remain readable. A response a route
- * fulfilled is read from the route's body, so it isn't refused, except where Firefox decodes that body (see
- * `CapturedResponse`).
+ * Firefox does not answer the native body command for them. A body over `BodyLimit` fails with `BodyUnavailable`,
+ * `why: "overLimit"`, instead. Other statuses remain readable. A response a route fulfilled is read from the route's
+ * body, so it isn't refused, except where Firefox decodes that body (see `CapturedResponse`).
  *
  * On Firefox and WebKit, a textual body read from the browser is the text the browser decoded, not always the bytes
  * the server sent; a response a route fulfilled gives the route's decoded body exactly, except where Firefox decodes
