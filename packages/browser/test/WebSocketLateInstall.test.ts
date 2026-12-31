@@ -21,7 +21,7 @@ const connected = Effect.gen(function*() {
   const browser = yield* makeBrowser
   const sent: Array<Sent> = []
   const held = yield* Deferred.make<Sent>()
-  const silent = { removals: false, release: false }
+  const silent = { removals: false, release: false, duplicate: false }
   const removed = yield* Deferred.make<Target.RealmId>()
   const realm = yield* Deferred.make<Target.RealmId>()
   const answer = (command: Sent, result: object) =>
@@ -35,6 +35,9 @@ const connected = Effect.gen(function*() {
         continue
       }
       if (silent.release && command.method === "Runtime.releaseObject" && command.params?.objectId === "shim") continue
+      if (silent.duplicate && command.method === "Runtime.releaseObject" && command.params?.objectId === "next") {
+        continue
+      }
       if (silent.removals && String(command.params?.functionDeclaration).includes("\"remove\"")) continue
       if (command.method === "Runtime.enable") {
         yield* browser.receive({
@@ -262,4 +265,26 @@ it.live("lets another registration install when the late shim release gets no re
       Effect.ensuring(answer(release, {}))
     )
     assert.isTrue(Exit.isSuccess(next), String(next))
+  }).pipe(short, Effect.scoped))
+
+it.live("lets a third registration install when the release of a second reference gets no reply", () =>
+  Effect.gen(function*() {
+    const { answer, held, page, sent, silent } = yield* connected
+    const registering = yield* page.routeWebSocket("**", (socket) => socket.fail, { implementation: "script" }).pipe(
+      Effect.forkScoped
+    )
+    yield* answer(yield* Deferred.await(held), { result: { type: "object", objectId: "shim" } })
+    yield* Fiber.join(registering)
+    silent.duplicate = true
+    // It joins the document's shim, so the reference it is given is a second one, which it releases
+    yield* page.observeWebSockets({ implementation: "script" }).pipe(Effect.forkScoped)
+    yield* Effect.sleep("300 millis")
+    assert.isTrue(
+      sent.some((command) => command.method === "Runtime.releaseObject" && command.params?.objectId === "next")
+    )
+    const third = yield* page.observeWebSockets({ implementation: "script" }).pipe(
+      Deadline.within("500 millis"),
+      Effect.exit
+    )
+    assert.isTrue(Exit.isSuccess(third), String(third))
   }).pipe(short, Effect.scoped))
