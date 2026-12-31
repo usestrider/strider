@@ -868,6 +868,18 @@ error page, since Firefox may send none. Its request was sent before the navigat
 be replaced, so a command holding one is not a command waiting to start that supersedes another. Failing it at the
 error reply was rejected, since Firefox then loads the page.
 
+A commit with no start can also be an earlier load's, so the identity alone doesn't say whose it is: Firefox
+registers a `navigate` or `reload` command's identity before its load starts, so the load the command replaces can
+still commit its document under it. Where Strider has such a load to account for, the commit takes neither the
+identity nor the command. Firefox keeps one navigation per tab, and labels every start with a command's registered
+identity until that navigation finishes or a later command replaces it, so a start under another identity settles the
+command: it goes with the command or supersedes it. Firefox can also drop the command's load for the earlier document.
+That document's `load` alone doesn't prove it, since Firefox can commit and load it and still start a reload, so the
+page is then asked whether a start is coming, and asked twice, since a reload first asks Firefox's parent process
+about session history. Rejected: telling a waiting command's start by its URL alone; reading every commit with no
+start as an earlier load's, since a command whose identity does commit with none would wait out its deadline; reading
+the earlier document's `load` as proof of a drop; and retries, timers, or longer deadlines.
+
 A failed BiDi navigation with its `navigate` or `reload` command unanswered ends when Firefox has finished it, not
 at its document request's `network.fetchError`: at its error page's commit under its own identity, at
 `navigationFailed`, or at the command's reply. Firefox still loads the error page after the fetch error, so a
