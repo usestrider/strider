@@ -1,12 +1,15 @@
 import { assert, it } from "@effect/vitest"
+import { Browser, Target } from "@usestrider/browser"
 import * as Cause from "effect/Cause"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as Scheduler from "effect/Scheduler"
+import * as Schema from "effect/Schema"
 import * as Scope from "effect/Scope"
 import * as DeclarationCleanup from "../src/internal/declarationCleanup.ts"
+import { harness } from "./utils/WebSocketHostHarness.ts"
 
 /** A removal whose cleanup waits to be resumed, counting its runs and releases. */
 const held = Effect.gen(function*() {
@@ -106,3 +109,26 @@ it.effect("fails every caller with a cleanup's defect", () =>
       if (Exit.isFailure(exit)) assert.strictEqual(Cause.squash(exit.cause), defect)
     }
   }))
+
+it.effect("releases a binding payload accepted just before removal even if its fetch never starts", () =>
+  harness(
+    (getBridge) =>
+      Effect.gen(function*() {
+        const context = yield* Browser.newContext()
+        const binding = yield* context.exposeBinding("answer", { arguments: Schema.Tuple([]), result: Schema.Int }, () =>
+          Effect.succeed(42)
+        )
+        const page = Target.NavigableId.make("page")
+        let releases = 0
+        assert.isTrue(getBridge().receive(
+          Target.RealmId.make("realm"),
+          Effect.never,
+          { _tag: "Frame", page, frame: page },
+          { isAlive: () => true, release: Effect.sync(() => void releases++) }
+        ))
+        yield* binding.remove
+        assert.strictEqual(releases, 1)
+      }),
+    undefined,
+    { capture: false }
+  ))
