@@ -1404,10 +1404,11 @@ const writeBodyCollection = Effect.fnUntraced(function*(
   if (target.durableMessages === desired) return
   // A target still paused has no request under way, and those it starts come after the write
   const switching = running && target.durableMessages === undefined && desired !== undefined
-  if (switching) {
-    const bound = Option.getOrElse(kept, () => desired)
-    yield* InFlight.keepUnderWay(state, target, bound, owner !== undefined && state.bodyStreams.has(owner))
-    target.switchingBodies = bound
+    ? { limit: Option.getOrElse(kept, () => desired) }
+    : undefined
+  target.switchingBodies = switching
+  if (switching !== undefined) {
+    yield* InFlight.keepUnderWay(state, target, switching.limit, owner !== undefined && state.bodyStreams.has(owner))
   }
   target.durableMessages = "unknown"
   const command = Network.configureDurableMessages(
@@ -1416,7 +1417,15 @@ const writeBodyCollection = Effect.fnUntraced(function*(
   yield* send(command, () => {
     target.durableMessages = desired
   }).pipe(Effect.ensuring(Effect.sync(() => {
-    target.switchingBodies = undefined
+    if (switching === undefined) return
+    // A reply can come before the events read ahead of it have folded, so a request among them still counts
+    state.buffer.start(
+      Effect.suspend(() => target.session.drainObserved).pipe(
+        Effect.ensuring(Effect.sync(() => {
+          if (target.switchingBodies === switching) target.switchingBodies = undefined
+        }))
+      )
+    )
   })))
   yield* writeBodyMirror(state, target, desired)
 })

@@ -27325,82 +27325,84 @@ describe("CDP bodies under way as Chromium starts keeping them", () => {
     })
   })
 
-  const underWay = Effect.fnUntraced(function*(type: string, maxBytes = 1024, duringSwitch = false, repliedAt = 0, later = false) {
-    const log: Array<string> = []
-    const streamed = yield* Deferred.make<string, Protocol.ProtocolError>()
-    const copy = { body: "", prefixBeforeSwitch: "" }
-    // Completes once the events read before a reply have folded
-    const folded = yield* Deferred.make<void>()
-    if (!later) yield* Deferred.succeed(folded, undefined)
-    const wire = {
-      ...session,
-      drainObserved: Deferred.await(folded),
-      send: (command: Protocol.Command<string, unknown, unknown>) =>
-        Effect.sync(() => {
-          log.push(command.method)
-          if (duringSwitch && command.method === durableCommand) {
-            start()
-            if (copy.prefixBeforeSwitch !== "") {
-              respond()
-              data(copy.prefixBeforeSwitch, false)
+  const underWay = Effect.fnUntraced(
+    function*(type: string, maxBytes = 1024, duringSwitch = false, repliedAt = 0, later = false) {
+      const log: Array<string> = []
+      const streamed = yield* Deferred.make<string, Protocol.ProtocolError>()
+      const copy = { body: "", prefixBeforeSwitch: "" }
+      // Completes once the events read before a reply have folded
+      const folded = yield* Deferred.make<void>()
+      if (!later) yield* Deferred.succeed(folded, undefined)
+      const wire = {
+        ...session,
+        drainObserved: Deferred.await(folded),
+        send: (command: Protocol.Command<string, unknown, unknown>) =>
+          Effect.sync(() => {
+            log.push(command.method)
+            if (duringSwitch && command.method === durableCommand) {
+              start()
+              if (copy.prefixBeforeSwitch !== "") {
+                respond()
+                data(copy.prefixBeforeSwitch, false)
+              }
             }
-          }
-          return command.method === "Network.getResponseBody" ? { body: copy.body, base64Encoded: false } : {}
-        }),
-      start: (command: Protocol.Command<string, unknown, unknown>) =>
-        Effect.sync(() => {
-          log.push(command.method)
-          return Deferred.await(streamed).pipe(
-            Effect.map((text) => ({ result: { bufferedData: btoa(text) }, received: repliedAt }))
+            return command.method === "Network.getResponseBody" ? { body: copy.body, base64Encoded: false } : {}
+          }),
+        start: (command: Protocol.Command<string, unknown, unknown>) =>
+          Effect.sync(() => {
+            log.push(command.method)
+            return Deferred.await(streamed).pipe(
+              Effect.map((text) => ({ result: { bufferedData: btoa(text) }, received: repliedAt }))
+            )
+          })
+      } as unknown as ProtocolClient.Session
+      const { page, state, target, where } = yield* withBodyTarget("page", wire)
+      const handlers = Network.register(Kit.handlers<State.Event>())
+      const event = { state, target, received: 0 }
+      const start = () => handlers.apply("Network.requestWillBeSent", { ...sent(url), type }, event)
+      if (!duringSwitch && !later) start()
+      const collect = Effect.gen(function*() {
+        const registration = state.ids.registration()
+        state.registry.add(where, heldBodies(maxBytes), registration)
+        yield* Declare.reconcileTarget(state, target, page)
+        return {
+          release: Effect.suspend(() => {
+            state.registry.remove(registration)
+            return Declare.reconcileTarget(state, target, page)
+          })
+        }
+      })
+      const respond = () =>
+        handlers.apply("Network.responseReceived", {
+          ...landed,
+          type,
+          hasExtraInfo: false,
+          response: { ...landed.response }
+        }, event)
+      const data = (text: string, carried = true) =>
+        handlers.apply("Network.dataReceived", {
+          requestId: "R1",
+          timestamp: 1,
+          dataLength: text.length,
+          encodedDataLength: text.length,
+          ...(carried ? { data: btoa(text) } : {})
+        }, event)
+      const finish = () =>
+        handlers.apply("Network.loadingFinished", { requestId: "R1", timestamp: 2, encodedDataLength: 0 }, event)
+      const read = Effect.suspend(() => {
+        const hop = [...state.hops.keys()].at(-1)!
+        return Network.responseBody(state, hop).pipe(
+          Effect.map((bytes) => new TextDecoder().decode(bytes)),
+          Effect.catch((error) =>
+            Effect.succeed(error.reason._tag === "Unsupported" ? error.reason.capability : error.reason._tag)
           )
-        })
-    } as unknown as ProtocolClient.Session
-    const { page, state, target, where } = yield* withBodyTarget("page", wire)
-    const handlers = Network.register(Kit.handlers<State.Event>())
-    const event = { state, target, received: 0 }
-    const start = () => handlers.apply("Network.requestWillBeSent", { ...sent(url), type }, event)
-    if (!duringSwitch && !later) start()
-    const collect = Effect.gen(function*() {
-      const registration = state.ids.registration()
-      state.registry.add(where, heldBodies(maxBytes), registration)
-      yield* Declare.reconcileTarget(state, target, page)
-      return {
-        release: Effect.suspend(() => {
-          state.registry.remove(registration)
-          return Declare.reconcileTarget(state, target, page)
-        })
-      }
-    })
-    const respond = () =>
-      handlers.apply("Network.responseReceived", {
-        ...landed,
-        type,
-        hasExtraInfo: false,
-        response: { ...landed.response }
-      }, event)
-    const data = (text: string, carried = true) =>
-      handlers.apply("Network.dataReceived", {
-        requestId: "R1",
-        timestamp: 1,
-        dataLength: text.length,
-        encodedDataLength: text.length,
-        ...(carried ? { data: btoa(text) } : {})
-      }, event)
-    const finish = () =>
-      handlers.apply("Network.loadingFinished", { requestId: "R1", timestamp: 2, encodedDataLength: 0 }, event)
-    const read = Effect.suspend(() => {
-      const hop = [...state.hops.keys()].at(-1)!
-      return Network.responseBody(state, hop).pipe(
-        Effect.map((bytes) => new TextDecoder().decode(bytes)),
-        Effect.catch((error) =>
-          Effect.succeed(error.reason._tag === "Unsupported" ? error.reason.capability : error.reason._tag)
         )
-      )
-    })
-    const redirect = () =>
-      handlers.apply("Network.requestWillBeSent", { ...sent(`${url}next`, { location: `${url}next` }), type }, event)
-    return { state, log, streamed, copy, collect, start, redirect, respond, data, finish, read }
-  })
+      })
+      const redirect = () =>
+        handlers.apply("Network.requestWillBeSent", { ...sent(`${url}next`, { location: `${url}next` }), type }, event)
+      return { state, log, streamed, copy, collect, start, redirect, respond, data, finish, read }
+    }
+  )
 
   it.effect("streams a request before the switch, without waiting for the reply", () =>
     Effect.gen(function*() {

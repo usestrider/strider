@@ -38,8 +38,9 @@ const bounded = (kept: KeptBody) => {
   if (size(kept) > kept.limit) drop(kept)
 }
 
-const empty = (limit: number, counted: boolean, before: number): KeptBody => ({
+const empty = (limit: number, beforeSwitch: boolean, counted: boolean, before: number): KeptBody => ({
   limit,
+  beforeSwitch,
   counted,
   moved: false,
   replyAt: undefined,
@@ -147,16 +148,27 @@ const counting = (state: State, request: RequestEntry): Effect.Effect<void> => {
 
 /**
  * Starts keeping a request's body, and returns what writes the command for it. A body freed before its response came
- * starts afresh: none of its bytes have gone by.
+ * starts afresh: none of its bytes have gone by. `beforeSwitch` says the command is written before the one that stops
+ * the renderer's buffer.
  */
-export const keep = (state: State, request: RequestEntry, limit: number): Effect.Effect<void> => {
+export const keep = (
+  state: State,
+  request: RequestEntry,
+  limit: number,
+  beforeSwitch: boolean
+): Effect.Effect<void> => {
   if (
     (request.kept !== undefined && !(request.kept.freed && request.responseStatus === undefined)) ||
     request.workerBody !== undefined || Deferred.isDoneUnsafe(request.finished) ||
     request.resourceType === "eventSource" || request.resourceType === "webSocket"
   ) return Effect.void
   // Before its response, every byte is still to be reported
-  const kept = request.kept = empty(limit, request.responseStatus === undefined, request.receivedBytes ?? 0)
+  const kept = request.kept = empty(
+    limit,
+    beforeSwitch,
+    request.responseStatus === undefined,
+    request.receivedBytes ?? 0
+  )
   return Effect.andThen(counting(state, request), send(state, request, kept))
 }
 
@@ -178,7 +190,7 @@ export const keepUnderWay = (
       // Chromium's own read is left to answer
       const missed = request.unbuffered === true && request.responseStatus !== undefined
       const delivered = request.responseStatus !== undefined && request.held === undefined
-      if (!missed && (streamed || !delivered)) writes.push(keep(state, request, limit))
+      if (!missed && (streamed || !delivered)) writes.push(keep(state, request, limit, true))
       request.unbuffered = true
     }
     return Effect.all(writes, { discard: true })
@@ -193,7 +205,8 @@ export const redirected = (state: State, request: RequestEntry) => {
     request.kept = undefined
     return
   }
-  const kept = request.kept = empty(before.limit, true, 0)
+  // Whenever its first hop was streamed, this command comes after the switch
+  const kept = request.kept = empty(before.limit, false, true, 0)
   state.buffer.start(send(state, request, kept))
 }
 
@@ -242,6 +255,23 @@ export const finished = (state: State, request: RequestEntry) => {
   const covered = () =>
     kept.bufferedLength !== undefined && !kept.moved && kept.lacking === 0 && kept.bufferedLength >= kept.before
   const overLimit = (bytes: number): WorkerBody => ({ _tag: "OverLimit", bytes, limit: kept.limit })
+  /**
+   * No path returns a body that may be short. Each `Read` is whole because:
+   *
+   * - **The kept bytes** (`covered`): the reply's buffer holds at least every byte reported before it, and each chunk
+   *   reported after it carried its data. Before the reply, the renderer's buffer had every byte until it stopped, and
+   *   what came after that was reported, so a buffer that stopped short of them is shorter than the count. A request
+   *   whose bytes passed the buffer by unreported isn't streamed at all (`keepUnderWay`), and one kept before its
+   *   response, as after a release or on a redirect's hop, has had every chunk reported to it.
+   * - **A type the renderer reads from its resource cache**, under status 400: Chromium's answer comes from the cached
+   *   resource, not from what it buffered for the network domain, so when it was streamed doesn't matter.
+   * - **A stream refused as already finished**, written before the switch: the renderer handled it before it stopped
+   *   buffering, and the load had ended by then, so its copy was complete. A command written after the switch, as for a
+   *   request that starts during it or a redirect's hop, proves nothing of the sort. Its length isn't compared, since
+   *   text that isn't UTF-8 reads back at another length.
+   * - **The counted length**: every byte of the hop was reported (`counted`), and Chromium's answer has that many. A
+   *   copy that stopped early has fewer.
+   */
   const settle = (answer: Uint8Array | undefined): WorkerBody => {
     if (kept.freed) return lost
     if (size(kept) > kept.limit) return overLimit(size(kept))
@@ -251,7 +281,9 @@ export const finished = (state: State, request: RequestEntry) => {
     }
     if (
       answer !== undefined &&
-      (cached || kept.finishedBefore || (kept.counted && !kept.moved && answer.length === reported(kept)))
+      (cached ||
+        (!kept.moved &&
+          ((kept.beforeSwitch && kept.finishedBefore) || (kept.counted && answer.length === reported(kept)))))
     ) {
       return answer.length > kept.limit ? overLimit(answer.length) : { _tag: "Read", bytes: answer }
     }

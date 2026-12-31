@@ -849,7 +849,7 @@ export const register = (handlers: Kit.Handlers<Event>) => {
         // It may have started before the renderer got the command that stops its buffer
         if (target.switchingBodies !== undefined) {
           // Started now, not after the flush: the sooner it is written, the less the renderer's buffer misses
-          state.buffer.start(InFlight.keep(state, request, target.switchingBodies))
+          state.buffer.start(InFlight.keep(state, request, target.switchingBodies.limit, false))
         }
         if (target.durableMessages !== undefined) request.unbuffered = true
       }

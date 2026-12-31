@@ -318,10 +318,10 @@ export interface TargetEntry {
   /** Serializes durable configuration through its reply, including commands staged before a target resumes. */
   bodyCollectionLock?: Semaphore.Semaphore | undefined
   /**
-   * While the write that starts keeping bodies in the browser awaits its reply: the limit, under which a request
-   * that starts is kept by the adapter too (`inFlight.ts`).
+   * From before the write that starts keeping bodies in the browser until the events read before its reply have
+   * folded: the limit under which a request that starts is kept by the adapter too (`inFlight.ts`).
    */
-  switchingBodies?: number | undefined
+  switchingBodies?: { readonly limit: number } | undefined
   /**
    * A second session on a page's or out-of-process frame's target, attached while durable messages are on, that
    * keeps the bodies of responses a service worker makes, which durable messages don't keep (`bodyMirror` in
@@ -1013,6 +1013,8 @@ export interface AwaitingInitiator {
 export interface KeptBody {
   /** The largest collection's limit now covering it, past which the bytes are dropped. */
   limit: number
+  /** Its stream command was written before the one that stops the renderer's buffer. */
+  readonly beforeSwitch: boolean
   /** The bytes reported are every byte of the hop: it was kept before its response came. */
   readonly counted: boolean
   /** The request went to another session, which may report what this one never sees. */
@@ -1036,7 +1038,10 @@ export interface KeptBody {
   dropped: boolean
   /** No collection covers it any more. */
   freed: boolean
-  /** The load had finished before the renderer got the command, so Chromium holds the whole body. */
+  /**
+   * The load had finished before the renderer got the command, which proves the renderer's copy whole only where the
+   * command was written before the switch (`beforeSwitch`).
+   */
   finishedBefore: boolean
   readonly replied: Deferred.Deferred<void>
   /** The body, settled from the request's end. */
