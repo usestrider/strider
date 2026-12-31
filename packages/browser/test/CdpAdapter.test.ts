@@ -9125,6 +9125,46 @@ describe("CDP popup attachment", () => {
       }).pipe(Effect.scoped)
     ))
 
+  it.effect("leaves the protocol's error when a cross-site iframe alone loses its model under a release", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const { adapter, attach, attachIframe, browser, commands, frameIds, withheld } = yield* popupHarness(
+          "attached",
+          {}
+        )
+        const page = yield* attach("S1", "T1", false)
+        // The iframe's model is still being synced as the click goes to it
+        withheld.add("Page.getFrameTree")
+        yield* attachIframe("S1", "S2", "F1", "T1", false)
+        yield* drain
+        const tree = commands.find((each) => each.method === "Page.getFrameTree" && each.sessionId === "S2")!
+        assert.isDefined(tree)
+        const frame = frameIds.at(-1)!
+        withheld.add("Input.dispatchMouseEvent:mouseReleased")
+        commands.length = 0
+        const acting = yield* adapter.dispatchInput(
+          page,
+          Input.click(Input.make(), point, "left", 1, []),
+          { frame, matrix: Matrix.translation(0, 0), path: [{ frame, matrix: Matrix.translation(0, 0) }] },
+          [frame]
+        ).pipe(Effect.exit, Effect.forkScoped)
+        yield* drain
+        assert.strictEqual(commands.at(-1)!.sessionId, "S2")
+        yield* browser.receive({
+          sessionId: "S2",
+          id: tree.id,
+          error: { code: -32000, message: "Frame tree unavailable" }
+        })
+        yield* drain
+        const result = yield* Fiber.join(acting)
+        assert.isTrue(Exit.isFailure(result), "the input succeeded")
+        const error = Option.getOrThrow(Exit.findErrorOption(result))
+        assert.strictEqual(error.reason._tag, "Protocol", error.message)
+        // The page was asked, and answered
+        assert.isTrue(commands.some((each) => each.method === "Runtime.evaluate" && each.sessionId === "S1"))
+      }).pipe(Effect.scoped)
+    ))
+
   it.effect("fails a hover when the connection drops as the pointer leaves a cross-site iframe", () =>
     withProtocolScheduler((drain) =>
       Effect.gen(function*() {

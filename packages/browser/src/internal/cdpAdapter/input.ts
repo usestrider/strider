@@ -1799,8 +1799,18 @@ export const dispatchInput = Effect.fnUntraced(
       id,
       state,
       state.endedPages,
-      // A lost model was the page's where its own session ended with it, which the model has heard of by now
-      Effect.map(state.buffer.delivered, () => state.endedPages.get(id)?._tag === "ModelUnavailable")
+      // A lost model was the page's where its own session ended with it. The command fails ahead of the model's word
+      // of that end, so ask the session, unless the model has already ended the page and recorded why
+      Effect.suspend(() => {
+        const page = state.pages.get(id)
+        return page === undefined
+          ? Effect.succeed(state.endedPages.get(id)?._tag === "ModelUnavailable")
+          : pageAnswers(page).pipe(
+            Effect.map((answers) => !answers),
+            // A question that fails says nothing of the page, so the command's failure stands
+            Effect.orElseSucceed(() => false)
+          )
+      })
     )
 )
 
