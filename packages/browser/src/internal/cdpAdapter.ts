@@ -562,6 +562,7 @@ export const connect = Effect.fnUntraced(
         ),
       // `Page.documentOpened`
       reportsDocumentOpen: true,
+      answersUnderDialog: false,
       writesJpeg: true,
       defaultContext: state.defaultContext,
       closed: client.closed,

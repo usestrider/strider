@@ -1379,6 +1379,11 @@ export interface AdapterConnection {
    */
   readonly reportsDocumentOpen: boolean
   /**
+   * Whether the browser answers calls into a page while a dialog is open on it. Where it doesn't, an operation that
+   * needs such an answer fails with `PromptBlocking` under a dialog nothing will decide, rather than wait.
+   */
+  readonly answersUnderDialog: boolean
+  /**
    * Whether the browser writes a JPEG screenshot itself, running nothing in the page. A trace's polled frames are
    * JPEG only where it does, and PNG elsewhere, so polling never runs an encoder in the traced page.
    */

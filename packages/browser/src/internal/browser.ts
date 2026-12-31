@@ -539,7 +539,9 @@ export const make = Effect.fnUntraced(function*(model: Model.Model, launchedNetw
           entry,
           yield* Runtime.ownWorld(runtime, Evaluation.isolatedWorld),
           id,
-          budget.at
+          budget.at,
+          // It only installs the world, which may be there already, or be made under a dialog
+          "wait"
         ).pipe(
           Effect.mapError((failure) =>
             new Page.PageError({

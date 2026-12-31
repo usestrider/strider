@@ -198,6 +198,7 @@ export const connect = Effect.fnUntraced(
       closing: Kit.closing(state),
       // Only the load events again (QUIRKS.md, Q11)
       reportsDocumentOpen: false,
+      answersUnderDialog: false,
       // Its JPEG is its PNG re-encoded in the page
       writesJpeg: false,
       defaultContext: state.defaultContext,

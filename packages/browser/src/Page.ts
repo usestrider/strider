@@ -1067,6 +1067,11 @@ export interface ObservedPage extends Pipeable.Pipeable, Equal.Equal, Inspectabl
    * Gets inspect access for the caller's scope, installing the isolated world. The page stays open when the scope
    * closes.
    *
+   * **Gotchas**
+   *
+   * Chromium installs no isolated world while a dialog is open. On a page that shows one, unless the world was
+   * installed before the dialog opened, this waits for the dialog to close, until its deadline.
+   *
    * **Example** (Reading every tab's title)
    *
    * ```ts import.meta.vitest

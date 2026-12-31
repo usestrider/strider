@@ -392,6 +392,7 @@ export const connect = (
       defaultFocus: "system",
       closing: () => Effect.void,
       reportsDocumentOpen: false,
+      answersUnderDialog: false,
       writesJpeg: false,
       defaultContext,
       closed: Deferred.await(ended),

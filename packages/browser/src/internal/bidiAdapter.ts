@@ -713,6 +713,7 @@ export const connect = Effect.fnUntraced(
         ),
       // Its `historyUpdated` is also what a `history.pushState` to the same URL sends
       reportsDocumentOpen: false,
+      answersUnderDialog: true,
       writesJpeg: true,
       defaultContext: state.defaultContext,
       closed: client.closed,
