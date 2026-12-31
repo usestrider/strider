@@ -10,7 +10,7 @@ import { Browser, type Page } from "@usestrider/browser"
 import * as Effect from "effect/Effect"
 import type * as Layer from "effect/Layer"
 import * as http from "node:http"
-import type * as net from "node:net"
+import { listenOnLoopback } from "../ports.ts"
 import { supports } from "./capabilities.ts"
 
 const timeout = 60_000
@@ -46,17 +46,7 @@ const handler: http.RequestListener = (request, response) => {
 }
 
 /** A server of the case's own; its port, reachable as 127.0.0.1 and as localhost, two origins. */
-const serve = Effect.acquireRelease(
-  Effect.callback<http.Server>((resume) => {
-    const server = http.createServer(handler)
-    server.listen(0, "127.0.0.1", () => resume(Effect.succeed(server)))
-  }),
-  (server) =>
-    Effect.callback<void>((resume) => {
-      server.closeAllConnections()
-      server.close(() => resume(Effect.void))
-    })
-).pipe(Effect.map((server) => (server.address() as net.AddressInfo).port))
+const serve = Effect.suspend(() => listenOnLoopback(http.createServer(handler)))
 
 /** How a registration of `/sw.js` from the page's document went: `registered`, or `failed:` and the error's name. */
 const register = (page: Page.Page) =>

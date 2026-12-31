@@ -21,6 +21,7 @@ import type * as Browser from "../../../src/Browser.ts"
 import type * as Deadline from "../../../src/Deadline.ts"
 import type * as Adapter from "../../../src/internal/adapter.ts"
 import { openssl } from "../browsers.ts"
+import { listenOnLoopback } from "../ports.ts"
 
 // ── The site ──
 
@@ -503,98 +504,87 @@ const upgrade = (request: http.IncomingMessage, socket: net.Socket) => {
   })
 }
 
-/** Serves the site for the scope. */
+/**
+ * Serves the site for the scope, on both loopback addresses at one port. The port is `firstCandidate` when it is free on
+ * both.
+ */
 export const siteFrom = (firstCandidate?: number): Effect.Effect<Site, never, Scope.Scope> =>
-  Effect.acquireRelease(
-    Effect.callback<{ server: http.Server; upgraded: Set<net.Socket>; site: Site }>((resume) => {
-      const served: Array<Served> = []
-      const waiting = new Set<{ readonly path: string; readonly resume: () => void }>()
-      const requested = (path: string) =>
-        Effect.callback<void>((resume) => {
-          if (served.some((request) => request.path === path)) return resume(Effect.void)
-          const waiter = { path, resume: () => resume(Effect.void) }
-          waiting.add(waiter)
-          return Effect.sync(() => waiting.delete(waiter))
-        })
-      // `/held-page?key=…&html=…`: its headers, a doctype, and a comment at once, which leave the document without a
-      // root element, and its HTML only when the test releases the key. Chromium commits the navigation on the headers;
-      // WebKit only once enough of the body has arrived, which the comment's 4 KiB is; Firefox only once the body ends.
-      const heldPages = new Map<string, () => void>()
-      const release = (key: string) =>
-        Effect.sync(() => {
-          const send = heldPages.get(key)
-          if (send === undefined) throw new Error(`no held page for ${key}`)
-          heldPages.delete(key)
-          send()
-        })
-      const held = new Map<string, Array<() => void>>()
-      const hold = (path: string) =>
-        Effect.acquireRelease(
-          Effect.sync(() => {
-            held.set(path, [])
-            return Effect.sync(() => {
-              const answers = held.get(path)
-              held.delete(path)
-              for (const answer of answers ?? []) answer()
-            })
-          }),
-          (release) => release
-        )
-      let siteRef: Site
-      const server = http.createServer((request, response) => {
-        const url = new URL(request.url ?? "/", "http://site")
-        const path = url.pathname + url.search
-        served.push({ method: request.method ?? "GET", path, headers: request.headers })
-        for (const waiter of waiting) {
-          if (waiter.path === path) {
-            waiting.delete(waiter)
-            waiter.resume()
-          }
-        }
-        if (url.pathname === "/held-page") {
-          response.writeHead(200, { "content-type": "text/html; charset=utf-8" })
-          response.write(`<!doctype html><!--${" ".repeat(4096)}-->`)
-          heldPages.set(url.searchParams.get("key") ?? "", () => response.end(url.searchParams.get("html") ?? ""))
-          return
-        }
-        const answer = () => {
-          const route = routes[url.pathname]
-          if (route !== undefined) return route(request, response, siteRef)
-          html(response, `<title>${url.pathname}</title><p>${url.pathname}</p>`)
-        }
-        const answers = held.get(path)
-        if (answers !== undefined) return void answers.push(answer)
-        answer()
-      })
-      // closeAllConnections() doesn't reach upgraded sockets, so the release destroys them itself.
-      // http.Server drops its built-in socket error listener on "upgrade", so guard the socket here.
-      const upgraded = new Set<net.Socket>()
-      server.on("upgrade", (request: http.IncomingMessage, socket: net.Socket) => {
-        upgraded.add(socket)
-        socket.on("close", () => upgraded.delete(socket))
-        socket.on("error", () => socket.destroy())
-        upgrade(request, socket)
-      })
-      server.listen(firstCandidate ?? 0, "127.0.0.1", () => {
-        const { port } = server.address() as net.AddressInfo
-        siteRef = {
-          origin: `http://127.0.0.1:${port}`,
-          crossSite: `http://localhost:${port}`,
-          served,
-          requested,
-          release,
-          hold
-        }
-        resume(Effect.succeed({ server, upgraded, site: siteRef }))
-      })
-    }),
-    ({ server, upgraded }) =>
+  Effect.gen(function*() {
+    const served: Array<Served> = []
+    const waiting = new Set<{ readonly path: string; readonly resume: () => void }>()
+    const requested = (path: string) =>
       Effect.callback<void>((resume) => {
-        for (const socket of upgraded) socket.destroy()
-        server.closeAllConnections()
-        server.close(() => resume(Effect.void))
+        if (served.some((request) => request.path === path)) return resume(Effect.void)
+        const waiter = { path, resume: () => resume(Effect.void) }
+        waiting.add(waiter)
+        return Effect.sync(() => waiting.delete(waiter))
       })
-  ).pipe(Effect.map(({ site }) => site))
+    // `/held-page?key=…&html=…`: its headers, a doctype, and a comment at once, which leave the document without a
+    // root element, and its HTML only when the test releases the key. Chromium commits the navigation on the headers;
+    // WebKit only once enough of the body has arrived, which the comment's 4 KiB is; Firefox only once the body ends.
+    const heldPages = new Map<string, () => void>()
+    const release = (key: string) =>
+      Effect.sync(() => {
+        const send = heldPages.get(key)
+        if (send === undefined) throw new Error(`no held page for ${key}`)
+        heldPages.delete(key)
+        send()
+      })
+    const held = new Map<string, Array<() => void>>()
+    const hold = (path: string) =>
+      Effect.acquireRelease(
+        Effect.sync(() => {
+          held.set(path, [])
+          return Effect.sync(() => {
+            const answers = held.get(path)
+            held.delete(path)
+            for (const answer of answers ?? []) answer()
+          })
+        }),
+        (release) => release
+      )
+    let siteRef: Site
+    const server = http.createServer((request, response) => {
+      const url = new URL(request.url ?? "/", "http://site")
+      const path = url.pathname + url.search
+      served.push({ method: request.method ?? "GET", path, headers: request.headers })
+      for (const waiter of waiting) {
+        if (waiter.path === path) {
+          waiting.delete(waiter)
+          waiter.resume()
+        }
+      }
+      if (url.pathname === "/held-page") {
+        response.writeHead(200, { "content-type": "text/html; charset=utf-8" })
+        response.write(`<!doctype html><!--${" ".repeat(4096)}-->`)
+        heldPages.set(url.searchParams.get("key") ?? "", () => response.end(url.searchParams.get("html") ?? ""))
+        return
+      }
+      const answer = () => {
+        const route = routes[url.pathname]
+        if (route !== undefined) return route(request, response, siteRef)
+        html(response, `<title>${url.pathname}</title><p>${url.pathname}</p>`)
+      }
+      const answers = held.get(path)
+      if (answers !== undefined) return void answers.push(answer)
+      answer()
+    })
+    // http.Server drops its built-in socket error listener on "upgrade", so guard the socket here.
+    server.on("upgrade", (request: http.IncomingMessage, socket: net.Socket) => {
+      socket.on("error", () => socket.destroy())
+      upgrade(request, socket)
+    })
+    const port = yield* listenOnLoopback(server, firstCandidate)
+    siteRef = {
+      origin: `http://127.0.0.1:${port}`,
+      crossSite: `http://localhost:${port}`,
+      served,
+      requested,
+      release,
+      hold
+    }
+    return siteRef
+  })
 
 /** The site the tests serve their pages from, for the scope. */
 export const site = siteFrom()

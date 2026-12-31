@@ -23,30 +23,20 @@ import * as ChromiumLauncher from "../../../src/internal/chromiumLauncher.ts"
 import * as DevToolsActivePort from "../../../src/internal/devToolsActivePort.ts"
 import { assertPinned, chromium } from "../browsers.ts"
 import { enabled as nativeEnabled, recordNative } from "../nativeCrash.ts"
+import { listenOnLoopback } from "../ports.ts"
 
-const serve = Effect.acquireRelease(
-  Effect.promise(async () => {
-    const server = createServer((request, response) => {
-      response.setHeader("Content-Type", "text/html")
-      if (request.url === "/coop") response.setHeader("Cross-Origin-Opener-Policy", "same-origin")
-      response.end(`<title>${request.url}</title><script>
+const serve = Effect.gen(function*() {
+  const server = createServer((request, response) => {
+    response.setHeader("Content-Type", "text/html")
+    if (request.url === "/coop") response.setHeader("Cross-Origin-Opener-Policy", "same-origin")
+    response.end(`<title>${request.url}</title><script>
         window.token = crypto.randomUUID(); window.restored = false;
         addEventListener('pageshow', e => window.restored = e.persisted);
       </script>`)
-    })
-    await new Promise<void>((resolve) => server.listen(0, "0.0.0.0", resolve))
-    const address = server.address()
-    assert(address && typeof address !== "string")
-    return { server, origin: `http://localhost:${address.port}`, crossSite: `http://127.0.0.1:${address.port}` }
-  }),
-  ({ server }) =>
-    Effect.promise(() =>
-      new Promise<void>((resolve) => {
-        server.closeAllConnections()
-        server.close(() => resolve())
-      })
-    )
-)
+  })
+  const port = yield* listenOnLoopback(server)
+  return { server, origin: `http://localhost:${port}`, crossSite: `http://127.0.0.1:${port}` }
+})
 
 const evaluate = (session: Protocol.ProtocolSession, expression: string) =>
   Runtime.evaluate({ expression, returnByValue: true, awaitPromise: true, userGesture: true }).pipe(

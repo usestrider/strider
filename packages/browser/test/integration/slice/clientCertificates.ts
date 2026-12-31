@@ -7,9 +7,9 @@ import type * as Layer from "effect/Layer"
 import * as Redacted from "effect/Redacted"
 import * as fs from "node:fs"
 import * as https from "node:https"
-import type * as net from "node:net"
 import * as path from "node:path"
 import type * as tls from "node:tls"
+import { listenOnLoopback } from "../ports.ts"
 import { supports } from "./capabilities.ts"
 
 const fixture = (name: string) =>
@@ -18,27 +18,19 @@ const cert = new Uint8Array(fixture("client.pem"))
 const key = Redacted.make(new Uint8Array(fixture("client-key.pem")))
 
 /** An HTTPS site signed by a test CA no browser or Node trusts; its page shows the client certificate's name. */
-const site = Effect.acquireRelease(
-  Effect.callback<https.Server>((resume) => {
-    const server = https.createServer({
-      key: fixture("server-key.pem"),
-      cert: fixture("server.pem"),
-      ca: fixture("ca.pem"),
-      requestCert: true,
-      rejectUnauthorized: false
-    }, (request, response) => {
-      const peer = (request.socket as tls.TLSSocket).getPeerCertificate()
-      response.writeHead(200, { "content-type": "text/html" })
-      response.end(`<title>${peer.subject?.CN ?? "none"}</title>`)
-    })
-    server.listen(0, "127.0.0.1", () => resume(Effect.succeed(server)))
-  }),
-  (server) =>
-    Effect.callback<void>((resume) => {
-      server.closeAllConnections()
-      server.close(() => resume(Effect.void))
-    })
-).pipe(Effect.map((server) => (server.address() as net.AddressInfo).port))
+const site = Effect.suspend(() =>
+  listenOnLoopback(https.createServer({
+    key: fixture("server-key.pem"),
+    cert: fixture("server.pem"),
+    ca: fixture("ca.pem"),
+    requestCert: true,
+    rejectUnauthorized: false
+  }, (request, response) => {
+    const peer = (request.socket as tls.TLSSocket).getPeerCertificate()
+    response.writeHead(200, { "content-type": "text/html" })
+    response.end(`<title>${peer.subject?.CN ?? "none"}</title>`)
+  }))
+)
 
 const certificateTitle = Effect.fnUntraced(function*(context: UserContext.UserContext, url: string) {
   const page = yield* context.newPage

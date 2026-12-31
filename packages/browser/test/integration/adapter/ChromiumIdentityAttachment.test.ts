@@ -14,35 +14,27 @@ import { createServer } from "node:http"
 import * as ChromiumLauncher from "../../../src/internal/chromiumLauncher.ts"
 import * as DevToolsActivePort from "../../../src/internal/devToolsActivePort.ts"
 import { assertPinned, chromium } from "../browsers.ts"
+import { listenOnLoopback } from "../ports.ts"
 
 // The page prerenders and activates by itself, so no client needs to attach to drive it.
-const serve = Effect.acquireRelease(
-  Effect.promise(async () => {
-    const server = createServer((request, response) => {
-      const origin = `http://localhost:${(server.address() as { port: number }).port}`
-      response.setHeader("Content-Type", "text/html")
-      response.end(
-        request.url === "/start"
-          ? `<script>
+const serve = Effect.gen(function*() {
+  const server = createServer((request, response) => {
+    const origin = `http://localhost:${(server.address() as { port: number }).port}`
+    response.setHeader("Content-Type", "text/html")
+    response.end(
+      request.url === "/start"
+        ? `<script>
               const s = document.createElement('script'); s.type = 'speculationrules';
               s.textContent = JSON.stringify({prerender:[{source:'list',urls:['${origin}/prerendered']}]});
               document.head.append(s);
               setTimeout(() => { location.href = '${origin}/prerendered' }, 1500);
             </script>`
-          : "<title>prerendered</title>"
-      )
-    })
-    await new Promise<void>((resolve) => server.listen(0, "0.0.0.0", resolve))
-    return { server, origin: `http://localhost:${(server.address() as { port: number }).port}` }
-  }),
-  ({ server }) =>
-    Effect.promise(() =>
-      new Promise<void>((resolve) => {
-        server.closeAllConnections()
-        server.close(() => resolve())
-      })
+        : "<title>prerendered</title>"
     )
-)
+  })
+  const port = yield* listenOnLoopback(server)
+  return { server, origin: `http://localhost:${port}` }
+})
 
 const launch = Effect.gen(function*() {
   const { launched, transport } = yield* ChromiumLauncher.launchWithPort({
