@@ -195,7 +195,7 @@ export const releaseIfExtraInfoMayBeMissing = (state: State, request: RequestEnt
  * Chromium can send other requests' headers after `Network.loadingFinished` or `Network.loadingFailed`, as they come
  * from different processes. There are three cases where the headers can be lost:
  *
- * - One that moved to another session (`handOver`): Chromium sends `ExtraInfo` to the session the frame has then, and
+ * - One that moved to another session (`handOver`, `takeOverRequests`): Chromium sends `ExtraInfo` to the session the frame has then, and
  *   drops it where that session hasn't enabled `Network` yet.
  * - One whose `ExtraInfo` session lost events before its response came (`lost`): its `ExtraInfo` may have been among
  *   them. That is the session of its scope (`requestScope`): a dedicated worker's fetch, a nested worker's too, is

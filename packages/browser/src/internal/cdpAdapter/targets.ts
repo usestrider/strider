@@ -517,7 +517,9 @@ const keep = (state: State, target: TargetEntry) => {
     loaderId: target.under
   }
   state.keptFrames.set(target.targetId, kept)
-  if (hasKeepsakes(state, page) || hasUnfinishedRequests(state, target.targetId)) state.buffer.later(Effect.forkIn(ask(state, kept), state.cleanupScope))
+  if (hasKeepsakes(state, page) || hasUnfinishedRequests(state, target.targetId)) {
+    state.buffer.later(Effect.forkIn(ask(state, kept), state.cleanupScope))
+  }
 }
 
 /**
