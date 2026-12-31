@@ -194,7 +194,7 @@ export const commit = (
     for (const [key, request] of state.requests) {
       if (
         request.resourceType === "webSocket" && !Deferred.isDoneUnsafe(request.finished) &&
-        (request.session === frame.page.target.session || request.worker?.target.page === frame.page)
+        (state.targets.get(request.session)?.page === frame.page || request.worker?.target.page === frame.page)
       ) state.retire(key)
     }
   }
