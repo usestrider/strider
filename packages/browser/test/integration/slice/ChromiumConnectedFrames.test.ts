@@ -230,6 +230,8 @@ describe("Chromium connected frames", () => {
         yield* unansweredByDialog(page.evaluate(() => document.readyState))
         yield* unansweredByDialog(page.goto(origin))
         yield* unansweredByDialog(page.reload())
+        // Even an unconditional predicate cannot run until the page reports its first document.
+        yield* unansweredByDialog(page.url.waitFor(() => true))
         yield* unansweredByDialog(page.locator("p").readText)
         yield* dismiss
         assert.strictEqual(
