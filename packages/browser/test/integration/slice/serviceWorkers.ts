@@ -30,9 +30,9 @@ import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import * as Stream from "effect/Stream"
 import * as http from "node:http"
-import type * as net from "node:net"
 import * as DevToolsActivePort from "../../../src/internal/devToolsActivePort.ts"
 import { chromium } from "../browsers.ts"
+import { listenOnLoopback } from "../ports.ts"
 import { fullySupports, status, supports } from "./capabilities.ts"
 
 const timeout = 60_000
@@ -152,18 +152,10 @@ const handler: http.RequestListener = (request, response) => {
   } else send("text/html", "<title>service workers</title>")
 }
 
-/** A server of its own on 127.0.0.1, so each case's worker scripts and requests are this file's; its origin. */
-const serve = Effect.acquireRelease(
-  Effect.callback<http.Server>((resume) => {
-    const server = http.createServer(handler)
-    server.listen(0, "127.0.0.1", () => resume(Effect.succeed(server)))
-  }),
-  (server) =>
-    Effect.callback<void>((resume) => {
-      server.closeAllConnections()
-      server.close(() => resume(Effect.void))
-    })
-).pipe(Effect.map((server) => `http://127.0.0.1:${(server.address() as net.AddressInfo).port}`))
+/** A server of its own on loopback, so each case's worker scripts and requests are this file's; its `127.0.0.1` origin. */
+const serve = Effect.suspend(() => listenOnLoopback(http.createServer(handler))).pipe(
+  Effect.map((port) => `http://127.0.0.1:${port}`)
+)
 
 /** Registers `/sw.js` from the page and waits until it is active. */
 const register = (page: Page.Page) =>

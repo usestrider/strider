@@ -56,6 +56,7 @@ import * as os from "node:os"
 import * as path from "node:path"
 import * as Handles from "../../../src/internal/handles.ts"
 import { site } from "../adapter/harness.ts"
+import { listenOnLoopback } from "../ports.ts"
 import {
   attributesDedicatedWorkerRequests,
   emptyErrorMessageReads,
@@ -198,51 +199,37 @@ const downloadSite = (hold: boolean) =>
  * and shows what it got, `/cross-site` has that iframe on another site, holding a quiet iframe on a third, `/cross-site-worker`
  * has an iframe on another site whose dedicated worker fetches it (`/worker`), and every other path answers `server`.
  */
-const heldSite = Effect.acquireRelease(
-  Effect.callback<{
-    server: http.Server
-    origin: string
-    held: Promise<http.ServerResponse>
-    heldAgain: Promise<http.ServerResponse>
-  }>((resume) => {
-    let resolve: (response: http.ServerResponse) => void
-    const held = new Promise<http.ServerResponse>((done) => resolve = done)
-    let resolveAgain: (response: http.ServerResponse) => void
-    const heldAgain = new Promise<http.ServerResponse>((done) => resolveAgain = done)
-    const pages: Record<string, string> = {
-      "/app": `<iframe src="/inner"></iframe>`,
-      "/inner": `<script>fetch("/pending").then((r) => r.text()).then((text) => document.body.append(text))</script>`,
-      "/worker": `<script>
+const heldSite = Effect.gen(function*() {
+  let resolve: (response: http.ServerResponse) => void
+  const held = new Promise<http.ServerResponse>((done) => resolve = done)
+  let resolveAgain: (response: http.ServerResponse) => void
+  const heldAgain = new Promise<http.ServerResponse>((done) => resolveAgain = done)
+  const pages: Record<string, string> = {
+    "/app": `<iframe src="/inner"></iframe>`,
+    "/inner": `<script>fetch("/pending").then((r) => r.text()).then((text) => document.body.append(text))</script>`,
+    "/worker": `<script>
 const get = (path) => 'fetch("' + location.origin + path + '").then((r) => r.text()).then((text) => { postMessage(text)'
 const again = location.search === "?again" ? '; ' + get("/again") + ' })' : ''
 const source = get("/pending") + again + ' })'
 const worker = new Worker(URL.createObjectURL(new Blob([source])))
 worker.onmessage = (event) => document.body.append(event.data)
 </script>`
+  }
+  const server = http.createServer((request, response) => {
+    if (request.url === "/pending") return resolve(response)
+    if (request.url === "/again") return resolveAgain(response)
+    response.writeHead(200, { "content-type": "text/html; charset=utf-8" })
+    const { port } = server.address() as net.AddressInfo
+    const crossSite: Record<string, string> = {
+      "/cross-site": `<iframe src="http://localhost:${port}/middle"></iframe>`,
+      "/cross-site-worker": `<iframe src="http://localhost:${port}/worker?again"></iframe>`,
+      "/middle": `<iframe src="http://a.localhost:${port}/quiet"></iframe>${pages["/inner"]}`
     }
-    const server = http.createServer((request, response) => {
-      if (request.url === "/pending") return resolve(response)
-      if (request.url === "/again") return resolveAgain(response)
-      response.writeHead(200, { "content-type": "text/html; charset=utf-8" })
-      const { port } = server.address() as net.AddressInfo
-      const crossSite: Record<string, string> = {
-        "/cross-site": `<iframe src="http://localhost:${port}/middle"></iframe>`,
-        "/cross-site-worker": `<iframe src="http://localhost:${port}/worker?again"></iframe>`,
-        "/middle": `<iframe src="http://a.localhost:${port}/quiet"></iframe>${pages["/inner"]}`
-      }
-      response.end(crossSite[request.url!] ?? pages[request.url!.split("?")[0]!] ?? "server")
-    })
-    server.listen(0, "127.0.0.1", () => {
-      const { port } = server.address() as net.AddressInfo
-      resume(Effect.succeed({ server, origin: `http://127.0.0.1:${port}`, held, heldAgain }))
-    })
-  }),
-  ({ server }) =>
-    Effect.callback<void>((resume) => {
-      server.closeAllConnections()
-      server.close(() => resume(Effect.void))
-    })
-)
+    response.end(crossSite[request.url!] ?? pages[request.url!.split("?")[0]!] ?? "server")
+  })
+  const port = yield* listenOnLoopback(server)
+  return { origin: `http://127.0.0.1:${port}`, held, heldAgain }
+})
 
 /** That closing `scope` succeeded; if it failed on the downloads directory, what that directory still held. */
 const closesCleanly = Effect.fnUntraced(function*(scope: Scope.Closeable) {

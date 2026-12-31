@@ -558,6 +558,7 @@ declare const UserGesture: Context.Reference<boolean>
 type IsError<A> =                                      // an Error, told from data with its fields by declaring `stack` optional, as Error and its subclasses do
   A extends Error ? "stack" extends keyof A ? {} extends Pick<A, "stack" & keyof A> ? true : false : false : false
 type Serialized<A> =                                   // what actually arrives: defined once, next to our serializer, the same on every backend
+  // An object, array, map, or set in several places arrives as one object in each; one that contains itself is NotSerializable
   A extends string | number | boolean | bigint | null | undefined | Date | RegExp ? A
   : A extends Window | Performance | URL | URLSearchParams | Blob | Headers | Request | Response | FormData
     ? NotSerializable<"Built-in browser objects such as URL don't cross by value; return the fields you need, or use evaluateHandle">   // the common built-in browser objects no user type matches by accident, before the map branch URLSearchParams would match; any other, such as a PerformanceEntry, compiles as its fields and fails as NotSerializable when read

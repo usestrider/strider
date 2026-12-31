@@ -398,6 +398,18 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
             ),
             ["kept"]
           )
+          // One object in two places of an argument is one object to the handler
+          yield* page.exposeBinding(
+            "isOne",
+            { arguments: Schema.Tuple([Schema.Unknown, Schema.Unknown]), result: Schema.Boolean },
+            ([held, other]) => Effect.succeed((held as { readonly x: unknown }).x === other)
+          )
+          assert.isTrue(
+            yield* page.evaluateInMainWorld(() => {
+              const object = { a: 1 }
+              return (window as any).isOne({ x: object }, object) as Promise<boolean>
+            })
+          )
         }).pipe(Effect.scoped))
 
       it.effect("rejects with a fixed message when invoking the handler throws", () =>

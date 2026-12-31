@@ -55,6 +55,9 @@ type IsError<A> = A extends Error ? "stack" extends keyof A ? {} extends Pick<A,
  *
  * - Primitives, `Date`, and `RegExp` arrive as themselves.
  * - Maps, sets, and arrays arrive as mutable copies with serialized contents.
+ * - An object, array, map, or set that the value holds in several places arrives as one object in each of them, so
+ *   changing it in one place changes it in the others. One that contains itself doesn't cross: reading it fails with
+ *   `NotSerializable` at run time. A `Date` or `RegExp` arrives at each place, though not always as one object.
  * - Functions and symbols are dropped, including methods on objects.
  * - Class instances arrive as plain objects with their data fields.
  * - DOM nodes are typed `NotSerializable`, a compile error where the result is used; use `evaluateHandle`.
