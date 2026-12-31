@@ -25474,7 +25474,7 @@ describe("CDP frames of a page the back/forward cache restores", () => {
   const to = (h: Harness, sessionId: string) =>
     h.sent.filter((command) => command.sessionId === sessionId).map((command) => command.method)
   const attaches = (h: Harness) => h.sent.filter((command) => command.method === "Target.attachToTarget")
-  /** A route, without which a cached iframe gets no session of its own. */
+  /** A route, which gives a cached iframe a session of its own even with no request in flight. */
   const route = (h: Harness) =>
     h.adapter.declare({ _tag: "Browser" } as any, { _tag: "Intercept", patterns: ["*"], phases: ["request"] })
   /** The page, with a cross-site iframe, navigates away, which caches it. */
@@ -25536,8 +25536,8 @@ describe("CDP frames of a page the back/forward cache restores", () => {
     ))
 
   /**
-   * A cross-site iframe's fetch of `held`, in flight as its page is left. `route` declares one, so the iframe gets a
-   * session of its own while cached.
+   * A cross-site iframe's fetch of `held`, in flight as its page is left, which gets the iframe a session of its own
+   * while cached. `routed` declares a route too.
    */
   const leftFetching = Effect.fnUntraced(function*(h: Harness, routed: boolean) {
     if (routed) yield* route(h)
