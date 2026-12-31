@@ -19888,6 +19888,24 @@ describe("CDP carried header lifetime", () => {
       assert.strictEqual(response.attribution, request.attribution)
     }).pipe(Effect.scoped))
 
+  it.effect("forgets the request and hop of a redirected keepalive fetch left behind by a navigation", () =>
+    Effect.gen(function*() {
+      const { commit, jobs, pause, state, target } = yield* continued()
+      const key = State.requestKey(target, "R")
+      const hop = state.requests.get(key)!.hop
+      // A top-level navigation leaves the fetch with no loadingFailed or loadingFinished.
+      yield* commit
+      jobs.delete("job-1.0")
+      jobs.add("job-1.1")
+      yield* pause("job-1.1", `${origin}/landed`, "R", "job-1.0")
+      jobs.clear()
+      yield* pause("job-2.0", `${origin}/unrelated`, "other")
+      assert.isFalse(state.carried.has("R"))
+      for (let i = 0; i < Retired.finishedRequests; i++) state.retire(`later ${i}`)
+      assert.isFalse(state.requests.has(key))
+      assert.isFalse(state.hops.has(hop))
+    }).pipe(Effect.scoped))
+
   it.effect("routes a redirect of a page that navigated, with no failure reported, past a worker", () =>
     Effect.gen(function*() {
       const test = yield* continued()
