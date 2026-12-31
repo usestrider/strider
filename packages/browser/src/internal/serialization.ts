@@ -11,7 +11,8 @@
  * several places arrives as one object in each of them, and one that contains itself fails as a cycle; a `Date` or
  * `RegExp` is made anew at each place. In an argument, a function or symbol anywhere is an
  * error at its path, as is anything else that can't cross (a function or symbol on its own, a DOM node, a cycle, a
- * value nested deeper than the browser serializes). An argument's caller can have an object cross by reference
+ * value nested deeper than the browser serializes). An invalid `Date` can't cross in an argument, or in a result
+ * that is encoded here, a binding's answer or a segment's return value. An argument's caller can have an object cross by reference
  * instead, as a handle does, wherever it is nested.
  */
 import type * as Adapter from "./adapter.ts"
@@ -89,7 +90,10 @@ const encode = (
   if (replace !== undefined && (object instanceof Promise || object instanceof WeakMap || object instanceof WeakSet)) {
     throw new Unserializable(path, "Promises and weak collections don't cross by value; return their data instead")
   }
-  if (object instanceof Date) return { type: "date", value: object.toISOString() }
+  if (object instanceof Date) {
+    if (Number.isNaN(object.getTime())) throw new Unserializable(path, invalidDate)
+    return { type: "date", value: object.toISOString() }
+  }
   if (object instanceof RegExp) return { type: "regexp", value: { pattern: object.source, flags: object.flags } }
   if (seen.has(object)) throw new Unserializable(path, refersToItself)
   seen.add(object)
@@ -116,7 +120,14 @@ const encode = (
         value: [...object].filter(([, item]) => !skipped(item, replace)).map(([key, item]) =>
           [
             typeof key === "string" ? key : encode(key, `${path}.<key>`, seen, replace, reference),
-            encode(item, `${path}.get(${String(key)})`, seen, replace, reference)
+            // An object may have no string form at all, such as one with no prototype
+            encode(
+              item,
+              `${path}.get(${typeof key === "object" && key !== null ? "…" : String(key)})`,
+              seen,
+              replace,
+              reference
+            )
           ] as const
         )
       }
@@ -131,6 +142,8 @@ const encode = (
     seen.delete(object)
   }
 }
+
+const invalidDate = "An invalid Date can't cross by value; use a valid one, or null for no date"
 
 const refersToItself = "The value refers to itself, which can't cross by value"
 
