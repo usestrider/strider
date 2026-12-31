@@ -33,6 +33,7 @@ import * as Declare from "../src/internal/cdpAdapter/declare.ts"
 import * as Evaluation from "../src/internal/cdpAdapter/evaluation.ts"
 import * as Geometry from "../src/internal/cdpAdapter/geometry.ts"
 import * as CdpInput from "../src/internal/cdpAdapter/input.ts"
+import * as Moving from "../src/internal/cdpAdapter/moving.ts"
 import * as Navigation from "../src/internal/cdpAdapter/navigation.ts"
 import * as Network from "../src/internal/cdpAdapter/network.ts"
 import * as Obligations from "../src/internal/cdpAdapter/obligations.ts"
@@ -2998,6 +2999,13 @@ describe("CDP iframe snapshot lifetime", () => {
         const child = {
           ...session,
           key: "child",
+          sendSequenced: (command: Protocol.Command<string, unknown, unknown>) =>
+            Effect.succeed({
+              result: command.method === "Page.getFrameTree"
+                ? { frameTree: { frame: { id: "child", loaderId: "child-loader" } } }
+                : { result: { type: "undefined" } },
+              received: 0
+            }),
           start: () =>
             Deferred.succeed(writing, undefined).pipe(
               Effect.andThen(Deferred.await(written)),
@@ -3057,6 +3065,7 @@ describe("CDP iframe snapshot lifetime", () => {
         sendSequenced: () =>
           Effect.succeed({
             result: {
+              result: { type: "undefined" },
               frameTree: {
                 frame: {
                   id: "child",
@@ -19534,6 +19543,646 @@ describe("CDP popup opener reservations", () => {
 })
 
 describe("CDP carried header lifetime", () => {
+  /** A routed fetch continued with a header, on a browser that has the interception jobs in `jobs`. */
+  const continued = Effect.fnUntraced(function*() {
+    const jobs = new Set(["job-1.0"])
+    const asked: Array<string> = []
+    const answered: Array<unknown> = []
+    const wire = {
+      ...session,
+      start: () => Effect.succeed(Effect.succeed({})),
+      send: (command: { method: string; params: { requestId?: string } }) =>
+        Effect.suspend(() => {
+          if (command.method === "Fetch.continueWithAuth") answered.push(command.params)
+          if (command.method !== "Fetch.getResponseBody") return Effect.succeed({})
+          asked.push(command.params.requestId!)
+          return Effect.fail(
+            new Protocol.ProtocolError({
+              reason: new Protocol.Rejected({
+                method: command.method,
+                reason: "InvalidArgument",
+                code: -32000,
+                description: jobs.has(command.params.requestId!)
+                  ? "Can only get response body on HeadersReceived pattern matched requests."
+                  : "Invalid InterceptionId."
+              })
+            })
+          )
+        })
+    } as unknown as ProtocolClient.Session
+    const { facts, state, page, target } = yield* withPage(wire)
+    Object.assign(target, { page })
+    state.targets.set(wire, target)
+    yield* Declare.declare(state, { _tag: "Page", page: page.id }, {
+      _tag: "Intercept",
+      patterns: [`${origin}/carry`],
+      phases: ["request"]
+    })
+    const handlers = Navigation.register(Obligations.register(Network.register(Kit.handlers<State.Event>())))
+    const event = { state, target, received: 0 }
+    const settle = Effect.gen(function*() {
+      for (let turn = 0; turn < 10; turn++) {
+        yield* state.buffer.flush
+        yield* Effect.yieldNow
+      }
+    })
+    const pause = (
+      id: string,
+      url: string,
+      networkId: string,
+      redirectedRequestId?: string,
+      responseStatusCode?: number
+    ) =>
+      Effect.suspend(() => {
+        handlers.apply("Fetch.requestPaused", {
+          requestId: id,
+          redirectedRequestId,
+          responseStatusCode,
+          networkId,
+          frameId: "T1",
+          resourceType: "Fetch",
+          request: sent(url).request
+        }, event)
+        return settle
+      })
+    const fail = (canceled: boolean) =>
+      Effect.suspend(() => {
+        handlers.apply("Network.loadingFailed", {
+          requestId: "R",
+          timestamp: 2,
+          type: "Fetch",
+          errorText: "net::ERR_ABORTED",
+          canceled
+        }, event)
+        return settle
+      })
+    /** A request the route continues with the header. */
+    const change = Effect.fnUntraced(function*(id: string, networkId: string) {
+      handlers.apply("Network.requestWillBeSent", { ...sent(`${origin}/carry`), requestId: networkId }, event)
+      yield* pause(id, `${origin}/carry`, networkId)
+      const held = [...state.obligations.values()].find((entry) =>
+        entry._tag === "PausedRequest" && entry.requestId === id
+      )!
+      yield* Obligations.resolve(state, held.id, {
+        _tag: "Continue",
+        overrides: Option.some({ headers: { "x-carry": "1" } })
+      })
+    })
+    /** The frame commits another document, with no report of what it leaves behind. */
+    const commit = Effect.suspend(() => {
+      handlers.apply("Page.frameNavigated", {
+        frame: { id: "T1", loaderId: "second", url: origin, securityOrigin: origin, mimeType: "text/html" },
+        type: "Navigation"
+      }, event)
+      return settle
+    })
+    /** The frame moves, and the browser's session waits for the request's redirects. */
+    const moving = Effect.suspend(() => {
+      state.moves.set("T1", { target, page, done: true, loader: "moved", waiting: new Map([["R", "T1"]]) })
+      Moving.sync(state)
+      return settle
+    })
+    yield* change("job-1.0", "R")
+    assert.isTrue(target.catchesAllRequests)
+    return {
+      answered,
+      asked,
+      change,
+      commit,
+      event,
+      facts,
+      fail,
+      handlers,
+      jobs,
+      moving,
+      page,
+      pause,
+      settle,
+      state,
+      target,
+      wire
+    }
+  })
+
+  it.effect("drops an aborted request's change where the browser no longer has the request", () =>
+    Effect.gen(function*() {
+      const { asked, fail, jobs, state, target } = yield* continued()
+      jobs.clear()
+      yield* fail(true)
+      // The hop asked about, then the one a redirect would have moved it to
+      assert.deepStrictEqual(asked, ["job-1.0", "job-1.1"])
+      assert.strictEqual(state.carried.size, 0)
+      assert.isFalse(target.catchesAllRequests)
+    }).pipe(Effect.scoped))
+
+  it.effect("keeps an aborted request's change while the browser has it, asking again at each pause", () =>
+    Effect.gen(function*() {
+      const { fail, jobs, pause, state, target } = yield* continued()
+      yield* fail(true)
+      yield* pause("job-2.0", `${origin}/unrelated`, "other")
+      assert.strictEqual(state.carried.size, 1)
+      assert.isTrue(target.catchesAllRequests)
+      jobs.clear()
+      yield* pause("job-3.0", `${origin}/unrelated`, "another")
+      assert.strictEqual(state.carried.size, 0)
+      assert.isFalse(target.catchesAllRequests)
+    }).pipe(Effect.scoped))
+
+  it.effect("keeps the change where a redirect has moved the request to a hop whose pause hasn't arrived", () =>
+    Effect.gen(function*() {
+      const { fail, jobs, pause, state } = yield* continued()
+      yield* fail(true)
+      jobs.delete("job-1.0")
+      jobs.add("job-1.1")
+      yield* pause("job-2.0", `${origin}/unrelated`, "other")
+      assert.strictEqual(state.carried.size, 1)
+    }).pipe(Effect.scoped))
+
+  it.effect("routes an aborted fetch's redirect without waiting for a worker's request event", () =>
+    Effect.gen(function*() {
+      const { fail, jobs, page, pause, state, target } = yield* continued()
+      const worker: State.TargetEntry = {
+        ...target,
+        kind: "worker",
+        targetId: "W1",
+        attachedBy: target,
+        page,
+        session: { ...session, key: "S2" as Protocol.SessionKey }
+      }
+      state.targets.set(worker.session, worker)
+      yield* Declare.declare(state, { _tag: "Page", page: page.id }, {
+        _tag: "Intercept",
+        patterns: [`${origin}/landed`],
+        phases: ["request"]
+      })
+      yield* fail(true)
+      // Chromium pauses the redirect after loadingFailed, with no further requestWillBeSent.
+      jobs.delete("job-1.0")
+      jobs.add("job-1.1")
+      yield* pause("job-1.1", `${origin}/landed`, "R", "job-1.0")
+      assert.strictEqual(state.undecidedPauses.size, 0)
+      assert.isTrue(
+        [...state.obligations.values()].some((entry) => entry._tag === "PausedRequest" && entry.requestId === "job-1.1")
+      )
+    }).pipe(Effect.scoped))
+
+  it.effect("drops a change renewed by a redirect route after the aborted request left history", () =>
+    Effect.gen(function*() {
+      const { fail, jobs, page, pause, state, target } = yield* continued()
+      yield* Declare.declare(state, { _tag: "Page", page: page.id }, {
+        _tag: "Intercept",
+        patterns: [`${origin}/landed`],
+        phases: ["request"]
+      })
+      yield* fail(true)
+      for (let i = 0; i < Retired.finishedRequests; i++) state.retire(`later ${i}`)
+      assert.isFalse(state.requests.has(State.requestKey(target, "R")))
+      jobs.delete("job-1.0")
+      jobs.add("job-1.1")
+      yield* pause("job-1.1", `${origin}/landed`, "R", "job-1.0")
+      const held = [...state.obligations.values()].find((entry) =>
+        entry._tag === "PausedRequest" && entry.requestId === "job-1.1"
+      )!
+      yield* Obligations.resolve(state, held.id, {
+        _tag: "Continue",
+        overrides: Option.some({ headers: { "x-carry": "1", "x-other": "2" } })
+      })
+      jobs.clear()
+      yield* pause("job-2.0", `${origin}/unrelated`, "other")
+      assert.strictEqual(state.carried.size, 0)
+      assert.isFalse(target.catchesAllRequests)
+    }).pipe(Effect.scoped))
+
+  /** A dedicated worker of the page's, and a route for the redirect's target. */
+  const withWorker = Effect.fnUntraced(function*(
+    { page, state, target }: { page: State.PageEntry; state: State.State; target: State.TargetEntry },
+    targetId = "W1"
+  ) {
+    const worker: State.TargetEntry = {
+      ...target,
+      kind: "worker",
+      targetId,
+      attachedBy: target,
+      page,
+      session: { ...session, key: targetId as Protocol.SessionKey }
+    }
+    state.targets.set(worker.session, worker)
+    yield* Declare.declare(state, { _tag: "Page", page: page.id }, {
+      _tag: "Intercept",
+      patterns: [`${origin}/landed`],
+      phases: ["request"]
+    })
+    return worker
+  })
+  const held = (state: State.State, id: string) =>
+    [...state.obligations.values()].some((entry) => entry._tag === "PausedRequest" && entry.requestId === id)
+
+  it.effect("routes a carried redirect to the site icon path after its aborted request left history", () =>
+    Effect.gen(function*() {
+      const { fail, jobs, page, pause, state, target } = yield* continued()
+      yield* Declare.declare(state, { _tag: "Page", page: page.id }, {
+        _tag: "Intercept",
+        patterns: [`${origin}/favicon.ico`],
+        phases: ["request"]
+      })
+      yield* fail(true)
+      for (let i = 0; i < Retired.finishedRequests; i++) state.retire(`later ${i}`)
+      assert.isFalse(state.requests.has(State.requestKey(target, "R")))
+      jobs.delete("job-1.0")
+      jobs.add("job-1.1")
+      yield* pause("job-1.1", `${origin}/favicon.ico`, "R", "job-1.0")
+      assert.strictEqual(state.undecidedPauses.size, 0)
+      assert.isTrue(held(state, "job-1.1"))
+    }).pipe(Effect.scoped))
+
+  it.effect("releases an aborted redirect's pending attribution when Chromium lets go of it", () =>
+    Effect.gen(function*() {
+      const test = yield* continued()
+      const { fail, jobs, pause, state, target } = test
+      yield* withWorker(test)
+      yield* fail(true)
+      jobs.delete("job-1.0")
+      jobs.add("job-1.1")
+      yield* pause("job-1.1", `${origin}/landed`, "R", "job-1.0")
+      const redirect = [...state.obligations.values()].find((entry) =>
+        entry._tag === "PausedRequest" && entry.requestId === "job-1.1"
+      )!
+      yield* Obligations.resolve(state, redirect.id, { _tag: "Continue", overrides: Option.none() })
+      jobs.clear()
+      yield* pause("job-2.0", `${origin}/unrelated`, "other")
+      assert.strictEqual(state.carried.size, 0)
+      assert.isFalse(state.pendingAttribution.has(State.requestKey(target, "R")))
+    }).pipe(Effect.scoped))
+
+  it.effect("keeps a live request's pending attribution when Chromium lets go of a change a commit marked", () =>
+    Effect.gen(function*() {
+      const test = yield* continued()
+      const { commit, event, facts, handlers, jobs, page, pause, settle, state, target } = test
+      yield* Declare.declare(state, { _tag: "Page", page: page.id }, {
+        _tag: "Intercept",
+        patterns: [`${origin}/landed`],
+        phases: ["request"]
+      })
+      const key = State.requestKey(target, "R")
+      // Another frame's commit marks the change of a request that goes on
+      yield* commit
+      state.requests.set(key, { ...state.requests.get(key)!, document: undefined })
+      yield* pause("job-1.1", `${origin}/landed`, "R", "job-1.0")
+      const hop = state.pendingAttribution.get(key)![0]!.hop
+      yield* Obligations.resolve(state, [...state.obligations.keys()][0]!, {
+        _tag: "Continue",
+        overrides: Option.none()
+      })
+      jobs.clear()
+      yield* pause("job-2.0", `${origin}/unrelated`, "other")
+      assert.strictEqual(state.carried.size, 0)
+      assert.isTrue(state.pendingAttribution.has(key))
+      handlers.apply("Network.requestWillBeSent", {
+        ...sent(`${origin}/landed`, { from: "/carry", location: `${origin}/landed` }),
+        requestId: "R"
+      }, event)
+      yield* settle
+      assert.isFalse(state.pendingAttribution.has(key))
+      assert.isTrue(facts.some((fact) => fact._tag === "RequestSent" && fact.adopted === hop))
+    }).pipe(Effect.scoped))
+
+  for (const record of ["kept", "already dropped"]) {
+    it.effect(`drops a released redirect's attribution as the history drops its key, its record ${record}`, () =>
+      Effect.gen(function*() {
+        const test = yield* continued()
+        const { facts, fail, pause, settle, state, target } = test
+        yield* withWorker(test)
+        const key = State.requestKey(target, "R")
+        const evict = () => {
+          for (let i = 0; i < Retired.finishedRequests; i++) state.retire(`later ${record} ${i}`)
+        }
+        // No header change is carried, so nothing asks Chromium about it
+        if (record === "kept") state.carried.delete("R")
+        yield* fail(true)
+        if (record === "already dropped") {
+          evict()
+          assert.isFalse(state.requests.has(key))
+        }
+        yield* pause("job-1.1", `${origin}/landed`, "R", "job-1.0")
+        const hop = state.pendingAttribution.get(key)![0]!.hop
+        evict()
+        yield* settle
+        assert.isFalse(state.pendingAttribution.has(key))
+        assert.isTrue(facts.some((fact) => fact._tag === "HopWithdrawn" && fact.hop === hop))
+      }).pipe(Effect.scoped))
+  }
+
+  const proxy = {
+    server: "proxy.test:8080",
+    scheme: "http" as const,
+    bypass: [],
+    credentials: { username: "proxy-user", password: Redacted.make("fixture-password") }
+  }
+  /** Each map a pause can leave an authentication record in, and whether it takes proxy credentials to write it. */
+  const records = [
+    { record: "unroutedAuthPauses" as const, proxied: false },
+    { record: "proxyAuth" as const, proxied: true }
+  ]
+
+  for (const { proxied, record } of records) {
+    it.effect(`drops a released redirect's ${record} entry when Chromium lets go of its changed request`, () =>
+      Effect.gen(function*() {
+        const { fail, jobs, page, pause, state, target } = yield* continued()
+        if (proxied) page.context.proxy = proxy
+        yield* fail(true)
+        jobs.delete("job-1.0")
+        jobs.add("job-1.1")
+        yield* pause("job-1.1", `${origin}/elsewhere`, "R", "job-1.0")
+        assert.isTrue(target[record]?.has("job-1.1"))
+        jobs.clear()
+        yield* pause("job-2.0", `${origin}/unrelated`, "other")
+        assert.strictEqual(state.carried.size, 0)
+        assert.isFalse(target[record]?.has("job-1.1"))
+      }).pipe(Effect.scoped))
+
+    for (const kept of ["kept", "already dropped"]) {
+      it.effect(`drops a released redirect's ${record} entry as the history drops its key, its record ${kept}`, () =>
+        Effect.gen(function*() {
+          const { fail, page, pause, state, target } = yield* continued()
+          if (proxied) page.context.proxy = proxy
+          const evict = () => {
+            for (let i = 0; i < Retired.finishedRequests; i++) state.retire(`later ${record} ${kept} ${i}`)
+          }
+          // Where the record is kept, no header change is carried, so nothing asks Chromium about the request. Where
+          // it is already dropped, the change is what says the redirect's request was let go
+          if (kept === "kept") state.carried.delete("R")
+          yield* fail(true)
+          if (kept === "already dropped") evict()
+          yield* pause("job-1.1", `${origin}/elsewhere`, "R", "job-1.0")
+          assert.isTrue(target[record]?.has("job-1.1"))
+          evict()
+          assert.isFalse(target[record]?.has("job-1.1"))
+        }).pipe(Effect.scoped))
+    }
+
+    it.effect(`keeps a live request's ${record} entry when Chromium lets go of a change a commit marked`, () =>
+      Effect.gen(function*() {
+        const { commit, jobs, page, pause, state, target } = yield* continued()
+        if (proxied) page.context.proxy = proxy
+        const key = State.requestKey(target, "R")
+        yield* commit
+        state.requests.set(key, { ...state.requests.get(key)!, document: undefined })
+        yield* pause("job-1.1", `${origin}/elsewhere`, "R", "job-1.0")
+        jobs.clear()
+        yield* pause("job-2.0", `${origin}/unrelated`, "other")
+        assert.strictEqual(state.carried.size, 0)
+        assert.isTrue(target[record]?.has("job-1.1"))
+      }).pipe(Effect.scoped))
+  }
+
+  it.effect("provides the proxy's credentials to a released redirect it challenges", () =>
+    Effect.gen(function*() {
+      const { answered, event, fail, handlers, jobs, page, pause, settle } = yield* continued()
+      page.context.proxy = proxy
+      yield* fail(true)
+      jobs.delete("job-1.0")
+      jobs.add("job-1.1")
+      yield* pause("job-1.1", `${origin}/elsewhere`, "R", "job-1.0")
+      yield* pause("job-2.0", `${origin}/unrelated`, "other")
+      handlers.apply("Fetch.authRequired", {
+        requestId: "job-1.1",
+        frameId: "T1",
+        resourceType: "Fetch",
+        request: sent(`${origin}/elsewhere`).request,
+        authChallenge: { source: "Proxy", origin: `http://${proxy.server}`, scheme: "basic", realm: "proxy" }
+      }, event)
+      yield* settle
+      assert.deepStrictEqual(answered, [{
+        requestId: "job-1.1",
+        authChallengeResponse: { response: "ProvideCredentials", ...proxy.credentials }
+      }])
+    }).pipe(Effect.scoped))
+
+  it.effect("keeps a released redirect's hop as it pauses again for its response", () =>
+    Effect.gen(function*() {
+      const test = yield* continued()
+      const { fail, pause, state } = test
+      const { page } = test
+      yield* withWorker(test)
+      yield* Declare.declare(state, { _tag: "Page", page: page.id }, {
+        _tag: "Intercept",
+        patterns: [`${origin}/landed`],
+        phases: ["response"]
+      })
+      yield* fail(true)
+      const paused = () =>
+        [...state.obligations.values()].flatMap((entry) =>
+          entry._tag === "PausedRequest" && entry.requestId === "job-1.1" ? [entry] : []
+        )[0]!
+      yield* pause("job-1.1", `${origin}/landed`, "R", "job-1.0")
+      const request = paused()
+      yield* Obligations.resolve(state, request.id, { _tag: "Continue", overrides: Option.none() })
+      yield* pause("job-1.1", `${origin}/landed`, "R", "job-1.0", 200)
+      const response = paused()
+      assert.strictEqual(response.phase, "response")
+      assert.strictEqual(response.attribution, request.attribution)
+    }).pipe(Effect.scoped))
+
+  it.effect("routes a redirect of a page that navigated, with no failure reported, past a worker", () =>
+    Effect.gen(function*() {
+      const test = yield* continued()
+      const { commit, jobs, pause, state } = test
+      // The request is its first document's
+      state.requests.set(State.requestKey(test.target, "R"), {
+        ...state.requests.get(State.requestKey(test.target, "R"))!,
+        document: { loaderId: "first", generation: 0 }
+      })
+      yield* commit
+      yield* withWorker(test)
+      jobs.delete("job-1.0")
+      jobs.add("job-1.1")
+      yield* pause("job-1.1", `${origin}/landed`, "R", "job-1.0")
+      assert.strictEqual(state.undecidedPauses.size, 0)
+      assert.isTrue(held(state, "job-1.1"))
+    }).pipe(Effect.scoped))
+
+  it.effect("resumes a redirect waiting for a worker's event as its document is replaced", () =>
+    Effect.gen(function*() {
+      const test = yield* continued()
+      const { commit, jobs, pause, state } = test
+      state.requests.set(State.requestKey(test.target, "R"), {
+        ...state.requests.get(State.requestKey(test.target, "R"))!,
+        document: { loaderId: "first", generation: 0 }
+      })
+      yield* withWorker(test)
+      jobs.delete("job-1.0")
+      jobs.add("job-1.1")
+      yield* pause("job-1.1", `${origin}/landed`, "R", "job-1.0")
+      assert.strictEqual(state.undecidedPauses.size, 1)
+      yield* commit
+      assert.strictEqual(state.undecidedPauses.size, 0)
+      assert.isTrue(held(state, "job-1.1"))
+    }).pipe(Effect.scoped))
+
+  it.effect("names the worker that sent an aborted request's redirect, with another alive", () =>
+    Effect.gen(function*() {
+      const test = yield* continued()
+      const { facts, fail, pause, state } = test
+      const worker = yield* withWorker(test)
+      worker.realm = { id: "realm-W1" } as unknown as NonNullable<State.TargetEntry["realm"]>
+      yield* withWorker(test, "W2")
+      const key = State.requestKey(test.target, "R")
+      state.requests.set(key, { ...state.requests.get(key)!, worker, frame: undefined })
+      yield* fail(true)
+      yield* pause("job-1.1", `${origin}/landed`, "R", "job-1.0")
+      const opened = facts.findLast((fact) => fact._tag === "ObligationOpened")
+      assert(opened?._tag === "ObligationOpened" && opened.subject._tag === "PausedRequest")
+      assert.deepStrictEqual(opened.subject.request.initiator, {
+        _tag: "Worker",
+        realm: worker.realm.id,
+        navigable: Option.none()
+      })
+    }).pipe(Effect.scoped))
+
+  it.effect("waits for a worker's event before routing a live request's redirect", () =>
+    Effect.gen(function*() {
+      const test = yield* continued()
+      const { pause, state } = test
+      yield* withWorker(test)
+      yield* pause("job-1.1", `${origin}/landed`, "R", "job-1.0")
+      assert.strictEqual(state.undecidedPauses.size, 1)
+      assert.isFalse(held(state, "job-1.1"))
+    }).pipe(Effect.scoped))
+
+  it.effect("drops a change first made on a later hop after the request history dropped the request", () =>
+    Effect.gen(function*() {
+      const test = yield* continued()
+      const { fail, jobs, page, pause, state, target } = test
+      yield* Declare.declare(state, { _tag: "Page", page: page.id }, {
+        _tag: "Intercept",
+        patterns: [`${origin}/landed`],
+        phases: ["request"]
+      })
+      // The request goes unchanged: its redirect's route is the first to change it
+      state.carried.delete("R")
+      yield* fail(true)
+      for (let i = 0; i < Retired.finishedRequests; i++) state.retire(`later ${i}`)
+      yield* pause("job-1.1", `${origin}/landed`, "R", "job-1.0")
+      const found = [...state.obligations.values()].find((entry) =>
+        entry._tag === "PausedRequest" && entry.requestId === "job-1.1"
+      )!
+      yield* Obligations.resolve(state, found.id, {
+        _tag: "Continue",
+        overrides: Option.some({ headers: { "x-other": "2" } })
+      })
+      jobs.clear()
+      yield* pause("job-2.0", `${origin}/unrelated`, "other")
+      assert.strictEqual(state.carried.size, 0)
+      assert.isFalse(target.catchesAllRequests)
+    }).pipe(Effect.scoped))
+
+  it.effect("asks about the hop a redirect's pause moved the request to, which no route wants", () =>
+    Effect.gen(function*() {
+      const { asked, fail, jobs, pause, state } = yield* continued()
+      jobs.delete("job-1.0")
+      jobs.add("job-1.1")
+      yield* pause("job-1.1", `${origin}/landed`, "R")
+      yield* fail(true)
+      assert.deepStrictEqual(asked, ["job-1.1"])
+      assert.strictEqual(state.carried.size, 1)
+    }).pipe(Effect.scoped))
+
+  it.effect("drops the change of a request that ended with no report, at a pause after a commit", () =>
+    Effect.gen(function*() {
+      const { commit, jobs, pause, state, target } = yield* continued()
+      jobs.clear()
+      yield* commit
+      yield* pause("job-2.0", `${origin}/unrelated`, "other")
+      assert.strictEqual(state.carried.size, 0)
+      assert.isFalse(target.catchesAllRequests)
+    }).pipe(Effect.scoped))
+
+  it.effect("marks a change made after its document was replaced, while the route decided", () =>
+    Effect.gen(function*() {
+      const { asked, change, commit, pause, state } = yield* continued()
+      yield* commit
+      yield* change("job-2.0", "late")
+      yield* pause("job-3.0", `${origin}/unrelated`, "other")
+      assert.include(asked, "job-2.0")
+      assert.isFalse(state.carried.has("late"))
+    }).pipe(Effect.scoped))
+
+  it.effect("doesn't ask about changed requests in flight with no abort or commit", () =>
+    Effect.gen(function*() {
+      const { asked, change, pause, state } = yield* continued()
+      yield* change("job-2.0", "second-request")
+      yield* change("job-3.0", "third-request")
+      yield* pause("job-4.0", `${origin}/unrelated`, "other")
+      assert.strictEqual(state.carried.size, 3)
+      assert.deepStrictEqual(asked, [])
+    }).pipe(Effect.scoped))
+
+  it.effect("asks at a pause the browser's session passes on, without taking it for the request's hop", () =>
+    Effect.gen(function*() {
+      const { asked, fail, jobs, state, wire } = yield* continued()
+      yield* fail(true)
+      jobs.clear()
+      asked.length = 0
+      const handlers = Obligations.register(Kit.handlers<State.Event>())
+      handlers.apply("Fetch.requestPaused", {
+        requestId: "job-9.0",
+        networkId: "elsewhere",
+        frameId: "other-page",
+        resourceType: "Fetch",
+        request: sent(`${origin}/elsewhere`).request
+      }, { state, target: undefined, received: 0 })
+      assert.strictEqual(state.carried.get("R")?.pause?.session, wire)
+      assert.strictEqual(state.carried.get("R")?.pause?.requestId, "job-1.0")
+      for (let turn = 0; turn < 10; turn++) {
+        yield* state.buffer.flush
+        yield* Effect.yieldNow
+      }
+      assert.deepStrictEqual(asked, ["job-1.0", "job-1.1"])
+      assert.strictEqual(state.carried.size, 0)
+    }).pipe(Effect.scoped))
+
+  it.effect("keeps the browser's session intercepting a moving iframe's aborted request until it is let go", () =>
+    Effect.gen(function*() {
+      const { fail, jobs, moving, pause, state } = yield* continued()
+      yield* moving
+      yield* fail(true)
+      assert.strictEqual(state.browserIntercepts, JSON.stringify(["*"]))
+      jobs.clear()
+      yield* pause("job-2.0", `${origin}/unrelated`, "other")
+      assert.strictEqual(state.moves.size, 0)
+      assert.strictEqual(state.browserIntercepts, "")
+    }).pipe(Effect.scoped))
+
+  it.effect("stops a moving iframe's wait for an aborted request as the target that carried it ends", () =>
+    Effect.gen(function*() {
+      const { fail, moving, page, state, target } = yield* continued()
+      const frame = Tree.addFrame(state, "child", state.frames.get("T1")!, target)
+      const childWire = { ...session, key: "child" } as unknown as ProtocolClient.Session
+      const child: State.TargetEntry = { ...target, kind: "iframe", targetId: "child", session: childWire, frame, page }
+      frame.owner = child
+      state.targets.set(childWire, child)
+      state.targetsById.set("child", child)
+      state.carried.set("R", { ...state.carried.get("R")!, target: child })
+      yield* moving
+      yield* fail(true)
+      assert.strictEqual(state.browserIntercepts, JSON.stringify(["*"]))
+      Targets.register(Kit.handlers<State.Event>())
+        .apply("Inspector.targetCrashed", {}, { state, target: child, received: 1 })
+      yield* state.buffer.flush
+      assert.strictEqual(state.carried.size, 0)
+      assert.strictEqual(state.moves.size, 0)
+      assert.strictEqual(state.browserIntercepts, "")
+    }).pipe(Effect.scoped))
+
+  it.effect("drops the change at a failure that isn't an abort, without asking", () =>
+    Effect.gen(function*() {
+      const { asked, fail, state, target } = yield* continued()
+      yield* fail(false)
+      assert.deepStrictEqual(asked, [])
+      assert.strictEqual(state.carried.size, 0)
+      assert.isFalse(target.catchesAllRequests)
+    }).pipe(Effect.scoped))
+
   it.effect("releases carried chains when their page ends without a loading event", () =>
     Effect.gen(function*() {
       const { state, page, target } = yield* withPage()
@@ -24407,6 +25056,8 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       answer: Array<Effect.Effect<void>>
       /** What a session replays before its reply to an enabling command, by `session method`. */
       replays: Record<string, ReadonlyArray<readonly [string, object]>>
+      /** The sessions whose `Runtime.enable` the test answers, through `pendingRead`. */
+      held?: ReadonlyArray<string> | undefined
     } = {
       mode: "attach",
       answer: [],
@@ -24462,6 +25113,10 @@ describe("CDP frames of a page the back/forward cache restores", () => {
             const id = command.sessionId!.replace(/^(kept|again|third)-/, "")
             yield* reply({ frameTree: node(id, `https://${id}.test/`) })
           }
+          continue
+        }
+        if (command.method === "Runtime.enable" && attaching.held?.includes(command.sessionId!) === true) {
+          yield* Queue.offer(reads, command.id)
           continue
         }
         // Chromium attaches the frames inside an out-of-process one when its session asks for them
@@ -24847,6 +25502,201 @@ describe("CDP frames of a page the back/forward cache restores", () => {
         )
         assert.deepStrictEqual(h.frames(), [])
         yield* Scope.close(release, Exit.void)
+      })
+    ))
+
+  it.live("keeps a restored iframe loading when its kept session hears documentOpened before the page clears contexts", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* cached(h)
+        const since = h.facts.length
+        yield* h.emit("Page.frameStartedNavigating", {
+          frameId: "T1",
+          loaderId: "traversal",
+          url,
+          navigationType: "historyDifferentDocument"
+        })
+        yield* h.emit("Target.attachedToTarget", {
+          sessionId: "again-child",
+          waitingForDebugger: false,
+          targetInfo: { targetId: "child", type: "iframe", title: "", url: child, attached: true, parentFrameId: "T1" }
+        })
+        yield* h.emit("Page.frameStoppedLoading", { frameId: "T1" })
+        // Chromium 155 can deliver the iframe's pageshow before the page's executionContextsCleared.
+        yield* h.emit("Page.documentOpened", {
+          frame: { ...frameInfo("child", "loader-child", child), parentId: "T1" }
+        }, "kept-child")
+        yield* h.emit("Page.lifecycleEvent", {
+          frameId: "child",
+          loaderId: "loader-child",
+          name: "init",
+          timestamp: 1
+        }, "kept-child")
+        yield* h.emit("Runtime.executionContextsCleared", {})
+        yield* h.emit("Runtime.executionContextCreated", context(2, "T1"))
+        yield* h.restore
+        yield* h.settle
+        assert.deepStrictEqual(h.frames(), [child])
+        const facts = h.facts.slice(since)
+        const commit = facts.find((fact) => fact._tag === "DocumentCommitted" && fact.url === child)
+        assert.strictEqual(commit?._tag, "DocumentCommitted")
+        if (commit?._tag !== "DocumentCommitted") return
+        let readiness = "loading"
+        for (const fact of facts) {
+          if (fact._tag === "DocumentReadiness" && fact.document === commit.document) readiness = fact.readiness
+          if (fact._tag === "DocumentOpened" && fact.document === commit.document) readiness = "loading"
+        }
+        assert.strictEqual(readiness, "loading")
+      })
+    ))
+
+  /** The `about:srcdoc` frame's readiness, among the facts since. */
+  const addedReadiness = (facts: ReadonlyArray<Adapter.Fact>) => {
+    const commit = facts.find((fact) => fact._tag === "DocumentCommitted" && fact.url === "about:srcdoc")
+    return commit?._tag !== "DocumentCommitted" ?
+      undefined :
+      facts.flatMap((fact) =>
+        fact._tag === "DocumentReadiness" && fact.document === commit.document ? [fact.readiness] : []
+      )
+  }
+
+  it.live("lists a frame a kept iframe's pageshow adds before the page clears contexts", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* cached(h)
+        const since = h.facts.length
+        yield* h.emit("Page.frameStartedNavigating", {
+          frameId: "T1",
+          loaderId: "traversal",
+          url,
+          navigationType: "historyDifferentDocument"
+        })
+        yield* h.emit("Target.attachedToTarget", {
+          sessionId: "again-child",
+          waitingForDebugger: false,
+          targetInfo: { targetId: "child", type: "iframe", title: "", url: child, attached: true, parentFrameId: "T1" }
+        })
+        yield* h.emit("Page.frameAttached", { frameId: "added", parentFrameId: "child" }, "kept-child")
+        yield* h.emit("Page.frameNavigated", {
+          frame: { ...frameInfo("added", "L3", "about:srcdoc"), parentId: "child" },
+          type: "Navigation"
+        }, "kept-child")
+        for (const name of ["DOMContentLoaded", "load"]) {
+          yield* h.emit("Page.lifecycleEvent", { frameId: "added", loaderId: "L3", name, timestamp: 1 }, "kept-child")
+        }
+        yield* h.emit("Runtime.executionContextsCleared", {})
+        yield* h.emit("Runtime.executionContextCreated", context(2, "T1"))
+        yield* h.restore
+        yield* h.settle
+        assert.deepStrictEqual(addedReadiness(h.facts.slice(since)), ["interactive", "complete"])
+      })
+    ))
+
+  it.live("keeps what a kept iframe said of a move to its parent's renderer before it was listed", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* cached(h)
+        h.trees.held = true
+        yield* goBack(h)
+        const since = h.facts.length
+        const moved = `${url}moved`
+        yield* h.emit("Page.frameStartedNavigating", {
+          frameId: "child",
+          loaderId: "moved",
+          url: moved,
+          navigationType: "differentDocument"
+        }, "kept-child")
+        yield* h.emit("Target.detachedFromTarget", { sessionId: "kept-child", targetId: "child" })
+        h.trees.current = tree(node("child", child))
+        yield* h.answerTree
+        assert.isTrue(h.facts.slice(since).some((fact) => fact._tag === "NavigationStarted" && fact.url === moved))
+      })
+    ))
+
+  it.live("gives a frame added by a kept iframe during pageshow its realm, and its message once", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* cached(h)
+        h.trees.held = true
+        yield* goBack(h)
+        const since = h.facts.length
+        yield* h.emit("Page.frameAttached", { frameId: "added", parentFrameId: "child" }, "kept-child")
+        yield* h.emit("Page.frameNavigated", {
+          frame: { ...frameInfo("added", "L3", "about:srcdoc"), parentId: "child" },
+          type: "Navigation"
+        }, "kept-child")
+        yield* h.emit("Runtime.executionContextCreated", context(3, "added"), "kept-child")
+        yield* h.emit("Runtime.consoleAPICalled", {
+          type: "log",
+          args: [{ type: "string", value: "inner" }],
+          executionContextId: 3,
+          timestamp: 0
+        }, "kept-child")
+        yield* h.emit("Page.lifecycleEvent", {
+          frameId: "added",
+          loaderId: "L3",
+          name: "load",
+          timestamp: 1
+        }, "kept-child")
+        yield* h.answerTree
+        const facts = h.facts.slice(since)
+        const commit = facts.find((fact) => fact._tag === "DocumentCommitted" && fact.url === "about:srcdoc")
+        assert.strictEqual(commit?._tag, "DocumentCommitted")
+        if (commit?._tag !== "DocumentCommitted") return
+        const realm = facts.findIndex((fact) =>
+          fact._tag === "RealmAdded" && fact.kind._tag === "Window" && fact.kind.document === commit.document
+        )
+        assert.isAtLeast(realm, 0, "the added document has its realm")
+        assert.deepStrictEqual(h.messages().filter((text) => text === "inner"), ["inner"])
+        assert.isAbove(facts.findIndex((fact) => fact._tag === "ConsoleMessage"), realm)
+      })
+    ))
+
+  it.live("reports a frame added and loaded in a kept iframe during pageshow as complete", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* cached(h)
+        h.trees.held = true
+        yield* goBack(h)
+        const since = h.facts.length
+        // Chromium 155 reports the new srcdoc frame and its load before the page's restore tree answers.
+        yield* h.emit("Page.frameAttached", { frameId: "added", parentFrameId: "child" }, "kept-child")
+        yield* h.emit("Page.frameNavigated", {
+          frame: { ...frameInfo("added", "L3", "about:srcdoc"), parentId: "child" },
+          type: "Navigation"
+        }, "kept-child")
+        for (const name of ["DOMContentLoaded", "load"]) {
+          yield* h.emit("Page.lifecycleEvent", { frameId: "added", loaderId: "L3", name, timestamp: 1 }, "kept-child")
+        }
+        yield* h.answerTree
+        const facts = h.facts.slice(since)
+        const commit = facts.find((fact) => fact._tag === "DocumentCommitted" && fact.url === "about:srcdoc")
+        assert.strictEqual(commit?._tag, "DocumentCommitted")
+        if (commit?._tag !== "DocumentCommitted") return
+        assert.deepStrictEqual(
+          facts.flatMap((fact) =>
+            fact._tag === "DocumentReadiness" && fact.document === commit.document ? [fact.readiness] : []
+          ),
+          ["interactive", "complete"]
+        )
+      })
+    ))
+
+  it.live("keeps a restored iframe loading when it reopens while its kept session is still being set up", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        h.attaching.held = ["kept-child"]
+        yield* cached(h)
+        yield* goBack(h)
+        const since = h.facts.length
+        // Behind the tree's reply, so the snapshot doesn't cover it, and ahead of the snapshot's install
+        yield* h.emit("Page.documentOpened", {
+          frame: { ...frameInfo("child", "loader-child", child), parentId: "T1" }
+        }, "kept-child")
+        yield* h.browser.receive({ id: yield* h.pendingRead, sessionId: "kept-child", result: {} })
+        yield* h.settle
+        assert.isTrue(h.facts.slice(since).some((fact) => fact._tag === "DocumentOpened"))
+        assert.isFalse(h.facts.slice(since).some((fact) => fact._tag === "DocumentReadiness"))
       })
     ))
 
@@ -25796,5 +26646,263 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       )
       assert.deepStrictEqual(urls, ["about:blank", `${url}same`])
       assert.isTrue(facts.some((fact) => fact._tag === "DocumentOpened"))
+    }).pipe(Effect.scoped))
+})
+
+describe("CDP readiness of a document already running", () => {
+  const address = "https://running.test/"
+  const documentFrame = (loaderId: string) => ({
+    id: "T1",
+    loaderId,
+    url: address,
+    securityOrigin: "https://running.test",
+    mimeType: "text/html"
+  })
+  /** Relative to the offset, the tree's reply is received at 1 and `document.readyState`'s at 10. */
+  const attached = Effect.fnUntraced(function*(first: string | undefined) {
+    const answer = { current: first, offset: 0 }
+    const dialogs: { opened: Stream.Stream<unknown> } = { opened: Stream.never }
+    const replying = {
+      ...session,
+      subscribe: () => Effect.succeed(dialogs.opened),
+      send: (command: Protocol.Command<string, unknown, unknown>) =>
+        Effect.succeed(command.method === "Page.createIsolatedWorld" ? { executionContextId: 7 } : {}),
+      start: () => Effect.succeed(Effect.succeed({ result: {}, received: 0 })),
+      sendSequenced(command: Protocol.Command<string, unknown, unknown>) {
+        if (command.method === "Page.getFrameTree") {
+          return Effect.succeed({ result: { frameTree: { frame: documentFrame("L1") } }, received: answer.offset + 1 })
+        }
+        return answer.current === "held"
+          ? Effect.never
+          : answer.current === undefined
+          ? Effect.fail(crashedReply)
+          : Effect.succeed({
+            result: { result: { type: "string", value: answer.current } },
+            received: answer.offset + 10
+          })
+      }
+    } as unknown as ProtocolClient.Session
+    const { facts, page, state, target } = yield* withPage(replying)
+    Object.assign(target, { page })
+    state.targets.set(replying, target)
+    const handlers = Navigation.register(Kit.handlers<State.Event>())
+    const emit = Effect.fnUntraced(function*(method: string, params: object, received: number) {
+      target.event.received = received
+      handlers.apply(method, params, target.event)
+      yield* state.buffer.flush
+    })
+    const lifecycle = (name: string, received: number, loaderId = "L1") =>
+      emit("Page.lifecycleEvent", { frameId: "T1", loaderId, name, timestamp: 0 }, received)
+    const initialize = Effect.gen(function*() {
+      yield* (yield* page.context.gate(state, target, page, false, true)).apply
+    }).pipe(Effect.scoped)
+    const reported = () =>
+      facts.flatMap((fact) =>
+        fact._tag === "DocumentReadiness" ? [fact.readiness] : fact._tag === "DocumentOpened" ? ["opened"] : []
+      )
+    return { answer, dialogs, emit, initialize, lifecycle, page, reported, state, target, replying }
+  })
+  /** What Chromium repeats as lifecycle events are enabled, between the two replies. */
+  const replay = (h: Effect.Success<ReturnType<typeof attached>>) =>
+    h.lifecycle("DOMContentLoaded", 2).pipe(Effect.andThen(h.lifecycle("load", 3)))
+
+  it.effect("keeps a reopened document loading until its new load", () =>
+    Effect.gen(function*() {
+      const h = yield* attached("loading")
+      yield* h.initialize
+      yield* replay(h)
+      assert.deepStrictEqual(h.reported(), [])
+      yield* h.lifecycle("DOMContentLoaded", 11)
+      yield* h.lifecycle("load", 12)
+      assert.deepStrictEqual(h.reported(), ["interactive", "complete"])
+    }).pipe(Effect.scoped))
+
+  it.effect("counts an earlier load no further than an interactive document", () =>
+    Effect.gen(function*() {
+      const h = yield* attached("interactive")
+      yield* h.initialize
+      yield* replay(h)
+      assert.deepStrictEqual(h.reported(), ["interactive"])
+      yield* h.lifecycle("load", 11)
+      assert.deepStrictEqual(h.reported(), ["interactive", "complete"])
+    }).pipe(Effect.scoped))
+
+  it.effect("counts a load received before a complete answer", () =>
+    Effect.gen(function*() {
+      const h = yield* attached("complete")
+      yield* h.initialize
+      yield* h.lifecycle("load", 3)
+      assert.deepStrictEqual(h.reported(), ["complete"])
+    }).pipe(Effect.scoped))
+
+  it.effect("reports nothing from an answer ahead of the events of a loading document", () =>
+    Effect.gen(function*() {
+      const h = yield* attached("interactive")
+      yield* h.initialize
+      assert.deepStrictEqual(h.reported(), [])
+      yield* h.lifecycle("DOMContentLoaded", 11)
+      yield* h.lifecycle("load", 12)
+      assert.deepStrictEqual(h.reported(), ["interactive", "complete"])
+    }).pipe(Effect.scoped))
+
+  it.effect("makes a page ready whose readiness can't be read", () =>
+    Effect.gen(function*() {
+      const h = yield* attached(undefined)
+      yield* h.initialize
+      yield* replay(h)
+      assert.deepStrictEqual(h.reported(), ["interactive", "complete"])
+      assert.isTrue(Deferred.isDoneUnsafe(h.page.ready))
+    }).pipe(Effect.scoped))
+
+  it.effect("leaves a document committed before the answer to its own events", () =>
+    Effect.gen(function*() {
+      const h = yield* attached("loading")
+      yield* h.initialize
+      yield* h.emit("Page.frameNavigated", { frame: documentFrame("L2"), type: "Navigation" }, 4)
+      yield* h.lifecycle("load", 5, "L2")
+      assert.deepStrictEqual(h.reported(), ["complete"])
+    }).pipe(Effect.scoped))
+
+  it.effect.each([
+    { title: "starts a document over that reopened in events a session lost", held: false, interactive: false },
+    {
+      title: "starts a document over only once when the resync held its documentOpened",
+      held: true,
+      interactive: false
+    },
+    {
+      title: "reports only the new DOMContentLoaded when the resync held a reopen and its DOMContentLoaded",
+      held: true,
+      interactive: true
+    }
+  ])("$title", ({ held, interactive }) =>
+    Effect.gen(function*() {
+      const h = yield* attached("complete")
+      yield* h.initialize
+      yield* replay(h)
+      let resync: Effect.Effect<ProtocolClient.Synced, unknown> | undefined
+      let foldsNow: ((method: string) => boolean) | undefined
+      Object.assign(h.state, {
+        control: {
+          ...control,
+          sync: (_: ProtocolClient.Session, work: typeof resync, now?: typeof foldsNow) => {
+            resync = work
+            foldsNow = now
+          }
+        }
+      })
+      h.answer.current = interactive ? "interactive" : "loading"
+      h.answer.offset = 10
+      Targets.lost(h.state, h.replying)
+      assert.isFalse(foldsNow?.("Page.javascriptDialogOpening"), "a dialog folds behind the events before it")
+      yield* Effect.scoped(Effect.flatMap(resync!, (synced) => synced.apply))
+      // The tree arrived at 11. Ingestion folds events after it once the snapshot is installed.
+      yield* h.lifecycle("DOMContentLoaded", 12)
+      yield* h.lifecycle("load", 13)
+      if (held) yield* h.emit("Page.documentOpened", { frame: documentFrame("L1") }, 14)
+      // document.close() has fired DOMContentLoaded but an image can still be loading at the read.
+      if (interactive) yield* h.lifecycle("DOMContentLoaded", 15)
+      yield* h.state.buffer.flush
+      assert.deepStrictEqual(
+        h.reported(),
+        interactive
+          ? ["interactive", "complete", "opened", "interactive"]
+          : ["interactive", "complete", "opened"]
+      )
+    }).pipe(Effect.scoped))
+  it.effect("ends a resync whose read a dialog holds back", () =>
+    Effect.gen(function*() {
+      const h = yield* attached("complete")
+      yield* h.initialize
+      yield* replay(h)
+      let resync: Effect.Effect<ProtocolClient.Synced, unknown> | undefined
+      Object.assign(h.state, {
+        control: {
+          ...control,
+          sync: (_: ProtocolClient.Session, work: typeof resync) => {
+            resync = work
+          }
+        }
+      })
+      h.answer.current = "held"
+      h.dialogs.opened = Stream.succeed({})
+      Targets.lost(h.state, h.replying)
+      yield* Effect.scoped(Effect.flatMap(resync!, (synced) => synced.apply))
+      yield* h.state.buffer.flush
+      assert.deepStrictEqual(h.reported(), ["interactive", "complete"])
+    }).pipe(Effect.scoped))
+  /** The session kept for a cached iframe, set up once the iframe was or wasn't restored. */
+  const keptSetup = Effect.fnUntraced(function*(restored: boolean) {
+    const sent: Array<string> = []
+    const answer = (method: string) => {
+      sent.push(method)
+      return method === "Page.getFrameTree"
+        ? { result: { frameTree: { frame: { ...documentFrame("C1"), id: "child" } } }, received: 1 }
+        : method === "Runtime.evaluate"
+        ? { result: { result: { type: "string", value: "loading" } }, received: 10 }
+        : { result: method === "Page.createIsolatedWorld" ? { executionContextId: 7 } : {}, received: 1 }
+    }
+    const kept = {
+      ...session,
+      key: "K",
+      send: (command: Protocol.Command<string, unknown, unknown>) => Effect.succeed(answer(command.method).result),
+      sendSequenced: (command: Protocol.Command<string, unknown, unknown>) => Effect.succeed(answer(command.method)),
+      start: (command: Protocol.Command<string, unknown, unknown>) =>
+        Effect.succeed(Effect.succeed(answer(command.method)))
+    } as unknown as ProtocolClient.Session
+    const { facts, page, state, target: parent } = yield* withPage()
+    let work: Effect.Effect<ProtocolClient.Synced, unknown> | undefined
+    Object.assign(state, {
+      control: {
+        ...control,
+        session: () => kept,
+        sync: (_: ProtocolClient.Session, sync: typeof work) => {
+          work = sync
+        }
+      }
+    })
+    state.keptFrames.set("child", {
+      page,
+      targetId: "child",
+      parentFrameId: "T1",
+      loaderId: "L1",
+      asked: true,
+      restored
+    })
+    Targets.register(Kit.handlers<State.Event>()).apply("Target.attachedToTarget", {
+      sessionId: "K",
+      waitingForDebugger: false,
+      targetInfo: {
+        targetId: "child",
+        type: "iframe",
+        title: "",
+        url: address,
+        attached: true,
+        parentFrameId: "T1"
+      }
+    }, { state, target: parent, received: 1 })
+    yield* Effect.scoped(Effect.flatMap(work!, (synced) => synced.apply))
+    return { facts, page, sent, state, target: state.targets.get(kept)! }
+  })
+
+  it.effect("keeps a restored iframe loading that reopened before its kept session was set up", () =>
+    Effect.gen(function*() {
+      const { facts, state, target } = yield* keptSetup(true)
+      const handlers = Navigation.register(Kit.handlers<State.Event>())
+      for (const [name, received] of [["DOMContentLoaded", 2], ["load", 3]] as const) {
+        target.event.received = received
+        handlers.apply("Page.lifecycleEvent", { frameId: "child", loaderId: "C1", name, timestamp: 0 }, target.event)
+      }
+      yield* state.buffer.flush
+      assert.strictEqual(state.frames.get("child")?.document?.loaderId, "C1")
+      assert.deepStrictEqual(facts.filter((fact) => fact._tag === "DocumentReadiness"), [])
+    }).pipe(Effect.scoped))
+
+  it.effect("runs no script in an iframe that is still cached", () =>
+    Effect.gen(function*() {
+      const { sent } = yield* keptSetup(false)
+      assert.include(sent, "Page.getFrameTree")
+      assert.notInclude(sent, "Page.createIsolatedWorld")
+      assert.notInclude(sent, "Runtime.evaluate")
     }).pipe(Effect.scoped))
 })

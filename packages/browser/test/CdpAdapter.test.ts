@@ -57,12 +57,16 @@ import { makeBrowser, type Sent } from "./utils/FakeBrowser.ts"
 import { onTestClock, withProtocolScheduler } from "./utils/ProtocolScheduler.ts"
 
 describe("CDP page resynchronization", () => {
-  it.effect("installs a fresh frame tree when an already-ready page loses event integrity", () =>
+  it.effect.each([
+    { title: "installs a fresh frame tree when an already-ready page loses event integrity", dialog: false },
+    { title: "cancels a reload refused by a beforeunload dialog during resync", dialog: true }
+  ])("$title", ({ dialog }) =>
     withProtocolScheduler((drain) =>
       Effect.gen(function*() {
         const browser = yield* makeBrowser
         const facts: Array<Adapter.Fact> = []
         let loader = "initial"
+        let resync = false
         yield* Effect.gen(function*() {
           while (true) {
             const command = yield* browser.next
@@ -88,8 +92,34 @@ describe("CDP page resynchronization", () => {
                   }
                 }
               }
+              : command.method === "Page.createIsolatedWorld" ?
+              { executionContextId: 7 }
+              : command.method === "Runtime.evaluate" ?
+              { result: { type: "string", value: "complete" } }
+              : command.method === "Runtime.getIsolateId" ?
+              { id: "main" }
               : {}
             yield* browser.receive({ id: command.id, sessionId: command.sessionId, result })
+            if (dialog && resync && command.method === "Page.getFrameTree") {
+              const event = (method: string, params: object) => browser.receive({ sessionId: "S1", method, params })
+              const frameId = "T1"
+              const url = "https://example.test/initial"
+              yield* event("Page.frameStartedNavigating", {
+                frameId,
+                url,
+                loaderId: "reload",
+                navigationType: "reload"
+              })
+              yield* event("Page.javascriptDialogOpening", {
+                frameId,
+                url,
+                type: "beforeunload",
+                message: "",
+                hasBrowserHandler: true
+              })
+              yield* event("Page.javascriptDialogClosed", { frameId, result: false, userInput: "" })
+              yield* event("Page.frameStoppedLoading", { frameId })
+            }
           }
         }).pipe(Effect.forkScoped)
         yield* CdpAdapter.connect(browser.transport, {
@@ -115,10 +145,19 @@ describe("CDP page resynchronization", () => {
         })
         yield* drain
         assert.isTrue(facts.some((fact) => fact._tag === "PageReady"))
-        loader = "replacement"
+        resync = true
+        if (!dialog) loader = "replacement"
         // An undecodable frame event invalidates the fold; the fresh tree is the only evidence of the new document.
         yield* browser.receive({ sessionId: "S1", method: "Page.frameNavigated", params: { frame: {} } })
         yield* drain
+        if (dialog) {
+          assert.isTrue(facts.some((fact) => fact._tag === "PromptClosed"))
+          assert.isTrue(facts.some((fact) => fact._tag === "NavigationStarted"))
+          assert.deepStrictEqual(facts.flatMap((fact) => fact._tag === "NavigationEnded" ? [fact.outcome] : []), [
+            { _tag: "Canceled", reason: "beforeunload" }
+          ])
+          return
+        }
         const commits = facts.filter((fact) => fact._tag === "DocumentCommitted")
         assert.lengthOf(commits, 2)
         assert.strictEqual(commits[1]!.url, "https://example.test/replacement")
@@ -3300,7 +3339,10 @@ const sentHeaders = Effect.fnUntraced(
           continue
         }
         if (
-          command.method === "Page.getLayoutMetrics" || command.method === "Page.createIsolatedWorld" ||
+          command.method === "Page.getLayoutMetrics" ||
+          // Attaching reads the running document in a world of its own, which the case does not prepare a capture in
+          (command.method === "Page.createIsolatedWorld" &&
+            !String(command.params?.worldName).includes("__strider_readiness")) ||
           (command.method === "Runtime.callFunctionOn" && command.params?.uniqueContextId === "capture-utility") ||
           (command.method === "Emulation.setDefaultBackgroundColorOverride" && command.params?.color === undefined)
         ) {
@@ -5834,7 +5876,14 @@ describe("Chromium video writer lifetime", () => {
       // No realm has been announced. Navigation can replace it while the page session survives.
       const preparation = yield* Queue.take(h.preparation)
       assert.strictEqual(preparation.method, "Page.getLayoutMetrics")
-      assert.notInclude(h.commands.map((command) => command.method), "Page.createIsolatedWorld")
+      // Past the world the attach read the running document in
+      assert.deepStrictEqual(
+        h.commands.filter((command) =>
+          command.method === "Page.createIsolatedWorld" &&
+          !String(command.params?.worldName).includes("__strider_readiness")
+        ),
+        []
+      )
     }).pipe(onTestClock))
 
   it.effect("keeps idle images until the recording scope closes", () =>

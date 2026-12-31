@@ -24,6 +24,7 @@ import * as Effect from "effect/Effect"
 import * as Fiber from "effect/Fiber"
 import * as Option from "effect/Option"
 import * as Scope from "effect/Scope"
+import * as Stream from "effect/Stream"
 import * as Debugger from "../../cdp/Debugger.ts"
 import * as Fetch from "../../cdp/Fetch.ts"
 import * as Inspector from "../../cdp/Inspector.ts"
@@ -56,9 +57,11 @@ import {
 import * as HostBridge from "./hostBridge.ts"
 import * as Input from "./input.ts"
 import { frameDocument, targetKind } from "./mapping.ts"
+import * as Moving from "./moving.ts"
 import { handOver } from "./network.ts"
-import { mayMissExtraInfo, releaseHeld, reportReadiness } from "./responses.ts"
+import { documentOpened, furtherThan, mayMissExtraInfo, releaseHeld, reportReadiness } from "./responses.ts"
 import {
+  type AttachedReadiness,
   autoAttachLock,
   closingOf,
   closingReason,
@@ -620,8 +623,11 @@ const attachedKept = (
   if (kept.restored === true) adopt(state, kept)
 }
 
-/** Lists a restored iframe again, on the session kept for it. */
-const adopt = (state: State, kept: KeptFrame): boolean => {
+/**
+ * Lists a restored iframe again, on the session kept for it. The contexts it reported and what it heard while cached are
+ * folded, or added to `heard` for the caller to fold among what else the restore kept.
+ */
+const adopt = (state: State, kept: KeptFrame, heard?: Array<Deferrable>): boolean => {
   const target = kept.target
   if (target === undefined) {
     kept.restored = true
@@ -648,14 +654,17 @@ const adopt = (state: State, kept: KeptFrame): boolean => {
       reportReadiness(state, each.document, "complete")
     }
   }
-  for (const context of Array.from(target.contexts?.values() ?? [])) context.fold()
-  for (const event of target.heard?.splice(0) ?? []) event.fold()
+  // A context of a frame that one of these events adds folds behind it, so they go in the order received
+  const said = [...target.contexts?.values() ?? [], ...target.heard?.splice(0) ?? []]
+    .sort((a, b) => a.received - b.received)
+  if (heard === undefined) { for (const event of said) event.fold() }
+  else heard.push(...said)
   state.buffer.later(Effect.forkIn(applyMissedFocus(state, target), state.cleanupScope))
   return true
 }
 
 /** Lists the iframes kept for a restored document, an outer one before those inside it. */
-const adoptKept = (state: State, page: PageEntry, loaderId: string | undefined) => {
+const adoptKept = (state: State, page: PageEntry, loaderId: string | undefined, heard: Array<Deferrable>) => {
   const waiting = new Set(
     Array.from(state.keptFrames.values()).filter((kept) => kept.page === page && kept.loaderId === loaderId)
   )
@@ -663,7 +672,7 @@ const adoptKept = (state: State, page: PageEntry, loaderId: string | undefined) 
   while (progressed) {
     progressed = false
     for (const kept of waiting) {
-      if (!adopt(state, kept)) continue
+      if (!adopt(state, kept, heard)) continue
       waiting.delete(kept)
       progressed = true
     }
@@ -793,6 +802,7 @@ const dropTargetState = (
   for (const [key, carried] of state.carried) {
     if (carried.target === target) {
       state.carried.delete(key)
+      if (carried.letGo === "aborted") Moving.failed(state, key)
       droppedCarried = true
     }
   }
@@ -1031,6 +1041,14 @@ const endTarget = (state: State, target: TargetEntry, reason: Protocol.SessionEn
     }
   }
   if (target.kind === "iframe") {
+    // One that goes while still cached, as by moving to its parent's renderer during a restore, is never adopted: what
+    // it said of its frames folds with the rest of what the restore kept
+    if (target.cached === true) {
+      const heard = target.heard?.splice(0).filter((event) => event.frame !== undefined) ?? []
+      ;(target.page?.restoring ?? target.page?.incoming)?.unlisted.push(...heard)
+      // So that they fold rather than being kept again
+      target.cached = false
+    }
     if (target.kept !== undefined && state.keptFrames.get(target.targetId) === target.kept) {
       state.keptFrames.delete(target.targetId)
     }
@@ -1122,7 +1140,11 @@ export const lost = (state: State, session: ProtocolClient.Session) => {
   }
   target?.prefetchRedirects?.clear()
   if (target?.kind === "page" && target.page !== undefined) {
-    state.control.sync(session, snapshot(state, target, target.page, false, false).pipe(Effect.scoped), crash)
+    state.control.sync(
+      session,
+      snapshot(state, target, target.page, false, false).pipe(Effect.scoped),
+      crash
+    )
   } else {
     state.control.sync(session, Effect.succeed({ through: 0, apply: Effect.void }))
   }
@@ -1184,6 +1206,57 @@ interface InitialSnapshot {
   readonly result: Page.GetFrameTreeResult | undefined
   readonly received: number
   readonly failure: Option.Option<Protocol.ProtocolError>
+  /** The documents of the tree that answered they haven't loaded. */
+  readonly running?: ReadonlyArray<RunningDocument> | undefined
+}
+
+interface RunningDocument extends AttachedReadiness {
+  readonly frameId: string
+  readonly loaderId: string
+}
+
+/**
+ * Asks each document of a running target's tree how far it has loaded, in a world of Strider's, since a page can
+ * redefine `document.readyState` in its own. A read that fails says nothing.
+ */
+const readRunning = (
+  state: State,
+  target: TargetEntry,
+  tree: Page.FrameTree
+): Effect.Effect<ReadonlyArray<RunningDocument>> => {
+  const read = Effect.fnUntraced(function*(frame: Page.Frame) {
+    const { executionContextId } = yield* Page.createIsolatedWorld({
+      frameId: frame.id,
+      worldName: WorldNames.wire(state.worlds, "__strider_readiness")
+    }).pipe(Protocol.on(target.session))
+    const { received, result } = yield* target.session.sendSequenced(Runtime.evaluate({
+      expression: "document.readyState",
+      contextId: executionContextId,
+      returnByValue: true
+    }))
+    const readyState = result.result.value
+    return readyState === "loading" || readyState === "interactive"
+      ? [{ frameId: frame.id, loaderId: frame.loaderId, readyState, received } satisfies RunningDocument]
+      : []
+  })
+  const frames = (node: Page.FrameTree): Array<Page.Frame> => [node.frame, ...(node.childFrames ?? []).flatMap(frames)]
+  return Effect.forEach(frames(tree), (frame) => read(frame).pipe(Effect.orElseSucceed(() => [])), {
+    concurrency: "unbounded"
+  }).pipe(Effect.map((documents) => documents.flat()))
+}
+
+/**
+ * Holds each document back to what it answered. One the model has further along was reopened in events the session
+ * lost, so it starts over.
+ */
+const holdRunning = (state: State, running: ReadonlyArray<RunningDocument>) => {
+  for (const { frameId, loaderId, readyState, received } of running) {
+    const document = state.frames.get(frameId)?.document
+    if (document === undefined || document.loaderId !== loaderId) continue
+    const startedOver = furtherThan(document.readiness, readyState)
+    if (startedOver) documentOpened(state, document)
+    document.attachedReadiness = { readyState, received, startedOver }
+  }
 }
 
 /**
@@ -1249,12 +1322,12 @@ export const restoreWorkers = (
 }
 
 /**
- * Reads a restored document's frames. Chromium announces only the page's own commit: a same-site frame comes back
- * with its execution contexts alone, and the frame tree, which leaves out out-of-process frames, is what names it.
- * Those attach before the commit, and are attached once the tree's frames are in. Events about frames not yet listed,
- * `unlisted` since the incoming document took over among them, and contexts are kept meanwhile, and folded in the order
- * received once the tree's frames are listed. The effect returned ends once the frames are listed, those attached
- * inside them included.
+ * Reads a restored document's frames. Chromium announces only the page's own commit: a same-site frame comes back with
+ * its execution contexts alone, and the frame tree, which leaves out out-of-process frames, is what names it. Those
+ * attach before the commit, and are attached once the tree's frames are in. Events about frames not yet listed,
+ * `unlisted` since the incoming document took over among them, contexts, and what the sessions kept for its cached
+ * iframes heard are kept meanwhile, and folded in the order received once the tree's frames are listed. The effect
+ * returned ends once the frames are listed, those attached inside them included.
  */
 export const restoreFrames = (
   state: State,
@@ -1311,9 +1384,10 @@ export const restoreFrames = (
       for (const each of node.childFrames ?? []) list(each, child)
     }
     for (const each of tree.childFrames ?? []) list(each, frame)
-    adoptKept(state, page, document.loaderId)
-    // Across frames, in the order the changes happened. One about a frame that is never listed does nothing
-    for (const event of events) {
+    const heard: Array<Deferrable> = []
+    adoptKept(state, page, document.loaderId, heard)
+    // Across frames and sessions, in the order the changes happened. One about a frame that is never listed does nothing
+    for (const event of [...events, ...heard].sort((a, b) => a.received - b.received)) {
       if (!dropped.has(event)) event.fold()
     }
   }
@@ -1487,7 +1561,12 @@ const snapshot = Effect.fnUntraced(function*(
       ], { concurrency: "unbounded" })
       const failure = Option.orElse(writeFailure, () => declarationFailure)
       if (configure && page !== undefined && Option.isNone(failure)) target.configured = true
-      return { ...snapshot, failure }
+      // A kept session's iframe restored before its setup was over has run since, and may have reopened its document.
+      // One still cached isn't asked: running script in it would evict it
+      const running = target.kept !== undefined && target.cached !== true && snapshot.result !== undefined
+        ? yield* readRunning(state, target, snapshot.result.frameTree)
+        : undefined
+      return { ...snapshot, failure, running }
     }
   )
   const unstaged = Effect.gen(function*(): Effect.fn.Return<InitialSnapshot, Protocol.ProtocolError, Scope.Scope> {
@@ -1509,6 +1588,11 @@ const snapshot = Effect.fnUntraced(function*(
         )
         : Effect.void
     ], { concurrency: "unbounded", discard: true })
+    // A resync holds the session's events, a dialog's too, and a dialog holds back the read until it closes. So the
+    // read gives up as one opens, and the sync's end lets the dialog reach its handler behind the events before it
+    const prompted = !configure && !replay
+      ? Option.some(yield* target.session.subscribe(Page.javascriptDialogOpening))
+      : Option.none()
     const tree = yield* target.session.sendSequenced(Page.getFrameTree())
     yield* read
     // An enabled Runtime reports existing contexts only when disabled and enabled again; Chromium 155 replays
@@ -1524,17 +1608,32 @@ const snapshot = Effect.fnUntraced(function*(
       Option.isSome(verdicts) ? verdicts.value.pipe(on, Effect.ignore) : Effect.void
     ], { concurrency: "unbounded", discard: true })
     // A declaration can already be waiting on a `setAutoAttach` of its own, which this one would answer early
-    yield* autoAttachLock(target).withPermits(1)(autoAttach.pipe(on))
-    const failure = yield* (
-      page === undefined
-        ? Effect.void
-        : configure
-        ? configureTarget(state, target, page)
-        : replay
-        ? reconcileTarget(state, target, page)
-        : Effect.void
-    ).pipe(Effect.flip, Effect.option)
-    return { ...tree, failure }
+    const set = autoAttachLock(target).withPermits(1)(autoAttach.pipe(on)).pipe(
+      Effect.andThen(
+        (page === undefined
+          ? Effect.void
+          : configure
+          ? configureTarget(state, target, page)
+          : replay
+          ? reconcileTarget(state, target, page)
+          : Effect.void).pipe(Effect.flip, Effect.option)
+      )
+    )
+    // What was just replayed says `load` of a document reopened since, so a target that is running is asked. One
+    // paused before its first document has nothing to reopen, and wouldn't answer. It is asked alongside the rest,
+    // so the frames auto-attach brings don't wait for the answer
+    const asked = paused || page === undefined || (target.kind !== "page" && target.kind !== "iframe")
+      ? Effect.succeed(undefined)
+      : Option.match(prompted, {
+        onNone: () => readRunning(state, target, tree.result.frameTree),
+        onSome: (opened) =>
+          Effect.raceFirst(
+            readRunning(state, target, tree.result.frameTree),
+            opened.pipe(Stream.take(1), Stream.runDrain, Effect.as(undefined))
+          )
+      })
+    const [running, failure] = yield* Effect.all([asked, set], { concurrency: "unbounded" })
+    return { ...tree, failure, running }
   })
   const initialized = Effect.gen(function*() {
     const scope = yield* Effect.scope
@@ -1551,7 +1650,7 @@ const snapshot = Effect.fnUntraced(function*(
         : Effect.fail(error)
     )
   )
-  const { result, received, failure } = yield* initialized
+  const { result, received, failure, running } = yield* initialized
   return {
     through: received,
     apply: Effect.suspend(() => {
@@ -1577,6 +1676,7 @@ const snapshot = Effect.fnUntraced(function*(
         target.orphans = undefined
       }
       installTree(state, target, result.frameTree, adopted, received)
+      if (running !== undefined) holdRunning(state, running)
       if (resynced !== undefined) {
         // After the tree, whose commit of a new document keeps the frames that document added
         for (const child of state.navigables.get(resynced.id)?.children ?? []) child.incoming = false
