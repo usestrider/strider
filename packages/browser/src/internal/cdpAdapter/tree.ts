@@ -28,6 +28,7 @@ import {
   endObligations,
   type FrameEntry,
   keepEndedFramesIfDeclared,
+  letGoOf,
   loseButton,
   type NavigationEntry,
   type PageCloseRequest,
@@ -409,6 +410,13 @@ export const commit = (
     Deferred.doneUnsafe(committed, Effect.void)
   }
   frame.document = document
+  // A redirect waiting to learn whether a worker sent it won't, where the document that sent it has been replaced
+  for (const [key, undecided] of state.undecidedPauses) {
+    const request = state.requests.get(key)
+    if (undecided.reason !== "worker" || request === undefined || letGoOf(request) === undefined) continue
+    state.undecidedPauses.delete(key)
+    undecided.resume()
+  }
   state.buffer.emit({
     _tag: "DocumentCommitted",
     document: document.id,

@@ -200,6 +200,17 @@ export interface KeptFrame {
   restored?: boolean | undefined
 }
 
+export interface AttachedReadiness {
+  readonly readyState: "loading" | "interactive"
+  /** The wire sequence of the answer. */
+  readonly received: number
+  /**
+   * Whether the document was started over for a `documentOpened` no one had folded. One held from before the answer is
+   * that reopening, and isn't counted again.
+   */
+  startedOver?: boolean | undefined
+}
+
 export interface TargetEntry {
   /** Whether this iframe target's document may be in the back/forward cache: the model has no frame for it. */
   cached?: boolean | undefined
@@ -211,7 +222,7 @@ export interface TargetEntry {
   hearing?: Tally | undefined
   /** The receive sequence after which {@link hearing} starts over, at the first message counted past it. */
   hearAfreshAfter?: number | undefined
-  /** Console calls, exceptions, and `Log` entries of a cached document, to fold once it is restored. */
+  /** Console calls, exceptions, `Log` entries, and frame events of a cached document, to fold once it is restored. */
   heard?: Array<Deferrable> | undefined
   /** For an out-of-process frame: the loader of the page's document it attached under. */
   readonly under?: string | undefined
@@ -236,6 +247,12 @@ export interface TargetEntry {
       readonly responseTime: number
     }>
     | undefined
+  /**
+   * For each request paused at the request stage in a context with proxy credentials, or challenged by the proxy, keyed
+   * by `Fetch` request id: its `Network` id, and whether the proxy's challenge was answered. Kept until the request
+   * finishes or fails, or its target ends; for a request its page has let go of, until Chromium no longer has one whose
+   * headers were changed, or the request history drops its key (`dropReleased`).
+   */
   proxyAuth?: Map<string, { readonly networkId: string | undefined; attempted: boolean }> | undefined
   readonly kind: TargetKind
   readonly targetId: string
@@ -372,7 +389,9 @@ export interface TargetEntry {
    * `holdsWorkerScripts`, proxy credentials, carried header changes, or an active credential hold), keyed by `Fetch`
    * request id to their `Network` id. Kept until the request gets final response headers, pauses at the response
    * stage, finishes, fails, or its target ends, so a late `Fetch.authRequired` after interception narrows still
-   * checks website-challenge coverage and preserves `Default` when uncovered.
+   * checks website-challenge coverage and preserves `Default` when uncovered. A request its page has let go of reports
+   * none of those on this session: its entries stay until Chromium no longer has a request whose headers were changed,
+   * or the request history drops its key (`dropReleased`).
    */
   unroutedAuthPauses?: Map<string, string | undefined> | undefined
   /**
@@ -556,6 +575,11 @@ export interface DocumentEntry {
   generation: number
   /** How far the document has loaded, as its lifecycle events reported; `document.open()` starts it over. */
   readiness: "interactive" | "complete" | undefined
+  /**
+   * What `document.readyState` answered as a session attached to the running document. Lifecycle events received before
+   * the answer count no further than it, since Chromium repeats a reopened document's earlier `load`.
+   */
+  attachedReadiness?: AttachedReadiness | undefined
   /** Subresource responses still awaiting headers at each milestone, including descendants for load. */
   pendingReadiness?:
     | Array<{
@@ -1198,6 +1222,34 @@ export interface DragEntry {
 }
 
 /**
+ * Whether a request's page has let go of it, and how that shows: it was reported finished or failed (`"aborted"`, where
+ * it's a hop of it that pauses after), or its own frame has since committed another document, which reports neither.
+ * Chromium can go on with it, as with a `keepalive` fetch, and nothing more about it comes from the page's renderer.
+ */
+export const letGoOf = (request: RequestEntry): "aborted" | "committed" | undefined => {
+  if (Deferred.isDoneUnsafe(request.finished)) return "aborted"
+  const current = request.frame?.document?.loaderId
+  return current !== undefined && request.document !== undefined && current !== request.document.loaderId
+    ? "committed"
+    : undefined
+}
+
+/** A header change a route made that each later hop of its request's redirects carries. */
+export interface CarriedChange {
+  readonly target: TargetEntry
+  readonly change: Kit.HeaderChange
+  /** The current hop's pause: its `Fetch` id, and the session that paused it. */
+  pause?: { readonly session: ProtocolClient.Session; readonly requestId: string }
+  /**
+   * Set where the page may have let go of the request: it reported it aborted, which Chromium can go on with, or it
+   * committed another document. Chromium is asked whether it still has one so marked (`carried.ts`).
+   */
+  letGo?: "aborted" | "committed" | undefined
+  /** Set while Chromium is asked whether it still has the request. */
+  asking?: boolean
+}
+
+/**
  * A held move's drag outcome while a late `Input.dragIntercepted` may still arrive: `dead: false` records a live
  * closed-shadow source that did not wait for the announcement, and `dead: true` records a crashed or ended source
  * whose late announcement must be dropped. It stays armed across subsequent held moves that start no drag, holds
@@ -1273,9 +1325,17 @@ export interface State extends Kit.Ending {
   readonly hops: Map<NetworkRequest.HopId, RequestEntry>
   /** The requests whose response is held (`RequestEntry.held`), which `releaseHeld` reports when its wait ends. */
   readonly held: Set<RequestEntry>
-  /** Retires a finished request by its key: finished requests stay answerable while there is room (Q177). */
+  /**
+   * Retires a request's key: finished requests stay answerable while there is room (Q177). Forgetting a key also drops
+   * its pending pause attribution and authentication records (`dropReleased`), so a redirect of a released request,
+   * which has no record left to finish, retires its key too.
+   */
   readonly retire: (key: string) => void
-  /** Fetch pauses preceding their Network hops, queued per request key until their hop arrives or ends. */
+  /**
+   * Fetch pauses preceding their Network hops, queued per request key until their hop arrives or ends. The hops of a
+   * request its page has let go of (`letGoOf`) never arrive: they stay until Chromium no longer has a request whose
+   * headers were changed, or the request history drops the key (`retire`).
+   */
   readonly pendingAttribution: Map<string, Array<Attribution>>
   /**
    * CORS preflights whose request event came before that of the request they precede, by the preflight's request
@@ -1355,7 +1415,9 @@ export interface State extends Kit.Ending {
   /**
    * Pauses waiting for the matching `Network` event, keyed as that event will be. The event distinguishes the
    * browser's own site icon request and identifies a dedicated worker's request paused on its page or frame.
-   * If request end or event loss makes the wait unnecessary, the pause uses the available frame attribution.
+   * If request end or event loss makes the wait unnecessary, the pause uses the available frame attribution. A
+   * redirect of a request its page has let go (`letGoOf`) doesn't wait for a worker's event, and one waiting as the
+   * document is replaced resumes.
    * When the last worker detaches, only pauses waiting for worker attribution resume.
    */
   readonly undecidedPauses: Map<
@@ -1372,9 +1434,10 @@ export interface State extends Kit.Ending {
   readonly routeFailed: Set<string>
   /**
    * The header change a route's continue made to a request, by its Network id, with the target its hops pause on:
-   * each later hop of its redirect chain carries it, until the request finishes, fails, or its target's renderer ends.
+   * each later hop of its redirect chain carries it, until the request finishes or fails, the browser no longer has a
+   * request the page didn't see end (`carried.ts`), or its target's renderer ends.
    */
-  readonly carried: Map<string, { readonly target: TargetEntry; readonly change: Kit.HeaderChange }>
+  readonly carried: Map<string, CarriedChange>
   readonly obligations: Map<Adapter.ObligationId, ObligationEntry>
   readonly downloads: Map<string, DownloadEntry>
   /**
@@ -1522,9 +1585,12 @@ export const make = (options: {
     requests,
     hops,
     held: new Set(),
-    retire: Retired.make((key: string) => {
+    retire: Retired.make(function forget(key: string) {
       const request = requests.get(key)
-      if (request === undefined) return
+      // A released request's later hops wait for no event, and nothing else ends what their pauses left. One whose page
+      // navigated reports no end, so its record stays, as one still live does
+      dropReleased(state, key)
+      if (request === undefined || !Deferred.isDoneUnsafe(request.finished)) return
       // A response still waiting for its headers goes with the ones it has
       options.release(state, request)
       requests.delete(key)
@@ -1804,11 +1870,41 @@ export const dropUnroutedAuthPauses = (
   request: RequestEntry | undefined,
   networkId: string
 ) => {
-  for (const holder of requestHolders(state, target, request, networkId)) {
+  dropUnroutedAuthPausesOn(requestHolders(state, target, request, networkId), networkId)
+}
+
+const dropUnroutedAuthPausesOn = (holders: Iterable<TargetEntry>, networkId: string) => {
+  for (const holder of holders) {
     for (const [id, pausedNetworkId] of holder.unroutedAuthPauses ?? []) {
       if (pausedNetworkId === networkId) holder.unroutedAuthPauses!.delete(id)
     }
   }
+}
+
+/** Drops the proxy-authentication records of a request on each of `holders`. */
+export const dropProxyAuthOn = (holders: Iterable<TargetEntry>, networkId: string) => {
+  for (const holder of holders) {
+    for (const [id, auth] of holder.proxyAuth ?? []) {
+      if (auth.networkId === networkId) holder.proxyAuth!.delete(id)
+    }
+  }
+}
+
+/**
+ * Forgets what the pauses of a request its page has let go of (`letGoOf`) left, under `key`: their pending attribution,
+ * and their authentication records on the targets they paused on. The `Network` events that end these for a live
+ * request never come. Its record may be gone already; a queued hop still names the target it paused on.
+ */
+export const dropReleased = (state: State, key: string) => {
+  const attribution = state.requests.get(key)?.attribution
+  const holders = new Set<TargetEntry>()
+  for (const entry of [attribution, ...state.pendingAttribution.get(key) ?? []]) {
+    if (entry?.pausedOn !== undefined) holders.add(entry.pausedOn)
+  }
+  const networkId = key.slice(key.indexOf("|") + 1)
+  dropProxyAuthOn(holders, networkId)
+  dropUnroutedAuthPausesOn(holders, networkId)
+  dropPending(state, key)
 }
 
 /**
