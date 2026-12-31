@@ -8,9 +8,14 @@
  * The expression of a function that takes `constructorOf(name)`, which gives a constructor the page's values are
  * told by, and returns `serialize(value, seen, nodes, depth)`, with `[]`, a list to take the nodes, and `0`. An object,
  * array, map or set met again, as in a cycle, is sent as its type and the `ref` its first place then carries. It takes
- * the intrinsics it uses as it is called, so a page that replaces them later doesn't change what it returns. A method
- * or getter that says what a value is, or what it holds, is used only where it is the browser's own, so one the page
- * put there first is never called: without the browser's, a value that needs it is refused.
+ * the intrinsics it uses as it is called, so a page that replaces them later doesn't change what it returns.
+ *
+ * A method or getter that says what a value is, or what it holds, is used only where its source reads as the browser's
+ * own, so a plain function the page put there first is never called: without the browser's, a value that needs it is
+ * refused. A proxy, a bound function, or another of the browser's functions put there reads as the browser's own, and
+ * is used. The Map that finds an object met again, which every object goes through, is checked further, by name and by
+ * trying it, and where it fails the objects are looked up in a list instead. Passing that takes a function made to look
+ * the part, as a renamed bound function on WebKit, or any once the page has replaced Function.prototype.toString.
  */
 export const source = String.raw`(constructorOf) => {
   // A page can replace any global, and a binding can take its name, so an intrinsic comes from a literal where one
@@ -235,7 +240,29 @@ export const source = String.raw`(constructorOf) => {
   // Looked up in the browser's Map where the page left it, and otherwise in the list, which is slower
   const mapGet = member(Map, "get")
   const mapSet = member(Map, "set")
-  const hasMap = isNative(Map) && mapGet !== undefined && mapSet !== undefined
+  // Every object goes through this one, so a function that only looks like the browser's is not enough: a proxy, a
+  // bound function or another of the browser's in its place would break plain values. Source and name are read, which
+  // runs nothing of the page's. A proxy's source names nothing, or ProxyObject; a bound function's names nothing
+  // either, except on WebKit, which gives its target's, so there only its name, "bound get", tells
+  const isNamed = (fn, name) => {
+    if (!isNative(fn)) return false
+    const text = apply(functionSource, fn, [])
+    const start = "function " + name + "("
+    for (let i = 0; i < start.length; i++) if (text[i] !== start[i]) return false
+    return ownProperty(fn, "name")?.value === name
+  }
+  // Whether it stores and finds too, as another of the browser's with the same name, such as WeakMap's get, doesn't
+  const hasMap = (() => {
+    try {
+      if (!isNamed(Map, "Map") || !isNamed(mapGet, "get") || !isNamed(mapSet, "set")) return false
+      const probe = new Map()
+      const stored = {}
+      apply(mapSet, probe, [stored, stored])
+      return apply(mapGet, probe, [stored]) === stored && apply(mapGet, probe, [{}]) === undefined
+    } catch {
+      return false
+    }
+  })()
   // The objects already sent, each with what it was sent as
   const sentIn = (seen) => {
     let refs = 0
