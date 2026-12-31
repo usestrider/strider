@@ -22,11 +22,13 @@ import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
 import * as TestClock from "effect/testing/TestClock"
 import * as Tracer from "effect/Tracer"
+import * as Script from "../src/bidi-protocol/Script.ts"
 import * as Condition from "../src/Condition.ts"
 import * as Deadline from "../src/Deadline.ts"
 import * as Expect from "../src/Expect.ts"
 import * as Adapter from "../src/internal/adapter.ts"
 import * as Kit from "../src/internal/adapterKit.ts"
+import * as Cleanup from "../src/internal/bidiAdapter/cleanup.ts"
 import * as BidiWire from "../src/internal/bidiWire.ts"
 import * as BoundedAdapter from "../src/internal/boundedAdapter.ts"
 import * as BrowserClock from "../src/internal/browserClock.ts"
@@ -2858,5 +2860,51 @@ describe("FoldControl.failPending", () => {
       yield* browser.delivered
       yield* Effect.yieldNow
       assert.lengthOf(lateReplies, 1)
+    }).pipe(Effect.scoped))
+})
+
+describe("BiDi cleanup of several items", () => {
+  // Preload scripts are removed last to first, so what's left is the start of their order
+  const scripts = Array.from({ length: 20 }, (_, index) => `P${20 - index}` as Script.PreloadScript)
+  const removeAll = Effect.gen(function*() {
+    const browser = yield* makeBrowser
+    const client = yield* ProtocolClient.make(browser.transport, BidiWire.wire, { replyClock: yield* Clock.Clock })
+    const removing = yield* Cleanup.boundedEach(
+      scripts,
+      (script) => client.root.send(Script.removePreloadScript({ script }))
+    ).pipe(
+      Effect.provideService(BrowserClock.CurrentClock, BrowserClock.fromClock(yield* Clock.Clock)),
+      Effect.forkChild({ startImmediately: true })
+    )
+    return { browser, removing }
+  })
+
+  it.effect("sends each command once the one before it is answered, in the items' order", () =>
+    Effect.gen(function*() {
+      const { browser, removing } = yield* removeAll
+      for (const script of scripts) {
+        const command = yield* browser.next
+        assert.strictEqual(command.params?.script, script)
+        const next = yield* browser.next.pipe(Effect.forkChild({ startImmediately: true }))
+        for (let i = 0; i < 20; i++) yield* Effect.yieldNow
+        assert.isUndefined(next.pollUnsafe(), `sent before ${script} was answered`)
+        yield* Fiber.interrupt(next)
+        yield* browser.receive({ type: "success", id: command.id, result: {} })
+      }
+      assert.isTrue((yield* Fiber.join(removing)).every(Exit.isSuccess))
+    }).pipe(Effect.scoped))
+
+  it.effect("sends every command still waiting its turn once 40 ms have passed unanswered", () =>
+    Effect.gen(function*() {
+      const { browser, removing } = yield* removeAll
+      const first = yield* browser.next
+      const second = yield* browser.next.pipe(Effect.forkChild({ startImmediately: true }))
+      yield* TestClock.adjust("39 millis")
+      assert.isUndefined(second.pollUnsafe(), "sent before the turns ran out")
+      yield* TestClock.adjust("1 millis")
+      const rest = [yield* Fiber.join(second), ...yield* Effect.forEach(scripts.slice(2), () => browser.next)]
+      assert.deepStrictEqual([first, ...rest].map((command) => command.params?.script), scripts)
+      yield* TestClock.adjust("5 seconds")
+      assert.isTrue((yield* Fiber.join(removing)).every(Exit.isFailure))
     }).pipe(Effect.scoped))
 })

@@ -59,6 +59,7 @@ import * as path from "node:path"
 import * as zlib from "node:zlib"
 import { site, tlsSite } from "../adapter/harness.ts"
 import { openssl } from "../browsers.ts"
+import { listenOnLoopback } from "../ports.ts"
 import {
   cachesFetches,
   continueSendsCurrentCookies,
@@ -3721,43 +3722,25 @@ export const declarations = (
           let origin = ""
           let first = 0
           let second = 0
-          const server = yield* Effect.acquireRelease(
-            Effect.promise(() =>
-              new Promise<http.Server>((resolve, reject) => {
-                const server = http.createServer((request, response) => {
-                  const authorized =
-                    request.headers.authorization === `Basic ${Buffer.from("strider:secret").toString("base64")}`
-                  if (!authorized) {
-                    response.writeHead(401, {
-                      "www-authenticate": `Basic realm="${request.url}"`,
-                      "content-type": "text/html"
-                    })
-                    response.end("<title>denied</title>")
-                  } else if (request.url === "/first") {
-                    first++
-                    response.writeHead(302, { location: origin.replace("127.0.0.1", "localhost") + "/second" })
-                    response.end()
-                  } else {
-                    second++
-                    response.end("<title>signed in</title>")
-                  }
-                })
-                server.once("error", reject)
-                server.listen(0, "127.0.0.1", () =>
-                  resolve(server))
+          const server = http.createServer((request, response) => {
+            const authorized =
+              request.headers.authorization === `Basic ${Buffer.from("strider:secret").toString("base64")}`
+            if (!authorized) {
+              response.writeHead(401, {
+                "www-authenticate": `Basic realm="${request.url}"`,
+                "content-type": "text/html"
               })
-            ),
-            (server) =>
-              Effect.promise(() =>
-                new Promise<void>((resolve) => {
-                  server.close(() =>
-                    resolve()
-                  )
-                  server.closeAllConnections()
-                })
-              )
-          )
-          origin = `http://127.0.0.1:${(server.address() as net.AddressInfo).port}`
+              response.end("<title>denied</title>")
+            } else if (request.url === "/first") {
+              first++
+              response.writeHead(302, { location: origin.replace("127.0.0.1", "localhost") + "/second" })
+              response.end()
+            } else {
+              second++
+              response.end("<title>signed in</title>")
+            }
+          })
+          origin = `http://127.0.0.1:${yield* listenOnLoopback(server)}`
           const page = yield* Browser.newPage({
             httpCredentials: { username: "strider", password: Redacted.make("secret") }
           })
@@ -3771,53 +3754,35 @@ export const declarations = (
         Effect.gen(function*() {
           let origin = ""
           const attempts: Record<string, number> = {}
-          const server = yield* Effect.acquireRelease(
-            Effect.promise(() =>
-              new Promise<http.Server>((resolve, reject) => {
-                const server = http.createServer((request, response) => {
-                  const url = request.url ?? ""
-                  if (url === "/favicon.ico") {
-                    response.writeHead(204)
-                    response.end()
-                    return
-                  }
-                  if (request.headers.authorization !== undefined) {
-                    attempts[url] = (attempts[url] ?? 0) + 1
-                  }
-                  const authorized =
-                    request.headers.authorization === `Basic ${Buffer.from("strider:secret").toString("base64")}`
-                  if (!authorized) {
-                    response.writeHead(401, {
-                      "www-authenticate": `Basic realm="${url}"`,
-                      "content-type": "text/html"
-                    })
-                    response.end("<title>denied</title>")
-                  } else if (url === "/first/start") {
-                    response.writeHead(302, { location: origin.replace("127.0.0.1", "localhost") + "/second" })
-                    response.end()
-                  } else if (url === "/narrow") {
-                    response.writeHead(302, { location: origin.replace("127.0.0.1", "localhost") + "/narrow-next" })
-                    response.end()
-                  } else {
-                    response.end("<title>signed in</title>")
-                  }
-                })
-                server.once("error", reject)
-                server.listen(0, "127.0.0.1", () =>
-                  resolve(server))
+          const server = http.createServer((request, response) => {
+            const url = request.url ?? ""
+            if (url === "/favicon.ico") {
+              response.writeHead(204)
+              response.end()
+              return
+            }
+            if (request.headers.authorization !== undefined) {
+              attempts[url] = (attempts[url] ?? 0) + 1
+            }
+            const authorized =
+              request.headers.authorization === `Basic ${Buffer.from("strider:secret").toString("base64")}`
+            if (!authorized) {
+              response.writeHead(401, {
+                "www-authenticate": `Basic realm="${url}"`,
+                "content-type": "text/html"
               })
-            ),
-            (server) =>
-              Effect.promise(() =>
-                new Promise<void>((resolve) => {
-                  server.close(() =>
-                    resolve()
-                  )
-                  server.closeAllConnections()
-                })
-              )
-          )
-          origin = `http://127.0.0.1:${(server.address() as net.AddressInfo).port}`
+              response.end("<title>denied</title>")
+            } else if (url === "/first/start") {
+              response.writeHead(302, { location: origin.replace("127.0.0.1", "localhost") + "/second" })
+              response.end()
+            } else if (url === "/narrow") {
+              response.writeHead(302, { location: origin.replace("127.0.0.1", "localhost") + "/narrow-next" })
+              response.end()
+            } else {
+              response.end("<title>signed in</title>")
+            }
+          })
+          origin = `http://127.0.0.1:${yield* listenOnLoopback(server)}`
           const page = yield* Browser.newPage()
           const registered = page.route(
             "**/*",
@@ -4605,6 +4570,130 @@ export const declarations = (
             const ran = (yield* run(page, origin, "return window.ran")) as Array<string>
             assert.sameMembers(ran, expected)
             assert.strictEqual(ran.length, expected.length)
+          }))
+        }), timeout)
+
+      it.effect("runs each kept init script once in iframes added while other scripts are added and removed", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const isolatedWorld = yield* supports("isolatedWorlds")
+            const timing = name === "WebKit" ? "bestEffort" : "beforeAuthorScript"
+            const kept = yield* page.addInitScript({ source: "window.first = (window.first ?? 0) + 1" }, { timing })
+            yield* page.addInitScript({ source: "window.after = (window.after ?? 0) + 1" }, { after: [kept], timing })
+            yield* page.addInitScript({
+              source: "window.throwing = (window.throwing ?? 0) + 1; throw new Error('init threw')"
+            }, { timing })
+            if (isolatedWorld) {
+              // The page's world sees the frame element's attributes, not the isolated world's globals
+              yield* page.addInitScript({
+                source: "frameElement?.setAttribute('data-ran', Number(frameElement.getAttribute('data-ran')) + 1)"
+              }, { world: "isolated" })
+            }
+            yield* page.exposeBinding(
+              "kept",
+              { arguments: Schema.Tuple([]), result: Schema.String },
+              () =>
+                Effect.succeed("answered")
+            )
+            yield* page.routeWebSocket(
+              "**/kept-socket",
+              (connection) =>
+                connection.open({
+                  fromPage: (_, endpoint) =>
+                    endpoint.send({ _tag: "Text", data: "routed" })
+                }),
+              { implementation: "script", timing }
+            )
+            yield* page.goto(`${origin}/fixture`, { waitUntil: "load" })
+            // Adds an iframe every few milliseconds, at most 30. Resolves once five are in.
+            yield* page.evaluateInMainWorld(() =>
+              new Promise<void>((resolve) => {
+                const state = window as any
+                state.added = 0
+                const add = () => {
+                  if (state.stop === true || state.added >= 30) {
+                    return
+                  }
+                  document.body.append(document.createElement("iframe"))
+                  if (++state.added === 5) {
+                    resolve()
+                  }
+                  setTimeout(add, 10)
+                }
+                add()
+              })
+            )
+            const added = page.evaluateInMainWorld(() =>
+              (window as any).added as number
+            )
+            const before = yield* added
+            // Each change costs Firefox time for every iframe there is, so few changes and iframes
+            for (let i = 0; i < 5; i++) {
+              // One change in each world that has a kept script
+              yield* Effect.scoped(Effect.gen(function*() {
+                yield* page.addInitScript({ source: "window.other = 1" }, { timing })
+                if (isolatedWorld) {
+                  yield* page.addInitScript({ source: "window.other = 1" }, { world: "isolated" })
+                }
+              }))
+            }
+            const during = (yield* added) - before
+            const { total, wrong } = yield* page.evaluateInMainWorld((hasIsolated: boolean) =>
+              new Promise<void>((resolve) =>
+                setTimeout(resolve, 100)
+              ).then(async () => {
+                ;(window as any).stop = true
+                const url = location.origin.replace("http:", "ws:") + "/kept-socket"
+                const frames = Array.from(document.querySelectorAll("iframe"))
+                // For each part, how many iframes read each value other than the one expected
+                const wrong: Record<string, Record<string, number>> = {}
+                const check = (part: string, value: unknown, expected: unknown) => {
+                  if (value === expected) {
+                    return
+                  }
+                  const values = wrong[part] ??= {}
+                  values[String(value)] = (values[String(value)] ?? 0) + 1
+                }
+                const read = async (frame: HTMLIFrameElement) => {
+                  const child = frame.contentWindow as any
+                  check("first", child.first ?? 0, 1)
+                  check("after", child.after ?? 0, 1)
+                  check("throwing", child.throwing ?? 0, 1)
+                  if (hasIsolated) {
+                    check("isolated", Number(frame.getAttribute("data-ran")), 1)
+                  }
+                  const late = new Promise<string>((done) =>
+                    setTimeout(() =>
+                      done("no answer"), 5_000)
+                  )
+                  check(
+                    "binding",
+                    child.kept === undefined ? "missing" : await Promise.race([child.kept(), late]),
+                    "answered"
+                  )
+                  const reply = new Promise<string>((done) => {
+                    const socket = new child.WebSocket(url) as WebSocket
+                    socket.onopen = () =>
+                      socket.send("native")
+                    socket.onmessage = (event) => {
+                      done(String(event.data))
+                      socket.close()
+                    }
+                    socket.onerror = () =>
+                      done("error")
+                  })
+                  check("socket", await Promise.race([reply, late]), "routed")
+                }
+                // A few at a time: a route refuses sockets past its ceiling of connections
+                for (let i = 0; i < frames.length; i += 4) {
+                  await Promise.all(frames.slice(i, i + 4).map(read))
+                }
+                return { total: frames.length, wrong }
+              }), isolatedWorld)
+            assert.isAbove(during, 0, "no iframe was added during the changes")
+            assert.deepStrictEqual(wrong, {}, `${total} iframes, ${during} added during the changes`)
           }))
         }), timeout)
 

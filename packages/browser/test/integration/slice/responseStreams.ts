@@ -11,6 +11,7 @@ import * as Result from "effect/Result"
 import * as Stream from "effect/Stream"
 import * as http from "node:http"
 import { site as frames } from "../adapter/harness.ts"
+import { listenOnLoopback } from "../ports.ts"
 import { fullySupports, keepsCachedResponseBody, status, supports } from "./capabilities.ts"
 import * as SharedContext from "./sharedContext.ts"
 
@@ -85,17 +86,9 @@ const site = Effect.gen(function*() {
       response.end(`<title>${request.url}</title>`)
     }
   })
-  yield* Effect.addFinalizer(() =>
-    Effect.sync(() => {
-      server.closeAllConnections()
-      server.close()
-    })
-  )
-  yield* Effect.promise(() => new Promise<void>((resolve) => server.listen(0, "0.0.0.0", resolve)))
-  const address = server.address()
-  assert(address !== null && typeof address !== "string")
+  const port = yield* listenOnLoopback(server)
   return {
-    origin: `http://127.0.0.1:${address.port}`,
+    origin: `http://127.0.0.1:${port}`,
     pending: Deferred.await(pending),
     stylesheets: () => stylesheets,
     write: (path: string, text: string) => {

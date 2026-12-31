@@ -2,7 +2,8 @@
  * Realms and evaluation on CDP: the `Runtime` domain's contexts as realms, what they log and throw, and calls in
  * them. Realms are keyed by `uniqueId`, since context ids repeat after a process swap, and a call names its realm
  * by `uniqueContextId`. Values come back in WebDriver BiDi's serialization, which CDP produces with
- * `serialization: "deep"`.
+ * `serialization: "deep"`. CDP marks an object in several places of a reply with `weakLocalObjectReference` and sends
+ * its contents at one of them; the mark is `RemoteValue`'s `ref`.
  */
 import * as Cause from "effect/Cause"
 import * as Deferred from "effect/Deferred"
@@ -126,6 +127,8 @@ const toRemoteValue = (
   const v = value.value
   const item = (item: unknown) => toRemoteValue(isSerialized(item) ? item : undefined, documentOf)
   const type: string = value.type
+  // CDP sends a repeated object's contents at one of its places, and this at all of them
+  const ref = value.weakLocalObjectReference
   switch (type) {
     case "undefined":
       return { type: "undefined" }
@@ -138,25 +141,27 @@ const toRemoteValue = (
     case "bigint":
       return { type: "bigint", value: String(v) }
     case "date":
-      return { type: "date", value: String(v) }
+      return { type: "date", ref, value: v === undefined ? undefined : String(v) }
     case "number":
       return { type: "number", value: numberValue(v) }
     case "regexp":
       return {
         type: "regexp",
+        ref,
         value: isRecord(v)
           ? { pattern: String(v.pattern), ...(typeof v.flags === "string" ? { flags: v.flags } : {}) }
-          : { pattern: "" }
+          : undefined
       }
     case "array":
     case "set":
     case "nodelist":
     case "htmlcollection":
-      return { type, value: Array.isArray(v) ? v.map(item) : undefined }
+      return { type, ref, value: Array.isArray(v) ? v.map(item) : undefined }
     case "object":
     case "map":
       return {
         type,
+        ref,
         value: Array.isArray(v)
           ? v.map((entry: unknown) => {
             const [key, member] = Array.isArray(entry) ? entry : []

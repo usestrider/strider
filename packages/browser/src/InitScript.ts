@@ -7,7 +7,9 @@
  * - **Order** is the same on every backend: a context's scripts before a page's, each in the order added.
  *   `after` doesn't reorder; it makes a script depend on others, which must still be in force and belong to the
  *   same page or context or a broader one: a page's script can come after its context's, not the reverse. A
- *   script runs only if each script it comes after ran in that document without throwing.
+ *   script runs only if each script it comes after ran in that document without throwing. On Chromium and
+ *   Firefox, a document that opens while a script is still being added may run it after scripts it would normally
+ *   run before; once `addInitScript` returns, the order holds.
  * - **When.** A script runs as its document starts, before `document.documentElement` exists, in every frame
  *   of the page, cross-site ones included. Added to a loaded page, it runs from the next document; removed, it
  *   stops at the next, along with the scripts that come after it.

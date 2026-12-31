@@ -10,6 +10,9 @@
  *   throws doesn't stop the rest, and is reported with `reportError`, as the page's uncaught exception. A
  *   script runs only if each script it comes `after` ran in this document without throwing, so one whose
  *   dependency is gone, or threw, doesn't run.
+ * - **Shared bundles** are for a backend that replaces a bundle by adding the new one before it removes the old, so
+ *   a document created in between runs both. They share one record per document and world, so that each script
+ *   runs once (`shared`, below).
  * - **Intercepts** are the union of every pattern in scope, per phase.
  */
 import * as Option from "effect/Option"
@@ -17,6 +20,7 @@ import type * as NetworkRequest from "../NetworkRequest.ts"
 import type * as Target from "../Target.ts"
 import type * as UserContext from "../UserContext.ts"
 import type * as Adapter from "./adapter.ts"
+import * as Shim from "./webSocketShim.ts"
 
 /** One registration. */
 export interface Registered {
@@ -77,14 +81,20 @@ export interface Registry {
    * order, or `None` where there are none.
    */
   readonly workerBundle: (placement: Placement) => Option.Option<string>
-  /** The init-script bundle for each world, by world key. */
+  /**
+   * The init-script bundle for each world, by world key. A `shared` bundle skips the scripts that an earlier shared
+   * bundle of this registry started in the same document and world, and joins its WebSocket routing shim.
+   */
   readonly bundles: (
-    placement: Placement
+    placement: Placement,
+    shared?: boolean
   ) => ReadonlyMap<
     string,
     {
       readonly world: Adapter.World
       readonly source: string
+      /** The registrations whose scripts the bundle holds. */
+      readonly declarations: ReadonlyArray<Adapter.RegistrationId>
       readonly hostBridges?: ReadonlyArray<Adapter.HostBridge> | undefined
     }
   >
@@ -125,6 +135,8 @@ export interface Registry {
 export const make = (): Registry => {
   const registered = new Map<Adapter.RegistrationId, Registered>()
   let sequence = 0
+  // What shared bundles find their document's record with: a name no page or other connection can guess
+  const recordName = `strider:init-scripts:${crypto.randomUUID()}`
   const inScope = (placement: Placement) => [...registered.values()].filter((entry) => covers(entry.scope, placement))
   // A placement's init scripts in the order they run: the environment phase first, then by precedence
   const scriptsOf = (placement: Placement) =>
@@ -212,20 +224,26 @@ export const make = (): Registry => {
         .map((entry) => wrap(entry.id, entry.declaration.source, entry.declaration.after))
       return sources.length === 0 ? Option.none() : Option.some(block(sources))
     },
-    bundles: (placement) => {
+    bundles: (placement, shared = false) => {
       const scripts = scriptsOf(placement)
       const bundles = new Map<
         string,
-        { world: Adapter.World; sources: Array<string>; hostBridges?: Array<Adapter.HostBridge> }
+        {
+          world: Adapter.World
+          sources: Array<string>
+          declarations: Array<Adapter.RegistrationId>
+          hostBridges?: Array<Adapter.HostBridge>
+        }
       >()
       for (const entry of scripts) {
         const key = worldKey(entry.declaration.world)
         let bundle = bundles.get(key)
         if (bundle === undefined) {
-          bundle = { world: entry.declaration.world, sources: [] }
+          bundle = { world: entry.declaration.world, sources: [], declarations: [] }
           bundles.set(key, bundle)
         }
-        bundle.sources.push(wrap(entry.id, entry.declaration.source, entry.declaration.after))
+        bundle.sources.push(wrap(entry.id, entry.declaration.source, entry.declaration.after, shared))
+        bundle.declarations.push(entry.id)
         if (entry.declaration.hostBridge !== undefined) (bundle.hostBridges ??= []).push(entry.declaration.hostBridge)
       }
       return new Map(
@@ -233,7 +251,11 @@ export const make = (): Registry => {
           [key, bundle]
         ) => [key, {
           world: bundle.world,
-          source: block(bundle.sources),
+          source: shared
+            // Events cross worlds, so each world has a name of its own
+            ? sharedBlock(bundle.sources, `${recordName}:${key}`, routeTokens(bundle.hostBridges))
+            : block(bundle.sources),
+          declarations: bundle.declarations,
           ...(bundle.hostBridges === undefined ? {} : { hostBridges: bundle.hostBridges })
         }])
       )
@@ -268,18 +290,59 @@ export const make = (): Registry => {
 /** Which scripts of a bundle ran without throwing in this document; a name no script will use. */
 const ran = "__strider_ran__"
 
+/** In a shared bundle, which scripts have started in this document, whether or not they threw. */
+const started = "__strider_started__"
+
 // One script, isolated from the others: it runs once per document, only if what it comes after ran, and a
 // throw is reported without stopping the bundle. The newline ends a script whose last line is a comment.
-const wrap = (id: Adapter.RegistrationId, source: string, after: ReadonlyArray<Adapter.RegistrationId>): string => {
+const wrap = (
+  id: Adapter.RegistrationId,
+  source: string,
+  after: ReadonlyArray<Adapter.RegistrationId>,
+  shared = false
+): string => {
   const script = `try { ${source}\n;${ran}.add(${JSON.stringify(id)}) } catch (error) { ` +
     `typeof reportError === "function" ? reportError(error) : console.error(error) }`
-  return after.length === 0 ? script : `if (${JSON.stringify(after)}.every((id) => ${ran}.has(id))) { ${script} }`
+  const once = shared
+    ? `if (!${started}.has(${JSON.stringify(id)})) { ${started}.add(${JSON.stringify(id)}); ${script} }`
+    : script
+  return after.length === 0 ? once : `if (${JSON.stringify(after)}.every((id) => ${ran}.has(id))) { ${once} }`
 }
 
 // One block, so its bookkeeping is invisible to the page, while a script's top-level `var` and functions stay
 // global, as they would be on their own.
 const block = (scripts: ReadonlyArray<string>): string =>
-  `{ let __strider_webSocketRouting__; const ${ran} = new Set()\n${scripts.join("\n")}\n}`
+  `{ let ${Shim.holder}; const ${ran} = new Set()\n${scripts.join("\n")}\n}`
+
+/** The tokens of the routes and observers whose scripts a bundle holds. */
+const routeTokens = (bridges: ReadonlyArray<Adapter.HostBridge> = []) => bridges.map((bridge) => bridge.token)
+
+// The record lives in a listener on the document, so it ends with the document, even where the next one keeps the
+// window, and nothing is put on the page global. A later bundle asks for it with an event. A script of an earlier
+// bundle may have replaced what that takes, and then the bundle starts a record of its own. It ends by removing
+// from the routing shim the routes it no longer holds, which an earlier bundle added.
+const sharedBlock = (scripts: ReadonlyArray<string>, name: string, tokens: ReadonlyArray<string>): string => {
+  const event = JSON.stringify(name)
+  return `{ const __strider_record__ = (() => {
+  try {
+    const detail = {}
+    document.dispatchEvent(new CustomEvent(${event}, { detail }))
+    if (detail.record !== undefined) return detail.record
+  } catch {}
+  const record = { started: new Set(), ran: new Set(), holder: undefined }
+  try {
+    document.addEventListener(${event}, (asked) => { try { asked.detail.record = record } catch {} })
+  } catch {}
+  return record
+})()
+let ${Shim.holder} = __strider_record__.holder
+const ${started} = __strider_record__.started
+const ${ran} = __strider_record__.ran
+${scripts.join("\n")}
+__strider_record__.holder = ${Shim.holder}
+if (${Shim.holder} !== undefined) ${Shim.retain(tokens)}
+}`
+}
 
 /** Copies only the dimensions, keeping the registry's override private. */
 export const viewportSize = (registry: Registry, placement: Placement) => {

@@ -2106,9 +2106,10 @@ describe("CDP paused page initialization", () => {
       yield* Deferred.await(ready)
       yield* Fiber.join(overlapping)
       const onPage = commands.filter((command) => command.sessionId === "S1")
-      // The overlapping declaration writes only once it holds the permit, and its first write replaces a script
-      // the gate installed. Everything before that is the gate's initial setup, which ends with the one resume.
-      const replacing = onPage.findIndex((command) => command.method === "Page.removeScriptToEvaluateOnNewDocument")
+      // The overlapping declaration writes only once it holds the permit, and its first write adds the script that
+      // replaces the first one the gate installed. Everything before that is the gate's initial setup, its own two
+      // scripts included, which ends with the one resume.
+      const replacing = onPage.indexOf(onPage.filter(declaredScript)[2]!)
       assert.isAbove(replacing, 0)
       const initial = onPage.slice(0, replacing).map((command) => command.method)
       assert.strictEqual(initial.at(-1), "Runtime.runIfWaitingForDebugger")
