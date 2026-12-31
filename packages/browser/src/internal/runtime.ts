@@ -154,10 +154,12 @@ export const promptBlocking = (prompt: Model.UndecidedPrompt, dispatched: boolea
  * Fails when the page has an open dialog nothing will decide, now or later: raced against an operation, it
  * ends the operation at once rather than at its deadline.
  */
-export const promptBlocked = (page: Model.PageEntry, dispatched = false) =>
+export const promptBlocked = (page: Model.PageEntry, dispatched = false, blocks: () => boolean = () => true) =>
   page.state.changes.pipe(
     Stream.filterMap(
-      Filter.fromPredicateOption(({ status }) => status._tag === "Open" ? status.undecided : Option.none())
+      Filter.fromPredicateOption(({ status }) =>
+        status._tag === "Open" && Option.isSome(status.undecided) && blocks() ? status.undecided : Option.none()
+      )
     ),
     Stream.runHead,
     Effect.flatMap(Option.match({

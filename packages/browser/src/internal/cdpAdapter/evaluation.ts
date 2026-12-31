@@ -1120,6 +1120,23 @@ export const realm = Effect.fnUntraced(function*(state: State, id: L1Target.Docu
   return entry.id
 })
 
+/**
+ * Chromium makes no world in a process a dialog blocks. Every dialog is reported on the page's session, so the frame
+ * that opened it says which process that is, and only a frame of the same session is known to share it. A frame with a
+ * session of its own may run in another process whatever its site or origin, as under Document-Isolation-Policy, so
+ * neither is used. A dialog whose frame isn't known doesn't count: the world may be made.
+ */
+export const worldHeld = (state: State, id: L1Target.DocumentId, world: Adapter.World) => {
+  const document = state.documents.get(id)
+  if (document === undefined || [...document.realms].some((realm) => !realm.ended && matchesWorld(realm, world))) {
+    return false
+  }
+  return [...state.obligations.values()].some((obligation) =>
+    obligation._tag === "Prompt" && obligation.target.page === document.frame.page &&
+    obligation.frame?.owner === document.frame.owner
+  )
+}
+
 const runEvaluate = Effect.fnUntraced(function*(
   state: State,
   id: L1Target.RealmId,

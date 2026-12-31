@@ -1069,8 +1069,12 @@ export interface ObservedPage extends Pipeable.Pipeable, Equal.Equal, Inspectabl
    *
    * **Gotchas**
    *
-   * Chromium installs no isolated world while a dialog is open. On a page that shows one, unless the world was
-   * installed before the dialog opened, this waits for the dialog to close, until its deadline.
+   * Chromium can't install the isolated world in a process that a dialog blocks. If the world wasn't installed
+   * before the dialog opened, and nothing will decide the dialog, this fails with `PromptBlocking` when the page or
+   * an iframe in its process opened it. When an iframe in another process opened it, the world is installed as
+   * usual. Strider can't always tell which process an iframe is in: one of the tab's own site, inside a cross-site
+   * iframe, can share the tab's, and then this waits for the dialog to close, until its deadline. It waits the same
+   * way while a handler is deciding the dialog.
    *
    * **Example** (Reading every tab's title)
    *

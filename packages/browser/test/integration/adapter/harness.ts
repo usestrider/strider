@@ -83,6 +83,14 @@ const routes: Record<string, Route> = {
     })
     response.end(new URL(request.url ?? "/", "http://site").searchParams.get("html") ?? "<title>coop</title>")
   },
+  // Any page, as `/fixture`, under Document-Isolation-Policy, which gives it a process apart from others of its origin
+  "/document-isolation": (request, response) => {
+    response.writeHead(200, {
+      "content-type": "text/html; charset=utf-8",
+      "document-isolation-policy": "isolate-and-credentialless"
+    })
+    response.end(new URL(request.url ?? "/", "http://site").searchParams.get("html") ?? "")
+  },
   // Any page, as `/fixture`, under a policy that forbids eval
   "/csp": (request, response) => {
     response.writeHead(200, {
