@@ -1,13 +1,18 @@
-/** Removing a WebSocket route or a binding from, and around, the handlers it runs. */
+/** Removing a registration from, and around, the handlers it runs. */
 import { assert, it } from "@effect/vitest"
-import { Browser, Target } from "@usestrider/browser"
+import { Browser, Dialog, FileChooser, NetworkRequest, type Page, Route, Target } from "@usestrider/browser"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
+import * as Headers from "effect/http/Headers"
+import * as Option from "effect/Option"
 import * as Schema from "effect/Schema"
 import * as Scope from "effect/Scope"
-import type * as Adapter from "../src/internal/adapter.ts"
+import * as Adapter from "../src/internal/adapter.ts"
+import * as BrowserImpl from "../src/internal/browser.ts"
+import * as Fake from "../src/internal/fake.ts"
+import * as Handles from "../src/internal/handles.ts"
 import { harness } from "./utils/WebSocketHostHarness.ts"
 
 const realm = Target.RealmId.make("realm")
@@ -316,3 +321,114 @@ it.effect("finishes route removal called by a fromPage handler's finalizer", () 
       yield* Deferred.await(done)
       yield* route.remove
     }), answers))
+
+/**
+ * A fake connection that takes every decision, and what sends it the obligations a browser would, each with a page's
+ * id.
+ */
+const obliging = () => {
+  let send!: Adapter.Sink
+  const layer = BrowserImpl.layer((sink) => {
+    send = sink
+    return Fake.connect([], {
+      info: new Browser.Info(Fake.info),
+      capabilities: new Browser.CapabilitySet({
+        entries: Fake.capabilities.map((entry) =>
+          entry.name === "fileChooser" ? { ...entry, status: "supported" as const, limitations: [] } : entry
+        )
+      })
+    })(sink).pipe(Effect.map((adapter): Adapter.AdapterConnection => ({ ...adapter, resolve: () => Effect.void })))
+  }, true)
+  const open = (page: Page.Page, subject: (page: Target.NavigableId) => Adapter.ObligationSubject) =>
+    send({
+      _tag: "ObligationOpened",
+      obligation: "obligation" as Adapter.ObligationId,
+      subject: subject(Handles.page(page).entry.id)
+    })
+  return { layer, open }
+}
+
+const request = (page: Target.NavigableId): Adapter.ObligationSubject => ({
+  _tag: "PausedRequest",
+  phase: "request",
+  response: Option.none(),
+  challenge: Option.none(),
+  request: new NetworkRequest.NetworkRequest({
+    hop: "Q1.0" as NetworkRequest.HopId,
+    method: "GET",
+    url: "https://example.com/" as NetworkRequest.NetworkRequest["url"],
+    headerFields: [],
+    headers: Headers.empty,
+    resourceType: "fetch",
+    cause: Option.none(),
+    initiator: { _tag: "Document", navigable: page, navigation: Option.none() },
+    wallTime: 0,
+    at: Adapter.now()
+  })
+})
+
+/** Each registration whose handler decides what a browser holds for it, and what has the browser ask. */
+const deciding = {
+  "Page.route": {
+    register: (page: Page.Page, asked: Effect.Effect<void>) =>
+      page.route("**", () => asked.pipe(Effect.andThen(Route.abort()))),
+    subject: request
+  },
+  "Dialog.handle": {
+    register: (page: Page.Page, asked: Effect.Effect<void>) =>
+      Dialog.handle(page, (dialog) => asked.pipe(Effect.andThen(dialog.dismiss))),
+    subject: (page: Target.NavigableId): Adapter.ObligationSubject => ({
+      _tag: "Prompt",
+      prompt: "prompt" as Dialog.PromptId,
+      page,
+      kind: "alert",
+      message: "",
+      defaultValue: ""
+    })
+  },
+  "FileChooser.handle": {
+    register: (page: Page.Page, asked: Effect.Effect<void>) =>
+      FileChooser.handle(page, (chooser) => asked.pipe(Effect.andThen(chooser.cancel))),
+    subject: (page: Target.NavigableId): Adapter.ObligationSubject => ({
+      _tag: "FileChooser",
+      navigable: page,
+      multiple: false,
+      element: Option.none()
+    })
+  }
+}
+
+for (const [name, { register, subject }] of Object.entries(deciding)) {
+  it.effect(`finishes removal called by a ${name} handler's finalizer`, () => {
+    const browser = obliging()
+    return Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const done = yield* Deferred.make<void>()
+      const registration: { readonly remove: Effect.Effect<void> } = yield* register(
+        page,
+        Effect.void.pipe(Effect.ensuring(
+          Effect.suspend(() => registration.remove).pipe(Effect.andThen(Deferred.succeed(done, undefined)))
+        ))
+      )
+      yield* browser.open(page, subject)
+      yield* Deferred.await(done)
+    }).pipe(Effect.scoped, Effect.provide(browser.layer))
+  })
+
+  it.effect(`finishes a ${name} handler's finalizer closing its registration scope`, () => {
+    const browser = obliging()
+    return Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const scope = yield* Scope.make()
+      const done = yield* Deferred.make<void>()
+      yield* register(
+        page,
+        Effect.void.pipe(Effect.ensuring(
+          Scope.close(scope, Exit.void).pipe(Effect.andThen(Deferred.succeed(done, undefined)))
+        ))
+      ).pipe(Scope.provide(scope))
+      yield* browser.open(page, subject)
+      yield* Deferred.await(done)
+    }).pipe(Effect.scoped, Effect.provide(browser.layer))
+  })
+}
