@@ -985,19 +985,29 @@ export const dispatchInput = Effect.fnUntraced(
       if (cut) return { presses }
     })
     // Once the gesture has landed, the page's end completes it, whichever step meets that end: what is left to send,
-    // such as a touch's end or a modifier's release, has nowhere to go
+    // such as a touch's end or a modifier's release, has nowhere to go. A lost connection or model says nothing of
+    // the page, so it fails the gesture all the same
     return yield* sendSources.pipe(
       Effect.onError(() => liftTouch),
-      Effect.catch((error) => {
-        if (!landed) return Effect.fail(error)
-        if (error.reason._tag === "Gone" || navigable.page.removed) return Effect.void
-        return Effect.flatMap(
-          certainEnd(state, navigable.page),
-          (certain) => certain === undefined ? Effect.fail(error) : Effect.void
-        )
-      })
+      Effect.catch(Effect.fnUntraced(function*(error) {
+        // A command can fail with the session's end before the model has removed the page
+        const lost = error.reason._tag === "Protocol" && Kit.isLost(error.reason.error)
+          ? error.reason.error
+          : undefined
+        if (!landed) return yield* Effect.fail(error)
+        const reason = error.reason._tag === "Gone"
+          ? error.reason.reason
+          : lost === undefined
+          ? yield* certainEnd(state, navigable.page)
+          : state.endedPages.get(navigable.page.id) ?? Kit.sessionEndReason(state, lost)
+        if (reason === undefined) return yield* Effect.fail(error)
+        if (!Kit.isPageGone(reason)) {
+          return yield* Effect.fail(Kit.gone({ _tag: "Page", id: navigable.page.id }, reason))
+        }
+      }))
     )
-  }
+  },
+  (effect, state, id) => Kit.reportingLost(effect, id, state, state.endedPages)
 )
 
 /** Fails where the page is gone or certain to close. A close that its page can still refuse isn't certain. */

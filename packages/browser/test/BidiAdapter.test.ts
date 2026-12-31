@@ -5,9 +5,11 @@ import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
+import * as Option from "effect/Option"
 import * as Scope from "effect/Scope"
 import { TestClock } from "effect/testing"
 import * as BidiAdapter from "../src/internal/bidiAdapter.ts"
+import * as Obligations from "../src/internal/bidiAdapter/obligations.ts"
 import { makeBrowser } from "./utils/FakeBrowser.ts"
 import { onTestClock, withProtocolScheduler } from "./utils/ProtocolScheduler.ts"
 
@@ -147,4 +149,27 @@ describe("BiDi owned Firefox shutdown", () => {
         }).pipe(onTestClock)
       ))
   }
+})
+
+describe("the content BiDi has of a fulfilled response", () => {
+  const body = new TextEncoder().encode("as given")
+  const read = (headers: Readonly<Record<string, string>>, given: Uint8Array = body) =>
+    Option.getOrUndefined(
+      Obligations.fulfilledContent({ _tag: "Fulfill", status: 200, headers, body: given })
+    )
+
+  it("is the body as given without a coding, or with identity", () => {
+    assert.deepStrictEqual(read({}), body)
+    assert.deepStrictEqual(read({ "Content-Encoding": "identity" }), body)
+    assert.notStrictEqual(read({}), body)
+  })
+
+  it("is left to the browser for any other coding, known to Node or not", () => {
+    assert.isUndefined(read({ "content-encoding": "gzip" }))
+    assert.isUndefined(read({ "Content-Encoding": "compress" }))
+  })
+
+  it("is empty for an empty body, whatever its coding", () => {
+    assert.deepStrictEqual(read({ "content-encoding": "gzip" }, new Uint8Array()), new Uint8Array())
+  })
 })

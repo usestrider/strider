@@ -24,6 +24,7 @@ import * as BrowserClock from "./browserClock.ts"
 import * as Handlers from "./handlers.ts"
 import type * as Model from "./model.ts"
 import * as Operation from "./operation.ts"
+import * as Restoration from "./restoration.ts"
 import * as Runtime from "./runtime.ts"
 import * as Serialization from "./serialization.ts"
 
@@ -94,6 +95,10 @@ export const install = (name: string, bridge: string, token: string, transport: 
         }
         if (!drained) unread = 0
       },
+      // Sends the notice again for calls not yet read: a restored document's earlier one may have been lost
+      resume: () => {
+        if (unread > 0) send(stringify({}))
+      },
       settle: (id: number, ok: boolean, value: unknown) => {
         const waiting = pending.get(id)
         if (waiting === undefined) return
@@ -117,8 +122,102 @@ const source = (name: string, bridge: string, token: string, transport: string) 
 
 const keyOf = (token: string) => `globalThis[Symbol.for(${JSON.stringify("strider.binding." + token)})]`
 
-/** The names exposed in a context, by the context or by one of its pages. */
-const exposed = new WeakMap<Model.ContextEntry, { context: Set<string>; pages: Map<Target.NavigableId, Set<string>> }>()
+/** A name exposed, with its script once declared. */
+interface Exposed {
+  readonly token: string
+  readonly number: number
+  script?: string | undefined
+}
+
+/** What is exposed in a context now, by the context or by one of its pages. */
+interface Registry {
+  /** Starts each of its tokens, apart from those of any other connection to the browser. */
+  readonly id: string
+  /** The number of the newest token. */
+  issued: number
+  readonly context: Map<string, Exposed>
+  readonly pages: Map<Target.NavigableId, Map<string, Exposed>>
+}
+
+const exposed = new WeakMap<Model.ContextEntry, Registry>()
+
+/**
+ * Brings the registry's bindings that a document holds up to date: each one `kept` sends again what it has waiting,
+ * and the others are removed, except those newer than `issued`, whose install may reach the document first. A page,
+ * or a binding, can replace any global, so this reads none by name.
+ */
+const sweep = (prefix: string, issued: number, kept: ReadonlyArray<number>) =>
+  `const global = (function () { return this })()
+for (const key of ({}).constructor.getOwnPropertySymbols(global)) {
+try {
+const name = key.description
+if (!name?.startsWith(${JSON.stringify(prefix)})) continue
+const number = +name.slice(${prefix.length})
+if (number > ${issued}) continue
+if (${JSON.stringify(kept)}.includes(number)) global[key].resume()
+else {
+global[key].remove()
+delete global[key]
+}
+} catch {}
+}`
+
+/** Runs a function in a document's main world, unless the document has gone. */
+const evaluateIn = (
+  runtime: Runtime.Runtime,
+  owner: Model.PageEntry,
+  document: Target.DocumentId,
+  functionDeclaration: () => string
+) => {
+  const adapter = runtime.model.adapter
+  const call = adapter.realm(document, { _tag: "Main" }).pipe(
+    Effect.flatMap((realm) =>
+      adapter.evaluate(realm, {
+        functionDeclaration: functionDeclaration(),
+        arguments: [],
+        awaitPromise: false,
+        result: "value",
+        userActivation: false
+      })
+    ),
+    Effect.catch((error) =>
+      error._tag === "AdapterError" && error.reason._tag === "Gone" ? Effect.void : Effect.fail(error)
+    )
+  )
+  // A page that is closing takes the binding with it, so its answer needn't be waited for
+  return runtime.model.inPage(owner, call)
+}
+
+const documentsIn = (state: Model.PageState): ReadonlyArray<Target.DocumentId> => [
+  ...(state.status._tag === "Open" ? [state.status.document.id] : []),
+  ...state.frames.flatMap((frame) => Option.toArray(frame.document))
+]
+
+/**
+ * Gives a restored page's documents the bindings exposed now: those removed while it was cached go, those added come,
+ * and those it kept are told to send again what they have waiting.
+ */
+const catchUp = (runtime: Runtime.Runtime, registry: Registry) => (page: Model.PageEntry) =>
+  Effect.flatMap(
+    page.state.get,
+    (state) =>
+      Effect.forEach(documentsIn(state), (document) =>
+        evaluateIn(runtime, page, document, () => {
+          // Read as the script is sent, so that a change made since the restore began is in it
+          const live = [...registry.context.values(), ...registry.pages.get(page.id)?.values() ?? []]
+          return `() => {\n${
+            [
+              sweep(`strider.binding.${registry.id}.`, registry.issued, live.map((each) => each.number)),
+              // Each on its own, as on an open page: one that throws leaves the others to install
+              ...live.flatMap((each) => each.script === undefined ? [] : [`try {\n${each.script}\n} catch {}`])
+            ].join("\n")
+          }\n}`
+        }).pipe(
+          Effect.catchCause((cause) =>
+            Handlers.report("Bringing a restored document's bindings up to date failed", cause)
+          )
+        ), { concurrency: "unbounded", discard: true })
+  )
 
 const messageOf = (error: unknown): string =>
   error instanceof Error ? error.message : typeof error === "string" ? error : String(error)
@@ -143,8 +242,9 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
     }
     let names = exposed.get(context)
     if (names === undefined) {
-      names = { context: new Set(), pages: new Map() }
+      names = { id: crypto.randomUUID(), issued: 0, context: new Map(), pages: new Map() }
       exposed.set(context, names)
+      Restoration.addStep(context, catchUp(runtime, names))
     }
     const taken: "page" | "context" | undefined = names.context.has(name)
       ? "context"
@@ -164,18 +264,23 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
     }
     const owned = page === undefined ? names.context : (() => {
       let set = names.pages.get(page.id)
-      if (set === undefined) names.pages.set(page.id, set = new Set())
+      if (set === undefined) names.pages.set(page.id, set = new Map())
       return set
     })()
-    owned.add(name)
+    const number = ++names.issued
+    const token = `${names.id}.${number}`
+    const entry: Exposed = { token, number }
+    owned.set(name, entry)
     const services = yield* Effect.context<R>()
     const environment = yield* Effect.context<never>()
     const budget = yield* Deadline.DefaultBudget
     const clock = yield* BrowserClock.CurrentClock
     const scope = yield* Scope.fork(yield* Effect.scope)
+    // Apart from the bridge's, to unregister the init script before the function is removed from open documents,
+    // while the calls made meanwhile still find their channel
+    const declarationScope = yield* Scope.fork(scope)
     const bridgeScope = yield* Scope.fork(scope)
-    const token = crypto.randomUUID()
-    const bridgeName = `__strider_binding_${token.replaceAll("-", "")}`
+    const bridgeName = `__strider_binding_${token.replaceAll(/[-.]/g, "")}`
     const transport = adapter.info.protocol === "webkit" ? "console" : "binding"
     const script = source(name, bridgeName, token, transport)
     const mapped = (error: Adapter.AdapterError | Deadline.Timeout) => {
@@ -298,6 +403,8 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
       name: bridgeName,
       token,
       scope: bridgeScope,
+      // The page's side reads the channel off `window` as it sends, so a restored document needs it there again
+      reconnects: true,
       captured: (_realm, handle) => adapter.releaseHandles([handle]).pipe(Effect.ignore),
       receive: (realm, payload, origin, ownership) => {
         if (!live || !ownership.isAlive() || origin._tag !== "Frame") return false
@@ -339,48 +446,50 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
       Effect.provideContext(environment),
       Effect.forkIn(scope)
     )
-    const documentsOf = Effect.gen(function*() {
-      const pages = page === undefined ? (yield* context.state.get).pages : [page]
-      const documents: Array<readonly [Model.PageEntry, Target.DocumentId]> = []
-      for (const each of pages) {
-        // A page still opening, such as a tab adopted by this operation, has documents the model doesn't hold yet,
-        // and the init script registered meanwhile doesn't run in them: wait for it to open, as evaluation does.
-        yield* Runtime.openState(each, record.id).pipe(BrowserClock.until(record.budget.at), Effect.ignore)
-        const state = yield* each.state.get
-        if (state.status._tag === "Open") documents.push([each, state.status.document.id])
-        for (const frame of state.frames) {
-          if (Option.isSome(frame.document)) documents.push([each, frame.document.value])
+    const pagesNow = page === undefined
+      ? Effect.map(context.state.get, (state) => state.pages)
+      : Effect.succeed([page])
+    /** Runs a function in each of one page's documents. */
+    const inDocumentsOf = Effect.fnUntraced(function*(owner: Model.PageEntry, functionDeclaration: () => string) {
+      // A page still opening, such as a tab adopted by this operation, has documents the model doesn't hold yet,
+      // and the init script registered meanwhile doesn't run in them: wait for it to open, as evaluation does.
+      yield* Runtime.openState(owner, record.id).pipe(BrowserClock.until(record.budget.at), Effect.ignore)
+      const visited = new Set<Target.DocumentId>()
+      const visit = Effect.gen(function*() {
+        for (const document of documentsIn(yield* owner.state.get)) {
+          if (visited.has(document)) continue
+          visited.add(document)
+          yield* evaluateIn(runtime, owner, document, functionDeclaration)
         }
-      }
-      return documents
+      })
+      yield* visit
+      // A frame's document can have the init script before the model lists it: bring in what the browser has sent,
+      // and visit what that adds. Only after the first visit, so that a page that doesn't answer is waited for once.
+      yield* runtime.model.inPage(owner, adapter.settled(owner.id, Option.none()))
+      yield* visit
     })
-    const inDocuments = Effect.fnUntraced(function*(functionDeclaration: string) {
-      for (const [owner, document] of yield* documentsOf) {
-        const call = adapter.realm(document, { _tag: "Main" }).pipe(
-          Effect.flatMap((realm) =>
-            adapter.evaluate(realm, {
-              functionDeclaration,
-              arguments: [],
-              awaitPromise: false,
-              result: "value",
-              userActivation: false
-            })
-          ),
-          Effect.catch((error) =>
-            error._tag === "AdapterError" && error.reason._tag === "Gone" ? Effect.void : Effect.fail(error)
-          )
-        )
-        // A page that is closing takes the binding with it, so its answer needn't be waited for
-        yield* runtime.model.inPage(owner, call)
-      }
-    })
+    const removal = `() => { ${keyOf(token)}?.remove() }`
     const cleanup = Effect.gen(function*() {
       if (!live) return
       live = false
       owned.delete(name)
-      yield* inDocuments(`() => { ${keyOf(token)}?.remove() }`).pipe(
-        Effect.catchCause((cause) => Handlers.report(`Binding "${name}" removal failed`, cause))
+      // First, so that no document opened from here on gets the function after the open ones are listed
+      yield* Scope.close(declarationScope, Exit.void).pipe(
+        Effect.catchCause((cause) => Handlers.report(`Binding "${name}" unregistration failed`, cause))
       )
+      // Each page on its own, so that one that doesn't answer leaves the others to lose the function
+      const removeFrom = (owner: Model.PageEntry) =>
+        inDocumentsOf(owner, () => removal).pipe(
+          Effect.catchCause((cause) => Handlers.report(`Binding "${name}" removal failed`, cause))
+        )
+      // One page at a time, as Firefox can take some 40 ms longer to answer several pages asked at once. Those with
+      // a dialog open come last and together, so that several cost one timeout.
+      const blocked: Array<Model.PageEntry> = []
+      for (const each of yield* pagesNow) {
+        if (Option.isSome((yield* each.state.get).dialog)) blocked.push(each)
+        else yield* removeFrom(each)
+      }
+      yield* Effect.forEach(blocked, removeFrom, { concurrency: "unbounded", discard: true })
     }).pipe(
       Effect.ensuring(
         Scope.close(scope, Exit.void).pipe(
@@ -415,9 +524,14 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
           after: [],
           hostBridge: bridge
         }
-      ).pipe(Scope.provide(bridgeScope))
+      ).pipe(Scope.provide(declarationScope))
+      entry.script = script
       // Documents already open get the binding now; the declaration covers the ones that follow.
-      yield* inDocuments(`() => { ${script} }`)
+      // Read as each script is sent: one released after is removed by what follows. One released meanwhile isn't
+      // installed, and is removed again from a document that opened before its declaration was in
+      for (const each of yield* pagesNow) {
+        yield* inDocumentsOf(each, () => live ? `() => { ${script} }` : removal)
+      }
     }).pipe(
       Effect.mapError(mapped),
       Effect.onError(() => remove)

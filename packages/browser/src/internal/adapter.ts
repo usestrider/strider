@@ -744,6 +744,12 @@ export interface HostBridge {
   readonly name: string
   readonly token: string
   readonly scope: Scope.Scope
+  /**
+   * Whether a document restored from the back/forward cache is given the channel again, where the restore cuts it off
+   * (BiDi). One whose page script takes the channel off `window` as it starts leaves this unset.
+   * @default false
+   */
+  readonly reconnects?: boolean | undefined
   /** Takes ownership of an installation reference before any socket commands run. */
   readonly captured: (realm: Target.RealmId, handle: HandleId, isAlive?: () => boolean) => Effect.Effect<void>
   readonly receive: (
@@ -854,6 +860,9 @@ export interface NavigateOptions extends NavigationOutcomeOptions {
   readonly referrer: Option.Option<string>
   readonly referrerPolicy: Option.Option<Page.ReferrerPolicy>
 }
+
+/** The decision that answers a request with a response of its own. */
+export type Fulfillment = Extract<Decision, { readonly _tag: "Fulfill" }>
 
 /** A decision for an obligation. */
 export type Decision =
@@ -1432,7 +1441,8 @@ export interface AdapterConnection {
   /**
    * Waits until what a restore from the back/forward cache brought back with `document`, its frames and workers, is
    * listed: at once when the document is left, its page ends, or a dialog is open, and where the backend lists them
-   * as the restore is reported.
+   * as the restore is reported. Where a restore cuts a host bridge off from the documents it brings back (BiDi), a
+   * bridge that `reconnects` is connected to them again.
    */
   readonly restored: (document: Target.DocumentId) => Effect.Effect<void, AdapterError>
 
@@ -1656,6 +1666,12 @@ export interface AdapterConnection {
    * wins by these.
    */
   readonly permissionNames: (name: string) => ReadonlyArray<string>
+  /**
+   * The content the page reads of a response fulfilled with `fulfillment`, where the adapter sent the browser that
+   * content itself, as a copy of its own. `None` where the browser decodes the body, so only its own read of the
+   * body says what the page read.
+   */
+  readonly fulfilledContent: (fulfillment: Fulfillment) => Option.Option<Uint8Array>
   /** Sets each permission, as `permissionNames` writes them, to `setting`, for one origin or, with none, every origin. */
   readonly grantPermissions: (
     context: UserContext.Id,

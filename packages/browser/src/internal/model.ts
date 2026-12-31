@@ -51,6 +51,7 @@ import * as Obligations from "./obligations.ts"
 import * as Ownership from "./ownership.ts"
 import type { Readable } from "./readable.ts"
 import type * as Redaction from "./redaction.ts"
+import * as Restoration from "./restoration.ts"
 
 /** What happens to a dialog no handler claims (UserContext.Options.dialogs; CONCEPTS.md §5). */
 export type DialogPolicy = "dismiss" | "accept" | "leaveOpen"
@@ -289,10 +290,11 @@ export interface HopEntry {
   readonly sentKnown: Deferred.Deferred<void>
   readonly end: Deferred.Deferred<HopEnd>
   /**
-   * The body a route fulfilled the hop with, set as the decision is sent: its body reads answer from it, since the
-   * browser doesn't always keep a body it was handed, nor read one the page canceled.
+   * The response a route fulfilled the hop with, set as the decision is sent: its body reads answer from it where
+   * the adapter sent the content itself (`fulfilledContent`), since the browser doesn't always keep a body it was
+   * handed, nor read one the page canceled.
    */
-  fulfilled: Option.Option<Uint8Array>
+  fulfilled: Option.Option<Adapter.Fulfillment>
   /** Fixed: a request is its initiator's from its first fact. */
   readonly page: Option.Option<PageEntry>
   readonly context: Option.Option<ContextEntry>
@@ -934,7 +936,18 @@ export const make = Effect.fnUntraced(function*() {
   const modelScope = yield* Effect.scope
   const ownership = yield* Ownership.make()
   const consoleArguments = ConsoleArguments.make()
-  const fold = yield* Fold.make({ release: ownership.release, consoleArguments })
+  /** The adapter, bounded, once connected */
+  let adapter: Model["adapter"] | undefined
+  const fold = yield* Fold.make({
+    release: ownership.release,
+    consoleArguments,
+    restored: (page, document) =>
+      Effect.suspend(() =>
+        adapter === undefined
+          ? Effect.void
+          : Restoration.run(adapter, page, document).pipe(Effect.forkIn(modelScope), Effect.asVoid)
+      )
+  })
   // Runs after the browser's own finalizers, which close it, and after the watcher of its connection is gone: what
   // is still open, such as a context or page held past the browser's scope, ends with the browser
   const ended = yield* Deferred.make<Target.CloseReason>()
@@ -967,6 +980,7 @@ export const make = Effect.fnUntraced(function*() {
           return ownership.whileAnswering(pages, release, held)
         })
       )
+      adapter = bounded
       yield* ownership.attach(connected, bounded.claims)
       yield* connected.closed.pipe(
         // An explicit close keeps its reason. A launched adapter classifies its process before reporting the loss.

@@ -14,6 +14,7 @@ import type * as Target from "../Target.ts"
 import type * as Url from "../Url.ts"
 import * as BrowserClock from "./browserClock.ts"
 import type * as Model from "./model.ts"
+import * as Restoration from "./restoration.ts"
 
 /**
  * The latest cross-document navigation currently under way in `frame` or any of its ancestors up to `page` (always
@@ -108,8 +109,9 @@ const reachedNow: Reached = { _tag: "Reached" }
 
 /**
  * Waits for a committed document to reach `waitUntil`, or to end first, which says why; the deadline, when one is
- * given, bounds it. A restored document, which is loaded, is waited on for its frames and workers, whatever
- * `waitUntil` is. Any other navigation needs no wait.
+ * given, bounds it. A restored document, which is loaded, is waited on for its frames and workers, and to be brought up
+ * to date with what changed while it was cached (`restoration.ts`), whatever `waitUntil` is; a dialog opening ends the
+ * latter wait. Any other navigation needs no wait.
  */
 export const reached = (
   model: Model.Model,
@@ -117,12 +119,31 @@ export const reached = (
   waitUntil: PageNavigation.LoadState,
   deadline: Option.Option<MonotonicInstant.MonotonicInstant>
 ): Effect.Effect<Reached, Deadline.Timeout> => {
-  // A restored document is loaded; what it waits for, whatever `waitUntil` is, are its frames and workers
+  const within = <E>(wait: Effect.Effect<Reached, E>) =>
+    Option.match(deadline, {
+      onNone: () => wait,
+      onSome: (at) =>
+        wait.pipe(BrowserClock.until(at), Effect.map(Option.getOrElse((): Reached => ({ _tag: "Deadline" }))))
+    })
+  // A restored document is loaded; what it waits for, whatever `waitUntil` is, are its frames and workers, and to be
+  // brought up to date with what changed while it was cached
   if (result._tag === "Restored") {
-    return model.adapter.restored(result.document).pipe(
-      Effect.catchTag("AdapterError", () => Effect.void),
-      Effect.as(reachedNow)
+    const running = Option.flatMap(model.document(result.document), Restoration.finished)
+    const page = model.page(result.page)
+    // A dialog blocks the page's script until it is answered, which may be the caller's to do once this returns
+    const dialog = Option.isNone(page) ? Effect.never : page.value.state.changes.pipe(
+      Stream.filter((state) => Option.isSome(state.dialog)),
+      Stream.runHead
     )
+    const restoredWait = Option.match(running, {
+      onNone: () =>
+        model.adapter.restored(result.document).pipe(
+          Effect.catchTag("AdapterError", () => Effect.void),
+          Effect.as(reachedNow)
+        ),
+      onSome: (done) => within(done.pipe(Effect.raceFirst(dialog), Effect.as(reachedNow)))
+    })
+    return restoredWait
   }
   if (waitUntil === "commit" || result._tag !== "Committed") return Effect.succeed(reachedNow)
   const found = model.document(result.document)
@@ -139,11 +160,7 @@ export const reached = (
       Effect.map(Deferred.await(document.ended), (reason): Reached => ({ _tag: "Ended", reason: Option.some(reason) }))
     )
   )
-  return Option.match(deadline, {
-    onNone: () => wait,
-    onSome: (at) =>
-      wait.pipe(BrowserClock.until(at), Effect.map(Option.getOrElse((): Reached => ({ _tag: "Deadline" }))))
-  })
+  return within(wait)
 }
 
 const attached = (page: Model.PageEntry, frame: Target.NavigableId) =>
