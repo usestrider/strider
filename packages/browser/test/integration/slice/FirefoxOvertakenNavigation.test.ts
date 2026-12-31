@@ -158,7 +158,12 @@ describe("Firefox navigation overtaken by the page's own", () => {
           const command: Effect.Effect<unknown, unknown> = reload ? page.reload() : page.goto(`${origin}/arrived`)
           const exit = yield* Effect.exit(command.pipe(Deadline.within("5 seconds")))
           if (Exit.isSuccess(exit)) {
-            assert.strictEqual(yield* page.url, `${origin}/${reload ? "" : "arrived"}`, `attempt ${attempt}`)
+            // A reload reloads the document the page has when it gets there, which the load's can already be
+            assert.include(
+              reload ? [`${origin}/`, `${origin}/soon`] : [`${origin}/arrived`],
+              yield* page.url,
+              `attempt ${attempt}`
+            )
           } else {
             const error = Cause.squash(exit.cause)
             assert(
