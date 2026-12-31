@@ -18,6 +18,7 @@ export const source = String.raw`(constructorOf) => {
   const Map = constructorOf("Map")
   const Set = constructorOf("Set")
   const TypeError = constructorOf("TypeError") ?? Error
+  const RegExp = constructorOf("RegExp") ?? /./.constructor
   const Date = constructorOf("Date")
   const ArrayBuffer = constructorOf("ArrayBuffer")
   const mapEntries = Map?.prototype.entries
@@ -49,39 +50,81 @@ export const source = String.raw`(constructorOf) => {
 
   const tag = (value) => apply(toStringTag, value, []).slice(8, -1)
 
-  // A built-in browser object, such as a URL, keeps its fields in getters on its prototype, so it has no data of its
-  // own: one that a constructor of the browser's, other than the root prototype's Object, is on the prototype chain
-  // of. A user's class is written in script, unless it extends one of the browser's, such as EventTarget.
-  const isPlatformObject = (value) => {
-    for (let prototype = prototypeOf(value); prototype !== null; prototype = prototypeOf(prototype)) {
-      if (prototypeOf(prototype) === null) return false
-      const constructor = ownProperty(prototype, "constructor")?.value
-      if (typeof constructor === "function" && apply(test, nativeCode, [apply(functionSource, constructor, [])])) return true
+  // What a value is, is told by what it holds inside, which each of these reads or throws: any object can set
+  // Symbol.toStringTag
+  const getterOf = (constructor, name) => constructor && ownProperty(constructor.prototype, name)?.get
+  const mapSize = getterOf(Map, "size")
+  const setSize = getterOf(Set, "size")
+  const regExpSource = getterOf(RegExp, "source")
+  const regExpFlags = getterOf(RegExp, "flags")
+  const bufferLength = getterOf(ArrayBuffer, "byteLength")
+  const weakMapHas = constructorOf("WeakMap")?.prototype.has
+  const weakSetHas = constructorOf("WeakSet")?.prototype.has
+  const isError = ErrorType.isError ?? ((value) => value instanceof ErrorType)
+  const generatorPrototype = prototypeOf((function*() {}).prototype)
+  const is_ = (method, value) => {
+    if (method === undefined) return false
+    try {
+      apply(method, value, [value])
+      return true
+    } catch {
+      return false
     }
-    return false
+  }
+
+  // The language's own built-ins, which cross by their own properties where they aren't told apart above
+  const language = " Object Function String Number Boolean Symbol BigInt Date RegExp Map Set WeakMap WeakSet WeakRef " +
+    "FinalizationRegistry Error EvalError RangeError ReferenceError SyntaxError TypeError URIError AggregateError " +
+    "Iterator Collator DateTimeFormat DisplayNames DurationFormat ListFormat Locale NumberFormat PluralRules " +
+    "RelativeTimeFormat Segmenter "
+
+  // The nearest constructor of the browser's on the prototype chain, other than the root prototype's Object. A
+  // user's class is written in script, unless it extends one of these, such as EventTarget.
+  const builtinOf = (value) => {
+    for (let prototype = prototypeOf(value); prototype !== null; prototype = prototypeOf(prototype)) {
+      if (prototypeOf(prototype) === null) return undefined
+      const constructor = ownProperty(prototype, "constructor")?.value
+      if (typeof constructor === "function" && apply(test, nativeCode, [apply(functionSource, constructor, [])])) {
+        return String(ownProperty(constructor, "name")?.value)
+      }
+    }
+    return undefined
+  }
+
+  // A window of another origin has no prototype to tell it by
+  const isForeignWindow = (value) => {
+    try {
+      return prototypeOf(value) === null && value.window === value
+    } catch {
+      return false
+    }
   }
 
   const kindOf = (value) => {
     if (isArray(value)) return "array"
     if (isNode(value)) return "node"
-    switch (tag(value)) {
-      case "Map": return "map"
-      case "Set": return "set"
-      case "WeakMap": return "weakmap"
-      case "WeakSet": return "weakset"
-      case "Date": return "date"
-      case "RegExp": return "regexp"
-      case "Error": return "error"
+    if (is_(mapSize, value)) return "map"
+    if (is_(setSize, value)) return "set"
+    if (is_(getTime, value)) return "date"
+    // The prototype itself answers for a source, as a RegExp does
+    if (value !== RegExp.prototype && is_(regExpSource, value)) return "regexp"
+    if (isError(value)) return "error"
+    if (is_(weakMapHas, value)) return "weakmap"
+    if (is_(weakSetHas, value)) return "weakset"
+    if (isView(value)) return "typedarray"
+    if (is_(bufferLength, value)) return "arraybuffer"
+    if (tag(value) === "Generator" && prototypeOf(prototypeOf(value)) === generatorPrototype) return "generator"
+    if (isForeignWindow(value)) return "window"
+    // The browser's own objects, such as a URL, keep their fields in getters, so have no data of their own
+    const builtin = builtinOf(value)
+    if (builtin === undefined || language.includes(" " + builtin + " ")) return "object"
+    switch (builtin) {
       case "Promise": return "promise"
-      case "Generator": return "generator"
-      case "ArrayBuffer": return "arraybuffer"
       case "NodeList": return "nodelist"
       case "HTMLCollection": return "htmlcollection"
       case "Window": return "window"
     }
-    if (isView(value)) return "typedarray"
-    if (value instanceof ErrorType) return "error"
-    return isPlatformObject(value) ? "platformobject" : "object"
+    return "platformobject"
   }
 
   const number = (value) =>
@@ -126,7 +169,8 @@ export const source = String.raw`(constructorOf) => {
         const time = apply(getTime, value, [])
         return { type, value: time !== time ? "Invalid Date" : apply(toISOString, value, []) }
       }
-      case "regexp": return { type, value: { pattern: value.source, flags: value.flags } }
+      case "regexp":
+        return { type, value: { pattern: apply(regExpSource, value, []), flags: apply(regExpFlags, value, []) } }
       case "node":
         nodes[nodes.length] = value
         return { type, nodeIndex: nodes.length - 1, value: describe(value) }

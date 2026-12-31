@@ -9,6 +9,7 @@
  * from a document that may have gone.
  */
 import * as Cause from "effect/Cause"
+import * as Deferred from "effect/Deferred"
 import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
@@ -34,17 +35,23 @@ import * as Serialization from "./serialization.ts"
 
 /**
  * The page side. This function is serialized; it must not close over host code. `serializerOf` is the source of
- * `pageSerializer.ts`, evaluated.
+ * `pageSerializer.ts`, evaluated. `transport` is how a call leaves: a console message, a function on `window` (a
+ * `binding`), or one the host replaces in a restored document (a `channel`). `identity` names the document where the
+ * host evaluates this in it; a document the init script runs in makes its own.
  */
-export const install = (name: string, bridge: string, token: string, transport: string, serializerOf: any) => {
+export const install = (
+  name: string,
+  bridge: string,
+  token: string,
+  transport: string,
+  identity: string,
+  serializerOf: any
+) => {
   const global = globalThis as any
   const key = global.Symbol.for("strider.binding." + token)
   if (global[key] !== undefined) return
   const P = global.Promise
   const E = global.Error
-  const then = P.prototype.then
-  const resolved = P.resolve()
-  const apply = global.Reflect.apply
   const isArray = global.Array.isArray
   const ownKeys = global.Object.keys
   const stringify = global.JSON.stringify.bind(global.JSON)
@@ -64,7 +71,12 @@ export const install = (name: string, bridge: string, token: string, transport: 
   // Written out here, as `JSON.stringify` calls any `toJSON` the page has put on arrays or objects. Only
   // primitives are left to it.
   const json = (value: any): string => {
-    if (typeof value !== "object" || value === null) return stringify(value)
+    if (typeof value !== "object" || value === null) {
+      const primitive = stringify(value)
+      // What has no JSON would leave a message the host can't read
+      if (typeof primitive !== "string") throw new E("A part of the value can't be written")
+      return primitive
+    }
     let text = ""
     if (isArray(value)) {
       for (let i = 0; i < value.length; i++) text += (i === 0 ? "" : ",") + json(value[i])
@@ -76,13 +88,13 @@ export const install = (name: string, bridge: string, token: string, transport: 
     }
     return "{" + text + "}"
   }
-  // Each call waits here, with what it sends, until it is answered
+  // Each call waits here until it is answered
   const pending = new Map<
     number,
     {
+      // What it sends, kept once sent only where the channel can be replaced
       text: string | undefined
-      // Whether it has been sent, and the channel it went over
-      sent: boolean
+      // The channel it went over
       channel: unknown
       resolve: (value: unknown) => void
       reject: (error: unknown) => void
@@ -90,64 +102,40 @@ export const install = (name: string, bridge: string, token: string, transport: 
   >()
   let next = 0
   let live = true
-  let queued = false
-  // Between `pagehide` and `pageshow`, when no later task or microtask may run
-  let leaving = false
-  // The last call made before the page was last restored from the back/forward cache
-  let restoredAt: number | undefined
+  // Where the channel can be replaced, the host tells a call sent again by its document and number. Taken as this
+  // installs, which in a new document is before its scripts can replace what makes it
+  let documentName = identity
+  if (transport === "channel" && documentName === "") {
+    try {
+      const words = global.crypto.getRandomValues(new global.Uint32Array(4))
+      for (let i = 0; i < 4; i++) documentName += words[i].toString(36) + "."
+    } catch {}
+    documentName += global.performance?.timeOrigin + "." + global.performance?.now() + "." + global.Math.random()
+  }
   const channel = () => transport === "console" ? debug : global[bridge]
-  // Sends every call not yet sent, in one message
-  const flush = () => {
-    queued = false
-    const calls: Array<string> = []
-    const sending: Array<{ sent: boolean; channel: unknown }> = []
-    for (const [, waiting] of pending) {
-      if (waiting.sent || waiting.text === undefined) continue
-      calls[calls.length] = waiting.text
-      sending[sending.length] = waiting
-    }
-    if (calls.length === 0) return
-    let payload = ""
-    for (let i = 0; i < calls.length; i++) payload += (i === 0 ? "" : ",") + calls[i]
-    payload = "[" + payload + "]"
+  const send = (waiting: { text: string | undefined; channel: unknown }) => {
     const over = channel()
     try {
-      if (transport === "console") debug({ __striderWebSocket: token }, payload)
-      else over(payload)
+      if (transport === "console") debug({ __striderWebSocket: token }, waiting.text)
+      else over(waiting.text)
     } catch {
-      // A restored document before its channel is back: `resume` sends them
+      // A restored document before its channel is back: `resume` sends it
       return
     }
-    for (let i = 0; i < sending.length; i++) {
-      sending[i]!.sent = true
-      sending[i]!.channel = over
-    }
+    waiting.channel = over
+    if (transport !== "channel") waiting.text = undefined
   }
-  const schedule = () => {
-    if (leaving) return flush()
-    if (queued) return
-    queued = true
-    apply(then, resolved, [flush])
-  }
-  global.addEventListener?.("pagehide", () => {
-    leaving = true
-    flush()
-  }, true)
-  global.addEventListener?.("pageshow", (event: any) => {
-    leaving = false
-    // Added as the document started, so ahead of the page's own listeners and the calls they make
-    if (event.persisted) restoredAt = next
-  }, true)
   // Read as the call is made. The arguments count as two levels down towards the depth that crosses.
   const textOf = (id: number, args: Array<unknown>) => {
+    const head = "[" + stringify(documentName) + "," + id + ","
     try {
-      return "[" + id + "," + json(serialize(args, [], [], 2)) + "]"
+      return head + json(serialize(args, [], [], 2)) + "]"
     } catch (error) {
       let message = "The arguments couldn't be read"
       try {
         message = String(error)
       } catch {}
-      return "[" + id + ",null," + stringify(message) + "]"
+      return head + "null," + stringify(message) + "]"
     }
   }
   const call = (...args: Array<unknown>) =>
@@ -157,23 +145,22 @@ export const install = (name: string, bridge: string, token: string, transport: 
         return reject(new E(`Binding "${name}" has 4096 calls waiting for their answer; await some first`))
       }
       const id = ++next
-      const waiting = { text: undefined as string | undefined, sent: false, channel: undefined, resolve, reject }
+      const waiting = { text: undefined as string | undefined, channel: undefined, resolve, reject }
       pending.set(id, waiting)
       waiting.text = textOf(id, args)
-      schedule()
+      send(waiting)
     })
   global.Object.defineProperty(global, name, { value: call, configurable: true, writable: true })
   global.Object.defineProperty(global, key, {
     configurable: true,
     value: {
-      // Sends what a restored document couldn't: calls made since the restore over a channel that has been
-      // replaced since, as Firefox's is, and any not sent at all. A call from before it arrived, so is left alone.
+      // Sends again every call that couldn't be sent, or went over a channel since replaced, as Firefox's is in a
+      // restored document. The host ignores one it has already received.
       resume: () => {
         const now = channel()
-        for (const [id, waiting] of pending) {
-          if (restoredAt !== undefined && id > restoredAt && waiting.channel !== now) waiting.sent = false
+        for (const waiting of pending.values()) {
+          if (waiting.text !== undefined && waiting.channel !== now) send(waiting)
         }
-        flush()
       },
       settle: (id: number, ok: boolean, value: unknown) => {
         const waiting = pending.get(id)
@@ -192,9 +179,9 @@ export const install = (name: string, bridge: string, token: string, transport: 
   })
 }
 
-const source = (name: string, bridge: string, token: string, transport: string) =>
+const source = (name: string, bridge: string, token: string, transport: string, identity = "") =>
   `(${install.toString()})(${
-    [name, bridge, token, transport].map((value) => JSON.stringify(value)).join(",")
+    [name, bridge, token, transport, identity].map((value) => JSON.stringify(value)).join(",")
   },${Serializer.source});`
 
 const keyOf = (token: string) => `globalThis[Symbol.for(${JSON.stringify("strider.binding." + token)})]`
@@ -203,7 +190,8 @@ const keyOf = (token: string) => `globalThis[Symbol.for(${JSON.stringify("stride
 interface Exposed {
   readonly token: string
   readonly number: number
-  script?: string | undefined
+  /** The script that installs it in a document the host evaluates it in, named by `identity`. */
+  script?: ((identity: string) => string) | undefined
 }
 
 /** What is exposed in a context now, by the context or by one of its pages. */
@@ -286,7 +274,9 @@ const catchUp = (runtime: Runtime.Runtime, registry: Registry) => (page: Model.P
             [
               sweep(`strider.binding.${registry.id}.`, registry.issued, live.map((each) => each.number)),
               // Each on its own, as on an open page: one that throws leaves the others to install
-              ...live.flatMap((each) => each.script === undefined ? [] : [`try {\n${each.script}\n} catch {}`])
+              ...live.flatMap((each) =>
+                each.script === undefined ? [] : [`try {\n${each.script(crypto.randomUUID())}\n} catch {}`]
+              )
             ].join("\n")
           }\n}`
         }).pipe(
@@ -358,8 +348,14 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
     const declarationScope = yield* Scope.fork(scope)
     const bridgeScope = yield* Scope.fork(scope)
     const bridgeName = `__strider_binding_${token.replaceAll(/[-.]/g, "")}`
-    const transport = adapter.info.protocol === "webkit" ? "console" : "binding"
+    // BiDi's channel is replaced in a restored document (`reconnects`), so a call may have to be sent again
+    const transport = adapter.info.protocol === "webkit"
+      ? "console"
+      : adapter.info.protocol === "bidi"
+      ? "channel"
+      : "binding"
     const script = source(name, bridgeName, token, transport)
+    const scriptFor = (identity: string) => source(name, bridgeName, token, transport, identity)
     const mapped = (error: Adapter.AdapterError | Deadline.Timeout) => {
       const failure = Operation.fromAdapter(error, record.id, runtime.backend)
       return failure._tag === "Reason" ? fail(failure.reason as Binding.BindingErrorReason) : failure.error
@@ -394,10 +390,10 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
         result: "value",
         userActivation: false
       }).pipe(
-        Effect.asVoid,
+        Effect.as(true),
         // The calling document has gone, and there is no one to answer
         Effect.catch((error) =>
-          error._tag === "AdapterError" && error.reason._tag === "Gone" ? Effect.void : Effect.fail(error)
+          error._tag === "AdapterError" && error.reason._tag === "Gone" ? Effect.succeed(false) : Effect.fail(error)
         )
       )
     }
@@ -441,14 +437,19 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
         )
         if (Exit.isSuccess(exit)) return yield* settle(realm, id, true, exit.value)
         const error = Cause.findErrorOption(exit.cause)
-        if (Option.isSome(error)) return yield* settle(realm, id, false, messageOf(error.value))
+        if (Option.isSome(error)) {
+          const delivered = yield* settle(realm, id, false, messageOf(error.value))
+          // With no page to hear of it, the failure is logged
+          if (!delivered) yield* Handlers.report(failed, exit.cause)
+          return delivered
+        }
         yield* Handlers.report(failed, exit.cause)
-        yield* settle(realm, id, false, failed)
+        return yield* settle(realm, id, false, failed)
       }).pipe(
         Effect.catchCause((cause) =>
           Handlers.report(failed, cause).pipe(
             Effect.andThen(settle(realm, id, false, failed)),
-            Effect.ignore
+            Effect.orElseSucceed(() => false)
           )
         )
       )
@@ -469,22 +470,66 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
       failed: () => {},
       ended: () => {}
     }
-    // The calls of one message, each as [id, arguments], or [id, null, why] where the page couldn't read them
-    const answerAll = Effect.fnUntraced(function*(call: Call, payload: string) {
-      const entries: unknown = JSON.parse(payload)
-      for (const entry of Array.isArray(entries) ? entries : []) {
-        if (!Array.isArray(entry) || typeof entry[0] !== "number") continue
-        const [id, args, why] = entry as [number, Adapter.RemoteValue | null, unknown]
-        const each = args === null
-          ? Handlers.report(`Binding "${name}" call failed`, Cause.die(why)).pipe(
-            Effect.andThen(settle(call.realm, id, false, failed)),
-            Effect.ignore
-          )
-          : answer(call.realm, id, args, call.source)
-        yield* each.pipe(Effect.forkIn(scope))
+    // Where the channel can be replaced, the calls received and not yet answered, by the document that made them, so
+    // that one a restored document sends again is ignored. An answer drops its record, as does its page closing and
+    // the binding going. A document that has gone before its answer keeps one, up to `departedLimit` of them.
+    const departedLimit = 64
+    const documents = new Map<string, { readonly page: Target.NavigableId; readonly ids: Set<number> }>()
+    const departed = new Set<string>()
+    const watched = new Set<Target.NavigableId>()
+    const forget = (document: string) => {
+      documents.delete(document)
+      departed.delete(document)
+    }
+    const forgetPage = Effect.fnUntraced(function*(id: Target.NavigableId) {
+      const owner = (yield* context.state.get).pages.find((each) => each.id === id)
+      // One the context doesn't list can't be waited for; its records go with the binding
+      if (owner === undefined) return
+      yield* Deferred.await(owner.closed)
+      for (const [document, record] of documents) if (record.page === id) forget(document)
+      watched.delete(id)
+    })
+    /** One message's call: [document, id, arguments], or [document, id, null, why] where the page couldn't read them. */
+    const receiveCall = Effect.fnUntraced(function*(call: Call, payload: string) {
+      const entry: unknown = JSON.parse(payload)
+      if (!Array.isArray(entry) || typeof entry[0] !== "string" || typeof entry[1] !== "number") return
+      const [document, id, args, why] = entry as [string, number, Adapter.RemoteValue | null, unknown]
+      const page = call.source.page
+      if (transport === "channel") {
+        let record = documents.get(document)
+        if (record?.ids.has(id)) return
+        if (record === undefined) documents.set(document, record = { page, ids: new Set() })
+        record.ids.add(id)
+        if (!watched.has(page)) {
+          watched.add(page)
+          yield* forgetPage(page).pipe(Effect.forkIn(scope))
+        }
       }
+      const each = args === null
+        ? Handlers.report(`Binding "${name}" call failed`, Cause.die(why)).pipe(
+          Effect.andThen(settle(call.realm, id, false, failed)),
+          Effect.orElseSucceed(() => false)
+        )
+        : answer(call.realm, id, args, call.source)
+      yield* each.pipe(
+        Effect.tap((delivered) =>
+          Effect.sync(() => {
+            const record = documents.get(document)
+            if (record === undefined) return
+            if (delivered) {
+              record.ids.delete(id)
+              if (record.ids.size === 0) forget(document)
+              return
+            }
+            departed.add(document)
+            if (departed.size > departedLimit) forget(departed.values().next().value!)
+          })
+        ),
+        Effect.forkIn(scope)
+      )
     })
     yield* Stream.fromQueue(incoming).pipe(
+      // In the order they came, so that a call sent again is checked before an answer sent since drops its record
       Stream.runForEach((call) =>
         call.payload.pipe(
           Effect.interruptible,
@@ -492,14 +537,13 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
           Effect.flatMap((result) =>
             Option.isNone(result)
               ? Effect.die("payload fetch did not complete")
-              : answerAll(call, result.value)
+              : receiveCall(call, result.value)
           ),
           Effect.catchCause((cause) => !live ? Effect.void : Handlers.report(`Binding "${name}" call failed`, cause)),
           Effect.ensuring(Effect.suspend(() => {
             calls.delete(call)
             return call.ownership.release ?? Effect.void
-          })),
-          Effect.forkIn(scope)
+          }))
         )
       ),
       Operation.detached,
@@ -585,12 +629,12 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
           hostBridge: bridge
         }
       ).pipe(Scope.provide(declarationScope))
-      entry.script = script
+      entry.script = scriptFor
       // Documents already open get the binding now; the declaration covers the ones that follow.
       // Read as each script is sent: one released after is removed by what follows. One released meanwhile isn't
       // installed, and is removed again from a document that opened before its declaration was in
       for (const each of yield* pagesNow) {
-        yield* inDocumentsOf(each, () => live ? `() => { ${script} }` : removal)
+        yield* inDocumentsOf(each, () => live ? `() => { ${scriptFor(crypto.randomUUID())} }` : removal)
       }
     }).pipe(
       Effect.mapError(mapped),

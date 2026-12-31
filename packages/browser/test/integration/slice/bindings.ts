@@ -747,6 +747,7 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
             doc.open()
             doc.write(`<script>addEventListener("pagehide", () => {
               window.told("frame")
+              window.told("second")
               parent.called = true
             })</script>`)
             doc.close()
@@ -754,7 +755,7 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
             return (window as any).called === true
           })
           assert.isTrue(called)
-          assert.deepStrictEqual(yield* heard(1), ["frame"])
+          assert.deepStrictEqual(yield* heard(2), ["frame", "second"])
         }).pipe(Effect.scoped))
 
       it.effect("a RegExp tag on an object cannot lose another call in the same burst", () =>
