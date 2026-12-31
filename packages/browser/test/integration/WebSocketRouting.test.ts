@@ -1175,7 +1175,7 @@ for (const [name, backend] of backends) {
                 })
               )
               yield* route.remove
-              const seen = yield* page.evaluateInMainWorld(({ keep, skipKept }) =>
+              const seen = yield* page.evaluateInMainWorld(({ keep }) =>
                 new Promise<{ atReturn: number; total: number; wrong: Array<string | undefined> }>((resolve) => {
                   const state = window as any
                   const atReturn: number = state.added
@@ -1201,15 +1201,12 @@ for (const [name, backend] of backends) {
                           setTimeout(() => done(reply ?? "no reply, readyState " + socket.readyState), 2000)
                         })
                       // With no other route the iframe's WebSocket is the browser's; with one, that route answers.
-                      // Chromium changes a page's init scripts by removing them all and then adding those that
-                      // remain, so an iframe opened between the two runs none: it has no kept route, and the binding
-                      // that route's script would have taken stays on it.
                       const removed = await ask("/ws-echo")
                       // The kept route's script shows in the replaced WebSocket; its answering is sampled, as each
                       // routed socket costs a round trip through the host.
                       const kept = !keep || (!native && (index % 16 !== 0 || await ask("/ws-kept") === "kept"))
                       const ok = removed === "ping" &&
-                        (skipKept || (kept && globals.length === 0 && (keep || native)))
+                        kept && globals.length === 0 && (keep || native)
                       return ok
                         ? undefined
                         : `#${index} native=${native} globals=${globals.length} removed=${removed} kept=${kept}`
@@ -1223,7 +1220,7 @@ for (const [name, backend] of backends) {
                     }
                     resolve({ atReturn, total: frames.length, wrong: results.filter((each) => each !== undefined) })
                   }, 50)
-                }), { keep, skipKept: keep && name === "Chromium" })
+                }), { keep })
               assert.isBelow(seen.atReturn, 500, "the page stopped adding iframes before the removal returned")
               assert.deepStrictEqual(seen.wrong, [], `${seen.atReturn} of ${seen.total} iframes added by the return`)
             }),

@@ -32,8 +32,6 @@ import { bidiHeaders, coveringPattern } from "./mapping.ts"
 import { contextOf, navigableById, placement, reportingGone, scopeParams, type State } from "./state.ts"
 import * as SystemAccess from "./systemAccess.ts"
 
-/** Where a document's preload scripts keep which of them ran. */
-
 let scriptLocks: WeakMap<State, Semaphore.Semaphore> | undefined
 
 /** The params of a new declaration's scope: one whose page or context has gone fails as `Gone`. */
