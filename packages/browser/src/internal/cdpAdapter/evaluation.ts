@@ -28,7 +28,6 @@ import * as Argument from "../evaluationArgument.ts"
 import * as Groups from "../objectGroups.ts"
 import * as Operation from "../operation.ts"
 import * as ProtocolClient from "../protocolClient.ts"
-import * as SetupWait from "../setupWait.ts"
 import * as Urls from "../urls.ts"
 import * as WorldNames from "../worldNames.ts"
 import * as HostBridge from "./hostBridge.ts"
@@ -1196,11 +1195,11 @@ const runEvaluate = Effect.fnUntraced(function*(
       Effect.asVoid
     )
   })
-  // Chromium may never answer a call into a realm that ends, so a call with no limit ends with its realm. A limit ends
-  // any other, whose reply can follow its context's end and still be a result or the page's own exception
-  const unlimited = Option.isSome(deadline) && Option.contains(SetupWait.untilEnded, deadline.value)
+  // Chromium may never answer a call into a realm that ends, so a followed call ends with its realm. Any other waits
+  // for its reply, which can follow its context's end and still be a result or the page's own exception
+  const endsWithRealm = yield* ProtocolClient.EndsWithRealm
   const inRealm = <A, E, R>(wait: Effect.Effect<A, E, R>) =>
-    !unlimited ? wait : Effect.raceFirst(
+    !endsWithRealm ? wait : Effect.raceFirst(
       wait,
       state.buffer.waitFor(() => realm.ended ? true : undefined).pipe(
         Effect.andThen(Effect.suspend(() => Effect.fail(Kit.realmGone(realm, closingOf(state, realm)))))

@@ -291,7 +291,8 @@ const creating = <A, E, R>(
 /**
  * `call`, whose answer is taken however late it comes, even where the caller has stopped waiting for it: it runs in a
  * fiber of `scope`, apart from the operation, its commands waiting until they are answered or what they were sent to
- * ends, whatever `Protocol.CommandTimeout` is. The caller waits for it as for a read.
+ * ends, whatever `Protocol.CommandTimeout` is. A call into a realm ends with that realm, which the CDP adapter does only
+ * for a call made so (`ProtocolClient.EndsWithRealm`). The caller waits for it as for a read.
  */
 export const following = <A, E, R>(
   call: Effect.Effect<A, E, R>,
@@ -302,6 +303,7 @@ export const following = <A, E, R>(
     call.pipe(
       // A deadline, not a floor: an adapter that bounds what follows a reply by the same instant has no limit either
       Effect.provideService(ProtocolClient.CommandDeadline, SetupWait.untilEnded),
+      Effect.provideService(ProtocolClient.EndsWithRealm, true),
       Effect.provideService(ProtocolClient.Unanswered, undefined),
       Operation.detached,
       Effect.interruptible,
