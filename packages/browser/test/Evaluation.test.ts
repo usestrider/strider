@@ -573,6 +573,44 @@ describe("Evaluation argument reconstruction", () => {
     ])
   })
 
+  it("runs a check that throws only on a value its built-in or tag says may be of that kind", () => {
+    const counts = runInNewContext(`(() => {
+      let checks = 0
+      const counted = (object, name, key) => {
+        const descriptor = Object.getOwnPropertyDescriptor(object, name)
+        const original = descriptor[key]
+        descriptor[key] = function(...args) {
+          checks++
+          return Reflect.apply(original, this, args)
+        }
+        Object.defineProperty(object, name, descriptor)
+      }
+      // The context has no nodes, so one constructor stands in for theirs
+      globalThis.Node = class { get nodeType() { throw new TypeError("not a node") } }
+      counted(Node.prototype, "nodeType", "get")
+      counted(Map.prototype, "size", "get")
+      counted(Set.prototype, "size", "get")
+      counted(Date.prototype, "getTime", "value")
+      counted(RegExp.prototype, "source", "get")
+      counted(WeakMap.prototype, "has", "value")
+      counted(WeakSet.prototype, "has", "value")
+      counted(ArrayBuffer.prototype, "byteLength", "get")
+      const helper = ${Utility.source}
+      const run = (value) => {
+        checks = 0
+        helper.run(() => value, [], [], "value", false)
+        return checks
+      }
+      class Plain {}
+      class Named extends Map {
+        get [Symbol.toStringTag]() { return "Named" }
+      }
+      const values = [{ a: 1 }, new Plain(), Object.create(null), new Map(), new Named()]
+      return values.map(run)
+    })()`)
+    assert.deepStrictEqual(Array.from(counts), [0, 0, 0, 1, 1])
+  })
+
   it("puts the handles passed after the arguments in place in a value, at any depth", () => {
     const call = new Function(`return (${Argument.call("(value, node) => [value, node]")})`)()
     const [first, second, node] = [{}, {}, {}]

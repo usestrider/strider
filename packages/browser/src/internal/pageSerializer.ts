@@ -101,28 +101,37 @@ export const source = String.raw`(constructorOf) => {
     }
   }
 
+  // Most of the checks above throw for what isn't their kind, which costs far more than the value's serialization.
+  // So each runs only where the nearest built-in or the tag says the value may be one: a polyfill can replace a
+  // prototype's constructor, and a subclass can set its own tag.
   const kindOf = (value) => {
     if (isArray(value)) return "array"
-    if (isNode(value)) return "node"
-    if (is_(mapSize, value)) return "map"
-    if (is_(setSize, value)) return "set"
-    if (is_(getTime, value)) return "date"
-    // Where there is no Date to read one with, a date is still known by its tag, and serializing it says why not
-    if (getTime === undefined && tag(value) === "Date") return "date"
+    const builtin = builtinOf(value)
+    const ownByProperties = builtin === undefined || language.includes(" " + builtin + " ")
+    // A node always has a constructor of the browser's on its chain that isn't the language's
+    if (!ownByProperties && isNode(value)) return "node"
+    const label = tag(value)
+    const may = (name) => builtin === name || label === name
+    if (may("Map") && is_(mapSize, value)) return "map"
+    if (may("Set") && is_(setSize, value)) return "set"
+    if (may("Date")) {
+      // Where there is no Date to read one with, a date is still known by its tag, and serializing it says why not
+      if (getTime === undefined ? label === "Date" : is_(getTime, value)) return "date"
+    }
     // The prototype itself answers for a source, as a RegExp does
-    if (value !== RegExp.prototype && is_(regExpSource, value)) return "regexp"
+    if (may("RegExp") && value !== RegExp.prototype && is_(regExpSource, value)) return "regexp"
+    // Answers for anything, without throwing
     if (isError(value)) return "error"
-    if (is_(weakMapHas, value)) return "weakmap"
-    if (is_(weakSetHas, value)) return "weakset"
+    if (may("WeakMap") && is_(weakMapHas, value)) return "weakmap"
+    if (may("WeakSet") && is_(weakSetHas, value)) return "weakset"
     // A DataView is a view too, but crosses as an object
-    if (isView(value) && builtinOf(value) !== "DataView") return "typedarray"
-    if (is_(bufferLength, value)) return "arraybuffer"
+    if (isView(value) && builtin !== "DataView") return "typedarray"
+    if (may("ArrayBuffer") && is_(bufferLength, value)) return "arraybuffer"
     const inherited = prototypeOf(value) && prototypeOf(prototypeOf(value))
     if (inherited === generatorPrototype) return "generator"
     if (isForeignWindow(value)) return "window"
     // The browser's own objects, such as a URL, keep their fields in getters, so have no data of their own
-    const builtin = builtinOf(value)
-    if (builtin === undefined || language.includes(" " + builtin + " ")) return "object"
+    if (ownByProperties) return "object"
     switch (builtin) {
       case "Promise": return "promise"
       case "NodeList": return "nodelist"

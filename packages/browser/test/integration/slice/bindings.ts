@@ -74,44 +74,68 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
     layer(SharedContext.layer(backend), { excludeTestServices: true, timeout })((suite) => {
       const it = SharedContext.guard(suite)
 
-      if (name !== "WebKit") {
-        it.effect("carries boxed primitives and Intl objects by their own enumerable properties", () =>
-          Effect.gen(function*() {
-            const page = yield* newPage
-            yield* page.exposeBinding("readValue", {
-              arguments: Schema.Tuple([Schema.Unknown]),
-              result: Schema.Unknown
-            }, ([value]) => Effect.succeed(value))
-            const values = yield* page.evaluateInMainWorld(() =>
-              Promise.all(
-                [
-                  Object("ab"),
-                  Object(1),
-                  Object(true),
-                  new Intl.NumberFormat(),
-                  new DataView(new ArrayBuffer(1)),
-                  Object.create(Array.prototype)
-                ].map((value) => (window as any).readValue(value).catch((error: Error) => error.message))
-              )
+      /** Exposes `told`, which records what it is given; `heard` waits for that many calls. */
+      const listening = Effect.fnUntraced(function*(page: Page.Page) {
+        const told: Array<string> = []
+        yield* page.exposeBinding(
+          "told",
+          { arguments: Schema.Tuple([Schema.String]), result: Schema.Undefined },
+          ([text]) =>
+            Effect.sync(() => {
+              told.push(text)
+              return undefined
+            })
+        )
+        const heard = (count: number) =>
+          Effect.suspend(() => told.length >= count ? Effect.void : Effect.fail("not yet")).pipe(
+            Effect.retry(Schedule.spaced("20 millis")),
+            Effect.timeout("5 seconds"),
+            Effect.ignore,
+            Effect.map(() => [...told].sort())
+          )
+        return heard
+      })
+      it.effect("carries built-ins and objects tagged as one by their own properties, losing no other call", () =>
+        Effect.gen(function*() {
+          const page = yield* newPage
+          yield* page.exposeBinding("readValue", {
+            arguments: Schema.Tuple([Schema.Unknown]),
+            result: Schema.Unknown
+          }, ([value]) => Effect.succeed(value))
+          const values = yield* page.evaluateInMainWorld(() =>
+            Promise.all(
+              [
+                Object("ab"),
+                Object(1),
+                Object(true),
+                new Intl.NumberFormat(),
+                new DataView(new ArrayBuffer(1)),
+                Object.create(Array.prototype),
+                ...["Map", "Set", "Date", "Error"].map((tag) => ({ [Symbol.toStringTag]: tag, tag }))
+              ].map((value) => (window as any).readValue(value).catch((error: Error) => error.message))
             )
-            assert.deepStrictEqual(values, [{ 0: "a", 1: "b" }, {}, {}, {}, {}, {}])
-          }).pipe(Effect.scoped))
-
-        it.effect("carries plain objects with a built-in Symbol.toStringTag as objects", () =>
-          Effect.gen(function*() {
-            const page = yield* newPage
-            yield* page.exposeBinding("readValue", {
-              arguments: Schema.Tuple([Schema.Unknown]),
-              result: Schema.Unknown
-            }, ([value]) => Effect.succeed(value))
-            const values = yield* page.evaluateInMainWorld(() =>
-              Promise.all(["Map", "Set", "Date", "Error"].map((tag) =>
-                (window as any).readValue({ [Symbol.toStringTag]: tag, tag }).catch((error: Error) => error.message)
-              ))
-            )
-            assert.deepStrictEqual(values, [{ tag: "Map" }, { tag: "Set" }, { tag: "Date" }, { tag: "Error" }])
-          }).pipe(Effect.scoped))
-      }
+          )
+          assert.deepStrictEqual(values, [
+            { 0: "a", 1: "b" },
+            {},
+            {},
+            {},
+            {},
+            {},
+            { tag: "Map" },
+            { tag: "Set" },
+            { tag: "Date" },
+            { tag: "Error" }
+          ])
+          // One tagged as a RegExp has no pattern, and the call made beside it still arrives
+          const heard = yield* listening(page)
+          yield* page.evaluateInMainWorld(() => {
+            const global = window as any
+            global.told({ [Symbol.toStringTag]: "RegExp" }).catch(() => {})
+            global.told("second")
+          })
+          assert.deepStrictEqual(yield* heard(1), ["second"])
+        }).pipe(Effect.scoped))
 
       it.effect("logs a handler failure after the calling frame has gone", () =>
         Effect.gen(function*() {
@@ -552,26 +576,16 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
             assert.deepStrictEqual(yield* heard(1), ["shown"])
           }).pipe(Effect.scoped))
 
-        it.effect("delivers a call from a capturing pageshow listener installed before the binding", () =>
-          Effect.gen(function*() {
-            const { origin } = yield* site
-            const page = yield* newPage
-            const script = `<script>addEventListener("pageshow", event => {
-              if (event.persisted) window.told("shown")
-            }, true)</script>`
-            yield* page.goto(fixtureUrl(origin, script), { waitUntil: "load" })
-            const heard = yield* listening(page)
-            yield* leaveFromPage(page, fixtureUrl(origin, "other"))
-            assert.strictEqual(Option.getOrThrow(yield* page.back())._tag, "Restored")
-            assert.deepStrictEqual(yield* heard(1), ["shown"])
-          }).pipe(Effect.scoped))
-
         it.effect("runs the handler once for each call around a restore", () =>
           Effect.gen(function*() {
             const { origin } = yield* site
             const page = yield* newPage
             const told: Array<string> = []
-            yield* page.goto(fixtureUrl(origin, "<p>one</p>"), { waitUntil: "load" })
+            // A capturing listener of the page's own, there before the binding is
+            const script = `<script>addEventListener("pageshow", event => {
+              if (event.persisted) window.told("captured")
+            }, true)</script>`
+            yield* page.goto(fixtureUrl(origin, script), { waitUntil: "load" })
             // Added before the binding, so ahead of anything the binding adds to this open document
             yield* page.evaluateInMainWorld(() => {
               const global = window as any
@@ -599,7 +613,7 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
               "answered"
             )
             yield* page.evaluateInMainWorld(() => (window as any).told("after") as Promise<void>)
-            assert.deepStrictEqual(told, ["waiting", "shown", "after"])
+            assert.deepStrictEqual(told, ["waiting", "captured", "shown", "after"])
           }).pipe(Effect.scoped))
 
         it.effect("a restored page and its iframes get a binding added while the page was cached", () =>
@@ -729,27 +743,6 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
           }).pipe(Effect.scoped))
       }
 
-      /** Exposes `told`, which records what it is given; `heard` waits for that many calls. */
-      const listening = Effect.fnUntraced(function*(page: Page.Page) {
-        const told: Array<string> = []
-        yield* page.exposeBinding(
-          "told",
-          { arguments: Schema.Tuple([Schema.String]), result: Schema.Undefined },
-          ([text]) =>
-            Effect.sync(() => {
-              told.push(text)
-              return undefined
-            })
-        )
-        const heard = (count: number) =>
-          Effect.suspend(() => told.length >= count ? Effect.void : Effect.fail("not yet")).pipe(
-            Effect.retry(Schedule.spaced("20 millis")),
-            Effect.timeout("5 seconds"),
-            Effect.ignore,
-            Effect.map(() => [...told].sort())
-          )
-        return heard
-      })
       const telling = (text: string) =>
         `<script>addEventListener("pagehide", () => { window.told("${text}") })</script>`
 
@@ -775,18 +768,6 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
           })
           assert.isTrue(called)
           assert.deepStrictEqual(yield* heard(2), ["frame", "second"])
-        }).pipe(Effect.scoped))
-
-      it.effect("a RegExp tag on an object cannot lose another call in the same burst", () =>
-        Effect.gen(function*() {
-          const page = yield* newPage
-          const heard = yield* listening(page)
-          yield* page.evaluateInMainWorld(() => {
-            const global = window as any
-            global.told({ [Symbol.toStringTag]: "RegExp" }).catch(() => {})
-            global.told("second")
-          })
-          assert.deepStrictEqual(yield* heard(1), ["second"])
         }).pipe(Effect.scoped))
 
       it.effect("runs the handler for a call made as its iframe is removed", () =>

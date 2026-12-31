@@ -367,8 +367,6 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
       readonly source: Binding.Source
       readonly ownership: { readonly isAlive: () => boolean; readonly release?: Effect.Effect<void> | undefined }
     }
-    // Calls whose answer hasn't been settled. Each document bounds its own (`install`), so none is refused here.
-    const calls = new Set<Call>()
     const incoming = yield* Queue.unbounded<Call>()
     const settle = (realm: Target.RealmId, id: number, ok: boolean, value: unknown) => {
       let remote: Adapter.RemoteValue
@@ -463,7 +461,6 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
       receive: (realm, payload, origin, ownership) => {
         if (!live || origin._tag !== "Frame") return false
         const call: Call = { realm, payload, source: { page: origin.page, frame: origin.frame }, ownership }
-        calls.add(call)
         Queue.offerUnsafe(incoming, call)
         return true
       },
@@ -540,10 +537,7 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
               : receiveCall(call, result.value)
           ),
           Effect.catchCause((cause) => !live ? Effect.void : Handlers.report(`Binding "${name}" call failed`, cause)),
-          Effect.ensuring(Effect.suspend(() => {
-            calls.delete(call)
-            return call.ownership.release ?? Effect.void
-          }))
+          Effect.ensuring(Effect.suspend(() => call.ownership.release ?? Effect.void))
         )
       ),
       Operation.detached,
