@@ -410,6 +410,10 @@ export const claim = (
   if (method === "script.realmCreated") {
     addHeldRealm(held, params)
     if (held.phase !== "hidden") held.events.push(event)
+    const realm = field(params, "realm")
+    if (typeof realm === "string") {
+      for (const claimed of state.realmClaims) claimed(realm as Script.Realm)
+    }
     return true
   }
   if (method === "script.realmDestroyed") {

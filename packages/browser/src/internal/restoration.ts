@@ -13,11 +13,14 @@ import type * as Model from "./model.ts"
 export type Step = (page: Model.PageEntry) => Effect.Effect<void>
 
 const steps = new WeakMap<Model.ContextEntry, Set<Step>>()
+const lastSteps = new WeakMap<Model.ContextEntry, Set<Step>>()
 const runs = new WeakMap<Model.DocumentEntry, Deferred.Deferred<void>>()
 
-export const addStep = (context: Model.ContextEntry, step: Step): void => {
-  const added = steps.get(context)
-  if (added === undefined) steps.set(context, new Set([step]))
+/** Adds a step, which with `last` runs after those without it: for one that runs the page's own code. */
+export const addStep = (context: Model.ContextEntry, step: Step, options?: { readonly last: boolean }): void => {
+  const into = options?.last === true ? lastSteps : steps
+  const added = into.get(context)
+  if (added === undefined) into.set(context, new Set([step]))
   else added.add(step)
 }
 
@@ -34,12 +37,18 @@ export const run = (
   runs.set(document, done)
   return adapter.restored(document.id).pipe(
     Effect.ignore,
-    Effect.andThen(Effect.suspend(() =>
-      Effect.forEach(steps.get(page.contextEntry) ?? [], (step) =>
-        step(page).pipe(
-          Effect.catchCause((cause) => Handlers.report("Bringing a restored page up to date failed", cause))
-        ), { discard: true })
-    )),
+    Effect.andThen(
+      Effect.suspend(() =>
+        Effect.forEach(
+          [...steps.get(page.contextEntry) ?? [], ...lastSteps.get(page.contextEntry) ?? []],
+          (step) =>
+            step(page).pipe(
+              Effect.catchCause((cause) => Handlers.report("Bringing a restored page up to date failed", cause))
+            ),
+          { discard: true }
+        )
+      )
+    ),
     Effect.ensuring(Deferred.succeed(done, undefined))
   )
 }

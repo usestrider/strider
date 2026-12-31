@@ -586,7 +586,10 @@ on a timeline of real time plus a skew it can move, and one real timer drives th
 animation frames wait on one real frame. That is what lets `adjust` and `setTime` move a running clock, `adjust` step
 a fixed clock's timers, and `pauseAt` take a running clock's timers back into controlled time. Handing those modes'
 timers to the browser was rejected: a real timer can't be moved or taken back, which made `resume` one-way and left
-running clocks unmovable.
+running clocks unmovable. A document restored from the back/forward cache takes what it missed in one jump, so each
+timer that came due meanwhile fires once, an interval too, and reads the clock as it is now. Replaying every operation
+was rejected: the list would grow for as long as the clock is installed, and one restore could run thousands of
+callbacks.
 
 **A route's change can't set or remove a header the browser owns.** The Fetch standard's forbidden request headers,
 such as `Cookie`, `Origin`, `Host`, `Trailer`, and any `Sec-` or `Proxy-` header, are the browser's to send, as a
@@ -3109,6 +3112,15 @@ where no service worker can answer; streaming the body as it arrives (`Network.s
 durable messages returns only what comes after the command reaches the renderer, and so lost small bodies and
 worker-answered navigations nearly every time; and turning durable messages off, which would bring these bodies back
 but drop every other body at its document's next navigation.
+
+## On Chromium, the adapter keeps the bodies of requests under way as durable messages start
+
+Turning durable messages on leaves a load that had already started with no whole copy in the browser, so the Chromium
+adapter streams each such request from before the switch and keeps its bytes itself, up to the largest limit of the
+collections covering the page, and refuses a body as `notCollected` where neither what it kept nor Chromium's copy is
+known to be whole, since `Network.getResponseBody` can answer with only the start and no error. Rejected: refusing
+every such request, when Chromium can give nearly all of them; and turning durable messages on for every page from the
+start, which would keep bodies for pages nothing reads.
 
 ## A context's base URL resolves what its pages are given, in one place
 
