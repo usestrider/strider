@@ -204,6 +204,11 @@ export interface AttachedReadiness {
   readonly readyState: "loading" | "interactive"
   /** The wire sequence of the answer. */
   readonly received: number
+  /**
+   * Whether the document was started over for a `documentOpened` no one had folded. One held from before the answer is
+   * that reopening, and isn't counted again.
+   */
+  startedOver?: boolean | undefined
 }
 
 export interface TargetEntry {
@@ -217,7 +222,10 @@ export interface TargetEntry {
   hearing?: Tally | undefined
   /** The receive sequence after which {@link hearing} starts over, at the first message counted past it. */
   hearAfreshAfter?: number | undefined
-  /** Console calls, exceptions, and `Log` entries of a cached document, to fold once it is restored. */
+  /**
+   * Console calls, exceptions, `Log` entries, and the lifecycle and `documentOpened` events of a cached document, to
+   * fold once it is restored.
+   */
   heard?: Array<Deferrable> | undefined
   /** For an out-of-process frame: the loader of the page's document it attached under. */
   readonly under?: string | undefined

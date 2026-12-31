@@ -24328,6 +24328,8 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       answer: Array<Effect.Effect<void>>
       /** What a session replays before its reply to an enabling command, by `session method`. */
       replays: Record<string, ReadonlyArray<readonly [string, object]>>
+      /** The sessions whose `Runtime.enable` the test answers, through `pendingRead`. */
+      held?: ReadonlyArray<string> | undefined
     } = {
       mode: "attach",
       answer: [],
@@ -24383,6 +24385,10 @@ describe("CDP frames of a page the back/forward cache restores", () => {
             const id = command.sessionId!.replace(/^(kept|again|third)-/, "")
             yield* reply({ frameTree: node(id, `https://${id}.test/`) })
           }
+          continue
+        }
+        if (command.method === "Runtime.enable" && attaching.held?.includes(command.sessionId!) === true) {
+          yield* Queue.offer(reads, command.id)
           continue
         }
         // Chromium attaches the frames inside an out-of-process one when its session asks for them
@@ -24813,6 +24819,24 @@ describe("CDP frames of a page the back/forward cache restores", () => {
           if (fact._tag === "DocumentOpened" && fact.document === commit.document) readiness = "loading"
         }
         assert.strictEqual(readiness, "loading")
+      })
+    ))
+
+  it.live("keeps a restored iframe loading when it reopens while its kept session is still being set up", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        h.attaching.held = ["kept-child"]
+        yield* cached(h)
+        yield* goBack(h)
+        const since = h.facts.length
+        // Behind the tree's reply, so the snapshot doesn't cover it, and ahead of the snapshot's install
+        yield* h.emit("Page.documentOpened", {
+          frame: { ...frameInfo("child", "loader-child", child), parentId: "T1" }
+        }, "kept-child")
+        yield* h.browser.receive({ id: yield* h.pendingRead, sessionId: "kept-child", result: {} })
+        yield* h.settle
+        assert.isTrue(h.facts.slice(since).some((fact) => fact._tag === "DocumentOpened"))
+        assert.isFalse(h.facts.slice(since).some((fact) => fact._tag === "DocumentReadiness"))
       })
     ))
 
@@ -25777,8 +25801,10 @@ describe("CDP readiness of a document already running", () => {
   /** Relative to the offset, the tree's reply is received at 1 and `document.readyState`'s at 10. */
   const attached = Effect.fnUntraced(function*(first: string | undefined) {
     const answer = { current: first, offset: 0 }
+    const dialogs: { opened: Stream.Stream<unknown> } = { opened: Stream.never }
     const replying = {
       ...session,
+      subscribe: () => Effect.succeed(dialogs.opened),
       send: (command: Protocol.Command<string, unknown, unknown>) =>
         Effect.succeed(command.method === "Page.createIsolatedWorld" ? { executionContextId: 7 } : {}),
       start: () => Effect.succeed(Effect.succeed({ result: {}, received: 0 })),
@@ -25786,7 +25812,9 @@ describe("CDP readiness of a document already running", () => {
         if (command.method === "Page.getFrameTree") {
           return Effect.succeed({ result: { frameTree: { frame: documentFrame("L1") } }, received: answer.offset + 1 })
         }
-        return answer.current === undefined
+        return answer.current === "held"
+          ? Effect.never
+          : answer.current === undefined
           ? Effect.fail(crashedReply)
           : Effect.succeed({
             result: { result: { type: "string", value: answer.current } },
@@ -25812,7 +25840,7 @@ describe("CDP readiness of a document already running", () => {
       facts.flatMap((fact) =>
         fact._tag === "DocumentReadiness" ? [fact.readiness] : fact._tag === "DocumentOpened" ? ["opened"] : []
       )
-    return { answer, emit, initialize, lifecycle, page, reported, state, target, replying }
+    return { answer, dialogs, emit, initialize, lifecycle, page, reported, state, target, replying }
   })
   /** What Chromium repeats as lifecycle events are enabled, between the two replies. */
   const replay = (h: Effect.Success<ReturnType<typeof attached>>) =>
@@ -25906,7 +25934,7 @@ describe("CDP readiness of a document already running", () => {
       h.answer.current = interactive ? "interactive" : "loading"
       h.answer.offset = 10
       Targets.lost(h.state, h.replying)
-      assert.isTrue(foldsNow?.("Page.javascriptDialogOpening"), "a dialog holds back the read")
+      assert.isFalse(foldsNow?.("Page.javascriptDialogOpening"), "a dialog folds behind the events before it")
       yield* Effect.scoped(Effect.flatMap(resync!, (synced) => synced.apply))
       // The tree arrived at 11. Ingestion folds events after it once the snapshot is installed.
       yield* h.lifecycle("DOMContentLoaded", 12)
@@ -25921,6 +25949,27 @@ describe("CDP readiness of a document already running", () => {
           ? ["interactive", "complete", "opened", "interactive"]
           : ["interactive", "complete", "opened"]
       )
+    }).pipe(Effect.scoped))
+  it.effect("ends a resync whose read a dialog holds back", () =>
+    Effect.gen(function*() {
+      const h = yield* attached("complete")
+      yield* h.initialize
+      yield* replay(h)
+      let resync: Effect.Effect<ProtocolClient.Synced, unknown> | undefined
+      Object.assign(h.state, {
+        control: {
+          ...control,
+          sync: (_: ProtocolClient.Session, work: typeof resync) => {
+            resync = work
+          }
+        }
+      })
+      h.answer.current = "held"
+      h.dialogs.opened = Stream.succeed({})
+      Targets.lost(h.state, h.replying)
+      yield* Effect.scoped(Effect.flatMap(resync!, (synced) => synced.apply))
+      yield* h.state.buffer.flush
+      assert.deepStrictEqual(h.reported(), ["interactive", "complete"])
     }).pipe(Effect.scoped))
   /** The session kept for a cached iframe, set up once the iframe was or wasn't restored. */
   const keptSetup = Effect.fnUntraced(function*(restored: boolean) {

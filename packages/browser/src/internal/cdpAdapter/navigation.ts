@@ -106,6 +106,21 @@ const listRestored = (
   state.buffer.later(Effect.forkIn(work, state.cleanupScope))
 }
 
+/**
+ * Keeps an event from the session of a cached iframe, whose frames aren't listed, to fold once it is restored. A
+ * `pageshow` handler's can come before the page's session says anything of the restore. Whether it was.
+ */
+const keepUntilRestored = <P>(
+  target: TargetEntry | undefined,
+  params: P,
+  event: Event,
+  handler: (params: P, event: Event) => void
+): boolean => {
+  if (target?.cached !== true) return false
+  ;(target.heard ??= []).push(deferred(params, event, handler))
+  return true
+}
+
 const keepUnlisted = <P>(
   params: P,
   event: Event,
@@ -362,17 +377,25 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       )
     })
     .on(Page.documentOpened, function opened(params, event) {
-      const { state } = event
+      const { state, target } = event
+      if (keepUntilRestored(target, params, event, opened)) return
       const frame = state.frames.get(params.frame.id)
       const document = frame?.document
       if (frame === undefined || document === undefined) {
         return keepUnlisted(params, event, opened, { frame: params.frame.id, restarts: true })
       }
       if (keepForCommit(frame, params, event, opened)) return
+      // The snapshot that found the document further along counted this reopening, then held it here
+      const attached = document.attachedReadiness
+      if (attached?.startedOver === true && event.received < attached.received) {
+        attached.startedOver = false
+        return
+      }
       documentOpened(state, document)
     })
     .on(Page.lifecycleEvent, function lifecycle(params, event) {
-      const { state } = event
+      const { state, target } = event
+      if (keepUntilRestored(target, params, event, lifecycle)) return
       const frame = state.frames.get(params.frameId)
       const document = frame?.document
       if (frame === undefined || document === undefined) {

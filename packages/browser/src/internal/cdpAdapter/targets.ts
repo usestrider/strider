@@ -24,6 +24,7 @@ import * as Effect from "effect/Effect"
 import * as Fiber from "effect/Fiber"
 import * as Option from "effect/Option"
 import * as Scope from "effect/Scope"
+import * as Stream from "effect/Stream"
 import * as Debugger from "../../cdp/Debugger.ts"
 import * as Fetch from "../../cdp/Fetch.ts"
 import * as Inspector from "../../cdp/Inspector.ts"
@@ -1125,7 +1126,7 @@ export const lost = (state: State, session: ProtocolClient.Session) => {
     state.control.sync(
       session,
       snapshot(state, target, target.page, false, false).pipe(Effect.scoped),
-      dialogsOrCrash
+      crash
     )
   } else {
     state.control.sync(session, Effect.succeed({ through: 0, apply: Effect.void }))
@@ -1235,8 +1236,9 @@ const holdRunning = (state: State, running: ReadonlyArray<RunningDocument>) => {
   for (const { frameId, loaderId, readyState, received } of running) {
     const document = state.frames.get(frameId)?.document
     if (document === undefined || document.loaderId !== loaderId) continue
-    if (furtherThan(document.readiness, readyState)) documentOpened(state, document)
-    document.attachedReadiness = { readyState, received }
+    const startedOver = furtherThan(document.readiness, readyState)
+    if (startedOver) documentOpened(state, document)
+    document.attachedReadiness = { readyState, received, startedOver }
   }
 }
 
@@ -1568,6 +1570,11 @@ const snapshot = Effect.fnUntraced(function*(
         )
         : Effect.void
     ], { concurrency: "unbounded", discard: true })
+    // A resync holds the session's events, a dialog's too, and a dialog holds back the read until it closes. So the
+    // read gives up as one opens, and the sync's end lets the dialog reach its handler behind the events before it
+    const prompted = !configure && !replay
+      ? Option.some(yield* target.session.subscribe(Page.javascriptDialogOpening))
+      : Option.none()
     const tree = yield* target.session.sendSequenced(Page.getFrameTree())
     yield* read
     // An enabled Runtime reports existing contexts only when disabled and enabled again; Chromium 155 replays
@@ -1599,7 +1606,14 @@ const snapshot = Effect.fnUntraced(function*(
     // so the frames auto-attach brings don't wait for the answer
     const asked = paused || page === undefined || (target.kind !== "page" && target.kind !== "iframe")
       ? Effect.succeed(undefined)
-      : readRunning(state, target, tree.result.frameTree)
+      : Option.match(prompted, {
+        onNone: () => readRunning(state, target, tree.result.frameTree),
+        onSome: (opened) =>
+          Effect.raceFirst(
+            readRunning(state, target, tree.result.frameTree),
+            opened.pipe(Stream.take(1), Stream.runDrain, Effect.as(undefined))
+          )
+      })
     const [running, failure] = yield* Effect.all([asked, set], { concurrency: "unbounded" })
     return { ...tree, failure, running }
   })
