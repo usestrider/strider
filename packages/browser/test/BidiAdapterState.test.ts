@@ -12416,10 +12416,17 @@ describe("BiDi refused body reads", () => {
     }
     handlers.apply("network.beforeRequestSent", params, { state })
     const hop = state.requests.get("refused-body")!.hop
-    handlers.apply("network.responseCompleted", {
-      ...params,
-      response: { status: 200, fromCache: options.fromCache ?? false, bytesReceived: 8, headers: [] }
-    }, { state })
+    const response = {
+      url: params.request.url,
+      status: 200,
+      fromCache: options.fromCache ?? false,
+      statusText: "OK",
+      protocol: "http/1.1",
+      bytesReceived: 8,
+      headers: []
+    }
+    handlers.apply("network.responseStarted", { ...params, response }, { state })
+    handlers.apply("network.responseCompleted", { ...params, response }, { state })
     if (options.forgotten === true) state.hops.delete(hop)
     const body = options.side === "request" ? Network.requestBody(state, hop) : Network.responseBody(state, hop)
     const error = yield* Effect.flip(body)
