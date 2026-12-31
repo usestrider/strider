@@ -1923,8 +1923,8 @@ export interface Page extends ReadonlyPage {
    * request, response, or failure is reported for it.
    *
    * A request sent from a `pagehide` handler, such as an analytics beacon, can go past the routes. In every browser
-   * they miss the ones sent as the page closes. On Chromium, requests from a cross-site iframe can bypass routes when
-   * the page or the iframe navigates. Removing an iframe can also let its requests through, even on the same site.
+   * they miss the ones sent as the page closes. On Chromium, such requests from a cross-site iframe can bypass routes
+   * when the page or the iframe navigates. Removing an iframe can also let its requests through, even on the same site.
    *
    * The phase defaults to `"request"`. Response-only handlers require `{ phase: "response" }`, and
    * authentication handlers require `{ phase: "auth" }`. When options may omit the phase, the handler must
