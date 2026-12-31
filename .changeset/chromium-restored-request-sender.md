@@ -2,4 +2,4 @@
 "@usestrider/browser": patch
 ---
 
-On Chromium, after `page.back()` restores a page from the back/forward cache, the redirect of a request still in flight from before is attributed to what sent it now. `page.route` and context routes missed the redirect of a restored iframe's request, and a restored dedicated worker's redirect was reported as the main frame's.
+On Chromium, routes and request events missed the redirect of an iframe's request still in flight as `page.back()` restored its page from the back/forward cache, and routes could miss a redirect that paused just after its iframe was removed. Both now see them. The redirect of a restored dedicated worker's request also names that worker as its sender, not the page's main frame.

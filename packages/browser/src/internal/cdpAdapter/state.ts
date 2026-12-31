@@ -1019,13 +1019,14 @@ export interface RequestEntry {
   /**
    * The target whose session answers for the request's body: the one that sent it or, for a frame's document
    * request, the target that owns the frame now (`handOver`): the out-of-process frame's own once it attaches, and
-   * the parent's again if it rejoins the parent's process. Events of the request on a session it moved from still
-   * find it until it ends (`RequestTable`).
+   * the parent's again if it rejoins the parent's process; or, for a dedicated worker the back/forward cache restored,
+   * the entry it is attached again as. Events of the request on a session it moved from still find it until it ends
+   * (`RequestTable`).
    */
   target: TargetEntry
   /**
    * The target whose session its response came on, which keeps its body, where that isn't `target`: a dedicated
-   * worker's, for its script (`requestKey`).
+   * worker's, for its script (`requestKey`). One the back/forward cache restores is the entry it is attached again as.
    */
   responder?: TargetEntry | undefined
   readonly requestId: string
@@ -1051,9 +1052,9 @@ export interface RequestEntry {
   readonly navigation: NavigationEntry | undefined
   /**
    * The dedicated worker that sent it, when its events come on its page's session instead: Chromium reports a
-   * worker's CORS preflight there.
+   * worker's CORS preflight there. One the back/forward cache restores is the entry it is attached again as.
    */
-  readonly worker?: TargetEntry | undefined
+  worker?: TargetEntry | undefined
   /** How its latest hop started, from its `Network.requestWillBeSent`, which a paused hop's snapshot reads. */
   cause?: Option.Option<NetworkRequest.Cause> | undefined
   /** Completes when the last hop finishes loading, or fails with the browser's error text. */
@@ -1242,16 +1243,17 @@ export interface DragEntry {
  * removed, its target or the worker it was sent for ended, or the document it was sent under was replaced. Chromium can
  * go on with such a request, as with a `keepalive` fetch, and may report no end for it.
  *
- * The sending document and worker are looked up by Chromium's ids, as they stand now: the back/forward cache restores a
- * frame, its document, and a dedicated worker under the ids they had, as new entries, and a request they sent is then no
- * longer let go. Until a restore has listed the frame, its request reads as let go, and so does a request of an incoming
- * document until that document's commit is seen.
+ * The back/forward cache restores a frame, its document, and a dedicated worker under the ids they had, as new entries,
+ * and a request they sent is then no longer let go. The sending document is looked up by Chromium's ids, as they stand
+ * now; a restored worker's unfinished requests move to its new entry as it is attached. Until a restore has listed the
+ * frame or attached the worker, its request reads as let go, and so does a request of an incoming document until that
+ * document's commit is seen.
  */
 export const letGoOf = (state: State, request: RequestEntry): "aborted" | "committed" | undefined => {
   if (Deferred.isDoneUnsafe(request.finished)) return "aborted"
   const { frame, sentUnder, target } = request
   const worker = request.worker ?? (target.kind === "worker" ? target : undefined)
-  if (worker !== undefined && state.targetsById.get(worker.targetId)?.ended !== false) return "committed"
+  if (worker?.ended === true) return "committed"
   if (target.kind !== "worker" && target.ended) return "committed"
   if (sentUnder === undefined) return frame?.removed === true ? "committed" : undefined
   const sender = state.frames.get(sentUnder.frameId)
