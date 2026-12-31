@@ -23,6 +23,7 @@ import * as Deadline from "../Deadline.ts"
 import * as Reason from "../Reason.ts"
 import type * as Target from "../Target.ts"
 import type * as Adapter from "./adapter.ts"
+import * as BoundedAdapter from "./boundedAdapter.ts"
 import * as BrowserClock from "./browserClock.ts"
 import * as DeclarationCleanup from "./declarationCleanup.ts"
 import * as Handlers from "./handlers.ts"
@@ -121,7 +122,11 @@ export const install = (
   if (documentName === "") {
     for (const other of ({} as any).constructor.getOwnPropertySymbols(global)) {
       try {
-        if (other.description.startsWith("strider.binding.")) documentName = global[other].document
+        // Only this registry's: what another connection installed may give no name, or none this one can use
+        if (other.description.startsWith("strider.binding." + token.slice(0, token.lastIndexOf(".") + 1))) {
+          const given = global[other].document
+          if (typeof given === "string") documentName = given
+        }
       } catch {}
       if (documentName !== "") break
     }
@@ -532,8 +537,18 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
       readonly record: Documented
       readonly call: Waiting
     }
+    const failed = `Binding "${name}" handler failed`
     const answerFailed = `Binding "${name}" answer failed`
-    /** Sends an answer to the document in `realm`. Succeeds with whether the document says the call has it. */
+    /** What a call is rejected with where its own answer can't reach the page. */
+    const refusal: Answer = { ok: false, value: { type: "string", value: failed } }
+    /**
+     * What became of an answer sent to a document: it says the call has it, it isn't there, no reply came, so it may
+     * still arrive, or it never will.
+     */
+    type Sent =
+      | { readonly _tag: "Taken" }
+      | { readonly _tag: "Gone" }
+      | { readonly _tag: "Unanswered" | "Refused"; readonly cause: Cause.Cause<unknown> }
     const send = (realm: Target.RealmId, id: number, answer: Answer) =>
       adapter.evaluate(realm, {
         functionDeclaration: `(id, ok, value) => ${keyOf(token)}?.settle(id, ok, value) === true`,
@@ -546,37 +561,52 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
         result: "value",
         userActivation: false
       }).pipe(
-        Effect.flatMap((result) =>
+        Effect.map((result): Sent =>
           result._tag === "Value" && result.value.type === "boolean" && result.value.value
-            ? Effect.succeed(true)
-            : Handlers.report(answerFailed, Cause.die(result)).pipe(Effect.as(false))
+            ? { _tag: "Taken" }
+            : { _tag: "Refused", cause: Cause.die(result) }
         ),
         Effect.catch((error) =>
-          // The document isn't there: it has gone, or it is cached
-          error._tag === "AdapterError" && error.reason._tag === "Gone"
-            ? Effect.succeed(false)
-            : Handlers.report(answerFailed, Cause.fail(error)).pipe(Effect.as(false))
-        )
+          Effect.succeed<Sent>(
+            Deadline.isTimeout(error) || BoundedAdapter.noReply(error)
+              ? { _tag: "Unanswered", cause: Cause.fail(error) }
+              // The document isn't there: it has gone, or it is cached
+              : error.reason._tag === "Gone"
+              ? { _tag: "Gone" }
+              : { _tag: "Refused", cause: Cause.fail(error) }
+          )
+        ),
+        Effect.catchDefect((defect) => Effect.succeed<Sent>({ _tag: "Refused", cause: Cause.die(defect) }))
       )
     /**
-     * Sends a call's answer to its document, or keeps it for a restore, as when the send goes unanswered: the document
-     * ignores an answer it already has. Succeeds with whether the document has it.
+     * Sends a call's answer to its document, or keeps it for a restore while the document isn't there or no reply
+     * comes, as the document ignores an answer it already has. An answer that can never arrive is replaced by a
+     * rejection. Succeeds with whether the document has this answer.
      */
     const deliver = (answering: Answering, answer: Answer): Effect.Effect<boolean> =>
       Effect.suspend(() => {
         const { call, id, key, record } = answering
         const realm = call.realm
+        const keep = Effect.sync(() => {
+          call.answer = answer
+          if (documents.get(key) === record) depart(key)
+          return false
+        })
         return send(realm, id, answer).pipe(Effect.flatMap((sent) => {
-          if (sent) {
+          if (sent._tag === "Taken") {
             record.calls.delete(id)
             if (record.calls.size === 0 && documents.get(key) === record) forget(key)
             return Effect.succeed(true)
           }
           // Restored while the answer was on its way to where the document was
           if (call.realm !== realm) return deliver(answering, answer)
-          call.answer = answer
-          if (documents.get(key) === record) depart(key)
-          return Effect.succeed(false)
+          // The rejection that replaces an answer is kept or counted without a second report
+          if (sent._tag === "Gone" || answer === refusal) return keep
+          return Handlers.report(answerFailed, sent.cause).pipe(
+            Effect.andThen(
+              sent._tag === "Unanswered" ? keep : deliver(answering, refusal).pipe(Effect.as(false))
+            )
+          )
         }))
       })
     const settle = (answering: Answering, ok: boolean, value: unknown) =>
@@ -613,7 +643,6 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
             Effect.catchCause((cause) => Handlers.report(answerFailed, cause))
           ), { concurrency: "unbounded", discard: true })
       })
-    const failed = `Binding "${name}" handler failed`
     const notSerializable = (error: Serialization.Unserializable) =>
       new Reason.NotSerializable({ path: error.path, hint: error.hint }).message
     // Every exit of a call it has an id for settles the page's promise: a rejection carries a failure's message, and

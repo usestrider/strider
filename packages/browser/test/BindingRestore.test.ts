@@ -5,7 +5,10 @@ import * as Deferred from "effect/Deferred"
 import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import * as Schema from "effect/Schema"
+import * as vm from "node:vm"
 import * as Adapter from "../src/internal/adapter.ts"
+import { install } from "../src/internal/bindings.ts"
+import * as Serializer from "../src/internal/pageSerializer.ts"
 import * as Protocol from "../src/protocol/Protocol.ts"
 import { harness } from "./utils/WebSocketHostHarness.ts"
 
@@ -28,7 +31,9 @@ const unanswered = new Adapter.AdapterError({
  * A page whose one document has a realm that each restore replaces. `answering` says what becomes of an answer sent
  * to a realm, and `named` what the document answers when asked for its name.
  */
-const restoring = (answering: (realm: Target.RealmId) => Effect.Effect<boolean | "unanswered" | "threw">) => {
+const restoring = (
+  answering: (realm: Target.RealmId, value: unknown) => Effect.Effect<boolean | "unanswered" | "threw">
+) => {
   const state = {
     realm: Target.RealmId.make("realm-0"),
     named: "",
@@ -50,8 +55,9 @@ const restoring = (answering: (realm: Target.RealmId) => Effect.Effect<boolean |
       if (source.includes(".settle(")) {
         state.sent.push(realm)
         const value = request.arguments[2]
-        if (value?._tag === "Value" && value.value.type === "number") state.answers.push(value.value.value)
-        return answering(realm).pipe(Effect.flatMap((there) =>
+        const sent = value?._tag === "Value" && "value" in value.value ? value.value.value : undefined
+        state.answers.push(sent)
+        return answering(realm, sent).pipe(Effect.flatMap((there) =>
           there === "unanswered"
             ? Effect.fail(unanswered)
             : there === "threw"
@@ -166,30 +172,85 @@ it.effect("keeps answers for the 64 documents that last went without theirs", ()
     )
   }))
 
-for (const [how, outcome] of [["goes unanswered", "unanswered"], ["throws in the page", "threw"]] as const) {
-  it.effect(`keeps an answer whose send ${how} for the next restore`, () =>
+/** What a call is rejected with where its answer can't reach the page. */
+const refused = `Binding "answer" handler failed`
+
+/** One call of a binding whose handler succeeds, then `test`, on the document `answering` speaks for. */
+const answeringOneCall = Effect.fnUntraced(
+  function*(
+    answering: Parameters<typeof restoring>[0],
+    test: (emit: Adapter.Sink, state: ReturnType<typeof restoring>["state"]) => Effect.Effect<void>
+  ) {
+    const { evaluate, realm, state } = restoring(answering)
+    yield* harness(
+      (getBridge, emit) =>
+        Effect.gen(function*() {
+          const context = yield* Browser.newContext()
+          const page = yield* context.newPage
+          yield* context.exposeBinding("answer", schemas, () => Effect.succeed(42))
+          call(getBridge(), page.id, state.realm, "document")
+          yield* settle
+          yield* test(emit, state)
+        }),
+      evaluate,
+      { capture: false, realm }
+    )
+  }
+)
+
+it.effect("keeps an answer whose send goes unanswered for the next restore", () =>
+  answeringOneCall(
+    (realm) => Effect.succeed(realm === "realm-2" || "unanswered"),
+    (emit, state) =>
+      Effect.gen(function*() {
+        // Neither taken as delivered nor followed by another answer
+        assert.deepStrictEqual(state.sent, ["realm-0"])
+        yield* restore(emit, state, "realm-1", "1 document\n")
+        yield* restore(emit, state, "realm-2", "1 document\n")
+        assert.deepStrictEqual(state.sent, ["realm-0", "realm-1", "realm-2"])
+        assert.deepStrictEqual(state.answers, [42, 42, 42])
+      })
+  ))
+
+it.effect("rejects the call where the page throws as its answer arrives", () =>
+  answeringOneCall((_, value) => Effect.succeed(value !== 42 || "threw"), (_, state) =>
+    Effect.sync(() => {
+      assert.deepStrictEqual(state.sent, ["realm-0", "realm-0"])
+      assert.deepStrictEqual(state.answers, [42, refused])
+    })))
+
+it.effect("rejects the call where the answer kept for a restored page is refused", () =>
+  answeringOneCall(
+    (realm, value) => Effect.succeed(realm === "realm-0" ? false : value !== 42 || "threw"),
+    (emit, state) =>
+      Effect.gen(function*() {
+        yield* restore(emit, state, "realm-1", "1 document\n")
+        yield* settle
+        assert.deepStrictEqual(state.sent, ["realm-0", "realm-1", "realm-1"])
+        assert.deepStrictEqual(state.answers, [42, 42, refused])
+      })
+  ))
+
+it.effect("keeps the rejection for the next restore where it is refused too", () =>
+  answeringOneCall((realm) => Effect.succeed(realm !== "realm-0" || "threw"), (emit, state) =>
     Effect.gen(function*() {
-      const { evaluate, realm, state } = restoring((realm) => Effect.succeed(realm === "realm-2" || outcome))
-      yield* harness(
-        (getBridge, emit) =>
-          Effect.gen(function*() {
-            const context = yield* Browser.newContext()
-            const page = yield* context.newPage
-            yield* context.exposeBinding("answer", schemas, () => Effect.succeed(42))
-            call(getBridge(), page.id, state.realm, "document")
-            yield* settle
-            // Neither taken as delivered nor followed by another answer
-            assert.deepStrictEqual(state.sent, ["realm-0"])
-            yield* restore(emit, state, "realm-1", "1 document\n")
-            yield* restore(emit, state, "realm-2", "1 document\n")
-            assert.deepStrictEqual(state.sent, ["realm-0", "realm-1", "realm-2"])
-            assert.deepStrictEqual(state.answers, [42, 42, 42])
-          }),
-        evaluate,
-        { capture: false, realm }
-      )
-    }))
-}
+      assert.deepStrictEqual(state.sent, ["realm-0", "realm-0"])
+      yield* restore(emit, state, "realm-1", "1 document\n")
+      assert.deepStrictEqual(state.answers, [42, refused, refused])
+    })))
+
+it("names its document though another connection's binding gives no name", () => {
+  const page = vm.createContext({ console, crypto: globalThis.crypto, performance })
+  vm.runInContext(
+    `this[Symbol.for("strider.binding.other.1")] = {}; const sent = []; const bridge = (text) => sent.push(text)
+this.bridge = bridge; this.sent = sent`,
+    page
+  )
+  vm.runInContext(`(${install.toString()})("f", "bridge", "mine.1", "binding", "", ${Serializer.source}); f()`, page)
+  const [name] = JSON.parse(vm.runInContext("sent[0]", page))
+  assert.isString(name)
+  assert.isNotEmpty(name)
+})
 
 it.effect("counts a document whose answer's send goes unanswered among the 64", () =>
   Effect.gen(function*() {

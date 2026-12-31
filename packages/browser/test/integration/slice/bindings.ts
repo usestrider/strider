@@ -733,27 +733,31 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
 
       // WebKit refuses `page.back()`.
       if (name !== "WebKit") {
-        it.effect("a restored page that replaced Symbol gets a kept answer once", () =>
+        it.effect("a restored page that replaced Symbol gets a kept answer, and a running call its own, once", () =>
           Effect.gen(function*() {
             const { origin } = yield* site
             const page = yield* newPage
             const started = yield* Deferred.make<void>()
             const go = yield* Deferred.make<void>()
             const answered = yield* Deferred.make<void>()
+            const late = yield* Deferred.make<void>()
             let calls = 0
-            yield* page.exposeBinding("slow", numbers, ([a, b]) =>
-              Effect.suspend(() => {
-                calls++
-                return Deferred.succeed(started, undefined)
-              }).pipe(
-                Effect.andThen(Deferred.await(go)),
-                Effect.andThen(Deferred.succeed(answered, undefined)),
-                Effect.as(a + b)
-              ))
+            // The first call is answered while the page is cached, the second still runs through both restores
+            yield* page.exposeBinding(
+              "slow",
+              numbers,
+              ([a, b]) =>
+                Effect.suspend(() => ++calls === 2 ? Deferred.succeed(started, undefined) : Effect.void).pipe(
+                  Effect.andThen(Deferred.await(a === 2 ? go : late)),
+                  Effect.andThen(a === 2 ? Deferred.succeed(answered, undefined) : Effect.void),
+                  Effect.as(a + b)
+                )
+            )
             yield* page.goto(fixtureUrl(origin, "<p>one</p>"), { waitUntil: "load" })
             yield* page.evaluateInMainWorld(() => {
               const original = Symbol
               ;(window as any).waiting = (window as any).slow(2, 3).then(String, String)
+              ;(window as any).running = (window as any).slow(4, 5).then(String, String)
               addEventListener("pageshow", () => {
                 ;(window as any).Symbol = class {
                   own = true
@@ -771,13 +775,18 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
             yield* page.evaluateInMainWorld(() => (window as any).reset())
             yield* leaveFromPage(page, fixtureUrl(origin, "other"))
             assert.strictEqual(Option.getOrThrow(yield* page.back())._tag, "Restored")
+            yield* Deferred.succeed(late, undefined)
             const got = yield* page.evaluateInMainWorld(() =>
-              Promise.race([
-                (window as any).waiting as Promise<string>,
-                new Promise<string>((resolve) => setTimeout(resolve, 2000, "still waiting"))
-              ])
+              Promise.all(
+                [(window as any).waiting, (window as any).running].map((result: Promise<string>) =>
+                  Promise.race([
+                    result,
+                    new Promise<string>((resolve) => setTimeout(resolve, 2000, "still waiting"))
+                  ])
+                )
+              )
             )
-            assert.deepStrictEqual([got, calls], ["5", 1])
+            assert.deepStrictEqual([got, calls], [["5", "9"], 2])
           }).pipe(Effect.scoped))
 
         it.effect("delivers a restored page's pageshow call after setContent", () =>
@@ -911,37 +920,6 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
             assert.deepStrictEqual([...ran].sort(), keys.flatMap((key) => [key, key, key]).sort())
             // Only the failures no document could be told of when they happened
             assert.deepStrictEqual(logged.filter((cause) => !cause.includes("refused no-cached")), [])
-          }).pipe(Effect.scoped))
-
-        it.effect("a call still running through two restores of its page gets its answer", () =>
-          Effect.gen(function*() {
-            const { origin } = yield* site
-            const page = yield* newPage
-            const started = yield* Deferred.make<void>()
-            const go = yield* Deferred.make<void>()
-            let calls = 0
-            yield* page.exposeBinding("slow", numbers, ([a, b]) =>
-              Effect.suspend(() => {
-                calls++
-                return Deferred.succeed(started, undefined)
-              }).pipe(Effect.andThen(Deferred.await(go)), Effect.as(a + b)))
-            yield* page.goto(fixtureUrl(origin, "<p>one</p>"), { waitUntil: "load" })
-            yield* page.evaluateInMainWorld(() => {
-              ;(window as any).waiting = (window as any).slow(2, 3).then((sum: number) => `resolved ${sum}`, String)
-            })
-            yield* Deferred.await(started)
-            for (let i = 0; i < 2; i++) {
-              yield* leaveFromPage(page, fixtureUrl(origin, "other"))
-              assert.strictEqual(Option.getOrThrow(yield* page.back())._tag, "Restored")
-            }
-            yield* Deferred.succeed(go, undefined)
-            const got = yield* page.evaluateInMainWorld(() =>
-              Promise.race([
-                (window as any).waiting as Promise<string>,
-                new Promise<string>((resolve) => setTimeout(resolve, 5000, "still waiting"))
-              ])
-            )
-            assert.deepStrictEqual([got, calls], ["resolved 5", 1])
           }).pipe(Effect.scoped))
 
         it.effect("a restored page and its iframes get a binding added while the page was cached", () =>
