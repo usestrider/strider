@@ -25612,6 +25612,44 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       ))
   }
 
+  it.live("reports a fetch of a cached cross-site iframe's worker ending when it was answered while cached", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        const attachWorker = (sessionId: string) => ({
+          sessionId,
+          waitingForDebugger: false,
+          targetInfo: { targetId: "W", type: "worker", title: "", url: `${child}worker.js`, attached: true }
+        })
+        yield* h.attachIframe("child", "T1")
+        yield* h.settle
+        yield* h.emit("Target.attachedToTarget", attachWorker("worker"), "child")
+        yield* h.settle
+        yield* h.emit("Network.requestWillBeSent", childSent(`${child}held`), "worker")
+        yield* h.emit(
+          "Network.requestWillBeSentExtraInfo",
+          { requestId: "R1", associatedCookies: [], headers: {}, connectTiming: { requestTime: 0 } },
+          "child"
+        )
+        yield* h.settle
+        // Chromium 155 attaches the cached iframe's worker as the iframe's new session asks to have its workers
+        // attached, and reports it before it answers the `Page.getFrameTree` sent ahead of that
+        h.attaching.replays["kept-child Page.getFrameTree"] = [["Target.attachedToTarget", attachWorker("kept-W")]]
+        yield* leave(h)
+        assert.include(to(h, "kept-W"), "Network.enable", "the cached worker is heard")
+        // It reports the ExtraInfo on the iframe's session while the page is cached, and the response and end on the
+        // worker's as the page is restored
+        yield* responseExtraInfo(h, "kept-child")
+        yield* h.settle
+        yield* h.leaveAndReturn
+        yield* answered(h, "kept-W")
+        yield* h.emit("Runtime.executionContextCreated", context(2, "T1"))
+        yield* h.restore
+        yield* h.settle
+        assert.lengthOf(hopsTo(h, `${child}held`), 1)
+        assert.deepStrictEqual(finished(h), hopsTo(h, `${child}held`))
+      })
+    ))
+
   for (const routed of [true, false]) {
     const where = routed ? "a route" : "no route"
     it.live(`reports a cached iframe's fetch ending when it was answered while cached, with ${where}`, () =>

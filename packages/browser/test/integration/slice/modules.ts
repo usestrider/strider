@@ -195,8 +195,8 @@ const downloadSite = (hold: boolean) =>
 
 /**
  * A site of its own that holds `/pending` until the case answers it: `/app` has a same-origin iframe that fetches it
- * and shows what it got, `/cross-site` has that iframe on another site, holding a quiet iframe on a third, and every other
- * path answers `server`.
+ * and shows what it got, `/cross-site` has that iframe on another site, holding a quiet iframe on a third, `/cross-site-worker`
+ * has an iframe on another site whose dedicated worker fetches it (`/worker`), and every other path answers `server`.
  */
 const heldSite = Effect.acquireRelease(
   Effect.callback<{ server: http.Server; origin: string; held: Promise<http.ServerResponse> }>((resume) => {
@@ -204,7 +204,12 @@ const heldSite = Effect.acquireRelease(
     const held = new Promise<http.ServerResponse>((done) => resolve = done)
     const pages: Record<string, string> = {
       "/app": `<iframe src="/inner"></iframe>`,
-      "/inner": `<script>fetch("/pending").then((r) => r.text()).then((text) => document.body.append(text))</script>`
+      "/inner": `<script>fetch("/pending").then((r) => r.text()).then((text) => document.body.append(text))</script>`,
+      "/worker": `<script>
+const source = 'fetch("' + location.origin + '/pending").then((r) => r.text()).then((text) => postMessage(text))'
+const worker = new Worker(URL.createObjectURL(new Blob([source])))
+worker.onmessage = (event) => document.body.append(event.data)
+</script>`
     }
     const server = http.createServer((request, response) => {
       if (request.url === "/pending") return resolve(response)
@@ -212,6 +217,7 @@ const heldSite = Effect.acquireRelease(
       const { port } = server.address() as net.AddressInfo
       const crossSite: Record<string, string> = {
         "/cross-site": `<iframe src="http://localhost:${port}/middle"></iframe>`,
+        "/cross-site-worker": `<iframe src="http://localhost:${port}/worker"></iframe>`,
         "/middle": `<iframe src="http://a.localhost:${port}/quiet"></iframe>${pages["/inner"]}`
       }
       response.end(crossSite[request.url!] ?? pages[request.url!] ?? "server")
@@ -2768,6 +2774,29 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
                   (yield* page.frames).children.map((child) => child.children.map((frame) => String(frame.url))),
                   [[`${origin.replace("127.0.0.1", "a.localhost")}/quiet`]]
                 )
+              }))
+            }),
+          timeout
+        )
+      }
+
+      if (name === "Chromium") {
+        it.effect(
+          "reports the end of a fetch of a cross-site iframe's worker in flight as its page is restored",
+          () =>
+            Effect.gen(function*() {
+              const { held, origin } = yield* heldSite
+              yield* Effect.scoped(Effect.gen(function*() {
+                const page = yield* SharedContext.newPage
+                const sent = yield* NetworkRequest.next(page, { url: "**/pending" })
+                yield* page.goto(`${origin}/cross-site-worker`, { waitUntil: "load" })
+                const response = yield* Effect.promise(() => held)
+                const end = yield* NetworkRequest.end(page, yield* sent)
+                yield* page.goto(`${origin}/other`, { waitUntil: "load" })
+                response.end("answered")
+                assert.strictEqual(Option.getOrThrow(yield* page.back())._tag, "Restored")
+                yield* Expect.toHaveText(page.frame(page.locator("iframe")).locator("body"), /answered/)
+                assert.strictEqual((yield* end.pipe(Deadline.within("5 seconds")))._tag, "Finished")
               }))
             }),
           timeout
