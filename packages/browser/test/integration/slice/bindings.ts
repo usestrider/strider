@@ -9,6 +9,7 @@ import * as Fiber from "effect/Fiber"
 import * as HttpClientRequest from "effect/http/HttpClientRequest"
 import * as HttpServerResponse from "effect/http/HttpServerResponse"
 import type * as Layer from "effect/Layer"
+import * as Logger from "effect/Logger"
 import * as Option from "effect/Option"
 import * as Schedule from "effect/Schedule"
 import * as Schema from "effect/Schema"
@@ -62,6 +63,72 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
   describe(`${name} bindings`, () => {
     layer(SharedContext.layer(backend), { excludeTestServices: true, timeout })((suite) => {
       const it = SharedContext.guard(suite)
+
+      if (name !== "WebKit") {
+        it.effect("carries boxed primitives and Intl objects by their own enumerable properties", () =>
+          Effect.gen(function*() {
+            const page = yield* newPage
+            yield* page.exposeBinding("readValue", {
+              arguments: Schema.Tuple([Schema.Unknown]),
+              result: Schema.Unknown
+            }, ([value]) => Effect.succeed(value))
+            const values = yield* page.evaluateInMainWorld(() =>
+              Promise.all(
+                [Object("ab"), Object(1), Object(true), new Intl.NumberFormat()].map((value) =>
+                  (window as any).readValue(value).catch((error: Error) => error.message)
+                )
+              )
+            )
+            assert.deepStrictEqual(values, [{ 0: "a", 1: "b" }, {}, {}, {}])
+          }).pipe(Effect.scoped))
+
+        it.effect("carries plain objects with a built-in Symbol.toStringTag as objects", () =>
+          Effect.gen(function*() {
+            const page = yield* newPage
+            yield* page.exposeBinding("readValue", {
+              arguments: Schema.Tuple([Schema.Unknown]),
+              result: Schema.Unknown
+            }, ([value]) => Effect.succeed(value))
+            const values = yield* page.evaluateInMainWorld(() =>
+              Promise.all(["Map", "Set", "Date", "Error"].map((tag) =>
+                (window as any).readValue({ [Symbol.toStringTag]: tag, tag }).catch((error: Error) => error.message)
+              ))
+            )
+            assert.deepStrictEqual(values, [{ tag: "Map" }, { tag: "Set" }, { tag: "Date" }, { tag: "Error" }])
+          }).pipe(Effect.scoped))
+      }
+
+      it.effect("logs a handler failure after the calling frame has gone", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* newPage
+          const started = yield* Deferred.make<void>()
+          const removed = yield* Deferred.make<void>()
+          const reported = yield* Deferred.make<void>()
+          const loggers = new Set(yield* Logger.CurrentLoggers)
+          loggers.add(Logger.make((entry) => {
+            if (String(entry.cause).includes("refused by the host")) Deferred.doneUnsafe(reported, Effect.void)
+          }))
+          yield* page.exposeBinding("refuse", numbers, () =>
+            Deferred.succeed(started, undefined).pipe(
+              Effect.andThen(Deferred.await(removed)),
+              Effect.andThen(
+                Effect.fail(
+                  new Reason.InvalidInput({
+                    input: "add",
+                    expected: "a request the host accepts",
+                    hint: "refused by the host"
+                  })
+                )
+              )
+            )).pipe(Effect.provideService(Logger.CurrentLoggers, loggers))
+          const frame = fixtureUrl(origin, calling("refuse"))
+          yield* page.goto(fixtureUrl(origin, `<iframe src="${frame}"></iframe>`), { waitUntil: "load" })
+          yield* Deferred.await(started)
+          yield* page.evaluateInMainWorld(() => document.querySelector("iframe")!.remove())
+          yield* Deferred.succeed(removed, undefined)
+          yield* Deferred.await(reported).pipe(Effect.timeout("5 seconds"))
+        }).pipe(Effect.scoped))
 
       it.effect("decodes a page's arguments, encodes the result and names the calling page and frame", () =>
         Effect.gen(function*() {
@@ -452,6 +519,34 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
 
       // WebKit refuses `page.back()`.
       if (name !== "WebKit") {
+        it.effect("delivers a restored page's pageshow call after setContent", () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const page = yield* newPage
+            yield* page.goto(fixtureUrl(origin, "one"), { waitUntil: "load" })
+            const heard = yield* listening(page)
+            yield* page.setContent(`<script>addEventListener("pageshow", event => {
+              if (event.persisted) window.told("shown")
+            })</script>`)
+            yield* leaveFromPage(page, fixtureUrl(origin, "other"))
+            assert.strictEqual(Option.getOrThrow(yield* page.back())._tag, "Restored")
+            assert.deepStrictEqual(yield* heard(1), ["shown"])
+          }).pipe(Effect.scoped))
+
+        it.effect("delivers a call from a capturing pageshow listener installed before the binding", () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const page = yield* newPage
+            const script = `<script>addEventListener("pageshow", event => {
+              if (event.persisted) window.told("shown")
+            }, true)</script>`
+            yield* page.goto(fixtureUrl(origin, script), { waitUntil: "load" })
+            const heard = yield* listening(page)
+            yield* leaveFromPage(page, fixtureUrl(origin, "other"))
+            assert.strictEqual(Option.getOrThrow(yield* page.back())._tag, "Restored")
+            assert.deepStrictEqual(yield* heard(1), ["shown"])
+          }).pipe(Effect.scoped))
+
         it.effect("runs the handler once for each call around a restore", () =>
           Effect.gen(function*() {
             const { origin } = yield* site
@@ -638,6 +733,41 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
       })
       const telling = (text: string) =>
         `<script>addEventListener("pagehide", () => { window.told("${text}") })</script>`
+
+      it.effect("delivers a pagehide call when a rewritten iframe is removed", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* newPage
+          const heard = yield* listening(page)
+          const frame = fixtureUrl(origin, "frame")
+          yield* page.goto(fixtureUrl(origin, `<iframe src="${frame}"></iframe>`), { waitUntil: "load" })
+          const called = yield* page.evaluateInMainWorld(() => {
+            const frame = document.querySelector("iframe")!
+            const doc = frame.contentDocument!
+            doc.open()
+            doc.write(`<script>addEventListener("pagehide", () => {
+              window.told("frame")
+              parent.called = true
+            })</script>`)
+            doc.close()
+            frame.remove()
+            return (window as any).called === true
+          })
+          assert.isTrue(called)
+          assert.deepStrictEqual(yield* heard(1), ["frame"])
+        }).pipe(Effect.scoped))
+
+      it.effect("a RegExp tag on an object cannot lose another call in the same burst", () =>
+        Effect.gen(function*() {
+          const page = yield* newPage
+          const heard = yield* listening(page)
+          yield* page.evaluateInMainWorld(() => {
+            const global = window as any
+            global.told({ [Symbol.toStringTag]: "RegExp" }).catch(() => {})
+            global.told("second")
+          })
+          assert.deepStrictEqual(yield* heard(1), ["second"])
+        }).pipe(Effect.scoped))
 
       it.effect("runs the handler for a call made as its iframe is removed", () =>
         Effect.gen(function*() {
