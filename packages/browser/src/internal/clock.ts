@@ -820,18 +820,6 @@ const shim = (
     hadAt = realPerf()
     become(next, -perf(), false)
   }
-  /** `performance.now()` and the timers carry on from where they are, in controlled time. */
-  const pause = () => {
-    if (state.mode === "controlled") return
-    // The timeline is rounded up to a whole millisecond and the wall time with it, so a timer set in controlled time
-    // stays due at the wall time it was due at, and one set while running at the first whole millisecond at or after
-    // its delay
-    const from = Math.ceil(perf())
-    const now = state.mode === "offset" ? base + from : state.wall
-    toControlled(from, 0)
-    origin = now - ticks
-    state = { mode: "controlled", wall: now - ticks }
-  }
   /** Runs an operation, in a document that first takes what it missed before it. */
   const operate = (sync: Sync, control: () => void | Promise<void>, budget: number) =>
     queue(async () => {
@@ -859,7 +847,24 @@ const shim = (
     },
     adjust: (by: number, sync: Sync, budget: number) => operate(sync, () => advance(by), budget),
     setTime: (to: number, by: number | null, sync: Sync, budget: number) => operate(sync, () => jumpTo(to, by), budget),
-    pause: (sync: Sync, budget: number) => operate(sync, pause, budget),
+    /**
+     * Pauses a running or fixed clock, running nothing, before `setTime` moves it to `to`, `by` being how far that
+     * moves the timeline.
+     */
+    pause: (to: number, by: number, sync: Sync, budget: number) =>
+      operate(sync, () => {
+        // `performance.now()` and the timers carry on from where they are, the timeline rounded up to a whole
+        // millisecond and the wall time with it, so a timer set in controlled time stays due at the wall time it was
+        // due at, and one set while running at the first whole millisecond at or after its delay
+        const from = Math.ceil(perf())
+        const now = state.mode === "offset" ? base + from : state.wall
+        toControlled(from, 0)
+        origin = now - ticks
+        state = { mode: "controlled", wall: now - ticks }
+        // A running document has had part of the move by the time this reaches it, so what it records is what it has
+        // had: all but what is still ahead of it. One that misses the move is then brought no further
+        had = { ...had, skipped: had.skipped + by - Math.max(0, to - now) }
+      }, budget),
     resume: (sync: Sync, budget: number) =>
       operate(sync, () => {
         const now = wall()
@@ -1218,8 +1223,11 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
         readonly run: (sync: Sync, budget: number) => string
         /** Sends the operation before declaring its state, as one that starts the clock must. */
         readonly sendFirst?: boolean
-        /** The state a running or fixed clock is paused at, firing nothing, before it is moved to `next`. */
-        readonly pause?: State
+        /**
+         * For a running or fixed clock: the state it is paused at, firing nothing, before it is moved to the wall
+         * time `to`.
+         */
+        readonly pause?: { readonly state: State; readonly to: number }
       }
       | PageClock.PageClockErrorReason
   ) =>
@@ -1264,11 +1272,11 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
         )
       // The timeline has both parts before either is sent: a document stops at its own time, so one interrupted
       // between them would leave the documents apart under one version
-      const pause = stepped.pause === undefined ? undefined : commit(stepped.pause, 0)
+      const pause = stepped.pause === undefined ? undefined : commit(stepped.pause.state, 0)
       const committed = commit(next, skipped)
       const paused = pause === undefined ? undefined : yield* Effect.exit(Effect.flatMap(
         budget,
-        (budget) => send(operationSource(token, "pause", [])(pause, budget), new Set())
+        (budget) => send(operationSource(token, "pause", [stepped.pause!.to, skipped])(pause, budget), new Set())
       ))
       const reached = new Set<unknown>()
       const sendStep = (sync: Sync) => Effect.exit(Effect.flatMap(budget, (budget) => send(run(sync, budget), reached)))
@@ -1477,7 +1485,9 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
         return {
           next: { mode: "controlled", wall: wall.value },
           // A clock that isn't paused is paused first, and moved from there
-          ...installed.state.mode === "controlled" ? {} : { pause: { mode: "controlled" as const, wall: now } },
+          ...installed.state.mode === "controlled"
+            ? {}
+            : { pause: { state: { mode: "controlled" as const, wall: now }, to: wall.value } },
           skipped: wall.value - now,
           // Its documents' clocks are paused by the time they are sent it, so it is a jump as `setTime`'s is
           run: operationSource(token, "setTime", [wall.value, null])

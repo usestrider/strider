@@ -12,6 +12,7 @@ import * as Deadline from "../src/Deadline.ts"
 import { AdapterError } from "../src/internal/adapter.ts"
 import * as Clock from "../src/internal/clock.ts"
 import type * as Model from "../src/internal/model.ts"
+import * as Operation from "../src/internal/operation.ts"
 import type * as Runtime from "../src/internal/runtime.ts"
 import * as PageClock from "../src/PageClock.ts"
 import * as Reason from "../src/Reason.ts"
@@ -24,7 +25,7 @@ const setup = () => {
   const listed: Array<string> = []
   const hooks: {
     declaring?: ((register: () => void) => Effect.Effect<void, AdapterError>) | undefined
-    wait?: ((id: string) => Effect.Effect<unknown>) | undefined
+    wait?: ((id: string, source: string) => Effect.Effect<unknown, Deadline.Timeout>) | undefined
     answered?: (() => Effect.Effect<unknown>) | undefined
     evaluating?: (() => void) | undefined
   } = {}
@@ -82,7 +83,7 @@ const setup = () => {
     realm: (id: string) => Effect.succeed(id),
     evaluate: (id: string, options: { readonly functionDeclaration: string; readonly awaitPromise: boolean }) =>
       Effect.andThen(
-        hooks.wait?.(id) ?? Effect.void,
+        hooks.wait?.(id, options.functionDeclaration) ?? Effect.void,
         Effect.promise(async () => {
           hooks.evaluating?.()
           const result = documents.get(id)!(`(${options.functionDeclaration})()`)
@@ -344,27 +345,85 @@ describe("PageClock and documents that open during an operation", () => {
       assert.strictEqual(run("frame", "Date.now()"), 1050)
     })))
 
-  it.effect("brings every document to the same time after interrupting a partly delivered pause", () =>
+  /** How long the pause takes to reach the page's own document: its frame has it at once. */
+  const delay = 300
+  const stops = ["sending the pause", "declaring", "sending the jump", "a timeout sending the jump"] as const
+  const pauses = [
+    { name: "an offset clock", mode: { mode: "offset", by: 0 }, ahead: 10_000, timers: [5000, 10_150] },
+    { name: "an offset clock already past the target", mode: { mode: "offset", by: 0 }, ahead: 100, timers: [50, 250] },
+    { name: "a fixed clock", mode: { mode: "fixed", at: 1000 }, ahead: 10_000, timers: [5000, 10_150] }
+  ] as const
+
+  /** What each document reads after `pauseAt`, stopped at `stop` if given, and then `adjust`. */
+  const pauseThenAdjust = (pause: (typeof pauses)[number], stop?: (typeof stops)[number]) =>
     Effect.scoped(Effect.gen(function*() {
       const { clock, hooks, open, run } = setup()
-      yield* clock.install({ mode: "offset", by: 0 })
+      yield* clock.install(pause.mode)
       open("frame")
-      // Neither timer is due in real time. Only the first is due at the target or 100 ms beyond it.
-      run("main", "var fired = []; setTimeout(() => fired.push(1), 5000); setTimeout(() => fired.push(2), 10200)")
-      // The pause reaches the page after a delay. The frame is still waiting when the caller interrupts.
-      const answered = yield* Deferred.make<void>()
-      hooks.wait = (id) => id === "frame" ? Effect.never : real(300)
-      hooks.answered = () => Deferred.succeed(answered, undefined)
-      const task = yield* Effect.forkChild(clock.pauseAt(Date.now() + 10000))
-      yield* Deferred.await(answered)
-      yield* Fiber.interrupt(task)
-      hooks.wait = undefined
-      hooks.answered = undefined
+      for (const id of ["main", "frame"]) {
+        run(
+          id,
+          `var fired = []; ${pause.timers.map((at) => `setTimeout(() => fired.push(${at}), ${at})`).join("; ")}`
+        )
+      }
+      const stopped = yield* Deferred.make<void>()
+      const stopHere = Deferred.succeed(stopped, undefined).pipe(Effect.andThen(Effect.never))
+      hooks.wait = (id, source) => {
+        const pausing = source.includes("clock.pause(")
+        const jumping = source.includes("clock.setTime(")
+        const late = pausing && id === "main" ? real(delay) : Effect.void
+        // The frame never gets this pause, and the caller gives up once the page has answered
+        if (stop === "sending the pause" && pausing && id === "frame") return Effect.never
+        if (stop === "sending the jump" && jumping) return stopHere
+        if (stop === "a timeout sending the jump" && jumping) {
+          return Effect.flatMap(Operation.record, (record) => record.bound(Effect.never))
+        }
+        return late
+      }
+      if (stop === "sending the pause") hooks.answered = () => Deferred.succeed(stopped, undefined)
+      if (stop === "declaring") hooks.declaring = () => stopHere
+      const target = run<number>("main", "Date.now()") + pause.ahead
+      if (stop === undefined) yield* clock.pauseAt(target)
+      else if (stop === "a timeout sending the jump") {
+        const error = yield* Effect.flip(clock.pauseAt(target).pipe(Deadline.within("1 second")))
+        assert(Deadline.isTimeout(error), String(error))
+      } else {
+        const task = yield* Effect.forkChild(clock.pauseAt(target))
+        yield* Deferred.await(stopped)
+        yield* Fiber.interrupt(task)
+      }
+      hooks.wait = hooks.answered = hooks.declaring = undefined
       yield* clock.adjust(100)
-      const now = open("later")
-      assert.deepStrictEqual([run("main", "Date.now()"), run("frame", "Date.now()")], [now, now])
-      assert.deepStrictEqual(run("main", "fired"), [1])
-      yield* clock.adjust(300)
-      assert.deepStrictEqual(run("main", "fired"), [1, 2])
-    })))
+      open("later")
+      return ["main", "frame", "later"].map((id) =>
+        run<string>(
+          id,
+          `JSON.stringify([Date.now(), performance.now() + performance.timeOrigin, typeof fired === "object" ? fired : []])`
+        )
+      ).map((read) => {
+        const [wall, performed, fired] = JSON.parse(read) as [number, number, Array<number>]
+        return { wall: wall - target, performed: performed - target, fired }
+      })
+    }))
+
+  for (const pause of pauses) {
+    for (const stop of stops) {
+      it.effect(`recovers ${pause.name} from a pauseAt stopped by ${stop}`, () =>
+        Effect.gen(function*() {
+          const expected = yield* pauseThenAdjust(pause)
+          const actual = yield* pauseThenAdjust(pause, stop)
+          // A frame the pause never reached runs on in real time until something does, past a target this close
+          const ranOn = stop === "sending the pause" && pause.ahead < delay
+          assert.deepStrictEqual(
+            actual.map(({ fired, wall }) => ({ wall, fired })),
+            expected.map(({ fired, wall }, i) => ({ wall, fired: ranOn && i === 1 ? [...pause.timers] : fired }))
+          )
+          // Each run pauses at its own real time, so what counts from there differs by a few milliseconds
+          for (const [i, document] of actual.entries()) {
+            const off = document.performed - expected[i]!.performed
+            assert(Math.abs(off) < 100, `document ${i}: performance time off by ${off}`)
+          }
+        }))
+    }
+  }
 })
