@@ -26,6 +26,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { inspect } from "node:util"
+import * as vm from "node:vm"
 import * as BrowsingContext from "../src/bidi-protocol/BrowsingContext.ts"
 import * as Script from "../src/bidi-protocol/Script.ts"
 import * as Deadline from "../src/Deadline.ts"
@@ -11936,6 +11937,41 @@ const preload = (source: string): Adapter.Declaration => ({
   timing: "beforeAuthorScript",
   after: []
 })
+
+it.effect("keeps the order of scripts in a document opened between Firefox preload commands", () =>
+  Effect.gen(function*() {
+    const native = new Map<string, string>()
+    const orders: Array<string> = []
+    let serial = 0
+    let changing = false
+    const root = {
+      send: (command: Protocol.Command<string, unknown, unknown>) =>
+        Effect.sync(() => {
+          const script = `P${++serial}`
+          if (command.method === "script.addPreloadScript") {
+            native.set(script, (command.params as { functionDeclaration: string }).functionDeclaration)
+          } else if (command.method === "script.removePreloadScript") {
+            native.delete((command.params as { script: string }).script)
+          }
+          // Start a fresh document after each command, running its preloads in registration order.
+          if (changing) {
+            const document = vm.createContext({ order: "" })
+            for (const source of native.values()) vm.runInContext(`(${source})()`, document)
+            orders.push(document.order)
+          }
+          return { script }
+        })
+    } as unknown as ProtocolClient.Session
+    const { state, page } = yield* withPage({}, {}, root)
+    const scope = { _tag: "Page", page: page.id } as const
+    yield* Declare.declare(state, { _tag: "UserContext", context: page.context.id }, preload("globalThis.order += 'a'"))
+    yield* Declare.declare(state, scope, preload("globalThis.order += 'b'"))
+    changing = true
+    yield* Declare.declare(state, scope, preload("globalThis.other = true"))
+    changing = false
+    assert.isNotEmpty(orders)
+    assert.deepStrictEqual(orders, orders.map(() => "ab"))
+  }))
 
 it.effect("serializes overlapping preload addition and removal against the latest registry", () =>
   Effect.gen(function*() {
