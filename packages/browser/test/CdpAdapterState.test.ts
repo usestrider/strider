@@ -1439,7 +1439,7 @@ describe("CDP input into an iframe that goes away", () => {
   for (
     const [title, why, answer] of [
       ["fails a tap whose frame crashes with both touches unanswered", "crashed", "Protocol"],
-      ["fails a tap whose connection is lost with both touches unanswered", "connectionLost", "Protocol"],
+      ["fails a tap whose connection is lost with both touches unanswered", "connectionLost", "ConnectionLost"],
       // The guard says whether the touch landed
       ["leaves a tap to the guard where its iframe goes with both touches unanswered", "detached", { presses: 1 }]
     ] as const
@@ -1478,9 +1478,9 @@ describe("CDP input into an iframe that goes away", () => {
         }
         yield* Deferred.succeed(over, undefined)
         const exit = yield* Fiber.join(running)
-        if (answer === "Protocol") {
+        if (typeof answer === "string") {
           const error = yield* Effect.flip(exit)
-          assert.strictEqual(error.reason._tag, answer)
+          assert.strictEqual(error.reason._tag === "Gone" ? error.reason.reason._tag : error.reason._tag, answer)
         } else assert.deepStrictEqual(yield* exit, answer)
         assert.deepStrictEqual(sent, ["child touchStart", "child touchEnd"])
         assert.deepStrictEqual(owedAfter(Input.make(), events), [])
@@ -2690,14 +2690,15 @@ describe("CDP input with modifiers that closes its page", () => {
     at: string,
     when: "under" | "after" | "unanswered" | "crashed",
     nth = 1,
-    startHeld = false
+    startHeld = false,
+    why: Protocol.SessionEnded["why"] = "detached"
   ) {
     // Whether the page was asked whether it is still there
     let asked = false
     let crash: () => void = () => {}
     const sent: Array<string> = []
     const ended = Deferred.makeUnsafe<never, Protocol.ProtocolError>()
-    const failure = new Protocol.ProtocolError({ reason: new Protocol.SessionEnded({ why: "detached" }) })
+    const failure = new Protocol.ProtocolError({ reason: new Protocol.SessionEnded({ why }) })
     let close: () => void = () => {}
     let closed = false
     let seen = 0
@@ -2846,6 +2847,84 @@ describe("CDP input with modifiers that closes its page", () => {
       const error = yield* Effect.flip(send(tap(Input.make(), ["Shift"])))
       assert.strictEqual(error.reason._tag, "Gone")
       assert.strictEqual(sent.at(-1), "touchEnd")
+    }).pipe(Effect.scoped))
+
+  for (const modifiers of [[], ["Shift"]] as const) {
+    const held = modifiers.length === 0 ? "" : ", with Shift"
+    for (
+      const [title, when] of [
+        ["under its key down", "under"],
+        ["before its release is written", "after"]
+      ] as const
+    ) {
+      it.effect(`completes a key press whose page closes ${title}${held}`, () =>
+        Effect.gen(function*() {
+          const { send, sent } = yield* setup("keyDown", when)
+          yield* send(enter(Input.make(), modifiers))
+          assert.strictEqual(sent.at(-1), "keyDown")
+        }).pipe(Effect.scoped))
+    }
+  }
+
+  it.effect("completes a character typed with AltGraph whose page closes under its key down", () =>
+    Effect.gen(function*() {
+      const { send, sent } = yield* setup("keyDown", "under")
+      yield* send(Input.type(Input.make(), "@", "de")!)
+      assert.deepStrictEqual(sent, ["rawKeyDown", "keyDown"])
+    }).pipe(Effect.scoped))
+
+  for (
+    const [title, events, expected] of [
+      ["Shift's own key down, before Enter's", () => enter(Input.make(), ["Shift"]), ["rawKeyDown"]],
+      ["the first stroke of a character that takes two", () => Input.type(Input.make(), "é", "de")!, ["rawKeyDown"]]
+    ] as const
+  ) {
+    it.effect(`fails as the page gone where it closes under ${title}`, () =>
+      Effect.gen(function*() {
+        const { send, sent } = yield* setup("rawKeyDown", "under")
+        const error = yield* Effect.flip(send(events()))
+        assert.strictEqual(error.reason._tag, "Gone")
+        assert.deepStrictEqual(sent, [...expected])
+      }).pipe(Effect.scoped))
+  }
+
+  it.effect("fails a key press as the page gone where it closes before its key down is written", () =>
+    Effect.gen(function*() {
+      const { close, send, sent } = yield* setup("never", "under")
+      close()
+      const error = yield* Effect.flip(send(enter(Input.make(), [])))
+      assert.strictEqual(error.reason._tag, "Gone")
+      assert.deepStrictEqual(sent, [])
+    }).pipe(Effect.scoped))
+
+  it.effect("completes a release sent alone whose page closes under it", () =>
+    Effect.gen(function*() {
+      const { send, sent } = yield* setup("keyUp", "under")
+      yield* send([Input.keyUp(Input.make(), Keys.definition("Enter")!)])
+      assert.deepStrictEqual(sent, ["keyUp"])
+    }).pipe(Effect.scoped))
+
+  it.effect("fails a key press whose key down times out while its page lives", () =>
+    Effect.gen(function*() {
+      const { send, sent } = yield* setup("keyDown", "unanswered")
+      const error = yield* Effect.flip(send(enter(Input.make(), [])))
+      assert.strictEqual(error.reason._tag === "Protocol" && error.reason.error.reason._tag, "NoReply")
+      assert.deepStrictEqual(sent, ["keyDown"])
+    }).pipe(Effect.scoped))
+
+  it.effect("fails a click when the model is lost under its release", () =>
+    Effect.gen(function*() {
+      const { send } = yield* setup("mouseReleased", "under", 1, false, "modelUnavailable")
+      const error = yield* Effect.flip(send(click(Input.make(), [])))
+      assert.strictEqual(error.reason._tag === "Gone" && error.reason.reason._tag, "ModelUnavailable")
+    }).pipe(Effect.scoped))
+
+  it.effect("completes a key press whose page crashes under its key down, without asking it", () =>
+    Effect.gen(function*() {
+      const { asked, send, sent } = yield* setup("keyDown", "crashed")
+      yield* send(enter(Input.make(), []))
+      assert.deepStrictEqual(sent, ["keyDown"])
+      assert.isFalse(asked())
     }).pipe(Effect.scoped))
 })
 
@@ -8722,13 +8801,7 @@ describe("CDP closed-shadow drag watching", () => {
       const lostError = yield* CdpInput.dispatchInput(state, page.id, [
         { _tag: "Mouse", type: "move", x: 30, y: 30, button: "left", buttons: 1, clickCount: 0, modifiers }
       ]).pipe(Effect.flip)
-      assert.strictEqual(lostError.reason._tag, "Protocol")
-      if (lostError.reason._tag === "Protocol") {
-        assert.strictEqual(lostError.reason.error.reason._tag, "SessionEnded")
-        if (lostError.reason.error.reason._tag === "SessionEnded") {
-          assert.strictEqual(lostError.reason.error.reason.why, "connectionLost")
-        }
-      }
+      assert.strictEqual(lostError.reason._tag === "Gone" && lostError.reason.reason._tag, "ConnectionLost")
     }).pipe(Effect.scoped))
 
   for (const arrival of ["inDrags", "inHeldAnnouncements"] as const) {
@@ -11873,6 +11946,13 @@ describe("CdpAdapter headers of a document response", () => {
               )
             }
           }
+          // A key's release is sent alone, not ordered, so it ends the same way either way
+          Object.assign(second, {
+            send: (command: Protocol.Command<string, unknown, void>) =>
+              (command.params as { readonly type?: string }).type === "keyUp"
+                ? second.sendOrdered([command])
+                : session.send(command)
+          })
           const state = { ...fixture.state, control: { ...control, session: () => second } }
           Targets.register(Kit.handlers<State.Event>()).apply("Target.attachedToTarget", {
             sessionId: second.key,
@@ -11925,6 +12005,13 @@ describe("CdpAdapter headers of a document response", () => {
               )
           }
         }
+        // A key's release is sent alone, not ordered, so it ends the same way either way
+        Object.assign(second, {
+          send: (command: Protocol.Command<string, unknown, void>) =>
+            (command.params as { readonly type?: string }).type === "keyUp"
+              ? second.sendOrdered([command])
+              : session.send(command)
+        })
         const state = { ...fixture.state, control: { ...control, session: () => second } }
         Targets.register(Kit.handlers<State.Event>()).apply("Target.attachedToTarget", {
           sessionId: second.key,

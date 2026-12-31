@@ -183,7 +183,11 @@ const finishCancel = Effect.fnUntraced(function*(state: State, page: PageEntry) 
   if (drag === undefined || (drag.canceling !== true && !drag.stale)) return
   const at = cancelPoint(state, drag) ?? { target: page.target, x: -1, y: -1 }
   yield* dragCancel(drag, at).pipe(
-    Effect.catch((error) => error.reason._tag === "NoReply" ? Effect.fail(Kit.protocolError(error)) : Effect.void)
+    Effect.catch((error) =>
+      error.reason._tag === "NoReply" || Kit.isLost(error)
+        ? Effect.fail(Kit.protocolError(error))
+        : Effect.void
+    )
   )
   if (state.drags.get(page.id) === drag) state.drags.delete(page.id)
 })
@@ -851,15 +855,17 @@ const frameDetached = Effect.fnUntraced(function*(
  * Whether the page is still there once a frame's session ended. A page can be closing before the model has word of
  * it. A call into its renderer is answered only after what that was doing, so an answer says the page was still
  * there, and only the page's session ending, as it does when the page closes or the connection is lost, says it is
- * not. Any other failure, as of the deadline on a busy page, is the call's own.
+ * not; `onEnded` gets that end's error. Any other failure, as of the deadline on a busy page, is the call's own.
  */
-const pageAnswers = (page: PageEntry) =>
+const pageAnswers = (page: PageEntry, onEnded?: (error: Protocol.ProtocolError) => void) =>
   Runtime.evaluate({ expression: "0" }).pipe(
     Protocol.on(page.target.session),
     Effect.as(true),
-    Effect.catch((failed) =>
-      failed.reason._tag === "SessionEnded" ? Effect.succeed(false) : Effect.fail(Kit.protocolError(failed))
-    )
+    Effect.catch((failed) => {
+      if (failed.reason._tag !== "SessionEnded") return Effect.fail(Kit.protocolError(failed))
+      onEnded?.(failed)
+      return Effect.succeed(false)
+    })
   )
 
 // Marks `events` acknowledged only when the post-dispatch delivery wait fails or is interrupted, never when
@@ -896,16 +902,22 @@ const isAccessKey = (state: State, { key, modifiers }: Extract<Adapter.InputEven
  * names its frames, where the named frame is the one unless it has gone. A page with no out-of-process frame below the
  * command's session costs no call. A release looks up nothing: at the point of the last held move it takes the frame
  * that move found, while that frame is there, and otherwise waits for its answer.
+ * A session that ended with the connection or the model lost ends no such wait: it says nothing of the command, which
+ * is left to fail or be answered.
  *
  * No input follows a drag that is to be canceled until Chromium has answered its `dragCancel`: where an earlier call's
  * `Escape` was cut short, the drag's press was lost, or the drag was announced after its release, the call sends it
  * first, and again after looking up the frame under a point, as the drag can be announced meanwhile.
  *
- * A gesture's own input is delivered once its last event, what comes before its modifiers are put back, is answered,
- * or is written and its session then ends; a tap's start must have been answered too, and a move with a button held
- * is delivered only once answered. From then on the page going completes the call, whichever later step finds it
- * gone. Before that, the call fails with the page gone. A crashed iframe isn't an ended session: its crash fails what
- * waits on it, and is no delivery of the input, except of the call's last command.
+ * A gesture's own input is delivered once its last event is answered, or is written and its session then ends. That
+ * event is the last before the gesture's modifiers are put back, leaving out the release of a key the call pressed:
+ * a key press is delivered at its key down, a character of several strokes at its last key down, and a release sent
+ * alone at itself. A tap's start must have been answered too, and a move with a button held is delivered only once
+ * answered. From then on the page going completes the call, whichever later step finds it
+ * gone. Before that, the call fails with the page gone. A lost connection or model never completes a call, delivered or
+ * not: neither says anything of the page, so the call fails with that as the reason the page is gone. A browser known
+ * to have closed or exited took its pages with it. A crashed iframe isn't an ended session: its crash fails what waits
+ * on it, and is no delivery of the input, except of the call's last command.
  *
  * A mouse, wheel, or touch command for a frame whose renderer has crashed isn't written: the call fails as where a
  * command waiting on the crash does, and owes no release of what that frame held.
@@ -953,16 +965,19 @@ export const dispatchInput = Effect.fnUntraced(
             return found
           })
         )
-    // The page's own session ending under a command is the page gone, for the reason the page ends with; a frame's
-    // session ending while the page lives is the protocol's error, which its detaching takes back below
+    // The page's own session ending under a command fails as the page gone, for the reason it ends with; a frame's
+    // session ending alone is the protocol's error, which its detaching takes back below
     const protocol = (session: ProtocolClient.Session) => <A, R>(effect: Effect.Effect<A, Protocol.ProtocolError, R>) =>
-      Effect.mapError(effect, (error) =>
-        error.reason._tag === "SessionEnded" && session === page.target.session
-          ? Kit.gone({ _tag: "Page", id: page.id }, pageEnd(state, page, error))
-          : Kit.protocolError(error))
-    // The gesture's own last event: what follows it only puts its modifiers back
-    const finalEvent = events.findLast((event) => !Gestures.restores(event))
-    // The gesture's last event was answered, or was written and its session then ended: the page took it, and its
+      Effect.mapError(
+        effect,
+        (error) =>
+          error.reason._tag === "SessionEnded" && session === page.target.session
+            ? Kit.gone({ _tag: "Page", id: page.id }, pageEnd(state, page, error))
+            : Kit.protocolError(error)
+      )
+    // What follows it only releases the gesture's keys and puts its modifiers back
+    const finalEvent = Gestures.finalEvent(events)
+    // That event was answered, or was written and its session then ended: the page took it, and its
     // handler ended the session, as a release whose handler closes the page does. Chromium never replies to such a
     // command, so the write is the evidence it was delivered. From then on the page's end is the input's outcome
     let delivered = false
@@ -991,6 +1006,7 @@ export const dispatchInput = Effect.fnUntraced(
             // A crashed iframe fails what waits on it and keeps its session, which says nothing of the input. A call's
             // last command still counts, as its session ending does
             delivered ||= written && error.reason._tag === "SessionEnded" &&
+              Kit.isPageGone(pageEnd(state, page, error)) &&
               (error.reason.why !== "crashed" || session === page.target.session || event === events.at(-1))
           })
         ),
@@ -1029,7 +1045,9 @@ export const dispatchInput = Effect.fnUntraced(
             // Only the final pair's written release is terminal: if its handler closes the page, Chromium drops
             // its reply, so the write is the evidence the gesture completed. An earlier pair's SessionEnded leaves
             // the remaining clicks unsent and fails as Gone.
-            (error) => final && releaseWritten && error.reason._tag === "SessionEnded",
+            (error) =>
+              final && releaseWritten && error.reason._tag === "SessionEnded" &&
+              Kit.isPageGone(pageEnd(state, page, error)),
             () =>
               Effect.sync(() => {
                 terminal = true
@@ -1128,7 +1146,9 @@ export const dispatchInput = Effect.fnUntraced(
     // answers it if that frame goes first. A session that ends fails its own commands, but one sent on a session above
     // the frame's hears nothing, so a held move or a release is watched here: it stops waiting once that frame's
     // session ends or its renderer crashes, which counts as sent. This works around Chromium
-    const gone = (target: TargetEntry) => target.ended || rendererGone(target)
+    // A session that ended with the connection or the model lost says nothing of what was sent above it, which is
+    // left to fail or be answered
+    const gone = (target: TargetEntry) => target.ended && target.lost !== true || rendererGone(target)
     const below = (target: TargetEntry, on: TargetEntry) =>
       target.targetId !== on.targetId &&
       (on.targetId === page.target.targetId ||
@@ -1751,11 +1771,20 @@ export const dispatchInput = Effect.fnUntraced(
         if (!delivered) return yield* Effect.fail(error)
         // The page's own session ended under a command, or else an iframe's ended, as it does when the page closes
         const lost = frameLost(error)
-        const gone = error.reason._tag === "Gone" ||
-          (lost !== "crashed" && error.reason._tag === "Protocol" &&
-            error.reason.error.reason._tag === "SessionEnded" &&
-            (page.ended || !(yield* pageAnswers(page).pipe(Effect.orElseSucceed(() => true)))))
-        if (!gone) return yield* Effect.fail(error)
+        if (error.reason._tag === "Gone") {
+          if (!Kit.isPageGone(error.reason.reason)) return yield* Effect.fail(error)
+        } else {
+          if (
+            lost === "crashed" || error.reason._tag !== "Protocol" || error.reason.error.reason._tag !== "SessionEnded"
+          ) return yield* Effect.fail(error)
+          let ended: Protocol.ProtocolError | undefined
+          const answers = !page.ended && (yield* pageAnswers(page, (failed) => {
+            ended = failed
+          }).pipe(Effect.orElseSucceed(() => true)))
+          if (answers) return yield* Effect.fail(error)
+          const reason = pageEnd(state, page, ended)
+          if (!Kit.isPageGone(reason)) return yield* Effect.fail(Kit.gone({ _tag: "Page", id: page.id }, reason))
+        }
         terminal = true
       }))
     )
@@ -1763,7 +1792,26 @@ export const dispatchInput = Effect.fnUntraced(
       yield* waitInputDelivered(state, "Input.dispatchInput", events)
     }
     if (frameEnded) return { presses }
-  }
+  },
+  (effect, state, id) =>
+    Kit.reportingLost(
+      effect,
+      id,
+      state,
+      state.endedPages,
+      // A lost model was the page's where its own session ended with it. The command fails ahead of the model's word
+      // of that end, so ask the session, unless the model has already ended the page and recorded why
+      Effect.suspend(() => {
+        const page = state.pages.get(id)
+        return page === undefined
+          ? Effect.succeed(state.endedPages.get(id)?._tag === "ModelUnavailable")
+          : pageAnswers(page).pipe(
+            Effect.map((answers) => !answers),
+            // A question that fails says nothing of the page, so the command's failure stands
+            Effect.orElseSucceed(() => false)
+          )
+      })
+    )
 )
 
 export const contentFrame = Effect.fnUntraced(function*(state: State, node: Adapter.NodeBinding) {

@@ -1014,6 +1014,7 @@ const endTarget = (state: State, target: TargetEntry, reason: Protocol.SessionEn
   // The protocol client fails pending commands at session end. A successful reply on that session arrived earlier.
   if (frame !== undefined) beforeUnloadRendererEnding(state, frame, target, Infinity)
   target.ended = true
+  if (reason.why === "connectionLost" || reason.why === "modelUnavailable") target.lost = true
   if (target.workerReady !== undefined) Deferred.doneUnsafe(target.workerReady, Effect.void)
   Deferred.doneUnsafe(target.rendererChecked ??= Deferred.makeUnsafe(), Effect.void)
   release(target)

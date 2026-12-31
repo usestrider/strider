@@ -219,6 +219,12 @@ export interface Keyboard {
    * `"Shift"`, `"Control"`, `"Alt"`, and `"Meta"` press the left-hand keys. The numeric keypad types with Num Lock
    * on, so `"Numpad1"` types `1`. A letter's code types what the context's layout puts there.
    *
+   * **Gotchas**
+   *
+   * When the pressed key's own `keydown` handler closes the page, the press completes on Chromium. On Firefox and
+   * stock WebKit it can fail with `TargetGone`, though the page got the key, since the page goes before the key's
+   * release. A page that closes on a modifier or a dead key pressed before it fails the press.
+   *
    * **Example** (Closing a menu with Escape)
    *
    * ```ts import.meta.vitest

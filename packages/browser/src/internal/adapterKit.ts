@@ -135,6 +135,44 @@ export const isLost = (error: Protocol.ProtocolError): boolean =>
   (error.reason.why === "connectionLost" || error.reason.why === "modelUnavailable")
 
 /**
+ * Whether a page that ended for `reason` is gone, which alone lets input skip what is left of it. A lost connection or
+ * model says nothing of the page, which a remote browser may still run with a key or button held.
+ */
+export const isPageGone = (reason: Target.CloseReason): boolean =>
+  reason._tag !== "ConnectionLost" && reason._tag !== "ModelUnavailable"
+
+/** `page` gone under a command that failed with the connection or the model lost, for the reason it ended with. */
+export const goneLost = (
+  page: Target.NavigableId,
+  ending: Ending,
+  ended: Target.CloseReason | undefined,
+  error: Protocol.ProtocolError
+): Adapter.AdapterError => gone({ _tag: "Page", id: page }, ended ?? sessionEndReason(ending, error)!)
+
+/**
+ * Reports a failure with a lost connection or model as `page` gone, keeping its `unsent` mark, so no command of an
+ * operation on a page needs to do so itself. `ownModel` says whether a lost model was the page's: a model that lost
+ * less than the page, such as one of its frames, leaves the failure as it is.
+ */
+export const reportingLost = <A, R, R2 = never>(
+  effect: Effect.Effect<A, Adapter.AdapterError, R>,
+  page: Target.NavigableId,
+  ending: Ending,
+  endedPages: ReadonlyMap<string, Target.CloseReason>,
+  ownModel: Effect.Effect<boolean, never, R2> = Effect.succeed(true)
+): Effect.Effect<A, Adapter.AdapterError, R | R2> =>
+  Effect.catch(effect, (failure) => {
+    if (failure.reason._tag !== "Protocol" || !isLost(failure.reason.error)) return Effect.fail(failure)
+    const error = failure.reason.error
+    const connection = error.reason._tag === "SessionEnded" && error.reason.why === "connectionLost"
+    return Effect.flatMap(connection ? Effect.succeed(true) : ownModel, (lost) => {
+      if (!lost) return Effect.fail(failure)
+      const reported = goneLost(page, ending, endedPages.get(page), error)
+      return Effect.fail(failure.unsent === true ? Adapter.unsent(reported) : reported)
+    })
+  })
+
+/**
  * Whether a command failed because what it was sent to had ended on its own: its session, but neither its renderer's
  * crash, which it can be reloaded from, nor the connection or the model, which are everything's loss.
  */

@@ -395,6 +395,8 @@ export interface TargetEntry {
    */
   unconfirmedScripts?: Set<string> | undefined
   ended: boolean
+  /** Whether its session ended with the connection or the model lost, which says nothing of the target itself. */
+  lost?: boolean | undefined
   /** Original renderer dimensions, retained until restoration completes; null means the original is unknown. */
   viewport?: { readonly width: number; readonly height: number } | null | undefined
   /** For a page: the browser window that holds it, once read. */

@@ -1587,6 +1587,106 @@ describe("BiDi input that closes its page", () => {
     assert.strictEqual(error !== undefined && "reason" in error ? error.reason._tag : undefined, "Gone")
   }
 
+  /**
+   * Dispatches `events` where the connection drops under the first command `under` picks: the command fails with the
+   * session's end, after the adapter has removed its pages or before it has.
+   */
+  const dropping = Effect.fnUntraced(function*(
+    events: ReadonlyArray<object>,
+    under: (actions: ReadonlyArray<string>) => boolean,
+    removed: "before" | "after",
+    why: "connectionLost" | "modelUnavailable" = "connectionLost",
+    // What a launched browser's process is known to have ended as, when its connection drops
+    processEnd?: L1Target.CloseReason
+  ) {
+    let adapter: BidiState.State
+    const { page, state } = yield* crossSiteFrame((command, event) =>
+      Effect.gen(function*() {
+        if (command.method !== "input.performActions") return yield* unfocused(command, event)
+        if (!under(command.params.actions[0].actions.map((each: { type: string }) => each.type))) return {}
+        adapter.processEnd = processEnd
+        if (removed === "before") {
+          for (const navigable of Array.from(adapter.navigables.values())) {
+            if (navigable.parent === undefined) {
+              Tree.removeNavigable(adapter, navigable, processEnd ?? new L1Target.ConnectionLost({}), "test")
+            }
+          }
+          yield* adapter.buffer.flush
+        }
+        return yield* Effect.fail(new Protocol.ProtocolError({ reason: new Protocol.SessionEnded({ why }) }))
+      })
+    )
+    adapter = state
+    return yield* dispatchInput(state, page.id, events as ReadonlyArray<Adapter.InputEvent>, undefined, [page.id])
+      .pipe(Effect.exit)
+  })
+
+  const lifting = (actions: ReadonlyArray<string>) => actions.join() === "pointerUp"
+  const clicking = (actions: ReadonlyArray<string>) => actions.includes("pointerUp")
+  const releasingKey = (actions: ReadonlyArray<string>) => actions.includes("keyUp")
+
+  for (const removed of ["before", "after"] as const) {
+    for (
+      const [title, events, under] of [
+        ["a tap's touch up", tap, lifting],
+        ["a tap's touch up, with Shift", shiftTap, lifting],
+        ["Shift's release, after its click was answered", shiftClick, releasingKey],
+        ["a click", click, clicking]
+      ] as const
+    ) {
+      it.effect(`fails ${title} when the connection drops under it, pages removed ${removed} it fails`, () =>
+        Effect.gen(function*() {
+          const exit = yield* dropping(events, under, removed)
+          assert.isTrue(Exit.isFailure(exit), "the input succeeded")
+          const error = Option.getOrThrow(Exit.findErrorOption(exit))
+          assert.strictEqual(error.reason._tag === "Gone" && error.reason.reason._tag, "ConnectionLost", error.message)
+        }))
+    }
+  }
+
+  for (const removed of ["before", "after"] as const) {
+    it.effect(`fails an unanswered click as the browser gone when it exits, pages removed ${removed} it fails`, () =>
+      Effect.gen(function*() {
+        const exited = new L1Target.BrowserClosed({})
+        const exit = yield* dropping(click, clicking, removed, "connectionLost", exited)
+        const error = Option.getOrThrow(Exit.findErrorOption(exit))
+        assert.strictEqual(error.reason._tag === "Gone" && error.reason.reason._tag, "BrowserClosed", error.message)
+      }))
+  }
+
+  it.effect("fails a click as the model lost when it is lost under it", () =>
+    Effect.gen(function*() {
+      const exit = yield* dropping(click, clicking, "after", "modelUnavailable")
+      const error = Option.getOrThrow(Exit.findErrorOption(exit))
+      assert.strictEqual(error.reason._tag === "Gone" && error.reason.reason._tag, "ModelUnavailable", error.message)
+    }))
+
+  it.effect("fails a click as the page gone when the connection drops under its lookup, with nothing sent", () =>
+    Effect.gen(function*() {
+      const sent: Array<string> = []
+      const { page, state } = yield* crossSiteFrame((command) =>
+        Effect.suspend(() => {
+          sent.push(command.method)
+          return Effect.fail(
+            new Protocol.ProtocolError({ reason: new Protocol.SessionEnded({ why: "connectionLost" }) })
+          )
+        })
+      )
+      // Input that names no frame looks up what is under its point before it writes anything
+      const error = yield* Effect.flip(
+        dispatchInput(state, page.id, click as unknown as ReadonlyArray<Adapter.InputEvent>)
+      )
+      assert.notInclude(sent, "input.performActions")
+      assert.strictEqual(error.reason._tag === "Gone" && error.reason.reason._tag, "ConnectionLost", error.message)
+      assert.isTrue(error.unsent)
+    }))
+
+  it.effect("completes a Shift-click whose page closes before Shift's release", () =>
+    Effect.gen(function*() {
+      const { exit } = yield* dispatching("page", shiftClick, closedBefore((action) => action === "keyUp"))
+      succeeded(exit)
+    }))
+
   for (const into of ["page", "frame"] as const) {
     it.effect(`completes a tap in the ${into} whose touch down closes the page`, () =>
       Effect.gen(function*() {
