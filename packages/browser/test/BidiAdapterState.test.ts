@@ -12396,7 +12396,12 @@ describe("BiDi refused body reads", () => {
     failure: () => Protocol.ProtocolError,
     options: { readonly fromCache?: boolean; readonly forgotten?: boolean; readonly side?: "request" } = {}
   ) {
-    const { state } = yield* withPage({}, { "network.getData": failure })
+    const { page, state } = yield* withPage({}, { "network.getData": failure })
+    state.registry.add({ _tag: "Page", page: page.id }, {
+      _tag: "BodyCollection",
+      bodies: [options.side ?? "response"],
+      maxBytes: 100
+    }, state.ids.registration())
     const handlers = Network.register(Kit.handlers<State.Event>())
     const params = {
       context: "C1",
@@ -12435,6 +12440,40 @@ describe("BiDi refused body reads", () => {
     assert(error.reason._tag === "Unsupported", error.message)
     return error.reason
   })
+
+  it.effect("does not blame a missing collection when Firefox has no data for a covered page", () =>
+    Effect.gen(function*() {
+      const reason = yield* read(notFound)
+      assert.notInclude(reason.hint, "nothing was collecting")
+    }))
+
+  it.effect("limits the cache hint to the missing body", () =>
+    Effect.gen(function*() {
+      const reason = yield* read(notFound, { fromCache: true })
+      assert.notInclude(reason.hint, "Firefox keeps no body for a response served from its cache")
+    }))
+
+  it.effect("does not report an aborted collection as dropped to make room", () =>
+    Effect.gen(function*() {
+      const reason = yield* read(refusal(
+        "unavailable network data",
+        "Network data content for request id 1 and DataType response is unavailable (reason: aborted)"
+      ))
+      assert.strictEqual(reason.capability, "body.refused")
+      assert.notInclude(reason.hint, "make room")
+    }))
+
+  it.effect("keeps URL query values out of a refusal hint", () =>
+    Effect.gen(function*() {
+      const reason = yield* read(refusal("unknown error", "Cannot read https://site.test/data?token=private-value"))
+      assert.notInclude(reason.hint, "private-value")
+    }))
+
+  it.effect("gives a complete hint when Firefox sends an empty message", () =>
+    Effect.gen(function*() {
+      const reason = yield* read(refusal("unknown error", ""))
+      assert.notMatch(reason.hint, /:\s*$/)
+    }))
 
   for (
     const [name, failure, options, capability] of [
