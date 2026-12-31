@@ -1,10 +1,18 @@
 import { assert, it } from "@effect/vitest"
-import { Browser, Deadline, NetworkConnection, Subscription, Target } from "@usestrider/browser"
+import {
+  Browser,
+  Deadline,
+  NetworkConnection,
+  Subscription,
+  Target,
+  type WebSocketObservation
+} from "@usestrider/browser"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as Option from "effect/Option"
+import * as Scope from "effect/Scope"
 import * as Adapter from "../src/internal/adapter.ts"
 import * as Events from "../src/internal/events.ts"
 import * as Handles from "../src/internal/handles.ts"
@@ -362,3 +370,68 @@ it.effect("goes on to the next document when the browser rejects an observation'
       })
   )
 })
+
+for (const when of ["before", "during"] as const) {
+  it.effect(`releases observation resources once when the browser shuts down ${when} removal`, () =>
+    Effect.gen(function*() {
+      const outer = yield* Effect.scope
+      const retained = yield* Deferred.make<WebSocketObservation.Registration>()
+      const started = yield* Deferred.make<void>()
+      const walking = yield* Deferred.make<void>()
+      const removed = yield* Deferred.make<void>()
+      const released: Array<string> = []
+      const record = (name: string) =>
+        Effect.sync(() => {
+          released.push(name)
+        })
+      yield* harness(
+        (getBridge) =>
+          Effect.gen(function*() {
+            const context = yield* Browser.newContext()
+            const registration = yield* context.observeWebSockets({ implementation: "script" })
+            yield* Deferred.succeed(retained, registration)
+            const bridge = getBridge()
+            yield* Scope.addFinalizer(bridge.scope, record("bridge"))
+            for (const id of ["first", "second"]) {
+              const realm = Target.RealmId.make(id)
+              yield* bridge.captured(realm, `handle-${id}` as Adapter.HandleId)
+              assert.isTrue(bridge.receive(
+                realm,
+                Deferred.succeed(started, undefined).pipe(Effect.andThen(Effect.never)),
+                { _tag: "Worker", realm },
+                { isAlive: () => true, release: record(`payload-${id}`) }
+              ))
+            }
+            // One payload is in use, the other still queued when the browser layer closes.
+            yield* Deferred.await(started)
+            if (when === "during") {
+              yield* registration.remove.pipe(Deferred.into(removed), Effect.forkIn(outer))
+              yield* Deferred.await(walking)
+            }
+          }),
+        () => Deferred.succeed(walking, undefined).pipe(Effect.andThen(Effect.never)),
+        {
+          capture: false,
+          onUnregister: record("registration"),
+          releaseHandles: (handles) =>
+            Effect.sync(() => {
+              released.push(...handles)
+            })
+        }
+      )
+      if (when === "during") yield* Deferred.await(removed)
+      else assert.deepStrictEqual(released, [])
+      const registration = yield* Deferred.await(retained)
+      yield* registration.remove
+      yield* registration.remove
+      assert.strictEqual(yield* Deferred.isDone(walking), when === "during")
+      assert.deepStrictEqual(released.sort(), [
+        "bridge",
+        "handle-first",
+        "handle-second",
+        "payload-first",
+        "payload-second",
+        "registration"
+      ])
+    }))
+}
