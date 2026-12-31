@@ -56,6 +56,7 @@ import {
 import * as HostBridge from "./hostBridge.ts"
 import * as Input from "./input.ts"
 import { frameDocument, targetKind } from "./mapping.ts"
+import * as Moving from "./moving.ts"
 import { handOver } from "./network.ts"
 import { mayMissExtraInfo, releaseHeld, reportReadiness } from "./responses.ts"
 import {
@@ -793,6 +794,7 @@ const dropTargetState = (
   for (const [key, carried] of state.carried) {
     if (carried.target === target) {
       state.carried.delete(key)
+      if (carried.letGo === "aborted") Moving.failed(state, key)
       droppedCarried = true
     }
   }

@@ -23,6 +23,7 @@ import * as ProtocolClient from "../protocolClient.ts"
 import * as Proxy from "../proxy.ts"
 import * as StatusPhrases from "../statusPhrases.ts"
 import * as Urls from "../urls.ts"
+import * as Carried from "./carried.ts"
 import { carryIntercepts } from "./declare.ts"
 import * as Input from "./input.ts"
 import { failReasons, fetchHeaders, postData, resourceTypes } from "./mapping.ts"
@@ -32,6 +33,7 @@ import {
   type Attribution,
   type BeforeUnloadAttempt,
   beforeUnloadRendererGone,
+  type CarriedChange,
   credentialsScope,
   dropPendingEntry,
   endObligations,
@@ -39,6 +41,7 @@ import {
   type FrameEntry,
   frameOf,
   hasDedicatedWorkers,
+  letGoOf,
   type NavigationEntry,
   type ObligationEntry,
   pendingHop,
@@ -275,8 +278,9 @@ const onlyForWorkerScripts = (state: State, target: TargetEntry, params: Fetch.R
  * Handles a pause. Whether a request is the browser's own ask for the site's icon (`Urls.siteIcon`) only its `Network`
  * event says, with its type and initiator: a pause names no initiator, and its resource type differs from the
  * event's, as a page's `<embed>` of an image is `Other` here and `Image` there. A pause of a request that event left
- * unreported goes on unseen. An icon-path pause without its Network event waits for it. A routed page or frame pause
- * also waits when a dedicated worker could report the matching hop on its own session. Both waits require intact
+ * unreported goes on unseen. An icon-path pause without its Network event waits for it, and a routed page or frame
+ * pause also waits when a dedicated worker could report the matching hop on its own session. Neither waits for a
+ * request the page has let go of (`letGoOf`), whose later hops no session reports. Both waits require intact
  * observation of request events. A pause resumed from a wait (`decided`) uses the attribution available then.
  */
 const paused = (
@@ -316,7 +320,12 @@ const paused = (
   const known = networkId === undefined ? undefined : requestOfPause(state, target, networkId)
   const key = networkId === undefined ? undefined : requestKey(target, networkId)
   const canWait = !decided && target.requestEventGap !== true
-  if (canWait && key !== undefined && known === undefined && Urls.iconPath(params.request.url)) {
+  // A redirect of a request the page has let go gets no Network event, so its chain's record, `known`, says whose it
+  // is. Where the request history has dropped that too, a carried change marked as let go says as much
+  const released = known !== undefined
+    ? letGoOf(known) !== undefined
+    : networkId !== undefined && state.carried.get(networkId)?.letGo !== undefined
+  if (canWait && !released && key !== undefined && known === undefined && Urls.iconPath(params.request.url)) {
     state.undecidedPauses.set(key, {
       target,
       reason: "icon",
@@ -363,7 +372,7 @@ const paused = (
   // A page or frame's Fetch pause can name its own frame even for a worker's request. Only a matching Network
   // event in the shared request scope can establish the worker. The two sessions can deliver it in either order.
   if (
-    canWait && wanted && request === undefined && key !== undefined &&
+    canWait && wanted && !released && request === undefined && key !== undefined &&
     (target.kind === "page" || target.kind === "iframe") &&
     hasDedicatedWorkers(state, target)
   ) {
@@ -399,6 +408,9 @@ const paused = (
         queue.push(attribution)
       }
     }
+    // No event will adopt a released request's hop. It stays queued while it can pause again, for its response or a
+    // challenge, until Chromium lets go of a changed request (`carried.ts`) or the request history drops the key
+    if (released) state.retire(key)
   }
   if (attribution !== undefined) {
     attribution.fetchId = params.requestId
@@ -459,7 +471,9 @@ const paused = (
     params.request,
     params.resourceType,
     params.frameId,
-    request,
+    // A worker's request names no frame, so its record is what says it isn't the frame the pause names. A frame's own
+    // goes on being named by the pause, which no longer knows one that has been removed
+    request ?? (released && known?.frame === undefined ? known : undefined),
     target,
     carried
   )
@@ -499,8 +513,11 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     .on(Fetch.requestPaused, (params, { state, target }) => {
       if (target === undefined) {
         const owner = Moving.movedTo(state, params)
-        if (owner !== undefined) paused(state, owner, params, false, false, state.root())
-        else {
+        if (owner !== undefined) {
+          Carried.paused(state, owner, state.root(), params)
+          paused(state, owner, params, false, false, state.root())
+        } else {
+          Carried.passed(state, state.root(), params)
           state.buffer.later(
             Fetch.continueRequest({ requestId: params.requestId }).pipe(Protocol.on(state.root()))
           )
@@ -509,6 +526,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         return
       }
       Moving.ownPause(state, target, params)
+      Carried.paused(state, target, target.session, params)
       const held = heldFor(state, target, params)
       if (held === undefined) return paused(state, target, params)
       const fromCatchAll = hasCatchAll(state, target) ||
@@ -898,7 +916,20 @@ const decide = (
       // Each later hop of the chain carries the change, so every request pauses until the chain ends, whatever
       // its URL: a pattern can't say which URL a redirect goes to
       const networkId = obligation.networkId
-      const entry = { target: obligation.target, change }
+      // The page can have let go of it while the route was deciding, which a change this one replaces may be all that
+      // knows. A later hop of a request with no record left is one too, and nothing would mark it after
+      const reported = state.requests.get(requestKey(obligation.target, networkId))
+      const entry: CarriedChange = {
+        target: obligation.target,
+        change,
+        pause: { session: obligation.through ?? obligation.target.session, requestId: obligation.requestId },
+        letGo: state.carried.get(networkId)?.letGo ??
+          (reported !== undefined
+            ? letGoOf(reported)
+            : obligation.attribution?.redirectedFrom !== undefined
+            ? "committed"
+            : undefined)
+      }
       state.carried.set(networkId, entry)
       // Before the request is continued, so the browser's session pauses its redirect too
       if (obligation.through !== undefined) Moving.sync(state)

@@ -33,6 +33,7 @@ import * as Declare from "../src/internal/cdpAdapter/declare.ts"
 import * as Evaluation from "../src/internal/cdpAdapter/evaluation.ts"
 import * as Geometry from "../src/internal/cdpAdapter/geometry.ts"
 import * as CdpInput from "../src/internal/cdpAdapter/input.ts"
+import * as Moving from "../src/internal/cdpAdapter/moving.ts"
 import * as Navigation from "../src/internal/cdpAdapter/navigation.ts"
 import * as Network from "../src/internal/cdpAdapter/network.ts"
 import * as Obligations from "../src/internal/cdpAdapter/obligations.ts"
@@ -19534,6 +19535,646 @@ describe("CDP popup opener reservations", () => {
 })
 
 describe("CDP carried header lifetime", () => {
+  /** A routed fetch continued with a header, on a browser that has the interception jobs in `jobs`. */
+  const continued = Effect.fnUntraced(function*() {
+    const jobs = new Set(["job-1.0"])
+    const asked: Array<string> = []
+    const answered: Array<unknown> = []
+    const wire = {
+      ...session,
+      start: () => Effect.succeed(Effect.succeed({})),
+      send: (command: { method: string; params: { requestId?: string } }) =>
+        Effect.suspend(() => {
+          if (command.method === "Fetch.continueWithAuth") answered.push(command.params)
+          if (command.method !== "Fetch.getResponseBody") return Effect.succeed({})
+          asked.push(command.params.requestId!)
+          return Effect.fail(
+            new Protocol.ProtocolError({
+              reason: new Protocol.Rejected({
+                method: command.method,
+                reason: "InvalidArgument",
+                code: -32000,
+                description: jobs.has(command.params.requestId!)
+                  ? "Can only get response body on HeadersReceived pattern matched requests."
+                  : "Invalid InterceptionId."
+              })
+            })
+          )
+        })
+    } as unknown as ProtocolClient.Session
+    const { facts, state, page, target } = yield* withPage(wire)
+    Object.assign(target, { page })
+    state.targets.set(wire, target)
+    yield* Declare.declare(state, { _tag: "Page", page: page.id }, {
+      _tag: "Intercept",
+      patterns: [`${origin}/carry`],
+      phases: ["request"]
+    })
+    const handlers = Navigation.register(Obligations.register(Network.register(Kit.handlers<State.Event>())))
+    const event = { state, target, received: 0 }
+    const settle = Effect.gen(function*() {
+      for (let turn = 0; turn < 10; turn++) {
+        yield* state.buffer.flush
+        yield* Effect.yieldNow
+      }
+    })
+    const pause = (
+      id: string,
+      url: string,
+      networkId: string,
+      redirectedRequestId?: string,
+      responseStatusCode?: number
+    ) =>
+      Effect.suspend(() => {
+        handlers.apply("Fetch.requestPaused", {
+          requestId: id,
+          redirectedRequestId,
+          responseStatusCode,
+          networkId,
+          frameId: "T1",
+          resourceType: "Fetch",
+          request: sent(url).request
+        }, event)
+        return settle
+      })
+    const fail = (canceled: boolean) =>
+      Effect.suspend(() => {
+        handlers.apply("Network.loadingFailed", {
+          requestId: "R",
+          timestamp: 2,
+          type: "Fetch",
+          errorText: "net::ERR_ABORTED",
+          canceled
+        }, event)
+        return settle
+      })
+    /** A request the route continues with the header. */
+    const change = Effect.fnUntraced(function*(id: string, networkId: string) {
+      handlers.apply("Network.requestWillBeSent", { ...sent(`${origin}/carry`), requestId: networkId }, event)
+      yield* pause(id, `${origin}/carry`, networkId)
+      const held = [...state.obligations.values()].find((entry) =>
+        entry._tag === "PausedRequest" && entry.requestId === id
+      )!
+      yield* Obligations.resolve(state, held.id, {
+        _tag: "Continue",
+        overrides: Option.some({ headers: { "x-carry": "1" } })
+      })
+    })
+    /** The frame commits another document, with no report of what it leaves behind. */
+    const commit = Effect.suspend(() => {
+      handlers.apply("Page.frameNavigated", {
+        frame: { id: "T1", loaderId: "second", url: origin, securityOrigin: origin, mimeType: "text/html" },
+        type: "Navigation"
+      }, event)
+      return settle
+    })
+    /** The frame moves, and the browser's session waits for the request's redirects. */
+    const moving = Effect.suspend(() => {
+      state.moves.set("T1", { target, page, done: true, loader: "moved", waiting: new Map([["R", "T1"]]) })
+      Moving.sync(state)
+      return settle
+    })
+    yield* change("job-1.0", "R")
+    assert.isTrue(target.catchesAllRequests)
+    return {
+      answered,
+      asked,
+      change,
+      commit,
+      event,
+      facts,
+      fail,
+      handlers,
+      jobs,
+      moving,
+      page,
+      pause,
+      settle,
+      state,
+      target,
+      wire
+    }
+  })
+
+  it.effect("drops an aborted request's change where the browser no longer has the request", () =>
+    Effect.gen(function*() {
+      const { asked, fail, jobs, state, target } = yield* continued()
+      jobs.clear()
+      yield* fail(true)
+      // The hop asked about, then the one a redirect would have moved it to
+      assert.deepStrictEqual(asked, ["job-1.0", "job-1.1"])
+      assert.strictEqual(state.carried.size, 0)
+      assert.isFalse(target.catchesAllRequests)
+    }).pipe(Effect.scoped))
+
+  it.effect("keeps an aborted request's change while the browser has it, asking again at each pause", () =>
+    Effect.gen(function*() {
+      const { fail, jobs, pause, state, target } = yield* continued()
+      yield* fail(true)
+      yield* pause("job-2.0", `${origin}/unrelated`, "other")
+      assert.strictEqual(state.carried.size, 1)
+      assert.isTrue(target.catchesAllRequests)
+      jobs.clear()
+      yield* pause("job-3.0", `${origin}/unrelated`, "another")
+      assert.strictEqual(state.carried.size, 0)
+      assert.isFalse(target.catchesAllRequests)
+    }).pipe(Effect.scoped))
+
+  it.effect("keeps the change where a redirect has moved the request to a hop whose pause hasn't arrived", () =>
+    Effect.gen(function*() {
+      const { fail, jobs, pause, state } = yield* continued()
+      yield* fail(true)
+      jobs.delete("job-1.0")
+      jobs.add("job-1.1")
+      yield* pause("job-2.0", `${origin}/unrelated`, "other")
+      assert.strictEqual(state.carried.size, 1)
+    }).pipe(Effect.scoped))
+
+  it.effect("routes an aborted fetch's redirect without waiting for a worker's request event", () =>
+    Effect.gen(function*() {
+      const { fail, jobs, page, pause, state, target } = yield* continued()
+      const worker: State.TargetEntry = {
+        ...target,
+        kind: "worker",
+        targetId: "W1",
+        attachedBy: target,
+        page,
+        session: { ...session, key: "S2" as Protocol.SessionKey }
+      }
+      state.targets.set(worker.session, worker)
+      yield* Declare.declare(state, { _tag: "Page", page: page.id }, {
+        _tag: "Intercept",
+        patterns: [`${origin}/landed`],
+        phases: ["request"]
+      })
+      yield* fail(true)
+      // Chromium pauses the redirect after loadingFailed, with no further requestWillBeSent.
+      jobs.delete("job-1.0")
+      jobs.add("job-1.1")
+      yield* pause("job-1.1", `${origin}/landed`, "R", "job-1.0")
+      assert.strictEqual(state.undecidedPauses.size, 0)
+      assert.isTrue(
+        [...state.obligations.values()].some((entry) => entry._tag === "PausedRequest" && entry.requestId === "job-1.1")
+      )
+    }).pipe(Effect.scoped))
+
+  it.effect("drops a change renewed by a redirect route after the aborted request left history", () =>
+    Effect.gen(function*() {
+      const { fail, jobs, page, pause, state, target } = yield* continued()
+      yield* Declare.declare(state, { _tag: "Page", page: page.id }, {
+        _tag: "Intercept",
+        patterns: [`${origin}/landed`],
+        phases: ["request"]
+      })
+      yield* fail(true)
+      for (let i = 0; i < Retired.finishedRequests; i++) state.retire(`later ${i}`)
+      assert.isFalse(state.requests.has(State.requestKey(target, "R")))
+      jobs.delete("job-1.0")
+      jobs.add("job-1.1")
+      yield* pause("job-1.1", `${origin}/landed`, "R", "job-1.0")
+      const held = [...state.obligations.values()].find((entry) =>
+        entry._tag === "PausedRequest" && entry.requestId === "job-1.1"
+      )!
+      yield* Obligations.resolve(state, held.id, {
+        _tag: "Continue",
+        overrides: Option.some({ headers: { "x-carry": "1", "x-other": "2" } })
+      })
+      jobs.clear()
+      yield* pause("job-2.0", `${origin}/unrelated`, "other")
+      assert.strictEqual(state.carried.size, 0)
+      assert.isFalse(target.catchesAllRequests)
+    }).pipe(Effect.scoped))
+
+  /** A dedicated worker of the page's, and a route for the redirect's target. */
+  const withWorker = Effect.fnUntraced(function*(
+    { page, state, target }: { page: State.PageEntry; state: State.State; target: State.TargetEntry },
+    targetId = "W1"
+  ) {
+    const worker: State.TargetEntry = {
+      ...target,
+      kind: "worker",
+      targetId,
+      attachedBy: target,
+      page,
+      session: { ...session, key: targetId as Protocol.SessionKey }
+    }
+    state.targets.set(worker.session, worker)
+    yield* Declare.declare(state, { _tag: "Page", page: page.id }, {
+      _tag: "Intercept",
+      patterns: [`${origin}/landed`],
+      phases: ["request"]
+    })
+    return worker
+  })
+  const held = (state: State.State, id: string) =>
+    [...state.obligations.values()].some((entry) => entry._tag === "PausedRequest" && entry.requestId === id)
+
+  it.effect("routes a carried redirect to the site icon path after its aborted request left history", () =>
+    Effect.gen(function*() {
+      const { fail, jobs, page, pause, state, target } = yield* continued()
+      yield* Declare.declare(state, { _tag: "Page", page: page.id }, {
+        _tag: "Intercept",
+        patterns: [`${origin}/favicon.ico`],
+        phases: ["request"]
+      })
+      yield* fail(true)
+      for (let i = 0; i < Retired.finishedRequests; i++) state.retire(`later ${i}`)
+      assert.isFalse(state.requests.has(State.requestKey(target, "R")))
+      jobs.delete("job-1.0")
+      jobs.add("job-1.1")
+      yield* pause("job-1.1", `${origin}/favicon.ico`, "R", "job-1.0")
+      assert.strictEqual(state.undecidedPauses.size, 0)
+      assert.isTrue(held(state, "job-1.1"))
+    }).pipe(Effect.scoped))
+
+  it.effect("releases an aborted redirect's pending attribution when Chromium lets go of it", () =>
+    Effect.gen(function*() {
+      const test = yield* continued()
+      const { fail, jobs, pause, state, target } = test
+      yield* withWorker(test)
+      yield* fail(true)
+      jobs.delete("job-1.0")
+      jobs.add("job-1.1")
+      yield* pause("job-1.1", `${origin}/landed`, "R", "job-1.0")
+      const redirect = [...state.obligations.values()].find((entry) =>
+        entry._tag === "PausedRequest" && entry.requestId === "job-1.1"
+      )!
+      yield* Obligations.resolve(state, redirect.id, { _tag: "Continue", overrides: Option.none() })
+      jobs.clear()
+      yield* pause("job-2.0", `${origin}/unrelated`, "other")
+      assert.strictEqual(state.carried.size, 0)
+      assert.isFalse(state.pendingAttribution.has(State.requestKey(target, "R")))
+    }).pipe(Effect.scoped))
+
+  it.effect("keeps a live request's pending attribution when Chromium lets go of a change a commit marked", () =>
+    Effect.gen(function*() {
+      const test = yield* continued()
+      const { commit, event, facts, handlers, jobs, page, pause, settle, state, target } = test
+      yield* Declare.declare(state, { _tag: "Page", page: page.id }, {
+        _tag: "Intercept",
+        patterns: [`${origin}/landed`],
+        phases: ["request"]
+      })
+      const key = State.requestKey(target, "R")
+      // Another frame's commit marks the change of a request that goes on
+      yield* commit
+      state.requests.set(key, { ...state.requests.get(key)!, document: undefined })
+      yield* pause("job-1.1", `${origin}/landed`, "R", "job-1.0")
+      const hop = state.pendingAttribution.get(key)![0]!.hop
+      yield* Obligations.resolve(state, [...state.obligations.keys()][0]!, {
+        _tag: "Continue",
+        overrides: Option.none()
+      })
+      jobs.clear()
+      yield* pause("job-2.0", `${origin}/unrelated`, "other")
+      assert.strictEqual(state.carried.size, 0)
+      assert.isTrue(state.pendingAttribution.has(key))
+      handlers.apply("Network.requestWillBeSent", {
+        ...sent(`${origin}/landed`, { from: "/carry", location: `${origin}/landed` }),
+        requestId: "R"
+      }, event)
+      yield* settle
+      assert.isFalse(state.pendingAttribution.has(key))
+      assert.isTrue(facts.some((fact) => fact._tag === "RequestSent" && fact.adopted === hop))
+    }).pipe(Effect.scoped))
+
+  for (const record of ["kept", "already dropped"]) {
+    it.effect(`drops a released redirect's attribution as the history drops its key, its record ${record}`, () =>
+      Effect.gen(function*() {
+        const test = yield* continued()
+        const { facts, fail, pause, settle, state, target } = test
+        yield* withWorker(test)
+        const key = State.requestKey(target, "R")
+        const evict = () => {
+          for (let i = 0; i < Retired.finishedRequests; i++) state.retire(`later ${record} ${i}`)
+        }
+        // No header change is carried, so nothing asks Chromium about it
+        if (record === "kept") state.carried.delete("R")
+        yield* fail(true)
+        if (record === "already dropped") {
+          evict()
+          assert.isFalse(state.requests.has(key))
+        }
+        yield* pause("job-1.1", `${origin}/landed`, "R", "job-1.0")
+        const hop = state.pendingAttribution.get(key)![0]!.hop
+        evict()
+        yield* settle
+        assert.isFalse(state.pendingAttribution.has(key))
+        assert.isTrue(facts.some((fact) => fact._tag === "HopWithdrawn" && fact.hop === hop))
+      }).pipe(Effect.scoped))
+  }
+
+  const proxy = {
+    server: "proxy.test:8080",
+    scheme: "http" as const,
+    bypass: [],
+    credentials: { username: "proxy-user", password: Redacted.make("fixture-password") }
+  }
+  /** Each map a pause can leave an authentication record in, and whether it takes proxy credentials to write it. */
+  const records = [
+    { record: "unroutedAuthPauses" as const, proxied: false },
+    { record: "proxyAuth" as const, proxied: true }
+  ]
+
+  for (const { proxied, record } of records) {
+    it.effect(`drops a released redirect's ${record} entry when Chromium lets go of its changed request`, () =>
+      Effect.gen(function*() {
+        const { fail, jobs, page, pause, state, target } = yield* continued()
+        if (proxied) page.context.proxy = proxy
+        yield* fail(true)
+        jobs.delete("job-1.0")
+        jobs.add("job-1.1")
+        yield* pause("job-1.1", `${origin}/elsewhere`, "R", "job-1.0")
+        assert.isTrue(target[record]?.has("job-1.1"))
+        jobs.clear()
+        yield* pause("job-2.0", `${origin}/unrelated`, "other")
+        assert.strictEqual(state.carried.size, 0)
+        assert.isFalse(target[record]?.has("job-1.1"))
+      }).pipe(Effect.scoped))
+
+    for (const kept of ["kept", "already dropped"]) {
+      it.effect(`drops a released redirect's ${record} entry as the history drops its key, its record ${kept}`, () =>
+        Effect.gen(function*() {
+          const { fail, page, pause, state, target } = yield* continued()
+          if (proxied) page.context.proxy = proxy
+          const evict = () => {
+            for (let i = 0; i < Retired.finishedRequests; i++) state.retire(`later ${record} ${kept} ${i}`)
+          }
+          // Where the record is kept, no header change is carried, so nothing asks Chromium about the request. Where
+          // it is already dropped, the change is what says the redirect's request was let go
+          if (kept === "kept") state.carried.delete("R")
+          yield* fail(true)
+          if (kept === "already dropped") evict()
+          yield* pause("job-1.1", `${origin}/elsewhere`, "R", "job-1.0")
+          assert.isTrue(target[record]?.has("job-1.1"))
+          evict()
+          assert.isFalse(target[record]?.has("job-1.1"))
+        }).pipe(Effect.scoped))
+    }
+
+    it.effect(`keeps a live request's ${record} entry when Chromium lets go of a change a commit marked`, () =>
+      Effect.gen(function*() {
+        const { commit, jobs, page, pause, state, target } = yield* continued()
+        if (proxied) page.context.proxy = proxy
+        const key = State.requestKey(target, "R")
+        yield* commit
+        state.requests.set(key, { ...state.requests.get(key)!, document: undefined })
+        yield* pause("job-1.1", `${origin}/elsewhere`, "R", "job-1.0")
+        jobs.clear()
+        yield* pause("job-2.0", `${origin}/unrelated`, "other")
+        assert.strictEqual(state.carried.size, 0)
+        assert.isTrue(target[record]?.has("job-1.1"))
+      }).pipe(Effect.scoped))
+  }
+
+  it.effect("provides the proxy's credentials to a released redirect it challenges", () =>
+    Effect.gen(function*() {
+      const { answered, event, fail, handlers, jobs, page, pause, settle } = yield* continued()
+      page.context.proxy = proxy
+      yield* fail(true)
+      jobs.delete("job-1.0")
+      jobs.add("job-1.1")
+      yield* pause("job-1.1", `${origin}/elsewhere`, "R", "job-1.0")
+      yield* pause("job-2.0", `${origin}/unrelated`, "other")
+      handlers.apply("Fetch.authRequired", {
+        requestId: "job-1.1",
+        frameId: "T1",
+        resourceType: "Fetch",
+        request: sent(`${origin}/elsewhere`).request,
+        authChallenge: { source: "Proxy", origin: `http://${proxy.server}`, scheme: "basic", realm: "proxy" }
+      }, event)
+      yield* settle
+      assert.deepStrictEqual(answered, [{
+        requestId: "job-1.1",
+        authChallengeResponse: { response: "ProvideCredentials", ...proxy.credentials }
+      }])
+    }).pipe(Effect.scoped))
+
+  it.effect("keeps a released redirect's hop as it pauses again for its response", () =>
+    Effect.gen(function*() {
+      const test = yield* continued()
+      const { fail, pause, state } = test
+      const { page } = test
+      yield* withWorker(test)
+      yield* Declare.declare(state, { _tag: "Page", page: page.id }, {
+        _tag: "Intercept",
+        patterns: [`${origin}/landed`],
+        phases: ["response"]
+      })
+      yield* fail(true)
+      const paused = () =>
+        [...state.obligations.values()].flatMap((entry) =>
+          entry._tag === "PausedRequest" && entry.requestId === "job-1.1" ? [entry] : []
+        )[0]!
+      yield* pause("job-1.1", `${origin}/landed`, "R", "job-1.0")
+      const request = paused()
+      yield* Obligations.resolve(state, request.id, { _tag: "Continue", overrides: Option.none() })
+      yield* pause("job-1.1", `${origin}/landed`, "R", "job-1.0", 200)
+      const response = paused()
+      assert.strictEqual(response.phase, "response")
+      assert.strictEqual(response.attribution, request.attribution)
+    }).pipe(Effect.scoped))
+
+  it.effect("routes a redirect of a page that navigated, with no failure reported, past a worker", () =>
+    Effect.gen(function*() {
+      const test = yield* continued()
+      const { commit, jobs, pause, state } = test
+      // The request is its first document's
+      state.requests.set(State.requestKey(test.target, "R"), {
+        ...state.requests.get(State.requestKey(test.target, "R"))!,
+        document: { loaderId: "first", generation: 0 }
+      })
+      yield* commit
+      yield* withWorker(test)
+      jobs.delete("job-1.0")
+      jobs.add("job-1.1")
+      yield* pause("job-1.1", `${origin}/landed`, "R", "job-1.0")
+      assert.strictEqual(state.undecidedPauses.size, 0)
+      assert.isTrue(held(state, "job-1.1"))
+    }).pipe(Effect.scoped))
+
+  it.effect("resumes a redirect waiting for a worker's event as its document is replaced", () =>
+    Effect.gen(function*() {
+      const test = yield* continued()
+      const { commit, jobs, pause, state } = test
+      state.requests.set(State.requestKey(test.target, "R"), {
+        ...state.requests.get(State.requestKey(test.target, "R"))!,
+        document: { loaderId: "first", generation: 0 }
+      })
+      yield* withWorker(test)
+      jobs.delete("job-1.0")
+      jobs.add("job-1.1")
+      yield* pause("job-1.1", `${origin}/landed`, "R", "job-1.0")
+      assert.strictEqual(state.undecidedPauses.size, 1)
+      yield* commit
+      assert.strictEqual(state.undecidedPauses.size, 0)
+      assert.isTrue(held(state, "job-1.1"))
+    }).pipe(Effect.scoped))
+
+  it.effect("names the worker that sent an aborted request's redirect, with another alive", () =>
+    Effect.gen(function*() {
+      const test = yield* continued()
+      const { facts, fail, pause, state } = test
+      const worker = yield* withWorker(test)
+      worker.realm = { id: "realm-W1" } as unknown as NonNullable<State.TargetEntry["realm"]>
+      yield* withWorker(test, "W2")
+      const key = State.requestKey(test.target, "R")
+      state.requests.set(key, { ...state.requests.get(key)!, worker, frame: undefined })
+      yield* fail(true)
+      yield* pause("job-1.1", `${origin}/landed`, "R", "job-1.0")
+      const opened = facts.findLast((fact) => fact._tag === "ObligationOpened")
+      assert(opened?._tag === "ObligationOpened" && opened.subject._tag === "PausedRequest")
+      assert.deepStrictEqual(opened.subject.request.initiator, {
+        _tag: "Worker",
+        realm: worker.realm.id,
+        navigable: Option.none()
+      })
+    }).pipe(Effect.scoped))
+
+  it.effect("waits for a worker's event before routing a live request's redirect", () =>
+    Effect.gen(function*() {
+      const test = yield* continued()
+      const { pause, state } = test
+      yield* withWorker(test)
+      yield* pause("job-1.1", `${origin}/landed`, "R", "job-1.0")
+      assert.strictEqual(state.undecidedPauses.size, 1)
+      assert.isFalse(held(state, "job-1.1"))
+    }).pipe(Effect.scoped))
+
+  it.effect("drops a change first made on a later hop after the request history dropped the request", () =>
+    Effect.gen(function*() {
+      const test = yield* continued()
+      const { fail, jobs, page, pause, state, target } = test
+      yield* Declare.declare(state, { _tag: "Page", page: page.id }, {
+        _tag: "Intercept",
+        patterns: [`${origin}/landed`],
+        phases: ["request"]
+      })
+      // The request goes unchanged: its redirect's route is the first to change it
+      state.carried.delete("R")
+      yield* fail(true)
+      for (let i = 0; i < Retired.finishedRequests; i++) state.retire(`later ${i}`)
+      yield* pause("job-1.1", `${origin}/landed`, "R", "job-1.0")
+      const found = [...state.obligations.values()].find((entry) =>
+        entry._tag === "PausedRequest" && entry.requestId === "job-1.1"
+      )!
+      yield* Obligations.resolve(state, found.id, {
+        _tag: "Continue",
+        overrides: Option.some({ headers: { "x-other": "2" } })
+      })
+      jobs.clear()
+      yield* pause("job-2.0", `${origin}/unrelated`, "other")
+      assert.strictEqual(state.carried.size, 0)
+      assert.isFalse(target.catchesAllRequests)
+    }).pipe(Effect.scoped))
+
+  it.effect("asks about the hop a redirect's pause moved the request to, which no route wants", () =>
+    Effect.gen(function*() {
+      const { asked, fail, jobs, pause, state } = yield* continued()
+      jobs.delete("job-1.0")
+      jobs.add("job-1.1")
+      yield* pause("job-1.1", `${origin}/landed`, "R")
+      yield* fail(true)
+      assert.deepStrictEqual(asked, ["job-1.1"])
+      assert.strictEqual(state.carried.size, 1)
+    }).pipe(Effect.scoped))
+
+  it.effect("drops the change of a request that ended with no report, at a pause after a commit", () =>
+    Effect.gen(function*() {
+      const { commit, jobs, pause, state, target } = yield* continued()
+      jobs.clear()
+      yield* commit
+      yield* pause("job-2.0", `${origin}/unrelated`, "other")
+      assert.strictEqual(state.carried.size, 0)
+      assert.isFalse(target.catchesAllRequests)
+    }).pipe(Effect.scoped))
+
+  it.effect("marks a change made after its document was replaced, while the route decided", () =>
+    Effect.gen(function*() {
+      const { asked, change, commit, pause, state } = yield* continued()
+      yield* commit
+      yield* change("job-2.0", "late")
+      yield* pause("job-3.0", `${origin}/unrelated`, "other")
+      assert.include(asked, "job-2.0")
+      assert.isFalse(state.carried.has("late"))
+    }).pipe(Effect.scoped))
+
+  it.effect("doesn't ask about changed requests in flight with no abort or commit", () =>
+    Effect.gen(function*() {
+      const { asked, change, pause, state } = yield* continued()
+      yield* change("job-2.0", "second-request")
+      yield* change("job-3.0", "third-request")
+      yield* pause("job-4.0", `${origin}/unrelated`, "other")
+      assert.strictEqual(state.carried.size, 3)
+      assert.deepStrictEqual(asked, [])
+    }).pipe(Effect.scoped))
+
+  it.effect("asks at a pause the browser's session passes on, without taking it for the request's hop", () =>
+    Effect.gen(function*() {
+      const { asked, fail, jobs, state, wire } = yield* continued()
+      yield* fail(true)
+      jobs.clear()
+      asked.length = 0
+      const handlers = Obligations.register(Kit.handlers<State.Event>())
+      handlers.apply("Fetch.requestPaused", {
+        requestId: "job-9.0",
+        networkId: "elsewhere",
+        frameId: "other-page",
+        resourceType: "Fetch",
+        request: sent(`${origin}/elsewhere`).request
+      }, { state, target: undefined, received: 0 })
+      assert.strictEqual(state.carried.get("R")?.pause?.session, wire)
+      assert.strictEqual(state.carried.get("R")?.pause?.requestId, "job-1.0")
+      for (let turn = 0; turn < 10; turn++) {
+        yield* state.buffer.flush
+        yield* Effect.yieldNow
+      }
+      assert.deepStrictEqual(asked, ["job-1.0", "job-1.1"])
+      assert.strictEqual(state.carried.size, 0)
+    }).pipe(Effect.scoped))
+
+  it.effect("keeps the browser's session intercepting a moving iframe's aborted request until it is let go", () =>
+    Effect.gen(function*() {
+      const { fail, jobs, moving, pause, state } = yield* continued()
+      yield* moving
+      yield* fail(true)
+      assert.strictEqual(state.browserIntercepts, JSON.stringify(["*"]))
+      jobs.clear()
+      yield* pause("job-2.0", `${origin}/unrelated`, "other")
+      assert.strictEqual(state.moves.size, 0)
+      assert.strictEqual(state.browserIntercepts, "")
+    }).pipe(Effect.scoped))
+
+  it.effect("stops a moving iframe's wait for an aborted request as the target that carried it ends", () =>
+    Effect.gen(function*() {
+      const { fail, moving, page, state, target } = yield* continued()
+      const frame = Tree.addFrame(state, "child", state.frames.get("T1")!, target)
+      const childWire = { ...session, key: "child" } as unknown as ProtocolClient.Session
+      const child: State.TargetEntry = { ...target, kind: "iframe", targetId: "child", session: childWire, frame, page }
+      frame.owner = child
+      state.targets.set(childWire, child)
+      state.targetsById.set("child", child)
+      state.carried.set("R", { ...state.carried.get("R")!, target: child })
+      yield* moving
+      yield* fail(true)
+      assert.strictEqual(state.browserIntercepts, JSON.stringify(["*"]))
+      Targets.register(Kit.handlers<State.Event>())
+        .apply("Inspector.targetCrashed", {}, { state, target: child, received: 1 })
+      yield* state.buffer.flush
+      assert.strictEqual(state.carried.size, 0)
+      assert.strictEqual(state.moves.size, 0)
+      assert.strictEqual(state.browserIntercepts, "")
+    }).pipe(Effect.scoped))
+
+  it.effect("drops the change at a failure that isn't an abort, without asking", () =>
+    Effect.gen(function*() {
+      const { asked, fail, state, target } = yield* continued()
+      yield* fail(false)
+      assert.deepStrictEqual(asked, [])
+      assert.strictEqual(state.carried.size, 0)
+      assert.isFalse(target.catchesAllRequests)
+    }).pipe(Effect.scoped))
+
   it.effect("releases carried chains when their page ends without a loading event", () =>
     Effect.gen(function*() {
       const { state, page, target } = yield* withPage()
