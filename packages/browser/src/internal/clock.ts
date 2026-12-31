@@ -15,7 +15,8 @@
  *   clears, `Temporal.Now`'s readings of the time, `AbortSignal.timeout`, and `performance.timeOrigin`: in
  *   controlled mode the timeline's wall time where the clock reached the document; on a fixed or offset clock the
  *   real origin of the document the clock started in, which a frame keeps when its own document replaces its blank
- *   first one. Not CSS animations or `document.timeline`.
+ *   first one. A clock that was paused keeps the origin of its last pause after `resume`, unlike one that started as
+ *   offset. Not CSS animations or `document.timeline`.
  * - **It owns every timer in every mode**, so any clock can be moved or paused. A fixed or offset clock's timers
  *   are due on a running timeline, real time plus a skew that `adjust`, and `setTime` on an offset clock, move, which
  *   `performance.now()` reads, and one real timer drives the earliest; its animation frames wait on one real
@@ -44,6 +45,9 @@
  *   each it has had. A document whose clock was running counts real time while cached, so what the timeline spent
  *   paused is taken off it, which can take its `performance.now()` back. An operation carries what its documents
  *   should have had before it, so one that reaches a restored document before the step does catches it up first.
+ *   An install or a declaration only moves a document's time: what is due fires in the restore step or the next
+ *   operation, which both have a budget. A clock removed and installed again while a page was cached is taken as the
+ *   new one, with what passed since that install; what the removed one did meanwhile isn't applied.
  * - **Workers**, when installed with `workers: true`: the init script runs in the scope's dedicated
  *   workers too, and each operation reaches the current ones as it reaches documents.
  */
@@ -87,6 +91,11 @@ export interface Marks {
   /** The real milliseconds the timeline has spent running since then, and paused. */
   readonly ran: number
   readonly paused: number
+  /**
+   * The last time it went from running to controlled: the version, the wall time then, and the milliseconds it had
+   * moved and run by then. A document counts `performance.timeOrigin` from there.
+   */
+  readonly pause: { readonly at: number; readonly wall: number; readonly passed: number } | null
 }
 
 /** What an operation carries to a document: its version, and the timeline before it and after. */
@@ -404,7 +413,8 @@ const shim = (
     const wait = Math.max(duringTick ? 1 : 0, Math.floor(Number(delay) || 0))
     const timer: Timer = {
       id,
-      at: frame ? (Math.floor(ticks / 16) + 1) * 16 : perf() + wait,
+      // A frame's time is the next 16 ms boundary, which a running clock paused before a real frame keeps
+      at: frame ? (Math.floor(perf() / 16) + 1) * 16 : perf() + wait,
       callback: callable(callback),
       args,
       every: every ? Math.max(1, wait) : undefined,
@@ -478,7 +488,8 @@ const shim = (
   /**
    * Controlled time from `at`, the timeline moved by `shift`: each timer keeps the delay it has left, rounded up to
    * a whole millisecond, and the running clock's frames wait for the next frame of controlled time. One already due is
-   * due at `at`, or with `keepDue` stays where it came due, so that those a catch-up fires keep their order.
+   * due at `at`, or with `keepDue` stays where it came due, so that those a catch-up fires keep their order. A frame
+   * waiting keeps an earlier time too when a catch-up pauses the clock, so that a pause it missed reaches it.
    */
   const toControlled = (at: number, shift: number, keepDue = false) => {
     if (driver !== undefined) realClearTimeout(driver)
@@ -493,7 +504,8 @@ const shim = (
       timer.at = due > at ? Math.ceil(due) : keepDue ? due : at
     }
     for (const timer of frameQueue.values()) {
-      timer.at = (Math.floor(at / 16) + 1) * 16
+      const next = (Math.floor(at / 16) + 1) * 16
+      timer.at = keepDue && shift === 0 ? Math.min(timer.at, next) : next
       timers.set(timer.id, timer)
     }
     frameQueue.clear()
@@ -706,24 +718,27 @@ const shim = (
     }
     anchor(next)
   }
+  /** Whether a caught-up document may have timers due that nothing has run yet. */
+  let late = false
   /**
-   * Brings the document to a newer state of the timeline: it takes the state's mode, what it missed passes in one jump,
-   * and only then does what is due fire, so that each timer reads the clock as it is now. A later install's time is
-   * taken as it is, then what passed since that install. A running document counted the real time itself, a pause's
-   * included, which is taken off again: back, if the timeline moved less than it paused.
+   * Brings the document to a newer state of the timeline: it takes the state's mode, and what it missed passes in one
+   * jump. It runs none of the page's code, which `fireLate` does after. A later install's time is taken as it is, then
+   * what passed since that install. A running document counted the real time itself, a pause's included, which is
+   * taken off again: back, if the timeline moved less than it paused.
    */
-  const catchUp = async (next: State, at: number, to: Marks) => {
+  const catchUp = (next: State, at: number, to: Marks) => {
     if (at <= current) return
     current = at
     // Whether this document's time went on with real time while it was out of reach
     let counted = state.mode !== "controlled"
     if (to.install !== had.install) {
-      // A controlled install counts its time from 0 here, whatever the document counted before
+      // A controlled install has a running document count from 0 here, whatever it counted before
       counted &&= to.from.mode !== "controlled"
       become(to.from, true)
-      had = { install: to.install, from: to.from, skipped: 0, ran: 0, paused: 0 }
+      had = { install: to.install, from: to.from, skipped: 0, ran: 0, paused: 0, pause: null }
     }
     const missed = to.skipped - had.skipped + (counted ? had.paused - to.paused : to.ran - had.ran)
+    const pause = to.pause !== null && to.pause.at !== had.pause?.at ? to.pause : null
     had = to
     // Back goes before the mode changes, or a timer not due yet would be taken as due, and lose the delay it has left
     if (missed < 0) {
@@ -731,21 +746,30 @@ const shim = (
       // A timer set or rearmed since the restore, on the time the pause inflated, would wait the pause too
       for (const timer of timers.values()) timer.at = Math.min(timer.at, perf() + timer.wait)
     }
-    const pauses = state.mode !== "controlled" && next.mode === "controlled"
     become(next, false)
     if (missed > 0) {
       move(missed)
       // The time the state gives is where the document's clock is after the move, not before it
       anchor(next)
-      if (pauses && next.mode === "controlled") origin = next.wall - ticks
     }
-    // With no time missed too: one left due in the past would be rearmed from there, and fire once for each period since
+    // `timeOrigin` counts from the last pause, whatever moved the clock or set its time after
+    if (pause !== null) origin = pause.wall - (perf() - (to.skipped + to.ran - pause.passed))
+    late = true
+  }
+  /**
+   * Fires what a catch-up left due. With no time missed too: one left due in the past would be rearmed from there,
+   * and fire once for each period since.
+   */
+  const fireLate = async () => {
+    if (!late) return
+    late = false
     await fire()
   }
   /** Runs an operation, in a document that first takes what it missed before it. */
   const operate = (sync: Sync, control: () => void | Promise<void>, budget: number) =>
     queue(async () => {
-      await catchUp(sync.state, sync.at - 1, sync.before)
+      catchUp(sync.state, sync.at - 1, sync.before)
+      await fireLate()
       current = Math.max(current, sync.at)
       had = sync.after
       await control()
@@ -756,7 +780,13 @@ const shim = (
       return current
     },
     /** A newer state of the timeline, from another declaration or a restore. */
-    set: (next: State, at: number, to: Marks, budget?: number) => queue(() => catchUp(next, at, to), budget),
+    set: (next: State, at: number, to: Marks, budget?: number) =>
+      queue(() => {
+        catchUp(next, at, to)
+        // Without a budget it's an install or a declaration, which nothing bounds: it runs none of the page's timers,
+        // and the next operation does
+        return budget === undefined ? undefined : fireLate()
+      }, budget),
     adjust: (by: number, sync: Sync, budget: number) => operate(sync, () => advance(by), budget),
     setTime: (to: number, by: number | null, sync: Sync, budget: number) => operate(sync, () => jumpTo(to, by), budget),
     pauseAt: (to: number, sync: Sync, budget: number) =>
@@ -853,6 +883,7 @@ interface Installed {
   /** The real milliseconds it had spent running and paused when it last went from one to the other, and when. */
   ran: number
   paused: number
+  pause: Marks["pause"]
   since: number
   /** Whether the scope's dedicated workers get it too. */
   readonly workers: boolean
@@ -881,7 +912,8 @@ const marksAt = (installed: Installed, now: number): Marks => {
     from: installed.from,
     skipped: installed.skipped,
     ran: installed.ran + (paused ? 0 : now - installed.since),
-    paused: installed.paused + (paused ? now - installed.since : 0)
+    paused: installed.paused + (paused ? now - installed.since : 0),
+    pause: installed.pause
   }
 }
 
@@ -1134,6 +1166,9 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
         installed.ran = before.ran
         installed.paused = before.paused
         installed.since = now
+        if (next.mode === "controlled") {
+          installed.pause = { at: installed.version, wall: next.wall - skipped, passed: before.skipped + before.ran }
+        }
       }
       installed.state = next
       installed.skipped += skipped
@@ -1214,6 +1249,7 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
           skipped: 0,
           ran: 0,
           paused: 0,
+          pause: null,
           since: Date.now(),
           workers,
           scope,

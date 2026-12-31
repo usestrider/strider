@@ -5658,40 +5658,6 @@ export const declarations = (
         timeout
       )
 
-      it.effect("bounds the messages a timer posts during a clock reinstall on an open page", () =>
-        Effect.scoped(Effect.gen(function*() {
-          const page = yield* SharedContext.newPage
-          const first = yield* page.clock.install({ mode: "controlled", at: 1000 })
-          yield* page.evaluateInMainWorld(() => {
-            const channel = new MessageChannel()
-            channel.port1.onmessage = () => {
-              if (!Reflect.get(window, "finished")) {
-                channel.port2.postMessage(null)
-              }
-            }
-            // Only a timer fired by the install starts posting. The next due timer stops it.
-            setTimeout(() => {
-              if (!Reflect.get(window, "adjusting")) {
-                channel.port2.postMessage(null)
-              }
-            }, 0)
-            setTimeout(() =>
-              Reflect.set(window, "finished", true), 0)
-          })
-          yield* first.remove
-          yield* page.clock.install({ mode: "controlled", at: 50000 }).pipe(Deadline.within("500 millis"))
-          yield* page.evaluateInMainWorld(() =>
-            Reflect.set(window, "adjusting", true)
-          )
-          yield* page.clock.adjust(1).pipe(Deadline.within("2 seconds"))
-          assert.strictEqual(
-            yield* page.evaluateInMainWorld(() =>
-              Reflect.get(window, "finished") === true
-            ),
-            true
-          )
-        })), timeout)
-
       it.effect("starts controlled performance time when replacing a fixed clock", () =>
         Effect.scoped(Effect.gen(function*() {
           const page = yield* SharedContext.newPage

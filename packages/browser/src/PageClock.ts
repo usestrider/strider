@@ -19,7 +19,8 @@
  * from 0 where the clock reached it, and `performance.timeOrigin` is the clock's time then, which stays put while
  * the clock does. After `pauseAt`, `performance.now()` carries on from where it was instead of starting from 0,
  * and `performance.timeOrigin` becomes the time it counts from. After `resume`, `performance.now()` carries on in
- * real time from where it was. Controlled time moves by whole milliseconds. On a fixed or offset clock,
+ * real time from where it was, and a clock that was paused keeps the `performance.timeOrigin` of its pause. Controlled
+ * time moves by whole milliseconds. On a fixed or offset clock that was never paused,
  * `performance.timeOrigin` is the browser's own, except in a frame whose own document replaced its blank first one,
  * where it stays the first document's, and `performance.now()` counts from it. `performance.now()` runs in real time, and moves forward with the timers when `adjust` moves the clock, or when
  * `setTime` moves an offset clock forward. An offset clock's wall time runs on that same timeline: it reads the
@@ -148,6 +149,8 @@ export interface PageClock {
    * that fires as the clock catches up reads the clock's time and mode now, the ones the page has once the traversal
    * returns, not those it would have read when it came due. With a context's clock, `page.back()` and
    * `page.forward()` also wait for a clock operation still running in another page, each up to its own deadline.
+   * A clock removed and installed again while the page was cached is taken as the new one, with what passed since that
+   * install: what the removed one did meanwhile isn't applied.
    *
    * **Example** (Freezing the date)
    *

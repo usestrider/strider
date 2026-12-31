@@ -6,6 +6,7 @@ import { assert, describe, it } from "@effect/vitest"
 import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
 import * as vm from "node:vm"
+import * as Deadline from "../src/Deadline.ts"
 import * as Clock from "../src/internal/clock.ts"
 import type * as Model from "../src/internal/model.ts"
 import type * as Runtime from "../src/internal/runtime.ts"
@@ -35,12 +36,12 @@ const makeDocument = () => {
 }
 
 /** A page with one document, and its clock. The page lists the document unless it is cached. */
-const setup = () => {
+const setup = (options?: { readonly declaring?: Effect.Effect<void> }) => {
   const document = makeDocument()
   let isCached = false
   const adapter = {
     info: { product: "Fake", protocol: "fake" },
-    declare: () => Effect.void,
+    declare: () => options?.declaring ?? Effect.void,
     realm: () => Effect.succeed("realm"),
     evaluate: (_realm: string, options: { readonly functionDeclaration: string; readonly awaitPromise: boolean }) =>
       Effect.promise(async () => {
@@ -281,6 +282,62 @@ describe("PageClock restore", () => {
       assert(performed! >= before! + 59_000, String(performed))
       assert.deepStrictEqual(document.run(now), [wall, performed])
     })))
+
+  it.effect("keeps the time origin of the last of two pauses missed while cached", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const { cache, clock, document, restore } = setup()
+      yield* clock.install(fixed)
+      yield* cache
+      yield* clock.pauseAt(121_000)
+      yield* clock.resume
+      yield* clock.pauseAt(500_000)
+      yield* clock.setTime(1000)
+      yield* restore
+      assert.deepStrictEqual(document.run("[Date.now(), performance.timeOrigin + performance.now()]"), [1000, 500_000])
+    })))
+
+  /**
+   * Channels of the document's own, which the shim counts the posts of, and two timers due at once: the first posts
+   * messages until the second has run, unless it runs once an operation is under way.
+   */
+  const postingTimers = (document: ReturnType<typeof makeDocument>) =>
+    document.run(`
+      const later = setTimeout
+      globalThis.MessagePort = class {
+        postMessage() { later(() => this.other.onmessage && this.other.onmessage({}), 0) }
+        close() {}
+      }
+      globalThis.MessageChannel = class {
+        constructor() {
+          this.port1 = new MessagePort()
+          this.port2 = new MessagePort()
+          this.port1.other = this.port2
+          this.port2.other = this.port1
+        }
+      }
+      var adjusting = false, finished = false
+      var post = () => {
+        const channel = new MessageChannel()
+        channel.port1.onmessage = () => { if (!finished) channel.port2.postMessage(null) }
+        setTimeout(() => { if (!adjusting) channel.port2.postMessage(null) }, 0)
+        setTimeout(() => { finished = true }, 0)
+      }
+    `)
+  for (const mode of ["controlled", "offset"] as const) {
+    it.live(`installs a ${mode} clock again over a paused one on an open page without running its timers`, () =>
+      Effect.scoped(Effect.gen(function*() {
+        // Time between the install and its delivery, which a running clock counts as missed
+        const { clock, document } = setup({ declaring: Effect.sleep("10 millis") })
+        postingTimers(document)
+        const first = yield* clock.install(controlled)
+        document.run("post()")
+        yield* first.remove
+        yield* clock.install(mode === "offset" ? offset : controlled)
+        document.run("adjusting = true")
+        yield* clock.adjust(1).pipe(Deadline.within("2 seconds"))
+        assert.strictEqual(document.run("finished"), true)
+      })))
+  }
 
   it.effect("keeps the time origin of a pause when the clock resumes while cached", () =>
     Effect.scoped(Effect.gen(function*() {
