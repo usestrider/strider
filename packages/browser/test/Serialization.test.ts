@@ -23,6 +23,16 @@ const refusal = (run: () => unknown) => {
 }
 
 describe("Serialization", () => {
+  it("carries array arguments by index even when a data property shadows Symbol.iterator", () => {
+    const items = Object.assign([1, 2], { [Symbol.iterator]: 0 })
+    assert.deepStrictEqual(Serialization.toRemote(items), Serialization.toRemote([1, 2]))
+  })
+
+  it("carries the indexed values of an array argument with a custom iterator", () => {
+    const items = Object.assign([1, 2], { [Symbol.iterator]: Array.prototype.keys })
+    assert.deepStrictEqual(Serialization.toRemote(items), Serialization.toRemote([1, 2]))
+  })
+
   it("carries a sparse argument's empty slots as undefined", () => {
     assert.deepStrictEqual(Serialization.toRemote(new Array(2)), Serialization.toRemote([undefined, undefined]))
   })
