@@ -5943,9 +5943,30 @@ export const declarations = (
           Effect.scoped(Effect.gen(function*() {
             const { crossSite, origin } = yield* site
             const page = yield* SharedContext.newPage
-            yield* page.clock.install({ mode: "controlled", at: "2000-01-01T00:00:00Z" })
+            // Firefox runs no clock in workers
+            const workers = name !== "Firefox"
+            yield* page.clock.install({ mode: "controlled", at: "2000-01-01T00:00:00Z" }, { workers })
             const { inEach, leaveWhile } = yield* cached(page, origin, crossSite)
             yield* inEach(setTimers)
+            /** What passed in the page's dedicated worker since it started, and whether its timeout fired. */
+            const inWorker = page.evaluateInMainWorld(() =>
+              (Reflect.get(window, "ask") as () => Promise<[number, boolean]>)()
+            )
+            if (workers) {
+              yield* page.evaluateInMainWorld(() => {
+                const source = "const from = Date.now(); let fired = false; " +
+                  "setTimeout(() => { fired = true }, 60000); " +
+                  "onmessage = () => postMessage([Date.now() - from, fired])"
+                const worker = new Worker(URL.createObjectURL(new Blob([source], { type: "text/javascript" })))
+                const ask = () =>
+                  new Promise((resolve) => {
+                    worker.onmessage = (event) => resolve(event.data)
+                    worker.postMessage(0)
+                  })
+                Reflect.set(window, "ask", ask)
+                return ask()
+              })
+            }
             yield* page.evaluateInMainWorld(() => {
               setTimeout(() =>
                 Reflect.set(window, "found", typeof Reflect.get(window, "added")), 1000)
@@ -5965,6 +5986,26 @@ export const declarations = (
             // Each timer that came due fired once, the interval included
             const moved = [120_000, 120_000, 1, 1]
             assert.deepStrictEqual(yield* inEach(passed), [moved, moved, moved])
+            if (workers) assert.deepStrictEqual(yield* inWorker, [120_000, true])
+          })), timeout)
+
+        it.effect("takes a restored page's running clock back to where it was paused while cached", () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { crossSite, origin } = yield* site
+            const page = yield* SharedContext.newPage
+            yield* page.clock.install({ mode: "offset", by: 0 })
+            const { inEach, leaveWhile } = yield* cached(page, origin, crossSite)
+            yield* inEach(setTimers)
+            yield* leaveWhile(Effect.gen(function*() {
+              yield* page.clock.pauseAt(Date.now() + 50)
+              // Real time the cached documents count and the clock doesn't
+              yield* Effect.sleep("1 second")
+            }))
+            // `performance.now()` moved as far as `Date.now()`, so no timer is ahead of the date
+            for (const [wall, performed, ...fired] of yield* inEach(passed)) {
+              assert(Math.abs(performed! - wall!) < 100, String([wall, performed]))
+              assert.deepStrictEqual(fired, [0, 0])
+            }
           })), timeout)
 
         it.effect("brings a restored page to its context's clock", () =>

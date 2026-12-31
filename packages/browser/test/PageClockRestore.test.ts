@@ -151,6 +151,61 @@ describe("PageClock restore", () => {
       assert.deepStrictEqual(document.run(now), [wall, performed])
     })))
 
+  /** Real time passing, which a running clock counts, cached or not. */
+  const real = Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 500)))
+  for (const mode of ["offset", "fixed"] as const) {
+    for (const resumed of [false, true]) {
+      it.effect(
+        `takes no time for a cached ${mode} clock's pause${resumed ? ", resumed after" : ""}`,
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { cache, clock, passed, restore, setTimers } = setup()
+            yield* clock.install(mode === "offset" ? { mode, by: 0 } : { mode, at: 1000 })
+            setTimers()
+            yield* cache
+            yield* clock.pauseAt(mode === "offset" ? Date.now() + 50 : 1000)
+            yield* real
+            if (resumed) yield* clock.resume
+            yield* restore
+            const [wall, performed, ...fired] = passed()
+            assert(performed! < 300, String(performed))
+            // A fixed clock's wall time is put until it resumes
+            if (mode === "offset" || resumed) assert(Math.abs(performed! - wall!) < 100, String([wall, performed]))
+            assert.deepStrictEqual(fired, [0, 0])
+          }))
+      )
+    }
+  }
+
+  it.effect("takes no time for the pause of a clock installed again while cached", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const { cache, clock, passed, restore, setTimers } = setup()
+      const first = yield* clock.install({ mode: "offset", by: 0 })
+      setTimers()
+      yield* cache
+      yield* first.remove
+      yield* clock.install({ mode: "offset", by: 0 })
+      yield* clock.pauseAt(Date.now() + 50)
+      yield* real
+      yield* restore
+      const [, performed] = passed()
+      assert(performed! < 300, String(performed))
+    })))
+
+  it.effect("counts the real time a paused document missed of a running clock installed again", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const { cache, clock, passed, restore, setTimers } = setup()
+      const first = yield* clock.install({ mode: "controlled", at: 1000 })
+      setTimers()
+      yield* cache
+      yield* first.remove
+      yield* clock.install({ mode: "offset", by: 0 })
+      yield* real
+      yield* restore
+      const [, performed] = passed()
+      assert(performed! >= 450, String(performed))
+    })))
+
   for (const first of ["operation", "restore"] as const) {
     it.effect(`gives a restored document the same when the ${first} reaches it first`, () =>
       Effect.scoped(Effect.gen(function*() {
