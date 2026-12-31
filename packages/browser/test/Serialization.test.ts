@@ -23,6 +23,21 @@ const refusal = (run: () => unknown) => {
 }
 
 describe("Serialization", () => {
+  it("carries a sparse argument's empty slots as undefined", () => {
+    assert.deepStrictEqual(Serialization.toRemote(new Array(2)), Serialization.toRemote([undefined, undefined]))
+  })
+
+  it("carries an array argument even when a data property shadows map", () => {
+    assert.deepStrictEqual(Serialization.toRemote(Object.assign([1], { map: null })), Serialization.toRemote([1]))
+  })
+
+  it("refuses a deeply nested argument before running out of stack", () => {
+    let value: unknown = 0
+    for (let i = 0; i < 5000; i++) value = { child: value }
+    const error = refusal(() => Serialization.toRemote(value, "args[0]"))
+    assert.match(error.path, /^args\[0\](\.child)+$/)
+  })
+
   it("carries a valid date even when a data property shadows getTime", () => {
     const date = Object.assign(new Date(0), { getTime: 0 })
     const expected = { type: "date", value: "1970-01-01T00:00:00.000Z" }
