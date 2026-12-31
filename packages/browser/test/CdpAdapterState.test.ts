@@ -26910,7 +26910,9 @@ describe("CDP frames of a page the back/forward cache restores", () => {
         const from = h.facts.length
         yield* goBack(h, "third-child")
         assert.deepStrictEqual(h.frames(), [child, "https://child.test/added", "https://child.test/second"])
+        // As the frames were left, then what was held: the added one's initial blank and commit, and the other's commit
         assert.deepStrictEqual(committedSince(h, from).map(([url]) => url), [
+          "about:blank",
           child,
           "https://child.test/added",
           "https://child.test/first",

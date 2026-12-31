@@ -837,6 +837,9 @@ const attachedKept = (
  * folded, or added to `heard` for the caller to fold among what else the restore kept. One whose session hasn't
  * attached, or whose parent isn't listed, is marked as restored, to be listed as a session of its attaches
  * (`attachedKept`).
+ *
+ * The frames listed are those recorded as the iframe was cached again (`cacheAgain`), or those of the tree read on a
+ * first restore.
  */
 const adopt = (state: State, kept: KeptFrame, heard?: Array<Deferrable>): boolean => {
   const target = kept.target
@@ -858,9 +861,11 @@ const adopt = (state: State, kept: KeptFrame, heard?: Array<Deferrable>): boolea
   frame.handedBack = undefined
   Object.assign(target, { cached: false, frame })
   handOver(state, frame)
-  // A tree still being read is installed by the session's sync, as any frame's is
-  if (kept.tree !== undefined) {
-    installTree(state, target, kept.tree.frameTree, true, kept.tree.received)
+  // The frames known from before the iframe was cached again, which what is held then brings up to date. On a first
+  // restore, those of the tree read: one still being read is installed by the session's sync, as any frame's is
+  const listed = kept.frames === undefined ? kept.tree?.frameTree : renamed(kept.frames, kept.tree?.frameTree)
+  if (listed !== undefined) {
+    installTree(state, target, listed, true, kept.tree?.received ?? 0)
     // A document that was cached had loaded
     for (const each of state.frames.values()) {
       if (each.owner !== target || each.document === undefined || each.document.readiness === "complete") continue
@@ -876,6 +881,41 @@ const adopt = (state: State, kept: KeptFrame, heard?: Array<Deferrable>): boolea
   state.buffer.later(Effect.forkIn(applyMissedFocus(state, target), state.cleanupScope))
   adoptWorkers(state, target)
   return true
+}
+
+/**
+ * The frames of the target's session under `frame`, itself included, as a frame tree of the documents they show. Frames
+ * of other sessions, and those inside them, aren't the target's.
+ */
+const listedFrames = (target: TargetEntry, frame: FrameEntry): Page.FrameTree | undefined => {
+  const document = frame.document
+  if (frame.owner !== target || document?.loaderId === undefined) return undefined
+  return {
+    frame: {
+      id: frame.frameId,
+      loaderId: document.loaderId,
+      url: document.url,
+      unreachableUrl: document.unreachableUrl,
+      securityOrigin: document.origin,
+      name: document.name
+    } as Page.Frame,
+    childFrames: Array.from(frame.children).flatMap((child) => listedFrames(target, child) ?? [])
+  }
+}
+
+/** `frames` with each frame named as `tree` says, where `tree` has it at the same document. */
+const renamed = (frames: Page.FrameTree, tree: Page.FrameTree | undefined): Page.FrameTree => {
+  const names = new Map<string, string | undefined>()
+  const read = ({ childFrames, frame }: Page.FrameTree): void => {
+    names.set(frame.loaderId, frame.name)
+    childFrames?.forEach(read)
+  }
+  if (tree !== undefined) read(tree)
+  const visit = ({ childFrames, frame }: Page.FrameTree): Page.FrameTree => ({
+    frame: names.has(frame.loaderId) ? { ...frame, name: names.get(frame.loaderId) } as Page.Frame : frame,
+    childFrames: (childFrames ?? []).map(visit)
+  })
+  return visit(frames)
 }
 
 /** Lists the iframes kept for a restored document, an outer one before those inside it. */
@@ -917,6 +957,9 @@ const endWorkers = (state: State, parent: TargetEntry) => {
  * A restored iframe's idle session detached: its page was left again, or the iframe moved to its parent's renderer. The
  * kept session, still attached, isn't told of a page being left; for a move, its own detach follows.
  *
+ * Its frames are recorded as they are now, since everything its session says from here is held for the next restore. The
+ * frame tree, read again for the names, is answered later, and can lack a frame whose messages are held.
+ *
  * Its dedicated workers' sessions, which would go on reporting their realms, are ended, and the workers are attached
  * again on the kept session as cached ones, which hear their requests. A worker one of them started comes with its
  * auto-attach. The attach fails for a worker that is gone, as when the iframe is moving.
@@ -924,6 +967,8 @@ const endWorkers = (state: State, parent: TargetEntry) => {
 const cacheAgain = (state: State, kept: KeptFrame) => {
   const target = kept.target
   if (target === undefined || target.ended || target.cached === true) return
+  // Before the iframes inside this one hand their frames to this session
+  kept.frames = target.frame === undefined || target.frame.removed ? undefined : listedFrames(target, target.frame)
   // An iframe inside this one was left with it. Its idle session is a child of this one's kept session, which Chromium
   // doesn't detach as the page is left, so it has no signal of its own
   for (const inside of state.keptFrames.values()) {

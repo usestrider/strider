@@ -203,7 +203,14 @@ export interface KeptFrame {
   arrived?: ProtocolClient.Session | undefined
   /** Whether the iframe attached anew, held for the debugger, before the session asked for did. */
   superseded?: boolean | undefined
-  /** The frame tree read while cached. */
+  /**
+   * The iframe's frames and their documents as the model had them when it was cached again, which `adopt` lists.
+   * Unknown before a first restore, and where the model no longer had the iframe's frame.
+   */
+  frames?: Page.FrameTree | undefined
+  /**
+   * The frame tree read while cached. With {@link frames} known, it only says what the frames are now named.
+   */
   tree?: { readonly frameTree: Page.FrameTree; readonly received: number } | undefined
   /**
    * Whether the document was restored before the iframe could be listed: before its session attached, or with its parent
@@ -233,7 +240,7 @@ export interface TargetEntry {
   readonly kept?: KeptFrame | undefined
   /**
    * The contexts a kept session reported, which `Runtime.enable` reports only once. One that ends while the iframe is
-   * cached, with no realm listed, moves to {@link heard}.
+   * cached moves to {@link heard}.
    */
   readonly contexts?: Map<string, Deferrable> | undefined
   /** For a page's or an iframe's session: the messages heard since Chromium last began sending what it keeps. */
@@ -615,6 +622,9 @@ export interface DocumentEntry {
   readonly frame: FrameEntry
   loaderId: string | undefined
   url: string
+  /** The origin and the frame's name as the document committed. A page can rename its window with no event. */
+  readonly origin: string
+  readonly name: string | undefined
   /** The URL Chromium retries when reloading this error document. */
   readonly unreachableUrl: string | undefined
   generation: number

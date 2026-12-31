@@ -344,15 +344,16 @@ const categoryOf = (entry: Log.LogEntry): ConsoleMessage.Category =>
     : "other"
 
 /**
- * Holds the end of a context of a cached iframe that has no realm listed: its creation joins what was heard, and its end
- * follows, so that what it logged and threw meanwhile has a realm to be reported with. Returns whether it did.
+ * Holds the end of a context of a cached iframe: its creation joins what was heard, and its end follows, so that what it
+ * logged and threw meanwhile has a realm to be reported with. Returns whether that is all there is to do: a context whose
+ * realm is still listed, as between the iframe's detach and its page's commit, also ends at once.
  */
 const heldEnd = (state: State, target: TargetEntry, uniqueId: string, end: Deferrable): boolean => {
   const creation = target.cached === true ? target.contexts?.get(uniqueId) : undefined
-  if (creation === undefined || state.realmsByUnique.has(uniqueId)) return false
+  if (creation === undefined) return false
   target.contexts!.delete(uniqueId)
   ;(target.heard ??= []).push(creation, end)
-  return true
+  return !state.realmsByUnique.has(uniqueId)
 }
 
 function contextDestroyed(params: Runtime.ExecutionContextDestroyedParams, event: Event): void {
