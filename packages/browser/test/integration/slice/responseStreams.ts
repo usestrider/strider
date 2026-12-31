@@ -47,6 +47,11 @@ const site = Effect.gen(function*() {
         request.url,
         request.url === "/document-broken" ? () => response.destroy() : () => response.end("last")
       )
+    } else if (request.url === "/held.css") {
+      response.writeHead(200, { "content-type": "text/css", "cache-control": "no-store" })
+      // Padded past what a browser holds back before it reports the response
+      response.write(`body { color: red }/*${" ".repeat(65536)}*/`)
+      releases.set(request.url, () => response.end(" p { color: blue }"))
     } else if (request.url === "/held" || request.url === "/broken") {
       response.writeHead(200, { "content-type": "text/plain", "cache-control": "no-store" })
       response.write("first")
@@ -324,6 +329,48 @@ export const responseStreams = (name: string, backend: Layer.Layer<Browser.Brows
             assert.strictEqual(
               decode(yield* Stream.runCollect(response.body).pipe(Effect.timeout("5 seconds"))),
               "firstmiddlelast"
+            )
+          }),
+        timeout
+      )
+
+      it.effect(
+        "keeps every byte of a stylesheet partly received as decoded collection starts",
+        () =>
+          Effect.gen(function*() {
+            const { page, served } = yield* open()
+            const next = yield* NetworkResponse.next(page, { url: "**/held.css", body: "stream" })
+            yield* page.evaluateInMainWorld(() => {
+              const link = document.createElement("link")
+              link.rel = "stylesheet"
+              link.href = "/held.css"
+              document.head.append(link)
+            })
+            const response = yield* next
+            yield* Effect.sleep("300 millis")
+            yield* Effect.asVoid(NetworkResponse.next(page, { url: "**/whole", body: (message) => message.text }))
+            served.release("/held.css")
+            const text = decode(yield* Stream.runCollect(response.body).pipe(Effect.timeout("5 seconds")))
+            assert.strictEqual(text.length, 65577)
+            assert(text.startsWith("body { color: red }") && text.endsWith("*/ p { color: blue }"))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "keeps every byte of a document that goes on past its commit as decoded collection starts",
+        () =>
+          Effect.gen(function*() {
+            const { page, served } = yield* open()
+            const next = yield* NetworkResponse.next(page, { url: "**/document-held", body: "stream" })
+            yield* page.goto(`${served.origin}/document-held`, { waitUntil: "commit" })
+            const response = yield* next
+            yield* Effect.sleep("300 millis")
+            yield* Effect.asVoid(NetworkResponse.next(page, { url: "**/whole", body: (message) => message.text }))
+            served.release("/document-held")
+            assert.strictEqual(
+              decode(yield* Stream.runCollect(response.body).pipe(Effect.timeout("5 seconds"))),
+              `${documentPrefix}last`
             )
           }),
         timeout

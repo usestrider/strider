@@ -26906,3 +26906,167 @@ describe("CDP readiness of a document already running", () => {
       assert.notInclude(sent, "Runtime.evaluate")
     }).pipe(Effect.scoped))
 })
+
+describe("CDP bodies under way as Chromium starts keeping them", () => {
+  const url = landed.response.url
+  const streamCommand = "Network.streamResourceContent"
+  const alreadyFinished = new Protocol.ProtocolError({
+    reason: new Protocol.Rejected({
+      method: streamCommand,
+      reason: "Unrecognized",
+      code: -32602,
+      description: "Request with the provided ID has already finished loading"
+    })
+  })
+
+  const underWay = Effect.fnUntraced(function*(type: string, maxBytes = 1024) {
+    const log: Array<string> = []
+    const streamed = yield* Deferred.make<string, Protocol.ProtocolError>()
+    const copy = { body: "" }
+    const wire = {
+      ...session,
+      send: (command: Protocol.Command<string, unknown, unknown>) =>
+        Effect.sync(() => {
+          log.push(command.method)
+          return command.method === "Network.getResponseBody" ? { body: copy.body, base64Encoded: false } : {}
+        }),
+      start: (command: Protocol.Command<string, unknown, unknown>) =>
+        Effect.sync(() => {
+          log.push(command.method)
+          return Deferred.await(streamed).pipe(
+            Effect.map((text) => ({ result: { bufferedData: btoa(text) }, received: 0 }))
+          )
+        })
+    } as unknown as ProtocolClient.Session
+    const { page, state, target, where } = yield* withBodyTarget("page", wire)
+    const handlers = Network.register(Kit.handlers<State.Event>())
+    const event = { state, target, received: 0 }
+    handlers.apply("Network.requestWillBeSent", { ...sent(url), type }, event)
+    const collect = Effect.gen(function*() {
+      const registration = state.ids.registration()
+      state.registry.add(where, heldBodies(maxBytes), registration)
+      yield* Declare.reconcileTarget(state, target, page)
+      return Effect.suspend(() => {
+        state.registry.remove(registration)
+        return Declare.reconcileTarget(state, target, page)
+      })
+    })
+    const respond = () =>
+      handlers.apply("Network.responseReceived", {
+        ...landed,
+        type,
+        hasExtraInfo: false,
+        response: { ...landed.response }
+      }, event)
+    const data = (text: string, carried = true) =>
+      handlers.apply("Network.dataReceived", {
+        requestId: "R1",
+        timestamp: 1,
+        dataLength: text.length,
+        encodedDataLength: text.length,
+        ...(carried ? { data: btoa(text) } : {})
+      }, event)
+    const finish = () =>
+      handlers.apply("Network.loadingFinished", { requestId: "R1", timestamp: 2, encodedDataLength: 0 }, event)
+    const read = Effect.suspend(() => {
+      const hop = [...state.hops.keys()][0]!
+      return Network.responseBody(state, hop).pipe(
+        Effect.map((bytes) => new TextDecoder().decode(bytes)),
+        Effect.catch((error) =>
+          Effect.succeed(error.reason._tag === "Unsupported" ? error.reason.capability : error.reason._tag)
+        )
+      )
+    })
+    return { state, log, streamed, copy, collect, respond, data, finish, read }
+  })
+
+  it.effect("streams a request before the switch, without waiting for the reply", () =>
+    Effect.gen(function*() {
+      const { collect, log } = yield* underWay("Fetch")
+      yield* collect
+      assert.deepStrictEqual(log, [streamCommand, durableCommand])
+    }))
+
+  it.effect("sends no command for a request that has finished", () =>
+    Effect.gen(function*() {
+      const { collect, finish, log, respond, state } = yield* underWay("Fetch")
+      respond()
+      finish()
+      yield* collect
+      assert.deepStrictEqual(log, [durableCommand])
+      assert.strictEqual(state.streaming.size, 0)
+    }))
+
+  it.effect("reads the kept bytes where they cover the body", () =>
+    Effect.gen(function*() {
+      const { collect, data, finish, read, respond, streamed } = yield* underWay("Fetch")
+      yield* collect
+      yield* Deferred.succeed(streamed, "first")
+      respond()
+      data("last")
+      finish()
+      assert.strictEqual(yield* read, "firstlast")
+    }))
+
+  it.effect("reads Chromium's copy of a type the renderer caches", () =>
+    Effect.gen(function*() {
+      const { collect, copy, data, finish, read, respond, streamed } = yield* underWay("Stylesheet")
+      copy.body = "firstlast"
+      yield* collect
+      yield* Deferred.succeed(streamed, "")
+      respond()
+      data("last")
+      finish()
+      assert.strictEqual(yield* read, "firstlast")
+    }))
+
+  it.effect("reads Chromium's copy of a load that finished before it could be streamed", () =>
+    Effect.gen(function*() {
+      const { collect, copy, finish, read, respond, streamed } = yield* underWay("Document")
+      copy.body = "whole"
+      yield* collect
+      respond()
+      finish()
+      yield* Deferred.fail(streamed, alreadyFinished)
+      assert.strictEqual(yield* read, "whole")
+    }))
+
+  it.effect("refuses a body that may be short", () =>
+    Effect.gen(function*() {
+      const { collect, copy, data, finish, read, respond, streamed } = yield* underWay("Fetch")
+      copy.body = "first"
+      yield* collect
+      yield* Deferred.succeed(streamed, "first")
+      respond()
+      // The reply is applied before a chunk that comes without its bytes
+      for (let i = 0; i < 20; i++) yield* Effect.yieldNow
+      data("last", false)
+      finish()
+      assert.strictEqual(yield* read, "body.notCollected")
+    }))
+
+  it.effect("keeps no more than the collection's limit", () =>
+    Effect.gen(function*() {
+      const { collect, data, finish, read, respond, streamed } = yield* underWay("Fetch", 6)
+      yield* collect
+      yield* Deferred.succeed(streamed, "first")
+      respond()
+      data("last")
+      finish()
+      assert.strictEqual(yield* read, "body.overLimit")
+    }))
+
+  it.effect("frees the bytes once no collection covers the page", () =>
+    Effect.gen(function*() {
+      const { collect, data, finish, read, respond, state, streamed } = yield* underWay("Fetch")
+      const release = yield* collect
+      yield* Deferred.succeed(streamed, "first")
+      respond()
+      data("last")
+      finish()
+      assert.strictEqual(yield* read, "firstlast")
+      yield* release
+      assert.strictEqual(yield* read, "body.notCollected")
+      assert.deepStrictEqual([...state.hops.values()][0]!.kept!.chunks, [])
+    }))
+})
