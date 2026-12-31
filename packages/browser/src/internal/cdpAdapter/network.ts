@@ -66,7 +66,7 @@ const notKept = (state: State, hop: NetworkRequest.HopId) =>
   Kit.missing(
     state.ids,
     hop,
-    () => Kit.unsupported("body.notCollected", "Strider no longer keeps this request: it keeps the last ones finished")
+    () => Kit.unsupported("body.forgotten", "Strider no longer keeps this request: it keeps the last ones finished")
   )
 
 /** A request's body is kept as its event carried it where a body collection covers the page and it fits. */
