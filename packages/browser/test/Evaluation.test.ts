@@ -436,10 +436,11 @@ describe("Evaluation argument reconstruction", () => {
     })()`)
     assert.deepStrictEqual(JSON.parse(encoded).value, {
       type: "object",
+      ref: 2,
       value: [
-        ["shared", { type: "object", value: [] }],
-        ["again", { type: "object", value: [] }],
-        ["self", { type: "object" }]
+        ["shared", { type: "object", ref: 1, value: [] }],
+        ["again", { type: "object", ref: 1 }],
+        ["self", { type: "object", ref: 2 }]
       ]
     })
     assert.strictEqual(compiled, 42)
@@ -507,6 +508,34 @@ describe("Evaluation argument reconstruction", () => {
         return JSON.stringify(serialize(${value}, [], [], 0))
       })()`)) as unknown
     const two = { type: "number", value: 2 }
+
+    for (
+      const [page, setup] of [
+        ["a page", ""],
+        ["a page that replaced Map's methods", "Map.prototype.get = Map.prototype.set = () => { throw 1 }"],
+        ["a page that replaced Map", "globalThis.Map = class {}"]
+      ] as const
+    ) {
+      it(`sends an object's contents once, and refers to it at its other places, on ${page}`, () => {
+        const shared = `(() => {
+          const o = { list: [] }
+          o.self = o
+          return [o, o, o.list]
+        })()`
+        assert.deepStrictEqual(serialized(setup, shared), {
+          type: "array",
+          value: [
+            {
+              type: "object",
+              ref: 1,
+              value: [["list", { type: "array", ref: 2, value: [] }], ["self", { type: "object", ref: 1 }]]
+            },
+            { type: "object", ref: 1 },
+            { type: "array", ref: 2 }
+          ]
+        })
+      })
+    }
 
     for (const name of ["Map", "Set"]) {
       it(`serializes where the page has its own ${name} class`, () => {

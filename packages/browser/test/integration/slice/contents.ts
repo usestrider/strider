@@ -2325,6 +2325,65 @@ export const contents = (
           }))
         }), timeout)
 
+      it.effect("gives what a result holds twice as one object, and refuses a cycle as one", () =>
+        Effect.gen(function*() {
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const evaluate = yield* evaluator(page)
+            const held = (yield* evaluate(() => {
+              const object = { a: 1 }
+              const array = [1]
+              const map = new Map([["k", object]])
+              const set = new Set([1])
+              const date = new Date(0)
+              const pattern = /a/g
+              return [object, object, array, array, map, map, set, set, date, date, pattern, pattern] as unknown
+            })) as Array<unknown>
+            assert.deepStrictEqual(held, [
+              { a: 1 },
+              { a: 1 },
+              [1],
+              [1],
+              new Map([["k", { a: 1 }]]),
+              new Map([["k", { a: 1 }]]),
+              new Set([1]),
+              new Set([1]),
+              new Date(0),
+              new Date(0),
+              /a/g,
+              /a/g
+            ])
+            for (const at of [0, 2, 4, 6]) assert.strictEqual(held[at], held[at + 1])
+            // The only contents are in the key of a map entry that is left out
+            const dropped = yield* evaluate(() => {
+              const object = { a: 1 }
+              return { m: new Map([[object, () => 1]]), y: object } as unknown
+            })
+            assert.deepStrictEqual(dropped, { m: new Map(), y: { a: 1 } })
+            for (
+              const [fn, path] of [
+                [() => {
+                  const object: Record<string, unknown> = { a: 1 }
+                  object.self = object
+                  return object as unknown
+                }, "result.self"],
+                [() => {
+                  const array: Array<unknown> = []
+                  array.push({ array })
+                  return array as unknown
+                }, "result[0].array"]
+              ] as const
+            ) {
+              const failure = reasonOf(yield* Effect.exit(evaluate(fn))) as unknown as Page.PageError
+              assert.deepInclude(failure.reason, {
+                _tag: "NotSerializable",
+                path,
+                hint: "The value refers to itself, which can't cross by value"
+              })
+            }
+          }))
+        }), timeout)
+
       it.effect("serializes a user event class as its data", () =>
         Effect.gen(function*() {
           yield* Effect.scoped(Effect.gen(function*() {
