@@ -255,8 +255,8 @@ export class Record implements Operation.Operation {
   handlerHint: TimeoutHint | undefined = undefined
   /** The pending-navigation hint if the operation was interrupted while waiting for a navigation to end. */
   pendingNavigation: string | undefined = undefined
-  /** Set while the operation waits for a page that hasn't answered (`awaitingPage`). */
-  private unansweredPage: string | undefined = undefined
+  /** The hints of its waits, and its steps', for pages that haven't answered (`awaitingPage`), one a wait. */
+  private readonly unansweredPages = new Set<{ readonly hint: string }>()
   readonly history: Array<Diagnostics.ObservedValue> = []
   readonly progress: Array<Diagnostics.StepEvidence> = []
   readonly name: string
@@ -455,24 +455,28 @@ export class Record implements Operation.Operation {
 
   /**
    * Runs `self`, a wait for a page that hasn't answered. A `Timeout` that ends it takes `hint`, in place of any
-   * other: whatever else the operation was about to do, this is what held it.
+   * other: whatever else the operation was about to do, this is what held it. An enclosing operation takes it too
+   * while the wait lasts, and keeps it only where its own deadline ended the wait, as `noteUnanswered` does.
    */
   awaitingPage<A, E, R>(hint: string, self: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> {
     return Effect.suspend(() => {
-      this.noteUnansweredPage(hint)
+      // One a wait, so that one ending clears no other's
+      const wait = { hint }
+      const holders = this.holders()
+      for (const holder of holders) holder.unansweredPages.add(wait)
       return Effect.onExit(self, (exit) =>
         Effect.sync(() => {
-          // Kept where the deadline interrupted the wait, for the `Timeout` built next
-          if (Exit.isSuccess(exit) || !Cause.hasInterrupts(exit.cause) || this.left() > 0) {
-            this.noteUnansweredPage(undefined)
+          const expired = !Exit.isSuccess(exit) && Cause.hasInterrupts(exit.cause) && this.left() <= 0
+          for (const holder of holders) {
+            // Kept where its deadline interrupted the wait, for the `Timeout` built next
+            if (!expired || this.budget.at < holder.budget.at) holder.unansweredPages.delete(wait)
           }
         }))
     })
   }
 
-  private noteUnansweredPage(hint: string | undefined): void {
-    this.unansweredPage = hint
-    for (const parent of this.parents) parent.noteUnansweredPage(hint)
+  private holders(): ReadonlyArray<Record> {
+    return [this, ...Array.from(this.parents, (parent) => parent.holders()).flat()]
   }
 
   /**
@@ -560,8 +564,9 @@ export class Record implements Operation.Operation {
   timeout(given: TimeoutHint, phase?: Phase, budget: Duration.Duration = this.budget.budget): Deadline.Timeout {
     // A hint noted from a step renders under this operation's own preset, which may be stricter than the step's
     const noted = this.unanswered?.hint
-    const hint: TimeoutHint = this.unansweredPage !== undefined
-      ? Option.some(this.unansweredPage)
+    const awaited = this.unansweredPages.values().next().value
+    const hint: TimeoutHint = awaited !== undefined
+      ? Option.some(awaited.hint)
       : "preset" in given || Option.isSome(given) || noted === undefined
       ? given
       : "preset" in noted

@@ -203,6 +203,42 @@ describe("BoundedAdapter", () => {
       assert.deepStrictEqual(timeout.diagnostics.dispatch, { _tag: "MayHaveBeenSent" })
     }))
 
+  const awaitPage = (hint: string, wait: Effect.Effect<void>) =>
+    Effect.flatMap(Operation.record, (record) => record.bound(record.awaitingPage(hint, wait)))
+
+  it.effect("forgets a step's wait for a page once the step's own deadline has ended it", () =>
+    Effect.gen(function*() {
+      const adapter = stub({})
+      const timeout = yield* Effect.gen(function*() {
+        yield* awaitPage("page", Effect.never).pipe(
+          Operation.named("step"),
+          Deadline.within("20 millis"),
+          Effect.ignore
+        )
+        yield* adapter.cookies(context)
+      }).pipe(Operation.named("cookies"), Deadline.within("100 millis"), Effect.flip)
+      assert(Deadline.isTimeout(timeout))
+      assert.deepStrictEqual(timeout.hint, Option.some("The browser didn't answer the cookie read before the deadline"))
+    }))
+
+  it.effect("keeps a step's wait for a page when another step's ends", () =>
+    Effect.gen(function*() {
+      // Unbounded, so the enclosing operation's own deadline ends the wait
+      const waiting = (hint: string, wait: Effect.Effect<void>) =>
+        Effect.flatMap(Operation.record, (record) => record.awaitingPage(hint, wait))
+      const timeout = yield* Effect.flatMap(Operation.record, (record) =>
+        record.bound(Effect.all([
+          waiting("still waiting", Effect.never).pipe(Operation.named("first")),
+          waiting("answered", real(10)).pipe(Operation.named("second"))
+        ], { concurrency: "unbounded" }))).pipe(
+          Operation.named("both"),
+          Deadline.within("100 millis"),
+          Effect.flip
+        )
+      assert(Deadline.isTimeout(timeout))
+      assert.deepStrictEqual(timeout.hint, Option.some("still waiting"))
+    }))
+
   for (const nested of [false, true]) {
     for (const outcome of ["ok", "rejected", "noReply", "interrupt"] as const) {
       it.effect(`preserves overlapping ${nested ? "step" : "direct"} evidence when the first call ends with ${outcome}`, () =>
