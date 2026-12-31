@@ -9055,6 +9055,7 @@ describe("BidiAdapter state", () => {
     function*(scenario: "answer" | "reject" | "busy" | "changed" | "interrupt" = "answer") {
       const entered = yield* Deferred.make<void>()
       const release = yield* Deferred.make<void>()
+      const navigating = yield* Deferred.make<void>()
       let calls = 0
       const { facts, page, sent, state } = yield* withPage({
         "browsingContext.reload": Effect.suspend(() =>
@@ -9065,7 +9066,9 @@ describe("BidiAdapter state", () => {
             )
             : Effect.succeed({ navigation: "N", url: arrived })
         ),
-        "browsingContext.navigate": { navigation: "N", url: arrived },
+        "browsingContext.navigate": scenario === "reject"
+          ? Effect.andThen(Deferred.succeed(navigating, undefined), Effect.never)
+          : { navigation: "N", url: arrived },
         "script.evaluate": scenario === "busy"
           ? Effect.never
           : scenario === "reject"
@@ -9088,7 +9091,7 @@ describe("BidiAdapter state", () => {
         facts.filter((fact) => fact._tag === "NavigationEnded").filter((fact) => fact.navigation === id)
           .map((fact) => fact.outcome)
       const reload = Navigation.reload(state, page.id, { ignoreCache: false })
-      const goto = Navigation.navigate(state, page.id, arrived, {
+      const goto = Navigation.navigate(state, page.id, scenario === "reject" ? arrived + "#new" : arrived, {
         referrer: Option.none(),
         referrerPolicy: Option.none()
       })
@@ -9122,7 +9125,7 @@ describe("BidiAdapter state", () => {
         yield* state.buffer.flush
         assert.deepStrictEqual(ends(id), [{ _tag: "Committed", document: page.document!.id, response: Option.none() }])
       })
-      return { committed, ends, event, first, goto, loaded, reload }
+      return { committed, ends, event, first, goto, loaded, navigating, reload, state }
     }
   )
 
@@ -9190,6 +9193,38 @@ describe("BidiAdapter state", () => {
       const t = yield* overlappingReload("reject")
       yield* t.loaded
       assert.deepStrictEqual(t.ends(t.first), [])
+    }))
+
+  // After the prompt is dismissed, the earlier load has stopped. Firefox 158's NavigationManager gives the
+  // next start a fresh identity. A scheme with no handler has no subsequent terminal event.
+  it.effect("settles a waiting reload when the page starts a mailto link after a rejected evaluation", () =>
+    Effect.gen(function*() {
+      const t = yield* overlappingReload("reject")
+      yield* t.loaded
+      t.event("navigationStarted", "X", 540, "mailto:a@example.com")
+      // A later reload by the page must not become the command's document.
+      t.event("navigationStarted", "Y", 550)
+      t.event("navigationCommitted", "Y", 560)
+      yield* t.state.buffer.flush
+      assert.deepStrictEqual(t.ends(t.first).map((outcome) => outcome._tag), ["Superseded"])
+    }))
+
+  // A second command replaces the registered identity. For a hash change Firefox sends just fragmentNavigated.
+  it.effect("settles a waiting reload when a later goto reaches a fragment after a rejected evaluation", () =>
+    Effect.gen(function*() {
+      const t = yield* overlappingReload("reject")
+      yield* t.loaded
+      const url = arrived + "#new"
+      const command = yield* Effect.forkChild(t.goto)
+      yield* Deferred.await(t.navigating)
+      t.event("fragmentNavigated", "N", 540, url)
+      const second = yield* Fiber.join(command)
+      // notifyFragmentNavigated leaves N registered, so the page's next reload starts under N.
+      t.event("navigationStarted", "N", 550, url)
+      t.event("navigationCommitted", "N", 560, url)
+      yield* t.state.buffer.flush
+      assert.deepStrictEqual(t.ends(second).map((outcome) => outcome._tag), ["SameDocument"])
+      assert.deepStrictEqual(t.ends(t.first).map((outcome) => outcome._tag), ["Superseded"])
     }))
 
   it.effect("lets a reload finish while its page evaluation is still pending", () =>
