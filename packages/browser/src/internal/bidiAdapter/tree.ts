@@ -393,7 +393,7 @@ export const heldNoContent = (held: HeldCommand): Adapter.NavigationOutcome | un
     ? { _tag: "NoContent", status: held.status, response: Option.some(held.request.hop) }
     : undefined
 
-/** Ends a command's navigation that Firefox never started, reporting it started and ended. */
+/** Ends a held navigation, which Firefox never started. */
 export const endHeld = (
   state: State,
   navigable: NavigableEntry,
@@ -401,8 +401,19 @@ export const endHeld = (
   outcome: Adapter.NavigationOutcome,
   evidence: string
 ) => {
-  const { expected } = held
-  if (!navigable.heldCommands.delete(expected.id)) return
+  if (navigable.heldCommands.delete(held.expected.id)) {
+    endUnstarted(state, navigable, held.expected, outcome, evidence)
+  }
+}
+
+/** Ends a command's navigation that Firefox never started, reporting it started and ended. */
+export const endUnstarted = (
+  state: State,
+  navigable: NavigableEntry,
+  expected: Kit.Expected,
+  outcome: Adapter.NavigationOutcome,
+  evidence: string
+) => {
   let waiting = Kit.unexpect(navigable.expected, expected.id)
   for (const [bidi, bound] of navigable.commandNavigations) {
     if (bound.id === expected.id) waiting = navigable.commandNavigations.delete(bidi)
@@ -1024,6 +1035,7 @@ export const addNavigable = (state: State, info: {
     pendingTerminals: [],
     failedNavigation: undefined,
     replaced: undefined,
+    stale: undefined,
     droppedStarts: new Set(),
     past: new Map(),
     started: new Map(),

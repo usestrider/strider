@@ -46,6 +46,7 @@ import {
   endCacheHold,
   endHeld,
   endNavigation,
+  endUnstarted,
   heldNoContent,
   reclaimPendingSandboxes,
   regainWindow,
@@ -169,7 +170,8 @@ const readiness = (
   readiness: "interactive" | "complete",
   params: BrowsingContext.NavigationInfo
 ) => {
-  const document = navigableOf(state, context)?.document
+  const navigable = navigableOf(state, context)
+  const document = navigable?.document
   if (document === undefined) return
   const navigation = bidi === null ? undefined : state.navigations.get(bidi)
   const startedAt = bidi === null ? undefined : navigation?.starts.get(bidi)
@@ -196,6 +198,8 @@ const readiness = (
     document.complete = true
     // A reload past the cache holds it until its document has loaded, with every frame the page created as it did
     releaseCacheHold(state, document.navigable, (hold) => hold.document === document.id)
+    const stale = navigable!.stale
+    if (stale?.document === document.id) state.buffer.later(askDropped(state, navigable!, stale))
   }
   state.buffer.emit({ _tag: "DocumentReadiness", document: document.id, readiness })
 }
@@ -250,6 +254,32 @@ const committed = (state: State, navigable: NavigableEntry, params: BrowsingCont
     known.committedOthersErrorPage = true
     return
   }
+  // Firefox drops a command's load for the document of the one it replaced, when that commits after the command's
+  // request is out: it aborts the request, then commits the old document under the command's identity
+  const replaced = known?.overlaps
+  if (
+    !isError && known?.fromCommand === true && !known.ended && known.documentDropped !== undefined &&
+    replaced?.ended === true && replaced.destinations.has(target)
+  ) {
+    const document = commit(
+      state,
+      navigable,
+      url,
+      originOf(url),
+      { _tag: "Navigation", navigation: replaced.id },
+      bidi,
+      "bidi:browsingContext.navigationCommitted"
+    )
+    document.startUrl = url
+    document.committedAt = params.timestamp
+    endNavigation(
+      state,
+      known,
+      { _tag: "Superseded", by: replaced.id },
+      "bidi:browsingContext.navigationCommitted"
+    )
+    return
+  }
   // The load a waiting command replaced, or for an error page the one that failed, has had its one outcome
   const earlier = !unstarted
     ? undefined
@@ -270,6 +300,9 @@ const committed = (state: State, navigable: NavigableEntry, params: BrowsingCont
     )
     document.committedAt = params.timestamp
     if (rejected?.id === earlier) navigable.failedNavigation = undefined
+    if (waitingIds(navigable).size > 0) {
+      navigable.stale = { bidi, by: earlier, document: document.id, dropped: false }
+    }
     return
   }
   if (isError && known === undefined && (unstarted || !bound)) {
@@ -578,11 +611,60 @@ const holdFailed = (state: State, navigable: NavigableEntry, held: HeldCommand, 
     )
   })
 
+/**
+ * A start shows that Firefox didn't drop the waiting command's load. A reload of the document that committed in its
+ * place can start under an identity of its own: the command goes with it.
+ */
+const followStale = (navigable: NavigableEntry, params: BrowsingContext.NavigationInfo) => {
+  const stale = navigable.stale
+  if (stale === undefined) return
+  navigable.stale = undefined
+  const expected = navigable.commandNavigations.get(stale.bidi)
+  if (
+    expected === undefined || params.navigation === stale.bidi ||
+    Kit.normalize(expected.url) !== Kit.normalize(intended(params.url ?? ""))
+  ) return
+  navigable.commandNavigations.delete(stale.bidi)
+  navigable.commandNavigations.set(params.navigation!, expected)
+}
+
+/**
+ * Ends the command whose load Firefox dropped for an earlier load's document, once both are known: that no start is
+ * coming, and, from the command's reply, that the document committed under its identity.
+ */
+const endStale = (state: State, navigable: NavigableEntry) => {
+  const stale = navigable.stale
+  if (stale?.dropped !== true) return
+  const expected = navigable.commandNavigations.get(stale.bidi)
+  if (expected === undefined) return
+  navigable.stale = undefined
+  endUnstarted(state, navigable, expected, { _tag: "Superseded", by: stale.by }, "bidi:browsingContext.load")
+  const commandEnd = navigable.commandEnds.get(expected.id)
+  if (commandEnd !== undefined) Deferred.doneUnsafe(commandEnd, Effect.void)
+}
+
+/**
+ * Asks the page, once its earlier load's document has loaded, whether the command's load still starts. A command sent
+ * before that document committed reaches the page's process before this question, and Firefox reports its start
+ * before the answer. A reload first asks Firefox's parent process about session history, so the page is asked again,
+ * after the parent has answered that.
+ */
+const askDropped = (state: State, navigable: NavigableEntry, stale: NonNullable<NavigableEntry["stale"]>) =>
+  askPage(state, navigable).pipe(
+    Effect.andThen(askPage(state, navigable)),
+    Effect.andThen(state.buffer.run(() => {
+      if (navigable.removed || navigable.stale !== stale) return
+      stale.dropped = true
+      endStale(state, navigable)
+    }))
+  )
+
 const started = (state: State, navigable: NavigableEntry, params: BrowsingContext.NavigationInfo) => {
   if (params.navigation === null) return
   // A start for an identity that only a commit holds shows that commit was an earlier load's
   const held = state.navigations.get(params.navigation)
   if (held !== undefined && held.commitOnly !== true) return
+  followStale(navigable, params)
   const pending = [...new Set(navigable.navigations.values())].filter((entry) => !entry.ended && !entry.sameDocument)
   // Delivery can lag behind a newer start or a commit; old starts cannot replace newer work.
   if (
@@ -878,6 +960,7 @@ const sendNavigation = (
           if (index < 0) return
           const [expected] = navigable.expected.list.splice(index, 1)
           navigable.commandNavigations.set(reply.navigation, expected!)
+          endStale(state, navigable)
         })
       ),
       // The reply bypasses the fold worker: fold the events received before it, as its error path does

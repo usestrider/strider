@@ -173,6 +173,18 @@ export interface NavigableEntry extends Kit.NavigableNode<NavigableEntry> {
    */
   replaced: NavigationEntry | undefined
   /**
+   * The last earlier load's document committed under an identity with no start received, while a command waited:
+   * Firefox may have dropped that command's load for it.
+   */
+  stale: {
+    readonly bidi: string
+    /** The earlier load, which supersedes the command. */
+    readonly by: PageNavigation.Id
+    readonly document: L1Target.DocumentId
+    /** The page has answered since the document loaded, with no start: none is coming. */
+    dropped: boolean
+  } | undefined
+  /**
    * Identities whose start came too late to replace newer work, until they commit or end: a commit under one is still
    * its own.
    */
@@ -261,7 +273,7 @@ export interface DocumentEntry {
    */
   readonly urls: Set<string>
   /** The URL its navigation started at. */
-  readonly startUrl: string
+  startUrl: string
   generation: number
   /** The navigation that created it, whose readiness events are this document's. */
   navigation: string | undefined

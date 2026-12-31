@@ -8835,6 +8835,11 @@ describe("BidiAdapter state", () => {
     readonly again?: boolean
     /** The last command's start is stamped before the commit preceding it, so it is dropped as too old */
     readonly lateStamp?: boolean
+    /**
+     * Firefox drops the last command's load for the old document: before starting it, or once its request is out. Or
+     * it commits that document and then starts the reload under a third identity, which is no drop.
+     */
+    readonly drops?: "unstarted" | "aborted" | "restarted"
     /** Where the last command resumes: before the old commit is read, before its own start, or after its load */
     readonly reply: "first" | "between" | "last"
   }) {
@@ -8846,6 +8851,7 @@ describe("BidiAdapter state", () => {
     // The page's own load takes no command
     let commands = loadOf === "page" ? 1 : 0
     const { facts, page, state } = yield* withPage({
+      "script.evaluate": { type: "success", realm: "R2", result: { type: "number", value: 0 } },
       [options.method]: Effect.suspend(() => {
         const call = commands++
         return Effect.andThen(
@@ -8924,6 +8930,55 @@ describe("BidiAdapter state", () => {
       assert.strictEqual(yield* Fiber.join(command), reserved)
     })
     replaceRealm("R2")
+    const outcomes = (navigation: string) =>
+      facts.filter((fact) => fact._tag === "NavigationEnded").filter((fact) => fact.navigation === navigation)
+        .map((fact) => fact.outcome)
+    const createdBy = (document: string) => {
+      const by = facts.filter((fact) => fact._tag === "DocumentCommitted")
+        .find((fact) => fact.document === document)!.createdBy
+      return "navigation" in by ? by.navigation : undefined
+    }
+    if (options.drops !== undefined) {
+      if (options.drops === "aborted") {
+        event("browsingContext.navigationStarted", info("M", 527, url))
+        event("network.beforeRequestSent", request("M", "second", 528, url))
+        event("network.fetchError", { ...request("M", "second", 529, url), errorText: "NS_BINDING_ABORTED" })
+      }
+      if (options.reply === "first") yield* reply
+      event("browsingContext.navigationCommitted", info("M", 530, options.stale))
+      const old = page.document!.id
+      event("browsingContext.domContentLoaded", info("M", 526, options.stale))
+      if (options.reply === "between") yield* reply
+      event("browsingContext.load", info("M", 527, options.stale))
+      if (options.drops === "restarted") {
+        event("browsingContext.navigationStarted", info("T", 533, url))
+        event("network.beforeRequestSent", request("T", "third", 534, url))
+        event("network.responseStarted", { ...request("T", "third", 540, url), response })
+        event("network.responseCompleted", { ...request("T", "third", 541, url), response })
+        replaceRealm("R3")
+        event("browsingContext.navigationCommitted", info("T", 546, url))
+        event("browsingContext.load", info("T", 547, url))
+      }
+      if (options.reply === "last") yield* reply
+      // The page answers twice before the command ends
+      for (let turn = 0; turn < 10; turn++) yield* state.buffer.flush
+      assert.deepStrictEqual(
+        outcomes(reserved),
+        [
+          options.drops === "restarted"
+            ? {
+              _tag: "Committed",
+              document: page.document!.id,
+              response: Option.some(state.requests.get("third")!.hop)
+            }
+            : { _tag: "Superseded", by: interrupted }
+        ]
+      )
+      assert.strictEqual(page.document!.id === old, options.drops !== "restarted")
+      assert.strictEqual(createdBy(old), interrupted)
+      assert.deepStrictEqual(outcomes(interrupted).map((outcome) => outcome._tag), ["Superseded"])
+      return
+    }
     if (options.reply === "first") yield* reply
     event("browsingContext.navigationCommitted", info("M", 530, options.stale))
     const stale = page.document!.id
@@ -8942,9 +8997,6 @@ describe("BidiAdapter state", () => {
     if (options.reply === "last") yield* reply
     yield* state.buffer.flush
 
-    const outcomes = (navigation: string) =>
-      facts.filter((fact) => fact._tag === "NavigationEnded").filter((fact) => fact.navigation === navigation)
-        .map((fact) => fact.outcome)
     assert.deepStrictEqual(outcomes(reserved), [{
       _tag: "Committed",
       document: page.document!.id,
@@ -8952,9 +9004,7 @@ describe("BidiAdapter state", () => {
       response: options.lateStamp === true ? Option.none() : Option.some(state.requests.get("second")!.hop)
     }])
     assert.notStrictEqual(page.document!.id, stale)
-    const staleCreatedBy = facts.filter((fact) => fact._tag === "DocumentCommitted")
-      .find((fact) => fact.document === stale)!.createdBy
-    assert.strictEqual("navigation" in staleCreatedBy ? staleCreatedBy.navigation : undefined, interrupted)
+    assert.strictEqual(createdBy(stale), interrupted)
     // The interrupted load keeps its one outcome
     assert.deepStrictEqual(
       outcomes(interrupted).map((outcome) => outcome._tag),
@@ -8987,6 +9037,30 @@ describe("BidiAdapter state", () => {
 
     it.effect(`commits a goto's own document when the interrupted load's error page commits under its identity, the reply ${when}`, () =>
       interrupting({ ...errorPages, reply }))
+  }
+
+  // Recorded from Firefox 158: a command sent as the old document was about to commit, whose load Firefox dropped
+  for (const reply of ["first", "between", "last"] as const) {
+    const when = {
+      first: "read before the commit",
+      between: "read after the commit",
+      last: "read after the load"
+    }[reply]
+    for (const [name, options] of [["goto", gotos], ["reload", reloads]] as const) {
+      for (const loadOf of ["command", "page"] as const) {
+        it.effect(`supersedes a ${name} Firefox drops before starting it, for a ${loadOf}'s load, the reply ${when}`, () =>
+          interrupting({ ...options, loadOf, drops: "unstarted", reply }))
+
+        // Firefox answers at that commit, so the command can't resume before it
+        if (reply !== "first") {
+          it.effect(`supersedes a ${name} Firefox drops once its request is out, for a ${loadOf}'s load, the reply ${when}`, () =>
+            interrupting({ ...options, loadOf, drops: "aborted", reply }))
+        }
+      }
+    }
+
+    it.effect(`keeps a reload that starts under a third identity after the old load, the reply ${when}`, () =>
+      interrupting({ ...reloads, drops: "restarted", reply }))
   }
 
   it.effect("commits a reload's own document when the page's interrupted load commits under its identity", () =>
