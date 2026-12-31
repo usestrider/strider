@@ -25082,7 +25082,7 @@ describe("CDP frames of a page the back/forward cache restores", () => {
     /** How Chromium answers `Target.attachToTarget`: at once, refusing, or once the test calls `answer`. */
     const attaching: {
       mode: "attach" | "refuse" | "hold"
-      refuseTarget?: string
+      refuseTarget?: string | undefined
       answer: Array<Effect.Effect<void>>
       /** What a session replays before its reply to an enabling command, by `session method`. */
       replays: Record<string, ReadonlyArray<readonly [string, object]>>
