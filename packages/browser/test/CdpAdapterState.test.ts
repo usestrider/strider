@@ -27363,7 +27363,7 @@ describe("CDP bodies under way as Chromium starts keeping them", () => {
       const handlers = Network.register(Kit.handlers<State.Event>())
       const event = { state, target, received: 0 }
       const start = (requestId = "R1") =>
-      handlers.apply("Network.requestWillBeSent", { ...sent(url), requestId, type }, event)
+        handlers.apply("Network.requestWillBeSent", { ...sent(url), requestId, type }, event)
       if (!duringSwitch && !later) start()
       const collect = Effect.gen(function*() {
         const registration = state.ids.registration()

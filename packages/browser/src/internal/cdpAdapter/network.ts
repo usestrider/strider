@@ -555,7 +555,7 @@ const redirect = (
   request.servedFromCache = false
   request.received = undefined
   request.receivedStatus = undefined
-  request.unbuffered = request.target.durableMessages === undefined ? undefined : true
+  request.unbuffered = request.target.unbuffering
   request.responseStatus = undefined
   request.requestHeaders = next.headers
   request.sentReported = false
@@ -851,7 +851,7 @@ export const register = (handlers: Kit.Handlers<Event>) => {
           // Started now, not after the flush: the sooner it is written, the less the renderer's buffer misses
           state.buffer.start(InFlight.keep(state, request, target.switchingBodies.limit, false))
         }
-        if (target.durableMessages !== undefined) request.unbuffered = true
+        if (target.unbuffering === true) request.unbuffered = true
       }
       if (request.navigation !== undefined && (params.requestId as string) === (params.loaderId as string)) {
         request.navigation.documentHop = request.hop

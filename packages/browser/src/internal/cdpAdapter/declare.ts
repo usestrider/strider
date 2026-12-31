@@ -1375,11 +1375,26 @@ const bodyCollectionLock = (target: TargetEntry) => target.bodyCollectionLock ??
 
 type SendBodyCollection = (
   command: ReturnType<typeof Network.configureDurableMessages>,
+  written: () => void,
   applied: () => void
 ) => Effect.Effect<void, Protocol.ProtocolError>
 
-const sendBodyCollection = (on: Send): SendBodyCollection => (command, applied) =>
-  on(command).pipe(Effect.tap(() => Effect.sync(applied)))
+/** Writes through a paused target's own writer, whose write isn't told apart from its reply. */
+const sendBodyCollection = (on: Send): SendBodyCollection => (command, written, applied) =>
+  on(command).pipe(Effect.tap(() =>
+    Effect.sync(() => {
+      written()
+      applied()
+    })
+  ))
+
+/** Writes to a running target, saying when the command is written, which its reply can be long after. */
+const sendRunningBodyCollection = (target: TargetEntry): SendBodyCollection => (command, written, applied) =>
+  Effect.suspend(() =>
+    crashedIframe(target)
+      ? Effect.fail(crashedError)
+      : target.session.sendOrdered([command], written).pipe(Effect.tap(() => Effect.sync(applied)))
+  )
 
 // Durable messages keep held bodies in the browser past the next navigation (QUIRKS.md, Q160). Disabling
 // them restores incremental streaming for subsequent responses in Chromium. Already buffered bodies can remain.
@@ -1403,28 +1418,38 @@ const writeBodyCollection = Effect.fnUntraced(function*(
   else InFlight.limit(state, target, kept.value)
   if (target.durableMessages === desired) return
   // A target still paused has no request under way, and those it starts come after the write
-  const switching = running && target.durableMessages === undefined && desired !== undefined
+  // A write left unconfirmed may never have reached the browser, which then still buffers
+  const switching = running && (target.durableMessages === undefined || target.durableMessages === "unknown") &&
+      desired !== undefined
     ? { limit: Option.getOrElse(kept, () => desired) }
     : undefined
   target.switchingBodies = switching
-  if (switching !== undefined) {
-    yield* InFlight.keepUnderWay(state, target, switching.limit, owner !== undefined && state.bodyStreams.has(owner))
-  }
-  target.durableMessages = "unknown"
-  const command = Network.configureDurableMessages(
-    desired === undefined ? {} : { maxTotalBufferSize: 10 * desired, maxResourceBufferSize: desired }
-  )
-  yield* send(command, () => {
-    target.durableMessages = desired
-  }).pipe(Effect.ensuring(Effect.sync(() => {
-    if (switching === undefined) return
+  let sent = false
+  const write = Effect.gen(function*() {
+    if (switching !== undefined) {
+      const streamed = owner !== undefined && state.bodyStreams.has(owner)
+      yield* InFlight.keepUnderWay(state, target, switching.limit, streamed)
+    }
+    target.durableMessages = "unknown"
+    const command = Network.configureDurableMessages(
+      desired === undefined ? {} : { maxTotalBufferSize: 10 * desired, maxResourceBufferSize: desired }
+    )
+    yield* send(command, () => {
+      sent = true
+      if (desired !== undefined) InFlight.unbuffer(state, target)
+    }, () => {
+      target.durableMessages = desired
+      if (desired === undefined) target.unbuffering = undefined
+    })
+  })
+  yield* switching === undefined ? write : write.pipe(Effect.ensuring(Effect.sync(() => {
+    const unmark = () => {
+      if (target.switchingBodies === switching) target.switchingBodies = undefined
+    }
+    if (!sent) return unmark()
     // A reply can come before the events read ahead of it have folded, so a request among them still counts
     state.buffer.start(
-      Effect.suspend(() => target.session.drainObserved).pipe(
-        Effect.ensuring(Effect.sync(() => {
-          if (target.switchingBodies === switching) target.switchingBodies = undefined
-        }))
-      )
+      Effect.suspend(() => target.session.drainObserved).pipe(Effect.ensuring(Effect.sync(unmark)))
     )
   })))
   yield* writeBodyMirror(state, target, desired)
@@ -1533,8 +1558,16 @@ const keepBodies = (
   state: State,
   target: TargetEntry,
   where: Declarations.Placement,
-  on: Send = liveRenderer(target)
-) => bodyCollectionLock(target).withPermits(1)(writeBodyCollection(state, target, where, sendBodyCollection(on)))
+  on?: Send
+) =>
+  bodyCollectionLock(target).withPermits(1)(
+    writeBodyCollection(
+      state,
+      target,
+      where,
+      on === undefined ? sendRunningBodyCollection(target) : sendBodyCollection(on)
+    )
+  )
 
 // Read the registry only after acquiring the target's permit, and retain it across every command.
 // Release can then confirm restoration only after earlier configuration has finished writing.
@@ -1850,7 +1883,13 @@ export const configureTarget = Effect.fnUntraced(
     if (setup === undefined) yield* keepBodies(state, target, placement(page))
     else {
       yield* bodyCollectionLock(target).takeScoped(1)
-      yield* writeBodyCollection(state, target, placement(page), setup.send, false)
+      yield* writeBodyCollection(
+        state,
+        target,
+        placement(page),
+        (command, written, applied) => setup.send(command, applied).pipe(Effect.tap(() => Effect.sync(written))),
+        false
+      )
     }
     // An out-of-process frame's chooser opens in its own target, which intercepts it as a page's does
     if (state.registry.fileChooser(placement(page)) && choosesFiles(target)) {
@@ -1996,7 +2035,7 @@ export const reconcileTarget = Effect.fnUntraced(function*(state: State, target:
     } else if (Option.isNone(state.registry.heldBodyLimit(where)) && !state.registry.bodyStreams(where)) {
       return
     }
-    yield* writeBodyCollection(state, target, where, sendBodyCollection(liveRenderer(target)))
+    yield* writeBodyCollection(state, target, where, sendRunningBodyCollection(target))
     target.missedBodyCollection = undefined
   }))
 })
@@ -2096,7 +2135,7 @@ const applyToWorker = (state: State, declaration: Adapter.Declaration, target: T
         )
       )
     case "BodyCollection":
-      return keepBodies(state, target, where, on)
+      return keepBodies(state, target, where)
     default:
       return Effect.void
   }

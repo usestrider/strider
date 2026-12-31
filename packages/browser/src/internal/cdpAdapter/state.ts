@@ -323,6 +323,11 @@ export interface TargetEntry {
    */
   switchingBodies?: { readonly limit: number } | undefined
   /**
+   * From the write of a `Network.configureDurableMessages` that stops the renderer's buffer until the reply to one that
+   * starts it again.
+   */
+  unbuffering?: true | undefined
+  /**
    * A second session on a page's or out-of-process frame's target, attached while durable messages are on, that
    * keeps the bodies of responses a service worker makes, which durable messages don't keep (`bodyMirror` in
    * `declare.ts`). Its events aren't folded.

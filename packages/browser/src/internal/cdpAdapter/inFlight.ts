@@ -75,81 +75,80 @@ const place = (kept: KeptBody, replyAt: number, { at, length, chunk }: KeptBody[
 }
 
 /**
- * Writes `Network.streamResourceContent` for a request and keeps what it returns. The effect completes once the
- * command is written: its reply isn't waited for, since a navigation with no response yet answers only as it commits.
+ * Starts writing `Network.streamResourceContent` for a request, and keeping what it returns. What it returns completes
+ * once the command is written: its reply isn't waited for, since a navigation with no response yet answers only as it
+ * commits.
  */
-const send = (state: State, request: RequestEntry, kept: KeptBody): Effect.Effect<void> =>
-  Effect.suspend(() => {
-    const written = Deferred.makeUnsafe<void>()
-    const session = (request.responder ?? request.target).session
-    const answered = Effect.scoped(Effect.gen(function*() {
-      const scope = yield* Effect.scope
-      const reply = yield* session.start(
-        Network.streamResourceContent({ requestId: request.requestId as Network.RequestId }),
-        scope
-      ).pipe(Effect.ensuring(Deferred.done(written, Exit.void)))
-      const { received, result } = yield* reply
-      const buffered = decode(result.bufferedData)
-      kept.replyAt = received
-      kept.bufferedLength = buffered.length
-      if (!kept.dropped) kept.buffered = buffered
-      for (const event of kept.early.splice(0)) place(kept, received, event)
-      bounded(kept)
-    })).pipe(
-      Effect.catchIf(
-        (error) =>
-          Protocol.isProtocolError(error) && error.reason._tag === "Rejected" &&
-          /already finished/i.test(error.reason.description),
-        () =>
-          Effect.sync(() => {
-            kept.finishedBefore = true
-          })
-      )
+const send = (state: State, request: RequestEntry, kept: KeptBody): Effect.Effect<void> => {
+  const written = Deferred.makeUnsafe<void>()
+  const session = (request.responder ?? request.target).session
+  const answered = Effect.scoped(Effect.gen(function*() {
+    const scope = yield* Effect.scope
+    const reply = yield* session.start(
+      Network.streamResourceContent({ requestId: request.requestId as Network.RequestId }),
+      scope
+    ).pipe(Effect.ensuring(Deferred.done(written, Exit.void)))
+    const { received, result } = yield* reply
+    const buffered = decode(result.bufferedData)
+    kept.replyAt = received
+    kept.bufferedLength = buffered.length
+    if (!kept.dropped) kept.buffered = buffered
+    for (const event of kept.early.splice(0)) place(kept, received, event)
+    bounded(kept)
+  })).pipe(
+    Effect.catchIf(
+      (error) =>
+        Protocol.isProtocolError(error) && error.reason._tag === "Rejected" &&
+        /already finished/i.test(error.reason.description),
+      () =>
+        Effect.sync(() => {
+          kept.finishedBefore = true
+        })
     )
-    state.buffer.start(
-      answered.pipe(
-        Effect.raceFirst(Deferred.await(request.keeping!)),
-        Effect.ensuring(Effect.andThen(
-          Deferred.done(written, Exit.void),
-          Deferred.done(kept.replied, Exit.void)
-        ))
-      )
+  )
+  state.buffer.start(
+    answered.pipe(
+      Effect.raceFirst(Deferred.await(request.keeping!)),
+      Effect.ensuring(Effect.andThen(
+        Deferred.done(written, Exit.void),
+        Deferred.done(kept.replied, Exit.void)
+      ))
     )
-    return Deferred.await(written)
-  })
+  )
+  return Deferred.await(written)
+}
 
 /**
- * Has a request's chunks folded (`eventScopes`) until it ends or is forgotten, and returns what waits for that. A
- * request that fails has no body, so its bytes go then.
+ * Has a request's chunks folded (`eventScopes`) until it ends or is forgotten. A request that fails has no body, so its
+ * bytes go then.
  */
-const counting = (state: State, request: RequestEntry): Effect.Effect<void> => {
-  if (request.keeping !== undefined) return Effect.void
+const counting = (state: State, request: RequestEntry) => {
+  if (request.keeping !== undefined) return
   const forgotten = request.keeping = Deferred.makeUnsafe<void>()
   const session = (request.responder ?? request.target).session
   state.streaming.set(session, (state.streaming.get(session) ?? 0) + 1)
-  return Effect.sync(() =>
-    state.buffer.start(
-      Deferred.await(request.finished).pipe(
-        Effect.catch(() =>
-          Effect.sync(() => {
-            if (request.kept !== undefined) drop(request.kept)
-          })
-        ),
-        Effect.raceFirst(Deferred.await(forgotten)),
-        Effect.andThen(Effect.sync(() => {
-          const count = (state.streaming.get(session) ?? 1) - 1
-          if (count === 0) state.streaming.delete(session)
-          else state.streaming.set(session, count)
-        }))
-      )
+  state.buffer.start(
+    Deferred.await(request.finished).pipe(
+      Effect.catch(() =>
+        Effect.sync(() => {
+          if (request.kept !== undefined) drop(request.kept)
+        })
+      ),
+      Effect.raceFirst(Deferred.await(forgotten)),
+      Effect.andThen(Effect.sync(() => {
+        const count = (state.streaming.get(session) ?? 1) - 1
+        if (count === 0) state.streaming.delete(session)
+        else state.streaming.set(session, count)
+      }))
     )
   )
 }
 
 /**
- * Starts keeping a request's body, and returns what writes the command for it. A body freed before its response came
- * starts afresh: none of its bytes have gone by. `beforeSwitch` says the command is written before the one that stops
- * the renderer's buffer.
+ * Starts keeping a request's body, all at once: the kept body, the count of its chunks with what gives it back, and the
+ * command, so none is left without the others however the caller ends. What it returns completes once the command is
+ * written. A body freed before its response came starts afresh: none of its bytes have gone by. `beforeSwitch` says the
+ * command is written before the one that stops the renderer's buffer.
  */
 export const keep = (
   state: State,
@@ -169,12 +168,13 @@ export const keep = (
     request.responseStatus === undefined,
     request.receivedBytes ?? 0
   )
-  return Effect.andThen(counting(state, request), send(state, request, kept))
+  counting(state, request)
+  return send(state, request, kept)
 }
 
 /**
  * Keeps the bodies of a target's requests under way whose readers can still come: those whose response hasn't been
- * reported, and, on a page whose bodies are streamed, all of them.
+ * reported, and, on a page whose bodies are streamed, all of them. Each is decided and kept as its turn comes.
  */
 export const keepUnderWay = (
   state: State,
@@ -182,19 +182,28 @@ export const keepUnderWay = (
   limit: number,
   streamed: boolean
 ): Effect.Effect<void> =>
-  Effect.suspend(() => {
-    const writes: Array<Effect.Effect<void>> = []
-    for (const request of state.requests.values()) {
-      if ((request.responder ?? request.target) !== target) continue
-      // Where some of its bytes may have passed the renderer's buffer by, streaming it would keep only the rest:
-      // Chromium's own read is left to answer
-      const missed = request.unbuffered === true && request.responseStatus !== undefined
-      const delivered = request.responseStatus !== undefined && request.held === undefined
-      if (!missed && (streamed || !delivered)) writes.push(keep(state, request, limit, true))
-      request.unbuffered = true
-    }
-    return Effect.all(writes, { discard: true })
-  })
+  Effect.suspend(() =>
+    Effect.forEach(Array.from(state.requests.values()), (request) =>
+      Effect.suspend(() => {
+        if ((request.responder ?? request.target) !== target) return Effect.void
+        // Where some of its bytes may have passed the renderer's buffer by, streaming it would keep only the rest:
+        // Chromium's own read is left to answer
+        const missed = request.unbuffered === true && request.responseStatus !== undefined
+        const delivered = request.responseStatus !== undefined && request.held === undefined
+        return !missed && (streamed || !delivered)
+          // Where no write has stopped the buffer, this command is written before the one that does
+          ? keep(state, request, limit, target.unbuffering !== true)
+          : Effect.void
+      }), { discard: true })
+  )
+
+/** Marks what a write that stops the renderer's buffer passes by, as it is written. */
+export const unbuffer = (state: State, target: TargetEntry) => {
+  target.unbuffering = true
+  for (const request of state.requests.values()) {
+    if ((request.responder ?? request.target) === target) request.unbuffered = true
+  }
+}
 
 /** Streams a kept request's new hop again: a redirect's is a resource of its own in the renderer. */
 export const redirected = (state: State, request: RequestEntry) => {
