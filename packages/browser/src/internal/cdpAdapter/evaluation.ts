@@ -1121,30 +1121,10 @@ export const realm = Effect.fnUntraced(function*(state: State, id: L1Target.Docu
 })
 
 /**
- * The origin of a frame's document, as its main world on the frame's session reports it: `undefined` where there is
- * none, or it is opaque. Isolated worlds can report `://` for a document whose origin isn't opaque.
- */
-const originOf = (frame: FrameEntry) => {
-  const main = [...frame.document?.realms ?? []].find((realm) =>
-    !realm.ended && realm.target === frame.owner && realm.world._tag === "Main"
-  )
-  return main?.origin === "://" || main?.origin === "null" ? undefined : main?.origin
-}
-
-/**
- * Whether a frame that opened a dialog is known to block the process that runs `frame`: it has the same session, or
- * the same origin. Frames of one site can run in different processes, and the protocol doesn't say which process a
- * blocked frame runs in.
- */
-const blocks = (opener: FrameEntry, frame: FrameEntry) => {
-  if (opener.owner === frame.owner) return true
-  const origin = originOf(opener)
-  return origin !== undefined && origin === originOf(frame)
-}
-
-/**
  * Chromium makes no world in a process a dialog blocks. Every dialog is reported on the page's session, so the frame
- * that opened it says which process that is. A dialog whose frame isn't known doesn't count: the world may be made.
+ * that opened it says which process that is, and only a frame of the same session is known to share it. A frame with a
+ * session of its own may run in another process whatever its site or origin, as under Document-Isolation-Policy, so
+ * neither is used. A dialog whose frame isn't known doesn't count: the world may be made.
  */
 export const worldHeld = (state: State, id: L1Target.DocumentId, world: Adapter.World) => {
   const document = state.documents.get(id)
@@ -1153,7 +1133,7 @@ export const worldHeld = (state: State, id: L1Target.DocumentId, world: Adapter.
   }
   return [...state.obligations.values()].some((obligation) =>
     obligation._tag === "Prompt" && obligation.target.page === document.frame.page &&
-    obligation.frame !== undefined && blocks(obligation.frame, document.frame)
+    obligation.frame?.owner === document.frame.owner
   )
 }
 

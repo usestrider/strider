@@ -1069,13 +1069,10 @@ export interface ObservedPage extends Pipeable.Pipeable, Equal.Equal, Inspectabl
    *
    * **Gotchas**
    *
-   * Chromium installs no isolated world in a process a dialog blocks. This fails with `PromptBlocking` where the
-   * world wasn't installed before the dialog opened, nothing will decide the dialog, and the dialog is known to
-   * block the page's process: its frame is in the page's own process, or has the page's origin. Otherwise it asks
-   * for the world, which a dialog from an iframe in another process, such as a cross-site one, doesn't keep from
-   * being installed. It can still wait until its deadline: while a handler is deciding the dialog, and under a
-   * dialog that blocks the page without being known to, such as one from another subdomain nested in a cross-site
-   * iframe.
+   * Chromium installs no isolated world in a process a dialog blocks. Unless the world was installed before the
+   * dialog opened, this fails with `PromptBlocking` under a dialog nothing will decide from the page or an iframe in
+   * its process. Under one from an iframe with a process of its own it asks for the world, and can wait until its
+   * deadline if that iframe's page shares the tab's process after all, as it can while a handler is deciding.
    *
    * **Example** (Reading every tab's title)
    *
