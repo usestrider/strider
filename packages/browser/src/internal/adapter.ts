@@ -570,7 +570,12 @@ export type RemoteValue =
     readonly handle?: HandleId | undefined
     readonly value: { readonly pattern: string; readonly flags?: string | undefined }
   }
-  | { readonly type: "date"; readonly handle?: HandleId | undefined; readonly value: string }
+  | {
+    readonly type: "date"
+    readonly handle?: HandleId | undefined
+    /** The date's text, or its time in milliseconds, as the page's serializer sends it. */
+    readonly value: string | number
+  }
   | {
     readonly type: "node"
     readonly handle?: HandleId | undefined

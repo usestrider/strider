@@ -96,8 +96,8 @@ export const install = (
     }
     return "{" + text + "}"
   }
-  // Each call waits here until it is answered
-  const pending = new Map<
+  // Each call waits here until it is answered, by its number. A record, as a page can put its own class in Map's place
+  const pending: Record<
     number,
     {
       // What it sends, kept once sent only where the channel can be replaced
@@ -107,7 +107,8 @@ export const install = (
       resolve: (value: unknown) => void
       reject: (error: unknown) => void
     }
-  >()
+  > = { __proto__: null } as any
+  let waitingCount = 0
   let next = 0
   let live = true
   // Where the channel can be replaced, the host tells a call sent again by its document and number. Taken as this
@@ -149,12 +150,13 @@ export const install = (
   const call = (...args: Array<unknown>) =>
     new P((resolve: (value: unknown) => void, reject: (error: unknown) => void) => {
       if (!live) return reject(new E(`Binding "${name}" was removed`))
-      if (pending.size >= 4096) {
+      if (waitingCount >= 4096) {
         return reject(new E(`Binding "${name}" has 4096 calls waiting for their answer; await some first`))
       }
       const id = ++next
       const waiting = { text: undefined as string | undefined, channel: undefined, resolve, reject }
-      pending.set(id, waiting)
+      pending[id] = waiting
+      waitingCount++
       waiting.text = textOf(id, args)
       send(waiting)
     })
@@ -166,22 +168,29 @@ export const install = (
       // restored document. The host ignores one it has already received.
       resume: () => {
         const now = channel()
-        for (const waiting of pending.values()) {
+        const ids = ownKeys(pending)
+        for (let i = 0; i < ids.length; i++) {
+          const waiting = pending[ids[i]]!
           if (waiting.text !== undefined && waiting.channel !== now) send(waiting)
         }
       },
       settle: (id: number, ok: boolean, value: unknown) => {
-        const waiting = pending.get(id)
+        const waiting = pending[id]
         if (waiting === undefined) return
-        pending.delete(id)
+        delete pending[id]
+        waitingCount--
         if (ok) waiting.resolve(value)
         else waiting.reject(new E(value))
       },
       remove: () => {
         live = false
         if (global[name] === call) delete global[name]
-        for (const waiting of pending.values()) waiting.reject(new E(`Binding "${name}" was removed`))
-        pending.clear()
+        const ids = ownKeys(pending)
+        for (let i = 0; i < ids.length; i++) {
+          pending[ids[i]]!.reject(new E(`Binding "${name}" was removed`))
+          delete pending[ids[i]]
+        }
+        waitingCount = 0
       }
     }
   })
