@@ -246,6 +246,8 @@ const shim = (
   let state: State = initial
   let current = version
   let had = marks
+  /** The real time at which the document last took them: it has counted no more of a pause than passed since. */
+  let hadAt = realPerf()
   /** Controlled time that passed in this document, in milliseconds. */
   let ticks = 0
   /**
@@ -780,9 +782,12 @@ const shim = (
       become(to.from, since - perf(), true)
       had = { install: to.install, from: to.from, skipped: 0, ran: 0, paused: 0, pause: null }
     }
-    const missed = to.skipped - had.skipped + (counted ? had.paused - to.paused : to.ran - had.ran)
+    // A running document takes off the pause it counted, which for one that opened partway through is not all of it
+    const paused = Math.min(to.paused - had.paused, realPerf() - hadAt)
+    const missed = to.skipped - had.skipped + (counted ? -paused : to.ran - had.ran)
     const pause = to.pause !== null && to.pause.at !== had.pause?.at ? to.pause : null
     had = to
+    hadAt = realPerf()
     // Back goes before the mode changes, or a timer not due yet would be taken as due, and lose the delay it has left
     if (missed < 0) move(missed)
     become(next, undefined, true)
@@ -812,6 +817,7 @@ const shim = (
     }
     current = at
     had = to
+    hadAt = realPerf()
     become(next, -perf(), false)
   }
   /** `performance.now()` and the timers carry on from where they are, in controlled time. */
@@ -834,6 +840,7 @@ const shim = (
       await catchUp(sync.state, sync.at - 1, sync.before)
       current = sync.at
       had = sync.after
+      hadAt = realPerf()
       await control()
     }, budget)
 
@@ -853,11 +860,6 @@ const shim = (
     adjust: (by: number, sync: Sync, budget: number) => operate(sync, () => advance(by), budget),
     setTime: (to: number, by: number | null, sync: Sync, budget: number) => operate(sync, () => jumpTo(to, by), budget),
     pause: (sync: Sync, budget: number) => operate(sync, pause, budget),
-    pauseAt: (to: number, sync: Sync, budget: number) =>
-      operate(sync, async () => {
-        pause()
-        await jumpTo(to, null)
-      }, budget),
     resume: (sync: Sync, budget: number) =>
       operate(sync, () => {
         const now = wall()
@@ -893,7 +895,7 @@ const installer = (
  */
 const operationSource = (
   key: string,
-  name: "adjust" | "setTime" | "pause" | "pauseAt" | "resume",
+  name: "adjust" | "setTime" | "pause" | "resume",
   args: ReadonlyArray<number | null>
 ) =>
 (sync: Sync, budget: number) =>
@@ -1260,11 +1262,14 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
             Deadline.isTimeout(hint) ? hint : clockError(operation, backendFailure("evaluate", hint))
           )
         )
-      const paused = stepped.pause === undefined ? undefined : yield* Effect.exit(Effect.gen(function*() {
-        const sync = commit(stepped.pause!, 0)
-        return yield* send(operationSource(token, "pause", [])(sync, yield* budget), new Set())
-      }))
+      // The timeline has both parts before either is sent: a document stops at its own time, so one interrupted
+      // between them would leave the documents apart under one version
+      const pause = stepped.pause === undefined ? undefined : commit(stepped.pause, 0)
       const committed = commit(next, skipped)
+      const paused = pause === undefined ? undefined : yield* Effect.exit(Effect.flatMap(
+        budget,
+        (budget) => send(operationSource(token, "pause", [])(pause, budget), new Set())
+      ))
       const reached = new Set<unknown>()
       const sendStep = (sync: Sync) => Effect.exit(Effect.flatMap(budget, (budget) => send(run(sync, budget), reached)))
       const sentFirst = stepped.sendFirst === true ? yield* sendStep(committed) : undefined
@@ -1474,7 +1479,8 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
           // A clock that isn't paused is paused first, and moved from there
           ...installed.state.mode === "controlled" ? {} : { pause: { mode: "controlled" as const, wall: now } },
           skipped: wall.value - now,
-          run: operationSource(token, "pauseAt", [wall.value])
+          // Its documents' clocks are paused by the time they are sent it, so it is a jump as `setTime`'s is
+          run: operationSource(token, "setTime", [wall.value, null])
         }
       })
     }),
