@@ -2316,7 +2316,8 @@ by a scope closing, which skips those routes the same way.
 
 `remove` on a binding or a WebSocket route interrupts its running handlers, all at once, and separates two points:
 the registration being gone (unregistered, out of every document, its sockets closed, its name free), and its
-handlers having ended. A caller in the handler of any binding or WebSocket route gets the first: a handler waiting
+handlers having ended. A document that couldn't answer while a WebSocket route was being installed, as with a
+dialog open, loses the route when it answers, which can be after the registration is gone. A caller in the handler of any binding or WebSocket route gets the first: a handler waiting
 for its own end, from a finalizer that can't be interrupted, never returns, and neither do two that each remove the
 other's registration. Every other caller gets the second, one in another kind of handler included, as removing those
 registrations waits for no handler. Closing the scope the registration was made in waits for the handlers unless one of
