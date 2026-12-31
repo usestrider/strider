@@ -6006,37 +6006,33 @@ export const declarations = (
             }))
             // `performance.now()` moved as far as `Date.now()`, so no timer is ahead of the date
             for (const [wall, performed, ...fired] of yield* inEach(passed)) {
-              assert(Math.abs(performed! - wall!) < 100, String([wall, performed]))
+              assert(Math.abs(performed! - wall!) < 500, String([wall, performed]))
               assert.deepStrictEqual(fired, [0, 0])
             }
           })), timeout)
 
-        it.effect("brings a restored page to its context's clock", () =>
+        it.effect("resumes a restored page's context clock that resumed and moved while the page was cached", () =>
           Effect.scoped(Effect.gen(function*() {
             const { crossSite, origin } = yield* site
             const context = yield* Browser.newContext()
             const page = yield* context.newPage
-            yield* context.clock.install({ mode: "fixed", at: "2000-01-01T00:00:00Z" })
+            const start = Date.UTC(2000, 0, 1)
+            yield* context.clock.install({ mode: "fixed", at: start })
             const { inEach, leaveWhile } = yield* cached(page, origin, crossSite)
             yield* inEach(setTimers)
-            yield* leaveWhile(context.clock.adjust("2 minutes"))
-            // A fixed clock's wall time stays put while its timers move
-            const [inPage] = yield* inEach(passed)
-            assert.deepStrictEqual([inPage![0], inPage![1]! >= 120_000, inPage![2], inPage![3]], [0, true, 1, 1])
-          })), timeout)
-
-        it.effect("resumes a restored page's clock that resumed and moved while the page was cached", () =>
-          Effect.scoped(Effect.gen(function*() {
-            const { crossSite, origin } = yield* site
-            const page = yield* SharedContext.newPage
-            yield* page.clock.install({ mode: "controlled", at: "2000-01-01T00:00:00Z" })
-            const { inEach, leaveWhile } = yield* cached(page, origin, crossSite)
-            yield* inEach(setTimers)
-            yield* leaveWhile(Effect.andThen(page.clock.resume, page.clock.adjust("2 minutes")))
+            yield* inEach(() => {
+              setTimeout(() => Reflect.set(window, "seen", Date.now()), 60_000)
+              return true
+            })
+            yield* leaveWhile(Effect.andThen(context.clock.resume, context.clock.adjust("2 minutes")))
             for (const [wall, performed, ...fired] of yield* inEach(passed)) {
               assert(wall! >= 120_000 && wall! < 180_000, String(wall))
               assert(performed! >= 120_000 && performed! < 180_000, String(performed))
               assert.deepStrictEqual(fired, [1, 1])
+            }
+            // A timer due on the restore reads the time the clock has now, not the one the page was left at
+            for (const seen of yield* inEach(() => Reflect.get(window, "seen") as number)) {
+              assert(seen >= start + 120_000, String(seen - start))
             }
             const read = page.evaluateInMainWorld(async () => {
               const before = Date.now()

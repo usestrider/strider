@@ -9,6 +9,7 @@ import * as vm from "node:vm"
 import * as Clock from "../src/internal/clock.ts"
 import type * as Model from "../src/internal/model.ts"
 import type * as Runtime from "../src/internal/runtime.ts"
+import type * as PageClock from "../src/PageClock.ts"
 
 /** A document: a realm with the timers, `performance` and channels the shim takes. */
 const makeDocument = () => {
@@ -100,6 +101,9 @@ const setup = () => {
 const now = "[Date.now(), performance.now()]"
 
 describe("PageClock restore", () => {
+  /** Real time passing, which a running clock counts, cached or not. */
+  const real = Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 500)))
+
   it.effect("installs a clock in a document that was cached when it was installed", () =>
     Effect.scoped(Effect.gen(function*() {
       const { cache, clock, document, restore } = setup()
@@ -163,6 +167,62 @@ describe("PageClock restore", () => {
       assert.strictEqual(document.run("fired"), true)
     })))
 
+  const fixed = { mode: "fixed", at: 1000 } as const
+  const controlled = { mode: "controlled", at: 1000 } as const
+  const offset = { mode: "offset", by: 0 } as const
+  const rows = [
+    ["a fixed clock moved and set on", fixed, (clock) =>
+      Effect.andThen(clock.adjust("2 minutes"), clock.setTime(501_000))],
+    ["a fixed clock moved, resumed and moved", fixed, (clock) =>
+      clock.adjust("2 minutes").pipe(Effect.andThen(clock.resume), Effect.andThen(clock.adjust("1 minute")))],
+    ["a controlled clock moved and set back", controlled, (clock) =>
+      Effect.andThen(clock.adjust("2 minutes"), clock.setTime(1000))],
+    ["an offset clock moved and set back", offset, (clock) =>
+      Effect.andThen(clock.adjust("2 minutes"), Effect.suspend(() => clock.setTime(Date.now())))]
+  ] satisfies Array<[string, PageClock.Mode, (clock: PageClock.PageClock) => Effect.Effect<unknown, unknown>]>
+  for (const [what, mode, change] of rows) {
+    it.effect(`gives a timeout due on restore the date of ${what}`, () =>
+      Effect.scoped(Effect.gen(function*() {
+        const { cache, clock, document, restore } = setup()
+        yield* clock.install(mode)
+        document.run("var seen; setTimeout(() => { seen = Date.now() }, 60000)")
+        yield* cache
+        yield* change(clock)
+        yield* restore
+        const behind = document.run<number>("Date.now() - seen")
+        assert(behind >= 0 && behind < 100, String(behind))
+      })))
+  }
+
+  it.effect("gives a timeout due on restore the date of a clock installed again while a paused one was cached", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const { cache, clock, document, restore } = setup()
+      const first = yield* clock.install(controlled)
+      document.run("var seen; setTimeout(() => { seen = Date.now() }, 60000)")
+      yield* cache
+      yield* first.remove
+      yield* clock.install(offset)
+      yield* clock.adjust("2 minutes")
+      yield* real
+      yield* restore
+      const behind = document.run<number>("Date.now() - seen")
+      assert(behind >= 0 && behind < 100, String(behind))
+    })))
+
+  it.effect("fires timers that came due before a missed pause in the order they came due", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const { cache, clock, document, restore } = setup()
+      // As in a cached document, no timer of the page's runs until the restore
+      document.run("const later = setTimeout; globalThis.setTimeout = (f, ms) => ms === 0 ? later(f, 0) : 0")
+      yield* clock.install(fixed)
+      document.run(`var order = []; setTimeout(() => order.push("second"), 200); setTimeout(() => order.push("first"), 100)`)
+      yield* cache
+      yield* real
+      yield* clock.pauseAt(121_000)
+      yield* restore
+      assert.strictEqual(document.run("order.join()"), "first,second")
+    })))
+
   it.effect("pauses a cached document's running clock, performance.now() carrying on", () =>
     Effect.scoped(Effect.gen(function*() {
       const { cache, clock, document, restore } = setup()
@@ -176,8 +236,6 @@ describe("PageClock restore", () => {
       assert.deepStrictEqual(document.run(now), [wall, performed])
     })))
 
-  /** Real time passing, which a running clock counts, cached or not. */
-  const real = Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 500)))
   for (const mode of ["offset", "fixed"] as const) {
     for (const resumed of [false, true]) {
       it.effect(
