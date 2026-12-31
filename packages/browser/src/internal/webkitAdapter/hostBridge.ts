@@ -86,19 +86,23 @@ export const prepare: (
         base.buffer.later(release)
         return true
       }
+      // A binding's calls come as a string of their own, which needs nothing of a document that may be gone
+      const inline = message.parameters?.[1]
       const accepted = bridge.receive(
         realm.id,
-        Runtime.callFunctionOn({
-          objectId: object.objectId,
-          functionDeclaration: `function(){ return this.__striderWebSocket === ${
-            JSON.stringify(bridge.token)
-          } ? this.payload : '' }`,
-          returnByValue: true
-        }).pipe(
-          Protocol.on(session),
-          Effect.map((result) => typeof result.result.value === "string" ? result.result.value : ""),
-          Effect.mapError(Kit.realmFailure(realm))
-        ),
+        inline?.type === "string" && typeof inline.value === "string" ?
+          Effect.succeed(inline.value) :
+          Runtime.callFunctionOn({
+            objectId: object.objectId,
+            functionDeclaration: `function(){ return this.__striderWebSocket === ${
+              JSON.stringify(bridge.token)
+            } ? this.payload : '' }`,
+            returnByValue: true
+          }).pipe(
+            Protocol.on(session),
+            Effect.map((result) => typeof result.result.value === "string" ? result.result.value : ""),
+            Effect.mapError(Kit.realmFailure(realm))
+          ),
         worker === undefined
           ? { _tag: "Frame", page: realm.document!.frame.page.id, frame: realm.document!.frame.id }
           : { _tag: "Worker", realm: realm.id },

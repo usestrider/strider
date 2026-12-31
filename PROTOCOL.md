@@ -553,6 +553,17 @@ Adapter responsibilities:
   realms rather than relying on ended ones being forgotten. A held context
   that claims a realm takes what was parked for it into its recording. Parked, queued, and `Preloads.defer` capture
   handles still waiting when the bridge scope closes are disowned.
+||||||| e2f30abf2
+  scoped preloads and immediate realm calls, parking `script.message` events whenever the realm is pending or not yet
+  delivered (including during `Preloads.defer` replay, bounded at 4096 per realm with overflow disowning parked
+  handles and failing the realm once delivered), draining parked captures, string messages, and realm-end
+  notifications in strict FIFO order through a single per-realm queue started from `FactBuffer.onDelivered` (with any
+  live message arriving while that queue is still draining queued behind it), dropping parked messages while disowning
+  parked object handles if a pending realm ends before commit, and disowning any still-pending parked, queued, or
+  `Preloads.defer` capture handles when the bridge scope closes.
+  An exposed function (`exposeBinding`) sends each call with its arguments, as the text of one message. On WebKit
+  that text is a second console argument beside the object that marks the bridge, so it is read from the message
+  itself, not from a document that may have gone.
   Installation returns a frozen routing holder rather than publishing one on the page global. Current-document
   evaluations retain that result as a remote handle; preloads transfer the holder to the opted-in backend bridge
   (CDP/WebKit console arguments, BiDi root-owned channel values). Early CDP captures wait with binding envelopes

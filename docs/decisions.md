@@ -3687,3 +3687,7 @@ caret, where Strider moves it along the line as on other systems, so a script th
 both. `PageUp` and `PageDown` don't: on macOS they scroll and leave the caret, as on a Mac keyboard, and elsewhere
 they move it. Rejected: matching by place, as Playwright does; and sending commands on every system, where Chromium's
 table already has its shortcuts.
+
+## A binding call's arguments go with the call
+
+A call of an exposed function takes its arguments by value in the page as it is made, and sends them at once, a message a call. Reading them back from the document afterwards was rejected: a document that has gone takes them with it, which lost calls made just before a navigation, not only those from `pagehide`. Sending a burst in one message from a microtask was rejected, as the microtask doesn't run when an iframe is removed, and the listeners that would send it sooner can be removed by `document.open()`. Where the channel is replaced in a restored document, as on Firefox, the page sends an unanswered call again and the host ignores one it has received, since only the host knows what arrived. The cost is a longer script in every document, with a serializer of its own in place of the browser's, shared with the WebKit helper.
