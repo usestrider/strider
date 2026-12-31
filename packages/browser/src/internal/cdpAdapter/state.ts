@@ -1011,17 +1011,29 @@ export interface AwaitingInitiator {
 
 /** The body of a request that was under way as Chromium started keeping bodies in the browser (`inFlight.ts`). */
 export interface KeptBody {
-  /** The collection's limit, past which the bytes are dropped. */
-  readonly limit: number
-  /** What `Network.streamResourceContent` returned, once it replied. */
+  /** The largest collection's limit now covering it, past which the bytes are dropped. */
+  limit: number
+  /** The bytes reported are every byte of the hop: it was kept before its response came. */
+  readonly counted: boolean
+  /** The request went to another session, which may report what this one never sees. */
+  moved: boolean
+  /** The receive sequence number of `Network.streamResourceContent`'s reply, once it came. */
+  replyAt: number | undefined
+  /** What the reply carried, unless dropped, and how long it was. */
   buffered: Uint8Array | undefined
-  /** The chunks `Network.dataReceived` has carried since. */
+  bufferedLength: number | undefined
+  /** The chunks `Network.dataReceived` has carried since the reply. */
   chunks: Array<Uint8Array>
-  /** How many bytes of the body the reply and the events since account for. */
-  received: number
-  /** Some of the body is known to be in neither. */
-  partial: boolean
-  over: boolean
+  /** What `Network.dataReceived` reported before the reply was applied, to be sorted by it. */
+  early: Array<{ readonly at: number; readonly length: number; chunk: Uint8Array | undefined }>
+  /** Bytes reported before the reply, which its bytes should hold. */
+  before: number
+  /** Bytes carried by chunks since the reply. */
+  carried: number
+  /** Bytes reported since the reply without their chunk. */
+  lacking: number
+  /** Bytes were let go, over the limit or at the body's settling. */
+  dropped: boolean
   /** No collection covers it any more. */
   freed: boolean
   /** The load had finished before the renderer got the command, so Chromium holds the whole body. */
@@ -1084,8 +1096,6 @@ export interface RequestEntry {
   chunks?: Set<(data: string) => void> | undefined
   /** Bytes `Network.dataReceived` reported without them, on a page whose bodies are streamed. */
   receivedBytes?: number | undefined
-  /** A reader has sent `Network.streamResourceContent` for the current hop. */
-  streamed?: true | undefined
   /** The status of the current hop's response, once `Network.responseReceived` came. */
   responseStatus?: number | undefined
   /**
@@ -1093,6 +1103,8 @@ export interface RequestEntry {
    * messages were on.
    */
   unbuffered?: true | undefined
+  /** For a request whose body the adapter has kept: completed as the request is forgotten without having ended. */
+  keeping?: Deferred.Deferred<void> | undefined
   /** For a request under way as the browser started keeping bodies: its body, kept by the adapter. */
   kept?: KeptBody | undefined
   /**

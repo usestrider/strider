@@ -27469,6 +27469,37 @@ describe("CDP bodies under way as Chromium starts keeping them", () => {
       assert.strictEqual(body, "body.notCollected")
     }))
 
+  it.effect("reads Chromium's copy of a short body where its length is the bytes counted", () =>
+    Effect.gen(function*() {
+      const { collect, copy, data, finish, read, respond, streamed } = yield* underWay("Fetch")
+      copy.body = "firstlast"
+      yield* collect
+      respond()
+      data("first", false)
+      yield* Deferred.succeed(streamed, "")
+      data("last")
+      finish()
+      assert.strictEqual(yield* read, "firstlast")
+    }))
+
+  it.effect("gives back what a request holds when it is forgotten without an end", () =>
+    Effect.gen(function*() {
+      const { collect, data, respond, state } = yield* underWay("Fetch")
+      yield* collect
+      respond()
+      data("first")
+      const request = [...state.hops.values()][0]!
+      const kept = request.kept!
+      assert.strictEqual(state.streaming.size, 1)
+      // The stream's reply never comes, as for a request left by a navigation
+      Network.forgetting(state, request)
+      for (let i = 0; i < 20; i++) yield* Effect.yieldNow
+      assert.strictEqual(state.streaming.size, 0)
+      assert.isUndefined(request.kept)
+      assert.deepStrictEqual(kept.early.map((event) => event.chunk), [undefined])
+      yield* Deferred.await(kept.replied)
+    }))
+
   it.effect("keeps no more than the collection's limit", () =>
     Effect.gen(function*() {
       const { collect, data, finish, read, respond, streamed } = yield* underWay("Fetch", 6)

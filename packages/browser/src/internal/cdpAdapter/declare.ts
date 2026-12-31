@@ -1397,13 +1397,17 @@ const writeBodyCollection = Effect.fnUntraced(function*(
   }
   const limit = state.registry.heldBodyLimit(where)
   const desired = Option.isSome(limit) ? limit.value : undefined
-  if (desired === undefined && !state.registry.bodyStreams(where)) InFlight.free(state, target)
+  // What the adapter keeps is bounded by the largest collection, streamed ones included
+  const kept = state.registry.bodyLimit(where, "response")
+  if (Option.isNone(kept)) InFlight.free(state, target)
+  else InFlight.limit(state, target, kept.value)
   if (target.durableMessages === desired) return
   // A target still paused has no request under way, and those it starts come after the write
   const switching = running && target.durableMessages === undefined && desired !== undefined
   if (switching) {
-    yield* InFlight.keepUnderWay(state, target, desired, owner !== undefined && state.bodyStreams.has(owner))
-    target.switchingBodies = desired
+    const bound = Option.getOrElse(kept, () => desired)
+    yield* InFlight.keepUnderWay(state, target, bound, owner !== undefined && state.bodyStreams.has(owner))
+    target.switchingBodies = bound
   }
   target.durableMessages = "unknown"
   const command = Network.configureDurableMessages(

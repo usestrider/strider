@@ -192,6 +192,8 @@ export const eventScopes = (state: State): NonNullable<ProtocolClient.Fold["even
     [Network.dataReceived.method, (session: ProtocolClient.Session) => {
       const target = state.targets.get(session)
       if (target === undefined || target.ended) return false
+      // A request that starts as durable messages turn on is kept only as its event folds
+      if (target.switchingBodies !== undefined) return true
       // A service worker's response is counted against the limit its body mirror reads it to
       if (target.bodyMirror !== undefined) return true
       const page = target.page ?? target.frame?.page
@@ -307,6 +309,7 @@ export const forgetting = (state: State, request: RequestEntry) => {
   state.unreported.delete(key)
   state.earlyHeaders.delete(key)
   endCommitWait(state, request)
+  InFlight.forget(request)
 }
 
 /**
@@ -552,7 +555,6 @@ const redirect = (
   request.servedFromCache = false
   request.received = undefined
   request.receivedStatus = undefined
-  request.streamed = undefined
   request.unbuffered = request.target.durableMessages === undefined ? undefined : true
   request.responseStatus = undefined
   request.requestHeaders = next.headers
@@ -846,7 +848,8 @@ export const register = (handlers: Kit.Handlers<Event>) => {
         state.hops.set(request.hop, request)
         // It may have started before the renderer got the command that stops its buffer
         if (target.switchingBodies !== undefined) {
-          state.buffer.later(InFlight.keep(state, request, target.switchingBodies))
+          // Started now, not after the flush: the sooner it is written, the less the renderer's buffer misses
+          state.buffer.start(InFlight.keep(state, request, target.switchingBodies))
         }
         if (target.durableMessages !== undefined) request.unbuffered = true
       }
@@ -941,7 +944,7 @@ export const register = (handlers: Kit.Handlers<Event>) => {
       if (awaited(Network.dataReceived.method, params.requestId, params, event)) return
       const request = state.requests.get(requestKey(target, params.requestId))
       if (request?.workerBody !== undefined) request.workerBody.bytes += params.dataLength
-      if (request?.kept !== undefined) InFlight.received(request.kept, params)
+      if (request?.kept !== undefined) InFlight.received(request.kept, event.received, params)
       if (request !== undefined && params.data !== undefined) {
         for (const listener of request.chunks ?? []) listener(params.data)
       } else if (request !== undefined && bodyStreamed(state, request)) {
@@ -1301,7 +1304,7 @@ export const handOver = (state: State, frame: FrameEntry) => {
     if (request.frame !== frame || request.target === to || request.resourceType !== "document") continue
     mayMissExtraInfo(state, request)
     // The session it goes to wasn't asked for its bytes
-    if (request.kept !== undefined) request.kept.partial = true
+    if (request.kept !== undefined) request.kept.moved = true
     if (!Deferred.isDoneUnsafe(request.finished)) state.requests.move(request, to)
   }
 }
@@ -1380,7 +1383,6 @@ export const responseBodyChunks = (
         else state.streaming.set(session, count)
       })
     )
-    request.streamed = true
     const { bufferedData } = yield* Kit.protocol(
       Network.streamResourceContent({ requestId: request.requestId as Network.RequestId }).pipe(Protocol.on(session))
     )

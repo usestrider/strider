@@ -20,24 +20,37 @@ const lost: WorkerBody = { _tag: "Lost" }
 const decode = (data: string) => Uint8Array.from(atob(data), (char) => char.charCodeAt(0))
 
 const drop = (kept: KeptBody) => {
-  kept.buffered = kept.buffered === undefined ? undefined : new Uint8Array()
+  kept.buffered = undefined
   kept.chunks = []
+  for (const event of kept.early) event.chunk = undefined
+  kept.dropped = true
 }
+
+/** The bytes `Network.dataReceived` has reported for the hop, whether or not they are kept. */
+const reported = (kept: KeptBody) =>
+  kept.early.reduce((total, event) => total + event.length, kept.before + kept.lacking + kept.carried)
+
+/** What the body is known to be at least. */
+const size = (kept: KeptBody) => Math.max(reported(kept), (kept.bufferedLength ?? 0) + kept.carried)
 
 /** Keeps at most the limit of a body's bytes: one over it is dropped, and only counted from then on. */
 const bounded = (kept: KeptBody) => {
-  if (kept.received <= kept.limit) return
-  kept.over = true
-  drop(kept)
+  if (size(kept) > kept.limit) drop(kept)
 }
 
-const empty = (limit: number, partial: boolean): KeptBody => ({
+const empty = (limit: number, counted: boolean, before: number): KeptBody => ({
   limit,
+  counted,
+  moved: false,
+  replyAt: undefined,
   buffered: undefined,
+  bufferedLength: undefined,
   chunks: [],
-  received: 0,
-  partial,
-  over: false,
+  early: [],
+  before,
+  carried: 0,
+  lacking: 0,
+  dropped: false,
   freed: false,
   finishedBefore: false,
   replied: Deferred.makeUnsafe<void>(),
@@ -45,25 +58,42 @@ const empty = (limit: number, partial: boolean): KeptBody => ({
 })
 
 /**
+ * Sorts a chunk by whether the renderer sent it before its reply, whose bytes hold it already, or after, when only the
+ * chunk itself has them.
+ */
+const place = (kept: KeptBody, replyAt: number, { at, length, chunk }: KeptBody["early"][number]) => {
+  if (at < replyAt) kept.before += length
+  else if (chunk === undefined) {
+    // Dropped bytes count as carried: they came with their chunk
+    if (kept.dropped) kept.carried += length
+    else kept.lacking += length
+  } else {
+    kept.carried += length
+    kept.chunks.push(chunk)
+  }
+}
+
+/**
  * Writes `Network.streamResourceContent` for a request and keeps what it returns. The effect completes once the
  * command is written: its reply isn't waited for, since a navigation with no response yet answers only as it commits.
  */
-const send = (state: State, request: RequestEntry, kept: KeptBody): Effect.Effect<void> => {
-  const written = Deferred.makeUnsafe<void>()
-  const session = (request.responder ?? request.target).session
-  state.buffer.start(
-    Effect.scoped(Effect.gen(function*() {
+const send = (state: State, request: RequestEntry, kept: KeptBody): Effect.Effect<void> =>
+  Effect.suspend(() => {
+    const written = Deferred.makeUnsafe<void>()
+    const session = (request.responder ?? request.target).session
+    const answered = Effect.scoped(Effect.gen(function*() {
       const scope = yield* Effect.scope
       const reply = yield* session.start(
         Network.streamResourceContent({ requestId: request.requestId as Network.RequestId }),
         scope
       ).pipe(Effect.ensuring(Deferred.done(written, Exit.void)))
-      const { result } = yield* reply
+      const { received, result } = yield* reply
       const buffered = decode(result.bufferedData)
-      kept.buffered = buffered
-      kept.received += buffered.length
-      if (kept.over || kept.freed) drop(kept)
-      else bounded(kept)
+      kept.replyAt = received
+      kept.bufferedLength = buffered.length
+      if (!kept.dropped) kept.buffered = buffered
+      for (const event of kept.early.splice(0)) place(kept, received, event)
+      bounded(kept)
     })).pipe(
       Effect.catchIf(
         (error) =>
@@ -73,40 +103,61 @@ const send = (state: State, request: RequestEntry, kept: KeptBody): Effect.Effec
           Effect.sync(() => {
             kept.finishedBefore = true
           })
-      ),
-      Effect.ensuring(Effect.andThen(
-        Deferred.done(written, Exit.void),
-        Deferred.done(kept.replied, Exit.void)
-      ))
+      )
     )
-  )
-  return Deferred.await(written)
-}
+    state.buffer.start(
+      answered.pipe(
+        Effect.raceFirst(Deferred.await(request.keeping!)),
+        Effect.ensuring(Effect.andThen(
+          Deferred.done(written, Exit.void),
+          Deferred.done(kept.replied, Exit.void)
+        ))
+      )
+    )
+    return Deferred.await(written)
+  })
 
-/** Starts keeping a request's body, and returns once the command for it is written. */
-export const keep = (state: State, request: RequestEntry, limit: number): Effect.Effect<void> => {
-  if (
-    request.kept !== undefined || request.workerBody !== undefined || Deferred.isDoneUnsafe(request.finished) ||
-    request.resourceType === "eventSource" || request.resourceType === "webSocket"
-  ) return Effect.void
-  // A reader that has streamed it took what the renderer had buffered, so what's left to keep isn't the whole
-  const taken = request.streamed === true
-  const kept = request.kept = empty(limit, taken)
-  if (taken) {
-    Deferred.doneUnsafe(kept.replied, Effect.void)
-    return Effect.void
-  }
-  // Its chunks are folded until it ends (`eventScopes`)
+/**
+ * Has a request's chunks folded (`eventScopes`) until it ends or is forgotten, and returns what waits for that. A
+ * request that fails has no body, so its bytes go then.
+ */
+const counting = (state: State, request: RequestEntry): Effect.Effect<void> => {
+  if (request.keeping !== undefined) return Effect.void
+  const forgotten = request.keeping = Deferred.makeUnsafe<void>()
   const session = (request.responder ?? request.target).session
   state.streaming.set(session, (state.streaming.get(session) ?? 0) + 1)
-  state.buffer.start(
-    Effect.exit(Deferred.await(request.finished)).pipe(Effect.andThen(Effect.sync(() => {
-      const count = (state.streaming.get(session) ?? 1) - 1
-      if (count === 0) state.streaming.delete(session)
-      else state.streaming.set(session, count)
-    })))
+  return Effect.sync(() =>
+    state.buffer.start(
+      Deferred.await(request.finished).pipe(
+        Effect.catch(() =>
+          Effect.sync(() => {
+            if (request.kept !== undefined) drop(request.kept)
+          })
+        ),
+        Effect.raceFirst(Deferred.await(forgotten)),
+        Effect.andThen(Effect.sync(() => {
+          const count = (state.streaming.get(session) ?? 1) - 1
+          if (count === 0) state.streaming.delete(session)
+          else state.streaming.set(session, count)
+        }))
+      )
+    )
   )
-  return send(state, request, kept)
+}
+
+/**
+ * Starts keeping a request's body, and returns what writes the command for it. A body freed before its response came
+ * starts afresh: none of its bytes have gone by.
+ */
+export const keep = (state: State, request: RequestEntry, limit: number): Effect.Effect<void> => {
+  if (
+    (request.kept !== undefined && !(request.kept.freed && request.responseStatus === undefined)) ||
+    request.workerBody !== undefined || Deferred.isDoneUnsafe(request.finished) ||
+    request.resourceType === "eventSource" || request.resourceType === "webSocket"
+  ) return Effect.void
+  // Before its response, every byte is still to be reported
+  const kept = request.kept = empty(limit, request.responseStatus === undefined, request.receivedBytes ?? 0)
+  return Effect.andThen(counting(state, request), send(state, request, kept))
 }
 
 /**
@@ -126,8 +177,8 @@ export const keepUnderWay = (
       // Where some of its bytes may have passed the renderer's buffer by, streaming it would keep only the rest:
       // Chromium's own read is left to answer
       const missed = request.unbuffered === true && request.responseStatus !== undefined
-      const reported = request.responseStatus !== undefined && request.held === undefined
-      if (!missed && (streamed || !reported)) writes.push(keep(state, request, limit))
+      const delivered = request.responseStatus !== undefined && request.held === undefined
+      if (!missed && (streamed || !delivered)) writes.push(keep(state, request, limit))
       request.unbuffered = true
     }
     return Effect.all(writes, { discard: true })
@@ -137,24 +188,33 @@ export const keepUnderWay = (
 export const redirected = (state: State, request: RequestEntry) => {
   const before = request.kept
   if (before === undefined) return
-  const kept = request.kept = empty(before.limit, false)
-  state.buffer.later(send(state, request, kept))
+  // With no collection left, the new hop is read as any other
+  if (before.freed) {
+    request.kept = undefined
+    return
+  }
+  const kept = request.kept = empty(before.limit, true, 0)
+  state.buffer.start(send(state, request, kept))
 }
 
 export const received = (
   kept: KeptBody,
+  at: number,
   params: { readonly data?: string | undefined; readonly dataLength: number }
 ) => {
-  if (params.data !== undefined) {
-    const chunk = decode(params.data)
-    kept.received += chunk.length
-    if (!kept.over && !kept.freed) kept.chunks.push(chunk)
-    bounded(kept)
-  } else if (kept.buffered !== undefined && params.dataLength > 0) {
-    // A chunk after the reply that came without its bytes
-    kept.partial = true
-    kept.received += params.dataLength
-  }
+  const chunk = params.data === undefined || kept.dropped ? undefined : decode(params.data)
+  const event = { at, length: chunk?.length ?? params.dataLength, chunk }
+  if (kept.replyAt === undefined) kept.early.push(event)
+  else place(kept, kept.replyAt, event)
+  bounded(kept)
+}
+
+/** Gives back what a request holds as it is forgotten without having ended. */
+export const forget = (request: RequestEntry) => {
+  if (request.keeping === undefined) return
+  Deferred.doneUnsafe(request.keeping, Effect.void)
+  if (request.kept !== undefined) drop(request.kept)
+  request.kept = undefined
 }
 
 const whole = (kept: KeptBody, buffered: Uint8Array): Uint8Array => {
@@ -178,21 +238,22 @@ export const finished = (state: State, request: RequestEntry) => {
   const read = Deferred.makeUnsafe<WorkerBody>()
   kept.read = read
   const cached = cachedTypes.has(request.resourceType) && (request.responseStatus ?? 0) < 400
-  const covered = () => kept.buffered !== undefined && !kept.partial && !kept.freed
+  /** Whether the reply and the chunks since are known to hold every byte reported. */
+  const covered = () =>
+    kept.bufferedLength !== undefined && !kept.moved && kept.lacking === 0 && kept.bufferedLength >= kept.before
+  const overLimit = (bytes: number): WorkerBody => ({ _tag: "OverLimit", bytes, limit: kept.limit })
   const settle = (answer: Uint8Array | undefined): WorkerBody => {
     if (kept.freed) return lost
+    if (size(kept) > kept.limit) return overLimit(size(kept))
     if (!cached && covered()) {
-      return kept.over
-        ? { _tag: "OverLimit", bytes: kept.received, limit: kept.limit }
-        : { _tag: "Read", bytes: whole(kept, kept.buffered!) }
+      // Bytes dropped at a smaller limit are gone, though the body fits the present one
+      return kept.dropped ? lost : { _tag: "Read", bytes: whole(kept, kept.buffered!) }
     }
     if (
       answer !== undefined &&
-      (cached || kept.finishedBefore || (!kept.partial && answer.length === kept.received))
+      (cached || kept.finishedBefore || (kept.counted && !kept.moved && answer.length === reported(kept)))
     ) {
-      return answer.length > kept.limit
-        ? { _tag: "OverLimit", bytes: answer.length, limit: kept.limit }
-        : { _tag: "Read", bytes: answer }
+      return answer.length > kept.limit ? overLimit(answer.length) : { _tag: "Read", bytes: answer }
     }
     return lost
   }
@@ -212,6 +273,17 @@ export const finished = (state: State, request: RequestEntry) => {
       yield* Deferred.succeed(read, body)
     }).pipe(Effect.onExit(() => Deferred.succeed(read, lost)))
   )
+}
+
+/** Bounds the bytes kept for a page's or worker's requests by the largest collection now covering it. */
+export const limit = (state: State, target: TargetEntry, bytes: number) => {
+  for (const request of state.hops.values()) {
+    const kept = request.kept
+    // A body already settled keeps what it was settled as
+    if (kept === undefined || kept.read !== undefined || (request.responder ?? request.target) !== target) continue
+    kept.limit = bytes
+    bounded(kept)
+  }
 }
 
 /** Frees the bytes kept for a page's or worker's requests, once no collection covers it. */
