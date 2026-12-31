@@ -11756,20 +11756,37 @@ describe("CDP history traversals to one URL", () => {
     assert.strictEqual(start("back"), back)
     const stop = () => apply("Page.frameStoppedLoading", { frameId: frame.frameId })
     const started = () => facts.filter((fact) => fact._tag === "NavigationStarted" && fact.url === url).length
-    return { apply, back, commit, context, frame, middle, outcomes, page, sentEntries, start, started, state, stop, url }
+    return {
+      apply,
+      back,
+      commit,
+      context,
+      frame,
+      middle,
+      outcomes,
+      page,
+      sentEntries,
+      start,
+      started,
+      state,
+      stop,
+      url
+    }
   })
 
   // Chromium gives up on a restore by stopping the frame's loading and going to the same entry again, as a load
   it.effect("keeps a traversal whose restore Chromium gave up on as one navigation", () =>
     Effect.gen(function*() {
       const { back, commit, frame, outcomes, start, started, state, stop, url } = yield* sameUrlTraversal()
+      yield* state.buffer.flush
       const before = started()
       stop()
       start("restart")
       commit("restart", url)
       yield* state.buffer.flush
-      assert.deepStrictEqual(outcomes(back), [{ _tag: "Committed", document: frame.document!.id }])
-      // The one the fixture started to the URL is counted before
+      assert.deepStrictEqual(outcomes(back), [
+        { _tag: "Committed", document: frame.document!.id, response: Option.none() }
+      ])
       assert.strictEqual(started(), before)
       assert.isEmpty(frame.navigations)
       assert.isEmpty(state.navigations)
