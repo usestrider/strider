@@ -623,8 +623,8 @@ const attachedKept = (
 }
 
 /**
- * Lists a restored iframe again, on the session kept for it. What that session heard while cached is folded, or added
- * to `heard` for the caller to fold among what else the restore kept.
+ * Lists a restored iframe again, on the session kept for it. The contexts it reported and what it heard while cached are
+ * folded, or added to `heard` for the caller to fold among what else the restore kept.
  */
 const adopt = (state: State, kept: KeptFrame, heard?: Array<Deferrable>): boolean => {
   const target = kept.target
@@ -653,8 +653,9 @@ const adopt = (state: State, kept: KeptFrame, heard?: Array<Deferrable>): boolea
       reportReadiness(state, each.document, "complete")
     }
   }
-  for (const context of Array.from(target.contexts?.values() ?? [])) context.fold()
-  const said = target.heard?.splice(0) ?? []
+  // A context of a frame that one of these events adds folds behind it, so they go in the order received
+  const said = [...target.contexts?.values() ?? [], ...target.heard?.splice(0) ?? []]
+    .sort((a, b) => a.received - b.received)
   if (heard === undefined) { for (const event of said) event.fold() }
   else heard.push(...said)
   state.buffer.later(Effect.forkIn(applyMissedFocus(state, target), state.cleanupScope))
@@ -1318,12 +1319,12 @@ export const restoreWorkers = (
 }
 
 /**
- * Reads a restored document's frames. Chromium announces only the page's own commit: a same-site frame comes back
- * with its execution contexts alone, and the frame tree, which leaves out out-of-process frames, is what names it.
- * Those attach before the commit, and are attached once the tree's frames are in. Events about frames not yet listed,
- * `unlisted` since the incoming document took over among them, contexts, and what the sessions kept for its cached iframes
- * heard are kept meanwhile, and folded in the order received once the tree's frames are listed. The effect returned ends once the frames are listed, those attached
- * inside them included.
+ * Reads a restored document's frames. Chromium announces only the page's own commit: a same-site frame comes back with
+ * its execution contexts alone, and the frame tree, which leaves out out-of-process frames, is what names it. Those
+ * attach before the commit, and are attached once the tree's frames are in. Events about frames not yet listed,
+ * `unlisted` since the incoming document took over among them, contexts, and what the sessions kept for its cached
+ * iframes heard are kept meanwhile, and folded in the order received once the tree's frames are listed. The effect
+ * returned ends once the frames are listed, those attached inside them included.
  */
 export const restoreFrames = (
   state: State,

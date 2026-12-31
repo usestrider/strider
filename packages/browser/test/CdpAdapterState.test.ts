@@ -24885,6 +24885,45 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       })
     ))
 
+  it.live("gives a frame added by a kept iframe during pageshow its realm, and its message once", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* cached(h)
+        h.trees.held = true
+        yield* goBack(h)
+        const since = h.facts.length
+        yield* h.emit("Page.frameAttached", { frameId: "added", parentFrameId: "child" }, "kept-child")
+        yield* h.emit("Page.frameNavigated", {
+          frame: { ...frameInfo("added", "L3", "about:srcdoc"), parentId: "child" },
+          type: "Navigation"
+        }, "kept-child")
+        yield* h.emit("Runtime.executionContextCreated", context(3, "added"), "kept-child")
+        yield* h.emit("Runtime.consoleAPICalled", {
+          type: "log",
+          args: [{ type: "string", value: "inner" }],
+          executionContextId: 3,
+          timestamp: 0
+        }, "kept-child")
+        yield* h.emit("Page.lifecycleEvent", {
+          frameId: "added",
+          loaderId: "L3",
+          name: "load",
+          timestamp: 1
+        }, "kept-child")
+        yield* h.answerTree
+        const facts = h.facts.slice(since)
+        const commit = facts.find((fact) => fact._tag === "DocumentCommitted" && fact.url === "about:srcdoc")
+        assert.strictEqual(commit?._tag, "DocumentCommitted")
+        if (commit?._tag !== "DocumentCommitted") return
+        const realm = facts.findIndex((fact) =>
+          fact._tag === "RealmAdded" && fact.kind._tag === "Window" && fact.kind.document === commit.document
+        )
+        assert.isAtLeast(realm, 0, "the added document has its realm")
+        assert.deepStrictEqual(h.messages().filter((text) => text === "inner"), ["inner"])
+        assert.isAbove(facts.findIndex((fact) => fact._tag === "ConsoleMessage"), realm)
+      })
+    ))
+
   it.live("reports a frame added and loaded in a kept iframe during pageshow as complete", () =>
     run((h) =>
       Effect.gen(function*() {
