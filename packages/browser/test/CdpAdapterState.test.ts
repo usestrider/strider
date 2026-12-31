@@ -27325,12 +27325,16 @@ describe("CDP bodies under way as Chromium starts keeping them", () => {
     })
   })
 
-  const underWay = Effect.fnUntraced(function*(type: string, maxBytes = 1024, duringSwitch = false, repliedAt = 0) {
+  const underWay = Effect.fnUntraced(function*(type: string, maxBytes = 1024, duringSwitch = false, repliedAt = 0, later = false) {
     const log: Array<string> = []
     const streamed = yield* Deferred.make<string, Protocol.ProtocolError>()
     const copy = { body: "", prefixBeforeSwitch: "" }
+    // Completes once the events read before a reply have folded
+    const folded = yield* Deferred.make<void>()
+    if (!later) yield* Deferred.succeed(folded, undefined)
     const wire = {
       ...session,
+      drainObserved: Deferred.await(folded),
       send: (command: Protocol.Command<string, unknown, unknown>) =>
         Effect.sync(() => {
           log.push(command.method)
@@ -27355,7 +27359,7 @@ describe("CDP bodies under way as Chromium starts keeping them", () => {
     const handlers = Network.register(Kit.handlers<State.Event>())
     const event = { state, target, received: 0 }
     const start = () => handlers.apply("Network.requestWillBeSent", { ...sent(url), type }, event)
-    if (!duringSwitch) start()
+    if (!duringSwitch && !later) start()
     const collect = Effect.gen(function*() {
       const registration = state.ids.registration()
       state.registry.add(where, heldBodies(maxBytes), registration)
@@ -27385,7 +27389,7 @@ describe("CDP bodies under way as Chromium starts keeping them", () => {
     const finish = () =>
       handlers.apply("Network.loadingFinished", { requestId: "R1", timestamp: 2, encodedDataLength: 0 }, event)
     const read = Effect.suspend(() => {
-      const hop = [...state.hops.keys()][0]!
+      const hop = [...state.hops.keys()].at(-1)!
       return Network.responseBody(state, hop).pipe(
         Effect.map((bytes) => new TextDecoder().decode(bytes)),
         Effect.catch((error) =>
@@ -27393,7 +27397,9 @@ describe("CDP bodies under way as Chromium starts keeping them", () => {
         )
       )
     })
-    return { state, log, streamed, copy, collect, respond, data, finish, read }
+    const redirect = () =>
+      handlers.apply("Network.requestWillBeSent", { ...sent(`${url}next`, { location: `${url}next` }), type }, event)
+    return { state, log, streamed, copy, collect, start, redirect, respond, data, finish, read }
   })
 
   it.effect("streams a request before the switch, without waiting for the reply", () =>
@@ -27488,6 +27494,55 @@ describe("CDP bodies under way as Chromium starts keeping them", () => {
       const body = yield* read
       assert.deepStrictEqual(log.slice(0, 2), [durableCommand, streamCommand])
       assert.strictEqual(body, "body.notCollected")
+    }))
+
+  it.effect("refuses a prefix of a redirect hop whose stream is refused as finished", () =>
+    Effect.gen(function*() {
+      const { collect, copy, data, finish, read, redirect, respond, streamed } = yield* underWay("Fetch")
+      // The hop's stream command is written after the switch, so the renderer may hold only what came before it
+      copy.body = "first"
+      yield* collect
+      redirect()
+      respond()
+      data("first", false)
+      data("last", false)
+      finish()
+      yield* Deferred.fail(streamed, alreadyFinished)
+      assert.strictEqual(yield* read, "body.notCollected")
+    }))
+
+  it.effect("trusts the refusal of a stream written before the switch, whatever length the copy reads at", () =>
+    Effect.gen(function*() {
+      const { collect, copy, data, finish, read, respond, streamed } = yield* underWay("Document")
+      // Text that isn't UTF-8 reads back at another length
+      copy.body = "whole"
+      yield* collect
+      respond()
+      data("who", false)
+      finish()
+      yield* Deferred.fail(streamed, alreadyFinished)
+      assert.strictEqual(yield* read, "whole")
+    }))
+
+  it.effect("keeps a request whose event folds after the switch's reply", () =>
+    Effect.gen(function*() {
+      const { collect, copy, data, finish, read, respond, start, streamed } = yield* underWay(
+        "Fetch",
+        1024,
+        false,
+        0,
+        true
+      )
+      copy.body = "first"
+      yield* collect
+      // Read before the reply, and folded only now
+      start()
+      respond()
+      data("first", false)
+      data("last", false)
+      yield* Deferred.succeed(streamed, "first")
+      finish()
+      assert.strictEqual(yield* read, "body.notCollected")
     }))
 
   it.effect("reads Chromium's copy of a short body where its length is the bytes counted", () =>
