@@ -25729,9 +25729,9 @@ describe("CDP readiness of a document already running", () => {
     securityOrigin: "https://running.test",
     mimeType: "text/html"
   })
-  /** The tree's reply is received at 1, and `document.readyState`'s at 10. */
+  /** Relative to the offset, the tree's reply is received at 1 and `document.readyState`'s at 10. */
   const attached = Effect.fnUntraced(function*(first: string | undefined) {
-    const answer = { current: first }
+    const answer = { current: first, offset: 0 }
     const replying = {
       ...session,
       send: (command: Protocol.Command<string, unknown, unknown>) =>
@@ -25739,11 +25739,14 @@ describe("CDP readiness of a document already running", () => {
       start: () => Effect.succeed(Effect.succeed({ result: {}, received: 0 })),
       sendSequenced(command: Protocol.Command<string, unknown, unknown>) {
         if (command.method === "Page.getFrameTree") {
-          return Effect.succeed({ result: { frameTree: { frame: documentFrame("L1") } }, received: 1 })
+          return Effect.succeed({ result: { frameTree: { frame: documentFrame("L1") } }, received: answer.offset + 1 })
         }
         return answer.current === undefined
           ? Effect.fail(crashedReply)
-          : Effect.succeed({ result: { result: { type: "string", value: answer.current } }, received: 10 })
+          : Effect.succeed({
+            result: { result: { type: "string", value: answer.current } },
+            received: answer.offset + 10
+          })
       }
     } as unknown as ProtocolClient.Session
     const { facts, page, state, target } = yield* withPage(replying)
@@ -25827,7 +25830,19 @@ describe("CDP readiness of a document already running", () => {
       assert.deepStrictEqual(h.reported(), ["complete"])
     }).pipe(Effect.scoped))
 
-  it.effect("starts a document over that reopened in events a session lost", () =>
+  it.effect.each([
+    { title: "starts a document over that reopened in events a session lost", held: false, interactive: false },
+    {
+      title: "starts a document over only once when the resync held its documentOpened",
+      held: true,
+      interactive: false
+    },
+    {
+      title: "reports only the new DOMContentLoaded when the resync held a reopen and its DOMContentLoaded",
+      held: true,
+      interactive: true
+    }
+  ])("$title", ({ held, interactive }) =>
     Effect.gen(function*() {
       const h = yield* attached("complete")
       yield* h.initialize
@@ -25843,12 +25858,24 @@ describe("CDP readiness of a document already running", () => {
           }
         }
       })
-      h.answer.current = "loading"
+      h.answer.current = interactive ? "interactive" : "loading"
+      h.answer.offset = 10
       Targets.lost(h.state, h.replying)
       assert.isTrue(foldsNow?.("Page.javascriptDialogOpening"), "a dialog holds back the read")
       yield* Effect.scoped(Effect.flatMap(resync!, (synced) => synced.apply))
+      // The tree arrived at 11. Ingestion folds events after it once the snapshot is installed.
+      yield* h.lifecycle("DOMContentLoaded", 12)
+      yield* h.lifecycle("load", 13)
+      if (held) yield* h.emit("Page.documentOpened", { frame: documentFrame("L1") }, 14)
+      // document.close() has fired DOMContentLoaded but an image can still be loading at the read.
+      if (interactive) yield* h.lifecycle("DOMContentLoaded", 15)
       yield* h.state.buffer.flush
-      assert.deepStrictEqual(h.reported(), ["interactive", "complete", "opened"])
+      assert.deepStrictEqual(
+        h.reported(),
+        interactive
+          ? ["interactive", "complete", "opened", "interactive"]
+          : ["interactive", "complete", "opened"]
+      )
     }).pipe(Effect.scoped))
   /** The session kept for a cached iframe, set up once the iframe was or wasn't restored. */
   const keptSetup = Effect.fnUntraced(function*(restored: boolean) {
