@@ -31,6 +31,7 @@ import * as BidiTree from "../src/internal/bidiAdapter/tree.ts"
 import * as Windows from "../src/internal/bidiAdapter/windows.ts"
 import * as BrowserClock from "../src/internal/browserClock.ts"
 import * as CdpContexts from "../src/internal/cdpAdapter/contexts.ts"
+import * as CdpNetwork from "../src/internal/cdpAdapter/network.ts"
 import * as CdpResponses from "../src/internal/cdpAdapter/responses.ts"
 import * as CdpState from "../src/internal/cdpAdapter/state.ts"
 import * as Declarations from "../src/internal/declarations.ts"
@@ -391,7 +392,8 @@ const makeCdp = Effect.fnUntraced(function*(
     buffer,
     control,
     root: () => root,
-    release: CdpResponses.release
+    release: CdpResponses.release,
+    forgetting: CdpNetwork.forgetting
   })
   const context = new CdpState.ContextEntry(state.defaultContext, undefined, true)
   state.contexts.set(context.id, context)

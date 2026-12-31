@@ -332,6 +332,8 @@ export const layerConfig = (
  *   it: a connect while another client holds one fails with `ConnectionFailed`.
  * - An attached session leaves file choosers to the browser, because a session's prompt settings apply to the
  *   whole browser.
+ * - Once the connection's handshake has succeeded, a page whose script is busy as Strider connects reads as loading
+ *   until the script ends, however long that takes.
  *
  * **Example** (Driving a Firefox started with `--remote-debugging-port=9222`)
  *

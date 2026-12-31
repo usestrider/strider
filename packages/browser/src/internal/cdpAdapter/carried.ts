@@ -70,7 +70,7 @@ const ask = (state: State, networkId: string, entry: CarriedChange) => {
           // by another frame's commit, and its event can still come for its hop
           const key = requestKey(entry.target, networkId)
           const request = state.requests.get(key)
-          if (request === undefined || letGoOf(request) !== undefined) dropReleased(state, key)
+          if (request === undefined || letGoOf(state, request) !== undefined) dropReleased(state, key)
           drop(state, networkId)
         })
       )

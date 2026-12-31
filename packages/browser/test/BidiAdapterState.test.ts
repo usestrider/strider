@@ -53,6 +53,7 @@ import * as Fold from "../src/internal/fold.ts"
 import * as L1Obligations from "../src/internal/obligations.ts"
 import * as Operation from "../src/internal/operation.ts"
 import * as ProtocolClient from "../src/internal/protocolClient.ts"
+import * as Retired from "../src/internal/retired.ts"
 import * as WorldNames from "../src/internal/worldNames.ts"
 import type * as MonotonicInstant from "../src/MonotonicInstant.ts"
 import * as Request from "../src/NetworkRequest.ts"
@@ -13627,6 +13628,63 @@ describe("BiDi readiness of a context's first document", () => {
       assert.deepStrictEqual(readiness(), ["interactive", "complete"])
     }))
 
+  it.effect("waits without a limit for a document already there as the client attached", () =>
+    Effect.gen(function*() {
+      const floors: Array<Option.Option<number>> = []
+      const { state } = yield* withPage({
+        "script.evaluate": Effect.map(Effect.service(ProtocolClient.CommandFloor), (floor) => {
+          floors.push(floor)
+          return readyState("complete")
+        })
+      })
+      Tree.addNavigable(state, {
+        context: "C2" as BrowsingContext.BrowsingContext,
+        userContext: "default",
+        originalOpener: null,
+        url: "http://busy.example/"
+      }, true)
+      yield* state.buffer.flush
+      yield* settle
+      assert.deepStrictEqual(floors, [Option.some(Number.POSITIVE_INFINITY)])
+    }))
+
+  for (const end of ["its tab closes", "another document commits"] as const) {
+    it.effect(`stops waiting for an adopted document's readiness when ${end}`, () =>
+      Effect.gen(function*() {
+        const started = yield* Deferred.make<void>()
+        const stopped = yield* Deferred.make<void>()
+        const { state } = yield* withPage({
+          "script.evaluate": Deferred.succeed(started, undefined).pipe(
+            Effect.andThen(Effect.never),
+            Effect.ensuring(Deferred.succeed(stopped, undefined))
+          )
+        })
+        const tab = Tree.addNavigable(state, {
+          context: "C2" as BrowsingContext.BrowsingContext,
+          userContext: "default",
+          originalOpener: null,
+          url: "http://busy.example/"
+        }, true)!
+        yield* state.buffer.flush
+        yield* Deferred.await(started)
+        assert.isFalse(yield* Deferred.isDone(stopped))
+        if (end === "its tab closes") {
+          Tree.removeNavigable(state, tab, new Target.PageClosed({ by: "script" }), "test")
+          assert.isTrue(tab.removed)
+        } else {
+          const document = tab.document
+          const handlers = Navigation.register(Kit.handlers<State.Event>())
+          const navigation = { context: tab.bidi, navigation: "N1", url: "http://next.example/" }
+          handlers.apply("browsingContext.navigationStarted", { ...navigation, timestamp: 1 }, { state })
+          handlers.apply("browsingContext.navigationCommitted", { ...navigation, timestamp: 2 }, { state })
+          assert.notStrictEqual(tab.document, document)
+        }
+        yield* state.buffer.flush
+        yield* settle
+        assert.isTrue(yield* Deferred.isDone(stopped), "still waiting for the old document's readyState")
+      }))
+  }
+
   it.effect("drops an answer when a navigation started after it was asked", () =>
     Effect.gen(function*() {
       const gate = yield* Deferred.make<void>()
@@ -19273,4 +19331,26 @@ describe("BidiAdapter traversal that moves an iframe", () => {
         if (ending !== "the page closing") yield* world.again
       }))
   }
+})
+
+describe("BiDi requests of a removed navigable", () => {
+  it.effect("forgets one Firefox reports no end for once enough newer ones have ended", () =>
+    Effect.gen(function*() {
+      const { page, state } = yield* withPage()
+      const url = "http://example.test/held"
+      Network.register(Kit.handlers<State.Event>()).apply("network.beforeRequestSent", {
+        context: "C1",
+        navigation: null,
+        url,
+        timestamp: 1,
+        redirectCount: 0,
+        isBlocked: false,
+        request: { request: "held", url, method: "GET", headers: [], destination: "", bodySize: 0 }
+      }, { state })
+      const hop = state.requests.get("held")!.hop
+      Tree.removeNavigable(state, page, new Target.PageClosed({ by: "script" }), "test")
+      for (let i = 0; i < Retired.finishedRequests; i++) state.retire(`later ${i}`)
+      assert.isFalse(state.requests.has("held"))
+      assert.isFalse(state.hops.has(hop))
+    }).pipe(Effect.scoped))
 })

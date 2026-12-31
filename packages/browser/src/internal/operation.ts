@@ -255,6 +255,8 @@ export class Record implements Operation.Operation {
   handlerHint: TimeoutHint | undefined = undefined
   /** The pending-navigation hint if the operation was interrupted while waiting for a navigation to end. */
   pendingNavigation: string | undefined = undefined
+  /** The hints of its waits, and its steps', for pages that haven't answered (`awaitingPage`), one a wait. */
+  private readonly unansweredPages = new Set<{ readonly hint: string }>()
   readonly history: Array<Diagnostics.ObservedValue> = []
   readonly progress: Array<Diagnostics.StepEvidence> = []
   readonly name: string
@@ -452,6 +454,32 @@ export class Record implements Operation.Operation {
   }
 
   /**
+   * Runs `self`, a wait for a page that hasn't answered. A `Timeout` that ends it takes `hint`, in place of any
+   * other: whatever else the operation was about to do, this is what held it. An enclosing operation takes it too
+   * while the wait lasts, and keeps it only where its own deadline ended the wait, as `noteUnanswered` does.
+   */
+  awaitingPage<A, E, R>(hint: string, self: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> {
+    return Effect.suspend(() => {
+      // One a wait, so that one ending clears no other's
+      const wait = { hint }
+      const holders = this.holders()
+      for (const holder of holders) holder.unansweredPages.add(wait)
+      return Effect.onExit(self, (exit) =>
+        Effect.sync(() => {
+          const expired = !Exit.isSuccess(exit) && Cause.hasInterrupts(exit.cause) && this.left() <= 0
+          for (const holder of holders) {
+            // Kept where its deadline interrupted the wait, for the `Timeout` built next
+            if (!expired || this.budget.at < holder.budget.at) holder.unansweredPages.delete(wait)
+          }
+        }))
+    })
+  }
+
+  private holders(): ReadonlyArray<Record> {
+    return [this, ...Array.from(this.parents, (parent) => parent.holders()).flat()]
+  }
+
+  /**
    * The hint of a call that timed out in the current fiber: what this operation said it waits on there
    * (`waitingOn`), or else `own`.
    */
@@ -529,14 +557,18 @@ export class Record implements Operation.Operation {
   /**
    * The operation's `Timeout`, in the phase its record shows, or in `phase` where what it waits for isn't its own
    * doing: an event wait's `waitingForEvent`. Its hint is `hint`, or, where that is `None`, the hint of a call the
-   * browser left unanswered at the deadline (`noteUnanswered`), which says what the operation was waiting on. A stage
+   * browser left unanswered at the deadline (`noteUnanswered`), which says what the operation was waiting on. A wait
+   * for an unanswered page (`awaitingPage`) overrides both, a given hint included. A stage
    * the operation is in (`during`) says the phase too. Its budget is the operation's, or `budget` where the wait ran
    * under a shorter deadline.
    */
   timeout(given: TimeoutHint, phase?: Phase, budget: Duration.Duration = this.budget.budget): Deadline.Timeout {
     // A hint noted from a step renders under this operation's own preset, which may be stricter than the step's
     const noted = this.unanswered?.hint
-    const hint: TimeoutHint = "preset" in given || Option.isSome(given) || noted === undefined
+    const awaited = this.unansweredPages.values().next().value
+    const hint: TimeoutHint = awaited !== undefined
+      ? Option.some(awaited.hint)
+      : "preset" in given || Option.isSome(given) || noted === undefined
       ? given
       : "preset" in noted
       ? { preset: this.preset, values: noted.values }
