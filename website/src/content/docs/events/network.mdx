@@ -88,7 +88,7 @@ const addToCart = Effect.fn("addToCart")(function*(page: Page.Page) {
     browser, a failed transfer or a body its `Content-Encoding` doesn't decode, or a stream that never ends, such as
     server-sent events. On Firefox, a response served from its cache can have no body, such as a stylesheet a reload
     takes from the memory cache: it fails with `why: "notCollected"`. On Chromium, a request that started before the
-    subscription is read whole, or fails with `why: "notCollected"` where the browser doesn't have all of it.
+    first decoded subscription is read whole, or fails with `why: "notCollected"` where the browser doesn't have all of it.
   - `MalformedBody`: the body isn't what it was read as.
   - `Unsupported`: the browser cannot supply this body's bytes. On Firefox, a terminal response with status 301, 302,
     303, 307, or 308 without a `Location` header fails immediately with capability
@@ -155,8 +155,12 @@ const feedText = Effect.fn("feedText")(function*(page: Page.Page) {
 - Chromium gives each chunk as it arrives, except on a page where a decoded subscription or a recording also keeps
   bodies: there the body comes whole once it has loaded. Firefox and WebKit always give it whole, as one chunk.
   `Browser.capabilities` says which (`network.bodyChunks`).
+- On Chromium, the body of a request already under way when the first decoded subscription or recording started also
+  comes whole, even once that has closed. Where the browser doesn't have all of it, it fails with
+  `why: "notCollected"`.
 - A streamed body isn't kept past a navigation on Chromium or WebKit: read after the page navigates away, it fails
-  with `why: "evicted"`. Firefox still has it, and a response a route fulfilled gives its body as one
+  with `why: "evicted"` (Chromium still has one of a request that was under way as a decoded subscription or a
+  recording started). Firefox still has it, and a response a route fulfilled gives its body as one
   chunk, on every browser. On Chromium, a response a service worker made, on a page where a decoded subscription or
   a recording also keeps bodies, is kept as it finishes loading, so it still reads after the page navigates away.
   A popup's initial document, when a service worker serves it, has no body: reading it fails with `why: "evicted"`.

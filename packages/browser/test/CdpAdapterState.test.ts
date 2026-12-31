@@ -27325,7 +27325,7 @@ describe("CDP bodies under way as Chromium starts keeping them", () => {
     })
   })
 
-  const underWay = Effect.fnUntraced(function*(type: string, maxBytes = 1024, duringSwitch = false) {
+  const underWay = Effect.fnUntraced(function*(type: string, maxBytes = 1024, duringSwitch = false, repliedAt = 0) {
     const log: Array<string> = []
     const streamed = yield* Deferred.make<string, Protocol.ProtocolError>()
     const copy = { body: "" }
@@ -27341,7 +27341,7 @@ describe("CDP bodies under way as Chromium starts keeping them", () => {
         Effect.sync(() => {
           log.push(command.method)
           return Deferred.await(streamed).pipe(
-            Effect.map((text) => ({ result: { bufferedData: btoa(text) }, received: 0 }))
+            Effect.map((text) => ({ result: { bufferedData: btoa(text) }, received: repliedAt }))
           )
         })
     } as unknown as ProtocolClient.Session
@@ -27498,6 +27498,18 @@ describe("CDP bodies under way as Chromium starts keeping them", () => {
       assert.isUndefined(request.kept)
       assert.deepStrictEqual(kept.early.map((event) => event.chunk), [undefined])
       yield* Deferred.await(kept.replied)
+    }))
+
+  it.effect("takes a chunk sent before the reply from the reply alone", () =>
+    Effect.gen(function*() {
+      // As where a reader already streams the request: its chunks carry their bytes, which the reply holds too
+      const { collect, data, finish, read, respond, streamed } = yield* underWay("Fetch", 1024, false, 1)
+      yield* collect
+      respond()
+      data("last")
+      yield* Deferred.succeed(streamed, "firstlast")
+      finish()
+      assert.strictEqual(yield* read, "firstlast")
     }))
 
   it.effect("keeps no more than the collection's limit", () =>
