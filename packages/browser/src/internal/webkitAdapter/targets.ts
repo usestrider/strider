@@ -211,11 +211,10 @@ export const endedEvent = (
     // A target its page has moved on from takes its sockets with it. One the page still has is left to the commit
     // that replaces its document, or to the page's end
     if (page.target !== target) {
-      endConnections(
-        state,
-        (connection) => connection.session === session,
-        reason.why === "connectionLost" || reason.why === "modelUnavailable"
-      )
+      endConnections(state, (connection) => connection.session === session, {
+        lost: reason.why === "connectionLost" || reason.why === "modelUnavailable",
+        withPage: true
+      })
     }
     for (const [key, request] of Array.from(state.requests)) {
       if (request.session !== session) continue

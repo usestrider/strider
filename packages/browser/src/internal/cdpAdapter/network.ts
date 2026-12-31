@@ -171,7 +171,7 @@ const openedUnder = (state: State, target: TargetEntry) => {
 const eventSourceEnded = (state: State, target: TargetEntry, requestId: string, error?: string) => {
   const connection = state.connections.get(requestKey(target, requestId))
   if (connection?.kind !== "eventSource") return
-  endConnections(state, (each) => each === connection, error)
+  endConnections(state, (each) => each === connection, { error, withPage: true })
 }
 
 const webSocketFrame = (

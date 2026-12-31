@@ -897,7 +897,10 @@ export const make = Effect.fnUntraced(function*(options: {
         const error = connectionErrors.get(fact.connection)
         yield* endConnection(
           connection,
-          error === undefined ? new Target.NetworkConnectionClosed({}) : new Target.NetworkConnectionFailed({ error })
+          fact.reason ??
+            (error === undefined
+              ? new Target.NetworkConnectionClosed({})
+              : new Target.NetworkConnectionFailed({ error }))
         )
         return
       }

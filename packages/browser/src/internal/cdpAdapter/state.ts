@@ -1283,9 +1283,14 @@ export interface ConnectionEntry {
 /**
  * Ends the connections `left` picks, whose document or target its caller's event left: Chromium reports no
  * `Network.webSocketClosed` for a socket left this way, nor an end for an EventSource's request. With `error`, one
- * ends on it. A page on its way out, and a lost connection, give the connection their own reason instead.
+ * ends on it. With `withPage`, as where a target or a request ended, one of a closing page ends for the page's reason;
+ * a commit and a frame's removal show the page is alive. An ended page and a lost connection end their own.
  */
-export const endConnections = (state: State, left: (connection: ConnectionEntry) => boolean, error?: string) => {
+export const endConnections = (
+  state: State,
+  left: (connection: ConnectionEntry) => boolean,
+  options?: { readonly error?: string | undefined; readonly withPage?: boolean | undefined }
+) => {
   for (const [key, connection] of state.connections) {
     if (!left(connection)) continue
     state.connections.delete(key)
@@ -1293,10 +1298,15 @@ export const endConnections = (state: State, left: (connection: ConnectionEntry)
     const { target } = connection
     const page = target.page ?? target.frame?.page
     // A page target's session ends only with its page
-    if (target.lost === true || (target.kind === "page" && target.ended)) continue
-    if (page !== undefined && (page.ended || closingReason(state, page) !== undefined)) continue
-    if (error !== undefined) state.buffer.emit({ _tag: "ConnectionFailed", connection: connection.id, error })
-    state.buffer.emit({ _tag: "ConnectionClosed", connection: connection.id })
+    if (target.lost === true || (target.kind === "page" && target.ended) || page?.ended === true) continue
+    if (options?.error !== undefined) {
+      state.buffer.emit({ _tag: "ConnectionFailed", connection: connection.id, error: options.error })
+    }
+    state.buffer.emit({
+      _tag: "ConnectionClosed",
+      connection: connection.id,
+      reason: options?.withPage === true && page !== undefined ? closingReason(state, page) : undefined
+    })
   }
 }
 

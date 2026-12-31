@@ -138,22 +138,26 @@ export const discardTransferred = (state: State, target: TargetEntry | undefined
 
 /**
  * Ends the connections `left` picks, whose document or target its caller's event left: WebKit reports no
- * `Network.webSocketClosed` for a socket left this way. A page on its way out, and a lost connection, give the
- * connection their own reason instead.
+ * `Network.webSocketClosed` for a socket left this way. With `withPage`, as where a target ended, one of a closing
+ * page ends for the page's reason; a commit shows the page is alive. An ended page ends its own, as a connection
+ * that is `lost` ends them all.
  */
 export const endConnections = (
   state: State,
   left: (connection: ConnectionEntry) => boolean,
-  silently = false
+  options?: { readonly lost?: boolean | undefined; readonly withPage?: boolean | undefined }
 ) => {
   for (const [key, connection] of state.connections) {
     if (!left(connection)) continue
     state.connections.delete(key)
     state.webSocketUrls.delete(key)
     const { page } = connection
-    if (silently) continue
-    if (page !== undefined && (page.ended || closingReason(state, page) !== undefined)) continue
-    state.buffer.emit({ _tag: "ConnectionClosed", connection: connection.id })
+    if (options?.lost === true || page?.ended === true) continue
+    state.buffer.emit({
+      _tag: "ConnectionClosed",
+      connection: connection.id,
+      reason: options?.withPage === true && page !== undefined ? closingReason(state, page) : undefined
+    })
   }
 }
 

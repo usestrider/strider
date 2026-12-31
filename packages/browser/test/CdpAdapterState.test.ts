@@ -26966,28 +26966,82 @@ describe("CDP records of requests with no reported end", () => {
     }).pipe(Effect.scoped))
 
   for (
-    const [name, leave] of [
-      ["its page closes", (context: { page: State.PageEntry }) => {
-        context.page.closing = new Target.PageClosed({ by: "script" })
+    const [name, by, close, refuse] of [
+      ["its page closes", "script", (page: State.PageEntry) => {
+        page.closing = new Target.PageClosed({ by: "script" })
+      }, (page: State.PageEntry) => {
+        page.closing = undefined
       }],
-      ["its context is removed", (context: { page: State.PageEntry }) => {
-        context.page.context.removing = true
+      ["its context is removed", "userContextRemoved", (page: State.PageEntry) => {
+        page.context.removing = true
+      }, (page: State.PageEntry) => {
+        page.context.removing = false
       }]
     ] as const
   ) {
-    it.effect(`leaves a connection to its page's own end as ${name}`, () =>
+    it.effect(`ends a worker's connections for its page's reason as ${name}, which a refusal leaves ended`, () =>
       Effect.gen(function*() {
-        const { attach, end, ends, kept, page, socket, target } = yield* connected()
+        const { attach, end, event, facts, handlers, kept, page, socket, state, stream } = yield* connected()
         const worker = attach("worker", "W1")
         socket(worker)
-        socket(target, "S2")
-        leave({ page })
+        stream()
+        close(page)
         end(worker)
-        end(target)
-        assert.deepStrictEqual(yield* ends(), [])
+        // An EventSource's request ending meanwhile takes the reason too
+        handlers.apply(
+          "Network.loadingFailed",
+          { requestId: "R1", timestamp: 2, type: "EventSource", errorText: "net::ERR_ABORTED", canceled: true },
+          event
+        )
+        yield* state.buffer.flush
+        refuse(page)
+        assert.deepStrictEqual(
+          facts.flatMap((fact) => fact._tag === "ConnectionClosed" ? [fact.reason] : []),
+          [new Target.PageClosed({ by }), new Target.PageClosed({ by })]
+        )
         assert.strictEqual(kept(), 0)
       }).pipe(Effect.scoped))
   }
+
+  it.effect("leaves a page target's connections to its page's own end", () =>
+    Effect.gen(function*() {
+      const { end, ends, kept, socket, target } = yield* connected()
+      socket()
+      end(target)
+      assert.deepStrictEqual(yield* ends(), [])
+      assert.strictEqual(kept(), 0)
+    }).pipe(Effect.scoped))
+
+  it.effect("ends a connection a commit leaves as closed, though the page was asked to close", () =>
+    Effect.gen(function*() {
+      const { commit, facts, page, socket, state } = yield* connected()
+      socket()
+      page.closeRequested = new Target.PageClosed({ by: "command" })
+      commit("L2")
+      yield* state.buffer.flush
+      assert.deepStrictEqual(
+        facts.flatMap((fact) => fact._tag === "ConnectionClosed" ? [fact.reason] : []),
+        [undefined]
+      )
+    }).pipe(Effect.scoped))
+
+  it.effect("ends the connections of a cross-site iframe whose renderer crashes", () =>
+    Effect.gen(function*() {
+      const { attach, ends, event, handlers, kept, socket, state } = yield* connected()
+      handlers.apply("Page.frameAttached", { frameId: "F2", parentFrameId: "T1" }, event)
+      const iframe = attach("iframe", "F2")
+      const frame = state.frames.get("F2")!
+      frame.owner = iframe
+      Object.assign(iframe, { frame })
+      socket(iframe)
+      Targets.register(Kit.handlers<State.Event>()).apply("Inspector.targetCrashed", {}, {
+        state,
+        target: iframe,
+        received: 0
+      })
+      assert.deepStrictEqual(yield* ends(), ["closed"])
+      assert.strictEqual(kept(), 0)
+    }).pipe(Effect.scoped))
 
   it.effect("leaves a connection to a lost connection's own end", () =>
     Effect.gen(function*() {

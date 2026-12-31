@@ -318,9 +318,10 @@ describe("WebKit requests a target's end leaves", () => {
       })
     const end = (why: Protocol.SessionEnded["why"]) =>
       f.state.buffer.run(() => Targets.ended(f.state, target.session, new Protocol.SessionEnded({ why })))
-    const ends = () => facts.filter((fact) => fact._tag === "ConnectionClosed").length
+    const closed = () => facts.flatMap((fact) => fact._tag === "ConnectionClosed" ? [fact.reason] : [])
+    const ends = () => closed().length
     const kept = () => f.state.connections.size + f.state.webSocketUrls.size
-    return { ...f, commit, end, ends, frame, kept, page, socket, target }
+    return { ...f, closed, commit, end, ends, frame, kept, page, socket, target }
   })
 
   it.effect("keeps a provisional target's socket through that target's commit", () =>
@@ -352,6 +353,25 @@ describe("WebKit requests a target's end leaves", () => {
       yield* end("targetDestroyed")
       assert.strictEqual(ends(), 1)
       assert.strictEqual(kept(), 0)
+    }).pipe(Effect.scoped))
+
+  it.effect("ends the socket of a target a closing page has moved on from for the page's reason", () =>
+    Effect.gen(function*() {
+      const { closed, end, page, socket, target } = yield* connected()
+      yield* socket()
+      page.target = { ...target }
+      page.closing = new L1Target.PageClosed({ by: "script" })
+      yield* end("targetDestroyed")
+      assert.deepStrictEqual(closed(), [new L1Target.PageClosed({ by: "script" })])
+    }).pipe(Effect.scoped))
+
+  it.effect("ends a socket a commit leaves as closed, though the page is closing", () =>
+    Effect.gen(function*() {
+      const { closed, commit, page, socket } = yield* connected()
+      yield* socket()
+      page.closing = new L1Target.PageClosed({ by: "script" })
+      yield* commit()
+      assert.deepStrictEqual(closed(), [undefined])
     }).pipe(Effect.scoped))
 
   for (const why of ["closing", "connectionLost"] as const) {

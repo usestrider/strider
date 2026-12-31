@@ -973,7 +973,9 @@ const rendererEnded = (state: State, target: TargetEntry) => {
       removeRealm(state, realm, pageEnd ?? state.browserEnd ?? new L1Target.RealmDestroyed({}))
     }
   }
-  endConnections(state, (connection) => connection.target === target || requestScope(connection.target) === target)
+  endConnections(state, (connection) => connection.target === target || requestScope(connection.target) === target, {
+    withPage: true
+  })
   for (const held of surviving) state.buffer.later(carryIntercepts(state, held).pipe(Effect.ignore))
   const session = target.session
   state.buffer.later(
@@ -1064,7 +1066,9 @@ const endTarget = (state: State, target: TargetEntry, reason: Protocol.SessionEn
     (target.kind === "worker" &&
       (request.worker ?? (request.target.kind === "worker" ? request.target : undefined))?.targetId ===
         target.targetId))
-  endConnections(state, (connection) => connection.target === target || requestScope(connection.target) === target)
+  endConnections(state, (connection) => connection.target === target || requestScope(connection.target) === target, {
+    withPage: true
+  })
   for (const held of surviving) state.buffer.later(carryIntercepts(state, held).pipe(Effect.ignore))
   state.targets.delete(session)
   state.buffer.later(restoreSettings(state, target))
