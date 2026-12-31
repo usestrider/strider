@@ -233,6 +233,9 @@ The capability `initScripts.reusedWindow` is `partial` here.
 [pass `url` to `Popup.next`](/docs/events/kinds#popups). The popup's first request may then already be sent, so a
 route or handler for its first document goes on the context, and a popup that never navigates never matches.
 
+**A `goto` or `reload` can lose to an earlier load.** One sent as an earlier load's response arrives can be dropped
+for that load, and fails with `NavigationSuperseded`.
+
 **Bodies need a subscription first.** BiDi keeps a body only if collection was set up before the request started,
 by a subscription with [`body`](/docs/events/network#decoding-bodies) or by
 [`Har.record`](/docs/tools/recordings#har-files). A response Firefox serves from its cache can have no body, such as

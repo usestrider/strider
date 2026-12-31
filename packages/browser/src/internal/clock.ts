@@ -5,9 +5,14 @@
  *
  * - **One timeline per scope** (CONCEPTS.md §7): a page's, or a context's for every page in it. L1 keeps its
  *   state, which is all a later document needs to start: the mode, and the wall time or offset. Each
- *   operation is applied to every current document of the scope, every frame's included, and the init script
- *   is declared again with the new state, so a later document starts where the timeline is. The newer
- *   declaration carries a higher version, and a shim already in a document keeps the newest state it is given.
+ *   operation is applied to every current document of the scope, every frame's included, and declares the init
+ *   script again with the new state. What moves the clock (`adjust`, `setTime`, and `pauseAt` on a paused one) is
+ *   declared first: its timers open documents, such as an iframe or the page they redirect to, which then start at the
+ *   new time, ahead of the page that opened them until the operation returns, and a timer they set counts from there.
+ *   What stops or starts the clock (`resume`, and the pause `pauseAt` makes of a running or fixed one before it moves
+ *   it) is sent first: declaring takes time, in which the open documents would go on as they were. A document listed
+ *   only after the operation was sent is brought to the timeline before it returns. The newer declaration carries a
+ *   higher version, and a shim keeps the newest state it is given, so no document takes an operation twice.
  * - **The engine is untouched**: it runs in its own world, which keeps the real timers and frames, so
  *   actionability and expectations run on native rendering. Where it shares the page's world, as on
  *   stock WebKit, the shim leaves the real ones under a symbol the engine takes them from (QUIRKS.md, Q222).
@@ -34,7 +39,8 @@
  *   `performance.now()` counts it from 0 where the clock reaches a document, or where a later install makes a
  *   document's clock controlled; after `pauseAt` it carries on from where it was. An operation runs one due timer at a time, then lets the page's queued tasks run, so the evaluation
  *   that drives it awaits a promise: it waits on its own port while the document keeps posting messages, not for other documents' work, counted by
- *   wrapping `postMessage`, until the host's deadline, then for one real timer. A timer set during that turn with
+ *   wrapping `postMessage`, until the host's deadline, then for one real timer. A document whose time ran out says so,
+ *   and the operation fails with its `Timeout`. A timer set during that turn with
  *   no delay waits 1 ms. After `resume`, animation frames carry times on the timeline `performance.now()` reads. A timer that throws is reported to the page and the rest still run;
  *   the operation then fails with the first error. A document runs its controls one after another, since a host
  *   deadline can leave one running when the next arrives.
@@ -240,6 +246,8 @@ const shim = (
   let state: State = initial
   let current = version
   let had = marks
+  /** The real time at which the document last took them: it has counted no more of a pause than passed since. */
+  let hadAt = realPerf()
   /** Controlled time that passed in this document, in milliseconds. */
   let ticks = 0
   /**
@@ -264,6 +272,8 @@ const shim = (
   let busy = false
   /** The controls run one after another: a host deadline can leave one running when the next arrives. */
   let chain: Promise<unknown> = Promise.resolve()
+  /** How many controls are running or waiting. */
+  let pending = 0
   /**
    * The timers, by an id real timers never reach, each due at a time on the timeline `performance.now()` reads.
    * On a controlled clock this includes its animation frames.
@@ -321,6 +331,8 @@ const shim = (
    * clock busy after the operation timed out.
    */
   let until = Infinity
+  /** Whether the current control left a wait out, or ended one, because that time was up. */
+  let cut = false
   /**
    * Lets the page's queued tasks run: a message through a channel of our own, which arrives after the ones the page
    * posted before it, again while the page posted more since, then a real timer.
@@ -339,6 +351,7 @@ const shim = (
       channel.port1.close()
     }
     if (realPerf() < until) await new Promise((resolve) => realSetTimeout(resolve, 0))
+    else cut = true
   }
   /** The first error the timers of one control threw, as the host reads it. */
   let thrown: { readonly error: unknown } | undefined = undefined
@@ -352,6 +365,7 @@ const shim = (
       const result = run(timer)
       if (thrown === undefined) thrown = result
       if (realPerf() < until) await yieldToPage()
+      else cut = true
     } finally {
       duringTick = false
     }
@@ -667,25 +681,31 @@ const shim = (
     }
   }
   /**
-   * Runs a control after the ones before it. It resolves to `"done"`, or to the first error a timer threw, as
-   * `"threw "` and the JSON of its name, message, and stack.
+   * Runs a control after the ones before it. It resolves to `"stopped"` if its time was up before it was done waiting
+   * for the page, and else to `"done"`, or to the first error a timer threw, as `"threw "` and the JSON of its name,
+   * message, and stack.
    */
   const queue = (control: () => void | Promise<void>, budget = Infinity): Promise<string> => {
     // The budget counts from when the host sent the control, not from when the ones before it finish
     const stop = realPerf() + budget
+    pending++
     const next = chain.then(async () => {
       thrown = undefined
       until = stop
+      cut = false
       busy = true
       try {
         await control()
       } finally {
         busy = false
+        pending--
         arm()
       }
       // `thrown` is set inside `control`, which narrowing can't see
       const result = thrown as { readonly error: unknown } | undefined
       thrown = undefined
+      // The page can answer before the host's deadline, so it says that it didn't finish
+      if (cut) return "stopped"
       if (result === undefined) return "done"
       return "threw " + JSON.stringify(describe(result.error))
     })
@@ -741,6 +761,17 @@ const shim = (
    */
   const catchUp = async (next: State, at: number, to: Marks) => {
     if (at <= current) return
+    bring(next, at, to)
+    catchingUp = true
+    try {
+      await fire([...frameQueue.values()])
+    } finally {
+      catchingUp = false
+      armFrame()
+    }
+  }
+  /** `catchUp`, up to where it runs what is due. */
+  const bring = (next: State, at: number, to: Marks) => {
     current = at
     // Whether this document's time went on with real time while it was out of reach
     let counted = state.mode !== "controlled"
@@ -751,9 +782,12 @@ const shim = (
       become(to.from, since - perf(), true)
       had = { install: to.install, from: to.from, skipped: 0, ran: 0, paused: 0, pause: null }
     }
-    const missed = to.skipped - had.skipped + (counted ? had.paused - to.paused : to.ran - had.ran)
+    // A running document takes off the pause it counted, which for one that opened partway through is not all of it
+    const paused = Math.min(to.paused - had.paused, realPerf() - hadAt)
+    const missed = to.skipped - had.skipped + (counted ? -paused : to.ran - had.ran)
     const pause = to.pause !== null && to.pause.at !== had.pause?.at ? to.pause : null
     had = to
+    hadAt = realPerf()
     // Back goes before the mode changes, or a timer not due yet would be taken as due, and lose the delay it has left
     if (missed < 0) move(missed)
     become(next, undefined, true)
@@ -768,27 +802,33 @@ const shim = (
     // the time that passed since a later install
     const now = perf()
     for (const timer of timers.values()) if (!timer.frame) timer.at = Math.min(timer.at, now + timer.wait)
-    catchingUp = true
-    try {
-      await fire([...frameQueue.values()])
-    } finally {
-      catchingUp = false
-      armFrame()
-    }
   }
-  /** Takes the state of an install or a declaration, running nothing. */
+  /**
+   * Takes the state of an install or a declaration, running nothing. A newer state of the same install reaches a
+   * window that has a clock already where it keeps its window for another document, or runs both scripts. With timers
+   * or frames waiting it was open before the operation, which it is sent as any other is, so it is left for that. With
+   * none, it is brought to the state now, its `performance.now()` moving with its wall time.
+   */
   const take = (next: State, at: number, to: Marks) => {
     if (at <= current) return
+    if (to.install === had.install) {
+      if (timers.size === 0 && frameQueue.size === 0) bring(next, at, to)
+      return
+    }
     current = at
     had = to
+    hadAt = realPerf()
     become(next, -perf(), false)
   }
   /** Runs an operation, in a document that first takes what it missed before it. */
   const operate = (sync: Sync, control: () => void | Promise<void>, budget: number) =>
     queue(async () => {
+      // A document that started from this operation's declaration, or a later one, is there already
+      if (current >= sync.at) return
       await catchUp(sync.state, sync.at - 1, sync.before)
-      current = Math.max(current, sync.at)
+      current = sync.at
       had = sync.after
+      hadAt = realPerf()
       await control()
     }, budget)
 
@@ -797,23 +837,33 @@ const shim = (
       return current
     },
     /** A newer state of the timeline, from another declaration or a restore. */
-    set: (next: State, at: number, to: Marks, budget?: number) =>
-      queue(() => budget === undefined ? take(next, at, to) : catchUp(next, at, to), budget),
+    set: (next: State, at: number, to: Marks, budget?: number): Promise<string> => {
+      if (budget !== undefined) return queue(() => catchUp(next, at, to), budget)
+      // With nothing to wait for it is taken at once: a document can run its scripts right after this one
+      if (pending > 0) return queue(() => take(next, at, to))
+      take(next, at, to)
+      arm()
+      return Promise.resolve("done")
+    },
     adjust: (by: number, sync: Sync, budget: number) => operate(sync, () => advance(by), budget),
     setTime: (to: number, by: number | null, sync: Sync, budget: number) => operate(sync, () => jumpTo(to, by), budget),
-    pauseAt: (to: number, sync: Sync, budget: number) =>
-      operate(sync, async () => {
-        if (state.mode !== "controlled") {
-          // `performance.now()` and the timers carry on from where they are, the timeline rounded up to a whole
-          // millisecond and the wall time with it, so a timer set in controlled time stays due at the wall time it
-          // was due at, and one set while running at the first whole millisecond at or after its delay
-          const from = Math.ceil(perf())
-          const now = state.mode === "offset" ? base + from : state.wall
-          toControlled(from, 0)
-          origin = now - ticks
-          state = { mode: "controlled", wall: now - ticks }
-        }
-        await jumpTo(to, null)
+    /**
+     * Pauses a running or fixed clock, running nothing, before `setTime` moves it to `to`, `by` being how far that
+     * moves the timeline.
+     */
+    pause: (to: number, by: number, sync: Sync, budget: number) =>
+      operate(sync, () => {
+        // `performance.now()` and the timers carry on from where they are, the timeline rounded up to a whole
+        // millisecond and the wall time with it, so a timer set in controlled time stays due at the wall time it was
+        // due at, and one set while running at the first whole millisecond at or after its delay
+        const from = Math.ceil(perf())
+        const now = state.mode === "offset" ? base + from : state.wall
+        toControlled(from, 0)
+        origin = now - ticks
+        state = { mode: "controlled", wall: now - ticks }
+        // A running document has had part of the move by the time this reaches it, so what it records is what it has
+        // had: all but what is still ahead of it. One that misses the move is then brought no further
+        had = { ...had, skipped: had.skipped + by - Math.max(0, to - now) }
       }, budget),
     resume: (sync: Sync, budget: number) =>
       operate(sync, () => {
@@ -846,11 +896,11 @@ const installer = (
 
 /**
  * Runs an operation in a document that has the shim: a function declaration for `evaluate`, whose promise
- * resolves to `"missing"`, `"done"`, or `"threw "` and the JSON of the first error a timer threw.
+ * resolves to `"missing"`, `"done"`, `"stopped"`, or `"threw "` and the JSON of the first error a timer threw.
  */
 const operationSource = (
   key: string,
-  name: "adjust" | "setTime" | "pauseAt" | "resume",
+  name: "adjust" | "setTime" | "pause" | "resume",
   args: ReadonlyArray<number | null>
 ) =>
 (sync: Sync, budget: number) =>
@@ -1015,16 +1065,19 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
   /**
    * Evaluates in the main world of every current document of the timeline's pages, and with `workers` in their
    * dedicated workers; a document or worker that ends is skipped. Every one runs to its end, and the errors their
-   * timers threw are returned, by where they threw; then it fails with the first that failed, if any did.
+   * timers threw are returned, by where they threw, with `"stopped"` for each that stopped waiting for its page as its
+   * time ran out; then it fails with the first that failed, if any did.
    */
   const broadcast = (
     functionDeclaration: string,
     workers: boolean,
     awaitPromise: boolean,
-    pages = owner.pages()
+    /** The documents and workers sent to already, which are skipped and added to. */
+    reached = new Set<unknown>(),
+    pages = owner.pages
   ) =>
     Effect.flatMap(
-      Effect.forEach(pages, (page) => page.state.get),
+      Effect.suspend(() => Effect.forEach(pages(), (page) => page.state.get)),
       (states) =>
         Effect.forEach(
           [
@@ -1034,12 +1087,17 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
               ...state.frames.flatMap((frame) =>
                 Option.toArray(Option.map(frame.document, (id) => ({ id, url: frame.url })))
               )
-            ]).map((document) => ({ url: document.url, realm: adapter.realm(document.id, { _tag: "Main" }) })),
+            ]).map((document) => ({
+              key: document.id as unknown,
+              url: document.url,
+              realm: adapter.realm(document.id, { _tag: "Main" })
+            })),
             ...(workers ? states.flatMap((state) => state.workers) : []).map((worker) => ({
+              key: worker.realm as unknown,
               url: worker.url,
               realm: Effect.succeed(worker.realm)
             }))
-          ],
+          ].filter((where) => !reached.has(where.key) && reached.add(where.key)),
           (where) =>
             where.realm.pipe(
               Effect.flatMap((realm) =>
@@ -1051,11 +1109,12 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
                   userActivation: false
                 })
               ),
-              Effect.flatMap((result): Effect.Effect<Array<Thrown>, string> => {
+              Effect.flatMap((result): Effect.Effect<Array<Thrown | "stopped">, string> => {
                 if (result._tag === "Exception") {
                   return Effect.fail(`the clock threw in ${where.url}: ${result.text}`)
                 }
                 const value = result.value
+                if (value.type === "string" && value.value === "stopped") return Effect.succeed(["stopped" as const])
                 return Effect.succeed(
                   value.type === "string" && value.value.startsWith("threw ")
                     ? [{ url: where.url, exception: decodeThrown(value.value.slice("threw ".length)) }]
@@ -1099,7 +1158,7 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
       )
       yield* owner.runtime.model.inPage(
         page,
-        broadcast(`function() { return ${source} }`, installed.workers, true, [page])
+        broadcast(`function() { return ${source} }`, installed.workers, true, new Set(), () => [page])
       )
     })).pipe(Effect.orDie)
 
@@ -1146,9 +1205,11 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
     })
 
   /**
-   * Applies an operation to every document now, then declares the timeline's new state for later ones, which the
-   * timeline has whether or not the documents took it. Fails with the first error a page's timer threw. `step`
-   * reads the timeline under the permit, so an operation waiting on another sees what that one left.
+   * Applies an operation to every current document and declares the timeline's new state for later ones; the timeline
+   * has the new state whether or not either worked. What moves the clock is declared first, so a document its timers
+   * open starts at the new time. What stops or starts it reaches the open documents first, so they have it no later
+   * than the timeline does. Fails with the first error a page's timer threw. `step` reads the timeline under the
+   * permit, so an operation waiting on another sees what that one left.
    */
   const apply = (
     operation: string,
@@ -1160,6 +1221,13 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
         /** The milliseconds it moves the timeline forward. */
         readonly skipped: number
         readonly run: (sync: Sync, budget: number) => string
+        /** Sends the operation before declaring its state, as one that starts the clock must. */
+        readonly sendFirst?: boolean
+        /**
+         * For a running or fixed clock: the state it is paused at, firing nothing, before it is moved to the wall
+         * time `to`.
+         */
+        readonly pause?: { readonly state: State; readonly to: number }
       }
       | PageClock.PageClockErrorReason
   ) =>
@@ -1169,46 +1237,94 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
       if (!("next" in stepped)) return yield* Effect.fail(clockError(operation, stepped))
       const { next, run, skipped } = stepped
       yield* Effect.annotateCurrentSpan("browser.clock.mode", next.mode)
-      const now = Date.now()
-      const previousState = installed.state
-      const before = marksAt(installed, now)
-      installed.version++
-      latest = installed.version
-      if ((previousState.mode === "controlled") !== (next.mode === "controlled")) {
-        installed.ran = before.ran
-        installed.paused = before.paused
-        installed.since = now
-        if (next.mode === "controlled") {
-          installed.pause = { at: installed.version, wall: next.wall - skipped, passed: before.skipped + before.ran }
+      /** Moves the timeline to `next`, and gives what carries that to a document. */
+      const commit = (next: State, skipped: number): Sync => {
+        const now = Date.now()
+        const state = installed.state
+        const before = marksAt(installed, now)
+        installed.version++
+        latest = installed.version
+        if ((state.mode === "controlled") !== (next.mode === "controlled")) {
+          installed.ran = before.ran
+          installed.paused = before.paused
+          installed.since = now
+          if (next.mode === "controlled") {
+            installed.pause = { at: installed.version, wall: next.wall - skipped, passed: before.skipped + before.ran }
+          }
         }
+        installed.state = next
+        installed.skipped += skipped
+        return { at: installed.version, state, before, after: marksAt(installed, now) }
       }
-      installed.state = next
-      installed.skipped += skipped
-      const sync = { at: installed.version, state: previousState, before, after: marksAt(installed, now) }
       // The page stops waiting for its own tasks once the operation's time is up, so its clock stays usable
-      const budget = Option.match(yield* Deadline.remaining, {
-        onNone: () => Infinity,
-        onSome: (left) => Math.max(0, Duration.toMillis(left))
-      })
-      const applied = yield* Effect.exit(
-        broadcast(run(sync, budget), installed.workers, true).pipe(
+      const budget = Effect.map(
+        Deadline.remaining,
+        Option.match({
+          onNone: () => Infinity,
+          onSome: (left) => Math.max(0, Duration.toMillis(left))
+        })
+      )
+      const send = (source: string, reached: Set<unknown>) =>
+        broadcast(source, installed.workers, true, reached).pipe(
           Effect.mapError((hint) =>
             Deadline.isTimeout(hint) ? hint : clockError(operation, backendFailure("evaluate", hint))
           )
         )
-      )
+      // The timeline has both parts before either is sent: a document stops at its own time, so one interrupted
+      // between them would leave the documents apart under one version
+      const pause = stepped.pause === undefined ? undefined : commit(stepped.pause.state, 0)
+      const committed = commit(next, skipped)
+      const paused = pause === undefined ? undefined : yield* Effect.exit(Effect.flatMap(
+        budget,
+        (budget) => send(operationSource(token, "pause", [stepped.pause!.to, skipped])(pause, budget), new Set())
+      ))
+      const reached = new Set<unknown>()
+      const sendStep = (sync: Sync) => Effect.exit(Effect.flatMap(budget, (budget) => send(run(sync, budget), reached)))
+      const sentFirst = stepped.sendFirst === true ? yield* sendStep(committed) : undefined
       const previous = installed.script
-      const { id } = yield* Operation.record
-      const declared = yield* Effect.exit(
-        declare(installed).pipe(
-          Effect.mapError(declareFailure(id, (reason) =>
-            clockError(operation, reason._tag === "Unsupported" ? backendFailure("declare", reason.hint) : reason, id)))
+      const record = yield* Operation.record
+      const { id } = record
+      const declared = yield* Effect.exit(Effect.uninterruptibleMask((restore) =>
+        restore(declare(installed)).pipe(
+          Effect.mapError(
+            declareFailure(id, (reason) =>
+              clockError(
+                operation,
+                reason._tag === "Unsupported" ? backendFailure("declare", reason.hint) : reason,
+                id
+              ))
+          ),
+          Effect.tap((script) => {
+            installed.script = script
+            return Scope.close(previous, Exit.void)
+          })
         )
-      )
-      if (Exit.isSuccess(declared)) {
-        installed.script = declared.value
-        yield* Scope.close(previous, Exit.void)
-      }
+      ))
+      // Sent after the declaration, it carries the marks as of now: a document that missed a pause has counted the
+      // time the declaration took as well. What is sent in this order leaves the clock running or paused as it was
+      const sent = sentFirst ?? (yield* Effect.suspend(() => {
+        const after = marksAt(installed, Date.now())
+        return sendStep({ ...committed, before: { ...after, skipped: committed.before.skipped }, after })
+      }))
+      const applied = yield* Effect.exit(Effect.gen(function*() {
+        const before = paused === undefined ? [] : yield* paused
+        const thrown = yield* sent
+        // A document that opened before the declaration can be listed only by now: it is brought to the timeline
+        const late = installer(
+          token,
+          installed.state,
+          installed.version,
+          timedOut,
+          marksAt(installed, Date.now()),
+          yield* budget
+        )
+        const answers = [...before, ...thrown, ...yield* send(`function() { return ${late} }`, reached)]
+        // A page that stopped waiting can answer before the deadline: the operation still ran out of time
+        if (answers.includes("stopped")) {
+          return yield* record.bound(Effect.never, () => Option.some("a page was still waiting for its own tasks"))
+        }
+        return answers.filter((answer) => answer !== "stopped")
+      }))
       const thrown = yield* applied
       yield* declared
       if (thrown.length > 0) {
@@ -1271,14 +1387,20 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
           Effect.mapError(declareFailure(id, fail)),
           Effect.onError(() => Scope.close(scope, Exit.void))
         )
-        // The documents loaded already get it now; what their scripts captured before keeps real time
-        yield* broadcast(
-          `function() { return ${
-            installer(token, state, installed.version, timedOut, marksAt(installed, Date.now()))
-          } }`,
-          workers,
-          false
-        ).pipe(
+        // The documents loaded already get it now; what their scripts captured before keeps real time. Listed again,
+        // to reach one that opened before the declaration and wasn't listed yet
+        const reached = new Set<unknown>()
+        const send = Effect.suspend(() =>
+          broadcast(
+            `function() { return ${
+              installer(token, state, installed.version, timedOut, marksAt(installed, Date.now()))
+            } }`,
+            workers,
+            false,
+            reached
+          )
+        )
+        yield* Effect.andThen(send, send).pipe(
           Effect.mapError((hint) => Deadline.isTimeout(hint) ? hint : fail(backendFailure("evaluate", hint))),
           Effect.onError(() => Scope.close(scope, Exit.void))
         )
@@ -1362,8 +1484,13 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
         }
         return {
           next: { mode: "controlled", wall: wall.value },
+          // A clock that isn't paused is paused first, and moved from there
+          ...installed.state.mode === "controlled"
+            ? {}
+            : { pause: { state: { mode: "controlled" as const, wall: now }, to: wall.value } },
           skipped: wall.value - now,
-          run: operationSource(token, "pauseAt", [wall.value])
+          // Its documents' clocks are paused by the time they are sent it, so it is a jump as `setTime`'s is
+          run: operationSource(token, "setTime", [wall.value, null])
         }
       })
     }),
@@ -1373,6 +1500,7 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
       return {
         next: { mode: "offset", by: wall - now },
         skipped: 0,
+        sendFirst: true,
         run: operationSource(token, "resume", [])
       }
     })

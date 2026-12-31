@@ -323,6 +323,7 @@ export const endNavigation = (
     const commandEnd = navigation.navigable.commandEnds.get(navigation.id)
     if (commandEnd !== undefined) Deferred.doneUnsafe(commandEnd, Effect.void)
     navigation.starts.clear()
+    navigation.navigable.droppedStarts.delete(navigation.bidi)
     if (
       outcome._tag === "Download" || outcome._tag === "NoContent" || outcome._tag === "SameDocument" ||
       outcome._tag === "Canceled"
@@ -392,7 +393,7 @@ export const heldNoContent = (held: HeldCommand): Adapter.NavigationOutcome | un
     ? { _tag: "NoContent", status: held.status, response: Option.some(held.request.hop) }
     : undefined
 
-/** Ends a command's navigation that Firefox never started, reporting it started and ended. */
+/** Ends a held navigation, which Firefox never started. */
 export const endHeld = (
   state: State,
   navigable: NavigableEntry,
@@ -400,8 +401,19 @@ export const endHeld = (
   outcome: Adapter.NavigationOutcome,
   evidence: string
 ) => {
-  const { expected } = held
-  if (!navigable.heldCommands.delete(expected.id)) return
+  if (navigable.heldCommands.delete(held.expected.id)) {
+    endUnstarted(state, navigable, held.expected, outcome, evidence)
+  }
+}
+
+/** Ends a command's navigation that Firefox never started, reporting it started and ended. */
+export const endUnstarted = (
+  state: State,
+  navigable: NavigableEntry,
+  expected: Kit.Expected,
+  outcome: Adapter.NavigationOutcome,
+  evidence: string
+) => {
   let waiting = Kit.unexpect(navigable.expected, expected.id)
   for (const [bidi, bound] of navigable.commandNavigations) {
     if (bound.id === expected.id) waiting = navigable.commandNavigations.delete(bidi)
@@ -937,6 +949,14 @@ export const startNavigation = (
     navigation.overlaps = held.from
     held.from.overlaps = navigation
   }
+  if (!sameDocument && taken !== null && navigable.replaced !== undefined) {
+    // Firefox can label the replaced load's document request as this one's too
+    if (navigation.overlaps === undefined) {
+      navigation.overlaps = navigable.replaced
+      navigable.replaced.overlaps = navigation
+    }
+    navigable.replaced = undefined
+  }
   if (!sameDocument) navigation.start = ++navigable.crossDocumentStarts
   navigable.navigations.set(bidi, navigation)
   state.navigations.set(bidi, navigation)
@@ -1014,6 +1034,9 @@ export const addNavigable = (state: State, info: {
     commandNavigations: new Map(),
     pendingTerminals: [],
     failedNavigation: undefined,
+    replaced: undefined,
+    stale: undefined,
+    droppedStarts: new Set(),
     past: new Map(),
     started: new Map(),
     navigations: new Map(),

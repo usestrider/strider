@@ -175,6 +175,8 @@ export interface KeptFrame {
   readonly parentFrameId: string | undefined
   /** The loader of the page's document the iframe is in. */
   readonly loaderId: string | undefined
+  /** That document's URL as it was last left. Unknown where the page showed another by then. */
+  url?: string | undefined
   /** The first session attached since, which is set up and becomes the iframe's. */
   session?: ProtocolClient.Session | undefined
   target?: TargetEntry | undefined
@@ -190,6 +192,10 @@ export interface KeptFrame {
    * with the same document, itself or another, was left with a request in flight.
    */
   asked?: boolean | undefined
+  /** Done once the browser has answered the attach asked for. */
+  asking?: Deferred.Deferred<void> | undefined
+  /** Done as each attach of a worker, and the frame tree read, is answered after the iframe was cached again. */
+  recaching?: ReadonlyArray<Deferred.Deferred<void>> | undefined
   /**
    * The session Chromium attached the iframe with on restore, where Strider hadn't asked. One that ends while its
    * attach is still held leaves the iframe cached again.
@@ -218,7 +224,10 @@ export interface AttachedReadiness {
 }
 
 export interface TargetEntry {
-  /** Whether this iframe target's document may be in the back/forward cache: the model has no frame for it. */
+  /**
+   * Whether this iframe or dedicated worker target's document may be in the back/forward cache. The model has no frame
+   * for a cached iframe, and no realm for a cached worker.
+   */
   cached?: boolean | undefined
   /** For a session kept through the cache. */
   readonly kept?: KeptFrame | undefined
@@ -230,7 +239,10 @@ export interface TargetEntry {
   hearAfreshAfter?: number | undefined
   /** Console calls, exceptions, `Log` entries, and frame events of a cached document, to fold once it is restored. */
   heard?: Array<Deferrable> | undefined
-  /** For an out-of-process frame: the loader of the page's document it attached under. */
+  /**
+   * For an out-of-process frame: the loader of the page's document it attached under. For a worker attached while
+   * cached: that of the target that attached it.
+   */
   readonly under?: string | undefined
   /**
    * While a restore may be under way, what arrived for contexts of frames the model doesn't have, in order: Chromium
@@ -275,8 +287,13 @@ export interface TargetEntry {
    * For an out-of-process frame or dedicated worker: the target whose session attached it.
    */
   readonly attachedBy?: TargetEntry | undefined
-  /** For an already-running dedicated worker: its session setup has finished or the session has ended. */
+  /**
+   * For a dedicated worker attached already running, or cached: its full setup has finished, or the session has ended.
+   * A cached worker's first setup doesn't finish it: the one at the restore does.
+   */
   workerReady?: Deferred.Deferred<void> | undefined
+  /** For a cached worker: its first setup, which hears its requests, has finished, or the session has ended. */
+  listening?: Deferred.Deferred<void> | undefined
   /**
    * A matching request event may have gone unobserved on this session or one of its dedicated workers.
    * The missing IDs are unknown, so this lasts for the target session.

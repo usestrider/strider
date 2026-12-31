@@ -150,7 +150,7 @@ export interface NavigableEntry extends Kit.NavigableNode<NavigableEntry> {
   readonly sentCommands: Array<PageNavigation.Id>
   /** Completed when a command's navigation ends, so the command stops waiting on a reply that may never come. */
   readonly commandEnds: Map<PageNavigation.Id, Deferred.Deferred<void>>
-  readonly commandNavigations: Map<string, Kit.Expected>
+  readonly commandNavigations: Map<string, Kit.Expected & { readonly received?: number | undefined }>
   /** Only unresolved terminal correlation waits; observation and other lifecycle events never wait behind it. */
   readonly pendingTerminals: Array<{
     readonly kind: "commit" | "failure" | "abort"
@@ -167,6 +167,28 @@ export interface NavigableEntry extends Kit.NavigableNode<NavigableEntry> {
     | (Kit.Expected & { readonly bidi?: string | undefined; readonly aliases?: ReadonlySet<string> | undefined })
     | undefined
   readonly navigations: Map<string, NavigationEntry>
+  /**
+   * The last load a waiting command replaced, until the next cross-document navigation starts: Firefox can commit its
+   * document, once, under an identity with no start received, and label its late document requests with another's.
+   */
+  replaced: NavigationEntry | undefined
+  /**
+   * The last earlier load's document committed under an identity with no start received, while a command waited:
+   * Firefox may have dropped that command's load for it.
+   */
+  stale: {
+    readonly bidi: string
+    /** The earlier load, which supersedes the command. */
+    readonly by: PageNavigation.Id
+    readonly document: L1Target.DocumentId
+    /** The page has answered since the document loaded, with no start: none is coming. */
+    dropped: boolean
+  } | undefined
+  /**
+   * Identities whose start came too late to replace newer work, until they commit or end: a commit under one is still
+   * its own.
+   */
+  readonly droppedStarts: Set<string>
   /** The commands waiting to start whose document request Firefox sent under another navigation's identity. */
   readonly heldCommands: Map<PageNavigation.Id, HeldCommand>
   /**
@@ -251,7 +273,7 @@ export interface DocumentEntry {
    */
   readonly urls: Set<string>
   /** The URL its navigation started at. */
-  readonly startUrl: string
+  startUrl: string
   generation: number
   /** The navigation that created it, whose readiness events are this document's. */
   navigation: string | undefined
@@ -407,6 +429,13 @@ export interface NavigationEntry extends Kit.NavigationNode {
   keptDocument?: boolean | undefined
   /** A cross-document start's number among its navigable's (`crossDocumentStarts`). */
   start?: number | undefined
+  /**
+   * It is only a commit with no start, which took no command: a start that still comes for its identity shows the
+   * commit was an earlier load's.
+   */
+  commitOnly?: boolean | undefined
+  /** Firefox committed a document for it. */
+  documentCommitted?: boolean | undefined
   /** Its identity committed the error page of an earlier navigation, whose document it is. */
   committedOthersErrorPage?: boolean | undefined
   /**

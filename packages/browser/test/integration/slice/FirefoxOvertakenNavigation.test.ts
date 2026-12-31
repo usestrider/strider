@@ -1,8 +1,11 @@
-/** A `goto` the page's own navigation or `window.stop()` overtakes, which Firefox answers with an error. */
+/**
+ * A `goto` the page's own navigation or `window.stop()` overtakes, which Firefox answers with an error, and a `goto`
+ * or `reload` that interrupts a load as its response arrives.
+ */
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import * as NodeSocket from "@effect/platform-node/NodeSocket"
 import { assert, describe, layer } from "@effect/vitest"
-import { Browser, Page } from "@usestrider/browser"
+import { Browser, Deadline, Page } from "@usestrider/browser"
 import { Firefox } from "@usestrider/browser/firefox"
 import * as Cause from "effect/Cause"
 import * as Effect from "effect/Effect"
@@ -20,15 +23,20 @@ const backend = Firefox.layer({ executablePath: firefox.executable }).pipe(
 
 /**
  * A server whose `/slow-page` answers after half a second. `/held` is answered only once the page fetches `/busy`, and
- * `/asked` says whether `/held` has been requested.
+ * `/asked` says whether `/held` has been requested. `/soon` answers after 40 ms, and `asked` counts its requests.
  */
 const server = Effect.acquireRelease(
-  Effect.callback<{ readonly origin: string; readonly close: () => void }>((resume) => {
+  Effect.callback<{ readonly origin: string; readonly asked: () => number; readonly close: () => void }>((resume) => {
+    let asked = 0
     let held: (() => void) | undefined
     const server = http.createServer((request, response) => {
       const answer = (title: string) => {
         response.writeHead(200, { "content-type": "text/html", "cache-control": "no-store" })
         response.end(`<title>${title}</title>`)
+      }
+      if (request.url === "/soon") {
+        asked++
+        return void setTimeout(() => answer("Soon"), 40)
       }
       if (request.url === "/slow-page") return void setTimeout(() => answer("Slow"), 500)
       if (request.url === "/held") return void (held = () => answer("Held"))
@@ -42,6 +50,7 @@ const server = Effect.acquireRelease(
     server.listen(0, "127.0.0.1", () =>
       resume(Effect.succeed({
         origin: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+        asked: () => asked,
         close: () => server.close()
       })))
   }),
@@ -125,6 +134,46 @@ describe("Firefox navigation overtaken by the page's own", () => {
         assert(Page.isPageError(error) && error.reason._tag === "NavigationSuperseded", String(error))
         yield* page.url.waitFor((url) => url === `${origin}/slow-page`)
       })))
+
+    // As the old response arrives, Firefox can commit that document after the command was sent, and drop the
+    // command's load for it. Which happens depends on timing, so the command is sent at a spread of moments.
+    it.effect("never leaves a goto or reload that interrupts a load waiting, or returns it the old page", () =>
+      Effect.gen(function*() {
+        const { asked, origin } = yield* server
+        const page = yield* Browser.newPage()
+        for (let attempt = 0; attempt < 16; attempt++) {
+          const by = attempt % 2 === 0 ? "command" : "page"
+          const reload = attempt % 4 >= 2
+          yield* page.goto(`${origin}/`, { waitUntil: "load" })
+          const before = asked()
+          const load = by === "command"
+            ? page.goto(`${origin}/soon`, { waitUntil: "load" })
+            : page.evaluateInMainWorld(() => {
+              setTimeout(() => location.href = "/soon", 0)
+            })
+          const loading = yield* Effect.forkChild(Effect.asVoid(load), { startImmediately: true })
+          while (asked() === before) yield* Effect.sleep("1 millis")
+          yield* Effect.sleep(`${34 + attempt % 8} millis`)
+          if (by === "command") yield* Fiber.interrupt(loading)
+          const command: Effect.Effect<unknown, unknown> = reload ? page.reload() : page.goto(`${origin}/arrived`)
+          const exit = yield* Effect.exit(command.pipe(Deadline.within("5 seconds")))
+          if (Exit.isSuccess(exit)) {
+            // A reload reloads the document the page has when it gets there, which the load's can already be
+            assert.include(
+              reload ? [`${origin}/`, `${origin}/soon`] : [`${origin}/arrived`],
+              yield* page.url,
+              `attempt ${attempt}`
+            )
+          } else {
+            const error = Cause.squash(exit.cause)
+            assert(
+              Page.isPageError(error) && error.reason._tag === "NavigationSuperseded",
+              `attempt ${attempt}: ${String(error)}`
+            )
+          }
+          yield* Fiber.interrupt(loading)
+        }
+      }).pipe(Effect.scoped))
 
     // Firefox answers the goto with an error, drops its request and sends nothing more for it
     it.effect("fails a goto the page stops before its response", () =>

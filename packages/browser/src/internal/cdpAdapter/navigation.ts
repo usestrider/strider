@@ -41,7 +41,7 @@ import {
   type TargetEntry
 } from "./state.ts"
 import { whileSwapping } from "./swapping.ts"
-import { restoreFrames, restoreWorkers } from "./targets.ts"
+import { cachedListening, restoreFrames, restoreWorkers } from "./targets.ts"
 import {
   addFrame,
   commit,
@@ -695,6 +695,8 @@ export const traverse = Effect.fnUntraced(function*(
   )
   const entry = history.entries[history.currentIndex + delta]
   if (entry === undefined) return Option.none<PageNavigation.Id>()
+  // A cached document's sessions must hear its requests before it is restored. The entry's id stays right meanwhile
+  yield* cachedListening(state, page, entry.url)
   const navigation = yield* sendExpected(
     state,
     frame,
