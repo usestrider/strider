@@ -1268,6 +1268,38 @@ export const retireLeft = (state: State, left: (request: RequestEntry) => boolea
   }
 }
 
+/** A WebSocket or EventSource connection, with what opened it. */
+export interface ConnectionEntry {
+  readonly id: NetworkConnection.Id
+  readonly kind: "webSocket" | "eventSource"
+  /** The target whose events report it, whose end leaves it. */
+  readonly target: TargetEntry
+  /** The frame it was opened under, a page's handshake naming none: its main frame. A worker's has none. */
+  readonly frameId: string | undefined
+  /** That frame's document; while unknown, the next one the frame commits. */
+  loaderId: string | undefined
+}
+
+/**
+ * Ends the connections `left` picks, whose document or target its caller's event left: Chromium reports no
+ * `Network.webSocketClosed` for a socket left this way, nor an end for an EventSource's request. With `error`, one
+ * ends on it. A page on its way out, and a lost connection, give the connection their own reason instead.
+ */
+export const endConnections = (state: State, left: (connection: ConnectionEntry) => boolean, error?: string) => {
+  for (const [key, connection] of state.connections) {
+    if (!left(connection)) continue
+    state.connections.delete(key)
+    state.webSocketUrls.delete(key)
+    const { target } = connection
+    const page = target.page ?? target.frame?.page
+    // A page target's session ends only with its page
+    if (target.lost === true || (target.kind === "page" && target.ended)) continue
+    if (page !== undefined && (page.ended || closingReason(state, page) !== undefined)) continue
+    if (error !== undefined) state.buffer.emit({ _tag: "ConnectionFailed", connection: connection.id, error })
+    state.buffer.emit({ _tag: "ConnectionClosed", connection: connection.id })
+  }
+}
+
 /** A header change a route made that each later hop of its request's redirects carries. */
 export interface CarriedChange {
   readonly target: TargetEntry
@@ -1486,7 +1518,8 @@ export interface State extends Kit.Ending {
   readonly downloadsById: Map<Download.Id, DownloadEntry>
   readonly handles: Map<Adapter.HandleId, HandleEntry>
   readonly groups: Groups.Groups
-  readonly connections: Map<string, NetworkConnection.Id>
+  /** The connections open, by request key, until they close or what opened them is left (`endConnections`). */
+  readonly connections: Map<string, ConnectionEntry>
   /**
    * HTML drags Chromium started and the adapter intercepted, by page, until their drop is sent, Chromium has
    * answered their cancellation, their source renderer or the session of their press ends, or the page ends.

@@ -59,6 +59,7 @@ import {
   addFrame,
   commit,
   contextFor,
+  endConnections,
   endNavigation,
   endPage,
   failLoad,
@@ -207,6 +208,15 @@ export const endedEvent = (
       settleReady(state, page, Option.some(new Protocol.ProtocolError({ reason })))
     }
     if (target.transferred !== undefined) settleTransferred(state, target, evidence)
+    // A target its page has moved on from takes its sockets with it. One the page still has is left to the commit
+    // that replaces its document, or to the page's end
+    if (page.target !== target) {
+      endConnections(
+        state,
+        (connection) => connection.session === session,
+        reason.why === "connectionLost" || reason.why === "modelUnavailable"
+      )
+    }
     for (const [key, request] of Array.from(state.requests)) {
       if (request.session !== session) continue
       if (

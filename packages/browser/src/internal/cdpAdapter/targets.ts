@@ -74,6 +74,7 @@ import {
   type DocumentEntry,
   dropPendingWhere,
   dropUnroutedAuthPauses,
+  endConnections,
   endObligations,
   type Event,
   forgetWorker,
@@ -972,6 +973,7 @@ const rendererEnded = (state: State, target: TargetEntry) => {
       removeRealm(state, realm, pageEnd ?? state.browserEnd ?? new L1Target.RealmDestroyed({}))
     }
   }
+  endConnections(state, (connection) => connection.target === target || requestScope(connection.target) === target)
   for (const held of surviving) state.buffer.later(carryIntercepts(state, held).pipe(Effect.ignore))
   const session = target.session
   state.buffer.later(

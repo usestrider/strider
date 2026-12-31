@@ -14,6 +14,8 @@ import * as Urls from "../urls.ts"
 import { forgetRealm } from "./evaluation.ts"
 import {
   type AwaitedErrorPage,
+  closingReason,
+  type ConnectionEntry,
   type ContextEntry,
   contextKey,
   type DocumentEntry,
@@ -134,11 +136,34 @@ export const discardTransferred = (state: State, target: TargetEntry | undefined
   }
 }
 
+/**
+ * Ends the connections `left` picks, whose document or target its caller's event left: WebKit reports no
+ * `Network.webSocketClosed` for a socket left this way. A page on its way out, and a lost connection, give the
+ * connection their own reason instead.
+ */
+export const endConnections = (
+  state: State,
+  left: (connection: ConnectionEntry) => boolean,
+  silently = false
+) => {
+  for (const [key, connection] of state.connections) {
+    if (!left(connection)) continue
+    state.connections.delete(key)
+    state.webSocketUrls.delete(key)
+    const { page } = connection
+    if (silently) continue
+    if (page !== undefined && (page.ended || closingReason(state, page) !== undefined)) continue
+    state.buffer.emit({ _tag: "ConnectionClosed", connection: connection.id })
+  }
+}
+
 export const endPage = (state: State, page: PageEntry, reason: L1Target.CloseReason, evidence: string) => {
   if (page.ended) return
   page.ended = true
   const sessions = [page.target?.session, page.provisional?.session]
   releaseContextRequests(state, (request) => sessions.includes(request.session))
+  // Forgotten without a report: the page's own end is theirs
+  endConnections(state, (connection) => connection.page === page)
   discardTransferred(state, page.provisional)
   if (state.targets !== undefined) {
     for (const target of state.targets.values()) {
@@ -210,6 +235,15 @@ export const commit = (
   }
   state.documents.set(document.id, document)
   frame.document = document
+  if (frame.parent === undefined) {
+    // One opened before this document was known is its own; a provisional target's waits for that target's commit
+    endConnections(state, (connection) => {
+      if (connection.page !== frame.page || state.targets.get(connection.session)?.provisional === true) return false
+      if (connection.document !== undefined) return true
+      connection.document = document
+      return false
+    })
+  }
   state.buffer.emit({
     _tag: "DocumentCommitted",
     document: document.id,
