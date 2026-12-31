@@ -2466,8 +2466,8 @@ while a page has a request carrying a change, the page pauses every request at t
 intercept per page, shared by its records), following [Pay for what you use](#pay-for-what-you-use): a page pays
 only while it has such a request. The exception is one of the first requests of a Chromium iframe's document as the
 iframe moves to its page's renderer: only the browser's session pauses its redirects, so every page pays until that
-request is answered or ends. A record ends at the first of its request's terminal evidence, the page's end, or the
-bounded request history retiring the request, and one whose pause can't be installed is rolled back. On Firefox, a
+request is answered or ends. A record ends at the first of its request's terminal evidence, the page's end, or, on
+Firefox, the bounded request history retiring the request, and one whose pause can't be installed is rolled back. On Firefox, a
 redirect another hop may follow (a 301, 302, 303, 307 or 308 with a `Location`) that a fetch completes without
 following looks like one it follows, which [Bounded redirect evidence](#bounded-redirect-evidence) leaves unsettled,
 so its record lasts until the page ends or the history retires the request, a retention bound rather than evidence

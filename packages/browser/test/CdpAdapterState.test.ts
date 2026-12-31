@@ -19208,7 +19208,7 @@ describe("CDP carried header lifetime", () => {
           )
         })
     } as unknown as ProtocolClient.Session
-    const { state, page, target } = yield* withPage(wire)
+    const { facts, state, page, target } = yield* withPage(wire)
     Object.assign(target, { page })
     state.targets.set(wire, target)
     yield* Declare.declare(state, { _tag: "Page", page: page.id }, {
@@ -19275,7 +19275,7 @@ describe("CDP carried header lifetime", () => {
     })
     yield* change("job-1.0", "R")
     assert.isTrue(target.catchesAllRequests)
-    return { asked, change, commit, fail, jobs, moving, page, pause, state, target, wire }
+    return { asked, change, commit, facts, fail, jobs, moving, page, pause, state, target, wire }
   })
 
   it.effect("drops an aborted request's change where the browser no longer has the request", () =>
@@ -19360,6 +19360,123 @@ describe("CDP carried header lifetime", () => {
       yield* Obligations.resolve(state, held.id, {
         _tag: "Continue",
         overrides: Option.some({ headers: { "x-carry": "1", "x-other": "2" } })
+      })
+      jobs.clear()
+      yield* pause("job-2.0", `${origin}/unrelated`, "other")
+      assert.strictEqual(state.carried.size, 0)
+      assert.isFalse(target.catchesAllRequests)
+    }).pipe(Effect.scoped))
+
+  /** A dedicated worker of the page's, and a route for the redirect's target. */
+  const withWorker = Effect.fnUntraced(function*(
+    { page, state, target }: { page: State.PageEntry; state: State.State; target: State.TargetEntry },
+    targetId = "W1"
+  ) {
+    const worker: State.TargetEntry = {
+      ...target,
+      kind: "worker",
+      targetId,
+      attachedBy: target,
+      page,
+      session: { ...session, key: targetId as Protocol.SessionKey }
+    }
+    state.targets.set(worker.session, worker)
+    yield* Declare.declare(state, { _tag: "Page", page: page.id }, {
+      _tag: "Intercept",
+      patterns: [`${origin}/landed`],
+      phases: ["request"]
+    })
+    return worker
+  })
+  const held = (state: State.State, id: string) =>
+    [...state.obligations.values()].some((entry) => entry._tag === "PausedRequest" && entry.requestId === id)
+
+  it.effect("routes a redirect of a page that navigated, with no failure reported, past a worker", () =>
+    Effect.gen(function*() {
+      const test = yield* continued()
+      const { commit, jobs, pause, state } = test
+      // The request is its first document's
+      state.requests.set(State.requestKey(test.target, "R"), {
+        ...state.requests.get(State.requestKey(test.target, "R"))!,
+        document: { loaderId: "first", generation: 0 }
+      })
+      yield* commit
+      yield* withWorker(test)
+      jobs.delete("job-1.0")
+      jobs.add("job-1.1")
+      yield* pause("job-1.1", `${origin}/landed`, "R", "job-1.0")
+      assert.strictEqual(state.undecidedPauses.size, 0)
+      assert.isTrue(held(state, "job-1.1"))
+    }).pipe(Effect.scoped))
+
+  it.effect("resumes a redirect waiting for a worker's event as its document is replaced", () =>
+    Effect.gen(function*() {
+      const test = yield* continued()
+      const { commit, jobs, pause, state } = test
+      state.requests.set(State.requestKey(test.target, "R"), {
+        ...state.requests.get(State.requestKey(test.target, "R"))!,
+        document: { loaderId: "first", generation: 0 }
+      })
+      yield* withWorker(test)
+      jobs.delete("job-1.0")
+      jobs.add("job-1.1")
+      yield* pause("job-1.1", `${origin}/landed`, "R", "job-1.0")
+      assert.strictEqual(state.undecidedPauses.size, 1)
+      yield* commit
+      assert.strictEqual(state.undecidedPauses.size, 0)
+      assert.isTrue(held(state, "job-1.1"))
+    }).pipe(Effect.scoped))
+
+  it.effect("names the worker that sent an aborted request's redirect, with another alive", () =>
+    Effect.gen(function*() {
+      const test = yield* continued()
+      const { facts, fail, pause, state } = test
+      const worker = yield* withWorker(test)
+      worker.realm = { id: "realm-W1" } as unknown as NonNullable<State.TargetEntry["realm"]>
+      yield* withWorker(test, "W2")
+      const key = State.requestKey(test.target, "R")
+      state.requests.set(key, { ...state.requests.get(key)!, worker, frame: undefined })
+      yield* fail(true)
+      yield* pause("job-1.1", `${origin}/landed`, "R", "job-1.0")
+      const opened = facts.findLast((fact) => fact._tag === "ObligationOpened")
+      assert(opened?._tag === "ObligationOpened" && opened.subject._tag === "PausedRequest")
+      assert.deepStrictEqual(opened.subject.request.initiator, {
+        _tag: "Worker",
+        realm: worker.realm.id,
+        navigable: Option.none()
+      })
+    }).pipe(Effect.scoped))
+
+  it.effect("waits for a worker's event before routing a live request's redirect", () =>
+    Effect.gen(function*() {
+      const test = yield* continued()
+      const { pause, state } = test
+      yield* withWorker(test)
+      yield* pause("job-1.1", `${origin}/landed`, "R", "job-1.0")
+      assert.strictEqual(state.undecidedPauses.size, 1)
+      assert.isFalse(held(state, "job-1.1"))
+    }).pipe(Effect.scoped))
+
+  it.effect("drops a change first made on a later hop after the request history dropped the request", () =>
+    Effect.gen(function*() {
+      const test = yield* continued()
+      const { fail, jobs, page, pause, state, target } = test
+      yield* Declare.declare(state, { _tag: "Page", page: page.id }, {
+        _tag: "Intercept",
+        patterns: [`${origin}/landed`],
+        phases: ["request"]
+      })
+      // The request goes unchanged: its redirect's route is the first to change it
+      state.carried.delete("R")
+      yield* fail(true)
+      for (let i = 0; i < Retired.finishedRequests; i++) state.retire(`later ${i}`)
+      yield* pause("job-1.1", `${origin}/landed`, "R", "job-1.0")
+      const found = [...state.obligations.values()].find((entry) =>
+        entry._tag === "PausedRequest" && entry.requestId === "job-1.1"
+      )!
+      yield* Obligations.resolve(state, found.id, {
+        _tag: "Continue",
+        overrides: Option.some({ headers: { "x-other": "2" } })
       })
       jobs.clear()
       yield* pause("job-2.0", `${origin}/unrelated`, "other")

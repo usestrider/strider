@@ -1175,6 +1175,19 @@ export interface DragEntry {
   canceling?: boolean | undefined
 }
 
+/**
+ * Whether a request's page has let go of it, and how that shows: it was reported finished or failed (`"aborted"`, where
+ * it's a hop of it that pauses after), or its own frame has since committed another document, which reports neither.
+ * Chromium can go on with it, as with a `keepalive` fetch, and nothing more about it comes from the page's renderer.
+ */
+export const letGoOf = (request: RequestEntry): "aborted" | "committed" | undefined => {
+  if (Deferred.isDoneUnsafe(request.finished)) return "aborted"
+  const current = request.frame?.document?.loaderId
+  return current !== undefined && request.document !== undefined && current !== request.document.loaderId
+    ? "committed"
+    : undefined
+}
+
 /** A header change a route made that each later hop of its request's redirects carries. */
 export interface CarriedChange {
   readonly target: TargetEntry
@@ -1348,7 +1361,9 @@ export interface State extends Kit.Ending {
   /**
    * Pauses waiting for the matching `Network` event, keyed as that event will be. The event distinguishes the
    * browser's own site icon request and identifies a dedicated worker's request paused on its page or frame.
-   * If request end or event loss makes the wait unnecessary, the pause uses the available frame attribution.
+   * If request end or event loss makes the wait unnecessary, the pause uses the available frame attribution. A
+   * redirect of a request its page has let go (`letGoOf`) doesn't wait for a worker's event, and one waiting as the
+   * document is replaced resumes.
    * When the last worker detaches, only pauses waiting for worker attribution resume.
    */
   readonly undecidedPauses: Map<
