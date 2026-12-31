@@ -478,15 +478,15 @@ Adapter responsibilities:
     replaced. With such a load, which commits one document (or, for an error page, one that failed at that URL), the
     commit takes neither the identity nor the command, and a start that arrives for an identity only a commit holds
     takes it over.
-    Firefox keeps one navigation per tab: until a command's registered identity `M` finishes or a later command
-    replaces it, every start is labeled `M`. So a start under another identity `X` shows that `M` never starts, where
-    `M` was registered first: the command's reply, or an event under `M`, was received before the start. If `X` is another command's, it stays that
-    command's, and `M`'s command is superseded by it. Otherwise `M`'s command goes with `X` where `X` is at the URL the command loads (a `goto`'s own,
-    or for a `reload` the current document's), and is superseded by `X` elsewhere.
-    Firefox can drop the command's load for the replaced load's document. The command is then superseded by that load,
-    at that commit where its own request was aborted, and otherwise once the document has loaded and the page has
-    twice answered an evaluation with no start. A rejected evaluation is no answer, and the command waits to its
-    deadline.
+    Firefox keeps one navigation per tab: until a command's registered identity `M` finishes or a later command replaces
+    it, every start is labeled `M`. So a start under another identity `X` shows that `M` never starts, where `M` was
+    registered first: the command's reply, or an event under `M`, was received before the start. If `X` is another
+    command's, it stays that command's, and `M`'s command is superseded by it. Otherwise `M`'s command goes with `X`
+    where `X` is at the URL the command loads (a `goto`'s own, or for a `reload` the current document's), and is
+    superseded by `X` elsewhere. Firefox can drop the command's load for the replaced load's document. The command is
+    then superseded by that load, at that commit where its own request was aborted, and otherwise once the document has
+    loaded and the page has twice answered an evaluation with no start. A rejected evaluation is no answer, and the
+    command waits to its deadline.
     Registration isn't always seen. A reply is applied after any start received in the same batch, even one received
     after the reply. So with nothing received under `M`, or with several commands unanswered, the URL can be all there
     is: a start at the URL a command loads is taken as its own (for a `reload` whose reply hasn't been read, the

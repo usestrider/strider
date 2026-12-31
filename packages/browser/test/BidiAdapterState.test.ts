@@ -9073,8 +9073,8 @@ describe("BidiAdapter state", () => {
               reason: new Protocol.Rejected({
                 method: "script.evaluate",
                 reason: "Unrecognized",
-                code: "unexpected alert open",
-                description: "A user prompt is open"
+                code: "unknown error",
+                description: "TypeError: can't access property \"context\", realm is null"
               })
             })
           )
@@ -9184,7 +9184,7 @@ describe("BidiAdapter state", () => {
       }))
   }
 
-  it.effect("leaves a reload pending when a prompt prevents the page from answering", () =>
+  it.effect("leaves a reload pending when the page evaluation is rejected", () =>
     Effect.gen(function*() {
       const t = yield* overlappingReload("reject")
       yield* t.loaded
