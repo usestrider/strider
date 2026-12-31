@@ -446,24 +446,27 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
       Effect.provideContext(environment),
       Effect.forkIn(scope)
     )
-    const documentsOf = Effect.gen(function*() {
-      const pages = page === undefined ? (yield* context.state.get).pages : [page]
-      const documents: Array<readonly [Model.PageEntry, Target.DocumentId]> = []
-      for (const each of pages) {
-        // A page still opening, such as a tab adopted by this operation, has documents the model doesn't hold yet,
-        // and the init script registered meanwhile doesn't run in them: wait for it to open, as evaluation does.
-        yield* Runtime.openState(each, record.id).pipe(BrowserClock.until(record.budget.at), Effect.ignore)
-        // A frame's document can have the init script before the model lists it: bring in what the browser has sent.
-        // One page at a time, as Firefox can take some 40 ms longer to answer several pages asked at once.
-        yield* runtime.model.inPage(each, adapter.settled(each.id, Option.none()))
-        for (const document of documentsIn(yield* each.state.get)) documents.push([each, document])
-      }
-      return documents
-    })
-    const inDocuments = Effect.fnUntraced(function*(functionDeclaration: () => string) {
-      for (const [owner, document] of yield* documentsOf) {
-        yield* evaluateIn(runtime, owner, document, functionDeclaration)
-      }
+    const pagesNow = page === undefined
+      ? Effect.map(context.state.get, (state) => state.pages)
+      : Effect.succeed([page])
+    /** Runs a function in each of one page's documents. */
+    const inDocumentsOf = Effect.fnUntraced(function*(owner: Model.PageEntry, functionDeclaration: () => string) {
+      // A page still opening, such as a tab adopted by this operation, has documents the model doesn't hold yet,
+      // and the init script registered meanwhile doesn't run in them: wait for it to open, as evaluation does.
+      yield* Runtime.openState(owner, record.id).pipe(BrowserClock.until(record.budget.at), Effect.ignore)
+      const visited = new Set<Target.DocumentId>()
+      const visit = Effect.gen(function*() {
+        for (const document of documentsIn(yield* owner.state.get)) {
+          if (visited.has(document)) continue
+          visited.add(document)
+          yield* evaluateIn(runtime, owner, document, functionDeclaration)
+        }
+      })
+      yield* visit
+      // A frame's document can have the init script before the model lists it: bring in what the browser has sent,
+      // and visit what that adds. Only after the first visit, so that a page that doesn't answer is waited for once.
+      yield* runtime.model.inPage(owner, adapter.settled(owner.id, Option.none()))
+      yield* visit
     })
     const removal = `() => { ${keyOf(token)}?.remove() }`
     const cleanup = Effect.gen(function*() {
@@ -474,9 +477,19 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
       yield* Scope.close(declarationScope, Exit.void).pipe(
         Effect.catchCause((cause) => Handlers.report(`Binding "${name}" unregistration failed`, cause))
       )
-      yield* inDocuments(() => removal).pipe(
-        Effect.catchCause((cause) => Handlers.report(`Binding "${name}" removal failed`, cause))
-      )
+      // Each page on its own, so that one that doesn't answer leaves the others to lose the function
+      const removeFrom = (owner: Model.PageEntry) =>
+        inDocumentsOf(owner, () => removal).pipe(
+          Effect.catchCause((cause) => Handlers.report(`Binding "${name}" removal failed`, cause))
+        )
+      // One page at a time, as Firefox can take some 40 ms longer to answer several pages asked at once. Those with
+      // a dialog open come last and together, so that several cost one timeout.
+      const blocked: Array<Model.PageEntry> = []
+      for (const each of yield* pagesNow) {
+        if (Option.isSome((yield* each.state.get).dialog)) blocked.push(each)
+        else yield* removeFrom(each)
+      }
+      yield* Effect.forEach(blocked, removeFrom, { concurrency: "unbounded", discard: true })
     }).pipe(
       Effect.ensuring(
         Scope.close(scope, Exit.void).pipe(
@@ -516,7 +529,9 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
       // Documents already open get the binding now; the declaration covers the ones that follow.
       // Read as each script is sent: one released after is removed by what follows. One released meanwhile isn't
       // installed, and is removed again from a document that opened before its declaration was in
-      yield* inDocuments(() => live ? `() => { ${script} }` : removal)
+      for (const each of yield* pagesNow) {
+        yield* inDocumentsOf(each, () => live ? `() => { ${script} }` : removal)
+      }
     }).pipe(
       Effect.mapError(mapped),
       Effect.onError(() => remove)
