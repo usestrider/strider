@@ -236,6 +236,12 @@ export interface TargetEntry {
       readonly responseTime: number
     }>
     | undefined
+  /**
+   * For each request paused at the request stage in a context with proxy credentials, or challenged by the proxy, keyed
+   * by `Fetch` request id: its `Network` id, and whether the proxy's challenge was answered. Kept until the request
+   * finishes or fails, or its target ends; for a request its page has let go of, until Chromium no longer has one whose
+   * headers were changed, or the request history drops its key (`dropReleased`).
+   */
   proxyAuth?: Map<string, { readonly networkId: string | undefined; attempted: boolean }> | undefined
   readonly kind: TargetKind
   readonly targetId: string
@@ -372,7 +378,9 @@ export interface TargetEntry {
    * `holdsWorkerScripts`, proxy credentials, carried header changes, or an active credential hold), keyed by `Fetch`
    * request id to their `Network` id. Kept until the request gets final response headers, pauses at the response
    * stage, finishes, fails, or its target ends, so a late `Fetch.authRequired` after interception narrows still
-   * checks website-challenge coverage and preserves `Default` when uncovered.
+   * checks website-challenge coverage and preserves `Default` when uncovered. A request its page has let go of reports
+   * none of those on this session: its entries stay until Chromium no longer has a request whose headers were changed,
+   * or the request history drops its key (`dropReleased`).
    */
   unroutedAuthPauses?: Map<string, string | undefined> | undefined
   /**
@@ -1301,8 +1309,8 @@ export interface State extends Kit.Ending {
   readonly held: Set<RequestEntry>
   /**
    * Retires a request's key: finished requests stay answerable while there is room (Q177). Forgetting a key also drops
-   * its pending pause attribution, so a redirect of a released request, which has no record left to finish, retires its
-   * key too.
+   * its pending pause attribution and authentication records (`dropReleased`), so a redirect of a released request,
+   * which has no record left to finish, retires its key too.
    */
   readonly retire: (key: string) => void
   /**
@@ -1561,9 +1569,9 @@ export const make = (options: {
     held: new Set(),
     retire: Retired.make(function forget(key: string) {
       const request = requests.get(key)
-      // A released request's later hops wait for no event, and nothing else ends their attribution. One whose page
+      // A released request's later hops wait for no event, and nothing else ends what their pauses left. One whose page
       // navigated reports no end, so its record stays, as one still live does
-      dropPending(state, key)
+      dropReleased(state, key)
       if (request === undefined || !Deferred.isDoneUnsafe(request.finished)) return
       // A response still waiting for its headers goes with the ones it has
       options.release(state, request)
@@ -1844,11 +1852,41 @@ export const dropUnroutedAuthPauses = (
   request: RequestEntry | undefined,
   networkId: string
 ) => {
-  for (const holder of requestHolders(state, target, request, networkId)) {
+  dropUnroutedAuthPausesOn(requestHolders(state, target, request, networkId), networkId)
+}
+
+const dropUnroutedAuthPausesOn = (holders: Iterable<TargetEntry>, networkId: string) => {
+  for (const holder of holders) {
     for (const [id, pausedNetworkId] of holder.unroutedAuthPauses ?? []) {
       if (pausedNetworkId === networkId) holder.unroutedAuthPauses!.delete(id)
     }
   }
+}
+
+/** Drops the proxy-authentication records of a request on each of `holders`. */
+export const dropProxyAuthOn = (holders: Iterable<TargetEntry>, networkId: string) => {
+  for (const holder of holders) {
+    for (const [id, auth] of holder.proxyAuth ?? []) {
+      if (auth.networkId === networkId) holder.proxyAuth!.delete(id)
+    }
+  }
+}
+
+/**
+ * Forgets what the pauses of a request its page has let go of (`letGoOf`) left, under `key`: their pending attribution,
+ * and their authentication records on the targets they paused on. The `Network` events that end these for a live
+ * request never come. Its record may be gone already; a queued hop still names the target it paused on.
+ */
+export const dropReleased = (state: State, key: string) => {
+  const attribution = state.requests.get(key)?.attribution
+  const holders = new Set<TargetEntry>()
+  for (const entry of [attribution, ...state.pendingAttribution.get(key) ?? []]) {
+    if (entry?.pausedOn !== undefined) holders.add(entry.pausedOn)
+  }
+  const networkId = key.slice(key.indexOf("|") + 1)
+  dropProxyAuthOn(holders, networkId)
+  dropUnroutedAuthPausesOn(holders, networkId)
+  dropPending(state, key)
 }
 
 /**

@@ -33,6 +33,7 @@ import {
   credentialsScope,
   dropCollectors,
   dropPending,
+  dropProxyAuthOn,
   dropUnroutedAuthPauses,
   type Event,
   type ExtraInfo,
@@ -250,13 +251,13 @@ const dropAttempted = (state: State, target: TargetEntry, networkId: string) => 
  * A request's proxy-authentication records end with it: those of the target it ends on, and of the targets its
  * current hop was sent and paused on, which a handover to another session leaves behind.
  */
-const dropProxyAuth = (target: TargetEntry, request: RequestEntry | undefined, requestId: string) => {
-  for (const holder of new Set([target, request?.attribution.target, request?.attribution.pausedOn])) {
-    for (const [id, auth] of holder?.proxyAuth ?? []) {
-      if (auth.networkId === requestId) holder!.proxyAuth!.delete(id)
-    }
-  }
-}
+const dropProxyAuth = (target: TargetEntry, request: RequestEntry | undefined, networkId: string) =>
+  dropProxyAuthOn(
+    new Set(
+      [target, request?.attribution.target, request?.attribution.pausedOn].filter((holder) => holder !== undefined)
+    ),
+    networkId
+  )
 
 /**
  * Ends open auth obligations for a request that has failed or finished, or preserves the terminal evidence on an

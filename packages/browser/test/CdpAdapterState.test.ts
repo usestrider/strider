@@ -19813,8 +19813,9 @@ describe("CDP carried header lifetime", () => {
           const evict = () => {
             for (let i = 0; i < Retired.finishedRequests; i++) state.retire(`later ${record} ${kept} ${i}`)
           }
-          // No header change is carried, so nothing asks Chromium about it
-          state.carried.delete("R")
+          // Where the record is kept, no header change is carried, so nothing asks Chromium about the request. Where
+          // it is already dropped, the change is what says the redirect's request was let go
+          if (kept === "kept") state.carried.delete("R")
           yield* fail(true)
           if (kept === "already dropped") evict()
           yield* pause("job-1.1", `${origin}/elsewhere`, "R", "job-1.0")

@@ -12,7 +12,7 @@ import * as Protocol from "../../protocol/Protocol.ts"
 import type * as ProtocolClient from "../protocolClient.ts"
 import { carryIntercepts } from "./declare.ts"
 import * as Moving from "./moving.ts"
-import { type CarriedChange, dropPending, letGoOf, requestKey, type State, type TargetEntry } from "./state.ts"
+import { type CarriedChange, dropReleased, letGoOf, requestKey, type State, type TargetEntry } from "./state.ts"
 
 /** A request's chain carries no header change once it ends, and its target pauses only what it declared again. */
 export const drop = (state: State, networkId: string) => {
@@ -66,11 +66,11 @@ const ask = (state: State, networkId: string, entry: CarriedChange) => {
         state.buffer.run(() => {
           entry.asking = false
           if (has || state.carried.get(networkId) !== entry || entry.pause !== pause) return
-          // The hops it paused without an event won't get one now. A live request can be marked by another frame's
-          // commit, and its event can still come for its hop
+          // The hops it paused without an event won't get one now, nor end their records. A live request can be marked
+          // by another frame's commit, and its event can still come for its hop
           const key = requestKey(entry.target, networkId)
           const request = state.requests.get(key)
-          if (request === undefined || letGoOf(request) !== undefined) dropPending(state, key)
+          if (request === undefined || letGoOf(request) !== undefined) dropReleased(state, key)
           drop(state, networkId)
         })
       )
