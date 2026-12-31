@@ -39,6 +39,8 @@ message. A defect in the handler rejects it with a fixed message and is logged.
 A page binding is in every frame of that page, before each document's own scripts, and stays across navigations.
 It's in the main world only, not in workers.
 
+A call made in `pagehide` doesn't reach the handler, in any browser.
+
 ## Who called
 
 The handler's second argument names the calling page and frame. The frame is the page itself for its top document:

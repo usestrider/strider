@@ -383,6 +383,12 @@ export interface ClientHints {
  * - Firefox blocks service workers only in a new context's options; WebKit can't block them.
  * - Chromium can emulate every field.
  *
+ * **Gotchas**
+ *
+ * Settings may not cover `pagehide`. On Chromium, as a page navigates, requests sent there can go without
+ * `extraHTTPHeaders` and `userAgent` and can reach the server under `network: "offline"`, and scripts there can read
+ * the browser's own values. On Firefox and WebKit, requests sent as the page closes go without `extraHTTPHeaders`.
+ *
  * **Example** (Sending headers for a context's life)
  *
  * ```ts import.meta.vitest

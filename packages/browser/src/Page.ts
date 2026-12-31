@@ -1922,6 +1922,10 @@ export interface Page extends ReadonlyPage {
    * whose pattern matches the URL of a `<link rel=preload>` stops the preload from loading at all, and no
    * request, response, or failure is reported for it.
    *
+   * A request sent from a `pagehide` handler, such as an analytics beacon, can go past the routes. In every browser
+   * they miss the ones sent as the page closes. On Chromium they can also miss a cross-site iframe's as the page
+   * navigates or the iframe is removed.
+   *
    * The phase defaults to `"request"`. Response-only handlers require `{ phase: "response" }`, and
    * authentication handlers require `{ phase: "auth" }`. When options may omit the phase, the handler must
    * also handle `"request"`; union phases require a handler compatible with every possible phase.
@@ -2111,6 +2115,10 @@ export interface Page extends ReadonlyPage {
    * waiting. A name the page or its context already exposes fails with `NameTaken`.
    * A document holds at most 4096 waiting calls per binding; the next one rejects. The name must be ASCII letters, digits, `_` or `$`, not starting with a digit (`/^[A-Za-z_$][\w$]*$/`), or the call fails with `InvalidInput`.
    *
+   * **Gotchas**
+   *
+   * A call made in `pagehide` doesn't reach the handler, in any browser.
+   *
    * **Example** (Reading a value the test holds)
    *
    * ```ts import.meta.vitest
@@ -2254,6 +2262,10 @@ export interface Page extends ReadonlyPage {
    *   share a renderer, where only one value applies.
    * - On Chromium, a frame or popup that shared a renderer already emulating the locale can run the first scripts of
    *   a document on another site without it.
+   * - Settings may not cover `pagehide`. On Chromium, as a page navigates, requests sent there can go without
+   *   `extraHTTPHeaders` and `userAgent` and can reach the server under `network: "offline"`, and scripts there can
+   *   read the browser's own values. On Firefox and WebKit, requests sent as the page closes go without
+   *   `extraHTTPHeaders`.
    *
    * **Example** (A phone-sized viewport for one step)
    *

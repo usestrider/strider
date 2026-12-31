@@ -323,6 +323,11 @@ cases, overwriting `self.serviceWorker`, replacing the event methods, or stoppin
 worker running. One whose `self.serviceWorker` is still `null` once its script has run gets no listener, and Strider
 logs a warning.
 
+**`pagehide` can miss routes and emulation.** As a page navigates or an iframe is removed,
+[routes](/docs/events/routes) can miss the requests a cross-site iframe sends in `pagehide`. As a page navigates,
+requests sent there can go without `extraHTTPHeaders` and `userAgent` and can reach the server under
+`network: "offline"`, and scripts there can read the browser's own values.
+
 **`console.timeLog` reads as `log`.** Chromium sends it as a plain message, so its
 [`method`](/docs/events/console) is `log`. `countReset`, `timeLog`, and `timeEnd` of a counter or timer that doesn't
 exist come as a warning, so they read as `warn`, and `countReset` of one that exists sends nothing. The capability
