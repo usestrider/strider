@@ -289,10 +289,11 @@ export interface HopEntry {
   readonly sentKnown: Deferred.Deferred<void>
   readonly end: Deferred.Deferred<HopEnd>
   /**
-   * The body a route fulfilled the hop with, set as the decision is sent: its body reads answer from it, since the
-   * browser doesn't always keep a body it was handed, nor read one the page canceled.
+   * The response a route fulfilled the hop with, set as the decision is sent: its body reads answer from it where
+   * the adapter sent the content itself (`fulfilledContent`), since the browser doesn't always keep a body it was
+   * handed, nor read one the page canceled.
    */
-  fulfilled: Option.Option<Uint8Array>
+  fulfilled: Option.Option<Adapter.Fulfillment>
   /** Fixed: a request is its initiator's from its first fact. */
   readonly page: Option.Option<PageEntry>
   readonly context: Option.Option<ContextEntry>

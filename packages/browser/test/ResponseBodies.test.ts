@@ -9,8 +9,10 @@ import * as Inspectable from "effect/Inspectable"
 import * as Option from "effect/Option"
 import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
+import * as zlib from "node:zlib"
 import * as Access from "../src/internal/access.ts"
 import type * as Adapter from "../src/internal/adapter.ts"
+import * as ContentCoding from "../src/internal/contentCoding.ts"
 import * as Events from "../src/internal/events.ts"
 import * as Handles from "../src/internal/handles.ts"
 import * as HeaderFields from "../src/internal/headerFields.ts"
@@ -37,7 +39,9 @@ const setup = (
   grant: Option.Option<Access.Grant>,
   channel = Events.make<Model.ResponseEvent>({ _tag: "Browser" }, () => 10),
   responseBodyChunks?: Adapter.AdapterConnection["responseBodyChunks"],
-  observedResponse = response
+  observedResponse = response,
+  fulfilledContent: Adapter.AdapterConnection["fulfilledContent"] = (fulfillment) =>
+    Option.some(ContentCoding.contentOf(fulfillment))
 ) => {
   const declarations: Array<Adapter.Declaration> = []
   let released = 0
@@ -49,6 +53,7 @@ const setup = (
       return "registration" as Adapter.RegistrationId
     }),
     responseBody: () => body,
+    fulfilledContent,
     ...(responseBodyChunks === undefined ? {} : { responseBodyChunks })
   }
   Handles.registerPage(page, {
@@ -66,13 +71,21 @@ const setup = (
       transferBytes: Option.some(1),
       bodyBytes: Option.some(1)
     } as Model.HopEnd,
-    fulfilled: Option.Option<Uint8Array> = Option.none()
+    fulfilled: Option.Option<Uint8Array> = Option.none(),
+    headers: Readonly<Record<string, string>> = {}
   ) {
     const end = yield* Deferred.make<Model.HopEnd>()
     if (ended !== null) yield* Deferred.succeed(end, ended)
     Events.publish(channel, {
       response: observedResponse,
-      hop: { request: { method: "GET" }, end, fulfilled } as unknown as Model.HopEntry
+      hop: {
+        request: { method: "GET" },
+        end,
+        fulfilled: Option.map(
+          fulfilled,
+          (body): Adapter.Fulfillment => ({ _tag: "Fulfill", status: 200, headers, body })
+        )
+      } as unknown as Model.HopEntry
     })
   })
   return { page, publish: publishWith(), publishWith, declarations, released: () => released }
@@ -290,6 +303,81 @@ describe("the body of a response a route fulfilled", () => {
         assert.strictEqual(yield* (yield* second).body.pipe(Stream.decodeText(), Stream.mkString), "original")
       })))
   }
+
+  const text = "compressed text ".repeat(8)
+  const gzipped = zlib.gzipSync(text)
+  const gzip = { "content-encoding": "gzip" }
+
+  it.live("is decoded by the route's Content-Encoding, for a decoder and for a stream", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const world = setup(asked, Option.none())
+      const decoded = yield* NetworkResponse.next(world.page, { url: "**/data", body: (message) => message.text })
+      const streamed = yield* NetworkResponse.next(world.page, { url: "**/data", body: "stream" })
+      yield* world.publishWith(undefined, Option.some(gzipped), gzip)
+      assert.strictEqual((yield* decoded).body, text)
+      assert.strictEqual(yield* (yield* streamed).body.pipe(Stream.decodeText(), Stream.mkString), text)
+    })))
+
+  it.live("holds the decoded length to BodyLimit", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const world = setup(asked, Option.none())
+      assert.isBelow(gzipped.length, text.length)
+      const limit = NetworkResponse.withBodyLimit(text.length - 1)
+      const decoded = yield* NetworkResponse.next(world.page, { url: "**/data", body: (message) => message.text })
+        .pipe(limit)
+      const streamed = yield* NetworkResponse.next(world.page, { url: "**/data", body: "stream" }).pipe(limit)
+      yield* world.publishWith(undefined, Option.some(gzipped), gzip)
+      const failures = [
+        yield* Effect.flip(decoded),
+        yield* Effect.flip(Stream.runDrain((yield* streamed).body))
+      ]
+      for (const error of failures) {
+        assert.include(JSON.stringify(error), `The body is ${text.length} bytes`)
+      }
+    })))
+
+  it.live("is read from the browser where the adapter doesn't have the content", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const world = setup(bytes, Option.none(), undefined, undefined, response, () => Option.none())
+      const decoded = yield* NetworkResponse.next(world.page, { url: "**/data", body: (message) => message.text })
+      const streamed = yield* NetworkResponse.next(world.page, { url: "**/data", body: "stream" })
+      yield* world.publishWith(undefined, Option.some(gzipped), gzip)
+      assert.strictEqual((yield* decoded).body, "owned")
+      assert.strictEqual(yield* (yield* streamed).body.pipe(Stream.decodeText(), Stream.mkString), "owned")
+    })))
+
+  // Where the adapter doesn't have the content and the browser counted no transfer, the route's own length is the size
+  const uncounted = { _tag: "Finished", transferBytes: Option.none(), bodyBytes: Option.none() } as Model.HopEnd
+
+  it.live("is over BodyLimit by its encoded length, without asking the browser for it", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const world = setup(asked, Option.none(), undefined, undefined, response, () => Option.none())
+      const limit = NetworkResponse.withBodyLimit(gzipped.length - 1)
+      const decoded = yield* NetworkResponse.next(world.page, { url: "**/data", body: (message) => message.text })
+        .pipe(limit)
+      const streamed = yield* NetworkResponse.next(world.page, { url: "**/data", body: "stream" }).pipe(limit)
+      yield* world.publishWith(uncounted, Option.some(gzipped), gzip)
+      const failures = [
+        yield* Effect.flip(decoded),
+        yield* Effect.flip(Stream.runDrain((yield* streamed).body))
+      ]
+      for (const error of failures) {
+        assert.include(JSON.stringify(error), `The body is ${gzipped.length} bytes`)
+      }
+    })))
+
+  it.live("is given where its encoded length is within BodyLimit, though its decoded length is over it", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const read = Effect.succeed(new TextEncoder().encode(text))
+      const world = setup(read, Option.none(), undefined, undefined, response, () => Option.none())
+      const limit = NetworkResponse.withBodyLimit(gzipped.length)
+      const decoded = yield* NetworkResponse.next(world.page, { url: "**/data", body: (message) => message.text })
+        .pipe(limit)
+      const streamed = yield* NetworkResponse.next(world.page, { url: "**/data", body: "stream" }).pipe(limit)
+      yield* world.publishWith(uncounted, Option.some(gzipped), gzip)
+      assert.strictEqual((yield* decoded).body, text)
+      assert.strictEqual(yield* (yield* streamed).body.pipe(Stream.decodeText(), Stream.mkString), text)
+    })))
 
   it.live("keeps separate stream subscribers' fulfilled bytes independent without responseBodyChunks", () =>
     Effect.scoped(Effect.gen(function*() {

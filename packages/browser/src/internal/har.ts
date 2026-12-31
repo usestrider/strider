@@ -84,6 +84,7 @@ import type * as Handles from "./handles.ts"
 import type * as HarLog from "./harLog.ts"
 import * as HeaderFields from "./headerFields.ts"
 import type * as Model from "./model.ts"
+import { sizeBeforeRead } from "./networkResponse.ts"
 import * as Operation from "./operation.ts"
 import * as Recordings from "./recordings.ts"
 import * as Runtime from "./runtime.ts"
@@ -283,14 +284,21 @@ export const start = (
       }
       const response = (yield* hop.state.get).response
       if (
-        settings.content !== "omit" && end._tag === "Finished" && Option.isSome(response) &&
-        hasBody(response.value.status) && settings.skipResponses?.includes(recorded.request.resourceType) !== true
+        settings.content !== "omit" && Option.isSome(response) && hasBody(response.value.status) &&
+        settings.skipResponses?.includes(recorded.request.resourceType) !== true
       ) {
-        const sizeKnown = Option.isSome(end.bodyBytes)
-        if (sizeKnown && end.bodyBytes.value > responseBodyLimit) return
+        // A route's content, however the hop ended: the browser doesn't always keep it, and the page cancels some loads
+        const given = Option.flatMap(hop.fulfilled, runtime.model.adapter.fulfilledContent)
+        if (Option.isSome(given)) {
+          if (given.value.length <= responseBodyLimit) recorded.body = given
+          return
+        }
+        if (end._tag !== "Finished") return
+        const size = sizeBeforeRead(hop, end)
+        if (Option.isSome(size) && size.value > responseBodyLimit) return
         recorded.body = yield* runtime.model.adapter.responseBody(recorded.request.hop).pipe(
           Effect.option,
-          Effect.map(Option.filter((bytes) => sizeKnown || bytes.length <= responseBodyLimit))
+          Effect.map(Option.filter((bytes) => Option.isSome(size) || bytes.length <= responseBodyLimit))
         )
       }
     })

@@ -17,6 +17,7 @@ import type * as L1Target from "../../Target.ts"
 import type * as UserContext from "../../UserContext.ts"
 import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
+import * as ContentCoding from "../contentCoding.ts"
 import * as Declarations from "../declarations.ts"
 import * as HeaderFields from "../headerFields.ts"
 import * as StatusPhrases from "../statusPhrases.ts"
@@ -780,3 +781,12 @@ export const pausedResponseBody = (_state: State, _id: Adapter.ObligationId) =>
       "Firefox's network.getData doesn't answer for a response paused as it starts until it's continued"
     )
   )
+
+/**
+ * Firefox is sent a fulfilled body with the codings its headers name, and decodes it itself, so only a body with no
+ * coding but `identity`, or an empty one, is the content the page reads.
+ */
+export const fulfilledContent = (fulfillment: Adapter.Fulfillment): Option.Option<Uint8Array> =>
+  fulfillment.body.length === 0 || ContentCoding.named(fulfillment.headers).length === 0
+    ? Option.some(new Uint8Array(fulfillment.body))
+    : Option.none()
