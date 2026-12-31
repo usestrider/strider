@@ -473,7 +473,10 @@ Adapter responsibilities:
     The destination cannot establish continuity alone. A distinct document request for the replacement
     identity establishes competition and splits it into a new logical navigation, whether it arrives after the
     identity's start or before it, when the start takes it as its own. Preserve the original request and single outcome across correlated identities;
-    reject starts older than an observed newer start or commit. Clear aliases when their
+    reject starts older than an observed newer start or commit. A commit with no start, under an identity a
+    command registered before its load started, can be the load the command replaced: with such a load (or, for an error
+    page, one that failed at that URL), it takes neither the identity nor the command, and a start that arrives for an
+    identity only a commit holds takes it over. Clear aliases when their
     navigation and outstanding command correlation end, and on context removal. Firefox can also commit the error
     page of a failed navigation it was still loading under the identity of the navigation that overlaps it, and then
     commit that navigation's own document under the same identity: an error page whose destination is the failed
