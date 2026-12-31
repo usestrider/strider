@@ -675,6 +675,7 @@ const readDocument = Effect.fnUntraced(function*(
   const record = yield* Operation.record
   const realm = yield* Evaluation.documentRealm(
     runtime,
+    page,
     document,
     yield* Runtime.ownWorld(runtime, Evaluation.isolatedWorld),
     id
@@ -1209,6 +1210,7 @@ export const applyState = (
         yield* Effect.gen(function*() {
           const realm = yield* Evaluation.documentRealm(
             runtime,
+            Option.some(seed.entry),
             document,
             yield* Runtime.ownWorld(runtime, Evaluation.isolatedWorld),
             id

@@ -2640,12 +2640,7 @@ describe("a call inside an action's attempt that is unanswered at the deadline",
   for (
     const [name, action] of [
       ["an evaluation on an element", (page: Page.Page) => page.locator("#on").evaluate((element) => element.tagName)],
-      ["a file selection", (page: Page.Page) =>
-        page.locator("#on").setInputFiles({
-          name: "a.txt",
-          mimeType: "text/plain",
-          buffer: new Uint8Array([97])
-        })]
+      ["a file selection", (page: Page.Page) => page.locator("#on").setInputFiles(bytes)]
     ] as const
   ) {
     it.effect(`${name} whose world a dialog keeps from being made fails with PromptBlocking`, () =>
@@ -2668,7 +2663,7 @@ describe("a call inside an action's attempt that is unanswered at the deadline",
               }
             })
         }, action)
-        assert.include(String(error), "PromptBlocking")
+        assert(Locator.isLocatorError(error) && error.reason._tag === "PromptBlocking", String(error))
       }))
   }
 

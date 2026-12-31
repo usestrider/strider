@@ -1,12 +1,12 @@
 /** An evaluation waiting for the browser to make its world, on a page that shows a dialog. */
 import { assert, it } from "@effect/vitest"
-import { Browser, Deadline, Dialog, Page, type Target } from "@usestrider/browser"
+import { Browser, Deadline, Dialog, type Target } from "@usestrider/browser"
 import * as Clock from "effect/Clock"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Fiber from "effect/Fiber"
 import * as TestClock from "effect/testing/TestClock"
-import * as Adapter from "../src/internal/adapter.ts"
+import type * as Adapter from "../src/internal/adapter.ts"
 import * as BrowserImpl from "../src/internal/browser.ts"
 import * as BrowserClock from "../src/internal/browserClock.ts"
 import * as Fake from "../src/internal/fake.ts"
@@ -35,7 +35,10 @@ const errors = (options: { readonly dialogs: "leaveOpen" | "handled" }) =>
         const page = yield* (yield* Browser.newContext({ dialogs: "leaveOpen" })).newPage
         if (options.dialogs === "handled") yield* Dialog.handle(page, () => Effect.never)
         const frame = yield* page.frameById(page.id)
-        const pending = yield* (from === "page" ? page.evaluate(() => 1) : frame.evaluate(() => 1)).pipe(
+        const evaluation: Effect.Effect<unknown, unknown> = from === "page"
+          ? page.evaluate(() => 1)
+          : frame.evaluate(() => 1)
+        const pending = yield* evaluation.pipe(
           Deadline.within("1 second"),
           Effect.flip,
           Effect.forkScoped
@@ -61,10 +64,7 @@ const errors = (options: { readonly dialogs: "leaveOpen" | "handled" }) =>
 it.effect("an evaluation that waits for its world fails with PromptBlocking when a dialog nothing decides opens", () =>
   Effect.gen(function*() {
     for (const error of yield* errors({ dialogs: "leaveOpen" })) {
-      assert(
-        (Page.isPageError(error) || error._tag === "FrameError") && error.reason._tag === "PromptBlocking",
-        String(error)
-      )
+      assert.include(String(error), "An open alert \"blocking\" blocks the page")
     }
   }))
 

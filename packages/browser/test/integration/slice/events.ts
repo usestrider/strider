@@ -1310,14 +1310,13 @@ export const events = (name: string, backend: Layer.Layer<Browser.Browser, unkno
             // Where an evaluation runs apart from the page's scripts, the browser may make no world under a dialog
             const isolated = yield* supports("isolatedWorlds")
             const frame = yield* page.frameById(page.id)
-            for (
-              const call of [
-                ...(isolated ? [page.evaluate(() => 1), frame.evaluate(() => 1)] : []),
-                page.localStorage.entries
-              ]
-            ) {
+            const calls: ReadonlyArray<Effect.Effect<unknown, unknown>> = [
+              ...(isolated ? [page.evaluate(() => 1), frame.evaluate(() => 1)] : []),
+              page.localStorage.entries
+            ]
+            for (const call of calls) {
               const began = Date.now()
-              const blocked = yield* Effect.asVoid(call).pipe(Deadline.within("5 seconds"), Effect.flip)
+              const blocked = yield* call.pipe(Deadline.within("5 seconds"), Effect.flip)
               assert.include(String(blocked), "Stop?")
               assert.isBelow(Date.now() - began, 2000)
             }

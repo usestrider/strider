@@ -892,6 +892,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
     return Effect.gen(function*() {
       const realm = yield* Evaluation.documentRealm(
         owner.runtime,
+        Option.some(owner.page),
         found.routed.document,
         world,
         id
@@ -1045,7 +1046,9 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           : this.unmatched(operation, found.response, id)
       }
       return yield* Effect.gen(function*() {
-        const realm = yield* Evaluation.documentRealm(owner.runtime, found.routed.document, { _tag: "Main" }, id)
+        const realm = yield* Evaluation.documentRealm(owner.runtime, Option.some(owner.page), found.routed.document, {
+          _tag: "Main"
+        }, id)
         return yield* Tags.insert<A>(owner.runtime, realm, owner.page, tag, record)
       }).pipe(Effect.mapError(Tags.fail(record, (reason) => this.error(operation, reason, id))))
     }).pipe(Operation.named(operation, {
@@ -1082,6 +1085,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       const value = yield* Effect.gen(function*() {
         const realm = yield* Evaluation.documentRealm(
           owner.runtime,
+          Option.some(owner.page),
           found.routed.document,
           Evaluation.isolatedWorld,
           id
@@ -1341,6 +1345,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
               // A frame may commit while its engine is installed; the node identifies the document that returned it.
               const realm = yield* Evaluation.documentRealm(
                 owner.runtime,
+                Option.some(owner.page),
                 found.node.document,
                 yield* Runtime.ownWorld(owner.runtime, Evaluation.isolatedWorld),
                 id
@@ -1770,6 +1775,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
             // The library's own function: the page's world where the backend makes no other
             const realm = yield* Evaluation.documentRealm(
               owner.runtime,
+              Option.some(owner.page),
               source.routed.document,
               yield* Runtime.ownWorld(owner.runtime, Evaluation.isolatedWorld),
               id

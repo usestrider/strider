@@ -303,17 +303,7 @@ export const call = (
         onSome: Effect.succeed
       }))
     )
-    const result = yield* Option.match(options.page, {
-      onNone: () => evaluated,
-      onSome: (page) =>
-        Effect.raceFirst(
-          evaluated,
-          Effect.mapError(
-            Runtime.promptBlocked(page),
-            (failure): Failure<CallReason> => failure._tag === "Reason" ? failure : { _tag: "Deadline" }
-          )
-        )
-    })
+    const result = yield* unlessPromptBlocked(options.page, evaluated)
     if (result._tag === "Exception") {
       return yield* Effect.fail<Failure<CallReason>>({
         _tag: "Reason",
@@ -327,15 +317,53 @@ export const call = (
   })
 
 /**
+ * Ends `self` at once when the page has or gets an open dialog nothing will decide. A browser can leave a request
+ * unanswered while a dialog is open, as Chromium does one that makes an isolated world.
+ */
+export const unlessPromptBlocked = <A, E, R>(
+  page: Option.Option<Model.PageEntry>,
+  self: Effect.Effect<A, E, R>
+): Effect.Effect<A, E | Failure<CallReason>, R> =>
+  Option.match(page, {
+    onNone: () => self,
+    onSome: (page) =>
+      Effect.raceFirst(
+        self,
+        Effect.mapError(
+          Runtime.promptBlocked(page),
+          (failure): Failure<CallReason> => failure._tag === "Reason" ? failure : { _tag: "Deadline" }
+        )
+      )
+  })
+
+/** A deadline that passed with the browser yet to give a document's realm, saying so and naming an open dialog. */
+export const unanswered = <R extends EvaluationReason>(
+  failure: Failure<R>,
+  page: Model.PageEntry,
+  noun: "page" | "frame"
+): Failure<R> => {
+  if (failure._tag !== "Deadline") return failure
+  const status = page.state.getUnsafe().status
+  const dialog = status._tag === "Open" && Option.isSome(status.prompt)
+    ? ` while it showed ${
+      /^(alert|unknown)$/.test(status.prompt.value.kind) ? "an" : "a"
+    } ${status.prompt.value.kind} dialog`
+    : ""
+  return { ...failure, hint: `The ${noun} didn't answer before the deadline${dialog}` }
+}
+
+/**
  * The realm of a world in a page's current document. A document that ends before the realm is found is
- * followed to the next one: nothing ran in it.
+ * followed to the next one: nothing ran in it. Under a dialog nothing will decide it fails with `PromptBlocking`,
+ * or with `underPrompt: "wait"` it waits for a browser that may still answer.
  */
 export const pageRealm = (
   runtime: Runtime.Runtime,
   page: Model.PageEntry,
   world: Adapter.World,
   id: Diagnostics.OperationId,
-  at: MonotonicInstant.MonotonicInstant
+  at: MonotonicInstant.MonotonicInstant,
+  underPrompt: "fail" | "wait" = "fail"
 ): Effect.Effect<Target.RealmId, Failure> =>
   Effect.gen(function*() {
     const follow = Runtime.followDocuments(runtime, page, at)
@@ -356,17 +384,18 @@ export const pageRealm = (
       )
       if (open._tag === "Navigating") continue
       const again = follow()
+      const answer = runtime.model.adapter.realm(open.state.document.id, world).pipe(
+        Effect.map((id) => ({ _tag: "Realm" as const, id })),
+        Effect.catch((error) => {
+          const reason = Deadline.isTimeout(error) ? undefined : error.reason
+          if (reason?._tag === "Gone" && (reason.target._tag === "Document" || reason.target._tag === "Realm")) {
+            return Effect.succeed(new Runtime.Again(Runtime.reportedGone(open.state.document.id, error)))
+          }
+          return Effect.fail(unanswered(fromAdapter(error, id, runtime.backend), page, "page"))
+        })
+      )
       const realm = yield* Effect.raceFirst(
-        runtime.model.adapter.realm(open.state.document.id, world).pipe(
-          Effect.map((id) => ({ _tag: "Realm" as const, id })),
-          Effect.catch((error) => {
-            const reason = Deadline.isTimeout(error) ? undefined : error.reason
-            if (reason?._tag === "Gone" && (reason.target._tag === "Document" || reason.target._tag === "Realm")) {
-              return Effect.succeed(new Runtime.Again(Runtime.reportedGone(open.state.document.id, error)))
-            }
-            return Effect.fail(fromAdapter(error, id, runtime.backend))
-          })
-        ),
+        underPrompt === "wait" ? answer : unlessPromptBlocked(Option.some(page), answer),
         Effect.as(Runtime.navigationPending(page, page.id), new Runtime.Again())
       )
       if (realm._tag === "Realm") return realm.id
@@ -374,15 +403,19 @@ export const pageRealm = (
     }
   })
 
-/** The realm of a world in one document. */
+/** The realm of a world in one document, failing with `PromptBlocking` under a dialog of `page` nothing will decide. */
 export const documentRealm = (
   runtime: Runtime.Runtime,
+  page: Option.Option<Model.PageEntry>,
   document: Target.DocumentId,
   world: Adapter.World,
   id: Diagnostics.OperationId
 ): Effect.Effect<Target.RealmId, Failure<CallReason>> =>
-  runtime.model.adapter.realm(document, world).pipe(
-    Effect.mapError((error) => fromAdapter(error, id, runtime.backend))
+  unlessPromptBlocked(
+    page,
+    runtime.model.adapter.realm(document, world).pipe(
+      Effect.mapError((error) => fromAdapter(error, id, runtime.backend))
+    )
   )
 
 // ── Handles ───────────────────────────────────────────────────────────────────────────────────────────────
