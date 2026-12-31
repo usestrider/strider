@@ -27043,6 +27043,18 @@ describe("CDP records of requests with no reported end", () => {
       assert.strictEqual(kept(), 0)
     }).pipe(Effect.scoped))
 
+  it.effect("reports the socket end when only the worker's session loses its model", () =>
+    Effect.gen(function*() {
+      const { attach, ends, kept, page, socket, state } = yield* connected()
+      const worker = attach("worker", "W1")
+      socket(worker)
+      // A failed resync ends this session and its children, leaving the parent session running.
+      Targets.ended(state, worker.session, new Protocol.SessionEnded({ why: "modelUnavailable" }))
+      assert.isFalse(page.ended)
+      assert.strictEqual(kept(), 0)
+      assert.deepStrictEqual(yield* ends(), ["closed"])
+    }).pipe(Effect.scoped))
+
   it.effect("leaves a connection to a lost connection's own end", () =>
     Effect.gen(function*() {
       const { attach, ends, kept, socket, state } = yield* connected()

@@ -374,6 +374,18 @@ describe("WebKit requests a target's end leaves", () => {
       assert.deepStrictEqual(closed(), [undefined])
     }).pipe(Effect.scoped))
 
+  it.effect("reports the socket end when only the page target loses its model", () =>
+    Effect.gen(function*() {
+      const { end, ends, kept, page, socket } = yield* connected()
+      Deferred.doneUnsafe(page.ready, Effect.void)
+      yield* socket()
+      // A failed resource tree resync ends the target session while its page proxy stays open.
+      yield* end("modelUnavailable")
+      assert.isFalse(page.ended)
+      assert.strictEqual(ends(), 1)
+      assert.strictEqual(kept(), 0)
+    }).pipe(Effect.scoped))
+
   for (const why of ["closing", "connectionLost"] as const) {
     it.effect(`leaves a socket to its page's own end, ${why}`, () =>
       Effect.gen(function*() {
