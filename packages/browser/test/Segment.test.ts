@@ -80,6 +80,13 @@ describe("segment results", () => {
       }
     }))
 
+  it.effect("reports the path of an invalid date", () =>
+    Effect.gen(function*() {
+      const result = yield* Effect.flip(SegmentResult.serialize({ when: new Date(NaN) }, session, false))
+      assert.instanceOf(result, Serialization.Unserializable)
+      assert.strictEqual(result.path, "result.when")
+    }))
+
   for (
     const value of [() => {}, Symbol(), new WeakMap(), new Date(NaN), {
       get field() {

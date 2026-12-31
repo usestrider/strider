@@ -32,6 +32,38 @@ describe("Serialization", () => {
     assert.strictEqual(refusedAt([{ list: [new Set([() => 1])] }]), "args[0][0].list[0].<set 0>")
   })
 
+  it("refuses an invalid date in an argument or a result, at its path", () => {
+    const invalid = new Date(NaN)
+    const cases: ReadonlyArray<readonly [unknown, string]> = [
+      [invalid, ""],
+      [{ list: [{ when: invalid }] }, ".list[0].when"],
+      [new Set([invalid]), ".<set 0>"],
+      [new Map([["when", invalid]]), ".get(when)"],
+      [new Map([[invalid, 1]]), ".<key>"]
+    ]
+    for (const [value, path] of cases) {
+      const argument = refusal(() => Serialization.toRemote(value, "args[0]"))
+      assert.strictEqual(argument.path, `args[0]${path}`)
+      assert.include(argument.hint, "invalid Date")
+      const result = refusal(() => Serialization.result(value))
+      assert.strictEqual(result.path, `result${path}`)
+      assert.strictEqual(result.hint, argument.hint)
+    }
+  })
+
+  it("carries a map key that has no string form, and names its entry without one", () => {
+    const key = Object.create(null)
+    const crossed: Adapter.RemoteValue = {
+      type: "map",
+      value: [[{ type: "object", value: [] }, { type: "number", value: 1 }]]
+    }
+    assert.deepStrictEqual(Serialization.toRemote(new Map([[key, 1]])), crossed)
+    assert.deepStrictEqual(Serialization.result(new Map([[key, 1]])), crossed)
+    assert.strictEqual(refusedAt(new Map([[key, () => 1]])), "args[0].get(…)")
+    assert.strictEqual(refusedAt(new Map([[1, () => 1]])), "args[0].get(1)")
+    assert.strictEqual(refusedAt(new Map([[null, () => 1]])), "args[0].get(null)")
+  })
+
   it("leaves functions and symbols out of a result's objects, maps and sets, and as undefined in its arrays", () => {
     assert.deepStrictEqual(
       Serialization.result({ keep: 1, cb: () => 1, s: Symbol("s") }),

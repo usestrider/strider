@@ -363,6 +363,20 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
           )
           assert.match(refused, /^rejected Not serializable at args\[0\] \(/)
           assert.strictEqual(received.length, 1)
+          yield* page.exposeBinding(
+            "invalidDate",
+            { arguments: Schema.Tuple([]), result: Schema.Unknown },
+            () => Effect.succeed({ when: new Date(NaN) })
+          )
+          assert.match(
+            yield* page.evaluateInMainWorld(() =>
+              (window as any).invalidDate().then(
+                () => "resolved",
+                (error: Error) => `rejected ${error.message}`
+              ) as Promise<string>
+            ),
+            /^rejected Not serializable at result\.when \(/
+          )
         }).pipe(Effect.scoped))
 
       it.effect("carries a sparse array argument as undefined entries", () =>
@@ -387,6 +401,8 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
             page.evaluateInMainWorld((value) => Object.keys(value), { kept: 1, omitted: () => 1 })
           )
           assert.deepInclude((refused as Page.PageError).reason, { _tag: "NotSerializable", path: "args[0].omitted" })
+          const invalid = yield* Effect.flip(page.evaluateInMainWorld((date: Date) => String(date), new Date(NaN)))
+          assert.deepInclude((invalid as Page.PageError).reason, { _tag: "NotSerializable", path: "args[0]" })
           yield* page.exposeBinding(
             "keysOf",
             { arguments: Schema.Tuple([Schema.Unknown]), result: Schema.Array(Schema.String) },
