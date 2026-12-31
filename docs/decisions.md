@@ -586,7 +586,10 @@ on a timeline of real time plus a skew it can move, and one real timer drives th
 animation frames wait on one real frame. That is what lets `adjust` and `setTime` move a running clock, `adjust` step
 a fixed clock's timers, and `pauseAt` take a running clock's timers back into controlled time. Handing those modes'
 timers to the browser was rejected: a real timer can't be moved or taken back, which made `resume` one-way and left
-running clocks unmovable.
+running clocks unmovable. A document restored from the back/forward cache takes what it missed in one jump, so each
+timer that came due meanwhile fires once, an interval too, and reads the clock as it is now. Replaying every operation
+was rejected: the list would grow for as long as the clock is installed, and one restore could run thousands of
+callbacks.
 
 **A route's change can't set or remove a header the browser owns.** The Fetch standard's forbidden request headers,
 such as `Cookie`, `Origin`, `Host`, `Trailer`, and any `Sec-` or `Proxy-` header, are the browser's to send, as a
