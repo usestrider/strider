@@ -3109,7 +3109,7 @@ describe("Chromium adapter, CDP only", () => {
       )
 
       it.effect(
-        "applies page declarations after connecting with a crashed cross-site frame",
+        "does not stall page declarations or frame navigation after connecting with a crashed cross-site frame",
         () =>
           Effect.gen(function*() {
             const served = yield* site
@@ -3152,6 +3152,15 @@ describe("Chromium adapter, CDP only", () => {
                 yield* controlled.emulate({ extraHTTPHeaders: { "x-adopted": "yes" } }).pipe(
                   Deadline.within("5 seconds")
                 )
+                const tree = yield* controlled.frames.waitFor((tree) => tree.children.length === 1)
+                const frame = yield* controlled.frameById(tree.children[0]!.id)
+                // The crashed renderer has no document coming. Navigation can report the crash immediately.
+                const result = yield* frame.goto(child, { waitUntil: "load" }).pipe(
+                  Deadline.within("5 seconds"),
+                  Effect.result
+                )
+                if (result._tag === "Failure") assert.match(String(result.failure), /crashed/i)
+                else assert.strictEqual(result.success._tag, "Committed")
               }).pipe(Effect.provide(Chromium.layerConnect(`http://127.0.0.1:${port}`)))
             }).pipe(Effect.provide(Chromium.layerConnect(`http://127.0.0.1:${port}`)))
           }),
