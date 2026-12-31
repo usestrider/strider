@@ -227,6 +227,17 @@ export interface RealmEntry extends Kit.RealmNode {
   readonly world: Adapter.World
 }
 
+/** A WebSocket, with what opened it. */
+export interface ConnectionEntry {
+  readonly id: NetworkConnection.Id
+  /** The session whose events report it. */
+  readonly session: ProtocolClient.Session
+  /** Its page: a socket names no frame, and a worker's is reported as the page's own. */
+  readonly page: PageEntry | undefined
+  /** The page's main document it was opened under; while unknown, the next one it commits. */
+  document: DocumentEntry | undefined
+}
+
 /** Why a realm's page is closing, once a close command or its context's removal closes it. */
 export const closingOf = (state: State, realm: RealmEntry) => (): L1Target.CloseReason | undefined =>
   closingReason(state, realm.target.page)
@@ -455,7 +466,8 @@ export interface State extends Kit.Ending {
   readonly helpers: Cache.Cache<L1Target.RealmId, string, Adapter.AdapterError>
   /** Each object group's anchor in a realm, an object made in it, by `anchorKey` (QUIRKS.md, Q132 and Q185). */
   readonly anchors: Cache.Cache<string, string, Adapter.AdapterError>
-  readonly connections: Map<string, NetworkConnection.Id>
+  /** The WebSockets open, by request key, until they close or what opened them is left (`endConnections`). */
+  readonly connections: Map<string, ConnectionEntry>
   /**
    * The URLs of WebSockets created whose handshake hasn't been sent, by request key: `webSocketCreated` names it,
    * the handshake's request event doesn't. With each, the request id its handshake will have, which the socket's

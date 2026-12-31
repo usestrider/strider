@@ -59,6 +59,7 @@ describe("WebKit navigation of a page attached while it loads", () => {
         navigations: new Map(),
         workers: new Map(),
         errorLoaders: new Map(),
+        connections: new Map(),
         errorPageFor: new Map()
       } as unknown as State.State
       const later = "http://later.example/"
@@ -116,6 +117,7 @@ describe("WebKit navigation of a page attached while it loads", () => {
         navigations: new Map(),
         workers: new Map(),
         errorLoaders: new Map(),
+        connections: new Map(),
         errorPageFor: new Map()
       } as unknown as State.State
       const later = "http://later.example/"
@@ -182,6 +184,7 @@ describe("WebKit navigation of a page attached while it loads", () => {
         navigations: new Map(),
         workers: new Map(),
         errorLoaders: new Map(),
+        connections: new Map(),
         errorPageFor: new Map()
       } as unknown as State.State
       const expected = Kit.expect(state.ids, frame.expected, "about:blank")
@@ -1369,6 +1372,7 @@ describe("WebKit provisional target load transfer", () => {
         realms: new Map(),
         webSocketUrls: new Map(),
         errorLoaders: new Map(),
+        connections: new Map(),
         errorPageFor: new Map()
       } as unknown as State.State
 
@@ -1526,6 +1530,7 @@ describe("WebKit provisional target load transfer", () => {
         realms: new Map(),
         webSocketUrls: new Map(),
         errorLoaders: new Map(),
+        connections: new Map(),
         errorPageFor: new Map()
       } as unknown as State.State
 
