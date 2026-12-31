@@ -285,7 +285,8 @@ export class RealmDestroyed extends Schema.Error<RealmDestroyed>("@usestrider/br
 }
 
 /**
- * Reason for a WebSocket or EventSource that closed, whether the page or the server closed it.
+ * Reason for a WebSocket or EventSource that closed, whether the page or the server closed it, or the page left it
+ * by loading another document, removing its iframe or ending its worker.
  *
  * @stability unstable
  * @category reasons
@@ -340,7 +341,8 @@ export class NetworkConnectionUnobserved
 }
 
 /**
- * Reason for a WebSocket that ended on an error, such as a handshake the server refused, with the browser's message.
+ * Reason for a WebSocket or EventSource that ended on an error, such as a handshake the server refused, with the
+ * browser's message.
  *
  * **Details**
  *
@@ -508,8 +510,8 @@ export class Vanished extends Schema.Error<Vanished>("@usestrider/browser/Target
  *   `FrameDetached` when the frame's removal arrives before the worker's own destruction (or Firefox omits the
  *   worker's), and with `RealmDestroyed` when the worker's destruction arrives first; on Chromium and WebKit it ends
  *   with `RealmDestroyed`.
- * - Connections: `NetworkConnectionClosed`, for a WebSocket or EventSource the page or the server closed, and
- *   `NetworkConnectionFailed`, for a WebSocket that ended on an error, with the browser's message, and
+ * - Connections: `NetworkConnectionClosed`, for a WebSocket or EventSource the page or the server closed or the
+ *   page left, and `NetworkConnectionFailed`, for one that ended on an error, with the browser's message, and
  *   `NetworkConnectionUnobserved`, for a WebSocket whose page-script observation was removed while it was open. A
  *   connection whose page, context or browser ends first takes that reason instead.
  *   (`ConnectionLost` is the browser's connection.)

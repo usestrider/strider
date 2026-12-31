@@ -224,7 +224,7 @@ const webSocketFrame = (
   direction: "sent" | "received",
   frame: Network.WebSocketFrame
 ) => {
-  const id = state.connections.get(requestKey(session, requestId))
+  const id = state.connections.get(requestKey(session, requestId))?.id
   // Control frames (close, ping, pong) aren't messages; WebKit reports the close handshake
   if (id === undefined || frame.opcode >= 8) return
   const bytes = frame.opcode === 1 ? undefined : Kit.tryDecodeBase64(frame.payloadData)
@@ -733,9 +733,16 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         }
       }
     })
-    .on(Network.webSocketCreated, (params, { state, page, session }) => {
+    .on(Network.webSocketCreated, (params, { state, page, session, worker }) => {
       const id = state.ids.connection()
-      state.connections.set(requestKey(session, params.requestId), id)
+      const owner = page ?? worker?.target.page
+      state.connections.set(requestKey(session, params.requestId), {
+        id,
+        session,
+        page: owner,
+        // A provisional target's is the document it goes on to commit
+        document: state.targets.get(session)?.provisional === true ? undefined : owner?.main.document
+      })
       // Its handshake's request event names no URL
       // and its connection names the hop its handshake will be, so each is matched to its own
       const request = state.ids.request()
@@ -850,14 +857,14 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     .on(Network.webSocketFrameError, (params, { state, session }) => {
       handshakeFailed(state, session, params.requestId, params.errorMessage)
       state.webSocketUrls.delete(requestKey(session, params.requestId))
-      const id = state.connections.get(requestKey(session, params.requestId))
+      const id = state.connections.get(requestKey(session, params.requestId))?.id
       if (id !== undefined) state.buffer.emit({ _tag: "ConnectionFailed", connection: id, error: params.errorMessage })
     })
     .on(Network.webSocketClosed, (params, { state, session }) => {
       const key = requestKey(session, params.requestId)
       handshakeFailed(state, session, params.requestId, "WebSocket closed before its handshake's response")
       state.webSocketUrls.delete(key)
-      const id = state.connections.get(key)
+      const id = state.connections.get(key)?.id
       if (id === undefined) return
       state.connections.delete(key)
       state.buffer.emit({ _tag: "ConnectionClosed", connection: id })
