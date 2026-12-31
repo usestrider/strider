@@ -4613,7 +4613,7 @@ export const declarations = (
           const { origin } = yield* site
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* SharedContext.newPage
-            const isolatedWorld = name !== "WebKit"
+            const isolatedWorld = yield* supports("isolatedWorlds")
             const timing = name === "WebKit" ? "bestEffort" : "beforeAuthorScript"
             const kept = yield* page.addInitScript({ source: "window.first = (window.first ?? 0) + 1" }, { timing })
             yield* page.addInitScript({ source: "window.after = (window.after ?? 0) + 1" }, { after: [kept], timing })
@@ -4642,13 +4642,13 @@ export const declarations = (
               { implementation: "script", timing }
             )
             yield* page.goto(`${origin}/fixture`, { waitUntil: "load" })
-            // Adds an iframe every few milliseconds, at most 50. Resolves once five are in.
+            // Adds an iframe every few milliseconds, at most 30. Resolves once five are in.
             yield* page.evaluateInMainWorld(() =>
               new Promise<void>((resolve) => {
                 const state = window as any
                 state.added = 0
                 const add = () => {
-                  if (state.stop === true || state.added >= 50) {
+                  if (state.stop === true || state.added >= 30) {
                     return
                   }
                   document.body.append(document.createElement("iframe"))
@@ -4664,7 +4664,8 @@ export const declarations = (
               (window as any).added as number
             )
             const before = yield* added
-            for (let i = 0; i < 10; i++) {
+            // Each change costs Firefox time for every iframe there is, so few changes and iframes
+            for (let i = 0; i < 5; i++) {
               // One change in each world that has a kept script
               yield* Effect.scoped(Effect.gen(function*() {
                 yield* page.addInitScript({ source: "window.other = 1" }, { timing })
