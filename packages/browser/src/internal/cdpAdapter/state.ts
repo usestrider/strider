@@ -200,6 +200,17 @@ export interface KeptFrame {
   restored?: boolean | undefined
 }
 
+export interface AttachedReadiness {
+  readonly readyState: "loading" | "interactive"
+  /** The wire sequence of the answer. */
+  readonly received: number
+  /**
+   * Whether the document was started over for a `documentOpened` no one had folded. One held from before the answer is
+   * that reopening, and isn't counted again.
+   */
+  startedOver?: boolean | undefined
+}
+
 export interface TargetEntry {
   /** Whether this iframe target's document may be in the back/forward cache: the model has no frame for it. */
   cached?: boolean | undefined
@@ -211,7 +222,7 @@ export interface TargetEntry {
   hearing?: Tally | undefined
   /** The receive sequence after which {@link hearing} starts over, at the first message counted past it. */
   hearAfreshAfter?: number | undefined
-  /** Console calls, exceptions, and `Log` entries of a cached document, to fold once it is restored. */
+  /** Console calls, exceptions, `Log` entries, and frame events of a cached document, to fold once it is restored. */
   heard?: Array<Deferrable> | undefined
   /** For an out-of-process frame: the loader of the page's document it attached under. */
   readonly under?: string | undefined
@@ -564,6 +575,11 @@ export interface DocumentEntry {
   generation: number
   /** How far the document has loaded, as its lifecycle events reported; `document.open()` starts it over. */
   readiness: "interactive" | "complete" | undefined
+  /**
+   * What `document.readyState` answered as a session attached to the running document. Lifecycle events received before
+   * the answer count no further than it, since Chromium repeats a reopened document's earlier `load`.
+   */
+  attachedReadiness?: AttachedReadiness | undefined
   /** Subresource responses still awaiting headers at each milestone, including descendants for load. */
   pendingReadiness?:
     | Array<{

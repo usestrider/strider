@@ -3000,6 +3000,13 @@ describe("CDP iframe snapshot lifetime", () => {
         const child = {
           ...session,
           key: "child",
+          sendSequenced: (command: Protocol.Command<string, unknown, unknown>) =>
+            Effect.succeed({
+              result: command.method === "Page.getFrameTree"
+                ? { frameTree: { frame: { id: "child", loaderId: "child-loader" } } }
+                : { result: { type: "undefined" } },
+              received: 0
+            }),
           start: () =>
             Deferred.succeed(writing, undefined).pipe(
               Effect.andThen(Deferred.await(written)),
@@ -3059,6 +3066,7 @@ describe("CDP iframe snapshot lifetime", () => {
         sendSequenced: () =>
           Effect.succeed({
             result: {
+              result: { type: "undefined" },
               frameTree: {
                 frame: {
                   id: "child",
@@ -25068,6 +25076,8 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       answer: Array<Effect.Effect<void>>
       /** What a session replays before its reply to an enabling command, by `session method`. */
       replays: Record<string, ReadonlyArray<readonly [string, object]>>
+      /** The sessions whose `Runtime.enable` the test answers, through `pendingRead`. */
+      held?: ReadonlyArray<string> | undefined
     } = {
       mode: "attach",
       answer: [],
@@ -25123,6 +25133,10 @@ describe("CDP frames of a page the back/forward cache restores", () => {
             const id = command.sessionId!.replace(/^(kept|again|third)-/, "")
             yield* reply({ frameTree: node(id, `https://${id}.test/`) })
           }
+          continue
+        }
+        if (command.method === "Runtime.enable" && attaching.held?.includes(command.sessionId!) === true) {
+          yield* Queue.offer(reads, command.id)
           continue
         }
         // Chromium attaches the frames inside an out-of-process one when its session asks for them
@@ -25508,6 +25522,201 @@ describe("CDP frames of a page the back/forward cache restores", () => {
         )
         assert.deepStrictEqual(h.frames(), [])
         yield* Scope.close(release, Exit.void)
+      })
+    ))
+
+  it.live("keeps a restored iframe loading when its kept session hears documentOpened before the page clears contexts", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* cached(h)
+        const since = h.facts.length
+        yield* h.emit("Page.frameStartedNavigating", {
+          frameId: "T1",
+          loaderId: "traversal",
+          url,
+          navigationType: "historyDifferentDocument"
+        })
+        yield* h.emit("Target.attachedToTarget", {
+          sessionId: "again-child",
+          waitingForDebugger: false,
+          targetInfo: { targetId: "child", type: "iframe", title: "", url: child, attached: true, parentFrameId: "T1" }
+        })
+        yield* h.emit("Page.frameStoppedLoading", { frameId: "T1" })
+        // Chromium 155 can deliver the iframe's pageshow before the page's executionContextsCleared.
+        yield* h.emit("Page.documentOpened", {
+          frame: { ...frameInfo("child", "loader-child", child), parentId: "T1" }
+        }, "kept-child")
+        yield* h.emit("Page.lifecycleEvent", {
+          frameId: "child",
+          loaderId: "loader-child",
+          name: "init",
+          timestamp: 1
+        }, "kept-child")
+        yield* h.emit("Runtime.executionContextsCleared", {})
+        yield* h.emit("Runtime.executionContextCreated", context(2, "T1"))
+        yield* h.restore
+        yield* h.settle
+        assert.deepStrictEqual(h.frames(), [child])
+        const facts = h.facts.slice(since)
+        const commit = facts.find((fact) => fact._tag === "DocumentCommitted" && fact.url === child)
+        assert.strictEqual(commit?._tag, "DocumentCommitted")
+        if (commit?._tag !== "DocumentCommitted") return
+        let readiness = "loading"
+        for (const fact of facts) {
+          if (fact._tag === "DocumentReadiness" && fact.document === commit.document) readiness = fact.readiness
+          if (fact._tag === "DocumentOpened" && fact.document === commit.document) readiness = "loading"
+        }
+        assert.strictEqual(readiness, "loading")
+      })
+    ))
+
+  /** The `about:srcdoc` frame's readiness, among the facts since. */
+  const addedReadiness = (facts: ReadonlyArray<Adapter.Fact>) => {
+    const commit = facts.find((fact) => fact._tag === "DocumentCommitted" && fact.url === "about:srcdoc")
+    return commit?._tag !== "DocumentCommitted" ?
+      undefined :
+      facts.flatMap((fact) =>
+        fact._tag === "DocumentReadiness" && fact.document === commit.document ? [fact.readiness] : []
+      )
+  }
+
+  it.live("lists a frame a kept iframe's pageshow adds before the page clears contexts", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* cached(h)
+        const since = h.facts.length
+        yield* h.emit("Page.frameStartedNavigating", {
+          frameId: "T1",
+          loaderId: "traversal",
+          url,
+          navigationType: "historyDifferentDocument"
+        })
+        yield* h.emit("Target.attachedToTarget", {
+          sessionId: "again-child",
+          waitingForDebugger: false,
+          targetInfo: { targetId: "child", type: "iframe", title: "", url: child, attached: true, parentFrameId: "T1" }
+        })
+        yield* h.emit("Page.frameAttached", { frameId: "added", parentFrameId: "child" }, "kept-child")
+        yield* h.emit("Page.frameNavigated", {
+          frame: { ...frameInfo("added", "L3", "about:srcdoc"), parentId: "child" },
+          type: "Navigation"
+        }, "kept-child")
+        for (const name of ["DOMContentLoaded", "load"]) {
+          yield* h.emit("Page.lifecycleEvent", { frameId: "added", loaderId: "L3", name, timestamp: 1 }, "kept-child")
+        }
+        yield* h.emit("Runtime.executionContextsCleared", {})
+        yield* h.emit("Runtime.executionContextCreated", context(2, "T1"))
+        yield* h.restore
+        yield* h.settle
+        assert.deepStrictEqual(addedReadiness(h.facts.slice(since)), ["interactive", "complete"])
+      })
+    ))
+
+  it.live("keeps what a kept iframe said of a move to its parent's renderer before it was listed", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* cached(h)
+        h.trees.held = true
+        yield* goBack(h)
+        const since = h.facts.length
+        const moved = `${url}moved`
+        yield* h.emit("Page.frameStartedNavigating", {
+          frameId: "child",
+          loaderId: "moved",
+          url: moved,
+          navigationType: "differentDocument"
+        }, "kept-child")
+        yield* h.emit("Target.detachedFromTarget", { sessionId: "kept-child", targetId: "child" })
+        h.trees.current = tree(node("child", child))
+        yield* h.answerTree
+        assert.isTrue(h.facts.slice(since).some((fact) => fact._tag === "NavigationStarted" && fact.url === moved))
+      })
+    ))
+
+  it.live("gives a frame added by a kept iframe during pageshow its realm, and its message once", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* cached(h)
+        h.trees.held = true
+        yield* goBack(h)
+        const since = h.facts.length
+        yield* h.emit("Page.frameAttached", { frameId: "added", parentFrameId: "child" }, "kept-child")
+        yield* h.emit("Page.frameNavigated", {
+          frame: { ...frameInfo("added", "L3", "about:srcdoc"), parentId: "child" },
+          type: "Navigation"
+        }, "kept-child")
+        yield* h.emit("Runtime.executionContextCreated", context(3, "added"), "kept-child")
+        yield* h.emit("Runtime.consoleAPICalled", {
+          type: "log",
+          args: [{ type: "string", value: "inner" }],
+          executionContextId: 3,
+          timestamp: 0
+        }, "kept-child")
+        yield* h.emit("Page.lifecycleEvent", {
+          frameId: "added",
+          loaderId: "L3",
+          name: "load",
+          timestamp: 1
+        }, "kept-child")
+        yield* h.answerTree
+        const facts = h.facts.slice(since)
+        const commit = facts.find((fact) => fact._tag === "DocumentCommitted" && fact.url === "about:srcdoc")
+        assert.strictEqual(commit?._tag, "DocumentCommitted")
+        if (commit?._tag !== "DocumentCommitted") return
+        const realm = facts.findIndex((fact) =>
+          fact._tag === "RealmAdded" && fact.kind._tag === "Window" && fact.kind.document === commit.document
+        )
+        assert.isAtLeast(realm, 0, "the added document has its realm")
+        assert.deepStrictEqual(h.messages().filter((text) => text === "inner"), ["inner"])
+        assert.isAbove(facts.findIndex((fact) => fact._tag === "ConsoleMessage"), realm)
+      })
+    ))
+
+  it.live("reports a frame added and loaded in a kept iframe during pageshow as complete", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* cached(h)
+        h.trees.held = true
+        yield* goBack(h)
+        const since = h.facts.length
+        // Chromium 155 reports the new srcdoc frame and its load before the page's restore tree answers.
+        yield* h.emit("Page.frameAttached", { frameId: "added", parentFrameId: "child" }, "kept-child")
+        yield* h.emit("Page.frameNavigated", {
+          frame: { ...frameInfo("added", "L3", "about:srcdoc"), parentId: "child" },
+          type: "Navigation"
+        }, "kept-child")
+        for (const name of ["DOMContentLoaded", "load"]) {
+          yield* h.emit("Page.lifecycleEvent", { frameId: "added", loaderId: "L3", name, timestamp: 1 }, "kept-child")
+        }
+        yield* h.answerTree
+        const facts = h.facts.slice(since)
+        const commit = facts.find((fact) => fact._tag === "DocumentCommitted" && fact.url === "about:srcdoc")
+        assert.strictEqual(commit?._tag, "DocumentCommitted")
+        if (commit?._tag !== "DocumentCommitted") return
+        assert.deepStrictEqual(
+          facts.flatMap((fact) =>
+            fact._tag === "DocumentReadiness" && fact.document === commit.document ? [fact.readiness] : []
+          ),
+          ["interactive", "complete"]
+        )
+      })
+    ))
+
+  it.live("keeps a restored iframe loading when it reopens while its kept session is still being set up", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        h.attaching.held = ["kept-child"]
+        yield* cached(h)
+        yield* goBack(h)
+        const since = h.facts.length
+        // Behind the tree's reply, so the snapshot doesn't cover it, and ahead of the snapshot's install
+        yield* h.emit("Page.documentOpened", {
+          frame: { ...frameInfo("child", "loader-child", child), parentId: "T1" }
+        }, "kept-child")
+        yield* h.browser.receive({ id: yield* h.pendingRead, sessionId: "kept-child", result: {} })
+        yield* h.settle
+        assert.isTrue(h.facts.slice(since).some((fact) => fact._tag === "DocumentOpened"))
+        assert.isFalse(h.facts.slice(since).some((fact) => fact._tag === "DocumentReadiness"))
       })
     ))
 
@@ -26686,5 +26895,263 @@ describe("CDP records of requests with no reported end", () => {
       const document = state.frames.get("T1")!.document!
       Responses.reportReadiness(state, document, "complete")
       assert.isUndefined(document.pendingReadiness)
+    }).pipe(Effect.scoped))
+})
+
+describe("CDP readiness of a document already running", () => {
+  const address = "https://running.test/"
+  const documentFrame = (loaderId: string) => ({
+    id: "T1",
+    loaderId,
+    url: address,
+    securityOrigin: "https://running.test",
+    mimeType: "text/html"
+  })
+  /** Relative to the offset, the tree's reply is received at 1 and `document.readyState`'s at 10. */
+  const attached = Effect.fnUntraced(function*(first: string | undefined) {
+    const answer = { current: first, offset: 0 }
+    const dialogs: { opened: Stream.Stream<unknown> } = { opened: Stream.never }
+    const replying = {
+      ...session,
+      subscribe: () => Effect.succeed(dialogs.opened),
+      send: (command: Protocol.Command<string, unknown, unknown>) =>
+        Effect.succeed(command.method === "Page.createIsolatedWorld" ? { executionContextId: 7 } : {}),
+      start: () => Effect.succeed(Effect.succeed({ result: {}, received: 0 })),
+      sendSequenced(command: Protocol.Command<string, unknown, unknown>) {
+        if (command.method === "Page.getFrameTree") {
+          return Effect.succeed({ result: { frameTree: { frame: documentFrame("L1") } }, received: answer.offset + 1 })
+        }
+        return answer.current === "held"
+          ? Effect.never
+          : answer.current === undefined
+          ? Effect.fail(crashedReply)
+          : Effect.succeed({
+            result: { result: { type: "string", value: answer.current } },
+            received: answer.offset + 10
+          })
+      }
+    } as unknown as ProtocolClient.Session
+    const { facts, page, state, target } = yield* withPage(replying)
+    Object.assign(target, { page })
+    state.targets.set(replying, target)
+    const handlers = Navigation.register(Kit.handlers<State.Event>())
+    const emit = Effect.fnUntraced(function*(method: string, params: object, received: number) {
+      target.event.received = received
+      handlers.apply(method, params, target.event)
+      yield* state.buffer.flush
+    })
+    const lifecycle = (name: string, received: number, loaderId = "L1") =>
+      emit("Page.lifecycleEvent", { frameId: "T1", loaderId, name, timestamp: 0 }, received)
+    const initialize = Effect.gen(function*() {
+      yield* (yield* page.context.gate(state, target, page, false, true)).apply
+    }).pipe(Effect.scoped)
+    const reported = () =>
+      facts.flatMap((fact) =>
+        fact._tag === "DocumentReadiness" ? [fact.readiness] : fact._tag === "DocumentOpened" ? ["opened"] : []
+      )
+    return { answer, dialogs, emit, initialize, lifecycle, page, reported, state, target, replying }
+  })
+  /** What Chromium repeats as lifecycle events are enabled, between the two replies. */
+  const replay = (h: Effect.Success<ReturnType<typeof attached>>) =>
+    h.lifecycle("DOMContentLoaded", 2).pipe(Effect.andThen(h.lifecycle("load", 3)))
+
+  it.effect("keeps a reopened document loading until its new load", () =>
+    Effect.gen(function*() {
+      const h = yield* attached("loading")
+      yield* h.initialize
+      yield* replay(h)
+      assert.deepStrictEqual(h.reported(), [])
+      yield* h.lifecycle("DOMContentLoaded", 11)
+      yield* h.lifecycle("load", 12)
+      assert.deepStrictEqual(h.reported(), ["interactive", "complete"])
+    }).pipe(Effect.scoped))
+
+  it.effect("counts an earlier load no further than an interactive document", () =>
+    Effect.gen(function*() {
+      const h = yield* attached("interactive")
+      yield* h.initialize
+      yield* replay(h)
+      assert.deepStrictEqual(h.reported(), ["interactive"])
+      yield* h.lifecycle("load", 11)
+      assert.deepStrictEqual(h.reported(), ["interactive", "complete"])
+    }).pipe(Effect.scoped))
+
+  it.effect("counts a load received before a complete answer", () =>
+    Effect.gen(function*() {
+      const h = yield* attached("complete")
+      yield* h.initialize
+      yield* h.lifecycle("load", 3)
+      assert.deepStrictEqual(h.reported(), ["complete"])
+    }).pipe(Effect.scoped))
+
+  it.effect("reports nothing from an answer ahead of the events of a loading document", () =>
+    Effect.gen(function*() {
+      const h = yield* attached("interactive")
+      yield* h.initialize
+      assert.deepStrictEqual(h.reported(), [])
+      yield* h.lifecycle("DOMContentLoaded", 11)
+      yield* h.lifecycle("load", 12)
+      assert.deepStrictEqual(h.reported(), ["interactive", "complete"])
+    }).pipe(Effect.scoped))
+
+  it.effect("makes a page ready whose readiness can't be read", () =>
+    Effect.gen(function*() {
+      const h = yield* attached(undefined)
+      yield* h.initialize
+      yield* replay(h)
+      assert.deepStrictEqual(h.reported(), ["interactive", "complete"])
+      assert.isTrue(Deferred.isDoneUnsafe(h.page.ready))
+    }).pipe(Effect.scoped))
+
+  it.effect("leaves a document committed before the answer to its own events", () =>
+    Effect.gen(function*() {
+      const h = yield* attached("loading")
+      yield* h.initialize
+      yield* h.emit("Page.frameNavigated", { frame: documentFrame("L2"), type: "Navigation" }, 4)
+      yield* h.lifecycle("load", 5, "L2")
+      assert.deepStrictEqual(h.reported(), ["complete"])
+    }).pipe(Effect.scoped))
+
+  it.effect.each([
+    { title: "starts a document over that reopened in events a session lost", held: false, interactive: false },
+    {
+      title: "starts a document over only once when the resync held its documentOpened",
+      held: true,
+      interactive: false
+    },
+    {
+      title: "reports only the new DOMContentLoaded when the resync held a reopen and its DOMContentLoaded",
+      held: true,
+      interactive: true
+    }
+  ])("$title", ({ held, interactive }) =>
+    Effect.gen(function*() {
+      const h = yield* attached("complete")
+      yield* h.initialize
+      yield* replay(h)
+      let resync: Effect.Effect<ProtocolClient.Synced, unknown> | undefined
+      let foldsNow: ((method: string) => boolean) | undefined
+      Object.assign(h.state, {
+        control: {
+          ...control,
+          sync: (_: ProtocolClient.Session, work: typeof resync, now?: typeof foldsNow) => {
+            resync = work
+            foldsNow = now
+          }
+        }
+      })
+      h.answer.current = interactive ? "interactive" : "loading"
+      h.answer.offset = 10
+      Targets.lost(h.state, h.replying)
+      assert.isFalse(foldsNow?.("Page.javascriptDialogOpening"), "a dialog folds behind the events before it")
+      yield* Effect.scoped(Effect.flatMap(resync!, (synced) => synced.apply))
+      // The tree arrived at 11. Ingestion folds events after it once the snapshot is installed.
+      yield* h.lifecycle("DOMContentLoaded", 12)
+      yield* h.lifecycle("load", 13)
+      if (held) yield* h.emit("Page.documentOpened", { frame: documentFrame("L1") }, 14)
+      // document.close() has fired DOMContentLoaded but an image can still be loading at the read.
+      if (interactive) yield* h.lifecycle("DOMContentLoaded", 15)
+      yield* h.state.buffer.flush
+      assert.deepStrictEqual(
+        h.reported(),
+        interactive
+          ? ["interactive", "complete", "opened", "interactive"]
+          : ["interactive", "complete", "opened"]
+      )
+    }).pipe(Effect.scoped))
+  it.effect("ends a resync whose read a dialog holds back", () =>
+    Effect.gen(function*() {
+      const h = yield* attached("complete")
+      yield* h.initialize
+      yield* replay(h)
+      let resync: Effect.Effect<ProtocolClient.Synced, unknown> | undefined
+      Object.assign(h.state, {
+        control: {
+          ...control,
+          sync: (_: ProtocolClient.Session, work: typeof resync) => {
+            resync = work
+          }
+        }
+      })
+      h.answer.current = "held"
+      h.dialogs.opened = Stream.succeed({})
+      Targets.lost(h.state, h.replying)
+      yield* Effect.scoped(Effect.flatMap(resync!, (synced) => synced.apply))
+      yield* h.state.buffer.flush
+      assert.deepStrictEqual(h.reported(), ["interactive", "complete"])
+    }).pipe(Effect.scoped))
+  /** The session kept for a cached iframe, set up once the iframe was or wasn't restored. */
+  const keptSetup = Effect.fnUntraced(function*(restored: boolean) {
+    const sent: Array<string> = []
+    const answer = (method: string) => {
+      sent.push(method)
+      return method === "Page.getFrameTree"
+        ? { result: { frameTree: { frame: { ...documentFrame("C1"), id: "child" } } }, received: 1 }
+        : method === "Runtime.evaluate"
+        ? { result: { result: { type: "string", value: "loading" } }, received: 10 }
+        : { result: method === "Page.createIsolatedWorld" ? { executionContextId: 7 } : {}, received: 1 }
+    }
+    const kept = {
+      ...session,
+      key: "K",
+      send: (command: Protocol.Command<string, unknown, unknown>) => Effect.succeed(answer(command.method).result),
+      sendSequenced: (command: Protocol.Command<string, unknown, unknown>) => Effect.succeed(answer(command.method)),
+      start: (command: Protocol.Command<string, unknown, unknown>) =>
+        Effect.succeed(Effect.succeed(answer(command.method)))
+    } as unknown as ProtocolClient.Session
+    const { facts, page, state, target: parent } = yield* withPage()
+    let work: Effect.Effect<ProtocolClient.Synced, unknown> | undefined
+    Object.assign(state, {
+      control: {
+        ...control,
+        session: () => kept,
+        sync: (_: ProtocolClient.Session, sync: typeof work) => {
+          work = sync
+        }
+      }
+    })
+    state.keptFrames.set("child", {
+      page,
+      targetId: "child",
+      parentFrameId: "T1",
+      loaderId: "L1",
+      asked: true,
+      restored
+    })
+    Targets.register(Kit.handlers<State.Event>()).apply("Target.attachedToTarget", {
+      sessionId: "K",
+      waitingForDebugger: false,
+      targetInfo: {
+        targetId: "child",
+        type: "iframe",
+        title: "",
+        url: address,
+        attached: true,
+        parentFrameId: "T1"
+      }
+    }, { state, target: parent, received: 1 })
+    yield* Effect.scoped(Effect.flatMap(work!, (synced) => synced.apply))
+    return { facts, page, sent, state, target: state.targets.get(kept)! }
+  })
+
+  it.effect("keeps a restored iframe loading that reopened before its kept session was set up", () =>
+    Effect.gen(function*() {
+      const { facts, state, target } = yield* keptSetup(true)
+      const handlers = Navigation.register(Kit.handlers<State.Event>())
+      for (const [name, received] of [["DOMContentLoaded", 2], ["load", 3]] as const) {
+        target.event.received = received
+        handlers.apply("Page.lifecycleEvent", { frameId: "child", loaderId: "C1", name, timestamp: 0 }, target.event)
+      }
+      yield* state.buffer.flush
+      assert.strictEqual(state.frames.get("child")?.document?.loaderId, "C1")
+      assert.deepStrictEqual(facts.filter((fact) => fact._tag === "DocumentReadiness"), [])
+    }).pipe(Effect.scoped))
+
+  it.effect("runs no script in an iframe that is still cached", () =>
+    Effect.gen(function*() {
+      const { sent } = yield* keptSetup(false)
+      assert.include(sent, "Page.getFrameTree")
+      assert.notInclude(sent, "Page.createIsolatedWorld")
+      assert.notInclude(sent, "Runtime.evaluate")
     }).pipe(Effect.scoped))
 })
