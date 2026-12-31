@@ -323,6 +323,7 @@ export const endNavigation = (
     const commandEnd = navigation.navigable.commandEnds.get(navigation.id)
     if (commandEnd !== undefined) Deferred.doneUnsafe(commandEnd, Effect.void)
     navigation.starts.clear()
+    navigation.navigable.droppedStarts.delete(navigation.bidi)
     if (
       outcome._tag === "Download" || outcome._tag === "NoContent" || outcome._tag === "SameDocument" ||
       outcome._tag === "Canceled"
@@ -937,11 +938,13 @@ export const startNavigation = (
     navigation.overlaps = held.from
     held.from.overlaps = navigation
   }
-  // Firefox can label the document request of the one this command replaced as this one's too
-  const replaced = expected === null || expected === undefined ? undefined : navigable.replaced.get(expected)
-  if (replaced !== undefined && navigation.overlaps === undefined) {
-    navigation.overlaps = replaced
-    replaced.overlaps = navigation
+  if (!sameDocument && taken !== null && navigable.replaced !== undefined) {
+    // Firefox can label the replaced load's document request as this one's too
+    if (navigation.overlaps === undefined) {
+      navigation.overlaps = navigable.replaced
+      navigable.replaced.overlaps = navigation
+    }
+    navigable.replaced = undefined
   }
   if (!sameDocument) navigation.start = ++navigable.crossDocumentStarts
   navigable.navigations.set(bidi, navigation)
@@ -1020,7 +1023,7 @@ export const addNavigable = (state: State, info: {
     commandNavigations: new Map(),
     pendingTerminals: [],
     failedNavigation: undefined,
-    replaced: new WeakMap(),
+    replaced: undefined,
     droppedStarts: new Set(),
     past: new Map(),
     started: new Map(),

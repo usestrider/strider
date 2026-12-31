@@ -200,22 +200,6 @@ const readiness = (
   state.buffer.emit({ _tag: "DocumentReadiness", document: document.id, readiness })
 }
 
-/** The commands waiting for their navigation to start, those that have replied included. */
-const waitingExpectations = (navigable: NavigableEntry): ReadonlyArray<Kit.Expected> => [
-  ...navigable.expected.list,
-  ...navigable.commandNavigations.values()
-]
-
-/** The navigation a waiting command replaced that was going to `url`. */
-const replacedAt = (navigable: NavigableEntry, url: string): PageNavigation.Id | undefined => {
-  const target = Kit.normalize(intended(url))
-  for (const expected of waitingExpectations(navigable)) {
-    const replaced = navigable.replaced.get(expected)
-    if (replaced?.destinations.has(target)) return replaced.id
-  }
-  return undefined
-}
-
 const committed = (state: State, navigable: NavigableEntry, params: BrowsingContext.NavigationInfo) => {
   const url = params.url ?? ""
   const bidi = params.navigation ?? `committed:${navigable.bidi}:${url}`
@@ -223,18 +207,23 @@ const committed = (state: State, navigable: NavigableEntry, params: BrowsingCont
   // another URL is (see the earlier error page below). Firefox 158 commits each of a page's own same-URL
   // navigations (`location.href = location.href`) under the identity of the navigation before it, with no start,
   // and stamps commits with the clock, so only a replacement main realm tells such a commit from a repeat.
-  const known = state.navigations.get(bidi)
-  // A navigation still in flight has committed nothing yet, whatever an earlier load committed under its identity
   if (
     navigable.document?.navigation === bidi && navigable.document.url === url &&
-    !RestoredEvents.replaced(navigable.document) && (known === undefined || known.ended)
+    !RestoredEvents.replaced(navigable.document)
   ) return
-  // Firefox 158 registers a command's identity before its load starts, so a commit under an identity with no start
-  // received is an earlier load's: it takes neither the identity nor the command waiting for it
-  const unstarted = params.navigation !== null && known === undefined && !navigable.droppedStarts.has(bidi)
+  const known = state.navigations.get(bidi)
   const isError = errorPage(url)
   const bound = navigable.commandNavigations.has(bidi)
   const rejected = navigable.failedNavigation
+  const target = Kit.normalize(intended(url))
+  const failedHere = isError && rejected?.bidi !== undefined && rejected.bidi !== bidi &&
+    Kit.normalize(rejected.url) === target
+  const dropped = navigable.droppedStarts.delete(bidi)
+  // Firefox 158 registers a command's identity before its load starts, so a commit under an identity with no start
+  // received can be an earlier load's. With such a load to account for, it takes neither the identity nor the command
+  // waiting for it
+  const unstarted = params.navigation !== null && known === undefined && !dropped &&
+    (navigable.replaced !== undefined || failedHere)
   const identifiedFailure = rejected !== undefined &&
     (rejected.bidi === bidi || (bidi !== null && rejected.aliases?.has(bidi)) ||
       (rejected.bidi === undefined && navigable.navigationCommands.size === 0 &&
@@ -261,13 +250,14 @@ const committed = (state: State, navigable: NavigableEntry, params: BrowsingCont
     known.committedOthersErrorPage = true
     return
   }
-  // The load a waiting command interrupted, or for an error page the one that failed, has had its one outcome
+  // The load a waiting command replaced, or for an error page the one that failed, has had its one outcome
   const earlier = !unstarted
     ? undefined
-    : replacedAt(navigable, url) ??
-      (isError && rejected !== undefined && Kit.normalize(rejected.url) === Kit.normalize(intended(url))
-        ? rejected.id
-        : undefined)
+    : navigable.replaced?.destinations.has(target) === true
+    ? navigable.replaced.id
+    : failedHere
+    ? rejected.id
+    : undefined
   if (earlier !== undefined) {
     const document = commit(
       state,
@@ -306,7 +296,8 @@ const committed = (state: State, navigable: NavigableEntry, params: BrowsingCont
     return
   }
   // A commit with no start seen is no evidence that it replaced the navigations in flight, nor that it is a
-  // command's: one that is no replaced load's is a navigation of its own, under no wire identity
+  // command's: only the command's reply binds it (`commandNavigations`). While there is an earlier load to account
+  // for, one that isn't that load's is a navigation of its own, under no wire identity
   const navigation = known ??
     startNavigation(
       state,
@@ -326,6 +317,10 @@ const committed = (state: State, navigable: NavigableEntry, params: BrowsingCont
     bidi,
     "bidi:browsingContext.navigationCommitted"
   )
+  // With no command to have taken it, the identity is only held until a start shows whose it is
+  if (known === undefined && !unstarted && !bound && !dropped && params.navigation !== null) {
+    navigation.commitOnly = true
+  }
   document.committedAt = params.timestamp
   if (navigable.page !== navigable) {
     const frames = navigable.page.restoring?.frames
@@ -397,9 +392,8 @@ const failed = (
   const replacement = navigation.fetchFailed === undefined && !navigation.sameDocument
     ? navigation.interrupted?.by?.id ?? Kit.replacement(waiting, navigation.id)
     : undefined
-  // Firefox can commit the replaced load's document under the command's identity, so the command remembers it
-  const command = waitingExpectations(navigable).find((expected) => expected.id === replacement)
-  if (command !== undefined && !navigation.ended) navigable.replaced.set(command, navigation)
+  // Firefox can commit the replaced load's document under the command's identity, so it is remembered
+  if (replacement !== undefined && waiting.includes(replacement) && !navigation.ended) navigable.replaced = navigation
   // With no cause and no command to replace it, another navigation may be about to start, such as the page's own
   if (
     replacement === undefined && !aborted && !navigation.ended && !navigation.sameDocument &&
@@ -585,15 +579,22 @@ const holdFailed = (state: State, navigable: NavigableEntry, held: HeldCommand, 
   })
 
 const started = (state: State, navigable: NavigableEntry, params: BrowsingContext.NavigationInfo) => {
-  if (params.navigation === null || state.navigations.has(params.navigation)) return
+  if (params.navigation === null) return
+  // A start for an identity that only a commit holds shows that commit was an earlier load's
+  const held = state.navigations.get(params.navigation)
+  if (held !== undefined && held.commitOnly !== true) return
   const pending = [...new Set(navigable.navigations.values())].filter((entry) => !entry.ended && !entry.sameDocument)
   // Delivery can lag behind a newer start or a commit; old starts cannot replace newer work.
   if (
     (navigable.document?.committedAt !== undefined && params.timestamp < navigable.document.committedAt) ||
     pending.some((entry) => [...entry.starts.values()].some((timestamp) => params.timestamp < timestamp))
   ) {
-    navigable.droppedStarts.add(params.navigation)
+    if (held === undefined) navigable.droppedStarts.add(params.navigation)
     return
+  }
+  if (held !== undefined) {
+    state.navigations.delete(params.navigation)
+    held.navigable.navigations.delete(params.navigation)
   }
   // Where nothing opens such a URL, Firefox reports this start and no end: its load stops at once, and BiDi has no
   // event for that. The load never touches the frame, so the navigation is reported whole and nothing else on the
@@ -722,12 +723,9 @@ const resolveTerminals = (state: State, navigable: NavigableEntry) => {
       failed(state, navigable, event.params, event.kind === "abort", event.waiting ?? [])
       continue
     }
-    // A commit received before any start of its identity is an earlier load's, not the command's
-    const navigation = bidi === null || !navigable.droppedStarts.has(bidi)
-      ? undefined
-      : known ?? (bound
-        ? startNavigation(state, navigable, bidi, intended(event.params.url ?? ""), "crossDocument", false, null)
-        : undefined)
+    const navigation = known ?? (bound
+      ? startNavigation(state, navigable, bidi!, intended(event.params.url ?? ""), "crossDocument", false, null)
+      : undefined)
     if (navigation !== undefined && !navigation.ended) {
       // This existing outcome expresses the association without an extra fact.
       endNavigation(state, navigation, {
@@ -757,6 +755,7 @@ export const register = (handlers: Kit.Handlers<Event>) => {
     if (navigable === undefined) return
     // Only a command waiting as it was received can have replaced it, however late its identity resolves
     const waiting = waitingCommands(navigable)
+    if (params.navigation !== null) navigable.droppedStarts.delete(params.navigation)
     if (
       params.navigation !== null &&
       (state.navigations.has(params.navigation) || navigable.commandNavigations.has(params.navigation))

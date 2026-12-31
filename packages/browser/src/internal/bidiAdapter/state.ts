@@ -167,9 +167,15 @@ export interface NavigableEntry extends Kit.NavigableNode<NavigableEntry> {
     | (Kit.Expected & { readonly bidi?: string | undefined; readonly aliases?: ReadonlySet<string> | undefined })
     | undefined
   readonly navigations: Map<string, NavigationEntry>
-  /** The navigation each command waiting to start replaced, by the command's expectation. */
-  readonly replaced: WeakMap<Pick<Kit.Expected, "id">, NavigationEntry>
-  /** Identities whose start came too late to replace newer work: a commit under one is still its own. */
+  /**
+   * The last load a waiting command replaced, until the next cross-document navigation starts: Firefox can commit its
+   * document under an identity with no start received.
+   */
+  replaced: NavigationEntry | undefined
+  /**
+   * Identities whose start came too late to replace newer work, until they commit or end: a commit under one is still
+   * its own.
+   */
   readonly droppedStarts: Set<string>
   /** The commands waiting to start whose document request Firefox sent under another navigation's identity. */
   readonly heldCommands: Map<PageNavigation.Id, HeldCommand>
@@ -411,6 +417,11 @@ export interface NavigationEntry extends Kit.NavigationNode {
   keptDocument?: boolean | undefined
   /** A cross-document start's number among its navigable's (`crossDocumentStarts`). */
   start?: number | undefined
+  /**
+   * It is only a commit with no start, which took no command: a start that still comes for its identity shows the
+   * commit was an earlier load's.
+   */
+  commitOnly?: boolean | undefined
   /** Its identity committed the error page of an earlier navigation, whose document it is. */
   committedOthersErrorPage?: boolean | undefined
   /**
