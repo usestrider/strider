@@ -239,7 +239,7 @@ export const keepsCutOffDocumentBody: Readonly<Record<"Chromium" | "Firefox" | "
 }
 
 /**
- * Whether a backend keeps the body of a response served from the browser's cache: Firefox keeps none, and
+ * Whether a backend keeps the body of a stylesheet a reload serves from the browser's cache: Firefox doesn't, and
  * `network.getData` has no data for it, though a collector covers the page.
  */
 export const keepsCachedResponseBody: Readonly<Record<"Chromium" | "Firefox" | "WebKit", boolean>> = {
