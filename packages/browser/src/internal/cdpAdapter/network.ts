@@ -797,7 +797,7 @@ export const register = (handlers: Kit.Handlers<Event>) => {
           ? precedes.sentUnder
           : params.type === "Document" || frame === undefined || loaderId === undefined
           ? undefined
-          : { frame, loaderId }
+          : { frameId: frame.frameId, loaderId }
         request = {
           id,
           target,
@@ -1048,7 +1048,7 @@ export const register = (handlers: Kit.Handlers<Event>) => {
         wallTime,
         url,
         frame,
-        sentUnder: main === undefined || loaderId === undefined ? undefined : { frame: main, loaderId },
+        sentUnder: main === undefined || loaderId === undefined ? undefined : { frameId: main.frameId, loaderId },
         navigation: undefined,
         finished: Deferred.makeUnsafe(),
         servedFromCache: false,

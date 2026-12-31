@@ -286,7 +286,7 @@ export const removeFrame = (
     retireFrame(state, frame.page.context, frame.frameId)
     // A page's document ends with its target; a subframe's can outlive its target's events
     if (frame.parent !== undefined) endRemovedDocument(state, frame, received)
-    retireLeft(state, (request) => request.frame === frame || request.sentUnder?.frame === frame)
+    retireLeft(state, (request) => request.frame === frame || request.sentUnder?.frameId === frame.frameId)
     if (frame.document !== undefined) {
       for (const realm of frame.document.realms) removeRealm(state, realm, reason)
       state.documents.delete(frame.document.id)
@@ -413,12 +413,15 @@ export const commit = (
   }
   frame.document = document
   if (old !== undefined && old.loaderId !== snapshot.loaderId) {
-    retireLeft(state, ({ sentUnder }) => sentUnder?.frame === frame && sentUnder.loaderId === old.loaderId)
+    retireLeft(
+      state,
+      ({ sentUnder }) => sentUnder?.frameId === frame.frameId && sentUnder.loaderId === old.loaderId
+    )
   }
   // A redirect waiting to learn whether a worker sent it won't, where the document that sent it has been replaced
   for (const [key, undecided] of state.undecidedPauses) {
     const request = state.requests.get(key)
-    if (undecided.reason !== "worker" || request === undefined || letGoOf(request) === undefined) continue
+    if (undecided.reason !== "worker" || request === undefined || letGoOf(state, request) === undefined) continue
     state.undecidedPauses.delete(key)
     undecided.resume()
   }

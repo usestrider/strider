@@ -1039,7 +1039,7 @@ export interface RequestEntry {
    * worker's script, and a WebSocket's handshake have one; a page's handshake names no frame, so it has the page's main
    * document.
    */
-  readonly sentUnder?: { readonly frame: FrameEntry; readonly loaderId: string } | undefined
+  readonly sentUnder?: { readonly frameId: string; readonly loaderId: string } | undefined
   readonly navigation: NavigationEntry | undefined
   /**
    * The dedicated worker that sent it, when its events come on its page's session instead: Chromium reports a
@@ -1232,18 +1232,24 @@ export interface DragEntry {
  * Whether what sent a request has let go of it, and how that shows: it was reported finished or failed (`"aborted"`,
  * where it's a hop of it that pauses after), or it was left with no report that says so (`"committed"`): its frame was
  * removed, its target or the worker it was sent for ended, or the document it was sent under was replaced. Chromium can
- * go on with such a request, as with a `keepalive` fetch, and may report no end for it. A document the back/forward
- * cache restores is current again, so a request it sent is no longer let go, unless a removed subframe sent it. A
- * request of an incoming document also reads as let go until that document's commit is seen.
+ * go on with such a request, as with a `keepalive` fetch, and may report no end for it.
+ *
+ * The sending document and worker are looked up by Chromium's ids, as they stand now: the back/forward cache restores a
+ * frame, its document, and a dedicated worker under the ids they had, as new entries, and a request they sent is then no
+ * longer let go. Until a restore has listed the frame, its request reads as let go, and so does a request of an incoming
+ * document until that document's commit is seen.
  */
-export const letGoOf = (request: RequestEntry): "aborted" | "committed" | undefined => {
+export const letGoOf = (state: State, request: RequestEntry): "aborted" | "committed" | undefined => {
   if (Deferred.isDoneUnsafe(request.finished)) return "aborted"
-  const { frame, sentUnder, target, worker } = request
-  if (target.ended || worker?.ended === true || frame?.removed === true || sentUnder?.frame.removed === true) {
-    return "committed"
-  }
-  const current = sentUnder?.frame.document?.loaderId
-  return current !== undefined && current !== sentUnder!.loaderId ? "committed" : undefined
+  const { frame, sentUnder, target } = request
+  const worker = request.worker ?? (target.kind === "worker" ? target : undefined)
+  if (worker !== undefined && state.targetsById.get(worker.targetId)?.ended !== false) return "committed"
+  if (target.kind !== "worker" && target.ended) return "committed"
+  if (sentUnder === undefined) return frame?.removed === true ? "committed" : undefined
+  const sender = state.frames.get(sentUnder.frameId)
+  if (sender === undefined) return "committed"
+  const current = sender.document?.loaderId
+  return current !== undefined && current !== sentUnder.loaderId ? "committed" : undefined
 }
 
 /**
@@ -1617,7 +1623,7 @@ export const make = (options: {
     retire: Retired.make(function forget(key: string) {
       const request = requests.get(key)
       // A live request keeps what it has: it is retired again when it ends or is left
-      if (request !== undefined && letGoOf(request) === undefined) return
+      if (request !== undefined && letGoOf(state, request) === undefined) return
       // A released request's later hops wait for no event, and nothing else ends what their pauses left
       dropReleased(state, key)
       if (request === undefined) return

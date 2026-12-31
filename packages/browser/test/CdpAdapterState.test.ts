@@ -26676,7 +26676,7 @@ describe("CDP frames of a page the back/forward cache restores", () => {
         ...session,
         sendSequenced: () => Effect.succeed({ result: { frameTree }, received: 7 })
       } as unknown as ProtocolClient.Session
-      const { facts, page, state, target } = yield* withPage(reading)
+      const { page, state, target } = yield* withPage(reading)
       Object.assign(target, { page })
       const handlers = Navigation.register(Network.register(Kit.handlers<State.Event>()))
       const apply = (method: string, params: object) => {
