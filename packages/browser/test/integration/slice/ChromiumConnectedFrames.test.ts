@@ -56,7 +56,7 @@ const connectedPastDialog = Effect.fnUntraced(function*(endpoint: string, url: s
 const alerts = `<script>setTimeout(() => alert("x"), 100)</script>`
 
 /** The connecting client's handle on the browser's one page, which it still lists. */
-const onlyPage = Effect.fnUntraced(function*(browser: Browser.Browser["Service"]) {
+const onlyPage = Effect.fnUntraced(function*(browser: Context.Service.Shape<typeof Browser.Browser>) {
   const pages = yield* browser.pages
   assert.strictEqual(pages.length, 1, "the connecting client still lists the page")
   return yield* pages[0]!.control
