@@ -1103,13 +1103,15 @@ describe("HarRecorder, of a response a route fulfilled", () => {
     readonly failed?: boolean
     readonly fulfilled?: boolean
     readonly limit?: number
+    /** What the browser gives where it's asked for the body. */
+    readonly browserBody?: string
     /** Set where the adapter doesn't have the fulfilled content. */
     readonly fulfilledContent?: Adapter.AdapterConnection["fulfilledContent"]
   }
 
   // The recorder's own read of a hop whose model entry a route fulfilled: the body it kept, and the browser's reads
   const record = (answer: Answer) => {
-    const responseBody = vi.fn(() => Effect.succeed(new TextEncoder().encode("the browser's")))
+    const responseBody = vi.fn(() => Effect.succeed(new TextEncoder().encode(answer.browserBody ?? "the browser's")))
     let kept: string | undefined
     const { fulfilledContent } = answer
     return withFakeBrowser(
@@ -1218,6 +1220,29 @@ describe("HarRecorder, of a response a route fulfilled", () => {
     Effect.map(
       record({ headers: { "content-encoding": "gzip" }, body: gzipped, limit: text.length - 1 }),
       (got) => assert.deepStrictEqual(got, { text: undefined, reads: 0 })
+    ))
+
+  it.effect("leaves out a body whose encoded length is over the limit, without reading the browser's", () =>
+    Effect.map(
+      record({
+        headers: { "content-encoding": "gzip" },
+        body: gzipped,
+        limit: gzipped.length - 1,
+        fulfilledContent: () => Option.none()
+      }),
+      (got) => assert.deepStrictEqual(got, { text: undefined, reads: 0 })
+    ))
+
+  it.effect("records a body within the limit as encoded, though over it decoded", () =>
+    Effect.map(
+      record({
+        headers: { "content-encoding": "gzip" },
+        body: gzipped,
+        limit: gzipped.length,
+        fulfilledContent: () => Option.none(),
+        browserBody: text
+      }),
+      (got) => assert.deepStrictEqual(got, { text, reads: 1 })
     ))
 
   it.effect("records nothing for a status without a body", () =>

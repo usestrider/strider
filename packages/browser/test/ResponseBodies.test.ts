@@ -346,6 +346,39 @@ describe("the body of a response a route fulfilled", () => {
       assert.strictEqual(yield* (yield* streamed).body.pipe(Stream.decodeText(), Stream.mkString), "owned")
     })))
 
+  // Where the adapter doesn't have the content and the browser counted no transfer, the route's own length is the size
+  const uncounted = { _tag: "Finished", transferBytes: Option.none(), bodyBytes: Option.none() } as Model.HopEnd
+
+  it.live("is over BodyLimit by its encoded length, without asking the browser for it", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const world = setup(asked, Option.none(), undefined, undefined, response, () => Option.none())
+      const limit = NetworkResponse.withBodyLimit(gzipped.length - 1)
+      const decoded = yield* NetworkResponse.next(world.page, { url: "**/data", body: (message) => message.text })
+        .pipe(limit)
+      const streamed = yield* NetworkResponse.next(world.page, { url: "**/data", body: "stream" }).pipe(limit)
+      yield* world.publishWith(uncounted, Option.some(gzipped), gzip)
+      const failures = [
+        yield* Effect.flip(decoded),
+        yield* Effect.flip(Stream.runDrain((yield* streamed).body))
+      ]
+      for (const error of failures) {
+        assert.include(JSON.stringify(error), `The body is ${gzipped.length} bytes`)
+      }
+    })))
+
+  it.live("is given where its encoded length is within BodyLimit, though its decoded length is over it", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const read = Effect.succeed(new TextEncoder().encode(text))
+      const world = setup(read, Option.none(), undefined, undefined, response, () => Option.none())
+      const limit = NetworkResponse.withBodyLimit(gzipped.length)
+      const decoded = yield* NetworkResponse.next(world.page, { url: "**/data", body: (message) => message.text })
+        .pipe(limit)
+      const streamed = yield* NetworkResponse.next(world.page, { url: "**/data", body: "stream" }).pipe(limit)
+      yield* world.publishWith(uncounted, Option.some(gzipped), gzip)
+      assert.strictEqual((yield* decoded).body, text)
+      assert.strictEqual(yield* (yield* streamed).body.pipe(Stream.decodeText(), Stream.mkString), text)
+    })))
+
   it.live("keeps separate stream subscribers' fulfilled bytes independent without responseBodyChunks", () =>
     Effect.scoped(Effect.gen(function*() {
       const world = setup(asked, Option.none())
