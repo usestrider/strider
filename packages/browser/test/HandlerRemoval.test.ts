@@ -368,7 +368,13 @@ const request = (page: Target.NavigableId): Adapter.ObligationSubject => ({
 })
 
 /** Each registration whose handler decides what a browser holds for it, and what has the browser ask. */
-const deciding = {
+const deciding: Record<string, {
+  readonly register: (
+    page: Page.Page,
+    asked: Effect.Effect<void>
+  ) => Effect.Effect<{ readonly remove: Effect.Effect<void> }, unknown, Scope.Scope>
+  readonly subject: (page: Target.NavigableId) => Adapter.ObligationSubject
+}> = {
   "Page.route": {
     register: (page: Page.Page, asked: Effect.Effect<void>) =>
       page.route("**", () => asked.pipe(Effect.andThen(Route.abort()))),
@@ -376,7 +382,7 @@ const deciding = {
   },
   "Dialog.handle": {
     register: (page: Page.Page, asked: Effect.Effect<void>) =>
-      Dialog.handle(page, (dialog) => asked.pipe(Effect.andThen(dialog.dismiss))),
+      Dialog.handle(page, (dialog) => asked.pipe(Effect.andThen(Dialog.dismissAll(dialog)))),
     subject: (page: Target.NavigableId): Adapter.ObligationSubject => ({
       _tag: "Prompt",
       prompt: "prompt" as Dialog.PromptId,
