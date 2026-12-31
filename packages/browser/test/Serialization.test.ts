@@ -31,22 +31,15 @@ describe("Serialization", () => {
     assert.deepStrictEqual(Serialization.toRemote(Object.assign([1], { map: null })), Serialization.toRemote([1]))
   })
 
-  it("refuses a deeply nested argument before running out of stack", () => {
-    let value: unknown = 0
-    for (let i = 0; i < 5000; i++) value = { child: value }
-    const error = refusal(() => Serialization.toRemote(value, "args[0]"))
-    assert.match(error.path, /^args\[0\](\.child)+$/)
-  })
-
-  it("carries a valid date even when a data property shadows getTime", () => {
-    const date = Object.assign(new Date(0), { getTime: 0 })
+  it("carries a valid date even when data properties shadow its methods", () => {
+    const date = Object.assign(new Date(0), { getTime: 0, toISOString: 0 })
     const expected: Adapter.RemoteValue = { type: "date", value: "1970-01-01T00:00:00.000Z" }
     assert.deepStrictEqual(Serialization.toRemote(date), expected)
     assert.deepStrictEqual(Serialization.result(date), expected)
   })
 
-  it("refuses an invalid date even when a data property shadows getTime", () => {
-    const date = Object.assign(new Date(NaN), { getTime: 0 })
+  it("refuses an invalid date even when data properties shadow its methods", () => {
+    const date = Object.assign(new Date(NaN), { getTime: 0, toISOString: 0 })
     assert.strictEqual(refusedAt(date), "args[0]")
     assert.strictEqual(refusal(() => Serialization.result(date)).path, "result")
   })

@@ -383,6 +383,13 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
         Effect.gen(function*() {
           const page = yield* newPage
           assert.deepStrictEqual(yield* page.evaluateInMainWorld(() => new Array(1)), [undefined])
+          assert.deepStrictEqual(
+            yield* page.evaluateInMainWorld(
+              (items: ReadonlyArray<unknown>) => [items.length, items[0], items[1], items[2]],
+              new Array(3)
+            ),
+            [3, undefined, undefined, undefined]
+          )
           yield* page.exposeBinding(
             "sparse",
             { arguments: Schema.Tuple([Schema.Array(Schema.Undefined)]), result: Schema.Number },
