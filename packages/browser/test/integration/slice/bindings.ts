@@ -1,6 +1,6 @@
 /** Host bindings through the public API, one case per rule, on every backend. */
 import { assert, describe, layer } from "@effect/vitest"
-import { Binding, Browser, Expect, Popup, Reason, Route } from "@usestrider/browser"
+import { Binding, Browser, Dialog, Expect, Popup, Reason, Route } from "@usestrider/browser"
 import type { Page } from "@usestrider/browser"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
@@ -12,6 +12,7 @@ import type * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import * as Schema from "effect/Schema"
 import * as Scope from "effect/Scope"
+import * as Protocol from "../../../src/protocol/Protocol.ts"
 import { site } from "../adapter/harness.ts"
 import { fullySupports, supports } from "./capabilities.ts"
 import * as SharedContext from "./sharedContext.ts"
@@ -568,6 +569,32 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
             ["undefined", "undefined"]
           )
         })))
+
+      it.effect("an unanswered dialog adds no extra command timeout to context binding removal", () =>
+        Effect.gen(function*() {
+          const context = yield* Browser.newContext()
+          const page = yield* context.newPage
+          const other = yield* context.newPage
+          const binding = yield* context.exposeBinding("sum", numbers, ([a, b]) => Effect.succeed(a + b))
+          const shown = yield* Deferred.make<void>()
+          const decide = yield* Deferred.make<void>()
+          yield* Dialog.handle(page, (dialog) =>
+            Deferred.succeed(shown, undefined).pipe(
+              Effect.andThen(Deferred.await(decide)),
+              Effect.andThen(Dialog.dismissAll(dialog))
+            ))
+          const alerting = yield* page.evaluateInMainWorld(() => alert("Wait")).pipe(Effect.forkScoped)
+          yield* Deferred.await(shown)
+          const start = performance.now()
+          yield* binding.remove
+          const elapsed = performance.now() - start
+          yield* Deferred.succeed(decide, undefined)
+          yield* Fiber.join(alerting)
+          const remaining = yield* other.evaluateInMainWorld(() => typeof (window as any).sum)
+          // Chromium can wait for two commands to unregister the declaration, WebKit one, then one to delete
+          // the function. Listing the page's documents must not spend another command timeout.
+          assert.isBelow(elapsed, name === "Chromium" ? 3500 : 2500, `other page still has ${remaining}`)
+        }).pipe(Effect.scoped, Protocol.withCommandTimeout("1 second")))
 
       it.effect("a context binding is there before the page's scripts, in popups and in cross-site frames", () =>
         Effect.scoped(Effect.gen(function*() {
