@@ -26626,6 +26626,49 @@ describe("CDP frames of a page the back/forward cache restores", () => {
     return { facts, state, urls: listed.map((frame) => frame.document?.url).sort() }
   })
 
+  it.effect("keeps an iframe's live fetch when the page returns before the request history fills", () =>
+    Effect.gen(function*() {
+      const frameTree = tree(node("same"))
+      const reading = {
+        ...session,
+        sendSequenced: () => Effect.succeed({ result: { frameTree }, received: 7 })
+      } as unknown as ProtocolClient.Session
+      const { facts, page, state, target } = yield* withPage(reading)
+      Object.assign(target, { page })
+      const handlers = Navigation.register(Network.register(Kit.handlers<State.Event>()))
+      const apply = (method: string, params: object) => {
+        target.event.received++
+        handlers.apply(method, params, target.event)
+      }
+      apply("Page.frameNavigated", { frame: frameTree.frame, type: "Navigation" })
+      apply("Page.frameAttached", { frameId: "same", parentFrameId: "T1" })
+      apply("Page.frameNavigated", {
+        frame: { ...frameInfo("same", "loader-same"), parentId: "T1" },
+        type: "Navigation"
+      })
+      const child = { frameId: "same", loaderId: "loader-same" }
+      apply("Network.requestWillBeSent", { ...sent(`${url}held`), ...child, documentURL: `${url}same` })
+      const key = State.requestKey(target, "R1")
+      const hop = state.requests.get(key)!.hop
+      apply("Page.frameNavigated", { frame: frameInfo("T1", "L2", `${url}away`), type: "Navigation" })
+      apply("Page.frameNavigated", { frame: frameTree.frame, type: "BackForwardCacheRestore" })
+      // Chromium lists the same frame and loader again in Page.getFrameTree before the fetch answers.
+      yield* state.buffer.flush
+      yield* Navigation.restored(state, state.frames.get("T1")!.document!.id)
+      assert.strictEqual(state.frames.get("same")?.document?.loaderId, "loader-same")
+      assert.isTrue(state.hops.has(hop))
+      for (let i = 0; i < Retired.finishedRequests; i++) state.retire(`later ${i}`)
+      const response = landedAs({ hasExtraInfo: false, fromDiskCache: false })
+      apply("Network.responseReceived", {
+        ...response,
+        ...child,
+        response: { ...response.response, url: `${url}held` }
+      })
+      apply("Network.loadingFinished", { requestId: "R1", timestamp: 1, encodedDataLength: 4 })
+      yield* state.buffer.flush
+      assert.isTrue(facts.some((fact) => fact._tag === "RequestFinished" && fact.hop === hop))
+    }).pipe(Effect.scoped))
+
   it.effect("keeps a URL a frame's history changed behind the tree's reply", () =>
     Effect.gen(function*() {
       const { urls } = yield* restoredBehind(
