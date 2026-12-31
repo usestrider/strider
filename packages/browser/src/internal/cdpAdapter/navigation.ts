@@ -41,7 +41,7 @@ import {
   type TargetEntry
 } from "./state.ts"
 import { whileSwapping } from "./swapping.ts"
-import { restoreFrames, restoreWorkers } from "./targets.ts"
+import { cachedListening, restoreFrames, restoreWorkers } from "./targets.ts"
 import {
   addFrame,
   commit,
@@ -690,6 +690,8 @@ export const traverse = Effect.fnUntraced(function*(
 ) {
   const page = yield* pageOf(state, id)
   const frame = state.navigables.get(page.id)!
+  // A cached document's sessions must hear its requests before it is restored, so before the history is read
+  yield* cachedListening(state, page)
   const history = yield* Kit.protocol(
     whileSwapping(Page.getNavigationHistory().pipe(Protocol.on(page.target.session)))
   )

@@ -25277,6 +25277,10 @@ describe("CDP frames of a page the back/forward cache restores", () => {
           yield* Queue.offer(reads, command.id)
           continue
         }
+        if (attaching.held?.includes(`${command.sessionId} ${command.method}`) === true) {
+          yield* Queue.offer(reads, command.id)
+          continue
+        }
         // Chromium attaches the frames inside an out-of-process one when its session asks for them
         if (command.method === "Target.setAutoAttach" && command.sessionId === "outer") {
           yield* attachIframe("inner", "outer", "outer")
@@ -25301,6 +25305,11 @@ describe("CDP frames of a page the back/forward cache restores", () => {
             }
             : command.method === "Target.getBrowserContexts"
             ? { browserContextIds: [] }
+            : command.method === "Page.getNavigationHistory"
+            ? {
+              currentIndex: 1,
+              entries: [1, 2].map((id) => ({ id, url, userTypedURL: url, title: "", transitionType: "link" }))
+            }
             : {}
         )
       }
@@ -25891,6 +25900,105 @@ describe("CDP frames of a page the back/forward cache restores", () => {
     yield* h.emit("Network.loadingFinished", { requestId: "second", timestamp: 1, encodedDataLength: 4 }, session)
     yield* h.settle
   })
+
+  /** Calls the adapter's `traverse` back, and tells whether the browser has been sent the command. */
+  const back = Effect.fnUntraced(function*(h: Harness) {
+    const page = h.facts.flatMap((fact) => fact._tag === "PageAdded" ? [fact.page] : [])[0]!
+    yield* h.adapter.traverse(page, -1).pipe(Effect.forkScoped)
+    yield* h.settle
+  })
+  const traversed = (h: Harness) => h.sent.some((command) => command.method === "Page.navigateToHistoryEntry")
+  const answerHeld = Effect.fnUntraced(function*(h: Harness, sessionId: string) {
+    const id = yield* h.pendingRead
+    yield* h.browser.receive({ id, sessionId, result: {} })
+    yield* h.settle
+  })
+
+  it.live("goes back only once a cached worker is listening", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        h.attaching.held = ["kept-W Network.enable"]
+        yield* leftWithWorker(h)
+        yield* attachWorker(h, "W", "kept-W", "kept-child")
+        yield* back(h)
+        assert.isFalse(traversed(h))
+        yield* answerHeld(h, "kept-W")
+        assert.isTrue(traversed(h))
+      })
+    ))
+
+  /** An iframe with a request in flight and no worker, on a page with nothing to keep, which is then left. */
+  const leftInFlight = Effect.fnUntraced(function*(h: Harness) {
+    h.attaching.held = ["kept-child Network.enable"]
+    yield* h.attachIframe("child", "T1")
+    yield* h.settle
+    yield* h.emit("Network.requestWillBeSent", { ...childSent(`${child}slow`), requestId: "slow" }, "child")
+    yield* leave(h)
+    yield* back(h)
+    assert.isFalse(traversed(h))
+  })
+
+  it.live("goes back only once a cached iframe with a request in flight is listening", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* leftInFlight(h)
+        yield* answerHeld(h, "kept-child")
+        assert.isTrue(traversed(h))
+      })
+    ))
+
+  it.live("goes back once the iframe it waits for is evicted", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* leftInFlight(h)
+        yield* detach(h, "kept-child")
+        yield* h.settle
+        assert.isTrue(traversed(h))
+      })
+    ))
+
+  it.live("goes back once a dialog is open, however long a cached iframe takes", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* leftInFlight(h)
+        yield* h.emit("Page.javascriptDialogOpening", {
+          url,
+          frameId: "T1",
+          message: "",
+          type: "alert",
+          hasBrowserHandler: false,
+          defaultPrompt: ""
+        })
+        yield* h.settle
+        assert.isTrue(traversed(h))
+      })
+    ))
+
+  it.live("goes back only once a worker attached again as its page is left a second time is listening", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        // The worker attached again as the page is left answers as `kept-W`
+        yield* leftTwice(h, () => h.attaching.held = ["kept-W Network.enable"])
+        yield* back(h)
+        assert.isFalse(traversed(h))
+        yield* answerHeld(h, "kept-W")
+        assert.isTrue(traversed(h))
+      })
+    ))
+
+  it.live("goes back at once, sending nothing else, where no setup is unfinished", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* leftWithWorker(h)
+        yield* attachWorker(h, "W", "kept-W", "kept-child")
+        const before = h.sent.length
+        yield* back(h)
+        assert.deepStrictEqual(h.sent.slice(before).map((command) => command.method), [
+          "Page.getNavigationHistory",
+          "Page.navigateToHistoryEntry"
+        ])
+      })
+    ))
 
   it.live("hears a cached iframe's worker as its page is left a second time", () =>
     run((h) =>

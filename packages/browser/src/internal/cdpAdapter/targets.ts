@@ -455,6 +455,7 @@ const attached = (
       // worker enables Network, and enabling it cannot replay request starts that have already happened.
       // A cached one isn't ready until the restore has set it up (`adoptWorkers`)
       if (kind === "worker" && (cached || !params.waitingForDebugger)) target.workerReady = Deferred.makeUnsafe()
+      if (cached) target.listening = Deferred.makeUnsafe()
       if (kind === "worker" && !params.waitingForDebugger) markRequestEventGap(state, target)
       const context = target.page?.context ?? (info.browserContextId === undefined
         ? undefined
@@ -551,6 +552,7 @@ const runWorkerGate = <E>(
       if (full && target.workerReady !== undefined) {
         Deferred.doneUnsafe(target.workerReady, Effect.void)
       }
+      if (target.listening !== undefined) Deferred.doneUnsafe(target.listening, Effect.void)
     }))
   )
 
@@ -626,6 +628,7 @@ const hasKeepsakes = (state: State, page: PageEntry): boolean => {
 
 const ask = (state: State, kept: KeptFrame): Effect.Effect<void> => {
   kept.asked = true
+  const asking = kept.asking = Deferred.makeUnsafe<void>()
   // On the page's session, which outlives that of an iframe cached along with this one
   const on = Protocol.on(kept.page.target.session)
   return Target.attachToTarget({ targetId: kept.targetId as Target.TargetID, flatten: true }).pipe(
@@ -646,9 +649,60 @@ const ask = (state: State, kept: KeptFrame): Effect.Effect<void> => {
           } else if (kept.idle?.key === kept.explicit) detachSurplus(state, kept)
           return state.buffer.flush
         }))
-    })
+    }),
+    Effect.ensuring(Deferred.succeed(asking, undefined))
   )
 }
+
+/**
+ * Waits until the sessions asked for on the iframes and workers of a page's cached documents are listening: each
+ * iframe's attach and setup, each cached worker's first setup, and what is attached again as a page is left again. A
+ * worker is reported before the answer that sets up what started it, so each round looks for those the last one
+ * reported. It ends early for what goes, and altogether once the page ends or a dialog is open. It can't hold back a
+ * page that goes back by itself.
+ */
+export const cachedListening = (state: State, page: PageEntry): Effect.Effect<void> =>
+  Effect.suspend(() => {
+    const seen = new Set<object>()
+    const until = (over: () => boolean) => state.buffer.waitFor(() => over() ? true : undefined)
+    const round: Effect.Effect<void> = Effect.suspend(() => {
+      const waiting: Array<Effect.Effect<unknown>> = []
+      const wait = (key: object, done: Effect.Effect<unknown>, gone: () => boolean) => {
+        if (seen.has(key)) return
+        seen.add(key)
+        waiting.push(Effect.raceFirst(done, until(gone)))
+      }
+      const listening = (target: TargetEntry, done: Effect.Effect<unknown>) =>
+        Effect.andThen(done, target.session.drainObserved)
+      for (const kept of state.keptFrames.values()) {
+        if (kept.page !== page) continue
+        if (kept.asking !== undefined && !Deferred.isDoneUnsafe(kept.asking)) {
+          wait(kept.asking, Deferred.await(kept.asking), () => state.keptFrames.get(kept.targetId) !== kept)
+        }
+        const target = kept.target
+        if (target === undefined || target.ended || target.cached !== true) continue
+        wait(target, listening(target, state.control.settled(target.session)), () => target.ended)
+        for (const answered of kept.recaching ?? []) {
+          if (Deferred.isDoneUnsafe(answered)) continue
+          wait(answered, listening(target, Deferred.await(answered)), () => target.ended)
+        }
+      }
+      for (const target of state.targets.values()) {
+        const done = target.listening
+        if (target.page !== page || target.cached !== true || target.ended || done === undefined) continue
+        wait(done, listening(target, Deferred.await(done)), () => target.ended)
+      }
+      if (waiting.length === 0) return Effect.void
+      return Effect.all(waiting, { concurrency: "unbounded", discard: true }).pipe(Effect.andThen(round))
+    })
+    return Effect.raceFirst(
+      round,
+      until(() =>
+        page.ended || page.target.ended ||
+        Array.from(state.obligations.values()).some((each) => each._tag === "Prompt" && each.target.page === page)
+      )
+    ).pipe(Effect.asVoid)
+  })
 
 /**
  * Attaches to the cached iframes that were left alone and now have something to keep, as after a route is added while
@@ -863,9 +917,16 @@ const cacheAgain = (state: State, kept: KeptFrame) => {
   for (const inside of state.keptFrames.values()) {
     if (inside.page === kept.page && inside.parentFrameId === kept.targetId) cacheAgain(state, inside)
   }
+  const recaching: Array<Deferred.Deferred<void>> = []
+  const answered = <A, E>(effect: Effect.Effect<A, E>) => {
+    const done = Deferred.makeUnsafe<void>()
+    recaching.push(done)
+    return effect.pipe(Effect.ignore, Effect.ensuring(Deferred.succeed(done, undefined)))
+  }
+  kept.recaching = recaching
   for (const targetId of endWorkers(state, target)) {
     state.buffer.later(
-      Target.attachToTarget({ targetId, flatten: true }).pipe(Protocol.on(target.session), Effect.ignore)
+      answered(Target.attachToTarget({ targetId, flatten: true }).pipe(Protocol.on(target.session)))
     )
   }
   dropInput(state, target)
@@ -886,10 +947,9 @@ const cacheAgain = (state: State, kept: KeptFrame) => {
       state.control.run(Effect.sync(() => {
         kept.tree = { frameTree: result.frameTree, received }
       }))
-    ),
-    Effect.ignore
+    )
   )
-  state.buffer.later(Effect.forkIn(read, state.cleanupScope))
+  state.buffer.later(Effect.forkIn(answered(read), state.cleanupScope))
 }
 
 /** Ends a dedicated worker's hold on evaluations in its realm (allocated in `attached`). */
@@ -1197,6 +1257,7 @@ const endTarget = (state: State, target: TargetEntry, reason: Protocol.SessionEn
   settled(state, target)
   if (reason.why === "connectionLost" || reason.why === "modelUnavailable") target.lost = true
   if (target.workerReady !== undefined) Deferred.doneUnsafe(target.workerReady, Effect.void)
+  if (target.listening !== undefined) Deferred.doneUnsafe(target.listening, Effect.void)
   Deferred.doneUnsafe(target.rendererChecked ??= Deferred.makeUnsafe(), Effect.void)
   release(target)
   interceptsWritten(target)

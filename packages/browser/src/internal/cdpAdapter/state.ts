@@ -190,6 +190,10 @@ export interface KeptFrame {
    * with the same document, itself or another, was left with a request in flight.
    */
   asked?: boolean | undefined
+  /** Done once the browser has answered the attach asked for. */
+  asking?: Deferred.Deferred<void> | undefined
+  /** Done as each attach of a worker, and the frame tree read, is answered after the iframe was cached again. */
+  recaching?: ReadonlyArray<Deferred.Deferred<void>> | undefined
   /**
    * The session Chromium attached the iframe with on restore, where Strider hadn't asked. One that ends while its
    * attach is still held leaves the iframe cached again.
@@ -286,6 +290,8 @@ export interface TargetEntry {
    * A cached worker's first setup doesn't finish it: the one at the restore does.
    */
   workerReady?: Deferred.Deferred<void> | undefined
+  /** For a cached worker: its first setup, which hears its requests, has finished, or the session has ended. */
+  listening?: Deferred.Deferred<void> | undefined
   /**
    * A matching request event may have gone unobserved on this session or one of its dedicated workers.
    * The missing IDs are unknown, so this lasts for the target session.
