@@ -748,6 +748,116 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
             assert.deepStrictEqual(told, ["waiting", "captured", "shown", "after"])
           }).pipe(Effect.scoped))
 
+        it.effect("a restored page and its iframes get the answers given while cached and after the restore", () =>
+          Effect.gen(function*() {
+            const { crossSite, origin } = yield* site
+            const page = yield* newPage
+            const keys = ["ok-cached", "no-cached", "ok-after", "no-after"]
+            // The page, its same-site iframe and its cross-site iframe
+            const documents = 3
+            const cached = yield* Deferred.make<void>()
+            const after = yield* Deferred.make<void>()
+            const started = yield* Deferred.make<void>()
+            const answered = yield* Deferred.make<void>()
+            const reported = yield* Deferred.make<void>()
+            const ran: Array<string> = []
+            let done = 0
+            const logged: Array<string> = []
+            const loggers = new Set(yield* Logger.CurrentLoggers)
+            loggers.add(Logger.make((entry) => {
+              if (!String(entry.message).includes(`Binding "answer"`)) return
+              logged.push(String(entry.cause))
+              if (logged.length === documents) Deferred.doneUnsafe(reported, Effect.void)
+            }))
+            yield* page.exposeBinding(
+              "answer",
+              { arguments: Schema.Tuple([Schema.String]), result: Schema.String },
+              ([key]) =>
+                Effect.suspend(() => {
+                  ran.push(key)
+                  return ran.length === keys.length * documents
+                    ? Deferred.succeed(started, undefined)
+                    : Effect.void
+                }).pipe(
+                  Effect.andThen(Deferred.await(key.endsWith("cached") ? cached : after)),
+                  Effect.andThen(Effect.suspend(() =>
+                    // The two given while cached, in each document
+                    key.endsWith("cached") && ++done === 2 * documents
+                      ? Deferred.succeed(answered, undefined)
+                      : Effect.void
+                  )),
+                  Effect.andThen(Effect.suspend(() =>
+                    key.startsWith("no") ? Effect.fail(`refused ${key}`) : Effect.succeed(`did ${key}`)
+                  ))
+                )
+            ).pipe(Effect.provideService(Logger.CurrentLoggers, loggers))
+            const inEach = yield* framed(page, origin, crossSite)
+            yield* inEach(() => {
+              ;(window as any).results = ["ok-cached", "no-cached", "ok-after", "no-after"].map((key) =>
+                (window as any).answer(key).then(
+                  (value: string) => `resolved ${value}`,
+                  (error: Error) => `rejected ${error.message}`
+                )
+              )
+              return "called"
+            })
+            yield* Deferred.await(started)
+            yield* leaveFromPage(page, fixtureUrl(origin, "other"))
+            yield* Deferred.succeed(cached, undefined)
+            yield* Deferred.await(answered)
+            // Each failure has found no document to reject
+            yield* Deferred.await(reported).pipe(Effect.timeout("5 seconds"))
+            assert.strictEqual(Option.getOrThrow(yield* page.back())._tag, "Restored")
+            yield* Deferred.succeed(after, undefined)
+            const got = yield* inEach(() =>
+              Promise.all(
+                ((window as any).results as Array<Promise<string>>).map((result) =>
+                  Promise.race([
+                    result,
+                    new Promise<string>((resolve) => setTimeout(resolve, 5000, "still waiting"))
+                  ])
+                )
+              ).then((results) => results.join(", "))
+            )
+            const each = "resolved did ok-cached, rejected refused no-cached, " +
+              "resolved did ok-after, rejected refused no-after"
+            assert.deepStrictEqual(got, [each, each, each])
+            assert.deepStrictEqual([...ran].sort(), keys.flatMap((key) => [key, key, key]).sort())
+            // Only the failures no document could be told of when they happened
+            assert.deepStrictEqual(logged.filter((cause) => !cause.includes("refused no-cached")), [])
+          }).pipe(Effect.scoped))
+
+        it.effect("a call still running through two restores of its page gets its answer", () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const page = yield* newPage
+            const started = yield* Deferred.make<void>()
+            const go = yield* Deferred.make<void>()
+            let calls = 0
+            yield* page.exposeBinding("slow", numbers, ([a, b]) =>
+              Effect.suspend(() => {
+                calls++
+                return Deferred.succeed(started, undefined)
+              }).pipe(Effect.andThen(Deferred.await(go)), Effect.as(a + b)))
+            yield* page.goto(fixtureUrl(origin, "<p>one</p>"), { waitUntil: "load" })
+            yield* page.evaluateInMainWorld(() => {
+              ;(window as any).waiting = (window as any).slow(2, 3).then((sum: number) => `resolved ${sum}`, String)
+            })
+            yield* Deferred.await(started)
+            for (let i = 0; i < 2; i++) {
+              yield* leaveFromPage(page, fixtureUrl(origin, "other"))
+              assert.strictEqual(Option.getOrThrow(yield* page.back())._tag, "Restored")
+            }
+            yield* Deferred.succeed(go, undefined)
+            const got = yield* page.evaluateInMainWorld(() =>
+              Promise.race([
+                (window as any).waiting as Promise<string>,
+                new Promise<string>((resolve) => setTimeout(resolve, 5000, "still waiting"))
+              ])
+            )
+            assert.deepStrictEqual([got, calls], ["resolved 5", 1])
+          }).pipe(Effect.scoped))
+
         it.effect("a restored page and its iframes get a binding added while the page was cached", () =>
           Effect.gen(function*() {
             const { crossSite, origin } = yield* site
