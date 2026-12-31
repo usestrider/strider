@@ -473,7 +473,26 @@ Adapter responsibilities:
     The destination cannot establish continuity alone. A distinct document request for the replacement
     identity establishes competition and splits it into a new logical navigation, whether it arrives after the
     identity's start or before it, when the start takes it as its own. Preserve the original request and single outcome across correlated identities;
-    reject starts older than an observed newer start or commit. Clear aliases when their
+    reject starts older than an observed newer start or commit, which change nothing.
+    A commit with no start, under an identity a command registered before its load started, can be the load the command
+    replaced. With such a load, which commits one document (or, for an error page, one that failed at that URL), the
+    commit takes neither the identity nor the command, and a start that arrives for an identity only a commit holds
+    takes it over.
+    Firefox keeps one navigation per tab: until a command's registered identity `M` finishes or a later command
+    replaces it, every start is labeled `M`. So a start under another identity `X` shows that `M` never starts, where
+    `M` was registered first: the command's reply, or an event under `M`, was received before the start. If `X` is another command's, it stays that
+    command's, and `M`'s command is superseded by it. Otherwise `M`'s command goes with `X` where `X` is at the URL the command loads (a `goto`'s own,
+    or for a `reload` the current document's), and is superseded by `X` elsewhere.
+    Firefox can drop the command's load for the replaced load's document. The command is then superseded by that load,
+    at that commit where its own request was aborted, and otherwise once the document has loaded and the page has
+    twice answered an evaluation with no start. A rejected evaluation is no answer, and the command waits to its
+    deadline.
+    Registration isn't always seen. A reply is applied after any start received in the same batch, even one received
+    after the reply. So with nothing received under `M`, or with several commands unanswered, the URL can be all there
+    is: a start at the URL a command loads is taken as its own (for a `reload` whose reply hasn't been read, the
+    current document's URL, where no other command waits for it), and a start at another URL leaves the command
+    waiting to its deadline, though Firefox may never start it.
+    Clear aliases when their
     navigation and outstanding command correlation end, and on context removal. Firefox can also commit the error
     page of a failed navigation it was still loading under the identity of the navigation that overlaps it, and then
     commit that navigation's own document under the same identity: an error page whose destination is the failed
