@@ -418,6 +418,8 @@ export interface TargetEntry {
     | undefined
   /** Each init script bundle's identifier in Chromium, by its key, written under `scriptLock`. */
   readonly scripts: Map<string, string>
+  /** The registrations whose scripts each of those bundles holds, by its identifier. */
+  scriptOwners?: Map<string, ReadonlyArray<Adapter.RegistrationId>> | undefined
   /**
    * The init script identifiers whose removal Chromium never answered, so may still be installed, written under
    * `scriptLock`: each write sends their removal again.

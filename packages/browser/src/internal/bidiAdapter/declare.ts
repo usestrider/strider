@@ -33,7 +33,6 @@ import { contextOf, navigableById, placement, reportingGone, scopeParams, type S
 import * as SystemAccess from "./systemAccess.ts"
 
 /** Where a document's preload scripts keep which of them ran. */
-const ranKey = "@usestrider/browser/initScripts/ran"
 
 let scriptLocks: WeakMap<State, Semaphore.Semaphore> | undefined
 
@@ -91,6 +90,18 @@ const removePreloads = Effect.fnUntraced(function*(state: State, scripts: State[
   state.unconfirmedPreloads = unconfirmed
   return retained
 })
+
+/** The key a session's preload scripts keep a document's record under, made once per session. */
+const recordKeys = new WeakMap<State, string>()
+
+const recordKey = (state: State) => {
+  let key = recordKeys.get(state)
+  if (key === undefined) {
+    key = `@usestrider/browser/initScripts/${crypto.randomUUID()}`
+    recordKeys.set(state, key)
+  }
+  return key
+}
 
 /** The secret a session's routing preload scripts find a document's shim with, made once per session. */
 const secrets = new WeakMap<State, string>()
@@ -159,8 +170,26 @@ const addRoutingScripts = Effect.fnUntraced(function*(
 })
 
 /**
+ * One init script's preload. Each is a preload of its own, so which scripts started and which ran without throwing
+ * is kept where the next can look: a script runs only after what it comes after ran, and once in a document, though a
+ * document created while the scripts are being registered again runs the old preload and the new one. Firefox runs
+ * preload scripts once in a window, so the record lives there.
+ */
+const preload = (key: string, id: Adapter.RegistrationId, source: string, after: Iterable<Adapter.RegistrationId>) => {
+  const record = `(globalThis[Symbol.for(${JSON.stringify(key)})] ??= { started: new Set(), ran: new Set() })`
+  const dependencies = JSON.stringify(Array.from(after))
+  const body = `try { ${source}\n;__strider_record__.ran.add(${JSON.stringify(id)}) } catch (error) { ` +
+    `typeof reportError === "function" ? reportError(error) : console.error(error) }`
+  return `() => { const __strider_record__ = ${record}; ` +
+    `if (!__strider_record__.started.has(${JSON.stringify(id)}) && ` +
+    `${dependencies}.every((id) => __strider_record__.ran.has(id))) ` +
+    `{ __strider_record__.started.add(${JSON.stringify(id)}); ${body} } }`
+}
+
+/**
  * Registers the preload scripts for the scopes in order, environment phase first and broader scopes first. Any
- * change registers them all again, which only affects documents created after it.
+ * change registers them all again, which only affects documents created after it. The new ones are added before the
+ * old are removed, so no document misses a script, and a script runs once in a document that runs both.
  */
 const reconcileScripts = Effect.fnUntraced(function*(state: State, declaring?: Adapter.RegistrationId) {
   const entries = state.registry.all()
@@ -196,16 +225,8 @@ const reconcileScripts = Effect.fnUntraced(function*(state: State, declaring?: A
       // Its page or context may have gone before the declaration is released
       const where = scopeParams(state, entry.scope)
       if (where === undefined) continue
-      // Each script is a preload of its own, so what ran is kept where the next can look: a script runs only
-      // after what it comes after ran without throwing
-      const ran = `(globalThis[Symbol.for(${JSON.stringify(ranKey)})] ??= new Set())`
-      const body = `try { ${entry.declaration.source}\n;${ran}.add(${JSON.stringify(entry.id)}) } catch (error) { ` +
-        `typeof reportError === "function" ? reportError(error) : console.error(error) }`
-      const gated = entry.declaration.after.length === 0
-        ? body
-        : `if (${JSON.stringify(entry.declaration.after)}.every((id) => ${ran}.has(id))) { ${body} }`
       const add = state.send(Script.addPreloadScript({
-        functionDeclaration: `() => { ${gated} }`,
+        functionDeclaration: preload(recordKey(state), entry.id, entry.declaration.source, entry.declaration.after),
         ...(entry.declaration.world._tag === "Isolated"
           ? { sandbox: WorldNames.wire(state.worlds, entry.declaration.world.name) }
           : {}),

@@ -4125,10 +4125,124 @@ describe("CDP crash session cleanup", () => {
       assert.isUndefined(child.missedScripts)
       assert.deepStrictEqual(
         sent.filter((command) => command.method.includes("ScriptToEvaluateOnNewDocument")).map((c) => c.method),
-        ["Page.removeScriptToEvaluateOnNewDocument", "Page.addScriptToEvaluateOnNewDocument"]
+        ["Page.addScriptToEvaluateOnNewDocument", "Page.removeScriptToEvaluateOnNewDocument"]
       )
-      assert.deepStrictEqual(sent[0]!.params, { identifier: firstIdentifier })
+      assert.deepStrictEqual(sent[1]!.params, { identifier: firstIdentifier })
       assert.strictEqual(child.scripts.size, 1)
+    }).pipe(Effect.scoped))
+
+  // A session whose init script commands are recorded, and fail where `failing` says
+  const scriptSession = Effect.fnUntraced(function*(
+    failing: (method: string) => Protocol.ProtocolError | undefined
+  ) {
+    let nextId = 1
+    const sent: Array<string> = []
+    const mock = {
+      ...session,
+      send: (command: Protocol.Command<string, unknown, unknown>) =>
+        Effect.suspend(() => {
+          if (!command.method.includes("ScriptToEvaluateOnNewDocument")) return Effect.succeed({})
+          const add = command.method === "Page.addScriptToEvaluateOnNewDocument"
+          const identifier = add ? `id-${nextId++}` : (command.params as { identifier: string }).identifier
+          sent.push(`${add ? "add" : "remove"} ${identifier}`)
+          const error = failing(add ? "add" : "remove")
+          return error === undefined ? Effect.succeed({ identifier }) : Effect.fail(error)
+        })
+    } as unknown as ProtocolClient.Session
+    const { state, page, target } = yield* withPage(mock)
+    ;(target as { page: State.PageEntry }).page = page
+    state.targets.set(mock, target)
+    state.targetsById.set(target.targetId, target)
+    const declare = (source: string, scope: Scope.Scope) =>
+      Declare.declare(state, { _tag: "Page", page: page.id }, {
+        _tag: "InitScript",
+        source,
+        world: { _tag: "Main" },
+        phase: "user",
+        workers: false,
+        timing: "beforeAuthorScript",
+        after: []
+      }).pipe(Scope.provide(scope))
+    return { sent, target, declare }
+  })
+
+  const rejected = new Protocol.ProtocolError({
+    reason: new Protocol.Rejected({
+      method: "Page.addScriptToEvaluateOnNewDocument",
+      reason: "InvalidArgument",
+      code: -32000,
+      description: "no"
+    })
+  })
+
+  it.effect("adds the new init script bundle before it removes the old one", () =>
+    Effect.gen(function*() {
+      const { declare, sent, target } = yield* scriptSession(() => undefined)
+      const kept = yield* Scope.make()
+      const released = yield* Scope.make()
+      yield* declare("window.a = 1", kept)
+      yield* declare("window.b = 1", released)
+      yield* Scope.close(released, Exit.void)
+      assert.deepStrictEqual(sent, ["add id-1", "add id-2", "remove id-1", "add id-3", "remove id-2"])
+      assert.deepStrictEqual([...target.scripts.values()], ["id-3"])
+      assert.strictEqual(target.unconfirmedScripts?.size, 0)
+    }).pipe(Effect.scoped))
+
+  it.effect("keeps the old init script bundle when adding a declaration's fails", () =>
+    Effect.gen(function*() {
+      let fail = false
+      const { declare, sent, target } = yield* scriptSession((method) =>
+        fail && method === "add" ? rejected : undefined
+      )
+      const scope = yield* Scope.make()
+      yield* declare("window.a = 1", scope)
+      fail = true
+      sent.length = 0
+      assert.isTrue(Exit.isFailure(yield* Effect.exit(declare("window.b = 1", scope))))
+      assert.isFalse(sent.includes("remove id-1"))
+      assert.deepStrictEqual([...target.scripts.values()], ["id-1"])
+    }).pipe(Effect.scoped))
+
+  it.effect("removes the old init script bundle when the add that releases a declaration fails", () =>
+    Effect.gen(function*() {
+      let fail = false
+      const { declare, sent, target } = yield* scriptSession((method) =>
+        fail && method === "add" ? rejected : undefined
+      )
+      const kept = yield* Scope.make()
+      const released = yield* Scope.make()
+      yield* declare("window.a = 1", kept)
+      yield* declare("window.b = 1", released)
+      fail = true
+      sent.length = 0
+      yield* Effect.exit(Scope.close(released, Exit.void))
+      assert.deepStrictEqual(sent.slice(0, 2), ["add id-3", "remove id-2"])
+      assert.strictEqual(target.scripts.size, 0)
+    }).pipe(Effect.scoped))
+
+  it.effect("sends an unanswered removal of an old init script bundle again on the next write", () =>
+    Effect.gen(function*() {
+      let silent = false
+      const { declare, sent, target } = yield* scriptSession((method) =>
+        silent && method === "remove"
+          ? new Protocol.ProtocolError({
+            reason: new Protocol.NoReply({
+              method: "Page.removeScriptToEvaluateOnNewDocument",
+              timeout: Duration.seconds(30)
+            })
+          })
+          : undefined
+      )
+      const scope = yield* Scope.make()
+      yield* declare("window.a = 1", scope)
+      silent = true
+      yield* Effect.exit(declare("window.b = 1", scope))
+      assert.deepStrictEqual([...target.unconfirmedScripts ?? []], ["id-1"])
+      silent = false
+      sent.length = 0
+      yield* declare("window.c = 1", scope)
+      assert.strictEqual(sent[0], "remove id-1")
+      assert.strictEqual(target.unconfirmedScripts?.size, 0)
     }).pipe(Effect.scoped))
 
   it.effect("preserves unapplied missed declarations when a second crash hits mid-reload", () =>
