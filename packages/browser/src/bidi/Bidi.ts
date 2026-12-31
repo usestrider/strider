@@ -25,7 +25,9 @@ import type * as Url from "../Url.ts"
  *
  * `endpoint` is taken as given, such as a grid's session URL. The connection starts a session and ends it when the
  * layer's scope closes; the pages that were open are observed, as an attached browser's are. The connection needs a
- * `WebSocketConstructor`, such as `NodeSocket.layerWebSocketConstructor` from `@effect/platform-node`.
+ * `WebSocketConstructor`, such as `NodeSocket.layerWebSocketConstructor` from `@effect/platform-node`. Once the
+ * connection's handshake has succeeded, a page whose script is busy as Strider connects reads as loading until the
+ * script ends, however long that takes.
  *
  * **Example** (Connecting to a remote grid)
  *

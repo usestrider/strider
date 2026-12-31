@@ -15,6 +15,7 @@ import * as Target from "../Target.ts"
 import * as Watchable from "../Watchable.ts"
 import * as Operation from "./operation.ts"
 import type * as Readable from "./readable.ts"
+import * as SetupWait from "./setupWait.ts"
 
 /** How to read a watchable from an entity's state. */
 export interface Source<S, A> {
@@ -29,6 +30,11 @@ export interface Source<S, A> {
    * it, and a wait it doesn't satisfy fails at once, since nothing else will.
    */
   readonly final?: ((state: S) => boolean) | undefined
+  /**
+   * Whether a page attached while already running still has its setup to answer: a `Timeout` that ends a wait
+   * meanwhile says so, whatever the predicate.
+   */
+  readonly unanswered?: ((state: S) => boolean) | undefined
   /** The entity, for `TargetGone`. */
   readonly target: Target.Description
   /** The operation a wait reports, such as `Page.status.waitFor`. */
@@ -46,7 +52,20 @@ const states = <S, A>(source: Source<S, A>) =>
     Stream.takeUntil((state) => Option.isSome(source.ended(state)) || source.final?.(state) === true)
   )
 
-/** A watchable over `source`. */
+/**
+ * Marks the operation of `record` as waiting on an unanswered page while the state says so, and then does nothing:
+ * run beside a wait, which ends it.
+ */
+const untilAnswered = <S, A>(
+  source: Source<S, A>,
+  unanswered: (state: S) => boolean,
+  record: Operation.Record
+) =>
+  SetupWait.awaitingAttachedBy(
+    record,
+    states(source).pipe(Stream.takeWhile(unanswered), Stream.runDrain)
+  ).pipe(Effect.andThen(Effect.never))
+
 /** A watchable over `source`: an effect, the read, with its members. */
 class WatchableImpl<S, A> extends Effectable.Class<A> implements Watchable.Watchable<A> {
   readonly "~@usestrider/browser/Watchable" = "~@usestrider/browser/Watchable" as const
@@ -87,7 +106,7 @@ class WatchableImpl<S, A> extends Effectable.Class<A> implements Watchable.Watch
     return Effect.gen(function*() {
       const record = yield* Operation.start(source.operation)
       const hint = () => Option.some("The value never satisfied the predicate; history lists what it was")
-      return yield* states(source).pipe(
+      const waiting = states(source).pipe(
         Stream.mapEffect((state): Effect.Effect<Option.Option<A>, Target.TargetGone | Watchable.Ended> => {
           const value = source.project(state)
           if (Option.isSome(value)) {
@@ -111,14 +130,18 @@ class WatchableImpl<S, A> extends Effectable.Class<A> implements Watchable.Watch
             : Effect.succeed(Option.none<A>())
         }),
         Stream.filterMap(Filter.fromPredicateOption((found: Option.Option<A>) => found)),
-        Stream.runHead,
-        (waiting) => record.bound(waiting, hint, "waitingForCondition"),
-        Effect.flatMap(Option.match({
-          onNone: () => Effect.fail(record.timeout(hint(), "waitingForCondition")),
-          onSome: Effect.succeed
-        })),
-        Operation.asStep(record)
+        Stream.runHead
       )
+      return yield* (source.unanswered === undefined
+        ? waiting
+        : Effect.raceFirst(waiting, untilAnswered(source, source.unanswered, record))).pipe(
+          (watched) => record.bound(watched, hint, "waitingForCondition"),
+          Effect.flatMap(Option.match({
+            onNone: () => Effect.fail(record.timeout(hint(), "waitingForCondition")),
+            onSome: Effect.succeed
+          })),
+          Operation.asStep(record)
+        )
     })
   }
 

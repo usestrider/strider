@@ -538,8 +538,10 @@ export const on: {
  * It applies to the commands sent here and outside an operation of `@usestrider/browser`, such as its cleanup.
  * Inside an operation, the operation's deadline replaces it: each command waits for its reply until the deadline.
  * The commands that set up a new page or worker wait at least until the deadline of the `newPage` or launch
- * waiting for it, and never less than this. A popup's setup, which no operation waits for, has this alone, but
- * a page the browser doesn't identify as a popup may wait as long as a `newPage` in flight in its context.
+ * waiting for it, and never less than this. A popup held for its setup, which no operation waits for, has this
+ * alone, but a page the browser doesn't identify as a popup may wait as long as a `newPage` in flight in its
+ * context. A page or iframe already running when Strider attached to a browser it didn't launch, a popup
+ * included, is set up with no limit, whatever this is: it waits until it answers or ends.
  * It runs on the live clock, as the browser does, so `TestClock` never moves it. `Duration.infinity` waits until
  * the reply arrives or the session ends.
  *
