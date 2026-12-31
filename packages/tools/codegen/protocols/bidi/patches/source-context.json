@@ -1,0 +1,24 @@
+{
+  "spec": "script.Source's context, where present, is a browsingContext.BrowsingContext, a text (editor's draft at f922e6a).",
+  "wire": "Firefox 158.0 sends context: null in the script.message events a window.open() popup's first documents send before the popup's browsingContext.contextCreated and script.realmCreated. So the member is nullable on the wire.",
+  "evidence": "Recorded 2026-12-31 from Firefox 158.0, headless on Linux: script.message {\"channel\":…,\"data\":{\"type\":\"object\",\"handle\":…},\"source\":{\"realm\":…,\"context\":null,\"userContext\":…}} twice, before contextCreated for the popup and realmCreated for that realm; and the same from a first realm of the popup that is destroyed without being announced. Undecodable, each ended the subscription the context's routes and bindings are served by.",
+  "operations": [
+    {
+      "op": "replace",
+      "path": "/shapes/script#Source/members/context/type",
+      "value": {
+        "_tag": "Union",
+        "members": [
+          {
+            "_tag": "Ref",
+            "shape": "browsingContext#BrowsingContext"
+          },
+          {
+            "_tag": "Literal",
+            "value": null
+          }
+        ]
+      }
+    }
+  ]
+}

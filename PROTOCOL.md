@@ -538,13 +538,21 @@ Adapter responsibilities:
   synchronously before sending `Runtime.removeBinding` (discarding parked calls and releasing parked or in-flight
   captures while keeping capture-marker suppression active until removal settles), and `webSocketGate` flushes parked
   bridge items only after `state.buffer.flush`. BiDi uses channel-valued arguments of
-  scoped preloads and immediate realm calls, parking `script.message` events whenever the realm is pending or not yet
-  delivered (including during `Preloads.defer` replay, bounded at 4096 per realm with overflow disowning parked
-  handles and failing the realm once delivered), draining parked captures, string messages, and realm-end
-  notifications in strict FIFO order through a single per-realm queue started from `FactBuffer.onDelivered` (with any
-  live message arriving while that queue is still draining queued behind it), dropping parked messages while disowning
-  parked object handles if a pending realm ends before commit, and disowning any still-pending parked, queued, or
-  `Preloads.defer` capture handles when the bridge scope closes.
+  scoped preloads and immediate realm calls, parking `script.message` events whenever the realm is unannounced,
+  pending, or not yet delivered (including during `Preloads.defer` replay). Firefox 158 sends the first messages of a
+  `window.open()` popup's documents before it announces their realms, with a null `source.context`. A realm holds at
+  most 4096 parked messages, and the unannounced realms at most 4096 among them. When those are full, the one parked
+  longest loses all of its own to make room, which is the sender if it is that one. A realm that loses a message to
+  either limit delivers none of them, its parked handles disowned, and fails once delivered. Parked captures, string
+  messages, and realm-end notifications drain in strict FIFO order through a single per-realm queue started from
+  `FactBuffer.onDelivered` (with any live message arriving while that queue is still draining queued behind it).
+  A realm that ends before it is announced is forgotten, with nothing to disown, since its handles end with it; one
+  that ends while pending, announced but never committed, has its parked messages dropped and its parked handles
+  disowned. The fold tells the bridges of each `script.realmDestroyed` it takes, a held context's too. It doesn't take every
+  one: a resync's snapshot covers some, and an overload discards queued events, so the shared limit gives way to newer
+  realms rather than relying on ended ones being forgotten. A held context
+  that claims a realm takes what was parked for it into its recording. Parked, queued, and `Preloads.defer` capture
+  handles still waiting when the bridge scope closes are disowned.
   An exposed function (`exposeBinding`) sends each call with its arguments, as the text of one message. On WebKit
   that text is a second console argument beside the object that marks the bridge, so it is read from the message
   itself, not from a document that may have gone.
