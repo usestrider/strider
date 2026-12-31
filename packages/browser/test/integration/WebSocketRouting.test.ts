@@ -1019,8 +1019,9 @@ for (const [name, backend] of backends) {
         60_000
       )
 
-      // Stock WebKit refuses popups, so only the backends that open them run this case.
-      if (name !== "WebKit") {
+      // Stock WebKit refuses popups. Firefox sends a script-opened popup's first messages before announcing it, so its
+      // route never reaches the host there.
+      if (name === "Chromium") {
         it.effect(
           "routes nothing in a popup opened as a context route's removal closes its socket",
           () =>
@@ -1118,19 +1119,22 @@ for (const [name, backend] of backends) {
               }
               const route = yield* page.routeWebSocket("**/ws-echo", answer("removed"), options)
               if (keep) yield* page.routeWebSocket("**/ws-kept", answer("kept"), options)
-              // Two timers, offset, each add an iframe every few milliseconds, at most 500 in all. Resolves once five are in.
+              // Two timers, offset, each add an iframe every few milliseconds until there are 60, and one goes on at a slower
+              // rate, at most 500 in all: a removal takes Firefox some 40 ms a document, so at the fast rate it would not
+              // return before the page stopped. Resolves once five are in.
               yield* page.evaluateInMainWorld(() =>
                 new Promise<void>((resolve) => {
                   const state = window as any
                   state.added = 0
-                  const add = () => {
+                  const add = (timer: number) => {
                     if (state.stop === true || state.added >= 500) return
                     document.body.append(document.createElement("iframe"))
                     if (++state.added === 5) resolve()
-                    setTimeout(add, 5)
+                    if (state.added < 60) setTimeout(add, 5, timer)
+                    else if (timer === 0) setTimeout(add, 25, timer)
                   }
-                  add()
-                  setTimeout(add, 2)
+                  add(0)
+                  setTimeout(add, 2, 1)
                 })
               )
               yield* route.remove
