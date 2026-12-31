@@ -8,7 +8,11 @@ import type * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import { contextKey, type Event, placement, type State, type TargetEntry, type WorkerEntry } from "./state.ts"
 
-type Installation = { readonly view: State; readonly registered: Set<string> }
+type Installation = {
+  readonly view: State
+  readonly registered: Set<string>
+  readonly bridges: ReadonlyArray<Adapter.HostBridge>
+}
 let installed: WeakMap<TargetEntry, Installation> | undefined
 let originals: WeakMap<State, State> | undefined
 let retired: WeakSet<Adapter.HostBridge> | undefined
@@ -32,10 +36,12 @@ export const prepare: (
   bridges: ReadonlyArray<Adapter.HostBridge>
 ) => Effect.Effect<void> = Effect.fnUntraced(
   function*(state: State, target: TargetEntry, bridges: ReadonlyArray<Adapter.HostBridge>) {
-    const closed = retired
-    if (closed !== undefined) bridges = bridges.filter((bridge) => !closed.has(bridge))
     const base = originals?.get(state) ?? state
     const previous = installed?.get(target)
+    // A bridge is heard until its own scope closes, not only while its script is registered: a document that ran the
+    // script just before it was unregistered still sends its reference, which removal needs
+    const closed = retired
+    bridges = [...new Set([...previous?.bridges ?? [], ...bridges])].filter((bridge) => !closed?.has(bridge))
     if (previous !== undefined) restore(base, target, previous)
     if (bridges.length === 0) {
       installed?.delete(target)
@@ -144,7 +150,7 @@ export const prepare: (
       }
     })
     originals.set(view, base)
-    installed.set(target, { view, registered })
+    installed.set(target, { view, registered, bridges })
     for (
       const event of [
         target.event,

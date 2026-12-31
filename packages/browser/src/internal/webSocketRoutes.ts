@@ -28,7 +28,7 @@ import * as InitScripts from "./initScripts.ts"
 import type * as Model from "./model.ts"
 import * as Operation from "./operation.ts"
 import * as Redaction from "./redaction.ts"
-import type * as Runtime from "./runtime.ts"
+import * as Runtime from "./runtime.ts"
 import * as UrlPattern from "./urlPattern.ts"
 import * as Watchable from "./watchable.ts"
 import * as Admission from "./webSocketAdmission.ts"
@@ -45,6 +45,60 @@ const installations = new WeakMap<
     users: Set<string>
   }>
 >()
+
+/**
+ * Takes a script out of each realm noticed of it, page by page, once its registration has ended: first those noticed
+ * so far, then, after the adapter has delivered what the browser sent, those noticed since. A page that doesn't answer
+ * is given up at its first realm, and those with a dialog open come last and together, so that several cost one wait.
+ */
+export const removeFromRealms = Effect.fnUntraced(function*(runtime: Runtime.Runtime, options: {
+  readonly pages: ReadonlyArray<Model.PageEntry>
+  /** The realms noticed, read again on each pass. */
+  readonly realms: () => Iterable<Target.RealmId>
+  readonly pageOf: (realm: Target.RealmId) => Model.PageEntry | undefined
+  /** Takes the script out of one realm, returning whether its page answered. */
+  readonly remove: (realm: Target.RealmId) => Effect.Effect<boolean>
+  /** How long, in milliseconds, a page still opening is waited for. */
+  readonly budget: number
+}) {
+  const clock = yield* BrowserClock.CurrentClock
+  const visited = new Set<Target.RealmId>()
+  const visit = Effect.fnUntraced(function*(owns: (page: Model.PageEntry | undefined) => boolean) {
+    for (const realm of options.realms()) {
+      if (visited.has(realm) || !owns(options.pageOf(realm))) continue
+      visited.add(realm)
+      if (!(yield* options.remove(realm))) return false
+    }
+    return true
+  })
+  const removeFrom = Effect.fnUntraced(function*(owner: Model.PageEntry) {
+    // A page still opening, such as a popup, has documents the model doesn't hold yet
+    yield* Runtime.openState(owner, Operation.idNow()).pipe(
+      BrowserClock.timeoutOn(clock, options.budget),
+      Effect.ignore
+    )
+    const its = (page: Model.PageEntry | undefined) => page === owner
+    if (!(yield* visit(its))) return
+    // A document can have run the script before the adapter has reported it: bring in what the browser has sent.
+    // Only after the first pass, so that a page that doesn't answer is waited for once.
+    yield* runtime.model.inPage(owner, runtime.model.adapter.settled(owner.id, Option.none())).pipe(
+      Effect.catchCause((cause) =>
+        Cause.hasInterruptsOnly(cause)
+          ? Effect.interrupt
+          : Handlers.report("WebSocket removal could not bring in new documents", cause)
+      )
+    )
+    yield* visit(its)
+  })
+  const blocked: Array<Model.PageEntry> = []
+  for (const each of options.pages) {
+    if (Option.isSome((yield* each.state.get).dialog)) blocked.push(each)
+    else yield* removeFrom(each)
+  }
+  yield* Effect.forEach(blocked, removeFrom, { concurrency: "unbounded", discard: true })
+  // What no listed page holds, such as a shared worker's realm
+  yield* visit((page) => page === undefined || !options.pages.includes(page))
+})
 
 /** The reference routing holds to a realm's script, which an observation of a loaded document joins. */
 export const installed = (entry: Model.ContextEntry, realm: Target.RealmId): Adapter.HandleId | undefined =>
@@ -191,6 +245,8 @@ export const register = <E, R>(
     const clock = yield* BrowserClock.CurrentClock
     const scope = yield* Scope.fork(yield* Effect.scope)
     const bridgeScope = yield* Scope.fork(scope)
+    // The init script's registration, which removal ends while the bridge still listens
+    const declarationScope = yield* Scope.fork(scope)
     const token = crypto.randomUUID()
     // Unrelated to the token: the page can see the binding's name until the shim captures it.
     const name = `__strider_ws_${crypto.randomUUID().replaceAll("-", "")}`
@@ -267,6 +323,8 @@ export const register = <E, R>(
     const owned = new Set<Incoming>()
     const incoming = yield* Queue.make<Incoming>({ capacity: 4096 })
     let live = true
+    // Whether a realm's reference to its script is kept: past `live`, so that removal gets those still arriving
+    let accepting = true
     const blocked = new Set<Target.RealmId>()
     const destroying = new Set<Target.RealmId>()
     const ownerClosedReason = (state?: RealmState | undefined): Target.CloseReason | undefined => {
@@ -937,7 +995,7 @@ export const register = <E, R>(
       scope: bridgeScope,
       captured: (realm, handle, isAlive) =>
         Effect.suspend(() => {
-          if (!live || destroying.has(realm) || isAlive?.() === false) {
+          if (!accepting || destroying.has(realm) || isAlive?.() === false) {
             return adapter.releaseHandles([handle])
           }
           realmState(realm)
@@ -1086,6 +1144,9 @@ export const register = <E, R>(
     )
     let tornDown: Deferred.Deferred<void> | undefined
     let retireOnTeardown = false
+    const unregister = Effect.suspend(() => Scope.close(declarationScope, Exit.void)).pipe(
+      Effect.catchCause((cause) => Handlers.report("WebSocket routing unregistration failed", cause))
+    )
     const retireTrackedRealms = () => {
       for (const state of realmStates.values()) {
         state.retired = true
@@ -1104,8 +1165,13 @@ export const register = <E, R>(
         const done = Deferred.makeUnsafe<void>()
         tornDown = done
         live = false
-        return Scope.close(bridgeScope, Exit.void).pipe(
-          Effect.catchCause((cause) => Handlers.report("WebSocket bridge teardown failed", cause)),
+        return unregister.pipe(
+          Effect.ensuring(Effect.suspend(() => {
+            accepting = false
+            return Scope.close(bridgeScope, Exit.void).pipe(
+              Effect.catchCause((cause) => Handlers.report("WebSocket bridge teardown failed", cause))
+            )
+          })),
           Effect.ensuring(
             Effect.gen(function*() {
               if (retireOnTeardown || ownerEnded()) retireTrackedRealms()
@@ -1142,10 +1208,13 @@ export const register = <E, R>(
       })
     const cleanup = Effect.gen(function*() {
       if (!live) return
+      // First, so that no document opened from here on runs the script. Until that's done the route keeps answering.
+      yield* unregister
       live = false
       const acknowledged = new Set<Target.RealmId>()
       const goneRealms = new Map<Target.RealmId, Target.CloseReason>()
-      for (const realm of realms) {
+      // Returns whether the realm's page answered
+      const removeFrom = Effect.fnUntraced(function*(realm: Target.RealmId) {
         const state = realmStates.get(realm)
         const removal = evaluate(realm, Shim.command(token, { type: "remove" }), state)
         const owner = state?.page ?? ownerPage(realm)
@@ -1166,9 +1235,21 @@ export const register = <E, R>(
                 state.retired = true
               }
             }
-          } else yield* Handlers.report("WebSocket routing cleanup could not confirm draining", result.cause)
+          } else {
+            yield* Handlers.report("WebSocket routing cleanup could not confirm draining", result.cause)
+            return false
+          }
         }
-      }
+        return true
+      })
+      yield* removeFromRealms(runtime, {
+        // Listed after unregistering, so that a popup opened until then is among them
+        pages: page === undefined ? (yield* entry.state.get).pages : [page],
+        realms: () => realms,
+        pageOf: (realm) => realmStates.get(realm)?.page ?? ownerPage(realm),
+        remove: removeFrom,
+        budget: Duration.toMillis(budget)
+      })
       for (const connection of connections.values()) {
         const gone = goneRealms.get(connection.realm)
         if (isRealmRetired(connection.realm, connection.realmState) || gone !== undefined) {
@@ -1217,7 +1298,7 @@ export const register = <E, R>(
         timing: options.timing ?? "beforeAuthorScript",
         after: [],
         hostBridge: bridge
-      }).pipe(Scope.provide(bridgeScope), Effect.mapError(mapped))
+      }).pipe(Scope.provide(declarationScope), Effect.mapError(mapped))
       // Install into already loaded documents as well as future ones. Existing sockets remain native.
       const current = yield* entry.state.get
       for (const each of current.pages) {
