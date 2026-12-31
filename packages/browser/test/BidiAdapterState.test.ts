@@ -12021,6 +12021,33 @@ const preloadBrowser = (unanswered: (source: string) => boolean = () => false) =
 
 const appends = (letter: string) => preload(`globalThis.order += '${letter}'`)
 
+it.effect("runs a new Firefox context script before page scripts after the add returns despite a lost removal reply", () =>
+  Effect.gen(function*() {
+    const { browser, root } = preloadBrowser()
+    let loseReply = false
+    const session = {
+      ...root,
+      send: (command: Protocol.Command<string, unknown, unknown>) =>
+        root.send(command).pipe(Effect.tap(() => {
+          if (!loseReply || command.method !== "script.removePreloadScript") return Effect.void
+          // Firefox removed the last page script, but its answer never arrived.
+          loseReply = false
+          return Effect.fail(
+            new Protocol.ProtocolError({
+              reason: new Protocol.NoReply({ method: command.method, timeout: Duration.seconds(5) })
+            })
+          )
+        }))
+    } as unknown as ProtocolClient.Session
+    const { state, page } = yield* withPage({}, {}, session)
+    const scope = { _tag: "Page", page: page.id } as const
+    yield* Declare.declare(state, scope, appends("a"))
+    yield* Declare.declare(state, scope, appends("b"))
+    loseReply = true
+    yield* Declare.declare(state, { _tag: "UserContext", context: page.context.id }, appends("c"))
+    assert.strictEqual(browser.open(), "cab")
+  }))
+
 it.effect("keeps the order of scripts where a Firefox preload removal goes unanswered", () =>
   Effect.gen(function*() {
     let silent = false
