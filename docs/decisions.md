@@ -2293,6 +2293,17 @@ interrupting on removal, which cut the handler off mid-decision, so the request 
 network without asking the routes below, still in force; and continuing the request when its handler is interrupted
 by a scope closing, which skips those routes the same way.
 
+## Removing a route or binding that runs handlers
+
+`remove` on a binding or a WebSocket route interrupts its running handlers, all at once, and separates two points:
+the registration being gone (unregistered, out of every document, its sockets closed, its name free), and its
+handlers having ended. A caller outside a handler gets the second. A caller in any handler gets the first: a handler
+waiting for its own end, from a finalizer that can't be interrupted, never returns, and neither do two that each
+remove the other's registration. Closing the scope the registration was made in waits for the handlers unless one of
+them is closing it, as `addLocatorHandler`'s does. Rejected: never waiting for the handlers, which is simpler and
+takes from a caller outside them what it is told today, that they have ended; and waiting only where the caller is
+not this registration's handler, which leaves the two-registration case stuck.
+
 ## A changed request is read beside the one the page made
 
 A `NetworkRequest` is published when the page sends it, before any route decides, and stays the request the page made.

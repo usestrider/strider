@@ -622,6 +622,11 @@ export interface Connection {
  *
  * Once it is removed, no document has the route, one opened while it was being removed included.
  *
+ * `remove` interrupts the handlers still running. Called outside a handler, it returns once they have ended. Called
+ * in a handler, of this registration or another, it returns once the route is gone, without waiting for them, and a
+ * handler of this route is interrupted by it, though its finalizers run on. Closing the route's scope waits for the
+ * handlers to end, unless one of them is closing it.
+ *
  * @stability unstable
  * @category models
  * @since 0.1.0
