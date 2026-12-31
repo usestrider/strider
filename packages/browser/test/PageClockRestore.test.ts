@@ -197,6 +197,29 @@ describe("PageClock restore", () => {
       assert.strictEqual(document.run("count"), 1)
     })))
 
+  it.effect("lets an earlier timer cancel a due frame when a cached clock moved and resumed", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const { cache, clock, document, restore } = setup()
+      document.run(`
+        const later = setTimeout
+        globalThis.requestAnimationFrame = f => later(() => f(performance.now()), 16)
+        globalThis.cancelAnimationFrame = clearTimeout
+      `)
+      yield* clock.install({ mode: "controlled", at: 1000 })
+      document.run(`
+        var fired = false
+        const id = requestAnimationFrame(() => { fired = true })
+        // A real frame can arrive while the clock yields to the page between these timers.
+        for (let i = 0; i < 40; i++) setTimeout(() => {}, 1)
+        setTimeout(() => cancelAnimationFrame(id), 2)
+      `)
+      yield* cache
+      yield* clock.adjust(1000)
+      yield* clock.resume
+      yield* restore
+      assert.strictEqual(document.run("fired"), false)
+    })))
+
   it.effect("runs a frame once when the cached clock passed its boundary before it paused", () =>
     Effect.scoped(Effect.gen(function*() {
       const { cache, clock, document, restore } = setup()
