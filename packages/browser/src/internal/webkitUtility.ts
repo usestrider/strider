@@ -156,7 +156,8 @@ export const source = String.raw`(() => {
   let batchId = 0
 
 
-  const serialize = (${Serializer.source})(constructorOf)
+  // With the Date read above: the helper reads the page's once
+  const serialize = (${Serializer.source})((name) => name === "Date" ? Date : constructorOf(name))
 
   // The decoder reads its constructors by name: these two shadow the ones above for it
   const deserialize = ((BigInt, Date) => ${Argument.decoder})(BigInt ?? missing("BigInt"), pageDate ?? missing("Date"))
