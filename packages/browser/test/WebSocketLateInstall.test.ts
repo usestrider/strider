@@ -21,6 +21,7 @@ const connected = Effect.gen(function*() {
   const browser = yield* makeBrowser
   const sent: Array<Sent> = []
   const held = yield* Deferred.make<Sent>()
+  const removed = yield* Deferred.make<Target.RealmId>()
   const realm = yield* Deferred.make<Target.RealmId>()
   const answer = (command: Sent, result: object) =>
     browser.receive({ id: command.id, sessionId: command.sessionId, result })
@@ -87,6 +88,8 @@ const connected = Effect.gen(function*() {
         Effect.tap(() =>
           fact._tag === "RealmAdded" && fact.kind._tag === "Window"
             ? Deferred.succeed(realm, fact.realm)
+            : fact._tag === "RealmRemoved"
+            ? Deferred.succeed(removed, fact.realm)
             : Effect.void
         )
       )
@@ -102,7 +105,7 @@ const connected = Effect.gen(function*() {
   })
   const main = yield* Deferred.await(realm)
   const page = yield* (yield* api.defaultContext.pages)[0]!.control
-  return { answer, browser, connection, held, page, realm: main, sent }
+  return { answer, browser, connection, held, page, realm: main, removed, sent }
 })
 
 const short = Effect.provideService(Protocol.CommandTimeout, Duration.millis(100))
@@ -152,4 +155,30 @@ it.live("stops following a call once its page goes", () =>
     assert.isUndefined(following.pollUnsafe(), "the command timeout ended the call")
     yield* browser.receive({ method: "Target.detachedFromTarget", params: { sessionId: "S1" } })
     assert.isTrue(Exit.isFailure(yield* Fiber.await(following)))
+  }).pipe(short, Effect.scoped))
+
+it.live("stops following a call once its realm goes", () =>
+  Effect.gen(function*() {
+    const { browser, connection, held, realm, removed } = yield* connected
+    const call: Adapter.EvaluationCall = {
+      functionDeclaration: "() => ({})",
+      arguments: [],
+      awaitPromise: false,
+      result: "handle",
+      userActivation: false
+    }
+    const following = yield* BoundedAdapter.following(
+      connection.evaluate(realm, call),
+      "the call into the page",
+      yield* Effect.scope
+    ).pipe(Effect.forkScoped)
+    yield* Deferred.await(held)
+    yield* browser.receive({
+      sessionId: "S1",
+      method: "Runtime.executionContextDestroyed",
+      params: { executionContextId: 1, executionContextUniqueId: "main" }
+    })
+    assert.strictEqual(yield* Deferred.await(removed), realm)
+    const ended = yield* Fiber.await(following).pipe(Effect.timeout("1 second"))
+    assert.isTrue(Exit.isFailure(ended))
   }).pipe(short, Effect.scoped))
