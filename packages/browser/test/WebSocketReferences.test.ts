@@ -275,6 +275,11 @@ for (const kind of ["route", "observation"] as const) {
         releaseHandles: () =>
           Effect.sync(() => {
             adapter.log.push("release")
+          }),
+        // The page that didn't answer isn't asked for what the browser has sent
+        settled: () =>
+          Effect.sync(() => {
+            adapter.log.push("round trip")
           })
       }
     )

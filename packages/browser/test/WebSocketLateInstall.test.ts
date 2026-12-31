@@ -1,0 +1,155 @@
+/** An installation the page answers after `Protocol.CommandTimeout`, on the CDP adapter, which has that limit. */
+import { assert, it } from "@effect/vitest"
+import { Deadline, type Target } from "@usestrider/browser"
+import * as Deferred from "effect/Deferred"
+import * as Duration from "effect/Duration"
+import * as Effect from "effect/Effect"
+import * as Exit from "effect/Exit"
+import * as Fiber from "effect/Fiber"
+import type * as Adapter from "../src/internal/adapter.ts"
+import * as BoundedAdapter from "../src/internal/boundedAdapter.ts"
+import * as BrowserImpl from "../src/internal/browser.ts"
+import * as CdpAdapter from "../src/internal/cdpAdapter.ts"
+import * as Model from "../src/internal/model.ts"
+import * as Protocol from "../src/protocol/Protocol.ts"
+import { makeBrowser, type Sent } from "./utils/FakeBrowser.ts"
+
+const url = "https://example.test/"
+
+/** A page on a CDP connection that answers everything but the first evaluation, which `held` gives to answer. */
+const connected = Effect.gen(function*() {
+  const browser = yield* makeBrowser
+  const sent: Array<Sent> = []
+  const held = yield* Deferred.make<Sent>()
+  const realm = yield* Deferred.make<Target.RealmId>()
+  const answer = (command: Sent, result: object) =>
+    browser.receive({ id: command.id, sessionId: command.sessionId, result })
+  yield* Effect.gen(function*() {
+    while (true) {
+      const command = yield* browser.next
+      sent.push(command)
+      if (command.method === "Runtime.callFunctionOn" && !Deferred.isDoneUnsafe(held)) {
+        yield* Deferred.succeed(held, command)
+        continue
+      }
+      if (command.method === "Runtime.enable") {
+        yield* browser.receive({
+          sessionId: command.sessionId,
+          method: "Runtime.executionContextCreated",
+          params: {
+            context: {
+              id: 1,
+              uniqueId: "main",
+              origin: url,
+              name: "",
+              auxData: { isDefault: true, type: "default", frameId: "T1" }
+            }
+          }
+        })
+      }
+      yield* answer(
+        command,
+        command.method === "Browser.getVersion"
+          ? {
+            protocolVersion: "1.3",
+            product: "Chrome/155.0.8059.79",
+            revision: "test",
+            userAgent: "HeadlessChrome",
+            jsVersion: "test"
+          }
+          : command.method === "Target.getBrowserContexts"
+          ? { browserContextIds: [] }
+          : command.method === "Page.getFrameTree"
+          ? {
+            frameTree: {
+              frame: { id: "T1", loaderId: "L1", url, securityOrigin: url, mimeType: "text/html" }
+            }
+          }
+          : command.method === "Page.createIsolatedWorld"
+          ? { executionContextId: 7 }
+          : command.method === "Page.addScriptToEvaluateOnNewDocument"
+          ? { identifier: "script" }
+          : command.method === "Runtime.evaluate"
+          ? { result: { type: "string", value: "complete" } }
+          : command.method === "Runtime.callFunctionOn"
+          ? { result: { type: "undefined" } }
+          : command.method === "Runtime.getIsolateId"
+          ? { id: "main" }
+          : {}
+      )
+    }
+  }).pipe(Effect.forkScoped)
+  const model = yield* Model.make()
+  const connection = yield* CdpAdapter.connect(browser.transport, {
+    ownership: "attached",
+    sink: (fact) =>
+      model.sink(fact).pipe(
+        Effect.tap(() =>
+          fact._tag === "RealmAdded" && fact.kind._tag === "Window"
+            ? Deferred.succeed(realm, fact.realm)
+            : Effect.void
+        )
+      )
+  })
+  const api = yield* BrowserImpl.make(yield* model.attach(connection))
+  yield* browser.receive({
+    method: "Target.attachedToTarget",
+    params: {
+      sessionId: "S1",
+      targetInfo: { targetId: "T1", type: "page", title: "", url, attached: true },
+      waitingForDebugger: false
+    }
+  })
+  const main = yield* Deferred.await(realm)
+  const page = yield* (yield* api.defaultContext.pages)[0]!.control
+  return { answer, browser, connection, held, page, realm: main, sent }
+})
+
+const short = Effect.provideService(Protocol.CommandTimeout, Duration.millis(100))
+
+it.live("takes a WebSocket route out of a document that answers long after the command timeout", () =>
+  Effect.gen(function*() {
+    const { answer, held, page, sent } = yield* connected
+    const registering = yield* page.routeWebSocket("**", (socket) => socket.fail, { implementation: "script" }).pipe(
+      Deadline.within("200 millis"),
+      Effect.flip,
+      Effect.forkScoped
+    )
+    const evaluation = yield* Deferred.await(held)
+    assert.isTrue(Deadline.isTimeout(yield* Fiber.join(registering)))
+    yield* Effect.sleep("300 millis")
+    const before = sent.length
+    yield* answer(evaluation, { result: { type: "object", objectId: "shim" } })
+    yield* Effect.sleep("300 millis")
+    const after = sent.slice(before)
+    assert.isTrue(
+      after.some((command) =>
+        command.method === "Runtime.callFunctionOn" &&
+        String(command.params?.functionDeclaration).includes("\"remove\"")
+      ),
+      JSON.stringify(after.map((command) => command.method))
+    )
+    assert.isTrue(after.some((command) => command.method === "Runtime.releaseObject"))
+  }).pipe(short, Effect.scoped))
+
+it.live("stops following a call once its page goes", () =>
+  Effect.gen(function*() {
+    const { browser, connection, held, realm } = yield* connected
+    const call: Adapter.EvaluationCall = {
+      functionDeclaration: "() => 1",
+      arguments: [],
+      awaitPromise: false,
+      result: "value",
+      userActivation: false
+    }
+    const following = yield* BoundedAdapter.following(
+      connection.evaluate(realm, call),
+      "the call into the page",
+      yield* Effect.scope
+    ).pipe(Effect.forkScoped)
+    yield* Deferred.await(held)
+    yield* Effect.sleep("300 millis")
+    assert.isUndefined(following.pollUnsafe(), "the command timeout ended the call")
+    yield* browser.receive({ method: "Target.detachedFromTarget", params: { sessionId: "S1" } })
+    assert.isTrue(Exit.isFailure(yield* Fiber.await(following)))
+  }).pipe(short, Effect.scoped))
