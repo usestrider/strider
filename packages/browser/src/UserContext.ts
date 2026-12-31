@@ -398,6 +398,10 @@ export interface UserContext extends ObservedUserContext {
    * whose pattern matches the URL of a `<link rel=preload>` stops the preload from loading at all, and no
    * request, response, or failure is reported for it.
    *
+   * A request sent from a `pagehide` handler, such as an analytics beacon, can go past the routes. In every browser
+   * they miss the ones sent as the page closes. On Chromium, such requests from a cross-site iframe can bypass routes
+   * when the page or the iframe navigates. Removing an iframe can also let its requests through, even on the same site.
+   *
    * The phase defaults to `"request"`. Response-only handlers require `{ phase: "response" }`, and
    * authentication handlers require `{ phase: "auth" }`. When options may omit the phase, the handler must
    * also handle `"request"`; union phases require a handler compatible with every possible phase.
@@ -539,6 +543,10 @@ export interface UserContext extends ObservedUserContext {
    * waiting. A name the page or its context already exposes fails with `NameTaken`. On WebKit, a new popup may run its first scripts before the binding arrives.
    * A document holds at most 4096 waiting calls per binding; the next one rejects. The name must be ASCII letters, digits, `_` or `$`, not starting with a digit (`/^[A-Za-z_$][\w$]*$/`), or the call fails with `InvalidInput`.
    *
+   * **Gotchas**
+   *
+   * A call made from a `pagehide` handler doesn't reach the host's handler, in any browser.
+   *
    * **Example** (Reading a value the test holds)
    *
    * ```ts import.meta.vitest
@@ -602,6 +610,11 @@ export interface UserContext extends ObservedUserContext {
    *   share a renderer, where only one value applies.
    * - On Chromium, a frame or popup that shared a renderer already emulating the locale can run the first scripts of
    *   a document on another site without it.
+   * - Settings may not cover what a page does in a `pagehide` handler. On Chromium, when a page or a cross-site iframe
+   *   navigates, requests from `pagehide` can lack the extra headers and use the browser's own user agent. When the
+   *   page navigates, scripts in `pagehide` can also read the browser's own language and color scheme. When the page
+   *   navigates or closes, requests from `pagehide` can reach the server even under `network: "offline"`. On Firefox
+   *   and WebKit, requests sent as the page closes go without `extraHTTPHeaders`.
    *
    * **Example** (Dark mode for every page)
    *
