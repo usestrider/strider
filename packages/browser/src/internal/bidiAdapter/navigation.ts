@@ -46,6 +46,7 @@ import {
   endCacheHold,
   endHeld,
   endNavigation,
+  endUnstarted,
   heldNoContent,
   reclaimPendingSandboxes,
   regainWindow,
@@ -169,7 +170,8 @@ const readiness = (
   readiness: "interactive" | "complete",
   params: BrowsingContext.NavigationInfo
 ) => {
-  const document = navigableOf(state, context)?.document
+  const navigable = navigableOf(state, context)
+  const document = navigable?.document
   if (document === undefined) return
   const navigation = bidi === null ? undefined : state.navigations.get(bidi)
   const startedAt = bidi === null ? undefined : navigation?.starts.get(bidi)
@@ -196,6 +198,8 @@ const readiness = (
     document.complete = true
     // A reload past the cache holds it until its document has loaded, with every frame the page created as it did
     releaseCacheHold(state, document.navigable, (hold) => hold.document === document.id)
+    const stale = navigable!.stale
+    if (stale?.document === document.id) state.buffer.later(askDropped(state, navigable!, stale))
   }
   state.buffer.emit({ _tag: "DocumentReadiness", document: document.id, readiness })
 }
@@ -211,10 +215,22 @@ const committed = (state: State, navigable: NavigableEntry, params: BrowsingCont
     navigable.document?.navigation === bidi && navigable.document.url === url &&
     !RestoredEvents.replaced(navigable.document)
   ) return
-  const isError = errorPage(url)
   const known = state.navigations.get(bidi)
+  const isError = errorPage(url)
   const bound = navigable.commandNavigations.has(bidi)
   const rejected = navigable.failedNavigation
+  const target = Kit.normalize(intended(url))
+  const failedHere = isError && rejected?.bidi !== undefined && rejected.bidi !== bidi &&
+    Kit.normalize(rejected.url) === target
+  const dropped = navigable.droppedStarts.delete(bidi)
+  // The replaced load commits one document
+  const replacedLoad = navigable.replaced?.documentCommitted === true ? undefined : navigable.replaced
+  if (known !== undefined) known.documentCommitted = true
+  // Firefox 158 registers a command's identity before its load starts, so a commit under an identity with no start
+  // received can be an earlier load's. With such a load to account for, it takes neither the identity nor the command
+  // waiting for it
+  const unstarted = params.navigation !== null && known === undefined && !dropped &&
+    (replacedLoad !== undefined || failedHere)
   const identifiedFailure = rejected !== undefined &&
     (rejected.bidi === bidi || (bidi !== null && rejected.aliases?.has(bidi)) ||
       (rejected.bidi === undefined && navigable.navigationCommands.size === 0 &&
@@ -241,7 +257,60 @@ const committed = (state: State, navigable: NavigableEntry, params: BrowsingCont
     known.committedOthersErrorPage = true
     return
   }
-  if (isError && known === undefined && !bound) {
+  // Firefox drops a command's load for the document of the one it replaced, when that commits after the command's
+  // request is out: it aborts the request, then commits the old document under the command's identity
+  const replaced = known?.overlaps
+  if (
+    !isError && known?.fromCommand === true && !known.ended && known.documentDropped !== undefined &&
+    replaced?.ended === true && replaced.destinations.has(target)
+  ) {
+    replaced.documentCommitted = true
+    const document = commit(
+      state,
+      navigable,
+      url,
+      originOf(url),
+      { _tag: "Navigation", navigation: replaced.id },
+      bidi,
+      "bidi:browsingContext.navigationCommitted"
+    )
+    document.startUrl = url
+    document.committedAt = params.timestamp
+    endNavigation(
+      state,
+      known,
+      { _tag: "Superseded", by: replaced.id },
+      "bidi:browsingContext.navigationCommitted"
+    )
+    return
+  }
+  // The load a waiting command replaced, or for an error page the one that failed, has had its one outcome
+  const earlier = !unstarted
+    ? undefined
+    : replacedLoad?.destinations.has(target) === true
+    ? replacedLoad.id
+    : failedHere
+    ? rejected.id
+    : undefined
+  if (earlier !== undefined) {
+    if (replacedLoad?.id === earlier) replacedLoad.documentCommitted = true
+    const document = commit(
+      state,
+      navigable,
+      url,
+      originOf(url),
+      { _tag: isError ? "ErrorPage" : "Navigation", navigation: earlier },
+      bidi,
+      "bidi:browsingContext.navigationCommitted"
+    )
+    document.committedAt = params.timestamp
+    if (rejected?.id === earlier) navigable.failedNavigation = undefined
+    if (waitingIds(navigable).size > 0) {
+      navigable.stale = { bidi, by: earlier, document: document.id, dropped: false }
+    }
+    return
+  }
+  if (isError && known === undefined && (unstarted || !bound)) {
     if (
       navigable.pendingTerminals.some((event) =>
         event.kind === "commit" && event.params.navigation === params.navigation
@@ -265,9 +334,18 @@ const committed = (state: State, navigable: NavigableEntry, params: BrowsingCont
     return
   }
   // A commit with no start seen is no evidence that it replaced the navigations in flight, nor that it is a
-  // command's: only the command's reply binds it (`commandNavigations`)
+  // command's: only the command's reply binds it (`commandNavigations`). While there is an earlier load to account
+  // for, one that isn't that load's is a navigation of its own, under no wire identity
   const navigation = known ??
-    startNavigation(state, navigable, bidi, intended(url), "crossDocument", false, null)
+    startNavigation(
+      state,
+      navigable,
+      unstarted ? `unstarted:${bidi}:${url}` : bidi,
+      intended(url),
+      "crossDocument",
+      false,
+      null
+    )
   const document = commit(
     state,
     navigable,
@@ -277,6 +355,10 @@ const committed = (state: State, navigable: NavigableEntry, params: BrowsingCont
     bidi,
     "bidi:browsingContext.navigationCommitted"
   )
+  // With no command to have taken it, the identity is only held until a start shows whose it is
+  if (known === undefined && !unstarted && !bound && !dropped && params.navigation !== null) {
+    navigation.commitOnly = true
+  }
   document.committedAt = params.timestamp
   if (navigable.page !== navigable) {
     const frames = navigable.page.restoring?.frames
@@ -310,6 +392,16 @@ const waitingCommands = (navigable: NavigableEntry): ReadonlyArray<PageNavigatio
   const waiting = waitingIds(navigable)
   // One whose request is already out replaces nothing: it was sent before the navigation it would replace
   return navigable.sentCommands.filter((id) => waiting.has(id) && !navigable.heldCommands.has(id))
+}
+
+/** Drops the record of an earlier load's commit with the command waiting on it, which gives up. */
+const dropStale = (navigable: NavigableEntry, id: PageNavigation.Id) => {
+  const stale = navigable.stale
+  if (stale === undefined) return
+  const bound = navigable.commandNavigations.get(stale.bidi)
+  if (bound === undefined ? navigable.expected.list.some((expected) => expected.id === id) : bound.id === id) {
+    navigable.stale = undefined
+  }
 }
 
 /** Records a navigate command as sent, dropping those that neither await a reply nor wait for a start. */
@@ -348,6 +440,8 @@ const failed = (
   const replacement = navigation.fetchFailed === undefined && !navigation.sameDocument
     ? navigation.interrupted?.by?.id ?? Kit.replacement(waiting, navigation.id)
     : undefined
+  // Firefox can commit the replaced load's document under the command's identity, so it is remembered
+  if (replacement !== undefined && waiting.includes(replacement) && !navigation.ended) navigable.replaced = navigation
   // With no cause and no command to replace it, another navigation may be about to start, such as the page's own
   if (
     replacement === undefined && !aborted && !navigation.ended && !navigation.sameDocument &&
@@ -399,7 +493,7 @@ const askPage = (state: State, navigable: NavigableEntry) =>
     resultOwnership: "none"
   })).pipe(
     Effect.exit,
-    Effect.andThen(Effect.suspend(() => state.root().drainObserved))
+    Effect.tap(() => Effect.suspend(() => state.root().drainObserved))
   )
 
 /** Ends an interrupted navigation now: superseded by the one that started after it, or else failed. */
@@ -532,14 +626,130 @@ const holdFailed = (state: State, navigable: NavigableEntry, held: HeldCommand, 
     )
   })
 
-const started = (state: State, navigable: NavigableEntry, params: BrowsingContext.NavigationInfo) => {
-  if (params.navigation === null || state.navigations.has(params.navigation)) return
+/**
+ * Firefox 158 keeps one navigation per tab, and a command registers its identity before its load starts: until that
+ * navigation finishes or a later command replaces it, every start is labeled with it. So once the command's identity
+ * is registered, a start under another one shows the command's never comes. The command goes with that start where it
+ * loads what the command would, and is otherwise superseded by it: the commands returned are.
+ */
+const followStart = (
+  navigable: NavigableEntry,
+  params: BrowsingContext.NavigationInfo,
+  received: number | undefined
+): ReadonlyArray<Kit.Expected> => {
+  // A start also shows that Firefox didn't drop a load for the document committed in its place
+  const stale = navigable.stale
+  navigable.stale = undefined
+  const bidi = params.navigation!
+  const url = Kit.normalize(intended(params.url ?? ""))
+  const current = navigable.document?.url
+  const atCurrent = current !== undefined && Kit.normalize(current) === url
+  // A reload reloads the document the frame has when Firefox gets to it
+  const loads = (expected: Kit.Expected) =>
+    expected.initiatedAs === "reload" ? atCurrent : Kit.normalize(expected.url) === url
+  // Those whose identity was registered before this start was received: by the reply, or by an event under it
+  const registered: Array<readonly [string | undefined, Kit.Expected]> = []
+  for (const [identity, expected] of navigable.commandNavigations) {
+    if (identity === bidi || navigable.droppedStarts.has(identity)) continue
+    if (
+      identity === stale?.bidi || expected.received === undefined || received === undefined ||
+      expected.received < received
+    ) registered.push([identity, expected])
+  }
+  // An event came under an identity no reply has named yet: it is the one unanswered command's
+  if (stale !== undefined && stale.bidi !== bidi && !navigable.commandNavigations.has(stale.bidi)) {
+    const unanswered = navigable.expected.list.filter((expected) =>
+      navigable.navigationCommands.has(expected.id) && !navigable.heldCommands.has(expected.id)
+    )
+    if (unanswered.length === 1) registered.push([undefined, unanswered[0]!])
+  }
+  if (navigable.commandNavigations.has(bidi)) return registered.map(([, expected]) => expected)
+  const index = registered.findLastIndex(([, expected]) => loads(expected))
+  if (index >= 0) {
+    const [[identity, expected]] = registered.splice(index, 1) as [(typeof registered)[number]]
+    if (identity === undefined) Kit.unexpect(navigable.expected, expected.id)
+    else navigable.commandNavigations.delete(identity)
+    navigable.commandNavigations.set(
+      bidi,
+      expected.initiatedAs === "reload" ? { ...expected, url: current! } : expected
+    )
+  } else if (atCurrent && !navigable.expected.list.some((expected) => Kit.normalize(expected.url) === url)) {
+    // With a reload's reply not read and nothing under its identity, the URL is all there is: an earlier load can have
+    // replaced the document since the reload was sent
+    const reload = navigable.expected.list.findIndex((expected) => expected.initiatedAs === "reload")
+    if (reload >= 0) navigable.expected.list[reload] = { ...navigable.expected.list[reload]!, url: current }
+  }
+  return registered.map(([, expected]) => expected)
+}
+
+/** Ends a command whose navigation Firefox never starts, for the one that superseded it. */
+const supersedeUnstarted = (
+  state: State,
+  navigable: NavigableEntry,
+  expected: Kit.Expected,
+  by: PageNavigation.Id,
+  evidence: string
+) => {
+  endUnstarted(state, navigable, expected, { _tag: "Superseded", by }, evidence)
+  const commandEnd = navigable.commandEnds.get(expected.id)
+  if (commandEnd !== undefined) Deferred.doneUnsafe(commandEnd, Effect.void)
+}
+
+/**
+ * Ends the command whose load Firefox dropped for an earlier load's document, once both are known: that no start is
+ * coming, and, from the command's reply, that the document committed under its identity.
+ */
+const endStale = (state: State, navigable: NavigableEntry) => {
+  const stale = navigable.stale
+  if (stale?.dropped !== true) return
+  const expected = navigable.commandNavigations.get(stale.bidi)
+  if (expected === undefined) return
+  navigable.stale = undefined
+  supersedeUnstarted(state, navigable, expected, stale.by, "bidi:browsingContext.load")
+}
+
+/**
+ * Asks the page, once its earlier load's document has loaded, whether the command's load still starts. A command sent
+ * before that document committed reaches the page's process before this question, and Firefox reports its start
+ * before the answer. A reload first asks Firefox's parent process about session history, so the page is asked again,
+ * after the parent has answered that.
+ */
+const askDropped = Effect.fnUntraced(
+  function*(state: State, navigable: NavigableEntry, stale: NonNullable<NavigableEntry["stale"]>) {
+    // A rejected evaluation is no answer: nothing is then proven, and the command waits on
+    if (Exit.isFailure(yield* askPage(state, navigable))) return
+    if (Exit.isFailure(yield* askPage(state, navigable))) return
+    yield* state.buffer.run(() => {
+      if (navigable.removed || navigable.stale !== stale) return
+      stale.dropped = true
+      endStale(state, navigable)
+    })
+  }
+)
+
+const started = (
+  state: State,
+  navigable: NavigableEntry,
+  params: BrowsingContext.NavigationInfo,
+  received: number | undefined
+) => {
+  if (params.navigation === null) return
+  // A start for an identity that only a commit holds shows that commit was an earlier load's
+  const held = state.navigations.get(params.navigation)
+  if (held !== undefined && held.commitOnly !== true) return
   const pending = [...new Set(navigable.navigations.values())].filter((entry) => !entry.ended && !entry.sameDocument)
   // Delivery can lag behind a newer start or a commit; old starts cannot replace newer work.
   if (
     (navigable.document?.committedAt !== undefined && params.timestamp < navigable.document.committedAt) ||
     pending.some((entry) => [...entry.starts.values()].some((timestamp) => params.timestamp < timestamp))
-  ) return
+  ) {
+    if (held === undefined) navigable.droppedStarts.add(params.navigation)
+    return
+  }
+  if (held !== undefined) {
+    state.navigations.delete(params.navigation)
+    held.navigable.navigations.delete(params.navigation)
+  }
   // Where nothing opens such a URL, Firefox reports this start and no end: its load stops at once, and BiDi has no
   // event for that. The load never touches the frame, so the navigation is reported whole and nothing else on the
   // frame changes. A command waiting for this URL keeps the start as its own, since it hears from its reply
@@ -622,6 +832,7 @@ const started = (state: State, navigable: NavigableEntry, params: BrowsingContex
     state.navigations.set(params.navigation, previous)
     return
   }
+  const superseded = closes ? [] : followStart(navigable, params, received)
   // A start that comes before the traversal's updates have been claimed shows they were the page's own, made on the
   // document being left
   if (!closes) navigable.restoring?.disown?.()
@@ -636,6 +847,9 @@ const started = (state: State, navigable: NavigableEntry, params: BrowsingContex
     closes
   )
   if (holding !== undefined) holding.navigation = navigation
+  for (const expected of superseded) {
+    supersedeUnstarted(state, navigable, expected, navigation.id, "bidi:browsingContext.navigationStarted")
+  }
   navigation.starts.set(params.navigation, params.timestamp)
   if (early !== undefined) {
     early.request.navigation = navigation
@@ -699,6 +913,7 @@ export const register = (handlers: Kit.Handlers<Event>) => {
     if (navigable === undefined) return
     // Only a command waiting as it was received can have replaced it, however late its identity resolves
     const waiting = waitingCommands(navigable)
+    if (params.navigation !== null) navigable.droppedStarts.delete(params.navigation)
     if (
       params.navigation !== null &&
       (state.navigations.has(params.navigation) || navigable.commandNavigations.has(params.navigation))
@@ -710,10 +925,10 @@ export const register = (handlers: Kit.Handlers<Event>) => {
     resolveTerminals(state, navigable)
   }
   return handlers
-    .on(BrowsingContext.navigationStarted, (params, { state }) => {
+    .on(BrowsingContext.navigationStarted, (params, { received, state }) => {
       const navigable = navigableOf(state, params.context)
       if (navigable === undefined) return
-      started(state, navigable, params)
+      started(state, navigable, params, received)
       resolveTerminals(state, navigable)
     })
     .on(BrowsingContext.navigationCommitted, (params, { state }) => {
@@ -813,14 +1028,20 @@ const sendNavigation = (
         navigable.navigationAmbiguous = true
       }
     }
-    return Effect.raceFirst(command, Effect.as(Deferred.await(ended), undefined)).pipe(
+    /** Where the reply was received, among the events */
+    let received: number | undefined
+    const answered = Effect.provideService(command, ProtocolClient.ReplyReceived, (sequence) => {
+      received = sequence
+    })
+    return Effect.raceFirst(answered, Effect.as(Deferred.await(ended), undefined)).pipe(
       Effect.tap((reply) =>
         state.buffer.run(() => {
           if (navigable.removed || reply === undefined || reply.navigation === null) return
           const index = navigable.expected.list.findIndex((expected) => expected.id === id)
           if (index < 0) return
           const [expected] = navigable.expected.list.splice(index, 1)
-          navigable.commandNavigations.set(reply.navigation, expected!)
+          navigable.commandNavigations.set(reply.navigation, { ...expected!, received })
+          endStale(state, navigable)
         })
       ),
       // The reply bypasses the fold worker: fold the events received before it, as its error path does
@@ -899,6 +1120,7 @@ const sendNavigation = (
       ),
       Effect.onInterrupt(() =>
         state.buffer.run(() => {
+          dropStale(navigable, id)
           Kit.unexpect(navigable.expected, id)
           navigable.heldCommands.delete(id)
           markNavigationAmbiguous()
@@ -911,6 +1133,8 @@ const sendNavigation = (
       Effect.ensuring(state.buffer.run(() => {
         navigable.navigationCommands.delete(id)
         navigable.commandEnds.delete(id)
+        // With no command left waiting, as after its error, no later one is the record's
+        if (waitingIds(navigable).size === 0) navigable.stale = undefined
         commandSettled(state, navigable, id)
         resolveTerminals(state, navigable)
         if (reconsiderRegain && !navigable.removed && !pending(navigable, id)) {
