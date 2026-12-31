@@ -7,6 +7,10 @@
  * - a page `newPage` asked for: the latest deadline of the `newPage` calls in flight in its user context, since the
  *   page is announced before the reply that says which call it is;
  * - a page or worker a launched browser already had: the launch's deadline;
+ * - a page or iframe that was already running when Strider attached to it (`running`): until it answers or ends. One
+ *   whose renderer a dialog or a busy script blocks answers once it is unblocked, and nothing attaches to it again
+ *   if its setup is given up. The events held meanwhile are capped (`protocolClient.ts`'s `Limits`), and the
+ *   connect's own handshake and its service and shared workers, which it waits for, keep the limit;
  * - anything else, such as a popup: `Protocol.CommandTimeout` alone. No operation asked for it, and its events are
  *   held in memory while its setup runs, so something has to end that.
  *
@@ -16,9 +20,24 @@
 import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
 import type * as MonotonicInstant from "../MonotonicInstant.ts"
+import * as Operation from "./operation.ts"
 import * as ProtocolClient from "./protocolClient.ts"
 
 export type Until = Option.Option<MonotonicInstant.MonotonicInstant>
+
+/** No limit: a setup command waits until it is answered or its session ends, whatever `Protocol.CommandTimeout` is. */
+const untilEnded: Until = Option.some(Number.POSITIVE_INFINITY as MonotonicInstant.MonotonicInstant)
+
+/** What a `Timeout` says of a wait for a page Strider attached to that hasn't answered since. */
+const unanswered =
+  "The page hasn't answered since Strider attached to it; a dialog may have been open then, or a script busy"
+
+/** Runs `self`, a wait for such a page: a `Timeout` that ends it says so. */
+export const awaitingAttached = <A, E, R>(self: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
+  Effect.flatMap(Operation.current, Option.match({
+    onNone: () => self,
+    onSome: (record) => record.awaitingPage(unanswered, self)
+  }))
 
 /**
  * How long past the waiter's deadline a setup command still waits, so that the waiter's deadline ends the wait, with
@@ -46,10 +65,12 @@ export const syncUntil = (until: Until) =>
 /** Who waits for a connection's new pages: its launch, and then its `newPage` calls. */
 export const make = () => {
   let launch: Until = Option.none()
+  let launched = false
   const creating = new Set<{ readonly context: string; readonly deadline: MonotonicInstant.MonotonicInstant }>()
   return {
     /** Run by a launch's handshake: what the browser already has is waited for until its deadline. */
     connecting: Effect.map(ProtocolClient.CommandDeadline, (deadline) => {
+      launched = true
       launch = Option.map(deadline, past)
     }),
     connected: () => {
@@ -68,6 +89,8 @@ export const make = () => {
       }),
     /** For a page or worker the launched browser already had. */
     atLaunch: (): Until => launch,
+    /** For a page or iframe already running as Strider attached to it; a launched browser's keeps the launch's. */
+    running: (): Until => launched ? launch : untilEnded,
     /** For a page `newPage` asked for, in `context`, or in any where the page's isn't known. */
     asked: (context?: string): Until => {
       let latest: MonotonicInstant.MonotonicInstant | undefined

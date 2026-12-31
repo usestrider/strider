@@ -1054,9 +1054,11 @@ export const addNavigable = (state: State, info: {
     undefined,
     "bidi:browsingContext.contextCreated"
   )
-  state.buffer.later(
-    askReadiness(state, document).pipe(SetupWait.waitingUntil(setupUntil(state, document.navigable)))
-  )
+  // A document already there as Strider attached may belong to a page that is blocked and answers only later
+  const readinessUntil = adopted
+    ? Option.orElse(state.setupWait.running(), () => state.setupWait.asked(document.navigable.context.id))
+    : setupUntil(state, document.navigable)
+  state.buffer.later(askReadiness(state, document).pipe(SetupWait.waitingUntil(readinessUntil)))
   // BiDi scopes declarations natively, so a new page is ready as it appears, but for Firefox's scripts-off
   // switch, which an observer sets outside BiDi: it is held, published and returned once the switch is confirmed off
   if (parent === undefined) {

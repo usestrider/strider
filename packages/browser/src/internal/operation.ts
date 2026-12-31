@@ -255,6 +255,8 @@ export class Record implements Operation.Operation {
   handlerHint: TimeoutHint | undefined = undefined
   /** The pending-navigation hint if the operation was interrupted while waiting for a navigation to end. */
   pendingNavigation: string | undefined = undefined
+  /** Set while the operation waits for a page that hasn't answered (`awaitingPage`). */
+  private unansweredPage: string | undefined = undefined
   readonly history: Array<Diagnostics.ObservedValue> = []
   readonly progress: Array<Diagnostics.StepEvidence> = []
   readonly name: string
@@ -452,6 +454,28 @@ export class Record implements Operation.Operation {
   }
 
   /**
+   * Runs `self`, a wait for a page that hasn't answered. A `Timeout` that ends it takes `hint`, in place of any
+   * other: whatever else the operation was about to do, this is what held it.
+   */
+  awaitingPage<A, E, R>(hint: string, self: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> {
+    return Effect.suspend(() => {
+      this.noteUnansweredPage(hint)
+      return Effect.onExit(self, (exit) =>
+        Effect.sync(() => {
+          // Kept where the deadline interrupted the wait, for the `Timeout` built next
+          if (Exit.isSuccess(exit) || !Cause.hasInterrupts(exit.cause) || this.left() > 0) {
+            this.noteUnansweredPage(undefined)
+          }
+        }))
+    })
+  }
+
+  private noteUnansweredPage(hint: string | undefined): void {
+    this.unansweredPage = hint
+    for (const parent of this.parents) parent.noteUnansweredPage(hint)
+  }
+
+  /**
    * The hint of a call that timed out in the current fiber: what this operation said it waits on there
    * (`waitingOn`), or else `own`.
    */
@@ -536,7 +560,9 @@ export class Record implements Operation.Operation {
   timeout(given: TimeoutHint, phase?: Phase, budget: Duration.Duration = this.budget.budget): Deadline.Timeout {
     // A hint noted from a step renders under this operation's own preset, which may be stricter than the step's
     const noted = this.unanswered?.hint
-    const hint: TimeoutHint = "preset" in given || Option.isSome(given) || noted === undefined
+    const hint: TimeoutHint = this.unansweredPage !== undefined
+      ? Option.some(this.unansweredPage)
+      : "preset" in given || Option.isSome(given) || noted === undefined
       ? given
       : "preset" in noted
       ? { preset: this.preset, values: noted.values }

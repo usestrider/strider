@@ -3,6 +3,7 @@
  * each document's state, is the model's already, so a page whose frames no one holds does no more work.
  */
 import * as Deferred from "effect/Deferred"
+import * as SetupWait from "./setupWait.ts"
 import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
 import * as Stream from "effect/Stream"
@@ -45,7 +46,9 @@ export interface Owner {
  */
 interface View {
   readonly page: Model.PageState
-  readonly frame: Option.Option<{ readonly url: Url.Url; readonly document: Option.Option<Target.DocumentId> }>
+  readonly frame: Option.Option<
+    { readonly url: Url.Url; readonly document: Option.Option<Target.DocumentId>; readonly adopted?: boolean | undefined }
+  >
   readonly document: Option.Option<Model.DocumentState>
 }
 
@@ -61,7 +64,9 @@ const frameIn = (owner: Owner, state: Model.PageState): View["frame"] => {
     }
   }
   const entry = state.frames.find((frame) => frame.id === owner.id)
-  return entry === undefined ? Option.none() : Option.some({ url: entry.url, document: entry.document })
+  return entry === undefined
+    ? Option.none()
+    : Option.some({ url: entry.url, document: entry.document, adopted: entry.adopted })
 }
 
 /** The page's state and the frame's current document's, together: a read of state the model already keeps. */
@@ -172,7 +177,7 @@ export const make = (owner: Owner): Frame.Frame => {
         )
         if ((yield* BrowserClock.left(at)) <= 0) return yield* Effect.fail<Evaluation.Failure>({ _tag: "Deadline" })
         type DocumentWait = { readonly _tag: "View"; readonly view: View } | { readonly _tag: "Navigating" }
-        const waited = yield* Effect.raceFirst(
+        const documented = Effect.raceFirst(
           state.changes.pipe(
             Stream.filter((each) =>
               Option.isNone(each.frame) || Option.isSome(pageEnded(each)) ||
@@ -182,7 +187,12 @@ export const make = (owner: Owner): Frame.Frame => {
             Effect.map(Option.map((view): DocumentWait => ({ _tag: "View", view })))
           ),
           Effect.as(Runtime.navigationPending(entry, frame), Option.some<DocumentWait>({ _tag: "Navigating" }))
-        ).pipe(
+        )
+        const unanswered = Option.exists(
+          state.getUnsafe().frame,
+          (each) => each.adopted === true && Option.isNone(each.document)
+        )
+        const waited = yield* (unanswered ? SetupWait.awaitingAttached(documented) : documented).pipe(
           BrowserClock.until(at),
           Effect.map(Option.flatten)
         )

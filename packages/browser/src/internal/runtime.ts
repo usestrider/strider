@@ -46,6 +46,7 @@ import * as Matrix from "./matrix.ts"
 import type * as Model from "./model.ts"
 import * as Navigated from "./navigated.ts"
 import * as Operation from "./operation.ts"
+import * as SetupWait from "./setupWait.ts"
 import * as Spans from "./spans.ts"
 
 /** The utility world the engine runs in. */
@@ -385,8 +386,8 @@ export const followDocuments = (
 }
 
 /** A page's open state, waiting while it is still opening; a closed page is gone. */
-export const openState = (page: Model.PageEntry, id: Diagnostics.OperationId) =>
-  page.state.changes.pipe(
+export const openState = (page: Model.PageEntry, id: Diagnostics.OperationId) => {
+  const opened = page.state.changes.pipe(
     Stream.map((state) => state.status),
     Stream.filter((status) => status._tag !== "Opening"),
     Stream.runHead,
@@ -406,6 +407,10 @@ export const openState = (page: Model.PageEntry, id: Diagnostics.OperationId) =>
         )
     })
   )
+  return Effect.suspend(() =>
+    page.adopted && page.state.getUnsafe().status._tag === "Opening" ? SetupWait.awaitingAttached(opened) : opened
+  )
+}
 
 const string = (value: string): Adapter.LocalValue => ({ _tag: "Value", value: { type: "string", value } })
 const number = (value: number): Adapter.LocalValue => ({ _tag: "Value", value: { type: "number", value } })

@@ -481,6 +481,8 @@ export interface PageEntry {
   readonly target: TargetEntry
   /** For a popup: the target id of the page that opened it, which may not be tracked. */
   readonly openerId?: string | undefined
+  /** Attached while already running, so it may be blocked and not answer its setup for as long as that lasts. */
+  readonly running?: boolean
   readonly ready: Deferred.Deferred<void, Adapter.AdapterError>
   /**
    * Done once the page's initial sync has the frame tree's reply: events received after it are folded, not
@@ -2151,7 +2153,12 @@ export const pageNow = (state: State, id: L1Target.NavigableId): Effect.Effect<P
 // close, or a decision on something already known, such as answering an open prompt, uses `pageNow`, since a sync
 // can hang.
 const synced = <A>(page: PageEntry, found: Effect.Effect<A, Adapter.AdapterError>) =>
-  Deferred.isDoneUnsafe(page.ready) ? found : Effect.andThen(Effect.ignore(Deferred.await(page.ready)), found)
+  Deferred.isDoneUnsafe(page.ready) ? found : Effect.andThen(
+    page.running
+      ? SetupWait.awaitingAttached(Effect.ignore(Deferred.await(page.ready)))
+      : Effect.ignore(Deferred.await(page.ready)),
+    found
+  )
 
 /** A page, once its initial sync is applied. */
 export const pageOf = (state: State, id: L1Target.NavigableId): Effect.Effect<PageEntry, Adapter.AdapterError> =>

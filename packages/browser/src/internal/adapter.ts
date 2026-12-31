@@ -284,6 +284,8 @@ export type Fact =
     readonly frame: Target.NavigableId
     readonly parent: Target.NavigableId
     readonly page: Target.NavigableId
+    /** Already running as Strider attached to it, so it may be blocked and have no document until it answers. */
+    readonly adopted?: true | undefined
   }
   | {
     readonly _tag: "NavigableRemoved"

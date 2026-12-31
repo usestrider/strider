@@ -218,7 +218,8 @@ const attached = (
         rendererChecked: Deferred.makeUnsafe(),
         closing: undefined,
         closeRequested: undefined,
-        ended: false
+        ended: false,
+        running: !params.waitingForDebugger
       }
       Object.assign(target, { page })
       state.targets.set(session, target)
@@ -240,11 +241,13 @@ const attached = (
           : { _tag: "Opened", opener: openerId },
         url: Urls.reported(info.url)
       })
-      const until = state.attachedAtConnect
-        ? state.setupWait.atLaunch()
-        : info.openerId === undefined
+      const asked = !state.attachedAtConnect && info.openerId === undefined
         ? state.setupWait.asked(context.id)
         : Option.none()
+      // Held for Strider, a page answers its setup; one already running may be blocked
+      const until = params.waitingForDebugger
+        ? (state.attachedAtConnect ? state.setupWait.atLaunch() : asked)
+        : Option.orElse(asked, () => state.setupWait.running())
       state.control.sync(
         session,
         SetupWait.syncUntil(until)(
@@ -282,7 +285,9 @@ const attached = (
         : undefined
       const created = newTarget(state, kind, info, session, known?.page ?? parentFrame?.page ?? parentPage, known)
       const frame = known ??
-        (parentFrame === undefined ? undefined : addFrame(state, info.targetId, parentFrame, created))
+        (parentFrame === undefined
+          ? undefined
+          : addFrame(state, info.targetId, parentFrame, created, !params.waitingForDebugger))
       const under = created.page === undefined ? undefined : state.navigables.get(created.page.id)?.document?.loaderId
       const target = { ...created, frame, attachedBy: parent, under }
       // Chromium's own attach of a restored iframe that was left alone
@@ -297,7 +302,11 @@ const attached = (
         frame.owner = target
         handOver(state, frame)
       }
-      const until = state.attachedAtConnect ? state.setupWait.atLaunch() : Option.none()
+      const until = !params.waitingForDebugger
+        ? state.setupWait.running()
+        : state.attachedAtConnect
+        ? state.setupWait.atLaunch()
+        : Option.none()
       state.control.sync(
         session,
         SetupWait.syncUntil(until)(gate(state, target, target.page, params.waitingForDebugger, false)),

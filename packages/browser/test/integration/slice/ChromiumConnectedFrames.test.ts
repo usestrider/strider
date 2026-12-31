@@ -75,6 +75,14 @@ const connect = (endpoint: string) =>
     Effect.map((context) => Context.get(context, Browser.Browser))
   )
 
+/** Checks that a call on what a dialog blocks times out, saying the page hasn't answered. */
+const unansweredByDialog = <A, E, R>(call: Effect.Effect<A, E, R>) =>
+  call.pipe(
+    Deadline.within("1 second"),
+    Effect.flip,
+    Effect.map((error) => assert.match(String(error), /hasn't answered since Strider attached.*dialog/i))
+  )
+
 describe("Chromium connected frames", () => {
   it.live(
     "a client that connects sees a page's existing same-site, cross-site, and nested frames",
@@ -218,8 +226,12 @@ describe("Chromium connected frames", () => {
           endpoint,
           fixtureUrl(origin, `<p>main</p>${alerts}`)
         )
-        yield* dismiss
         const page = yield* onlyPage(second)
+        yield* unansweredByDialog(page.evaluate(() => document.readyState))
+        yield* unansweredByDialog(page.goto(origin))
+        yield* unansweredByDialog(page.reload())
+        yield* unansweredByDialog(page.locator("p").readText)
+        yield* dismiss
         assert.strictEqual(
           yield* page.evaluate(() => document.readyState).pipe(Deadline.within("5 seconds")),
           "complete"
@@ -239,8 +251,13 @@ describe("Chromium connected frames", () => {
           endpoint,
           fixtureUrl(origin, frame(child))
         )
-        yield* dismiss
         const page = yield* onlyPage(second)
+        const blocked = yield* page.frames.waitFor((tree) => tree.children.length === 1).pipe(
+          Deadline.within("5 seconds")
+        )
+        const held = yield* page.frameById(blocked.children[0]!.id)
+        yield* unansweredByDialog(held.evaluate(() => document.readyState))
+        yield* dismiss
         const tree = yield* page.frames.waitFor((tree) => tree.children[0]?.url === child).pipe(
           Deadline.within("5 seconds")
         )
@@ -253,18 +270,4 @@ describe("Chromium connected frames", () => {
     timeout
   )
 
-  it.live(
-    "a call on a page whose dialog was open as the client connected times out and names the dialog",
-    () =>
-      Effect.gen(function*() {
-        const { origin } = yield* site
-        const { endpoint } = yield* startable.start
-        const { second } = yield* connectedPastDialog(endpoint, fixtureUrl(origin, `<p>main</p>${alerts}`))
-        const page = yield* onlyPage(second)
-        const error = yield* page.evaluate(() => document.readyState).pipe(Deadline.within("1 second"), Effect.flip)
-        assert.strictEqual(error._tag, "Timeout", String(error))
-        assert.match(error.message, /dialog/i)
-      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
-    timeout
-  )
 })

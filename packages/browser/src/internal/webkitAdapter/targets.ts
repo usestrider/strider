@@ -80,7 +80,7 @@ const pageProxyCreated = (state: State, params: Envelope.PageProxyCreatedParams)
   const launchedPopup = state.automation !== undefined && !state.attachedAtConnect && pending === 0
   if (launchedCreated) state.creating.set(params.browserContextId, pending - 1)
   // The counts above don't say which page is which, so any page announced during a `newPage` may be the one it asked for
-  const setupUntil = state.attachedAtConnect ? state.setupWait.atLaunch() : state.setupWait.asked(context.id)
+  const setupUntil = state.attachedAtConnect ? state.setupWait.running() : state.setupWait.asked(context.id)
   const page: PageEntry = {
     event: undefined as unknown as Event,
     setupUntil,

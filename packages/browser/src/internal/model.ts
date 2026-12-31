@@ -435,6 +435,8 @@ export interface FrameEntry {
   readonly id: Target.NavigableId
   readonly parent: Target.NavigableId
   readonly document: Option.Option<Target.DocumentId>
+  /** Attached while already running: until it has a document, it hasn't answered since. */
+  readonly adopted?: boolean | undefined
   readonly url: Url.Url
   /** Its name, as the backend reported it with its current document. */
   readonly name: Option.Option<string>
@@ -517,6 +519,8 @@ export interface PageEntry {
   readonly closed: Deferred.Deferred<Target.CloseReason>
   /** Input to one page is serialized (CONCEPTS.md §5). */
   readonly input: Semaphore.Semaphore
+  /** Already there as Strider attached, so it may be blocked and stay opening until it answers. */
+  readonly adopted: boolean
   /** Fill-guard cleanup holds and failure state guarding `input` across pending navigations. */
   readonly inputGuard: InputGuardState
   /**
