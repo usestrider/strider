@@ -258,7 +258,7 @@ export interface FoldControl {
   readonly sync: (
     session: Session,
     sync: Effect.Effect<Synced, unknown>,
-    live?: (method: string) => boolean
+    live?: (method: string, params: unknown) => boolean
   ) => void
   /**
    * Waits until every sync of the session started so far is done in the worker: its snapshot applied and the held

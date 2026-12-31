@@ -25707,6 +25707,19 @@ describe("CDP frames of a page the back/forward cache restores", () => {
     yield* leave(h)
   })
 
+  it.live("hears a cached iframe's worker while the iframe's own setup is unanswered", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        h.attaching.held = ["kept-child"]
+        yield* leftWithWorker(h)
+        yield* attachWorker(h, "W", "kept-W", "kept-child")
+        assert.include(to(h, "kept-W"), "Network.enable")
+        const id = yield* h.pendingRead
+        yield* h.browser.receive({ id, sessionId: "kept-child", result: {} })
+        yield* h.settle
+      })
+    ))
+
   it.live("keeps a cached iframe's worker attached after the next page has committed", () =>
     run((h) =>
       Effect.gen(function*() {

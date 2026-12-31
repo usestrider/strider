@@ -131,6 +131,13 @@ const initialProgress = (method: string) =>
 const crash = (method: string) => method === Inspector.targetCrashed.method
 const dialogsOrCrash = (method: string) => crash(method) || dialogs(method)
 const initialProgressOrCrash = (method: string) => crash(method) || initialProgress(method)
+/**
+ * What a cached iframe's session folds at once. Its dedicated worker's requests are heard only on a session enabled
+ * before the page is restored, so the worker's attach can't wait for the iframe's setup.
+ */
+const keptProgress = (method: string, params: unknown) =>
+  initialProgressOrCrash(method) || (method === Target.attachedToTarget.method &&
+    (params as Target.AttachedToTargetParams).targetInfo.type === "worker")
 
 const newTarget = (
   state: State,
@@ -744,7 +751,7 @@ const attachedKept = (
   state.control.sync(
     session,
     snapshot(state, target, kept.page, false, true, true, Effect.void, true).pipe(Effect.scoped),
-    initialProgressOrCrash
+    keptProgress
   )
   if (kept.restored === true) adopt(state, kept)
 }

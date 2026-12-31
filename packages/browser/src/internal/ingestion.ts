@@ -83,7 +83,7 @@ export interface Ingest {
    * held for the snapshot of a sync still pending to replace it: an end that gives the sync up skips them.
    */
   foldedThrough: number
-  liveDuringSync: ((method: string) => boolean) | undefined
+  liveDuringSync: ((method: string, params: unknown) => boolean) | undefined
   lastLiveDuringSync: number
   /** The events held for a sync, and among them the ends of children whose attach is held here. */
   held: Array<QueuedEvent | End>
@@ -569,7 +569,7 @@ export const make: (options: Options) => Effect.Effect<Ingestion, never, Scope.S
           }
           ingest.queuedEvents--
           ingest.queuedBytes -= work.bytes
-          if (ingest.holding && ingest.liveDuringSync?.(work.method)) {
+          if (ingest.holding && ingest.liveDuringSync?.(work.method, work.params)) {
             publish(work, yield* foldEvent(work))
             ingest.lastLiveDuringSync = work.received
             return
