@@ -222,10 +222,7 @@ export interface TargetEntry {
   hearing?: Tally | undefined
   /** The receive sequence after which {@link hearing} starts over, at the first message counted past it. */
   hearAfreshAfter?: number | undefined
-  /**
-   * Console calls, exceptions, `Log` entries, and the lifecycle and `documentOpened` events of a cached document, to
-   * fold once it is restored.
-   */
+  /** Console calls, exceptions, `Log` entries, and frame events of a cached document, to fold once it is restored. */
   heard?: Array<Deferrable> | undefined
   /** For an out-of-process frame: the loader of the page's document it attached under. */
   readonly under?: string | undefined

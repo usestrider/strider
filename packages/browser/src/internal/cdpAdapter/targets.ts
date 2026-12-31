@@ -622,8 +622,11 @@ const attachedKept = (
   if (kept.restored === true) adopt(state, kept)
 }
 
-/** Lists a restored iframe again, on the session kept for it. */
-const adopt = (state: State, kept: KeptFrame): boolean => {
+/**
+ * Lists a restored iframe again, on the session kept for it. What that session heard while cached is folded, or added
+ * to `heard` for the caller to fold among what else the restore kept.
+ */
+const adopt = (state: State, kept: KeptFrame, heard?: Array<Deferrable>): boolean => {
   const target = kept.target
   if (target === undefined) {
     kept.restored = true
@@ -651,13 +654,15 @@ const adopt = (state: State, kept: KeptFrame): boolean => {
     }
   }
   for (const context of Array.from(target.contexts?.values() ?? [])) context.fold()
-  for (const event of target.heard?.splice(0) ?? []) event.fold()
+  const said = target.heard?.splice(0) ?? []
+  if (heard === undefined) { for (const event of said) event.fold() }
+  else heard.push(...said)
   state.buffer.later(Effect.forkIn(applyMissedFocus(state, target), state.cleanupScope))
   return true
 }
 
 /** Lists the iframes kept for a restored document, an outer one before those inside it. */
-const adoptKept = (state: State, page: PageEntry, loaderId: string | undefined) => {
+const adoptKept = (state: State, page: PageEntry, loaderId: string | undefined, heard: Array<Deferrable>) => {
   const waiting = new Set(
     Array.from(state.keptFrames.values()).filter((kept) => kept.page === page && kept.loaderId === loaderId)
   )
@@ -665,7 +670,7 @@ const adoptKept = (state: State, page: PageEntry, loaderId: string | undefined) 
   while (progressed) {
     progressed = false
     for (const kept of waiting) {
-      if (!adopt(state, kept)) continue
+      if (!adopt(state, kept, heard)) continue
       waiting.delete(kept)
       progressed = true
     }
@@ -1032,6 +1037,14 @@ const endTarget = (state: State, target: TargetEntry, reason: Protocol.SessionEn
     }
   }
   if (target.kind === "iframe") {
+    // One that goes while still cached, as by moving to its parent's renderer during a restore, is never adopted: what
+    // it said of its frames folds with the rest of what the restore kept
+    if (target.cached === true) {
+      const heard = target.heard?.splice(0).filter((event) => event.frame !== undefined) ?? []
+      ;(target.page?.restoring ?? target.page?.incoming)?.unlisted.push(...heard)
+      // So that they fold rather than being kept again
+      target.cached = false
+    }
     if (target.kept !== undefined && state.keptFrames.get(target.targetId) === target.kept) {
       state.keptFrames.delete(target.targetId)
     }
@@ -1308,8 +1321,8 @@ export const restoreWorkers = (
  * Reads a restored document's frames. Chromium announces only the page's own commit: a same-site frame comes back
  * with its execution contexts alone, and the frame tree, which leaves out out-of-process frames, is what names it.
  * Those attach before the commit, and are attached once the tree's frames are in. Events about frames not yet listed,
- * `unlisted` since the incoming document took over among them, and contexts are kept meanwhile, and folded in the order
- * received once the tree's frames are listed. The effect returned ends once the frames are listed, those attached
+ * `unlisted` since the incoming document took over among them, contexts, and what the sessions kept for its cached iframes
+ * heard are kept meanwhile, and folded in the order received once the tree's frames are listed. The effect returned ends once the frames are listed, those attached
  * inside them included.
  */
 export const restoreFrames = (
@@ -1367,9 +1380,10 @@ export const restoreFrames = (
       for (const each of node.childFrames ?? []) list(each, child)
     }
     for (const each of tree.childFrames ?? []) list(each, frame)
-    adoptKept(state, page, document.loaderId)
-    // Across frames, in the order the changes happened. One about a frame that is never listed does nothing
-    for (const event of events) {
+    const heard: Array<Deferrable> = []
+    adoptKept(state, page, document.loaderId, heard)
+    // Across frames and sessions, in the order the changes happened. One about a frame that is never listed does nothing
+    for (const event of [...events, ...heard].sort((a, b) => a.received - b.received)) {
       if (!dropped.has(event)) event.fold()
     }
   }

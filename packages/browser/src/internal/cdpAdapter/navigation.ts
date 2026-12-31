@@ -106,18 +106,21 @@ const listRestored = (
   state.buffer.later(Effect.forkIn(work, state.cleanupScope))
 }
 
+type About = Pick<Deferrable, "frame" | "commits" | "restarts" | "attaches">
+
 /**
- * Keeps an event from the session of a cached iframe, whose frames aren't listed, to fold once it is restored. A
- * `pageshow` handler's can come before the page's session says anything of the restore. Whether it was.
+ * Keeps an event about a frame from the session of a cached iframe, whose frames aren't listed, to fold once it is
+ * restored, in the order received among all that the restore brings. A `pageshow` handler's can come before the page's
+ * session says anything of the restore. Whether it was.
  */
 const keepUntilRestored = <P>(
-  target: TargetEntry | undefined,
   params: P,
   event: Event,
-  handler: (params: P, event: Event) => void
+  handler: (params: P, event: Event) => void,
+  about: About
 ): boolean => {
-  if (target?.cached !== true) return false
-  ;(target.heard ??= []).push(deferred(params, event, handler))
+  if (event.target?.cached !== true) return false
+  ;(event.target.heard ??= []).push(deferred(params, event, handler, about))
   return true
 }
 
@@ -125,7 +128,7 @@ const keepUnlisted = <P>(
   params: P,
   event: Event,
   handler: (params: P, event: Event) => void,
-  about?: Pick<Deferrable, "frame" | "commits" | "restarts" | "attaches">
+  about?: About
 ): void => {
   const page = event.target?.page
   const unlisted = (page?.restoring ?? page?.incoming)?.unlisted
@@ -157,6 +160,7 @@ const attachFrame = (state: State, frameId: string, parent: FrameEntry, target: 
 export const register = (handlers: Kit.Handlers<Event>) =>
   handlers
     .on(Page.frameAttached, function attached(params, event) {
+      if (keepUntilRestored(params, event, attached, { frame: params.frameId, attaches: true })) return
       const { state, target } = event
       if (target === undefined || state.frames.has(params.frameId)) return
       const parent = state.frames.get(params.parentFrameId)
@@ -172,6 +176,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       )
     })
     .on(Page.frameDetached, function detached(params, event) {
+      if (keepUntilRestored(params, event, detached, { frame: params.frameId })) return
       const { state, received } = event
       const frame = state.frames.get(params.frameId)
       if (params.reason === "swap") return
@@ -180,6 +185,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       Moving.sync(state)
     })
     .on(Page.frameStartedNavigating, function started(params, event) {
+      if (keepUntilRestored(params, event, started, { frame: params.frameId })) return
       const { state, received } = event
       const frame = state.frames.get(params.frameId)
       if (frame === undefined) return keepUnlisted(params, event, started, { frame: params.frameId })
@@ -203,6 +209,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       }
     })
     .on(Page.frameStoppedLoading, function stopped(params, event) {
+      if (keepUntilRestored(params, event, stopped, { frame: params.frameId })) return
       const { state, received } = event
       const frame = state.frames.get(params.frameId)
       if (frame === undefined) return keepUnlisted(params, event, stopped, { frame: params.frameId })
@@ -229,6 +236,9 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       }
     })
     .on(Page.frameNavigated, function navigated(params, event) {
+      if (keepUntilRestored(params, event, navigated, { frame: params.frame.id, commits: params.frame.loaderId })) {
+        return
+      }
       const { state, target, received } = event
       if (target === undefined) return
       const f = params.frame
@@ -338,6 +348,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       foldKept()
     })
     .on(Page.navigatedWithinDocument, function moved(params, event) {
+      if (keepUntilRestored(params, event, moved, { frame: params.frameId })) return
       const { state, received } = event
       const frame = state.frames.get(params.frameId)
       const document = frame?.document
@@ -377,8 +388,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       )
     })
     .on(Page.documentOpened, function opened(params, event) {
-      const { state, target } = event
-      if (keepUntilRestored(target, params, event, opened)) return
+      if (keepUntilRestored(params, event, opened, { frame: params.frame.id, restarts: true })) return
+      const { state } = event
       const frame = state.frames.get(params.frame.id)
       const document = frame?.document
       if (frame === undefined || document === undefined) {
@@ -394,8 +405,9 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       documentOpened(state, document)
     })
     .on(Page.lifecycleEvent, function lifecycle(params, event) {
-      const { state, target } = event
-      if (keepUntilRestored(target, params, event, lifecycle)) return
+      const about = { frame: params.frameId, restarts: params.name === "init" }
+      if (keepUntilRestored(params, event, lifecycle, about)) return
+      const { state } = event
       const frame = state.frames.get(params.frameId)
       const document = frame?.document
       if (frame === undefined || document === undefined) {

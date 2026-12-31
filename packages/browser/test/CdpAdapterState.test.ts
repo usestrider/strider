@@ -24822,6 +24822,69 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       })
     ))
 
+  /** The `about:srcdoc` frame's readiness, among the facts since. */
+  const addedReadiness = (facts: ReadonlyArray<Adapter.Fact>) => {
+    const commit = facts.find((fact) => fact._tag === "DocumentCommitted" && fact.url === "about:srcdoc")
+    return commit?._tag !== "DocumentCommitted" ?
+      undefined :
+      facts.flatMap((fact) =>
+        fact._tag === "DocumentReadiness" && fact.document === commit.document ? [fact.readiness] : []
+      )
+  }
+
+  it.live("lists a frame a kept iframe's pageshow adds before the page clears contexts", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* cached(h)
+        const since = h.facts.length
+        yield* h.emit("Page.frameStartedNavigating", {
+          frameId: "T1",
+          loaderId: "traversal",
+          url,
+          navigationType: "historyDifferentDocument"
+        })
+        yield* h.emit("Target.attachedToTarget", {
+          sessionId: "again-child",
+          waitingForDebugger: false,
+          targetInfo: { targetId: "child", type: "iframe", title: "", url: child, attached: true, parentFrameId: "T1" }
+        })
+        yield* h.emit("Page.frameAttached", { frameId: "added", parentFrameId: "child" }, "kept-child")
+        yield* h.emit("Page.frameNavigated", {
+          frame: { ...frameInfo("added", "L3", "about:srcdoc"), parentId: "child" },
+          type: "Navigation"
+        }, "kept-child")
+        for (const name of ["DOMContentLoaded", "load"]) {
+          yield* h.emit("Page.lifecycleEvent", { frameId: "added", loaderId: "L3", name, timestamp: 1 }, "kept-child")
+        }
+        yield* h.emit("Runtime.executionContextsCleared", {})
+        yield* h.emit("Runtime.executionContextCreated", context(2, "T1"))
+        yield* h.restore
+        yield* h.settle
+        assert.deepStrictEqual(addedReadiness(h.facts.slice(since)), ["interactive", "complete"])
+      })
+    ))
+
+  it.live("keeps what a kept iframe said of a move to its parent's renderer before it was listed", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* cached(h)
+        h.trees.held = true
+        yield* goBack(h)
+        const since = h.facts.length
+        const moved = `${url}moved`
+        yield* h.emit("Page.frameStartedNavigating", {
+          frameId: "child",
+          loaderId: "moved",
+          url: moved,
+          navigationType: "differentDocument"
+        }, "kept-child")
+        yield* h.emit("Target.detachedFromTarget", { sessionId: "kept-child", targetId: "child" })
+        h.trees.current = tree(node("child", child))
+        yield* h.answerTree
+        assert.isTrue(h.facts.slice(since).some((fact) => fact._tag === "NavigationStarted" && fact.url === moved))
+      })
+    ))
+
   it.live("reports a frame added and loaded in a kept iframe during pageshow as complete", () =>
     run((h) =>
       Effect.gen(function*() {
