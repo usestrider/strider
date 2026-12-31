@@ -63,9 +63,10 @@ export const chromiumStartable = (
   })
 })
 
-/** Firefox with its remote agent, attached through its BiDi WebSocket. */
+/** Firefox with its remote agent, showing `url`, attached through its BiDi WebSocket. */
 export const firefoxStartable = (
-  attach: (endpoint: string) => Layer.Layer<Browser.Browser, unknown, Socket.WebSocketConstructor>
+  attach: (endpoint: string) => Layer.Layer<Browser.Browser, unknown, Socket.WebSocketConstructor>,
+  url = "about:blank"
 ): Startable => ({
   executable: firefox.executable,
   attach,
@@ -75,7 +76,7 @@ export const firefoxStartable = (
     yield* fs.writeFileString(`${dir}/user.js`, FirefoxLauncher.userJs(FirefoxLauncher.profilePrefs.automation))
     const launched = yield* Launch.spawn(
       firefox.executable,
-      ["--headless", "--remote-debugging-port=0", "--no-remote", "--profile", dir, "about:blank"],
+      ["--headless", "--remote-debugging-port=0", "--no-remote", "--profile", dir, url],
       dir,
       {}
     )
