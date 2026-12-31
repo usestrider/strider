@@ -820,9 +820,10 @@ const adoptKept = (state: State, page: PageEntry, loaderId: string | undefined, 
 
 /**
  * Ends the workers attached under a target whose document is cached again, the innermost first. Each is still
- * remembered as its document's, so the next restore attaches it anew.
+ * remembered as its document's. Returns the ones the target attached itself.
  */
 const endWorkers = (state: State, parent: TargetEntry) => {
+  const ended: Array<Target.TargetID> = []
   for (const worker of Array.from(state.targets.values())) {
     if (worker.kind !== "worker" || worker.attachedBy !== parent) continue
     endWorkers(state, worker)
@@ -831,12 +832,18 @@ const endWorkers = (state: State, parent: TargetEntry) => {
     endTarget(state, worker, new Protocol.SessionEnded({ why: "detached" }))
     if (owner !== undefined) state.workerOwners.set(worker.targetId as Target.TargetID, owner)
     state.buffer.later(Target.detachFromTarget({ sessionId }).pipe(Protocol.on(parent.session), Effect.ignore))
+    ended.push(worker.targetId as Target.TargetID)
   }
+  return ended
 }
 
 /**
  * A restored iframe's idle session detached: its page was left again, or the iframe moved to its parent's renderer. The
  * kept session, still attached, isn't told of a page being left; for a move, its own detach follows.
+ *
+ * Its dedicated workers' sessions, which would go on reporting their realms, are ended, and the workers are attached
+ * again on the kept session as cached ones, which hear their requests. A worker one of them started comes with its
+ * auto-attach. The attach fails for a worker that is gone, as when the iframe is moving.
  */
 const cacheAgain = (state: State, kept: KeptFrame) => {
   const target = kept.target
@@ -846,7 +853,11 @@ const cacheAgain = (state: State, kept: KeptFrame) => {
   for (const inside of state.keptFrames.values()) {
     if (inside.page === kept.page && inside.parentFrameId === kept.targetId) cacheAgain(state, inside)
   }
-  endWorkers(state, target)
+  for (const targetId of endWorkers(state, target)) {
+    state.buffer.later(
+      Target.attachToTarget({ targetId, flatten: true }).pipe(Protocol.on(target.session), Effect.ignore)
+    )
+  }
   dropInput(state, target)
   const frame = target.frame
   if (frame !== undefined && !frame.removed && frame.parent !== undefined && frame.owner === target) {

@@ -25118,7 +25118,11 @@ describe("CDP frames of a page the back/forward cache restores", () => {
         }
         if (command.method === "Target.attachToTarget") {
           const targetId = (command.params as { targetId: string }).targetId
-          const sessionId = `kept-${targetId}`
+          // A target asked for again gets a session of its own
+          const asked = sent.filter((each) =>
+            each.method === "Target.attachToTarget" && each.params.targetId === targetId
+          ).length
+          const sessionId = asked === 1 ? `kept-${targetId}` : `kept-${targetId}-${asked}`
           const answer = emit("Target.attachedToTarget", {
             sessionId,
             waitingForDebugger: false,
@@ -25717,6 +25721,107 @@ describe("CDP frames of a page the back/forward cache restores", () => {
         const id = yield* h.pendingRead
         yield* h.browser.receive({ id, sessionId: "kept-child", result: {} })
         yield* h.settle
+      })
+    ))
+
+  /** The workers listed now, by realm. */
+  const listedWorkers = (h: Harness) => {
+    const listed = new Set<unknown>()
+    for (const fact of h.facts) {
+      if (fact._tag === "RealmAdded" && fact.kind._tag === "Worker") listed.add(fact.realm)
+      else if (fact._tag === "RealmRemoved") listed.delete(fact.realm)
+    }
+    return listed.size
+  }
+  /** A worker's request, whose ExtraInfo comes on the session of the iframe it is in. */
+  const workerFetch = Effect.fnUntraced(function*(h: Harness, session: string, iframe: string, id: string) {
+    yield* h.emit("Network.requestWillBeSent", { ...childSent(`${child}${id}`), requestId: id, loaderId: "" }, session)
+    yield* h.emit(
+      "Network.requestWillBeSentExtraInfo",
+      { requestId: id, associatedCookies: [], headers: {}, connectTiming: { requestTime: 0 } },
+      iframe
+    )
+    yield* h.settle
+  })
+  /** The page restored once with the cross-site iframe's worker, which then fetches `second`, and left again. */
+  const leftTwice = Effect.fnUntraced(function*(h: Harness, leaving?: () => void) {
+    h.attaching.replays["first-W Runtime.enable"] = [["Runtime.executionContextCreated", context(5, "")]]
+    yield* leftWithWorker(h)
+    yield* attachWorker(h, "W", "first-W", "kept-child")
+    yield* goBack(h)
+    assert.strictEqual(listedWorkers(h), 1)
+    yield* workerFetch(h, "first-W", "kept-child", "second")
+    leaving?.()
+    yield* leave(h, "again-child")
+    assert.strictEqual(listedWorkers(h), 0)
+  })
+  const attachesOfW = (h: Harness) => attaches(h).filter((command) => command.params.targetId === "W")
+  const answerSecond = Effect.fnUntraced(function*(h: Harness, session: string) {
+    const response = landedAs({ hasExtraInfo: false, fromDiskCache: false })
+    yield* h.emit("Network.responseReceived", {
+      ...response,
+      ...childFetch,
+      requestId: "second",
+      response: received({ ...response.response, url: `${child}second` })
+    }, session)
+    yield* h.emit("Network.loadingFinished", { requestId: "second", timestamp: 1, encodedDataLength: 4 }, session)
+    yield* h.settle
+  })
+
+  it.live("hears a cached iframe's worker as its page is left a second time", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        h.attaching.replays["kept-W Runtime.enable"] = [["Runtime.executionContextCreated", context(6, "")]]
+        yield* leftTwice(h)
+        assert.deepStrictEqual(attachesOfW(h).map((command) => command.sessionId), ["kept-child"])
+        assert.include(to(h, "kept-W"), "Network.enable")
+        assert.notInclude(to(h, "kept-W"), "Runtime.enable")
+        yield* goBack(h, "third-child")
+        yield* answerSecond(h, "kept-W")
+        assert.strictEqual(listedWorkers(h), 1)
+        assert.lengthOf(attachesOfW(h), 1)
+        assert.lengthOf(hopsTo(h, `${child}second`), 1)
+        assert.deepStrictEqual(finished(h), hopsTo(h, `${child}second`))
+      })
+    ))
+
+  it.live("keeps one session on a cached iframe's worker the restore asks for before the attach is answered", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* leftTwice(h, () => h.attaching.mode = "hold")
+        yield* goBack(h, "third-child")
+        for (const answer of h.attaching.answer) yield* answer
+        yield* h.settle
+        assert.lengthOf(attachesOfW(h), 2)
+        assert.include(detachedSessions(h), "kept-W-2")
+        assert.notInclude(detachedSessions(h), "kept-W")
+        assert.include(to(h, "kept-W"), "Runtime.enable")
+      })
+    ))
+
+  it.live("attaches a worker at the restore where attaching it again as it was cached fails", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* leftTwice(h, () => h.attaching.refuseTarget = "W")
+        h.attaching.refuseTarget = undefined
+        yield* goBack(h, "third-child")
+        assert.lengthOf(attachesOfW(h), 2)
+        assert.include(to(h, "kept-W-2"), "Runtime.enable")
+      })
+    ))
+
+  it.live("names the page on a request a restored iframe's worker sends before the restore commits", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* leftWithWorker(h)
+        yield* attachWorker(h, "W", "kept-W", "kept-child")
+        yield* h.leaveAndReturn
+        yield* workerFetch(h, "kept-W", "kept-child", "early")
+        const page = h.facts.flatMap((fact) => fact._tag === "PageAdded" ? [fact.page] : [])[0]
+        assert.deepStrictEqual(
+          h.facts.flatMap((fact) => fact._tag === "RequestSent" ? [fact.page] : []),
+          [page]
+        )
       })
     ))
 
