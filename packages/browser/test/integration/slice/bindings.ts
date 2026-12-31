@@ -143,6 +143,17 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
               ].map((value) => (window as any).readValue(value).catch((error: Error) => error.message))
             )
           )
+          // A proxy of one of these holds none of its contents, so it is refused
+          const proxied = yield* page.evaluateInMainWorld(() =>
+            Promise.all(
+              [new Proxy(new Map([[1, 2]]), {}), { at: new Proxy(new Date(0), {}) }]
+                .map((value) => (window as any).readValue(value).catch((error: Error) => error.message))
+            )
+          )
+          assert.include(proxied[0] as string, "args[0]")
+          assert.include(proxied[0] as string, "A proxy doesn't cross by value")
+          assert.include(proxied[1] as string, "args[0].at")
+          assert.include(proxied[1] as string, "A proxy doesn't cross by value")
           assert.deepStrictEqual(values, [
             { 0: "a", 1: "b" },
             {},

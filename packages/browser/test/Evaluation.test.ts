@@ -611,7 +611,7 @@ describe("Evaluation argument reconstruction", () => {
     assert.deepStrictEqual(result.value, { type: "regexp", value: { pattern: "x", flags: "g" } })
   })
 
-  it("counts every constructor of the language's, Intl's and WebAssembly's as one crossing by its own properties", () => {
+  it("counts every constructor of the language's, Intl's and WebAssembly's as one crossing by its own properties, but Map, Set, Date, and RegExp", () => {
     const refused = runInNewContext(`(() => {
       const helper = ${Utility.source}
       const found = []
@@ -628,7 +628,7 @@ describe("Evaluation argument reconstruction", () => {
       }
       return found
     })()`)
-    assert.deepStrictEqual(Array.from(refused), [])
+    assert.deepStrictEqual(Array.from(refused).sort(), ["Date: proxy", "Map: proxy", "RegExp: proxy", "Set: proxy"])
   })
 
   it("runs a check that throws only on a value that inherits a member of its kind", () => {

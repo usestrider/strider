@@ -112,7 +112,8 @@ export const source = String.raw`(constructorOf) => {
     "FinalizationRegistry Error EvalError RangeError ReferenceError SyntaxError TypeError URIError AggregateError " +
     "Iterator Collator DateTimeFormat DisplayNames DurationFormat ListFormat Locale NumberFormat PluralRules " +
     "RelativeTimeFormat Segmenter DataView Instant ZonedDateTime PlainDate PlainTime PlainDateTime PlainYearMonth " +
-    "PlainMonthDay Duration Memory Module Instance Table Global Tag Exception DisposableStack AsyncDisposableStack ArrayBuffer SharedArrayBuffer Suspending "
+    "PlainMonthDay Duration Memory Module Instance Table Global Tag Exception DisposableStack AsyncDisposableStack " +
+    "ArrayBuffer SharedArrayBuffer Suspending "
 
   // The nearest constructor of the browser's on the prototype chain, other than the root prototype's Object. A
   // user's class is written in script, unless it extends one of these, such as EventTarget.
@@ -155,6 +156,9 @@ export const source = String.raw`(constructorOf) => {
     if ("has" in prototype && "set" in prototype && holds(weakMapHas, value, "WeakMap")) return "weakmap"
     if ("has" in prototype && "add" in prototype && holds(weakSetHas, value, "WeakSet")) return "weakset"
     const builtin = builtinOf(value)
+    // A value that inherits from one of these but holds none of its contents, as a Proxy of one does, would cross as {}.
+    // A page can't tell a Proxy from an object made with Object.create, so both are refused as one
+    if (builtin === "Map" || builtin === "Set" || builtin === "Date" || builtin === "RegExp") return "proxy"
     const ownByProperties = builtin === undefined || language.includes(" " + builtin + " ")
     // A DataView is a view too, but crosses as an object
     if (isView(value) && builtin !== "DataView") return "typedarray"
