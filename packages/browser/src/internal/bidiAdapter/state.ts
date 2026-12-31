@@ -723,7 +723,8 @@ export interface State extends Kit.Ending {
   readonly realmEnds: Set<(realm: RealmEntry, reason: L1Target.CloseReason) => void>
   /**
    * What follows each `script.realmDestroyed` the fold takes, a held context's too, and one of a realm the model
-   * never had: what a host bridge parked for it is forgotten (`contexts.ts`).
+   * never had: what a host bridge parked for it is forgotten (`contexts.ts`). Not every destruction reaches the fold:
+   * a resync's snapshot covers some, and an overload discards queued events.
    */
   readonly realmDestructions: Set<(realm: Script.Realm) => void>
   /** What follows each realm a held context claims, once its creation is recorded (`preloads.ts`). */

@@ -19519,25 +19519,42 @@ for (const reads of ["before", "after"] as const) {
     }).pipe(Effect.scoped))
 }
 
-for (
-  const [bound, realms] of [["one realm's", ["early"]], ["all unannounced realms'", ["other", "early"]]] as const
-) {
-  it.effect(`fails a realm that loses a message to ${bound} bound, and delivers nothing of it`, () =>
-    Effect.gen(function*() {
-      const bridge = yield* unannouncedBridge()
-      // 4096 messages fill the bound, so the announced realm loses its last
-      for (let i = 0; i < 4095; i++) yield* bridge.message(bridge.string("kept"), realms[0])
-      yield* bridge.message(bridge.object("reference"))
-      yield* bridge.message(bridge.string("lost"))
-      yield* bridge.drain("read")
-      yield* bridge.announce
-      yield* bridge.drain("delivered")
-      yield* bridge.settle
-      assert.deepStrictEqual(bridge.received, [])
-      assert.deepStrictEqual(bridge.failures, [bridge.state.realms.get("early" as Script.Realm)!.id])
-      assert.deepStrictEqual(bridge.disowned, [{ handles: ["reference"], target: { realm: "early" } }])
-    }).pipe(Effect.scoped))
-}
+it.effect("fails a realm that loses a message to one realm's bound, and delivers nothing of it", () =>
+  Effect.gen(function*() {
+    const bridge = yield* unannouncedBridge()
+    // 4096 messages fill the bound, so the announced realm loses its last
+    for (let i = 0; i < 4095; i++) yield* bridge.message(bridge.string("kept"))
+    yield* bridge.message(bridge.object("reference"))
+    yield* bridge.message(bridge.string("lost"))
+    yield* bridge.drain("read")
+    yield* bridge.announce
+    yield* bridge.drain("delivered")
+    yield* bridge.settle
+    assert.deepStrictEqual(bridge.received, [])
+    assert.deepStrictEqual(bridge.failures, [bridge.state.realms.get("early" as Script.Realm)!.id])
+    assert.deepStrictEqual(bridge.disowned, [{ handles: ["reference"], target: { realm: "early" } }])
+  }).pipe(Effect.scoped))
+
+it.effect("gives up the realm parked longest when all unannounced realms' bound is full", () =>
+  Effect.gen(function*() {
+    const bridge = yield* unannouncedBridge()
+    yield* bridge.message(bridge.object("oldest"), "other")
+    for (let i = 0; i < 4095; i++) yield* bridge.message(bridge.string("kept"), "other")
+    yield* bridge.message(bridge.object("reference"))
+    yield* bridge.message(bridge.string("ready"))
+    yield* bridge.drain("read")
+    yield* bridge.announce
+    yield* bridge.browser.receive({
+      type: "event",
+      method: "script.realmCreated",
+      params: { realm: "other", type: "dedicated-worker", origin: "null", owners: [bridge.fixture.realm.bidi] }
+    })
+    yield* bridge.drain("delivered")
+    yield* bridge.settle
+    assert.deepStrictEqual(bridge.received, ["captured", "ready"])
+    assert.deepStrictEqual(bridge.failures, [bridge.state.realms.get("other" as Script.Realm)!.id])
+    assert.deepStrictEqual(bridge.disowned, [{ handles: ["oldest"], target: { realm: "other" } }])
+  }).pipe(Effect.scoped))
 
 it.effect("disowns what it keeps for an unannounced realm when the bridge closes", () =>
   Effect.gen(function*() {

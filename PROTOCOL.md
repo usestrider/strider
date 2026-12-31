@@ -541,13 +541,16 @@ Adapter responsibilities:
   scoped preloads and immediate realm calls, parking `script.message` events whenever the realm is unannounced,
   pending, or not yet delivered (including during `Preloads.defer` replay). Firefox 158 sends the first messages of a
   `window.open()` popup's documents before it announces their realms, with a null `source.context`. A realm holds at
-  most 4096 parked messages, and the unannounced realms at most 4096 among them; a realm that loses one to either
-  limit delivers none of them, its parked handles disowned, and fails once delivered. Parked captures, string
+  most 4096 parked messages, and the unannounced realms at most 4096 among them. When those are full, the one parked
+  longest loses all of its own to make room, which is the sender if it is that one. A realm that loses a message to
+  either limit delivers none of them, its parked handles disowned, and fails once delivered. Parked captures, string
   messages, and realm-end notifications drain in strict FIFO order through a single per-realm queue started from
   `FactBuffer.onDelivered` (with any live message arriving while that queue is still draining queued behind it).
   A realm that ends before it is announced is forgotten, with nothing to disown, since its handles end with it; one
   that ends while pending, announced but never committed, has its parked messages dropped and its parked handles
-  disowned. The fold tells the bridges of every `script.realmDestroyed`, a held context's too, and a held context
+  disowned. The fold tells the bridges of each `script.realmDestroyed` it takes, a held context's too. It doesn't take every
+  one: a resync's snapshot covers some, and an overload discards queued events, so the shared limit gives way to newer
+  realms rather than relying on ended ones being forgotten. A held context
   that claims a realm takes what was parked for it into its recording. Parked, queued, and `Preloads.defer` capture
   handles still waiting when the bridge scope closes are disowned.
   Installation returns a frozen routing holder rather than publishing one on the page global. Current-document

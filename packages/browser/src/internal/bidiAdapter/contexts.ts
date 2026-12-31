@@ -95,7 +95,7 @@ export const register = (handlers: Kit.Handlers<Event>) => {
     .guard((method, params, { received, state }) => {
       // What an ended restoration held goes first
       RestoredEvents.drain(state)
-      // Before a held context takes it, so every destruction is seen
+      // Before a held context takes it, so a held context's destructions are seen too
       if (method === "script.realmDestroyed") {
         const { realm } = params as Script.RealmDestroyedParameters
         for (const destroyed of state.realmDestructions) destroyed(realm)

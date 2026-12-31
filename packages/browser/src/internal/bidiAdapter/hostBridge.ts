@@ -10,16 +10,20 @@
  *   before commit, its parked messages are dropped and any parked object handles are disowned.
  * - One the model doesn't have yet: Firefox 158 sends the first messages of a `window.open()` popup's documents
  *   before it announces their realms, with a null context. If such a realm ends unannounced, its messages are
- *   forgotten, and nothing is disowned, since a handle ends with its realm. The fold tells of every destruction it
+ *   forgotten, and nothing is disowned, since a handle ends with its realm. The fold tells of each destruction it
  *   takes, a held context's too (`State.realmDestructions`), and the ended realm's id is remembered for a message
  *   read after it. A message from an ended realm, or from an old id of a realm a download replaced, is dropped.
+ *   The fold doesn't see every destruction: a resync's snapshot covers some, and an overload discards queued events,
+ *   so what an ended realm left may stay parked.
  *
  * A held context's messages go into its recording (`Preloads.defer`), to be replayed with its events or dropped
  * with them. When it claims a realm (`State.realmClaims`), what was parked for that realm before its creation moves
  * into the recording, right after the creation, so a realm's early and later messages share one fate.
  *
- * A realm holds at most 4096 parked messages, and the unannounced realms at most 4096 among them. A realm that loses
- * one to either bound delivers none and fails once it's delivered, since its later messages can rest on a lost one.
+ * A realm holds at most 4096 parked messages, and the unannounced realms at most 4096 among them: when those are
+ * full, the one parked longest loses all of its own to make room, which is the sender if it is that one. A realm that
+ * loses a message to either bound delivers none and fails once it's delivered, since its later messages can rest on a
+ * lost one.
  * If the bridge scope closes while object captures are still parked, queued, or deferred in `Preloads.defer`, those
  * root-owned handles are disowned too.
  */
@@ -204,12 +208,27 @@ export const prepare = Effect.fnUntraced(
       }
     }
     const flushOnDelivered = (realm: RealmEntry): void => flushRealm(realm, "later")
-    const unannouncedParked = () => {
+    /** Gives up a parked realm: nothing of it is delivered, and it fails if it ever is. */
+    const overflow = (bidi: Script.Realm, bucket: ParkedRealm, handles = parkedHandles(bucket.messages)) => {
+      bucket.messages.length = 0
+      bucket.overflow = true
+      disownHandles(state, bidi, handles)
+    }
+    /**
+     * The unannounced realm parked longest, if the unannounced ones hold all they may. One that ended and only waits
+     * to be delivered is neither counted nor given up.
+     */
+    const oldestIfFull = () => {
       let count = 0
+      let oldest: readonly [Script.Realm, ParkedRealm] | undefined
       for (const [bidi, bucket] of parked) {
-        if (!state.realms.has(bidi as Script.Realm)) count += bucket.messages.length
+        if (state.realms.has(bidi as Script.Realm) || bucket.ended !== undefined || bucket.messages.length === 0) {
+          continue
+        }
+        oldest ??= [bidi as Script.Realm, bucket]
+        count += bucket.messages.length
       }
-      return count
+      return count >= maxParked ? oldest : undefined
     }
     const park = (event: Script.MessageParameters, deferred: boolean, unannounced: boolean): void => {
       const bidi = event.source.realm
@@ -218,12 +237,15 @@ export const prepare = Effect.fnUntraced(
         bucket = { messages: [], overflow: false }
         parked.set(bidi, bucket)
       }
-      if (bucket.overflow || bucket.messages.length >= maxParked || (unannounced && unannouncedParked() >= maxParked)) {
+      if (unannounced && !bucket.overflow && bucket.messages.length < maxParked) {
+        // The longest parked is the likeliest to have ended unseen, so it makes room, the sender too if it is that
+        const oldest = oldestIfFull()
+        if (oldest !== undefined) overflow(...oldest)
+      }
+      if (bucket.overflow || bucket.messages.length >= maxParked) {
         const handles = parkedHandles(bucket.messages)
         if (event.data.type === "object" && event.data.handle !== undefined) handles.push(event.data.handle)
-        bucket.messages.length = 0
-        bucket.overflow = true
-        disownHandles(state, bidi, handles)
+        overflow(bidi, bucket, handles)
         return
       }
       bucket.messages.push({ event, deferred })
