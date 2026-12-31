@@ -1,4 +1,5 @@
 import { assert, it } from "@effect/vitest"
+import { Browser, Target } from "@usestrider/browser"
 import * as Cause from "effect/Cause"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
@@ -133,7 +134,7 @@ it.effect("finishes binding removal called by the binding handler's finalizer", 
           assert.isTrue(
             getBridge().receive(
               Target.RealmId.make("realm"),
-              Effect.succeed(""),
+              Effect.succeed(JSON.stringify(["document", 1, { type: "array", value: [] }])),
               { _tag: "Frame", page, frame: page },
               { isAlive: () => true }
             )
@@ -141,17 +142,7 @@ it.effect("finishes binding removal called by the binding handler's finalizer", 
           yield* Deferred.await(started)
           yield* binding.remove
         }),
-      () =>
-        Effect.succeed({
-          _tag: "Value" as const,
-          value: {
-            type: "array" as const,
-            value: [{
-              type: "array" as const,
-              value: [{ type: "number" as const, value: 1 }, { type: "array" as const, value: [] }]
-            }]
-          }
-        }),
+      undefined,
       { capture: false }
     ).pipe(Effect.scoped, Effect.forkDetach)
     yield* Deferred.await(started)
