@@ -8051,7 +8051,15 @@ document.getElementById("form").addEventListener("submit", (event) => {
             const { crossSite, origin } = yield* site
             const child = fixtureUrl(
               crossSite,
-              `<iframe id="in" srcdoc="<p>in</p>"></iframe><script>let n = 0; onpageshow = event => {
+              `<iframe id="in" srcdoc="<p>in</p>"></iframe><iframe id="hidden" srcdoc="<p>hidden</p>"></iframe><script>let n = 0;
+              // Only as the restored page is left again
+              onpagehide = () => {
+                if (n !== 1) return
+                const hidden = document.getElementById("hidden")
+                hidden.contentWindow.console.log("hidden")
+                hidden.remove()
+              }
+              onpageshow = event => {
                 if (!event.persisted) return
                 n++
                 const added = document.createElement("iframe")
@@ -8084,7 +8092,14 @@ document.getElementById("form").addEventListener("submit", (event) => {
                 )
               })
               assert.deepStrictEqual(yield* restore(1), ["added 1", "existing 1", "after 1"])
-              assert.deepStrictEqual(yield* restore(2), ["added 1", "existing 1", "after 1", "added 2", "after 2"])
+              assert.deepStrictEqual(yield* restore(2), [
+                "added 1",
+                "existing 1",
+                "after 1",
+                "hidden",
+                "added 2",
+                "after 2"
+              ])
             }))
           }), timeout)
 
