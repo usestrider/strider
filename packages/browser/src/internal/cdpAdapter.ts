@@ -419,7 +419,8 @@ export const connect = Effect.fnUntraced(
           buffer,
           control,
           root: () => root,
-          release: Responses.release
+          release: Responses.release,
+          forgetting: Network.forgetting
         })
         return fold(state)
       }

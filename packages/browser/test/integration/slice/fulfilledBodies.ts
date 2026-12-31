@@ -1,4 +1,7 @@
-/** The bodies of responses a route fulfilled, read back through a response subscription. */
+/**
+ * The bodies of responses a route fulfilled, read back through a response subscription, and of a server's body that
+ * doesn't decode.
+ */
 import { assert, describe, layer } from "@effect/vitest"
 import { type Browser, NetworkResponse, Route } from "@usestrider/browser"
 import * as Effect from "effect/Effect"
@@ -17,6 +20,14 @@ const site = Effect.gen(function*() {
     if (request.url === "/styled") {
       response.writeHead(200, { "content-type": "text/html", "cache-control": "no-store" })
       response.end(`<link rel="stylesheet" href="/missing.css">`)
+    } else if (request.url === "/undecodable") {
+      // Says gzip and isn't, and is cacheable, so a browser can answer a second fetch from its cache
+      response.writeHead(200, {
+        "content-type": "text/plain",
+        "content-encoding": "gzip",
+        "cache-control": "max-age=600"
+      })
+      response.end("not gzip")
     } else {
       response.writeHead(200, { "content-type": "text/html", "cache-control": "no-store" })
       response.end(`<title>${request.url}</title>`)
@@ -217,6 +228,34 @@ export const fulfilledBodies = (name: string, backend: Layer.Layer<Browser.Brows
             const response = yield* responded
             assert.strictEqual(response.status, 404)
             assert.strictEqual(response.body, "fulfilled missing")
+          }),
+        timeout
+      )
+
+      it.effect(
+        "fails a server's body that doesn't decode as failed, fetched and then cached",
+        () =>
+          Effect.gen(function*() {
+            const origin = yield* site
+            const page = yield* SharedContext.newPage
+            yield* page.goto(`${origin}/start`, { waitUntil: "load" })
+            for (let fetched = 0; fetched < 2; fetched++) {
+              const responded = yield* NetworkResponse.next(page, {
+                url: `${origin}/undecodable`,
+                body: (message) => message.text
+              })
+              const read = yield* page.evaluateInMainWorld(() =>
+                fetch("/undecodable").then((r) => r.text()).catch(() => null)
+              )
+              // A browser that hands the page the bytes as they are hands the subscription the same
+              if (read !== null) {
+                assert.strictEqual((yield* responded).body, read)
+                continue
+              }
+              const error = yield* Effect.flip(responded)
+              assert(NetworkResponse.isResponseError(error))
+              assert.deepInclude(error.reason, { _tag: "BodyUnavailable", why: "failed" })
+            }
           }),
         timeout
       )

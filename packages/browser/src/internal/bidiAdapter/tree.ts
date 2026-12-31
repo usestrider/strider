@@ -448,6 +448,8 @@ export const removeNavigable = (
       if (request.challenge?.pendingContinue === true) request.challenge = undefined
       // A held challenge that was already continued or never paused did arrive before the page ended
       else settleChallenge(state, request)
+      // Firefox may report no end for it
+      if (!Deferred.isDoneUnsafe(request.finished)) state.retire(key)
     }
     for (const [key, context] of state.siteIcons) {
       if (context === navigable.bidi) state.siteIcons.delete(key)
