@@ -8,6 +8,7 @@ import * as Fiber from "effect/Fiber"
 import * as Scheduler from "effect/Scheduler"
 import * as Schema from "effect/Schema"
 import * as Scope from "effect/Scope"
+import * as TestClock from "effect/testing/TestClock"
 import * as DeclarationCleanup from "../src/internal/declarationCleanup.ts"
 import { harness } from "./utils/WebSocketHostHarness.ts"
 
@@ -115,20 +116,112 @@ it.effect("releases a binding payload accepted just before removal even if its f
     (getBridge) =>
       Effect.gen(function*() {
         const context = yield* Browser.newContext()
-        const binding = yield* context.exposeBinding("answer", { arguments: Schema.Tuple([]), result: Schema.Int }, () =>
-          Effect.succeed(42)
+        const binding = yield* context.exposeBinding(
+          "answer",
+          { arguments: Schema.Tuple([]), result: Schema.Int },
+          () => Effect.succeed(42)
         )
         const page = Target.NavigableId.make("page")
         let releases = 0
-        assert.isTrue(getBridge().receive(
-          Target.RealmId.make("realm"),
-          Effect.never,
-          { _tag: "Frame", page, frame: page },
-          { isAlive: () => true, release: Effect.sync(() => void releases++) }
-        ))
+        assert.isTrue(
+          getBridge().receive(
+            Target.RealmId.make("realm"),
+            Effect.never,
+            { _tag: "Frame", page, frame: page },
+            { isAlive: () => true, release: Effect.sync(() => void releases++) }
+          )
+        )
         yield* binding.remove
         assert.strictEqual(releases, 1)
       }),
     undefined,
     { capture: false }
   ))
+
+it.effect("finishes binding removal called by the binding handler's finalizer", () =>
+  Effect.gen(function*() {
+    const started = yield* Deferred.make<void>()
+    const run = yield* harness(
+      (getBridge) =>
+        Effect.gen(function*() {
+          const context = yield* Browser.newContext()
+          const registration = yield* Deferred.make<Effect.Effect<void>>()
+          const binding = yield* context.exposeBinding(
+            "answer",
+            { arguments: Schema.Tuple([]), result: Schema.Int },
+            () =>
+              Effect.succeed(42).pipe(Effect.ensuring(Effect.gen(function*() {
+                const remove = yield* Deferred.await(registration)
+                yield* Deferred.succeed(started, undefined)
+                yield* remove
+              })))
+          )
+          yield* Deferred.succeed(registration, binding.remove)
+          const page = Target.NavigableId.make("page")
+          assert.isTrue(
+            getBridge().receive(
+              Target.RealmId.make("realm"),
+              Effect.succeed(""),
+              { _tag: "Frame", page, frame: page },
+              { isAlive: () => true }
+            )
+          )
+          yield* Deferred.await(started)
+          yield* binding.remove
+        }),
+      () =>
+        Effect.succeed({
+          _tag: "Value" as const,
+          value: {
+            type: "array" as const,
+            value: [{
+              type: "array" as const,
+              value: [{ type: "number" as const, value: 1 }, { type: "array" as const, value: [] }]
+            }]
+          }
+        }),
+      { capture: false }
+    ).pipe(Effect.scoped, Effect.forkDetach)
+    yield* Deferred.await(started)
+    yield* TestClock.adjust("1 second")
+    assert.isDefined(run.pollUnsafe(), "the handler finalizer and removal are waiting for each other")
+    yield* Fiber.join(run)
+  }))
+
+it.effect("finishes route removal called by the route handler's finalizer", () =>
+  Effect.gen(function*() {
+    const started = yield* Deferred.make<void>()
+    const run = yield* harness((getBridge) =>
+      Effect.gen(function*() {
+        const context = yield* Browser.newContext()
+        const registration = yield* Deferred.make<Effect.Effect<void>>()
+        const route = yield* context.routeWebSocket("**", (socket) =>
+          socket.open({}).pipe(Effect.ensuring(Effect.gen(function*() {
+            const remove = yield* Deferred.await(registration)
+            yield* Deferred.succeed(started, undefined)
+            yield* remove
+          }))), { implementation: "script" })
+        yield* Deferred.succeed(registration, route.remove)
+        const bridge = getBridge()
+        const realm = Target.RealmId.make("realm")
+        assert.isTrue(bridge.receive(
+          realm,
+          Effect.succeed(JSON.stringify({
+            token: bridge.token,
+            type: "create",
+            id: "1",
+            url: "ws://example.com/",
+            protocols: []
+          })),
+          { _tag: "Worker", realm },
+          { isAlive: () => true }
+        ))
+        yield* Deferred.await(started)
+        yield* route.remove
+      })
+    ).pipe(Effect.scoped, Effect.forkDetach)
+    yield* Deferred.await(started)
+    yield* TestClock.adjust("1 second")
+    assert.isDefined(run.pollUnsafe(), "the handler finalizer and removal are waiting for each other")
+    yield* Fiber.join(run)
+  }))
