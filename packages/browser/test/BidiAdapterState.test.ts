@@ -19286,7 +19286,10 @@ it.effect("delivers a WebSocket message whose realm arrives while the root sessi
       fold: (control) => {
         return {
           events: handlers.events,
-          apply: (_session, method, params) => Effect.sync(() => handlers.apply(method, params, { state })),
+          apply: (_session, method, params) =>
+            Effect.sync(() => handlers.apply(method, params, { state })).pipe(
+              Effect.andThen(Effect.suspend(() => state.buffer.flush))
+            ),
           lost: (session) =>
             Effect.sync(() => {
               control.sync(session, Deferred.await(snapshot))
@@ -19382,7 +19385,7 @@ const unannouncedBridge = Effect.fnUntraced(function*() {
       realm === fixture.realm.id
         ? Deferred.await(gate)
         : Effect.sync(() => void received.push("captured")),
-    receive: (realm, payload) => {
+    receive: (_realm, payload) => {
       state.buffer.start(Effect.flatMap(payload, (value) =>
         Effect.sync(() => {
           const barrier = barriers.get(value)
