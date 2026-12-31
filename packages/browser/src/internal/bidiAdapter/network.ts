@@ -465,11 +465,14 @@ const disownSkipped = (state: State, request: RequestEntry, type: NetworkRequest
   }
 }
 
-// Firefox keeps no data for a response it serves from its cache, though a collector covers it
+// Firefox's answer doesn't say why it has no data
+const noData = "The browser kept no data for this body"
+
+// Firefox doesn't keep every response it serves from its cache, though a collector covers it
 const notKept = () =>
   Kit.unsupported(
     "network.responseBody.fromCache",
-    "Firefox keeps no body for a response served from its cache"
+    `${noData}; Firefox doesn't keep every response it serves from its cache`
   )
 
 /** Why Firefox refused `network.getData`, by the code and message of its error. */
@@ -485,12 +488,10 @@ const refusedData = (error: Parameters<typeof Kit.protocolError>[0], fromCache: 
     return Kit.unsupported("body.evicted", "The browser dropped it to make room for later bodies")
   }
   if (code !== "no such network data") {
-    return Kit.unsupported("body.refused", `The browser couldn't hand it over: ${description}`)
+    // Its message can hold a URL, which a hint mustn't show
+    return Kit.unsupported("body.refused", `The browser refused to hand over the body, with the error "${code}"`)
   }
-  return fromCache ? notKept() : Kit.unsupported(
-    "body.notCollected",
-    "The browser kept no body: nothing was collecting this page's bodies while the request was in flight"
-  )
+  return fromCache ? notKept() : Kit.unsupported("body.notCollected", noData)
 }
 
 const terminalRedirect = () =>

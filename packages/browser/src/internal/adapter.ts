@@ -1680,11 +1680,7 @@ export interface AdapterConnection {
     setting: PermissionSetting
   ) => Effect.Effect<void, AdapterError>
   readonly resetPermissions: (context: UserContext.Id) => Effect.Effect<void, AdapterError>
-  /**
-   * A hop's response body. `Unsupported` where the adapter can't give it, its `capability` saying why: `body.redirect`,
-   * `body.failed`, `body.undecodable`, `body.notCollected`, `body.forgotten` (the adapter no longer keeps the hop),
-   * `body.evicted`, `body.refused`, or a backend's own `network.responseBody.*`.
-   */
+  /** A hop's response body. Where it can't be given, an `Unsupported` failure's `capability` says why. */
   readonly responseBody: (hop: NetworkRequest.HopId) => Effect.Effect<Uint8Array, AdapterError>
   /**
    * A hop's body as the browser receives it: the bytes so far, then each chunk, ending when the hop has loaded. Only
@@ -1693,17 +1689,14 @@ export interface AdapterConnection {
    */
   readonly responseBodyChunks?: ((hop: NetworkRequest.HopId) => Stream.Stream<Uint8Array, AdapterError>) | undefined
   /**
-   * The body a hop's request sent, up to `maxBytes`, kept only where a `BodyCollection` covered the request:
-   * `Unavailable` where it can't be given, and `Unsupported` (`body.forgotten`) for a hop the adapter no longer keeps.
+   * The body a hop's request sent, up to `maxBytes`, kept only where a `BodyCollection` covered the request. It is
+   * `Unavailable`, or the read fails, where it can't be given.
    */
   readonly captureRequestBody: (
     request: NetworkRequest.NetworkRequest,
     maxBytes: number
   ) => Effect.Effect<RequestBody, AdapterError>
-  /**
-   * The body a hop's request sent; `None` without one (Q164). `Unsupported` (`body.notCollected`, `body.forgotten`,
-   * or another `body.*` reason) where it can't be given.
-   */
+  /** The body a hop's request sent; `None` where the backend reports none (Q164). Fails where it can't be read. */
   readonly requestBody: (hop: NetworkRequest.HopId) => Effect.Effect<Option.Option<Uint8Array>, AdapterError>
   /** The body of a paused request, as it was sent; `None` without one. */
   readonly pausedRequestBody: (obligation: ObligationId) => Effect.Effect<Option.Option<Uint8Array>, AdapterError>

@@ -12492,7 +12492,10 @@ describe("BiDi refused body reads", () => {
       Effect.gen(function*() {
         const reason = yield* read(failure, options)
         assert.strictEqual(reason.capability, capability)
-        if (capability === "body.refused") assert.include(reason.hint, "something else went wrong")
+        if (capability === "body.refused") {
+          assert.include(reason.hint, "unknown error")
+          assert.notInclude(reason.hint, "something else went wrong")
+        }
       }))
   }
 })
