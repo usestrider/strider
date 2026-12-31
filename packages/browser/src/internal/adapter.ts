@@ -744,6 +744,12 @@ export interface HostBridge {
   readonly name: string
   readonly token: string
   readonly scope: Scope.Scope
+  /**
+   * Whether a document restored from the back/forward cache is given the channel again, where the restore cuts it off
+   * (BiDi). One whose page script takes the channel off `window` as it starts leaves this unset.
+   * @default false
+   */
+  readonly reconnects?: boolean | undefined
   /** Takes ownership of an installation reference before any socket commands run. */
   readonly captured: (realm: Target.RealmId, handle: HandleId, isAlive?: () => boolean) => Effect.Effect<void>
   readonly receive: (
@@ -1435,7 +1441,8 @@ export interface AdapterConnection {
   /**
    * Waits until what a restore from the back/forward cache brought back with `document`, its frames and workers, is
    * listed: at once when the document is left, its page ends, or a dialog is open, and where the backend lists them
-   * as the restore is reported.
+   * as the restore is reported. Where a restore cuts a host bridge off from the documents it brings back (BiDi), a
+   * bridge that `reconnects` is connected to them again.
    */
   readonly restored: (document: Target.DocumentId) => Effect.Effect<void, AdapterError>
 

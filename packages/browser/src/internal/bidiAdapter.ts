@@ -38,6 +38,7 @@ import * as Contexts from "./bidiAdapter/contexts.ts"
 import * as Declare from "./bidiAdapter/declare.ts"
 import * as Evaluation from "./bidiAdapter/evaluation.ts"
 import * as Geometry from "./bidiAdapter/geometry.ts"
+import * as HostBridge from "./bidiAdapter/hostBridge.ts"
 import * as Input from "./bidiAdapter/input.ts"
 import * as Navigation from "./bidiAdapter/navigation.ts"
 import * as Network from "./bidiAdapter/network.ts"
@@ -498,6 +499,32 @@ const fold = (state: State.State): ProtocolClient.Fold => ({
 // ── Connecting ────────────────────────────────────────────────────────────────────────────────────────────
 
 /**
+ * Gives a restored page's documents the channel of each host bridge that reconnects: Firefox 158 keeps a restored
+ * document's globals, but a channel it held from before sends nothing. It announces a restored iframe's realm before
+ * the frame is added, so each document's is asked for.
+ */
+const restored = (state: State.State, document: L1Target.DocumentId) =>
+  Effect.suspend(() => {
+    const page = state.documents.get(document)?.navigable.page
+    if (page === undefined || state.hostBridges.size === 0) return Effect.void
+    return Effect.forEach(
+      Array.from(state.documents.values()).filter((each) =>
+        each.navigable.page === page && each.navigable.document === each
+      ),
+      (each) =>
+        Evaluation.realm(state, each.id, { _tag: "Main" }).pipe(
+          Effect.flatMap((id) => {
+            const realm = state.realmsById.get(id)
+            return realm === undefined ? Effect.void : HostBridge.reconnect(state, realm)
+          }),
+          // A document that has gone needs no channel
+          Effect.ignore
+        ),
+      { concurrency: "unbounded", discard: true }
+    )
+  })
+
+/**
  * Connects the BiDi adapter over a transport. The connection lives as long as the scope.
  *
  * For a launched browser, a lost connection during the handshake waits up to the launch deadline for a confirmed
@@ -704,7 +731,7 @@ export const connect = Effect.fnUntraced(
       navigate: (id, url, options) => Navigation.navigate(state, id, url, options),
       reload: (id, options) => Navigation.reload(state, id, options),
       traverse: (id, delta) => Navigation.traverse(state, id, delta),
-      restored: () => Effect.void,
+      restored: (document) => restored(state, document),
       realm: (document, world) => Evaluation.realm(state, document, world),
       settled: (id, lost) => Evaluation.settled(state, id, lost),
       evaluate: (realm, call) => Evaluation.evaluate(state, realm, call),
