@@ -40,7 +40,7 @@ describe("Serialization", () => {
 
   it("carries a valid date even when a data property shadows getTime", () => {
     const date = Object.assign(new Date(0), { getTime: 0 })
-    const expected = { type: "date", value: "1970-01-01T00:00:00.000Z" }
+    const expected: Adapter.RemoteValue = { type: "date", value: "1970-01-01T00:00:00.000Z" }
     assert.deepStrictEqual(Serialization.toRemote(date), expected)
     assert.deepStrictEqual(Serialization.result(date), expected)
   })
