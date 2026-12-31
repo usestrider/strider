@@ -59,6 +59,7 @@ import * as path from "node:path"
 import * as zlib from "node:zlib"
 import { site, tlsSite } from "../adapter/harness.ts"
 import { openssl } from "../browsers.ts"
+import { listenOnLoopback } from "../ports.ts"
 import {
   cachesFetches,
   continueSendsCurrentCookies,
@@ -3721,43 +3722,25 @@ export const declarations = (
           let origin = ""
           let first = 0
           let second = 0
-          const server = yield* Effect.acquireRelease(
-            Effect.promise(() =>
-              new Promise<http.Server>((resolve, reject) => {
-                const server = http.createServer((request, response) => {
-                  const authorized =
-                    request.headers.authorization === `Basic ${Buffer.from("strider:secret").toString("base64")}`
-                  if (!authorized) {
-                    response.writeHead(401, {
-                      "www-authenticate": `Basic realm="${request.url}"`,
-                      "content-type": "text/html"
-                    })
-                    response.end("<title>denied</title>")
-                  } else if (request.url === "/first") {
-                    first++
-                    response.writeHead(302, { location: origin.replace("127.0.0.1", "localhost") + "/second" })
-                    response.end()
-                  } else {
-                    second++
-                    response.end("<title>signed in</title>")
-                  }
-                })
-                server.once("error", reject)
-                server.listen(0, "127.0.0.1", () =>
-                  resolve(server))
+          const server = http.createServer((request, response) => {
+            const authorized =
+              request.headers.authorization === `Basic ${Buffer.from("strider:secret").toString("base64")}`
+            if (!authorized) {
+              response.writeHead(401, {
+                "www-authenticate": `Basic realm="${request.url}"`,
+                "content-type": "text/html"
               })
-            ),
-            (server) =>
-              Effect.promise(() =>
-                new Promise<void>((resolve) => {
-                  server.close(() =>
-                    resolve()
-                  )
-                  server.closeAllConnections()
-                })
-              )
-          )
-          origin = `http://127.0.0.1:${(server.address() as net.AddressInfo).port}`
+              response.end("<title>denied</title>")
+            } else if (request.url === "/first") {
+              first++
+              response.writeHead(302, { location: origin.replace("127.0.0.1", "localhost") + "/second" })
+              response.end()
+            } else {
+              second++
+              response.end("<title>signed in</title>")
+            }
+          })
+          origin = `http://127.0.0.1:${yield* listenOnLoopback(server)}`
           const page = yield* Browser.newPage({
             httpCredentials: { username: "strider", password: Redacted.make("secret") }
           })
@@ -3771,53 +3754,35 @@ export const declarations = (
         Effect.gen(function*() {
           let origin = ""
           const attempts: Record<string, number> = {}
-          const server = yield* Effect.acquireRelease(
-            Effect.promise(() =>
-              new Promise<http.Server>((resolve, reject) => {
-                const server = http.createServer((request, response) => {
-                  const url = request.url ?? ""
-                  if (url === "/favicon.ico") {
-                    response.writeHead(204)
-                    response.end()
-                    return
-                  }
-                  if (request.headers.authorization !== undefined) {
-                    attempts[url] = (attempts[url] ?? 0) + 1
-                  }
-                  const authorized =
-                    request.headers.authorization === `Basic ${Buffer.from("strider:secret").toString("base64")}`
-                  if (!authorized) {
-                    response.writeHead(401, {
-                      "www-authenticate": `Basic realm="${url}"`,
-                      "content-type": "text/html"
-                    })
-                    response.end("<title>denied</title>")
-                  } else if (url === "/first/start") {
-                    response.writeHead(302, { location: origin.replace("127.0.0.1", "localhost") + "/second" })
-                    response.end()
-                  } else if (url === "/narrow") {
-                    response.writeHead(302, { location: origin.replace("127.0.0.1", "localhost") + "/narrow-next" })
-                    response.end()
-                  } else {
-                    response.end("<title>signed in</title>")
-                  }
-                })
-                server.once("error", reject)
-                server.listen(0, "127.0.0.1", () =>
-                  resolve(server))
+          const server = http.createServer((request, response) => {
+            const url = request.url ?? ""
+            if (url === "/favicon.ico") {
+              response.writeHead(204)
+              response.end()
+              return
+            }
+            if (request.headers.authorization !== undefined) {
+              attempts[url] = (attempts[url] ?? 0) + 1
+            }
+            const authorized =
+              request.headers.authorization === `Basic ${Buffer.from("strider:secret").toString("base64")}`
+            if (!authorized) {
+              response.writeHead(401, {
+                "www-authenticate": `Basic realm="${url}"`,
+                "content-type": "text/html"
               })
-            ),
-            (server) =>
-              Effect.promise(() =>
-                new Promise<void>((resolve) => {
-                  server.close(() =>
-                    resolve()
-                  )
-                  server.closeAllConnections()
-                })
-              )
-          )
-          origin = `http://127.0.0.1:${(server.address() as net.AddressInfo).port}`
+              response.end("<title>denied</title>")
+            } else if (url === "/first/start") {
+              response.writeHead(302, { location: origin.replace("127.0.0.1", "localhost") + "/second" })
+              response.end()
+            } else if (url === "/narrow") {
+              response.writeHead(302, { location: origin.replace("127.0.0.1", "localhost") + "/narrow-next" })
+              response.end()
+            } else {
+              response.end("<title>signed in</title>")
+            }
+          })
+          origin = `http://127.0.0.1:${yield* listenOnLoopback(server)}`
           const page = yield* Browser.newPage()
           const registered = page.route(
             "**/*",

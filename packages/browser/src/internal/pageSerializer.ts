@@ -6,10 +6,16 @@
 
 /**
  * The expression of a function that takes `constructorOf(name)`, which gives a constructor the page's values are
- * told by, and returns `serialize(value, seen, nodes, depth)`, with `[]`, a list to take the nodes, and `0`. It takes
- * the intrinsics it uses as it is called, so a page that replaces them later doesn't change what it returns. A method
- * or getter that says what a value is, or what it holds, is used only where it is the browser's own, so one the page
- * put there first is never called: without the browser's, a value that needs it is refused.
+ * told by, and returns `serialize(value, seen, nodes, depth)`, with `[]`, a list to take the nodes, and `0`. An object,
+ * array, map or set met again, as in a cycle, is sent as its type and the `ref` its first place then carries. It takes
+ * the intrinsics it uses as it is called, so a page that replaces them later doesn't change what it returns.
+ *
+ * A method or getter that says what a value is, or what it holds, is used only where its source reads as the browser's
+ * own, so a plain function the page put there first is never called: without the browser's, a value that needs it is
+ * refused. A proxy, a bound function, or another of the browser's functions put there reads as the browser's own, and
+ * is used. The Map that finds an object met again, which every object goes through, is checked further, by name and by
+ * trying it, and where it fails the objects are looked up in a list instead. Passing that takes a function made to look
+ * the part, as a renamed bound function on WebKit, or any once the page has replaced Function.prototype.toString.
  */
 export const source = String.raw`(constructorOf) => {
   // A page can replace any global, and a binding can take its name, so an intrinsic comes from a literal where one
@@ -231,13 +237,55 @@ export const source = String.raw`(constructorOf) => {
     return description
   }
 
-  // Whether a value is one of those it's nested in, which are at most as many as the depth allows
-  const isNestedIn = (seen, value) => {
-    for (let i = 0; i < seen.length; i++) if (seen[i] === value) return true
-    return false
+  // Looked up in the browser's Map where the page left it, and otherwise in the list, which is slower
+  const mapGet = member(Map, "get")
+  const mapSet = member(Map, "set")
+  // Every object goes through this one, so a function that only looks like the browser's is not enough: a proxy, a
+  // bound function or another of the browser's in its place would break plain values. Source and name are read, which
+  // runs nothing of the page's. A proxy's source names nothing, or ProxyObject; a bound function's names nothing
+  // either, except on WebKit, which gives its target's, so there only its name, "bound get", tells
+  const isNamed = (fn, name) => {
+    if (!isNative(fn)) return false
+    const text = apply(functionSource, fn, [])
+    const start = "function " + name + "("
+    for (let i = 0; i < start.length; i++) if (text[i] !== start[i]) return false
+    return ownProperty(fn, "name")?.value === name
+  }
+  // Whether it stores and finds too, as another of the browser's with the same name, such as WeakMap's get, doesn't
+  const hasMap = (() => {
+    try {
+      if (!isNamed(Map, "Map") || !isNamed(mapGet, "get") || !isNamed(mapSet, "set")) return false
+      const probe = new Map()
+      const stored = {}
+      apply(mapSet, probe, [stored, stored])
+      return apply(mapGet, probe, [stored]) === stored && apply(mapGet, probe, [{}]) === undefined
+    } catch {
+      return false
+    }
+  })()
+  // The objects already sent, each with what it was sent as
+  const sentIn = (seen) => {
+    let refs = 0
+    const nextRef = () => ++refs
+    if (hasMap) {
+      const sent = new Map()
+      return {
+        nextRef,
+        get: (value) => apply(mapGet, sent, [value]),
+        add: (value, result) => { apply(mapSet, sent, [value, result]) }
+      }
+    }
+    return {
+      nextRef,
+      get: (value) => {
+        for (let i = 0; i < seen.length; i++) if (seen[i][0] === value) return seen[i][1]
+        return undefined
+      },
+      add: (value, result) => { seen[seen.length] = [value, result] }
+    }
   }
 
-  const serialize = (value, seen, nodes, depth) => {
+  const walk = (value, sent, nodes, depth) => {
     switch (typeof value) {
       case "undefined": return { type: "undefined" }
       case "string": return { type: "string", value }
@@ -277,38 +325,42 @@ export const source = String.raw`(constructorOf) => {
       default:
         return { type }
     }
-    // A cycle, or a value nested too deep, is reported by its type alone
-    if (depth >= 64 || isNestedIn(seen, value)) return { type }
-    seen[seen.length] = value
-    try {
-      const items = []
-      switch (type) {
-        case "array":
-        case "nodelist":
-        case "htmlcollection":
-          for (let i = 0; i < value.length; i++) items[items.length] = serialize(value[i], seen, nodes, depth + 1)
-          break
-        case "set":
-          each(apply(setValues, value, []), setIteratorNext, (item) => { items[items.length] = serialize(item, seen, nodes, depth + 1) })
-          break
-        case "map":
-          each(apply(mapEntries, value, []), mapIteratorNext, (entry) => {
-            items[items.length] = [
-              typeof entry[0] === "string" ? entry[0] : serialize(entry[0], seen, nodes, depth + 1),
-              serialize(entry[1], seen, nodes, depth + 1)
-            ]
-          })
-          break
-        default: {
-          const keys = ownKeys(value)
-          for (let i = 0; i < keys.length; i++) items[items.length] = [keys[i], serialize(value[keys[i]], seen, nodes, depth + 1)]
-        }
-      }
-      return { type, value: items }
-    } finally {
-      seen.length--
+    const found = sent.get(value)
+    if (found !== undefined) {
+      if (found.ref === undefined) found.ref = sent.nextRef()
+      return { type, ref: found.ref }
     }
+    // A value nested too deep is reported by its type alone
+    if (depth >= 64) return { type }
+    // Its own properties from the start, so that setting one later runs nothing of the page's
+    const result = { type, ref: undefined, value: undefined }
+    sent.add(value, result)
+    const items = []
+    switch (type) {
+      case "array":
+      case "nodelist":
+      case "htmlcollection":
+        for (let i = 0; i < value.length; i++) items[items.length] = walk(value[i], sent, nodes, depth + 1)
+        break
+      case "set":
+        each(apply(setValues, value, []), setIteratorNext, (item) => { items[items.length] = walk(item, sent, nodes, depth + 1) })
+        break
+      case "map":
+        each(apply(mapEntries, value, []), mapIteratorNext, (entry) => {
+          items[items.length] = [
+            typeof entry[0] === "string" ? entry[0] : walk(entry[0], sent, nodes, depth + 1),
+            walk(entry[1], sent, nodes, depth + 1)
+          ]
+        })
+        break
+      default: {
+        const keys = ownKeys(value)
+        for (let i = 0; i < keys.length; i++) items[items.length] = [keys[i], walk(value[keys[i]], sent, nodes, depth + 1)]
+      }
+    }
+    result.value = items
+    return result
   }
 
-  return serialize
+  return (value, seen, nodes, depth) => walk(value, sentIn(seen), nodes, depth)
 }`

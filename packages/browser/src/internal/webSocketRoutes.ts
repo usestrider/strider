@@ -5,6 +5,7 @@ import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import * as Encoding from "effect/encoding/Base64"
 import * as Exit from "effect/Exit"
+import * as Fiber from "effect/Fiber"
 import * as Option from "effect/Option"
 import * as Queue from "effect/Queue"
 import * as Schema from "effect/Schema"
@@ -298,7 +299,8 @@ export const register = <E, R>(
     const environment = yield* Effect.context<never>()
     const budget = yield* Deadline.DefaultBudget
     const clock = yield* BrowserClock.CurrentClock
-    const scope = yield* Scope.fork(yield* Effect.scope)
+    // Not the caller's child: closing that must not wait for a handler where one of them is what closes it
+    const scope = yield* Scope.make()
     const bridgeScope = yield* Scope.fork(scope)
     // The init script's registration, which removal ends while the bridge still listens
     const declarationScope = yield* Scope.fork(scope)
@@ -581,7 +583,8 @@ export const register = <E, R>(
         })
       )
       Events.end(connection.events, { normal: !destroyed, reason })
-      yield* Scope.close(connection.scope, Exit.void).pipe(Effect.forkIn(scope))
+      // Marked, as what the handler added to the connection's scope runs as it closes
+      yield* registration.handler(Scope.close(connection.scope, Exit.void)).pipe(Effect.forkIn(scope))
     }, Effect.uninterruptible)
     const terminate = Effect.fnUntraced(function*(connection: Connection, reason: string) {
       yield* SubscriptionRef.set(connection.status, "closed")
@@ -625,6 +628,8 @@ export const register = <E, R>(
         Scope.provide(connection.scope),
         Effect.provideContext(environment),
         Effect.forkIn(connection.scope),
+        // Also the registration's, whose removal interrupts them all at once
+        Effect.map((fiber) => Fiber.runIn(fiber, registration.handlers)),
         Effect.asVoid
       )
     const encode = (message: WebSocketRoute.Message) =>
@@ -770,6 +775,7 @@ export const register = <E, R>(
                 : (message) =>
                   Effect.provideContext(
                     fromPage(message, page).pipe(
+                      registration.handler,
                       Operation.apart("WebSocketRoute.fromPage", budget),
                       Scope.provide(child)
                     ),
@@ -782,6 +788,7 @@ export const register = <E, R>(
                 : (message) =>
                   Effect.provideContext(
                     proxy.fromPage!(message, { page, server }).pipe(
+                      registration.handler,
                       Operation.apart("WebSocketRoute.fromPage", budget),
                       Scope.provide(child)
                     ),
@@ -792,6 +799,7 @@ export const register = <E, R>(
                 : (message) =>
                   Effect.provideContext(
                     proxy.fromServer!(message, { page, server }).pipe(
+                      registration.handler,
                       Operation.apart("WebSocketRoute.fromServer", budget),
                       Scope.provide(child)
                     ),
@@ -892,7 +900,7 @@ export const register = <E, R>(
         yield* run(
           connection,
           Effect.provideContext(
-            handler(handle).pipe(Operation.detached, Scope.provide(child)),
+            handler(handle).pipe(registration.handler, Operation.detached, Scope.provide(child)),
             context
           ).pipe(
             // The type requires a decision, but one made for another connection, or a value cast to one, leaves
@@ -1129,7 +1137,7 @@ export const register = <E, R>(
         }
         return Option.none()
       })
-    yield* Stream.fromQueue(incoming).pipe(
+    const intake = Stream.fromQueue(incoming).pipe(
       Stream.runForEach((incoming) =>
         incoming.payload.pipe(
           Effect.interruptible,
@@ -1168,7 +1176,7 @@ export const register = <E, R>(
       Effect.provideContext(environment),
       Effect.forkIn(scope)
     )
-    yield* Stream.fromQueue(faults).pipe(
+    const faultIntake = Stream.fromQueue(faults).pipe(
       Stream.runForEach((event) =>
         Effect.gen(function*() {
           if (!event.destroyed) {
@@ -1197,7 +1205,7 @@ export const register = <E, R>(
       Effect.provideContext(environment),
       Effect.forkIn(scope)
     )
-    let tornDown: Deferred.Deferred<void> | undefined
+    let detached: Deferred.Deferred<void> | undefined
     let retireOnTeardown = false
     const unregister = Effect.suspend(() => Scope.close(declarationScope, Exit.void)).pipe(
       Effect.catchCause((cause) => Handlers.report("WebSocket routing unregistration failed", cause))
@@ -1208,17 +1216,16 @@ export const register = <E, R>(
         state.reason ??= ownerClosedReason(state)
       }
     }
-    // Single-flight local teardown: settles any remaining open connections before closing scopes, clearing realm
-    // maps, and releasing shared installation handles and accepted payloads.
-    const runTeardown = (retireRealms: boolean) =>
+    // Single-flight: stops taking calls and settles any remaining open connections. It waits for no handler.
+    const detach = (retireRealms: boolean) =>
       Effect.suspend(() => {
         if (retireRealms) retireOnTeardown = true
-        if (tornDown !== undefined) {
+        if (detached !== undefined) {
           if (retireOnTeardown || ownerEnded()) retireTrackedRealms()
-          return Deferred.await(tornDown)
+          return Deferred.await(detached)
         }
         const done = Deferred.makeUnsafe<void>()
-        tornDown = done
+        detached = done
         live = false
         return unregister.pipe(
           Effect.ensuring(Effect.suspend(() => {
@@ -1236,31 +1243,34 @@ export const register = <E, R>(
               yield* Queue.clear(incoming)
             })
           ),
-          // Stop handler, incoming, and fault fibers before releasing shared installation handles.
-          Effect.ensuring(
-            Scope.close(scope, Exit.void).pipe(
-              Effect.catchCause((cause) => Handlers.report("WebSocket consumer teardown failed", cause)),
-              Effect.ensuring(Effect.sync(() => {
-                if (retireOnTeardown || ownerEnded()) retireTrackedRealms()
-                realmStates.clear()
-                realms.clear()
-              }))
-            )
-          ),
-          Effect.ensuring(Effect.suspend(() => Effect.forEach([...captured.keys()], release, { discard: true }))),
-          // Intake bounds this set; start every discard even if another release stalls.
-          Effect.ensuring(Effect.suspend(() =>
-            Effect.forEach(
-              [...owned],
-              (item) => item.release,
-              { concurrency: "unbounded", discard: true }
-            )
-          )),
           Effect.ensuring(Effect.sync(() => Deferred.doneUnsafe(done, Effect.void))),
           Operation.detached,
           Effect.uninterruptible
         )
       })
+    // Once the handlers have ended: clears realm maps, and releases shared installation handles and accepted payloads.
+    const teardown = Effect.suspend(() =>
+      // Stop incoming and fault fibers before releasing shared installation handles.
+      Scope.close(scope, Exit.void).pipe(
+        Effect.catchCause((cause) => Handlers.report("WebSocket consumer teardown failed", cause)),
+        Effect.ensuring(Effect.sync(() => {
+          if (retireOnTeardown || ownerEnded()) retireTrackedRealms()
+          realmStates.clear()
+          realms.clear()
+        })),
+        Effect.ensuring(Effect.suspend(() => Effect.forEach([...captured.keys()], release, { discard: true }))),
+        // Intake bounds this set; start every discard even if another release stalls.
+        Effect.ensuring(Effect.suspend(() =>
+          Effect.forEach(
+            [...owned],
+            (item) => item.release,
+            { concurrency: "unbounded", discard: true }
+          )
+        )),
+        Operation.detached,
+        Effect.uninterruptible
+      )
+    )
     const cleanup = Effect.gen(function*() {
       if (!live) return
       live = false
@@ -1313,11 +1323,14 @@ export const register = <E, R>(
       // Listed after unregistering, so that a popup opened until then is among them
       yield* removal.since(yield* pagesNow)
     }).pipe(
-      Effect.onExit((exit) => runTeardown(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause))),
+      Effect.onExit((exit) => detach(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause))),
       Operation.detached
     )
-    const remove = DeclarationCleanup.once(cleanup, runTeardown(true), runtime.model.scope)
-    yield* Effect.addFinalizer(() => remove)
+    const registration = DeclarationCleanup.registration(cleanup, detach(true), teardown, runtime.model.scope)
+    const remove = registration.remove
+    yield* registration.addFinalizer
+    yield* intake
+    yield* faultIntake
     yield* Effect.gen(function*() {
       const scope: Adapter.DeclarationScope = page === undefined
         ? { _tag: "UserContext", context: entry.id }

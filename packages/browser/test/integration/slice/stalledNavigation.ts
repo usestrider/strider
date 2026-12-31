@@ -30,8 +30,8 @@ import * as Schema from "effect/Schema"
 import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
 import * as http from "node:http"
-import type * as net from "node:net"
 import { LocatorImpl } from "../../../src/internal/locator.ts"
+import { listenOnLoopback } from "../ports.ts"
 import { supports } from "./capabilities.ts"
 
 const timeout = 60_000
@@ -45,56 +45,32 @@ interface HeldRequest {
  * A server whose `/fixture?html=…` answers immediately, and whose every other path is held until the test responds
  * to it or destroys its socket (after which retries on that path are also destroyed).
  */
-const stallingServer = Effect.acquireRelease(
-  Effect.promise(() =>
-    new Promise<{
-      server: http.Server
-      held: Map<string, HeldRequest>
-      waiters: Map<string, Deferred.Deferred<void>>
-      reset: Map<string, number>
-    }>(
-      (resolve, reject) => {
-        const held = new Map<string, HeldRequest>()
-        const waiters = new Map<string, Deferred.Deferred<void>>()
-        // The paths reset, with how many requests for each arrived after
-        const reset = new Map<string, number>()
-        const server = http.createServer((request, response) => {
-          const url = new URL(request.url ?? "/", "http://localhost")
-          if (url.pathname === "/fixture") {
-            response.setHeader("Content-Type", "text/html")
-            response.end(url.searchParams.get("html") ?? "")
-            return
-          }
-          const retries = reset.get(url.pathname)
-          if (retries !== undefined) {
-            reset.set(url.pathname, retries + 1)
-            request.socket.destroy()
-            return
-          }
-          held.set(url.pathname, { request, response })
-          const waiter = waiters.get(url.pathname)
-          if (waiter !== undefined) {
-            waiters.delete(url.pathname)
-            Deferred.doneUnsafe(waiter, Effect.void)
-          }
-        })
-        server.once("error", reject)
-        server.listen(0, "127.0.0.1", () => {
-          server.removeListener("error", reject)
-          resolve({ server, held, waiters, reset })
-        })
-      }
-    )
-  ),
-  ({ server }) =>
-    Effect.promise(() =>
-      new Promise<void>((resolve) => {
-        server.close(() => resolve())
-        server.closeAllConnections()
-      })
-    )
-).pipe(Effect.map(({ held, reset, server, waiters }) => {
-  const origin = `http://127.0.0.1:${(server.address() as net.AddressInfo).port}`
+const stallingServer = Effect.gen(function*() {
+  const held = new Map<string, HeldRequest>()
+  const waiters = new Map<string, Deferred.Deferred<void>>()
+  // The paths reset, with how many requests for each arrived after
+  const reset = new Map<string, number>()
+  const server = http.createServer((request, response) => {
+    const url = new URL(request.url ?? "/", "http://localhost")
+    if (url.pathname === "/fixture") {
+      response.setHeader("Content-Type", "text/html")
+      response.end(url.searchParams.get("html") ?? "")
+      return
+    }
+    const retries = reset.get(url.pathname)
+    if (retries !== undefined) {
+      reset.set(url.pathname, retries + 1)
+      request.socket.destroy()
+      return
+    }
+    held.set(url.pathname, { request, response })
+    const waiter = waiters.get(url.pathname)
+    if (waiter !== undefined) {
+      waiters.delete(url.pathname)
+      Deferred.doneUnsafe(waiter, Effect.void)
+    }
+  })
+  const origin = `http://127.0.0.1:${yield* listenOnLoopback(server)}`
   return {
     origin,
     fixture: (html: string) => `${origin}/fixture?html=${encodeURIComponent(html)}`,
@@ -133,7 +109,7 @@ const stallingServer = Effect.acquireRelease(
     /** How many requests for the path arrived after it was reset. */
     retries: (path: string) => reset.get(path) ?? 0
   }
-}))
+})
 
 /** How long an effect took, in milliseconds, with its exit. */
 const timed = Effect.fnUntraced(function*<A, E, R>(effect: Effect.Effect<A, E, R>) {

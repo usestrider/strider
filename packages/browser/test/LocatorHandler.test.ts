@@ -472,6 +472,42 @@ await runtime.dispose()
     }).pipe(Effect.scoped, Effect.provide(f.layer))
   })
 
+  it.effect("finishes removal called by a callback's finalizer", () => {
+    const f = fixture()
+    return Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      let removed = false
+      const registration: Declaration.Registration = yield* page.addLocatorHandler(
+        page.locator("#overlay"),
+        () =>
+          Effect.sync(() => f.hide()).pipe(
+            Effect.ensuring(
+              Effect.suspend(() => registration.remove).pipe(
+                Effect.andThen(Effect.sync(() => void (removed = true)))
+              )
+            )
+          )
+      )
+      yield* page.locator("#target").focus()
+      assert.isTrue(removed)
+    }).pipe(Effect.scoped, Effect.provide(f.layer))
+  })
+
+  it.effect("finishes a callback's finalizer closing its registration scope", () => {
+    const f = fixture()
+    return Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const scope = yield* Scope.make()
+      let closed = false
+      yield* page.addLocatorHandler(page.locator("#overlay"), () =>
+        Effect.sync(() => f.hide()).pipe(
+          Effect.ensuring(Scope.close(scope, Exit.void).pipe(Effect.andThen(Effect.sync(() => void (closed = true)))))
+        )).pipe(Scope.provide(scope))
+      yield* page.locator("#target").focus().pipe(Effect.exit)
+      assert.isTrue(closed)
+    }).pipe(Effect.scoped, Effect.provide(f.layer))
+  })
+
   it.effect("explicit self-removal finishes its selected callback and restores dispatch", () => {
     const f = fixture()
     return Effect.gen(function*() {

@@ -7,7 +7,9 @@
  * `Date`, `RegExp`, arrays, `Map`, `Set` and objects, by their own enumerable string keys. In a result,
  * functions and symbols inside an object, a `Map` or a `Set` are left out, as `Serialized` leaves them out, and
  * in an array keep their place as `undefined`, while values the browser cannot send by value (such as a DOM node,
- * an Error, or a built-in browser object) fail at their path. In an argument, a function or symbol anywhere is an
+ * an Error, or a built-in browser object) fail at their path. An object, array, `Map` or `Set` that a result holds in
+ * several places arrives as one object in each of them, and one that contains itself fails as a cycle; a `Date` or
+ * `RegExp` is made anew at each place. In an argument, a function or symbol anywhere is an
  * error at its path, as is anything else that can't cross (a function or symbol on its own, a DOM node, a cycle, a
  * value nested deeper than the browser serializes). An argument's caller can have an object cross by reference
  * instead, as a handle does, wherever it is nested.
@@ -89,7 +91,7 @@ const encode = (
   }
   if (object instanceof Date) return { type: "date", value: object.toISOString() }
   if (object instanceof RegExp) return { type: "regexp", value: { pattern: object.source, flags: object.flags } }
-  if (seen.has(object)) throw new Unserializable(path, "The value refers to itself, which can't cross by value")
+  if (seen.has(object)) throw new Unserializable(path, refersToItself)
   seen.add(object)
   try {
     if (Array.isArray(object)) {
@@ -130,6 +132,8 @@ const encode = (
   }
 }
 
+const refersToItself = "The value refers to itself, which can't cross by value"
+
 const deeper = (path: string) =>
   new Unserializable(path, "The value is nested deeper than the browser serializes; return less of it")
 
@@ -139,65 +143,131 @@ export const platformObject =
 
 const leftOut = (value: Adapter.RemoteValue) => value.type === "function" || value.type === "symbol"
 
-/** A result, as a JavaScript value. */
-export const fromRemote = (value: Adapter.RemoteValue, path = "result"): unknown => {
-  switch (value.type) {
-    case "undefined":
-      return undefined
-    case "null":
-      return null
-    case "string":
-    case "boolean":
-      return value.value
-    case "number":
-      return typeof value.value === "number" ? value.value : Number(value.value)
-    case "bigint":
-      return BigInt(value.value)
-    case "date":
-      return new Date(value.value)
-    case "regexp":
-      return new RegExp(value.value.pattern, value.value.flags)
-    case "array":
-    case "nodelist":
-    case "htmlcollection":
-      if (value.type !== "array") {
-        throw new Unserializable(path, "DOM nodes don't cross by value; use evaluateHandle")
-      }
-      if (value.value === undefined) throw deeper(path)
-      // A function or symbol in an array keeps its place, as `undefined`
-      return value.value.map((item, index) => leftOut(item) ? undefined : fromRemote(item, `${path}[${index}]`))
-    case "set":
-      if (value.value === undefined) throw deeper(path)
-      return new Set(value.value.filter((item) => !leftOut(item)).map((item) => fromRemote(item, `${path}.<set>`)))
-    case "map":
-      if (value.value === undefined) throw deeper(path)
-      return new Map(
-        value.value.filter(([, item]) => !leftOut(item)).map(([key, item]) => [
-          typeof key === "string" ? key : fromRemote(key, `${path}.<key>`),
-          fromRemote(item, `${path}.get(${typeof key === "string" ? key : "…"})`)
-        ])
-      )
-    case "object": {
-      if (value.value === undefined) throw deeper(path)
-      const result: Record<string, unknown> = {}
-      for (const [key, item] of value.value) {
-        if (leftOut(item)) continue
-        const name = typeof key === "string" ? key : String(fromRemote(key, `${path}.<key>`))
-        result[name] = fromRemote(item, `${path}.${name}`)
-      }
-      return result
+/** The values of a reply that have both a `ref` and contents, by the `ref`, wherever in it they are. */
+const contentsByRef = (reply: Adapter.RemoteValue) => {
+  const found = new Map<Adapter.Reference, Adapter.RemoteValue>()
+  const pending: Array<Adapter.RemoteValue> = [reply]
+  for (let value = pending.pop(); value !== undefined; value = pending.pop()) {
+    if ("ref" in value && value.ref !== undefined && value.value !== undefined) found.set(value.ref, value)
+    switch (value.type) {
+      case "array":
+      case "set":
+        for (const item of value.value ?? []) pending.push(item)
+        break
+      case "object":
+      case "map":
+        for (const [key, item] of value.value ?? []) {
+          if (typeof key !== "string") pending.push(key)
+          pending.push(item)
+        }
     }
-    case "node":
-      throw new Unserializable(path, "DOM nodes don't cross by value; use evaluateHandle")
-    case "platformobject":
-      throw new Unserializable(path, platformObject)
-    case "error":
-      // The browser sends an Error with no name, message or stack, so there is nothing to read
-      throw new Unserializable(
-        path,
-        "Errors don't cross by value; return { name, message, stack } yourself, or use evaluateHandle"
-      )
-    default:
-      throw new Unserializable(path, `A ${value.type} doesn't cross by value; use evaluateHandle`)
   }
+  return found
+}
+
+/**
+ * A result, as a JavaScript value. An object that the reply holds in several places is one object in each of them; one
+ * that contains itself is refused.
+ */
+export const fromRemote = (reply: Adapter.RemoteValue, path = "result"): unknown => {
+  // Only a reply that refers to an object before, or without, giving its contents needs them looked up
+  let contents: Map<Adapter.Reference, Adapter.RemoteValue> | undefined
+  // The objects, arrays, maps, and sets already read, and those being read, which a `ref` to is a cycle
+  const read = new Map<Adapter.Reference, unknown>()
+  const reading = new Set<Adapter.Reference>()
+
+  const complete = <V extends Adapter.RemoteValue>(value: V): V => {
+    if (!("ref" in value) || value.ref === undefined || value.value !== undefined) return value
+    contents ??= contentsByRef(reply)
+    return (contents.get(value.ref) as V | undefined) ?? value
+  }
+
+  const decode = (value: Adapter.RemoteValue, path: string): unknown => {
+    switch (value.type) {
+      case "undefined":
+        return undefined
+      case "null":
+        return null
+      case "string":
+      case "boolean":
+        return value.value
+      case "number":
+        return typeof value.value === "number" ? value.value : Number(value.value)
+      case "bigint":
+        return BigInt(value.value)
+      case "date": {
+        const time = complete(value).value
+        if (time === undefined) throw deeper(path)
+        return new Date(time)
+      }
+      case "regexp": {
+        const source = complete(value).value
+        if (source === undefined) throw deeper(path)
+        return new RegExp(source.pattern, source.flags)
+      }
+      case "array":
+      case "set":
+      case "object":
+      case "map": {
+        const ref = value.ref
+        if (ref === undefined) return container(value, path)
+        if (read.has(ref)) return read.get(ref)
+        if (reading.has(ref)) throw new Unserializable(path, refersToItself)
+        reading.add(ref)
+        const result = container(complete(value), path)
+        reading.delete(ref)
+        read.set(ref, result)
+        return result
+      }
+      case "node":
+      case "nodelist":
+      case "htmlcollection":
+        throw new Unserializable(path, "DOM nodes don't cross by value; use evaluateHandle")
+      case "platformobject":
+        throw new Unserializable(path, platformObject)
+      case "error":
+        // The browser sends an Error with no name, message or stack, so there is nothing to read
+        throw new Unserializable(
+          path,
+          "Errors don't cross by value; return { name, message, stack } yourself, or use evaluateHandle"
+        )
+      default:
+        throw new Unserializable(path, `A ${value.type} doesn't cross by value; use evaluateHandle`)
+    }
+  }
+
+  const container = (
+    value: Extract<
+      Adapter.RemoteValue,
+      { readonly type: "array" | "set" | "nodelist" | "htmlcollection" | "object" | "map" }
+    >,
+    path: string
+  ): unknown => {
+    if (value.value === undefined) throw deeper(path)
+    switch (value.type) {
+      case "set":
+        return new Set(value.value.filter((item) => !leftOut(item)).map((item) => decode(item, `${path}.<set>`)))
+      case "map":
+        return new Map(
+          value.value.filter(([, item]) => !leftOut(item)).map(([key, item]) => [
+            typeof key === "string" ? key : decode(key, `${path}.<key>`),
+            decode(item, `${path}.get(${typeof key === "string" ? key : "…"})`)
+          ])
+        )
+      case "object": {
+        const result: Record<string, unknown> = {}
+        for (const [key, item] of value.value) {
+          if (leftOut(item)) continue
+          const name = typeof key === "string" ? key : String(decode(key, `${path}.<key>`))
+          result[name] = decode(item, `${path}.${name}`)
+        }
+        return result
+      }
+      default:
+        // A function or symbol in an array keeps its place, as `undefined`
+        return value.value.map((item, index) => leftOut(item) ? undefined : decode(item, `${path}[${index}]`))
+    }
+  }
+
+  return decode(reply, path)
 }

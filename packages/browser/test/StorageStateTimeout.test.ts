@@ -16,6 +16,7 @@ import * as Effect from "effect/Effect"
 import * as Fiber from "effect/Fiber"
 import * as Option from "effect/Option"
 import * as Redacted from "effect/Redacted"
+import * as Stream from "effect/Stream"
 import * as SubscriptionRef from "effect/SubscriptionRef"
 import * as BrowserClock from "../src/internal/browserClock.ts"
 import * as Handles from "../src/internal/handles.ts"
@@ -54,6 +55,8 @@ for (const step of ["cookies", "realm", "evaluate", "evaluation timer"] as const
             get: Effect.succeed([{
               context: contextId,
               state: {
+                // No dialog opens: the reads watch the page for one
+                changes: Stream.never,
                 get: Effect.succeed({
                   status: { _tag: "Open", url: "https://example.com/", document: { id: document } },
                   frames: []
