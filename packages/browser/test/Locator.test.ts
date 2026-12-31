@@ -2637,6 +2637,41 @@ describe("a call inside an action's attempt that is unanswered at the deadline",
         })
     }, dragTo))
 
+  for (
+    const [name, action] of [
+      ["an evaluation on an element", (page: Page.Page) => page.locator("#on").evaluate((element) => element.tagName)],
+      ["a file selection", (page: Page.Page) =>
+        page.locator("#on").setInputFiles({
+          name: "a.txt",
+          mimeType: "text/plain",
+          buffer: new Uint8Array([97])
+        })]
+    ] as const
+  ) {
+    it.effect(`${name} whose world a dialog keeps from being made fails with PromptBlocking`, () =>
+      Effect.gen(function*() {
+        const error = yield* failed<unknown>({
+          answer: () => undefined,
+          leaveDialogs: true,
+          holdRealmAfterLookups: 1,
+          onHeld: (emit, page) =>
+            emit({
+              _tag: "ObligationOpened",
+              obligation: "dialog" as Adapter.ObligationId,
+              subject: {
+                _tag: "Prompt",
+                prompt: "prompt" as Dialog.PromptId,
+                page: Handles.page(page).entry.id,
+                kind: "alert",
+                message: "blocking",
+                defaultValue: ""
+              }
+            })
+        }, action)
+        assert.include(String(error), "PromptBlocking")
+      }))
+  }
+
   it.effect("a synthetic drag whose target matches several elements as the drag begins fails with StrictViolation", () =>
     Effect.gen(function*() {
       const error = yield* expectTargetError("StrictViolation", "NotSent", {

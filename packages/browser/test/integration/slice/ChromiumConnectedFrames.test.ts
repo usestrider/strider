@@ -272,4 +272,29 @@ describe("Chromium connected frames", () => {
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
     timeout
   )
+  for (const made of [false, true]) {
+    const name = made
+      ? "inspect still succeeds on a tab showing an undecided alert where its world is made"
+      : "evaluate on a tab showing an undecided alert fails at once with PromptBlocking"
+    it.live(name, () =>
+      Effect.gen(function*() {
+        const { origin } = yield* site
+        const { endpoint } = yield* startable.start
+        const browser = yield* connect(endpoint)
+        const known = new Set((yield* browser.pages).map((page) => page.id))
+        const url = fixtureUrl(origin, `<p>main</p><script>setTimeout(() => alert("x"), 1500)</script>`)
+        yield* Effect.promise(() => fetch(`${endpoint}/json/new?${encodeURIComponent(url)}`, { method: "PUT" }))
+        yield* Effect.sleep("500 millis")
+        const tab = (yield* browser.pages).find((page) => !known.has(page.id))!
+        // The first inspect makes the world, before the dialog opens
+        if (made) yield* Effect.scoped(tab.inspect)
+        yield* Effect.sleep("2500 millis")
+        if (made) return yield* Effect.scoped(Effect.asVoid(tab.inspect)).pipe(Deadline.within("2 seconds"))
+        const page = yield* tab.control
+        const started = Date.now()
+        const error = yield* page.evaluate(() => document.readyState).pipe(Deadline.within("2 seconds"), Effect.flip)
+        assert(error._tag === "PageError" && error.reason._tag === "PromptBlocking", String(error))
+        assert.isBelow(Date.now() - started, 1000)
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)), timeout)
+  }
 })

@@ -1307,6 +1307,20 @@ export const events = (name: string, backend: Layer.Layer<Browser.Browser, unkno
             const read = yield* page.title.pipe(Effect.flip)
             assert(Page.isPageError(read) && read.reason._tag === "PromptBlocking", String(read))
             assert.isBelow(Date.now() - started, 2000)
+            // Where an evaluation runs apart from the page's scripts, the browser may make no world under a dialog
+            const isolated = yield* supports("isolatedWorlds")
+            const frame = yield* page.frameById(page.id)
+            for (
+              const call of [
+                ...(isolated ? [page.evaluate(() => 1), frame.evaluate(() => 1)] : []),
+                page.localStorage.entries
+              ]
+            ) {
+              const began = Date.now()
+              const blocked = yield* Effect.asVoid(call).pipe(Deadline.within("5 seconds"), Effect.flip)
+              assert.include(String(blocked), "Stop?")
+              assert.isBelow(Date.now() - began, 2000)
+            }
           }))
         }), timeout)
 
