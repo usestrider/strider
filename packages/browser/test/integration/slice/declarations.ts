@@ -5502,7 +5502,7 @@ export const declarations = (
               const operate = (before: number) =>
                 "operation" in row ? clock[row.operation](before + row.by) : clock.adjust(row.by)
               const registration = yield* clock.install(row.mode)
-              yield* page.goto(fixtureUrl(origin, "<button>go</button>"))
+              yield* page.goto(fixtureUrl(origin, "<button>go</button>"), { waitUntil: "load" })
               const before = yield* page.evaluateInMainWorld(({ popup, src }) => {
                 const self = window as unknown as { opened: Promise<unknown>; popup: Window | null }
                 setTimeout(() => {
@@ -5558,7 +5558,7 @@ export const declarations = (
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* SharedContext.newPage
               const registration = yield* page.clock.install(row.mode)
-              yield* page.goto(fixtureUrl(origin, "<p>clock</p>"))
+              yield* page.goto(fixtureUrl(origin, "<p>clock</p>"), { waitUntil: "load" })
               const before = yield* page.evaluateInMainWorld(
                 (src) => {
                   setTimeout(() =>

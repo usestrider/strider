@@ -3,7 +3,9 @@
  * each document is a JavaScript realm of its own, which the clock's scripts run in.
  */
 import { assert, describe, it } from "@effect/vitest"
+import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
+import * as Fiber from "effect/Fiber"
 import * as Option from "effect/Option"
 import * as vm from "node:vm"
 import { AdapterError } from "../src/internal/adapter.ts"
@@ -92,6 +94,7 @@ const setup = () => {
   open("main")
   return {
     clock,
+    declared: () => scripts.size,
     hooks,
     open,
     list: (id: string) => {
@@ -182,6 +185,18 @@ describe("PageClock and documents that open during an operation", () => {
       const error = yield* Effect.flip(clock.adjust(1000))
       assert(PageClock.isPageClockError(error) && error.reason._tag === "BackendFailure", String(error))
       assert.strictEqual(run("main", "Date.now()"), 2000)
+    })))
+
+  it.effect("leaves one script declared when an operation is interrupted while it declares", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const { clock, declared, hooks } = setup()
+      yield* clock.install({ mode: "controlled", at: 1000 })
+      const declaring = yield* Deferred.make<void>()
+      hooks.declaring = () => Deferred.succeed(declaring, undefined).pipe(Effect.andThen(Effect.never))
+      const adjusting = yield* Effect.forkChild(clock.adjust(1000))
+      yield* Deferred.await(declaring)
+      yield* Fiber.interrupt(adjusting)
+      assert.strictEqual(declared(), 1)
     })))
 
   it.effect("resumes an open document where a new one starts, after a slow declaration", () =>

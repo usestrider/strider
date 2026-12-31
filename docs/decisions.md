@@ -591,6 +591,13 @@ timer that came due meanwhile fires once, an interval too, and reads the clock a
 was rejected: the list would grow for as long as the clock is installed, and one restore could run thousands of
 callbacks.
 
+**A page clock operation declares its new state before it sends the step.** A document that opens while the step
+runs, as when one of the page's timers adds an iframe or redirects, then starts at the step's final time from its
+first script, ahead of the page that opened it until the operation returns. A document that already has the step's
+state ignores the step, and one listed only after the step was sent is brought to the timeline before the operation
+returns. Declaring afterwards and catching new documents up at the end was rejected: a redirected page would load with
+a time earlier than the page it came from.
+
 **A route's change can't set or remove a header the browser owns.** The Fetch standard's forbidden request headers,
 such as `Cookie`, `Origin`, `Host`, `Trailer`, and any `Sec-` or `Proxy-` header, are the browser's to send, as a
 page's script can't set them: a change to one is ignored without an error, as `Content-Length` already was, and the
