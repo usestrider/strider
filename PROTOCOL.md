@@ -476,7 +476,10 @@ Adapter responsibilities:
     reject starts older than an observed newer start or commit. A commit with no start, under an identity a
     command registered before its load started, can be the load the command replaced: with such a load (or, for an error
     page, one that failed at that URL), it takes neither the identity nor the command, and a start that arrives for an
-    identity only a commit holds takes it over. Clear aliases when their
+    identity only a commit holds takes it over. Firefox can
+    drop the command's load for that document: the command is then superseded by the earlier load, at that commit where
+    its own request was aborted, and otherwise once the document has loaded and the page has answered twice with no
+    start. Clear aliases when their
     navigation and outstanding command correlation end, and on context removal. Firefox can also commit the error
     page of a failed navigation it was still loading under the identity of the navigation that overlaps it, and then
     commit that navigation's own document under the same identity: an error page whose destination is the failed

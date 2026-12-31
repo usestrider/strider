@@ -147,7 +147,7 @@ describe("Firefox navigation overtaken by the page's own", () => {
           yield* page.goto(`${origin}/`, { waitUntil: "load" })
           const before = asked()
           const load = by === "command"
-            ? page.goto(`${origin}/soon`)
+            ? page.goto(`${origin}/soon`, { waitUntil: "load" })
             : page.evaluateInMainWorld(() => {
               setTimeout(() => location.href = "/soon", 0)
             })

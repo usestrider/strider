@@ -857,8 +857,17 @@ commit then takes neither the identity nor the command waiting for it, the earli
 navigation that starts next takes that load's late document requests. A start that arrives for an identity only a
 commit holds shows the same, and the identity goes to it. Where Strider saw no start of the earlier load and reads the
 command's reply before its commit, nothing shows whose the commit is, and the command ends with the earlier document.
+Firefox can also drop the command's load for that document. The command then fails as superseded by the earlier load,
+rather than wait for a load that won't come. Where its own request was aborted, a commit of the earlier load's URL
+under its identity shows the drop. Where it never started, a commit and load alone don't: Firefox can commit and load
+the earlier document and still start a reload, under the command's identity or another. So once that document has
+loaded, the page is asked: a command sent before the commit reaches the page's process first, and Firefox reports its
+start before the answer. It is asked twice, since a reload first asks Firefox's parent process about session history.
+A start under another identity takes the command waiting at that URL. A document that never finishes loading leaves
+the command to its deadline.
 Rejected: reading every commit with no start as an earlier load's, since a command whose identity does commit with
-none would then wait out its deadline, and retries or longer deadlines.
+none would then wait out its deadline; reading the earlier document's load as proof of a drop; and retries, timers,
+or longer deadlines.
 
 A failed BiDi navigation with its `navigate` or `reload` command unanswered ends when Firefox has finished it, not
 at its document request's `network.fetchError`: at its error page's commit under its own identity, at

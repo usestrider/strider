@@ -2,6 +2,6 @@
 "@usestrider/browser": patch
 ---
 
-Firefox: a `goto` or `reload` sent just as an earlier load is interrupted waits for its own document and response.
-Firefox can report the earlier load's document as the new command's, which made the command time out, or return the
-earlier document with no response.
+Firefox: a `goto` or `reload` sent just as an earlier load is interrupted no longer times out or returns the earlier
+document. It waits for its own document and response, or, where Firefox drops it for the earlier document, fails with
+`NavigationSuperseded`.
