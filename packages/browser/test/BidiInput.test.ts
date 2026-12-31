@@ -1673,7 +1673,9 @@ describe("BiDi input that closes its page", () => {
         })
       )
       // Input that names no frame looks up what is under its point before it writes anything
-      const error = yield* Effect.flip(dispatchInput(state, page.id, click as ReadonlyArray<Adapter.InputEvent>))
+      const error = yield* Effect.flip(
+        dispatchInput(state, page.id, click as unknown as ReadonlyArray<Adapter.InputEvent>)
+      )
       assert.notInclude(sent, "input.performActions")
       assert.strictEqual(error.reason._tag === "Gone" && error.reason.reason._tag, "ConnectionLost", error.message)
       assert.isTrue(error.unsent)
