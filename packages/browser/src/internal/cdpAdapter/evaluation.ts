@@ -343,9 +343,22 @@ const categoryOf = (entry: Log.LogEntry): ConsoleMessage.Category =>
     ? logCategories[entry.source]!
     : "other"
 
+/**
+ * Holds the end of a context of a cached iframe that has no realm listed: its creation joins what was heard, and its end
+ * follows, so that what it logged and threw meanwhile has a realm to be reported with. Returns whether it did.
+ */
+const heldEnd = (state: State, target: TargetEntry, uniqueId: string, end: Deferrable): boolean => {
+  const creation = target.cached === true ? target.contexts?.get(uniqueId) : undefined
+  if (creation === undefined || state.realmsByUnique.has(uniqueId)) return false
+  target.contexts!.delete(uniqueId)
+  ;(target.heard ??= []).push(creation, end)
+  return true
+}
+
 function contextDestroyed(params: Runtime.ExecutionContextDestroyedParams, event: Event): void {
   const { state, target } = event
   if (target === undefined || params.executionContextUniqueId === undefined) return
+  if (heldEnd(state, target, params.executionContextUniqueId, deferred(params, event, contextDestroyed))) return
   target.contexts?.delete(params.executionContextUniqueId)
   // A context whose creation is still kept may have logged, which takes its realm to report: its end is kept too, and
   // ends the realm in its turn
@@ -373,6 +386,10 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       // What Chromium keeps for the incoming document follows, which a cached iframe's session holds in order
       if (target?.cached === true) (target.heard ??= []).push(deferred(params, event, heardAfresh))
       else heardAfresh(params, event)
+      for (const uniqueId of Array.from(target?.contexts?.keys() ?? [])) {
+        const destroyed = { executionContextUniqueId: uniqueId } as Runtime.ExecutionContextDestroyedParams
+        heldEnd(state, target!, uniqueId, deferred(destroyed, event, contextDestroyed))
+      }
       target?.contexts?.clear()
       if (target !== undefined) target.orphans = undefined
       // With a traversal in flight, what follows on the page's session is the incoming document's

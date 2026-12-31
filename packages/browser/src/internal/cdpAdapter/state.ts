@@ -231,13 +231,19 @@ export interface TargetEntry {
   cached?: boolean | undefined
   /** For a session kept through the cache. */
   readonly kept?: KeptFrame | undefined
-  /** The contexts a kept session reported, which `Runtime.enable` reports only once. */
+  /**
+   * The contexts a kept session reported, which `Runtime.enable` reports only once. One that ends while the iframe is
+   * cached, with no realm listed, moves to {@link heard}.
+   */
   readonly contexts?: Map<string, Deferrable> | undefined
   /** For a page's or an iframe's session: the messages heard since Chromium last began sending what it keeps. */
   hearing?: Tally | undefined
   /** The receive sequence after which {@link hearing} starts over, at the first message counted past it. */
   hearAfreshAfter?: number | undefined
-  /** Console calls, exceptions, `Log` entries, and frame events of a cached document, to fold once it is restored. */
+  /**
+   * Console calls, exceptions, `Log` entries, and frame events of a cached document, and the creation and end of each
+   * context that ended meanwhile, to fold once it is restored, in the order received.
+   */
   heard?: Array<Deferrable> | undefined
   /**
    * For an out-of-process frame: the loader of the page's document it attached under. For a worker attached while
