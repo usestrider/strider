@@ -618,6 +618,10 @@ export interface Connection {
 /**
  * The registration removed early or with its owning scope, closing only its own routed connections.
  *
+ * **Details**
+ *
+ * Once it is removed, no document has the route, one opened while it was being removed included.
+ *
  * @stability unstable
  * @category models
  * @since 0.1.0
