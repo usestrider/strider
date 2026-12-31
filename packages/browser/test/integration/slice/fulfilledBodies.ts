@@ -20,6 +20,11 @@ const site = Effect.gen(function*() {
     if (request.url === "/styled") {
       response.writeHead(200, { "content-type": "text/html", "cache-control": "no-store" })
       response.end(`<link rel="stylesheet" href="/missing.css">`)
+    } else if (request.url === "/late") {
+      setTimeout(() => {
+        response.writeHead(200, { "content-type": "text/plain", "cache-control": "no-store" })
+        response.end("late")
+      }, 1500)
     } else if (request.url === "/undecodable") {
       // Says gzip and isn't, and is cacheable, so a browser can answer a second fetch from its cache
       response.writeHead(200, {
@@ -228,6 +233,30 @@ export const fulfilledBodies = (name: string, backend: Layer.Layer<Browser.Brows
             const response = yield* responded
             assert.strictEqual(response.status, 404)
             assert.strictEqual(response.body, "fulfilled missing")
+          }),
+        timeout
+      )
+
+      it.effect(
+        "reads the body of a request already under way",
+        () =>
+          Effect.gen(function*() {
+            const origin = yield* site
+            const page = yield* SharedContext.newPage
+            yield* page.goto(`${origin}/start`, { waitUntil: "load" })
+            yield* page.evaluateInMainWorld(() => {
+              ;(globalThis as any).late = fetch("/late").then((r) => r.text())
+            })
+            yield* Effect.sleep("300 millis")
+            const responded = yield* NetworkResponse.next(page, {
+              url: `${origin}/late`,
+              body: (message) => message.text
+            })
+            assert.strictEqual(
+              yield* page.evaluateInMainWorld(() => (globalThis as any).late as Promise<string>),
+              "late"
+            )
+            assert.strictEqual((yield* responded).body, "late")
           }),
         timeout
       )

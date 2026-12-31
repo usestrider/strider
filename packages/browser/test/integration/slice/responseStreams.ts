@@ -285,6 +285,51 @@ export const responseStreams = (name: string, backend: Layer.Layer<Browser.Brows
       )
 
       it.effect(
+        "keeps every byte when decoded collection starts before a body stream is read",
+        () =>
+          Effect.gen(function*() {
+            const { page, served } = yield* open()
+            const next = yield* NetworkResponse.next(page, { url: "**/held", body: "stream" })
+            yield* request(page, "/held")
+            const response = yield* next
+            // The first chunk has come with the headers before the decoded subscription starts
+            yield* Effect.sleep("300 millis")
+            yield* Effect.asVoid(NetworkResponse.next(page, { url: "**/whole", body: (message) => message.text }))
+            served.release("/held")
+            assert.strictEqual(yield* read(page), "firstlast")
+            assert.strictEqual(
+              decode(yield* Stream.runCollect(response.body).pipe(Effect.timeout("5 seconds"))),
+              "firstlast"
+            )
+          }),
+        timeout
+      )
+
+      it.effect(
+        "keeps every byte when decoded collection starts and ends before a body stream is read",
+        () =>
+          Effect.gen(function*() {
+            const { page, served } = yield* open()
+            const next = yield* NetworkResponse.next(page, { url: "**/held", body: "stream" })
+            yield* request(page, "/held")
+            const response = yield* next
+            yield* Effect.sleep("300 millis")
+            yield* Effect.scoped(Effect.gen(function*() {
+              yield* Effect.asVoid(NetworkResponse.next(page, { url: "**/whole", body: (message) => message.text }))
+              served.write("/held", "middle")
+              yield* Effect.sleep("300 millis")
+            }))
+            served.release("/held")
+            assert.strictEqual(yield* read(page), "firstmiddlelast")
+            assert.strictEqual(
+              decode(yield* Stream.runCollect(response.body).pipe(Effect.timeout("5 seconds"))),
+              "firstmiddlelast"
+            )
+          }),
+        timeout
+      )
+
+      it.effect(
         "keeps every byte for two streamed subscriptions to the same response",
         () =>
           Effect.gen(function*() {
