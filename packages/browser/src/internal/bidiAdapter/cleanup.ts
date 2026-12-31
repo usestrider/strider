@@ -38,35 +38,33 @@ export const bounded = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
   })))
 
 /**
- * Runs `each` over the items under one shared five-second budget, so a stalled browser holds teardown for that
- * budget in total, not once per item. Inside `bounded`, it gets only what is left of that budget. An item
- * unfinished when it ends fails with the same no-reply error.
+ * Runs `each` over the items all at once, started in their order, under one shared five-second budget, so a stalled
+ * browser holds teardown for that budget in total, not once per item, and an unanswered item doesn't keep the next
+ * from being sent. Inside `bounded`, it gets only what is left of that budget. An item unfinished when it ends fails
+ * with the same no-reply error.
  */
 export const boundedEach = <T, A, E, R>(items: ReadonlyArray<T>, each: (item: T) => Effect.Effect<A, E, R>) =>
   Operation.detached(Effect.uninterruptible(Effect.gen(function*() {
     const own = yield* BrowserClock.after(millis)
     const at = Option.match(yield* Until, { onNone: () => own, onSome: (outer) => outer < own ? outer : own })
-    const exits: Array<Exit.Exit<A, E | Protocol.ProtocolError>> = []
-    for (const item of items) {
-      const result = yield* each(item).pipe(
+    return yield* Effect.forEach(items, (item) =>
+      each(item).pipe(
         Effect.interruptible,
         Effect.provideService(ProtocolClient.CommandDeadline, Option.some(at)),
         BrowserClock.until(at),
-        Effect.exit
-      )
-      exits.push(
-        Exit.isFailure(result) ?
-          Exit.failCause(result.cause) :
-          Option.isSome(result.value) ?
-          Exit.succeed(result.value.value) :
-          Exit.fail(
-            new Protocol.ProtocolError({
-              reason: new Protocol.NoReply({ method: "BiDi cleanup", timeout: Duration.millis(millis) })
-            })
-          )
-      )
-    }
-    return exits
+        Effect.exit,
+        Effect.map((result): Exit.Exit<A, E | Protocol.ProtocolError> =>
+          Exit.isFailure(result) ?
+            Exit.failCause(result.cause) :
+            Option.isSome(result.value) ?
+            Exit.succeed(result.value.value) :
+            Exit.fail(
+              new Protocol.ProtocolError({
+                reason: new Protocol.NoReply({ method: "BiDi cleanup", timeout: Duration.millis(millis) })
+              })
+            )
+        )
+      ), { concurrency: "unbounded" })
   })))
 
 /** An ended transport cannot accept restoration, and is already the caller's failure. */

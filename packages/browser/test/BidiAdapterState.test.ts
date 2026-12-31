@@ -11974,11 +11974,13 @@ it.effect("keeps the order of scripts in a document opened between Firefox prelo
   }))
 
 // A browser that keeps preload scripts in the order they were added, and runs them in a fresh document after each
-// command while `watch` is set. A removal `unanswered` picks is left undone, and gets no reply.
-const preloadBrowser = (unanswered: (source: string) => boolean = () => false) => {
+// command while `watch` is set. While `silent` is set, a removal takes effect, as Firefox's does once it handles the
+// command, and gets no reply.
+const preloadBrowser = () => {
   const native = new Map<string, string>()
   const orders: Array<string> = []
-  const browser = { orders, watch: false, open: () => "" }
+  const removals: Array<string> = []
+  const browser = { orders, removals, watch: false, silent: false, open: () => "" }
   let serial = 0
   browser.open = () => {
     const routing = { dispatch: () => {}, retain: () => {} }
@@ -12003,16 +12005,22 @@ const preloadBrowser = (unanswered: (source: string) => boolean = () => false) =
           script = `P${++serial}`
           native.set(script, params.functionDeclaration)
         } else if (command.method === "script.removePreloadScript") {
-          if (unanswered(native.get(params.script)!)) {
+          removals.push(params.script)
+          if (!native.delete(params.script)) {
             return Effect.fail(
               new Protocol.ProtocolError({
-                reason: new Protocol.NoReply({ method: command.method, timeout: Duration.seconds(5) })
+                reason: new Protocol.Rejected({
+                  method: command.method,
+                  reason: "Unrecognized",
+                  code: "no such script",
+                  description: "no such script"
+                })
               })
             )
           }
-          native.delete(params.script)
         }
         if (browser.watch) orders.push(browser.open())
+        if (browser.silent && command.method === "script.removePreloadScript") return Effect.never
         return Effect.succeed({ script })
       })
   } as unknown as ProtocolClient.Session
@@ -12048,27 +12056,46 @@ it.effect("runs a new Firefox context script before page scripts after the add r
     assert.strictEqual(browser.open(), "cab")
   }))
 
-it.effect("keeps the order of scripts where a Firefox preload removal goes unanswered", () =>
-  Effect.gen(function*() {
-    let silent = false
-    const { browser, root } = preloadBrowser((source) => silent && source.includes("+= 'b'"))
-    const { state, page } = yield* withPage({}, {}, root)
-    const scope = { _tag: "Page", page: page.id } as const
-    yield* Declare.declare(state, { _tag: "UserContext", context: page.context.id }, appends("a"))
-    yield* Declare.declare(state, scope, appends("b"))
-    yield* Declare.declare(state, scope, appends("c"))
-    silent = true
-    browser.watch = true
-    yield* Declare.declare(state, scope, preload("globalThis.other = 1"))
-    assert.strictEqual(browser.open(), "abc")
-    assert.lengthOf(state.unconfirmedPreloads, 1)
-    silent = false
-    yield* Declare.declare(state, scope, preload("globalThis.other = 2"))
-    assert.strictEqual(browser.open(), "abc")
-    assert.lengthOf(state.unconfirmedPreloads, 0)
-    assert.lengthOf(state.preloads, 5)
-    assert.deepStrictEqual(browser.orders, browser.orders.map(() => "abc"))
-  }))
+for (const front of [false, true]) {
+  const where = front ? "ahead of them" : "after them"
+  it.effect(`keeps the order of scripts where Firefox answers no preload removal, adding one ${where}`, () =>
+    Effect.gen(function*() {
+      const { browser, root } = preloadBrowser()
+      const { state, page } = yield* withPage({}, {}, root)
+      const scope = { _tag: "Page", page: page.id } as const
+      for (const letter of ["a", "b", "c"]) yield* Declare.declare(state, scope, appends(letter))
+      browser.removals.length = 0
+      browser.silent = true
+      browser.watch = true
+      const adding = yield* Declare.declare(
+        state,
+        front ? { _tag: "UserContext", context: page.context.id } : scope,
+        appends("d")
+      ).pipe(
+        // On the test clock, so the budget can run out without waiting for it
+        Effect.provideService(
+          BrowserClock.CurrentClock,
+          BrowserClock.fromClock(yield* Clock.clockWith(Effect.succeed))
+        ),
+        Effect.forkChild({ startImmediately: true })
+      )
+      // Once all are sent, the one budget they share runs out
+      while (browser.removals.length < 3) yield* Effect.yieldNow
+      yield* TestClock.adjust("5 seconds")
+      yield* Fiber.join(adding)
+      const expected = front ? "dabc" : "abcd"
+      assert.strictEqual(browser.open(), expected)
+      assert.lengthOf(browser.removals, 3)
+      assert.lengthOf(state.unconfirmedPreloads, 3)
+      // Opened partway, a document has the old scripts in their order, though the one being added may run late
+      for (const order of browser.orders) assert.strictEqual(order.replace("d", ""), "abc", order)
+      browser.silent = false
+      yield* Declare.declare(state, scope, preload("globalThis.other = 1"))
+      assert.lengthOf(state.unconfirmedPreloads, 0)
+      assert.lengthOf(state.preloads, 5)
+      assert.strictEqual(browser.open(), expected)
+    }))
+}
 
 it.effect("runs a kept context route before a page's script while another route is released", () =>
   Effect.gen(function*() {
@@ -13748,6 +13775,7 @@ it.effect("does not retain a preload removed before its reply timed out", () =>
     const replacing = yield* Declare.declare(state, { _tag: "Browser" }, preload("second")).pipe(Effect.forkChild)
     yield* Deferred.await(removed)
     yield* TestClock.adjust("5 seconds")
+    for (let i = 0; i < 50; i++) yield* Effect.yieldNow
     yield* Fiber.join(replacing)
     assert.deepStrictEqual(state.preloads.map(({ script }) => script).sort(), [...native].sort())
     // The next reconciliation asks again, and Firefox's "no such script" settles the removal.

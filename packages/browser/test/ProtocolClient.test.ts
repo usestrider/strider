@@ -22,11 +22,13 @@ import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
 import * as TestClock from "effect/testing/TestClock"
 import * as Tracer from "effect/Tracer"
+import * as Script from "../src/bidi-protocol/Script.ts"
 import * as Condition from "../src/Condition.ts"
 import * as Deadline from "../src/Deadline.ts"
 import * as Expect from "../src/Expect.ts"
 import * as Adapter from "../src/internal/adapter.ts"
 import * as Kit from "../src/internal/adapterKit.ts"
+import * as Cleanup from "../src/internal/bidiAdapter/cleanup.ts"
 import * as BidiWire from "../src/internal/bidiWire.ts"
 import * as BoundedAdapter from "../src/internal/boundedAdapter.ts"
 import * as BrowserClock from "../src/internal/browserClock.ts"
@@ -2858,5 +2860,23 @@ describe("FoldControl.failPending", () => {
       yield* browser.delivered
       yield* Effect.yieldNow
       assert.lengthOf(lateReplies, 1)
+    }).pipe(Effect.scoped))
+})
+
+describe("BiDi cleanup of several items", () => {
+  // Preload scripts are removed last to first, so what's left is the start of their order
+  it.effect("sends their commands in the items' order, each before any reply", () =>
+    Effect.gen(function*() {
+      const browser = yield* makeBrowser
+      const client = yield* ProtocolClient.make(browser.transport, BidiWire.wire)
+      const scripts = Array.from({ length: 20 }, (_, index) => `P${20 - index}` as Script.PreloadScript)
+      const removing = yield* Cleanup.boundedEach(
+        scripts,
+        (script) => client.root.send(Script.removePreloadScript({ script }))
+      ).pipe(Effect.forkChild)
+      const sent = yield* Effect.forEach(scripts, () => browser.next)
+      assert.deepStrictEqual(sent.map((command) => command.params?.script), scripts)
+      for (const command of sent) yield* browser.receive({ type: "success", id: command.id, result: {} })
+      assert.isTrue((yield* Fiber.join(removing)).every(Exit.isSuccess))
     }).pipe(Effect.scoped))
 })
