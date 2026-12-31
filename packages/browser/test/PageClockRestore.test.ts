@@ -177,6 +177,21 @@ describe("PageClock restore", () => {
     }
   }
 
+  it.effect("keeps the delay of a timer set between a restore and the catch-up that takes time back", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const { cache, clock, document, restore } = setup()
+      yield* clock.install({ mode: "offset", by: 0 })
+      yield* cache
+      yield* clock.pauseAt(Date.now() + 50)
+      yield* real
+      yield* clock.resume
+      // A restored page runs its own code before the step reaches it
+      document.run(`var fired = 0; setTimeout(() => fired++, 100); setInterval(() => fired++, 200)`)
+      yield* restore
+      yield* real
+      assert(document.run<number>("fired") >= 2, String(document.run("fired")))
+    })))
+
   it.effect("takes no time for the pause of a clock installed again while cached", () =>
     Effect.scoped(Effect.gen(function*() {
       const { cache, clock, passed, restore, setTimers } = setup()
