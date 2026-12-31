@@ -36,7 +36,8 @@
  *   `performance.now()` counts it from 0 where the clock reaches a document, or where a later install makes a
  *   document's clock controlled; after `pauseAt` it carries on from where it was. An operation runs one due timer at a time, then lets the page's queued tasks run, so the evaluation
  *   that drives it awaits a promise: it waits on its own port while the document keeps posting messages, not for other documents' work, counted by
- *   wrapping `postMessage`, until the host's deadline, then for one real timer. A timer set during that turn with
+ *   wrapping `postMessage`, until the host's deadline, then for one real timer. A document whose time ran out says so,
+ *   and the operation fails with its `Timeout`. A timer set during that turn with
  *   no delay waits 1 ms. After `resume`, animation frames carry times on the timeline `performance.now()` reads. A timer that throws is reported to the page and the rest still run;
  *   the operation then fails with the first error. A document runs its controls one after another, since a host
  *   deadline can leave one running when the next arrives.
@@ -327,6 +328,8 @@ const shim = (
    * clock busy after the operation timed out.
    */
   let until = Infinity
+  /** Whether the current control left a wait out, or ended one, because that time was up. */
+  let cut = false
   /**
    * Lets the page's queued tasks run: a message through a channel of our own, which arrives after the ones the page
    * posted before it, again while the page posted more since, then a real timer.
@@ -345,6 +348,7 @@ const shim = (
       channel.port1.close()
     }
     if (realPerf() < until) await new Promise((resolve) => realSetTimeout(resolve, 0))
+    else cut = true
   }
   /** The first error the timers of one control threw, as the host reads it. */
   let thrown: { readonly error: unknown } | undefined = undefined
@@ -358,6 +362,7 @@ const shim = (
       const result = run(timer)
       if (thrown === undefined) thrown = result
       if (realPerf() < until) await yieldToPage()
+      else cut = true
     } finally {
       duringTick = false
     }
@@ -673,8 +678,9 @@ const shim = (
     }
   }
   /**
-   * Runs a control after the ones before it. It resolves to `"done"`, or to the first error a timer threw, as
-   * `"threw "` and the JSON of its name, message, and stack.
+   * Runs a control after the ones before it. It resolves to `"stopped"` if its time was up before it was done waiting
+   * for the page, and else to `"done"`, or to the first error a timer threw, as `"threw "` and the JSON of its name,
+   * message, and stack.
    */
   const queue = (control: () => void | Promise<void>, budget = Infinity): Promise<string> => {
     // The budget counts from when the host sent the control, not from when the ones before it finish
@@ -683,6 +689,7 @@ const shim = (
     const next = chain.then(async () => {
       thrown = undefined
       until = stop
+      cut = false
       busy = true
       try {
         await control()
@@ -694,6 +701,8 @@ const shim = (
       // `thrown` is set inside `control`, which narrowing can't see
       const result = thrown as { readonly error: unknown } | undefined
       thrown = undefined
+      // The page can answer before the host's deadline, so it says that it didn't finish
+      if (cut) return "stopped"
       if (result === undefined) return "done"
       return "threw " + JSON.stringify(describe(result.error))
     })
@@ -865,7 +874,7 @@ const installer = (
 
 /**
  * Runs an operation in a document that has the shim: a function declaration for `evaluate`, whose promise
- * resolves to `"missing"`, `"done"`, or `"threw "` and the JSON of the first error a timer threw.
+ * resolves to `"missing"`, `"done"`, `"stopped"`, or `"threw "` and the JSON of the first error a timer threw.
  */
 const operationSource = (
   key: string,
@@ -1001,9 +1010,6 @@ const stateOf = (mode: PageClock.Mode): State | string => {
   }
 }
 
-/** How long after an operation's deadline a document goes on waiting for its page's own tasks. */
-const pageGraceMillis = 100
-
 /** A page clock over a timeline. */
 export const make = (owner: Owner, key: object): PageClock.PageClock => {
   const timeline = {
@@ -1037,7 +1043,8 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
   /**
    * Evaluates in the main world of every current document of the timeline's pages, and with `workers` in their
    * dedicated workers; a document or worker that ends is skipped. Every one runs to its end, and the errors their
-   * timers threw are returned, by where they threw; then it fails with the first that failed, if any did.
+   * timers threw are returned, by where they threw, with `"stopped"` for each that stopped waiting for its page as its
+   * time ran out; then it fails with the first that failed, if any did.
    */
   const broadcast = (
     functionDeclaration: string,
@@ -1080,11 +1087,12 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
                   userActivation: false
                 })
               ),
-              Effect.flatMap((result): Effect.Effect<Array<Thrown>, string> => {
+              Effect.flatMap((result): Effect.Effect<Array<Thrown | "stopped">, string> => {
                 if (result._tag === "Exception") {
                   return Effect.fail(`the clock threw in ${where.url}: ${result.text}`)
                 }
                 const value = result.value
+                if (value.type === "string" && value.value === "stopped") return Effect.succeed(["stopped" as const])
                 return Effect.succeed(
                   value.type === "string" && value.value.startsWith("threw ")
                     ? [{ url: where.url, exception: decodeThrown(value.value.slice("threw ".length)) }]
@@ -1215,7 +1223,8 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
       installed.skipped += skipped
       const after = marksAt(installed, now)
       const previous = installed.script
-      const { id } = yield* Operation.record
+      const record = yield* Operation.record
+      const { id } = record
       // Declared before the documents are sent the operation, so one that opens meanwhile starts at its time
       const declared = yield* Effect.exit(Effect.uninterruptibleMask((restore) =>
         restore(declare(installed)).pipe(
@@ -1240,13 +1249,12 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
         after,
         declaring: Math.max(0, Date.now() - now)
       }
-      // The page stops waiting for its own tasks once the operation's time is up, so its clock stays usable. It stops a
-      // little after: one that stopped with the deadline could answer before it, and the operation would succeed
+      // The page stops waiting for its own tasks once the operation's time is up, so its clock stays usable
       const budget = Effect.map(
         Deadline.remaining,
         Option.match({
           onNone: () => Infinity,
-          onSome: (left) => Math.max(0, Duration.toMillis(left)) + pageGraceMillis
+          onSome: (left) => Math.max(0, Duration.toMillis(left))
         })
       )
       const reached = new Set<unknown>()
@@ -1267,7 +1275,12 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
           marksAt(installed, Date.now()),
           yield* budget
         )
-        return [...thrown, ...yield* send(`function() { return ${late} }`)]
+        const answers = [...thrown, ...yield* send(`function() { return ${late} }`)]
+        // A page that stopped waiting can answer before the deadline: the operation still ran out of time
+        if (answers.includes("stopped")) {
+          return yield* record.bound(Effect.never, () => Option.some("a page was still waiting for its own tasks"))
+        }
+        return answers.filter((answer) => answer !== "stopped")
       }))
       const thrown = yield* applied
       yield* declared
