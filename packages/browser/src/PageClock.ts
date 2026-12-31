@@ -136,6 +136,15 @@ export interface PageClock {
    * removed or its scope closes. Removing it affects later documents only: a document it reached keeps the clock.
    * Fails with `Conflict` when a clock, installed on a page or on its context, already covers any of the same pages.
    *
+   * **Details**
+   *
+   * A page restored from the back/forward cache catches up with a clock installed or moved while it was cached, its
+   * frames included: it takes the clock's time and mode, and each timer that came due meanwhile fires once, an
+   * interval too, as with `setTime`. `page.back()` and `page.forward()` return once that is done, though they can
+   * return before it while a dialog is open. After a restore the page starts itself, such as by `history.back()`, it
+   * happens soon after, except on Firefox, where such a restore goes unnoticed and the page doesn't catch up. The
+   * restored page's own `pageshow` runs first, before the clock catches up.
+   *
    * **Example** (Freezing the date)
    *
    * ```ts import.meta.vitest

@@ -4,7 +4,7 @@
  * driven by evaluation there.
  *
  * - **One timeline per scope** (CONCEPTS.md §7): a page's, or a context's for every page in it. L1 keeps its
- *   state, which is all a replay of its operations needs: the mode, and the wall time or offset. Each
+ *   state, which is all a later document needs to start: the mode, and the wall time or offset. Each
  *   operation is applied to every current document of the scope, every frame's included, and the init script
  *   is declared again with the new state, so a later document starts where the timeline is. The newer
  *   declaration carries a higher version, and a shim already in a document keeps the newest state it is given.
@@ -37,6 +37,12 @@
  *   no delay waits 1 ms. After `resume`, animation frames carry times on the timeline `performance.now()` reads. A timer that throws is reported to the page and the rest still run;
  *   the operation then fails with the first error. A document runs its controls one after another, since a host
  *   deadline can leave one running when the next arrives.
+ * - **A page restored from the back/forward cache** ran nothing while it was cached and runs no init script again, so a
+ *   restore step brings its documents to the timeline: one jump by the time they missed, so each timer that came due
+ *   fires once, then the timeline's mode and time. For that the timeline counts what operations have moved it forward
+ *   and the real time it has run, and each document records how much of both it has had. A clock that runs counts its
+ *   own real time while cached. An operation carries what its documents should have had before it, so one that
+ *   reaches a restored document before the step does catches it up first.
  * - **Workers**, when installed with `workers: true`: the init script runs in the scope's dedicated
  *   workers too, and each operation reaches the current ones as it reaches documents.
  */
@@ -58,6 +64,7 @@ import * as DurationInput from "./durationInput.ts"
 import * as InitScripts from "./initScripts.ts"
 import type * as Model from "./model.ts"
 import * as Operation from "./operation.ts"
+import type * as Restoration from "./restoration.ts"
 import type * as Runtime from "./runtime.ts"
 import * as Spans from "./spans.ts"
 
@@ -67,6 +74,26 @@ export type State =
   | { readonly mode: "offset"; readonly by: number }
   /** `wall` is the timeline's wall time now; a document counts what passes after it starts. */
   | { readonly mode: "controlled"; readonly wall: number }
+
+/** What a document records of the timeline's past, to tell what it has missed. */
+export interface Marks {
+  /** The version the install the document follows started at. */
+  readonly install: number
+  /** The state that install started with. */
+  readonly from: State
+  /** The milliseconds operations have moved the timeline forward since then. */
+  readonly skipped: number
+  /** The real milliseconds the timeline has run since then. */
+  readonly ran: number
+}
+
+/** What an operation carries to a document: its version, and the timeline before it and after. */
+interface Sync {
+  readonly at: number
+  readonly state: State
+  readonly before: Marks
+  readonly after: Marks
+}
 
 /**
  * The message of the `TimeoutError` a browser's own `AbortSignal.timeout` aborts with: Chromium's, over CDP or
@@ -81,13 +108,21 @@ export const timeoutMessage = (info: { readonly product: string; readonly protoc
  * self-contained, since it is sent as its source. `timedOut` is the message of the `TimeoutError` an
  * `AbortSignal.timeout` signal aborts with, the browser's own.
  */
-const shim = (key: string, initial: State, version: number, timedOut: string): string => {
+const shim = (
+  key: string,
+  initial: State,
+  version: number,
+  timedOut: string,
+  marks: Marks,
+  budget?: number
+): string | Promise<string> => {
   const global = globalThis as any
   const symbol = Symbol.for(key)
   const existing = global[symbol]
   if (existing !== undefined) {
-    existing.set(initial, version)
-    return "installed"
+    const caughtUp: Promise<string> = existing.set(initial, version, marks, budget)
+    // A host that gave a budget waits for it
+    return budget === undefined ? "installed" : caughtUp
   }
   const RealDate = Date
   const realNow = () => RealDate.now()
@@ -186,6 +221,7 @@ const shim = (key: string, initial: State, version: number, timedOut: string): s
   }
   let state: State = initial
   let current = version
+  let had = marks
   /** Controlled time that passed in this document, in milliseconds. */
   let ticks = 0
   /**
@@ -633,39 +669,58 @@ const shim = (key: string, initial: State, version: number, timedOut: string): s
     else if (state.mode === "fixed") state = { mode: "fixed", wall: to }
   }
 
+  /**
+   * The timeline is `next` from here. A clock that becomes controlled counts its time from 0 when it's another
+   * install's (`fresh`), and carries on from where it is when it was paused.
+   */
+  const become = (next: State, fresh: boolean) => {
+    if (state.mode === "controlled" && next.mode !== "controlled") toRunning()
+    if (state.mode !== "controlled" && next.mode === "controlled") {
+      if (fresh) toControlled(0, -perf())
+      else toControlled(Math.ceil(perf()), 0)
+      origin = next.wall - ticks
+    }
+    // A controlled document keeps the time that passed in it: the timeline's wall time is now `next.wall`
+    state = next.mode === "controlled" ? { mode: "controlled", wall: next.wall - ticks } : next
+    // An offset clock's wall time is anchored to the real one here, then runs on its timeline
+    if (next.mode === "offset") base = Math.round(realNow() + next.by - perf())
+  }
+  /**
+   * Brings the document to a newer state of the timeline: what it missed passes in one jump, then it takes the state.
+   * A later install's time is taken as it is, then what passed since that install.
+   */
+  const catchUp = async (next: State, at: number, to: Marks) => {
+    if (at <= current) return
+    current = at
+    if (to.install !== had.install) {
+      become(to.from, true)
+      had = { install: to.install, from: to.from, skipped: 0, ran: 0 }
+    }
+    // A running clock counted the real time itself
+    const missed = to.skipped - had.skipped + (state.mode === "controlled" ? to.ran - had.ran : 0)
+    had = to
+    if (missed > 0) await jump(missed)
+    become(next, false)
+  }
+  /** Runs an operation, in a document that first takes what it missed before it. */
+  const operate = (sync: Sync, control: () => void | Promise<void>, budget: number) =>
+    queue(async () => {
+      await catchUp(sync.state, sync.at - 1, sync.before)
+      current = Math.max(current, sync.at)
+      had = sync.after
+      await control()
+    }, budget)
+
   const controls = {
     get version() {
       return current
     },
-    /** A newer state of the timeline, from another declaration or an operation. */
-    set: (next: State, at: number) =>
-      queue(() => {
-        if (at <= current) return
-        current = at
-        if (state.mode === "controlled" && next.mode !== "controlled") toRunning()
-        if (state.mode !== "controlled" && next.mode === "controlled") {
-          // A clock that becomes controlled counts its time from 0 here
-          toControlled(0, -perf())
-          origin = next.wall
-        }
-        // A controlled document keeps the time that passed in it: the timeline's wall time is now `next.wall`
-        state = next.mode === "controlled" ? { mode: "controlled", wall: next.wall - ticks } : next
-        // An offset clock's wall time is anchored to the real one here, then runs on its timeline
-        if (next.mode === "offset") base = Math.round(realNow() + next.by - perf())
-      }),
-    adjust: (by: number, at: number, budget: number) =>
-      queue(async () => {
-        current = Math.max(current, at)
-        await advance(by)
-      }, budget),
-    setTime: (to: number, by: number | null, at: number, budget: number) =>
-      queue(async () => {
-        current = Math.max(current, at)
-        await jumpTo(to, by)
-      }, budget),
-    pauseAt: (to: number, at: number, budget: number) =>
-      queue(async () => {
-        current = Math.max(current, at)
+    /** A newer state of the timeline, from another declaration or a restore. */
+    set: (next: State, at: number, to: Marks, budget?: number) => queue(() => catchUp(next, at, to), budget),
+    adjust: (by: number, sync: Sync, budget: number) => operate(sync, () => advance(by), budget),
+    setTime: (to: number, by: number | null, sync: Sync, budget: number) => operate(sync, () => jumpTo(to, by), budget),
+    pauseAt: (to: number, sync: Sync, budget: number) =>
+      operate(sync, async () => {
         if (state.mode !== "controlled") {
           // `performance.now()` and the timers carry on from where they are, the timeline rounded up to a whole
           // millisecond and the wall time with it, so a timer set in controlled time stays due at the wall time it
@@ -678,9 +733,8 @@ const shim = (key: string, initial: State, version: number, timedOut: string): s
         }
         await jumpTo(to, null)
       }, budget),
-    resume: (at: number) =>
-      queue(() => {
-        current = Math.max(current, at)
+    resume: (sync: Sync, budget: number) =>
+      operate(sync, () => {
         const now = wall()
         // The wall time carries on from the controlled one, on the timeline that carries on from `ticks`; a fixed
         // clock's runs from its fixed time
@@ -689,15 +743,24 @@ const shim = (key: string, initial: State, version: number, timedOut: string): s
           toRunning()
         } else if (state.mode === "fixed") base = Math.ceil(now - perf())
         state = { mode: "offset", by: now - realNow() }
-      })
+      }, budget)
   }
   Object.defineProperty(global, symbol, { value: controls, enumerable: false })
   return "installed"
 }
 
 /** The script that installs the shim with a state: for a document's start, and for evaluation in one now. */
-const installer = (key: string, state: State, version: number, timedOut: string) =>
-  `(${shim.toString()})(${JSON.stringify(key)}, ${JSON.stringify(state)}, ${version}, ${JSON.stringify(timedOut)})`
+const installer = (
+  key: string,
+  state: State,
+  version: number,
+  timedOut: string,
+  marks: Marks,
+  budget?: number
+) =>
+  `(${shim.toString()})(${JSON.stringify(key)}, ${JSON.stringify(state)}, ${version}, ${JSON.stringify(timedOut)}, ${
+    JSON.stringify(marks)
+  }${budget === undefined ? "" : `, ${budget}`})`
 
 /**
  * Runs an operation in a document that has the shim: a function declaration for `evaluate`, whose promise
@@ -706,14 +769,13 @@ const installer = (key: string, state: State, version: number, timedOut: string)
 const operationSource = (
   key: string,
   name: "adjust" | "setTime" | "pauseAt" | "resume",
-  args: ReadonlyArray<number | null>,
-  version: number
+  args: ReadonlyArray<number | null>
 ) =>
-(budget: number) =>
+(sync: Sync, budget: number) =>
   `function() {
   const clock = globalThis[Symbol.for(${JSON.stringify(key)})];
   if (clock === undefined) return "missing";
-  return clock.${name}(${[...args, version, budget].map(String).join(", ")});
+  return clock.${name}(${[...args.map(String), JSON.stringify(sync), String(budget)].join(", ")});
 }`
 
 /** A timer's error in one document, from the JSON the shim resolved to. */
@@ -743,6 +805,14 @@ const decodeThrown = (text: string): typeof ThrownException.Type =>
 interface Installed {
   state: State
   version: number
+  /** The version this install started at, and the state it started with. */
+  readonly install: number
+  readonly from: State
+  /** The milliseconds operations have moved the timeline forward. */
+  skipped: number
+  /** The real milliseconds it had run when it was last paused, and since when it has been running, if it is. */
+  ran: number
+  since: number | undefined
   /** Whether the scope's dedicated workers get it too. */
   readonly workers: boolean
   /** The scope `install` returned the registration of. */
@@ -762,11 +832,41 @@ export interface Owner {
   readonly conflicting: () => Option.Option<string>
 }
 
+/** The timeline's marks as of `now`. */
+const marksAt = (installed: Installed, now: number): Marks => ({
+  install: installed.install,
+  from: installed.from,
+  skipped: installed.skipped,
+  ran: installed.ran + (installed.since === undefined ? 0 : now - installed.since)
+})
+
 /** Every timeline of a connection, by what owns it: a page's entry or a context's. The runtime holds them. */
-export type Timelines = WeakMap<object, { installed: Option.Option<Installed> }>
+export type Timelines = WeakMap<object, {
+  installed: Option.Option<Installed>
+  /** Brings the documents of a page restored from the back/forward cache to the timeline. */
+  readonly restore: (page: Model.PageEntry) => Effect.Effect<void>
+}>
 
 /** A connection's timelines, none yet. */
 export const makeTimelines = (): Timelines => new WeakMap()
+
+const restoreSteps = new WeakMap<Timelines, Restoration.Step>()
+
+/**
+ * The restore step for a context's pages: each page's own clock, or the context's. The same function each time, so a
+ * context has it once.
+ */
+export const restoreStep = (timelines: Timelines): Restoration.Step => {
+  let step = restoreSteps.get(timelines)
+  if (step === undefined) {
+    step = (page) =>
+      Effect.forEach([page, page.contextEntry], (owner) => timelines.get(owner)?.restore(page) ?? Effect.void, {
+        discard: true
+      })
+    restoreSteps.set(timelines, step)
+  }
+  return step
+}
 
 /** Whether a page's or a context's clock is installed. */
 export const isInstalled = (timelines: Timelines, owner: object): boolean =>
@@ -795,7 +895,10 @@ const stateOf = (mode: PageClock.Mode): State | string => {
 
 /** A page clock over a timeline. */
 export const make = (owner: Owner, key: object): PageClock.PageClock => {
-  const timeline = { installed: Option.none<Installed>() }
+  const timeline = {
+    installed: Option.none<Installed>(),
+    restore: (page: Model.PageEntry) => restore(page)
+  }
   owner.runtime.timelines.set(key, timeline)
   const token = `@usestrider/browser/clock/${crypto.randomUUID()}`
   /**
@@ -825,9 +928,14 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
    * dedicated workers; a document or worker that ends is skipped. Every one runs to its end, and the errors their
    * timers threw are returned, by where they threw; then it fails with the first that failed, if any did.
    */
-  const broadcast = (functionDeclaration: string, workers: boolean, awaitPromise: boolean) =>
+  const broadcast = (
+    functionDeclaration: string,
+    workers: boolean,
+    awaitPromise: boolean,
+    pages = owner.pages()
+  ) =>
     Effect.flatMap(
-      Effect.forEach(owner.pages(), (page) => page.state.get),
+      Effect.forEach(pages, (page) => page.state.get),
       (states) =>
         Effect.forEach(
           [
@@ -883,6 +991,29 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
         : Effect.failCause(failed.cause)
     }))
 
+  /**
+   * Holds the permit, so it runs after an operation or an install under way and sees what that left. A document that
+   * is up to date is left as it is, and errors its timers throw are the page's alone.
+   */
+  const restore = (page: Model.PageEntry) =>
+    permit.withPermit(Effect.gen(function*() {
+      if (Option.isNone(timeline.installed)) return
+      const installed = timeline.installed.value
+      const budget = Duration.toMillis(yield* Deadline.DefaultBudget)
+      const source = installer(
+        token,
+        installed.state,
+        installed.version,
+        timedOut,
+        marksAt(installed, Date.now()),
+        budget
+      )
+      yield* owner.runtime.model.inPage(
+        page,
+        broadcast(`function() { return ${source} }`, installed.workers, true, [page])
+      )
+    })).pipe(Effect.orDie)
+
   /** A declaration's failure as this clock's operation reports it, with `failed` making its own error of a reason. */
   const declareFailure = <E>(
     id: Diagnostics.OperationId,
@@ -897,7 +1028,7 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
     const script = yield* Scope.fork(installed.scope)
     yield* adapter.declare(owner.scope, {
       _tag: "InitScript",
-      source: installer(token, installed.state, installed.version, timedOut),
+      source: installer(token, installed.state, installed.version, timedOut, marksAt(installed, Date.now())),
       world: { _tag: "Main" },
       phase: "environment",
       workers: installed.workers,
@@ -934,24 +1065,41 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
     operation: string,
     step: (
       installed: Installed
-    ) => { readonly next: State; readonly run: (budget: number) => string } | PageClock.PageClockErrorReason
+    ) =>
+      | {
+        readonly next: State
+        /** The milliseconds it moves the timeline forward. */
+        readonly skipped: number
+        readonly run: (sync: Sync, budget: number) => string
+      }
+      | PageClock.PageClockErrorReason
   ) =>
     exclusive(Effect.gen(function*() {
       const installed = yield* require(operation)
       const stepped = step(installed)
       if (!("next" in stepped)) return yield* Effect.fail(clockError(operation, stepped))
-      const { next, run } = stepped
+      const { next, run, skipped } = stepped
       yield* Effect.annotateCurrentSpan("browser.clock.mode", next.mode)
+      const now = Date.now()
+      const previousState = installed.state
+      const before = marksAt(installed, now)
       installed.version++
       latest = installed.version
       installed.state = next
+      installed.skipped += skipped
+      if (next.mode !== "controlled") installed.since ??= now
+      else if (installed.since !== undefined) {
+        installed.ran += now - installed.since
+        installed.since = undefined
+      }
+      const sync = { at: installed.version, state: previousState, before, after: marksAt(installed, now) }
       // The page stops waiting for its own tasks once the operation's time is up, so its clock stays usable
       const budget = Option.match(yield* Deadline.remaining, {
         onNone: () => Infinity,
         onSome: (left) => Math.max(0, Duration.toMillis(left))
       })
       const applied = yield* Effect.exit(
-        broadcast(run(budget), installed.workers, true).pipe(
+        broadcast(run(sync, budget), installed.workers, true).pipe(
           Effect.mapError((hint) =>
             Deadline.isTimeout(hint) ? hint : clockError(operation, backendFailure("evaluate", hint))
           )
@@ -1012,14 +1160,28 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
         const workers = options?.workers === true
         if (workers) yield* InitScripts.inWorkers(owner.runtime).pipe(Effect.mapError(fail))
         const scope = yield* Scope.fork(yield* Effect.scope)
-        const installed: Installed = { state, version: ++latest, workers, scope, script: scope }
+        const version = ++latest
+        const installed: Installed = {
+          state,
+          version,
+          install: version,
+          from: state,
+          skipped: 0,
+          ran: 0,
+          since: state.mode === "controlled" ? undefined : Date.now(),
+          workers,
+          scope,
+          script: scope
+        }
         installed.script = yield* declare(installed).pipe(
           Effect.mapError(declareFailure(id, fail)),
           Effect.onError(() => Scope.close(scope, Exit.void))
         )
         // The documents loaded already get it now; what their scripts captured before keeps real time
         yield* broadcast(
-          `function() { return ${installer(token, state, installed.version, timedOut)} }`,
+          `function() { return ${
+            installer(token, state, installed.version, timedOut, marksAt(installed, Date.now()))
+          } }`,
           workers,
           false
         ).pipe(
@@ -1055,7 +1217,8 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
           : installed.state.mode === "fixed"
           ? installed.state
           : { mode: "controlled", wall: installed.state.wall + ms },
-        run: operationSource(token, "adjust", [ms], installed.version + 1)
+        skipped: ms,
+        run: operationSource(token, "adjust", [ms])
       }))
     }),
     setTime: Effect.fnUntraced(function*(at: DateTime.DateTime.Input) {
@@ -1070,11 +1233,18 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
       yield* apply(operation, (installed) => {
         // An offset clock's documents take the offset declared for later ones
         const by = installed.state.mode === "offset" ? wall.value - Date.now() : null
+        // Forward, it moves the timers as far; back, or on a fixed clock, only the wall time
+        const forward = installed.state.mode === "offset"
+          ? by! - installed.state.by
+          : installed.state.mode === "controlled"
+          ? wall.value - installed.state.wall
+          : 0
         return {
           next: by !== null
             ? { mode: "offset", by }
             : { mode: installed.state.mode as "fixed" | "controlled", wall: wall.value },
-          run: operationSource(token, "setTime", [wall.value, by], installed.version + 1)
+          skipped: Math.max(0, forward),
+          run: operationSource(token, "setTime", [wall.value, by])
         }
       })
     }),
@@ -1098,7 +1268,8 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
         }
         return {
           next: { mode: "controlled", wall: wall.value },
-          run: operationSource(token, "pauseAt", [wall.value], installed.version + 1)
+          skipped: wall.value - now,
+          run: operationSource(token, "pauseAt", [wall.value])
         }
       })
     }),
@@ -1107,7 +1278,8 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
       const wall = installed.state.mode === "offset" ? now + installed.state.by : installed.state.wall
       return {
         next: { mode: "offset", by: wall - now },
-        run: operationSource(token, "resume", [], installed.version + 1)
+        skipped: 0,
+        run: operationSource(token, "resume", [])
       }
     })
   }

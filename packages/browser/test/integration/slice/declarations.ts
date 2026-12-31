@@ -5901,8 +5901,10 @@ export const declarations = (
           const global = window as any
           global.fired = [0, 0]
           global.from = [Date.now(), performance.now()]
-          setTimeout(() => global.fired[0]++, 60_000)
-          setInterval(() => global.fired[1]++, 30_000)
+          setTimeout(() =>
+            global.fired[0]++, 60_000)
+          setInterval(() =>
+            global.fired[1]++, 30_000)
           return true
         }
         /** The wall time and `performance.now()` passed since `setTimers`, and how often each timer fired. */
@@ -5917,13 +5919,24 @@ export const declarations = (
             const page = yield* SharedContext.newPage
             const { inEach, leaveWhile } = yield* cached(page, origin, crossSite)
             yield* page.evaluateInMainWorld(() => {
-              addEventListener("pageshow", () => Reflect.set(window, "shown", new Date().getUTCFullYear()))
+              addEventListener("pageshow", () =>
+                Reflect.set(window, "shown", new Date().getUTCFullYear()))
             })
             const real = new Date().getUTCFullYear()
             yield* leaveWhile(page.clock.install({ mode: "controlled", at: "2000-01-01T00:00:00Z" }))
-            assert.deepStrictEqual(yield* inEach(() => new Date().getUTCFullYear()), [2000, 2000, 2000])
+            assert.deepStrictEqual(
+              yield* inEach(() =>
+                new Date().getUTCFullYear()
+              ),
+              [2000, 2000, 2000]
+            )
             // The page's own `pageshow` runs before the clock arrives
-            assert.strictEqual(yield* page.evaluateInMainWorld(() => Reflect.get(window, "shown") as number), real)
+            assert.strictEqual(
+              yield* page.evaluateInMainWorld(() =>
+                Reflect.get(window, "shown") as number
+              ),
+              real
+            )
           })), timeout)
 
         it.effect("moves a restored page and its iframes by what the clock moved while the page was cached", () =>
@@ -5933,7 +5946,22 @@ export const declarations = (
             yield* page.clock.install({ mode: "controlled", at: "2000-01-01T00:00:00Z" })
             const { inEach, leaveWhile } = yield* cached(page, origin, crossSite)
             yield* inEach(setTimers)
-            yield* leaveWhile(page.clock.adjust("2 minutes"))
+            yield* page.evaluateInMainWorld(() => {
+              setTimeout(() =>
+                Reflect.set(window, "found", typeof Reflect.get(window, "added")), 1000)
+            })
+            yield* leaveWhile(Effect.andThen(
+              page.exposeBinding("added", { arguments: Schema.Tuple([]), result: Schema.Null }, () =>
+                Effect.succeed(null)),
+              page.clock.adjust("2 minutes")
+            ))
+            // A timer that fires on the restore finds what else was added while the page was cached
+            assert.strictEqual(
+              yield* page.evaluateInMainWorld(() =>
+                Reflect.get(window, "found") as string
+              ),
+              "function"
+            )
             // Each timer that came due fired once, the interval included
             const moved = [120_000, 120_000, 1, 1]
             assert.deepStrictEqual(yield* inEach(passed), [moved, moved, moved])
@@ -5968,7 +5996,9 @@ export const declarations = (
             }
             const read = page.evaluateInMainWorld(async () => {
               const before = Date.now()
-              await new Promise((resolve) => setTimeout(resolve, 20))
+              await new Promise((resolve) =>
+                setTimeout(resolve, 20)
+              )
               return Date.now() > before
             })
             assert.strictEqual(yield* read, true)
