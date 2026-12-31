@@ -511,6 +511,11 @@ export const withBodyLimit: {
  * memory cache: reading it fails with `BodyUnavailable`, `why: "notCollected"`. Chromium and WebKit return the body
  * of a response served from their cache.
  *
+ * On Chromium, a request already under way when a page's first `body` subscription or recording starts is read
+ * whole, and a stream of it gets the body in one chunk as it finishes loading. Where the browser doesn't have all of
+ * it, as for some responses a stream was already reading, reading it fails with `BodyUnavailable`,
+ * `why: "notCollected"`.
+ *
  * On Chromium, a popup's initial document, when a service worker serves it, has no body to read: reading it fails
  * with `BodyUnavailable`, `why: "evicted"`.
  *
@@ -612,6 +617,11 @@ export const next: {
  * On Firefox, a response served from its cache can have no body to read, such as a stylesheet a reload takes from the
  * memory cache: reading it fails with `BodyUnavailable`, `why: "notCollected"`. Chromium and WebKit return the body
  * of a response served from their cache.
+ *
+ * On Chromium, a request already under way when a page's first `body` subscription or recording starts is read
+ * whole, and a stream of it gets the body in one chunk as it finishes loading. Where the browser doesn't have all of
+ * it, as for some responses a stream was already reading, reading it fails with `BodyUnavailable`,
+ * `why: "notCollected"`.
  *
  * On Chromium, a popup's initial document, when a service worker serves it, has no body to read: reading it fails
  * with `BodyUnavailable`, `why: "evicted"`.
@@ -719,7 +729,7 @@ export const history = (
  * **Details**
  *
  * - `notCollected`: no subscription asked for it, or the browser kept none, as Firefox can for a response served
- *   from its cache.
+ *   from its cache, and Chromium for part of a request that started before the subscription.
  * - `evicted`: the browser discarded it or wouldn't hand it over, or too many requests were in flight for Strider to
  *   keep it, before it was read.
  * - `redirect`: redirect hops have no body.

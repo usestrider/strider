@@ -87,7 +87,8 @@ const addToCart = Effect.fn("addToCart")(function*(page: Page.Page) {
   - `BodyUnavailable`: there's no body to read. Its `why` says which: a redirect, over the limit, released by the
     browser, a failed transfer or a body its `Content-Encoding` doesn't decode, or a stream that never ends, such as
     server-sent events. On Firefox, a response served from its cache can have no body, such as a stylesheet a reload
-    takes from the memory cache: it fails with `why: "notCollected"`.
+    takes from the memory cache: it fails with `why: "notCollected"`. On Chromium, a request that started before the
+    subscription is read whole, or fails with `why: "notCollected"` where the browser doesn't have all of it.
   - `MalformedBody`: the body isn't what it was read as.
   - `Unsupported`: the browser cannot supply this body's bytes. On Firefox, a terminal response with status 301, 302,
     303, 307, or 308 without a `Location` header fails immediately with capability
