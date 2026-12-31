@@ -27034,7 +27034,10 @@ describe("CDP records of requests with no reported end", () => {
       const landed = facts.flatMap((fact) =>
         fact._tag === "RequestSent" && fact.request.url === `${origin}/landed` ? [fact] : []
       )
-      assert.deepStrictEqual(landed.map((fact) => [fact.request.initiator._tag, fact.page]), [["Unattributed", page.id]])
+      assert.deepStrictEqual(landed.map((fact) => [fact.request.initiator._tag, fact.page]), [[
+        "Unattributed",
+        page.id
+      ]])
     }).pipe(Effect.scoped))
 
   it.effect("names a restored worker's new realm as the sender of its fetch's redirect", () =>
