@@ -8,6 +8,7 @@ import * as Scope from "effect/Scope"
 import * as TestClock from "effect/testing/TestClock"
 import * as vm from "node:vm"
 import type * as Adapter from "../src/internal/adapter.ts"
+import * as Shim from "../src/internal/webSocketShim.ts"
 import { harness } from "./utils/WebSocketHostHarness.ts"
 
 it.effect("waits for capture, shares the reference, and releases it after the final removal", () => {
@@ -344,7 +345,8 @@ for (const kind of ["route", "observation"] as const) {
   })
 }
 
-it.effect("restores the native constructor when an observation starts before a route's handle arrives", () => {
+/** Runs the scripts as sent, holding the first evaluation's reply after the page has run it. */
+const loadedDocument = () => {
   const sent = Deferred.makeUnsafe<void>()
   const answer = Deferred.makeUnsafe<void>()
   class Native extends EventTarget {
@@ -362,12 +364,17 @@ it.effect("restores the native constructor when an observation starts before a r
     const handle = String(handles.size) as Adapter.HandleId
     handles.set(handle, result)
     // The constructor has changed in the page, but the host has yet to receive its reference.
-    if (handles.size === 1) {
+    if (!Deferred.isDoneUnsafe(sent)) {
       yield* Deferred.succeed(sent, undefined)
       yield* Deferred.await(answer)
     }
     return { _tag: "Value", value: { type: "object", handle } } as const
   })
+  return { context, Native, handles, evaluate, sent, answer }
+}
+
+it.effect("restores the native constructor when an observation starts before a route's handle arrives", () => {
+  const { context, Native, evaluate, sent, answer } = loadedDocument()
   return harness(
     () =>
       Effect.gen(function*() {
@@ -387,3 +394,37 @@ it.effect("restores the native constructor when an observation starts before a r
     { realm: () => Effect.succeed(Target.RealmId.make("loaded")) }
   )
 })
+
+for (const kind of ["route", "observation"] as const) {
+  it.effect(`removes a WebSocket ${kind} from a document that also ran its init script`, () => {
+    const { context, Native, handles, evaluate, answer } = loadedDocument()
+    const realm = Target.RealmId.make("loaded")
+    return harness(
+      () =>
+        Effect.gen(function*() {
+          const page = yield* Browser.newPage()
+          const scope = yield* Scope.make()
+          const registration = yield* observeOrRoute(page, kind).pipe(Scope.provide(scope), Effect.forkChild)
+          yield* settle
+          const closing = yield* Scope.close(scope, Exit.void).pipe(Effect.forkChild)
+          yield* settle
+          yield* Deferred.succeed(answer, undefined)
+          yield* Fiber.join(closing)
+          yield* Fiber.join(registration)
+          assert.strictEqual(context.WebSocket, Native)
+        }),
+      evaluate,
+      {
+        realm: () => Effect.succeed(realm),
+        onDeclare: Effect.fnUntraced(function*(declaration) {
+          if (declaration._tag !== "InitScript" || declaration.hostBridge === undefined) return
+          const handle = "preload" as Adapter.HandleId
+          context.console = { debug: (_message: string, holder: unknown) => handles.set(handle, holder) }
+          vm.runInContext(`{ let ${Shim.holder}; ${declaration.source} }`, context)
+          assert.isTrue(handles.has(handle))
+          yield* declaration.hostBridge.captured(realm, handle)
+        })
+      }
+    )
+  })
+}
