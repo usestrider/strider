@@ -26876,7 +26876,7 @@ describe("CDP frames of a page the back/forward cache restores", () => {
   const committedSince = (h: Harness, from: number) =>
     h.facts.slice(from).flatMap((fact) =>
       fact._tag === "DocumentCommitted" && fact.url !== url
-        ? [[fact.url, Option.getOrUndefined(fact.name)] as const]
+        ? [[fact.url as string, Option.getOrUndefined(fact.name)] as const]
         : []
     ).sort()
 
