@@ -19545,7 +19545,7 @@ it.effect("keeps known bridge realms working when script.realmDestroyed fails to
     assert.deepStrictEqual(bridge.failures, [])
   }).pipe(Effect.scoped))
 
-for (const outcome of ["survives", "ends", "is hidden then adopted"] as const) {
+for (const outcome of ["survives", "ends", "overflows before its announcement", "is hidden then adopted"] as const) {
   it.effect(`keeps early and deferred messages together when a held tab's realm ${outcome}`, () =>
     Effect.gen(function*() {
       const bridge = yield* unannouncedBridge()
@@ -19559,6 +19559,11 @@ for (const outcome of ["survives", "ends", "is hidden then adopted"] as const) {
         url: "about:blank"
       }
       yield* bridge.message(bridge.object("reference"))
+      const overflow = outcome === "overflows before its announcement"
+      if (overflow) {
+        // With the reference already parked, the last string exceeds the limit.
+        for (let i = 0; i < 4096; i++) yield* bridge.message(bridge.string("early"))
+      }
       yield* bridge.drain("parked")
       yield* bridge.browser.receive({ type: "event", method: "browsingContext.contextCreated", params: info })
       yield* bridge.browser.receive({
@@ -19594,6 +19599,14 @@ for (const outcome of ["survives", "ends", "is hidden then adopted"] as const) {
       }
       yield* bridge.answer("browsingContext.getTree", { contexts: [existing, info] })
       yield* bridge.settle
+      if (overflow) {
+        yield* bridge.message(bridge.string("live"), "early", info.context)
+        yield* bridge.drain("after replay")
+        assert.deepStrictEqual(bridge.failures, [bridge.state.realms.get("early" as Script.Realm)!.id])
+        assert.deepStrictEqual(bridge.received, [])
+        assert.deepStrictEqual(bridge.disowned, [{ handles: ["reference"], target: { realm: "early" } }])
+        return
+      }
       assert.deepStrictEqual(bridge.received, ["captured", "ready"])
     }).pipe(Effect.scoped))
 }
