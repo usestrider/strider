@@ -150,6 +150,7 @@ export const isWebSocketObservationError = (value: unknown): value is WebSocketO
  *
  * A connection still open when it is removed ends: its `frames` end, and its `closed` gives
  * `NetworkConnectionUnobserved`, since the script no longer reports it and the socket itself may still be open.
+ * A document opened while it is being removed isn't watched once it is.
  *
  * **Example** (Watching a page's WebSockets for a while)
  *

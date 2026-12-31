@@ -6,6 +6,7 @@ import {
   Browser,
   Condition,
   ConsoleMessage,
+  Dialog,
   Expect,
   Popup,
   Route,
@@ -17,6 +18,7 @@ import { Firefox } from "@usestrider/browser/firefox"
 import { WebKit } from "@usestrider/browser/webkit"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
+import * as Fiber from "effect/Fiber"
 import * as HttpServerResponse from "effect/http/HttpServerResponse"
 import * as Layer from "effect/Layer"
 import * as Logger from "effect/Logger"
@@ -24,6 +26,7 @@ import * as Stream from "effect/Stream"
 import { createHash } from "node:crypto"
 import * as http from "node:http"
 import type * as net from "node:net"
+import * as Protocol from "../../src/protocol/Protocol.ts"
 import { site } from "./adapter/harness.ts"
 import { chromium, firefox, webkitgtk } from "./browsers.ts"
 import { socketConnector } from "./sockets.ts"
@@ -1017,6 +1020,216 @@ for (const [name, backend] of backends) {
           }),
         60_000
       )
+
+      it.effect(
+        "routes nothing in an iframe added as a route's removal closes its socket",
+        () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const page = yield* Browser.newPage()
+            yield* page.goto(`${origin}/fixture`, { waitUntil: "load" })
+            const answer = (data: string) => (connection: WebSocketRoute.Connection) =>
+              connection.open({ fromPage: (_, endpoint) => endpoint.send({ _tag: "Text", data }) })
+            const options = {
+              implementation: "script" as const,
+              timing: name === "WebKit" ? "bestEffort" as const : "beforeAuthorScript" as const
+            }
+            const route = yield* page.routeWebSocket("**/ws-echo", answer("removed"), options)
+            yield* page.routeWebSocket("**/ws-kept", answer("kept"), options)
+            const ask = (path: string, inFrame: boolean) =>
+              page.evaluateInMainWorld(({ inFrame, path }) =>
+                new Promise<string>((resolve) => {
+                  const target = (inFrame ? window.frames[0] : window) as any
+                  const socket = new target.WebSocket("ws://" + location.host + path)
+                  if (!inFrame) {
+                    socket.addEventListener("close", () => document.body.append(document.createElement("iframe")))
+                  }
+                  socket.onopen = () => socket.send("ping")
+                  socket.onmessage = (event: any) => resolve(String(event.data))
+                  setTimeout(() => resolve("nothing in 2 s, readyState " + socket.readyState), 2000)
+                }), { inFrame, path })
+            const before = yield* ask("/ws-echo", false)
+            yield* route.remove
+            const removed = yield* ask("/ws-echo", true)
+            const kept = yield* ask("/ws-kept", true)
+            assert.deepStrictEqual({ before, removed, kept }, { before: "removed", removed: "ping", kept: "kept" })
+          }),
+        60_000
+      )
+
+      // Stock WebKit refuses popups.
+      if (name !== "WebKit") {
+        it.effect(
+          "routes nothing in a popup opened as a context route's removal closes its socket",
+          () =>
+            Effect.gen(function*() {
+              const { origin } = yield* site
+              const page = yield* Browser.newPage()
+              yield* page.goto(`${origin}/fixture`, { waitUntil: "load" })
+              const route = yield* page.context.routeWebSocket(
+                "**/ws-echo",
+                (connection) =>
+                  connection.open({ fromPage: (_, endpoint) => endpoint.send({ _tag: "Text", data: "removed" }) }),
+                { implementation: "script" }
+              )
+              yield* page.evaluateInMainWorld(() =>
+                new Promise<void>((resolve) => {
+                  const socket = new WebSocket("ws://" + location.host + "/ws-echo")
+                  socket.addEventListener("close", () => void ((window as any).popup = window.open()))
+                  socket.onopen = () => resolve()
+                })
+              )
+              // A key press lets the page open a popup.
+              yield* page.keyboard.press("a")
+              yield* route.remove
+              const seen = yield* page.evaluateInMainWorld(() =>
+                new Promise<{ native: boolean; reply: string }>((resolve) => {
+                  const popup = (window as any).popup
+                  const native = String(popup.WebSocket).includes("[native code]")
+                  const socket = new popup.WebSocket("ws://" + location.host + "/ws-echo")
+                  socket.onopen = () => socket.send("ping")
+                  socket.onmessage = (event: any) => resolve({ native, reply: String(event.data) })
+                  setTimeout(() => resolve({ native, reply: "nothing, readyState " + socket.readyState }), 2000)
+                })
+              )
+              assert.deepStrictEqual(seen, { native: true, reply: "ping" })
+            }),
+          60_000
+        )
+      }
+
+      it.effect(
+        "removing a context route closes another page's socket without waiting for a page with a dialog",
+        () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const context = yield* Browser.newContext()
+            const page = yield* context.newPage
+            const other = yield* context.newPage
+            yield* other.goto(`${origin}/fixture`, { waitUntil: "load" })
+            const route = yield* context.routeWebSocket("**/ws-echo", (connection) => connection.open({}), {
+              implementation: "script",
+              timing: name === "WebKit" ? "bestEffort" : "beforeAuthorScript"
+            })
+            yield* other.evaluateInMainWorld(() =>
+              new Promise<void>((resolve) => {
+                const socket = new WebSocket("ws://" + location.host + "/ws-echo")
+                ;(window as any).socketClosed = new Promise<void>((done) => socket.onclose = () => done())
+                socket.onopen = () => resolve()
+              })
+            )
+            const shown = yield* Deferred.make<void>()
+            const decide = yield* Deferred.make<void>()
+            yield* Dialog.handle(page, (dialog) =>
+              Deferred.succeed(shown, undefined).pipe(
+                Effect.andThen(Deferred.await(decide)),
+                Effect.andThen(Dialog.dismissAll(dialog))
+              ))
+            const alerting = yield* page.evaluateInMainWorld(() => alert("Wait")).pipe(Effect.forkScoped)
+            yield* Deferred.await(shown)
+            const start = performance.now()
+            const removing = yield* route.remove.pipe(Effect.forkScoped)
+            yield* other.evaluateInMainWorld(() => (window as any).socketClosed)
+            const elapsed = performance.now() - start
+            yield* Fiber.join(removing)
+            yield* Deferred.succeed(decide, undefined)
+            yield* Fiber.join(alerting)
+            // Well before the one command timeout that unregistering waits for the page with the dialog
+            assert.isBelow(elapsed, 500)
+          }).pipe(Effect.scoped, Protocol.withCommandTimeout("1 second")),
+        60_000
+      )
+
+      for (const keep of [true, false]) {
+        it.effect(
+          `leaves no removed route in iframes added while it is removed, ${keep ? "beside" : "without"} another route`,
+          () =>
+            Effect.gen(function*() {
+              const { origin } = yield* site
+              const page = yield* Browser.newPage()
+              yield* page.goto(`${origin}/fixture`, { waitUntil: "load" })
+              const answer = (data: string) => (connection: WebSocketRoute.Connection) =>
+                connection.open({ fromPage: (_, endpoint) => endpoint.send({ _tag: "Text", data }) })
+              const options = {
+                implementation: "script" as const,
+                timing: name === "WebKit" ? "bestEffort" as const : "beforeAuthorScript" as const
+              }
+              const route = yield* page.routeWebSocket("**/ws-echo", answer("removed"), options)
+              if (keep) yield* page.routeWebSocket("**/ws-kept", answer("kept"), options)
+              // Two timers, offset, each add an iframe every few milliseconds until there are 30, and one goes on every
+              // 100 ms, at most 500 in all: a removal takes Firefox some 40 ms a document, so at the fast rate it would
+              // still be at work as the page reached 500. Resolves once five are in.
+              yield* page.evaluateInMainWorld(() =>
+                new Promise<void>((resolve) => {
+                  const state = window as any
+                  state.added = 0
+                  const add = (timer: number) => {
+                    if (state.stop === true || state.added >= 500) return
+                    document.body.append(document.createElement("iframe"))
+                    if (++state.added === 5) resolve()
+                    if (state.added < 30) setTimeout(add, 5, timer)
+                    else if (timer === 0) setTimeout(add, 100, timer)
+                  }
+                  add(0)
+                  setTimeout(add, 2, 1)
+                })
+              )
+              yield* route.remove
+              const seen = yield* page.evaluateInMainWorld(({ keep, skipKept }) =>
+                new Promise<{ atReturn: number; total: number; wrong: Array<string | undefined> }>((resolve) => {
+                  const state = window as any
+                  const atReturn: number = state.added
+                  setTimeout(async () => {
+                    state.stop = true
+                    const frames = Array.from(
+                      document.querySelectorAll("iframe"),
+                      (frame) => frame.contentWindow as any
+                    )
+                    const check = async (frame: any, index: number) => {
+                      const native = String(frame.WebSocket).includes("[native code]")
+                      const globals = Object.getOwnPropertyNames(frame).filter((key) => key.startsWith("__strider_ws_"))
+                      const ask = (path: string) =>
+                        new Promise<string>((done) => {
+                          const socket = new frame.WebSocket("ws://" + location.host + path)
+                          socket.onopen = () => socket.send("ping")
+                          let reply: string | undefined
+                          socket.onmessage = (event: any) => {
+                            reply = String(event.data)
+                            socket.close()
+                          }
+                          socket.onclose = () => done(reply ?? "no reply, closed")
+                          setTimeout(() => done(reply ?? "no reply, readyState " + socket.readyState), 2000)
+                        })
+                      // With no other route the iframe's WebSocket is the browser's; with one, that route answers.
+                      // Chromium changes a page's init scripts by removing them all and then adding those that
+                      // remain, so an iframe opened between the two runs none: it has no kept route, and the binding
+                      // that route's script would have taken stays on it.
+                      const removed = await ask("/ws-echo")
+                      // The kept route's script shows in the replaced WebSocket; its answering is sampled, as each
+                      // routed socket costs a round trip through the host.
+                      const kept = !keep || (!native && (index % 16 !== 0 || await ask("/ws-kept") === "kept"))
+                      const ok = removed === "ping" &&
+                        (skipKept || (kept && globals.length === 0 && (keep || native)))
+                      return ok
+                        ? undefined
+                        : `#${index} native=${native} globals=${globals.length} removed=${removed} kept=${kept}`
+                    }
+                    // Eight frames at a time, so their sockets don't crowd each other.
+                    const results: Array<string | undefined> = []
+                    for (let first = 0; first < frames.length; first += 8) {
+                      results.push(
+                        ...await Promise.all(frames.slice(first, first + 8).map((frame, i) => check(frame, first + i)))
+                      )
+                    }
+                    resolve({ atReturn, total: frames.length, wrong: results.filter((each) => each !== undefined) })
+                  }, 50)
+                }), { keep, skipKept: keep && name === "Chromium" })
+              assert.isBelow(seen.atReturn, 500, "the page stopped adding iframes before the removal returned")
+              assert.deepStrictEqual(seen.wrong, [], `${seen.atReturn} of ${seen.total} iframes added by the return`)
+            }),
+          60_000
+        )
+      }
     })
   })
 }

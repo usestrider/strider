@@ -13,7 +13,6 @@ import * as Deferred from "effect/Deferred"
 import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
-import * as Fiber from "effect/Fiber"
 import * as Option from "effect/Option"
 import * as Queue from "effect/Queue"
 import * as Schema from "effect/Schema"
@@ -25,6 +24,7 @@ import * as Reason from "../Reason.ts"
 import type * as Target from "../Target.ts"
 import type * as Adapter from "./adapter.ts"
 import * as BrowserClock from "./browserClock.ts"
+import * as DeclarationCleanup from "./declarationCleanup.ts"
 import * as Handlers from "./handlers.ts"
 import type * as Model from "./model.ts"
 import * as Operation from "./operation.ts"
@@ -613,17 +613,12 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
       ),
       Operation.detached
     )
-    let removing: Fiber.Fiber<void, never> | undefined
-    const remove: Effect.Effect<void> = Effect.suspend(() =>
-      removing === undefined
-        ? cleanup.pipe(
-          Effect.forkIn(runtime.model.scope),
-          Effect.flatMap((fiber) => {
-            removing = fiber
-            return Fiber.join(fiber)
-          })
-        )
-        : Fiber.join(removing)
+    const remove = DeclarationCleanup.once(
+      cleanup,
+      Scope.close(scope, Exit.void).pipe(
+        Effect.catchCause((cause) => Handlers.report(`Binding "${name}" teardown failed`, cause))
+      ),
+      runtime.model.scope
     )
     yield* Effect.addFinalizer(() => remove)
     yield* Effect.gen(function*() {

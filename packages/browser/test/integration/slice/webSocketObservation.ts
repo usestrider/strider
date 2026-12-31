@@ -6,7 +6,8 @@
  * registration is refused, with a hint that names `observeWebSockets`.
  */
 import { assert, describe, layer } from "@effect/vitest"
-import { Browser, Har, NetworkConnection, type Page, Trace } from "@usestrider/browser"
+import { Browser, Dialog, Har, NetworkConnection, type Page, Trace } from "@usestrider/browser"
+import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Zip from "effect/encoding/Zip"
 import * as Fiber from "effect/Fiber"
@@ -15,6 +16,7 @@ import * as Stream from "effect/Stream"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
+import * as Protocol from "../../../src/protocol/Protocol.ts"
 import { site } from "../adapter/harness.ts"
 import { supports } from "./capabilities.ts"
 
@@ -125,6 +127,120 @@ export const webSocketObservation = (name: string, backend: Layer.Layer<Browser.
               sources.map((observedBy) => ({ observedBy, ...expected }))
             )
           }),
+        timeout
+      )
+
+      it.effect(
+        "removes observation from a surviving iframe when another detaches during removal",
+        () =>
+          Effect.gen(function*() {
+            const page = yield* Browser.newPage()
+            const registration = yield* page.observeWebSockets({ implementation: "script", timing: "bestEffort" })
+            yield* page.evaluateInMainWorld(() => {
+              const first = document.body.appendChild(document.createElement("iframe"))
+              document.body.appendChild(document.createElement("iframe"))
+              const child = first.contentWindow as any
+              let current = child.WebSocket
+              Object.defineProperty(child, "WebSocket", {
+                configurable: true,
+                get: () => current,
+                set: (value) => {
+                  current = value
+                  first.remove()
+                }
+              })
+            })
+            yield* registration.remove
+            assert.isTrue(
+              yield* page.evaluateInMainWorld(() =>
+                String((window.frames[0] as any).WebSocket).includes("[native code]")
+              )
+            )
+          }),
+        timeout
+      )
+
+      it.effect(
+        "leaves WebSocket native in an iframe added as the observation is removed",
+        () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const page = yield* Browser.newPage()
+            yield* page.goto(`${origin}/fixture?html=<title>socket</title>`, { waitUntil: "load" })
+            const registration = yield* page.observeWebSockets({ implementation: "script", timing: "bestEffort" })
+            // The removal puts the native constructor back, which is when the page adds its iframe.
+            yield* page.evaluateInMainWorld(() => {
+              let current = window.WebSocket
+              Object.defineProperty(window, "WebSocket", {
+                configurable: true,
+                get: () => current,
+                set: (value) => {
+                  current = value
+                  document.body.append(document.createElement("iframe"))
+                }
+              })
+            })
+            yield* registration.remove
+            const seen = yield* page.evaluateInMainWorld(() =>
+              new Promise<{ frames: number; native: boolean; later: boolean; reply: string }>((resolve) => {
+                const frame = window.frames[0] as any
+                const frames = window.frames.length
+                const native = String(frame.WebSocket).includes("[native code]")
+                // One added now, after the removal returned, for comparison.
+                const after = document.body.appendChild(document.createElement("iframe")).contentWindow as any
+                const later = String(after.WebSocket).includes("[native code]")
+                const socket = new frame.WebSocket("ws://" + location.host + "/ws")
+                socket.onopen = () => socket.send("ping")
+                socket.onmessage = (event: any) => {
+                  socket.close()
+                  resolve({ frames, native, later, reply: String(event.data) })
+                }
+                setTimeout(
+                  () => resolve({ frames, native, later, reply: "no reply, readyState " + socket.readyState }),
+                  2000
+                )
+              })
+            )
+            assert.deepStrictEqual(seen, { frames: 1, native: true, later: true, reply: "ping" })
+          }),
+        timeout
+      )
+
+      it.effect(
+        "removing a context observation restores another page's WebSocket without waiting for a page with a dialog",
+        () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const context = yield* Browser.newContext()
+            const page = yield* context.newPage
+            const other = yield* context.newPage
+            yield* other.goto(`${origin}/fixture?html=<title>socket</title>`, { waitUntil: "load" })
+            const registration = yield* context.observeWebSockets({ implementation: "script", timing: "bestEffort" })
+            const shown = yield* Deferred.make<void>()
+            const decide = yield* Deferred.make<void>()
+            yield* Dialog.handle(page, (dialog) =>
+              Deferred.succeed(shown, undefined).pipe(
+                Effect.andThen(Deferred.await(decide)),
+                Effect.andThen(Dialog.dismissAll(dialog))
+              ))
+            const alerting = yield* page.evaluateInMainWorld(() => alert("Wait")).pipe(Effect.forkScoped)
+            yield* Deferred.await(shown)
+            const start = performance.now()
+            const removing = yield* registration.remove.pipe(Effect.forkScoped)
+            yield* other.evaluateInMainWorld(() =>
+              new Promise<void>((resolve) => {
+                const check = () =>
+                  String(window.WebSocket).includes("[native code]") ? resolve() : void setTimeout(check, 5)
+                check()
+              })
+            )
+            const elapsed = performance.now() - start
+            yield* Fiber.join(removing)
+            yield* Deferred.succeed(decide, undefined)
+            yield* Fiber.join(alerting)
+            // Well before the one command timeout that unregistering waits for the page with the dialog
+            assert.isBelow(elapsed, 500)
+          }).pipe(Effect.scoped, Protocol.withCommandTimeout("1 second")),
         timeout
       )
 

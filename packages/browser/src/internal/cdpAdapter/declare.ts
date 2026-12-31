@@ -2262,7 +2262,11 @@ const releaseDeclaration = (state: State, declaration: Adapter.Declaration, scop
         Operation.detached
       )
       : applied).pipe(releaseErrors)
-    return releaseOn(state, target, release)
+    const bridge = declaration._tag === "InitScript" ? declaration.hostBridge : undefined
+    const unbound = bridge === undefined || gone ? Effect.void : HostBridge.unbind(state, target, bridge)
+    // Before the script: a document created between the two then runs it without a binding, and is taken out with
+    // the others, rather than keep a binding no script takes off its global
+    return unbound.pipe(Effect.andThen(releaseOn(state, target, release)))
   }, { concurrency: "unbounded", discard: true }).pipe(
     Effect.tap(() => restoreOtherPages(state, declaration, scope))
   )
