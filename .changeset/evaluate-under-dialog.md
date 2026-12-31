@@ -2,6 +2,12 @@
 "@usestrider/browser": minor
 ---
 
-On Chromium, `evaluate` on a page or frame that shows a dialog nothing will decide now fails at once with `PromptBlocking`. It waited out its deadline and said the page had no document, where nothing had been evaluated on that document before; so did `localStorage` and `sessionStorage`, and an evaluation on an element or a file selection could wait too. `UserContext.exportStorageState` on Chromium and Firefox, and `FrameLocator.resolve` on Chromium and stock WebKit, now fail the same way instead of timing out; `resolve` still succeeds on Firefox. While a handler is still deciding a dialog, an evaluation that runs out of time waiting for a page's or frame's isolated world now says the page or frame didn't answer, and names the dialog.
+Operations on a page whose dialog nothing will decide now fail at once instead of timing out:
 
-`exportStorageState` now also fails in a case where it succeeded before: it needed only a cross-site iframe's storage from a page showing such a dialog, and that iframe answered despite it. It now fails wherever it would read a document of that page. Accept or dismiss the dialog, or close its page, before exporting.
+- `evaluate`, `localStorage` and `sessionStorage` on Chromium, and some evaluations on an element and file selections, fail with `PromptBlocking`.
+- `FrameLocator.resolve` on Chromium and stock WebKit fails with `PromptBlocking`. It still succeeds on Firefox.
+- `UserContext.exportStorageState` on Chromium and Firefox fails with a `UserContextError` whose reason is `BackendFailure` and whose message names the dialog.
+
+While a handler is still deciding a dialog, a timeout waiting for a page's or frame's isolated world now names the dialog.
+
+Two calls that could succeed under such a dialog now fail, because a cross-site iframe can answer despite it: an `exportStorageState` that needed only that iframe's storage from the page showing the dialog, and, on Chromium, a nested `FrameLocator.resolve` already searching inside that iframe when the dialog opens. Accept or dismiss the dialog, or close its page, before making these calls.
