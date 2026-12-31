@@ -26,6 +26,10 @@ const setup = () => {
     declaring?: ((register: () => void) => Effect.Effect<void, AdapterError>) | undefined
     evaluating?: (() => void) | undefined
   } = {}
+  /** A same-origin frame replaces its blank document, running the init scripts again in the same window. */
+  const replace = (id: string) => {
+    for (const script of scripts.values()) documents.get(id)!(script)
+  }
   /** Opens a document, and gives what `Date.now()` read in its first script. */
   const open = (id: string, options?: { readonly listed?: boolean; readonly rate?: number }): number => {
     // How fast the document's monotonic clock runs: at more than 1, its budget ends before the host's deadline does
@@ -44,6 +48,9 @@ const setup = () => {
       setInterval,
       clearInterval,
       MessageChannel,
+      requestAnimationFrame: (callback: (at: number) => void) =>
+        setTimeout(() => callback(globalThis.performance.now()), 16),
+      cancelAnimationFrame: clearTimeout,
       performance: new Performance(),
       reportError: () => {},
       open,
@@ -56,7 +63,7 @@ const setup = () => {
     })
     const run = (source: string) => vm.runInContext(source, context)
     documents.set(id, run)
-    for (const script of scripts.values()) run(script)
+    replace(id)
     if (options?.listed !== false) listed.push(id)
     return run("Date.now()")
   }
@@ -105,6 +112,7 @@ const setup = () => {
     declared: () => scripts.size,
     hooks,
     open,
+    replace,
     list: (id: string) => {
       if (!listed.includes(id)) listed.push(id)
     },
@@ -140,9 +148,11 @@ describe("PageClock and documents that open during an operation", () => {
         Effect.sync(() => {
           register()
           open("frame")
+          run("frame", "var first = [Date.now(), performance.timeOrigin + performance.now()]")
         })
       yield* clock.adjust(1000)
       assert.strictEqual(run("frame", "Date.now()"), 2000)
+      assert.deepStrictEqual(run("frame", "first"), [2000, 2000])
     })))
 
   it.effect("moves a document that opened while the declaration was pending", () =>
@@ -230,5 +240,72 @@ describe("PageClock and documents that open during an operation", () => {
       open("frame")
       const behind = run<number>("frame", "Date.now()") - run<number>("main", "Date.now()")
       assert(Math.abs(behind) < 150, String(behind))
+    })))
+
+  it.effect("keeps a timer beyond pauseAt pending while the new script is declared", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const { clock, hooks, run } = setup()
+      yield* clock.install({ mode: "offset", by: 0 })
+      hooks.declaring = (register) => real(300).pipe(Effect.andThen(Effect.sync(register)))
+      const at = run<number>("main", "var fired = false; setTimeout(() => fired = true, 150); Date.now() + 50")
+      yield* clock.pauseAt(at)
+      assert.strictEqual(run("main", "Date.now()"), at)
+      assert.strictEqual(run("main", "fired"), false)
+    })))
+
+  for (const mode of ["controlled", "fixed"] as const) {
+    it.effect(`runs a waiting timer and frame in real time while a ${mode} clock resumes`, () =>
+      Effect.scoped(Effect.gen(function*() {
+        const { clock, hooks, run } = setup()
+        yield* clock.install({ mode, at: 1000 })
+        hooks.declaring = (register) => real(300).pipe(Effect.andThen(Effect.sync(register)))
+        const fired = run<Promise<Array<number>>>(
+          "main",
+          `
+          Promise.all([
+            new Promise(resolve => setTimeout(() => resolve(Date.now()), 50)),
+            new Promise(resolve => requestAnimationFrame(() => resolve(Date.now())))
+          ])
+        `
+        )
+        yield* clock.resume
+        // Both fall well inside the declaration, while the wall time runs from 1000 to 1300.
+        const times = yield* Effect.promise(() => fired)
+        assert(times.every((at) => at > 1000 && at < 1200), String(times))
+      })))
+  }
+
+  it.effect("advances a blank frame's timers when its own document keeps the window during adjust", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const { clock, hooks, open, replace, run } = setup()
+      yield* clock.install({ mode: "controlled", at: 1000 })
+      open("frame")
+      run("frame", "var fired = 0; setTimeout(() => fired = Date.now(), 500)")
+      hooks.declaring = (register) =>
+        Effect.sync(() => {
+          register()
+          replace("frame")
+        })
+      yield* clock.adjust(1000)
+      assert.strictEqual(run("frame", "Date.now()"), 2000)
+      assert.strictEqual(run("frame", "fired"), 1500)
+    })))
+
+  it.effect("counts the time spent declaring resume once when a running document missed the pause", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const { clock, hooks, list, open, run } = setup()
+      yield* clock.install({ mode: "fixed", at: 1000 })
+      open("frame", { listed: false })
+      const fired = run<Promise<number>>(
+        "frame",
+        "new Promise(resolve => setTimeout(() => resolve(Date.now()), 10150))"
+      )
+      yield* clock.pauseAt(11000)
+      list("frame")
+      hooks.declaring = (register) => real(300).pipe(Effect.andThen(Effect.sync(register)))
+      yield* clock.resume
+      // The pause moved the clock 10 seconds. The timer still has about 150 ms left on resume.
+      const at = yield* Effect.promise(() => fired)
+      assert(at > 11000, String(at))
     })))
 })
