@@ -2070,6 +2070,8 @@ const choosesFiles = (target: TargetEntry) => target.kind === "page" || target.k
 const targetsInScope = (state: State, scope: Adapter.DeclarationScope) =>
   [...state.targets.values()].filter((target) => {
     if (target.ended || target.kind === "other") return false
+    // A cached worker is set up at its document's restore (`adoptWorkers` in `targets.ts`), under what's then declared
+    if (target.kind === "worker" && target.cached === true) return false
     const where = placementOf(state, target)
     return where !== undefined && Declarations.covers(scope, where)
   })
