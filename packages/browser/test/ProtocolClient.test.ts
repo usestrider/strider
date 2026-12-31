@@ -934,7 +934,8 @@ describe("ProtocolClient", () => {
         let folded: Array<string> = ["1", "2", "end S1", "9"]
         if (scenario === "the parent's snapshot is newer than it") {
           yield* Deferred.succeed(snapshot, Number.MAX_SAFE_INTEGER)
-          folded = ["end S1"]
+          // The snapshot accounts for the parent's event, not for the child's attach: the child's own events fold
+          folded = ["1", "2", "end S1"]
         } else if (scenario === "the parent's sync fails") {
           yield* Deferred.fail(snapshot, "the target is gone")
           folded = ["end S1"]
@@ -1011,6 +1012,52 @@ describe("ProtocolClient", () => {
       yield* parent.ended
       assert.deepStrictEqual(order, ["attach", "load 1", "end S1", "load 2", "end P"])
     }))
+
+  for (
+    const { name, throughs } of [
+      { name: "a snapshot that reaches past it", throughs: [1000] },
+      { name: "two overlapping snapshots that stop short of it", throughs: [0, 0] },
+      { name: "two overlapping snapshots that reach past it", throughs: [1000, 1000] }
+    ]
+  ) {
+    it.effect(`folds a held child's attach once, under ${name}`, () =>
+      Effect.gen(function*() {
+        const browser = yield* makeBrowser
+        const snapshots = yield* Effect.forEach(throughs, () => Deferred.make<void>())
+        const snapshot = (index: number) =>
+          Deferred.await(snapshots[index]!).pipe(Effect.as({ through: throughs[index]!, apply: Effect.void }))
+        let attaches = 0
+        const made = makeFold({
+          sync: (session) => {
+            if (session.key === "P") return snapshot(0)
+            attaches++
+            return Effect.succeed({ through: 0, apply: Effect.void })
+          }
+        })
+        let control!: ProtocolClient.FoldControl
+        const client = yield* ProtocolClient.make(browser.transport, CdpWire.wire, {
+          fold: (value) => made.fold(control = value)
+        })
+        const parent = yield* attach(browser, client, "P")
+        if (throughs.length > 1) control.sync(parent, snapshot(1))
+        yield* browser.receive({
+          sessionId: "P",
+          method: "Target.attachedToTarget",
+          params: {
+            sessionId: "S1",
+            targetInfo: { targetId: "T-S1", type: "worker", title: "", url: "", attached: true },
+            waitingForDebugger: false
+          }
+        })
+        yield* browser.delivered
+        for (const each of snapshots) {
+          yield* Deferred.succeed(each, undefined)
+          yield* browser.delivered
+        }
+        yield* control.settled(parent)
+        assert.strictEqual(attaches, 1)
+      }))
+  }
 
   it.effect("folds a child's end before its parent's when a grandparent's held events hold both attaches", () =>
     Effect.gen(function*() {
@@ -1541,8 +1588,6 @@ describe("ProtocolClient", () => {
       const firstSnapshot = yield* Deferred.make<void>()
       const secondSnapshot = yield* Deferred.make<void>()
       const childSnapshot = yield* Deferred.make<void>()
-      const firstFolded = yield* Deferred.make<void>()
-      const replayed = yield* Deferred.make<void>()
       const attached: Array<ProtocolClient.Session | undefined> = []
       let control!: ProtocolClient.FoldControl
       const client = yield* ProtocolClient.make(browser.transport, CdpWire.wire, {
@@ -1560,31 +1605,29 @@ describe("ProtocolClient", () => {
                     Deferred.await(childSnapshot).pipe(Effect.as({ through: 0, apply: Effect.void }))
                   )
                 }
-                if (attached.length === 1) Deferred.doneUnsafe(firstFolded, Effect.void)
-                if (attached.length === 3) Deferred.doneUnsafe(replayed, Effect.void)
               }),
             lost: () => Effect.void,
             ended: () => Effect.void
           }
         }
       })
-      // The first snapshot folds the attach; the second replays it after the same key is reused.
-      // The first child has ended by the second replay, which finds no session rather than the one reusing its key
+      // Both attaches are held when the first snapshot replays them, after the key is reused; the second snapshot
+      // replays neither
       for (const snapshot of [firstSnapshot, secondSnapshot]) {
         control.sync(client.root, Deferred.await(snapshot).pipe(Effect.as({ through: 0, apply: Effect.void })))
       }
       const first = yield* attach(browser, client, "S1")
-      yield* Deferred.succeed(firstSnapshot, undefined)
-      yield* Deferred.await(firstFolded)
       yield* browser.receive({ method: "Target.detachedFromTarget", params: { sessionId: "S1", targetId: "T-S1" } })
       yield* browser.delivered
       const second = yield* attach(browser, client, "S1")
+      assert.strictEqual(attached.length, 0)
+      yield* Deferred.succeed(firstSnapshot, undefined)
       yield* Deferred.succeed(secondSnapshot, undefined)
-      yield* Deferred.await(replayed)
-      assert.strictEqual(attached.length, 3)
+      yield* control.settled(client.root)
+      assert.strictEqual(attached.length, 2)
       assert.strictEqual(attached[0], first)
-      assert.strictEqual(attached[1], undefined)
-      assert.strictEqual(attached[2], second)
+      assert.strictEqual(attached[1], second)
+      assert.notStrictEqual(first, second)
     }))
 
   it.effect("resolves a replayed attach as of itself when the parent ends during its sync after the key is reused", () =>
