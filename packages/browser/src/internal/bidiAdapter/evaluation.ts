@@ -160,7 +160,10 @@ export const localValue = (
     case "bigint":
       return { type: "bigint", value: value.value }
     case "date":
-      return { type: "date", value: value.value }
+      return {
+        type: "date",
+        value: typeof value.value === "number" ? new Date(value.value).toISOString() : value.value
+      }
     case "number":
       return { type: "number", value: value.value }
     case "regexp":

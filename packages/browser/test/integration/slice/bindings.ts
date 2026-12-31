@@ -19,7 +19,9 @@ import * as Fiber from "effect/Fiber"
 import * as HttpClientRequest from "effect/http/HttpClientRequest"
 import * as HttpServerResponse from "effect/http/HttpServerResponse"
 import type * as Layer from "effect/Layer"
+import * as Logger from "effect/Logger"
 import * as Option from "effect/Option"
+import * as Schedule from "effect/Schedule"
 import * as Schema from "effect/Schema"
 import * as Scope from "effect/Scope"
 import * as Protocol from "../../../src/protocol/Protocol.ts"
@@ -71,6 +73,221 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
   describe(`${name} bindings`, () => {
     layer(SharedContext.layer(backend), { excludeTestServices: true, timeout })((suite) => {
       const it = SharedContext.guard(suite)
+
+      it.effect("reads a date without calling the page's replacement toISOString", () =>
+        Effect.gen(function*() {
+          const page = yield* newPage
+          yield* page.evaluateInMainWorld(() => {
+            const prototype = Date.prototype
+            const original = prototype.toISOString
+            prototype.toISOString = function() {
+              return original.call(new Date(this.getTime() + 3600000))
+            }
+          })
+          yield* page.exposeBinding("timestamp", {
+            arguments: Schema.Tuple([Schema.Date]),
+            result: Schema.Number
+          }, ([date]) => Effect.succeed(date.getTime()))
+          const time = yield* page.evaluateInMainWorld(() => (window as any).timestamp(new Date(0)) as Promise<number>)
+          assert.strictEqual(time, 0)
+        }).pipe(Effect.scoped))
+
+      it.effect("reads an enumerable window field in a dictionary only once", () =>
+        Effect.gen(function*() {
+          const page = yield* newPage
+          yield* page.exposeBinding("readValue", {
+            arguments: Schema.Tuple([Schema.Unknown]),
+            result: Schema.Unknown
+          }, ([value]) => Effect.succeed(value))
+          const result = yield* page.evaluateInMainWorld(() => {
+            let reads = 0
+            const data = Object.defineProperty(Object.create(null), "window", {
+              enumerable: true,
+              get: () => ++reads
+            })
+            return (window as any).readValue(data) as Promise<{ window: number }>
+          })
+          assert.deepStrictEqual(result, { window: 1 })
+        }).pipe(Effect.scoped))
+
+      it.effect("accepts numbers when the page has replaced built-ins before exposure", () =>
+        Effect.gen(function*() {
+          const page = yield* newPage
+          yield* page.evaluateInMainWorld(() => {
+            for (const name of ["Map", "Set", "Date", "Error", "WeakMap", "ArrayBuffer", "Node"]) {
+              ;(window as any)[name] = class {
+                own = true
+              }
+            }
+          })
+          yield* page.exposeBinding("sum", numbers, ([a, b]) => Effect.succeed(a + b))
+          assert.strictEqual(yield* outcome(page, "sum", [2, 3]), "resolved 5")
+        }).pipe(Effect.scoped))
+
+      it.effect("refuses another origin's window", () =>
+        Effect.gen(function*() {
+          const page = yield* newPage
+          const { crossSite, origin } = yield* site
+          yield* page.exposeBinding("readValue", {
+            arguments: Schema.Tuple([Schema.Unknown]),
+            result: Schema.Unknown
+          }, ([value]) => Effect.succeed(value))
+          yield* framed(page, origin, crossSite)
+          const result = yield* page.evaluateInMainWorld(() =>
+            (window as any).readValue(document.querySelector<HTMLIFrameElement>("#cross")!.contentWindow).then(
+              () => "resolved",
+              (error: Error) => error.message
+            ) as Promise<string>
+          )
+          assert.include(result, "args[0]")
+          assert.include(result, "A window doesn't cross by value")
+        }).pipe(Effect.scoped))
+
+      /** Exposes `told`, which records what it is given; `heard` waits for that many calls. */
+      const listening = Effect.fnUntraced(function*(page: Page.Page) {
+        const told: Array<string> = []
+        yield* page.exposeBinding(
+          "told",
+          { arguments: Schema.Tuple([Schema.String]), result: Schema.Undefined },
+          ([text]) =>
+            Effect.sync(() => {
+              told.push(text)
+              return undefined
+            })
+        )
+        const heard = (count: number) =>
+          Effect.suspend(() => told.length >= count ? Effect.void : Effect.fail("not yet")).pipe(
+            Effect.retry(Schedule.spaced("20 millis")),
+            Effect.timeout("5 seconds"),
+            Effect.ignore,
+            Effect.map(() => [...told].sort())
+          )
+        return heard
+      })
+      it.effect("does not call a binding named String while reading its arguments", () =>
+        Effect.gen(function*() {
+          const page = yield* newPage
+          const calls: Array<unknown> = []
+          // A binding takes its name from the built-in the next one's page side would read
+          yield* page.exposeBinding("Date", {
+            arguments: Schema.Tuple([Schema.Unknown]),
+            result: Schema.Undefined
+          }, () => Effect.succeed(undefined))
+          yield* page.exposeBinding("String", {
+            arguments: Schema.Tuple([Schema.Unknown]),
+            result: Schema.Undefined
+          }, ([value]) =>
+            Effect.sync(() => {
+              calls.push(value)
+              return undefined
+            }))
+          yield* page.evaluateInMainWorld(() => (window as any).String(new Map([[1, 2]])) as Promise<void>)
+          assert.deepStrictEqual(calls, [new Map([[1, 2]])])
+        }).pipe(Effect.scoped))
+
+      it.effect("carries built-ins and objects tagged as one by their own properties, losing no other call", () =>
+        Effect.gen(function*() {
+          const page = yield* newPage
+          yield* page.exposeBinding("readValue", {
+            arguments: Schema.Tuple([Schema.Unknown]),
+            result: Schema.Unknown
+          }, ([value]) => Effect.succeed(value))
+          const values = yield* page.evaluateInMainWorld(() =>
+            Promise.all(
+              [
+                Object("ab"),
+                Object(1),
+                Object(true),
+                new Intl.NumberFormat(),
+                new DataView(new ArrayBuffer(1)),
+                Object.create(Array.prototype),
+                ...["Map", "Set", "Date", "Error"].map((tag) => ({ [Symbol.toStringTag]: tag, tag })),
+                // A tag that can't be read is none
+                {
+                  a: 1,
+                  get [Symbol.toStringTag](): string {
+                    throw new Error("no tag")
+                  }
+                }
+              ].map((value) => (window as any).readValue(value).catch((error: Error) => error.message))
+            )
+          )
+          // A proxy of one of these holds none of its contents, so it is refused
+          const proxied = yield* page.evaluateInMainWorld(() =>
+            Promise.all(
+              [new Proxy(new Map([[1, 2]]), {}), { at: new Proxy(new Date(0), {}) }]
+                .map((value) => (window as any).readValue(value).catch((error: Error) => error.message))
+            )
+          )
+          assert.include(proxied[0] as string, "args[0]")
+          assert.include(proxied[0] as string, "A proxy doesn't cross by value")
+          assert.include(proxied[1] as string, "args[0].at")
+          assert.include(proxied[1] as string, "A proxy doesn't cross by value")
+          assert.deepStrictEqual(values, [
+            { 0: "a", 1: "b" },
+            {},
+            {},
+            {},
+            {},
+            {},
+            { tag: "Map" },
+            { tag: "Set" },
+            { tag: "Date" },
+            { tag: "Error" },
+            { a: 1 }
+          ])
+          // Explicit resource management is available in Chromium and Firefox.
+          if (name !== "WebKit") {
+            const resources = yield* page.evaluateInMainWorld((firefox) => {
+              const global = window as any
+              const items = [new global.DisposableStack(), new global.AsyncDisposableStack()]
+              if (firefox) items.push(new global.SuppressedError(1, 2))
+              return Promise.all(items.map((item) => global.readValue(item).catch((error: Error) => error.message)))
+            }, name === "Firefox")
+            assert.deepStrictEqual(resources.slice(0, 2), [{}, {}])
+            if (name === "Firefox") assert.include(resources[2] as string, "args[0]")
+          }
+          // One tagged as a RegExp has no pattern, and the call made beside it still arrives
+          const heard = yield* listening(page)
+          yield* page.evaluateInMainWorld(() => {
+            const global = window as any
+            global.told({ [Symbol.toStringTag]: "RegExp" }).catch(() => {})
+            global.told("second")
+          })
+          assert.deepStrictEqual(yield* heard(1), ["second"])
+        }).pipe(Effect.scoped))
+
+      it.effect("logs a handler failure after the calling frame has gone", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* newPage
+          const started = yield* Deferred.make<void>()
+          const removed = yield* Deferred.make<void>()
+          const reported = yield* Deferred.make<void>()
+          const loggers = new Set(yield* Logger.CurrentLoggers)
+          loggers.add(Logger.make((entry) => {
+            if (String(entry.cause).includes("refused by the host")) Deferred.doneUnsafe(reported, Effect.void)
+          }))
+          yield* page.exposeBinding("refuse", numbers, () =>
+            Deferred.succeed(started, undefined).pipe(
+              Effect.andThen(Deferred.await(removed)),
+              Effect.andThen(
+                Effect.fail(
+                  new Reason.InvalidInput({
+                    input: "add",
+                    expected: "a request the host accepts",
+                    hint: "refused by the host"
+                  })
+                )
+              )
+            )).pipe(Effect.provideService(Logger.CurrentLoggers, loggers))
+          const frame = fixtureUrl(origin, calling("refuse"))
+          yield* page.goto(fixtureUrl(origin, `<iframe src="${frame}"></iframe>`), { waitUntil: "load" })
+          yield* Deferred.await(started)
+          yield* page.evaluateInMainWorld(() => document.querySelector("iframe")!.remove())
+          yield* Deferred.succeed(removed, undefined)
+          yield* Deferred.await(reported).pipe(Effect.timeout("5 seconds"))
+        }).pipe(Effect.scoped))
 
       it.effect("decodes a page's arguments, encodes the result and names the calling page and frame", () =>
         Effect.gen(function*() {
@@ -202,7 +419,7 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
           )
         }).pipe(Effect.scoped))
 
-      it.effect("settles every call in a batch whose argument getter throws", () =>
+      it.effect("rejects only the call whose argument getter throws", () =>
         Effect.gen(function*() {
           const page = yield* newPage
           yield* page.exposeBinding(
@@ -216,12 +433,17 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
                 throw new Error("argument getter failed")
               }
             }
+            // A node whose description has a part that can't be written down for the host
+            const unwritable = document.createElement("p")
+            Object.defineProperty(unwritable, "localName", { value: () => "p" })
             return Promise.allSettled([
+              (window as any).readArgument(unwritable),
               (window as any).readArgument(bad),
               (window as any).readArgument({ value: 1 })
             ]).then((results) => results.map((result) => result.status))
           })
-          assert.strictEqual(settled.length, 2)
+          // Only the call whose argument can't be read is rejected
+          assert.deepStrictEqual(settled, ["rejected", "rejected", "fulfilled"])
           assert.strictEqual(yield* outcome(page, "readArgument", [{ value: 2 }]), "resolved 1")
         }).pipe(Effect.scoped))
 
@@ -460,6 +682,60 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
 
       // WebKit refuses `page.back()`.
       if (name !== "WebKit") {
+        it.effect("delivers a restored page's pageshow call after setContent", () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const page = yield* newPage
+            yield* page.goto(fixtureUrl(origin, "one"), { waitUntil: "load" })
+            const heard = yield* listening(page)
+            yield* page.setContent(`<script>addEventListener("pageshow", event => {
+              if (event.persisted) window.told("shown")
+            })</script>`)
+            yield* leaveFromPage(page, fixtureUrl(origin, "other"))
+            assert.strictEqual(Option.getOrThrow(yield* page.back())._tag, "Restored")
+            assert.deepStrictEqual(yield* heard(1), ["shown"])
+          }).pipe(Effect.scoped))
+
+        it.effect("runs the handler once for each call around a restore", () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const page = yield* newPage
+            const told: Array<string> = []
+            // A capturing listener of the page's own, there before the binding is
+            const script = `<script>addEventListener("pageshow", event => {
+              if (event.persisted) window.told("captured")
+            }, true)</script>`
+            yield* page.goto(fixtureUrl(origin, script), { waitUntil: "load" })
+            // Added before the binding, so ahead of anything the binding adds to this open document
+            yield* page.evaluateInMainWorld(() => {
+              const global = window as any
+              addEventListener("pageshow", () => {
+                global.shown = global.told("shown").then(() => "answered")
+              })
+            })
+            yield* page.exposeBinding(
+              "told",
+              { arguments: Schema.Tuple([Schema.String]), result: Schema.Undefined },
+              ([text]) =>
+                Effect.suspend(() => {
+                  told.push(text)
+                  // Still unanswered when the page leaves, and when it comes back
+                  return text === "waiting" ? Effect.never : Effect.succeed(undefined)
+                })
+            )
+            yield* page.evaluateInMainWorld(() => {
+              ;(window as any).told("waiting")
+            })
+            yield* leaveFromPage(page, fixtureUrl(origin, "other"))
+            assert.strictEqual(Option.getOrThrow(yield* page.back())._tag, "Restored")
+            assert.strictEqual(
+              yield* page.evaluateInMainWorld(() => (window as any).shown as Promise<string>),
+              "answered"
+            )
+            yield* page.evaluateInMainWorld(() => (window as any).told("after") as Promise<void>)
+            assert.deepStrictEqual(told, ["waiting", "captured", "shown", "after"])
+          }).pipe(Effect.scoped))
+
         it.effect("a restored page and its iframes get a binding added while the page was cached", () =>
           Effect.gen(function*() {
             const { crossSite, origin } = yield* site
@@ -584,6 +860,82 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
               return await global.combine(2, 3)
             })
             assert.strictEqual(got, 6)
+          }).pipe(Effect.scoped))
+      }
+
+      const telling = (text: string) =>
+        `<script>addEventListener("pagehide", () => { window.told("${text}") })</script>`
+
+      it.effect("delivers a pagehide call when a rewritten iframe is removed", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* newPage
+          const heard = yield* listening(page)
+          const frame = fixtureUrl(origin, "frame")
+          yield* page.goto(fixtureUrl(origin, `<iframe src="${frame}"></iframe>`), { waitUntil: "load" })
+          const called = yield* page.evaluateInMainWorld(() => {
+            const frame = document.querySelector("iframe")!
+            const doc = frame.contentDocument!
+            doc.open()
+            doc.write(`<script>addEventListener("pagehide", () => {
+              window.told("frame")
+              window.told("second")
+              parent.called = true
+            })</script>`)
+            doc.close()
+            frame.remove()
+            return (window as any).called === true
+          })
+          assert.isTrue(called)
+          assert.deepStrictEqual(yield* heard(2), ["frame", "second"])
+        }).pipe(Effect.scoped))
+
+      it.effect("runs the handler for a call made as its iframe is removed", () =>
+        Effect.gen(function*() {
+          const { crossSite, origin } = yield* site
+          const page = yield* newPage
+          const heard = yield* listening(page)
+          const same = fixtureUrl(origin, telling("same"))
+          const cross = fixtureUrl(crossSite, telling("cross"))
+          yield* page.goto(fixtureUrl(origin, `<iframe src="${same}"></iframe><iframe src="${cross}"></iframe>`), {
+            waitUntil: "load"
+          })
+          yield* page.evaluateInMainWorld(() => {
+            for (const frame of document.querySelectorAll("iframe")) frame.remove()
+          })
+          // Firefox delivers nothing a cross-site iframe sends from the `pagehide` of its removal
+          const expected = name === "Firefox" ? ["same"] : ["cross", "same"]
+          assert.deepStrictEqual(yield* heard(expected.length), expected)
+        }).pipe(Effect.scoped))
+
+      it.effect("runs the handler for a call made just before the page navigates", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* newPage
+          const heard = yield* listening(page)
+          yield* page.goto(fixtureUrl(origin, "<p>one</p>"), { waitUntil: "load" })
+          // Several leaves, as the call could win a race with a navigation
+          for (let i = 0; i < 5; i++) {
+            const loaded = yield* PageNavigation.next(page, { url: "**", waitUntil: "load" })
+            yield* page.evaluateInMainWorld(([text, url]) => {
+              ;(window as any).told(text)
+              location.href = url
+            }, [`call ${i}`, fixtureUrl(origin, `<p>${i}</p>`)] as const)
+            yield* loaded
+          }
+          assert.deepStrictEqual(yield* heard(5), ["call 0", "call 1", "call 2", "call 3", "call 4"])
+        }).pipe(Effect.scoped))
+
+      if (name !== "Chromium") {
+        // Chromium sends nothing a page's own `pagehide` sends as it navigates
+        it.effect("runs the handler for a call made from `pagehide` as the page navigates", () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const page = yield* newPage
+            const heard = yield* listening(page)
+            yield* page.goto(fixtureUrl(origin, telling("left")), { waitUntil: "load" })
+            yield* page.goto(fixtureUrl(origin, "<p>other</p>"), { waitUntil: "load" })
+            assert.deepStrictEqual(yield* heard(1), ["left"])
           }).pipe(Effect.scoped))
       }
 
