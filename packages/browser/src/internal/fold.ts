@@ -1333,6 +1333,11 @@ export const make = Effect.fnUntraced(function*(options: {
           // Never published: a page that failed to initialize is not reported usable, and what it did meanwhile
           // goes with it. A wait on its opener's popups dies with the failure rather than wait for a popup that
           // will never come
+          // A listed page stays listed, and what waits for it to open fails with this instead
+          const listed = pages.get(fact.page)
+          if (listed !== undefined) {
+            yield* update(listed.state, (state) => ({ ...state, failed: fact.description }))
+          }
           const held = heldPages.get(fact.page)
           if (held === undefined || held.failed) return
           held.failed = true
@@ -1347,6 +1352,15 @@ export const make = Effect.fnUntraced(function*(options: {
           }
           return
         }
+        case "FramePending": {
+          const page = frames.get(fact.frame)
+          if (page === undefined) return
+          yield* update(page.state, (state) => ({
+            ...state,
+            frames: state.frames.map((each) => each.id === fact.frame ? { ...each, running: fact.pending } : each)
+          }))
+          return
+        }
         case "FrameAdded": {
           const page = pageOf(fact.page)
           if (Option.isNone(page)) return
@@ -1357,8 +1371,7 @@ export const make = Effect.fnUntraced(function*(options: {
             parent: fact.parent,
             document: Option.none(),
             url: Urls.reported("about:blank"),
-            name: Option.none(),
-            ...(fact.running === true ? { running: true } : {})
+            name: Option.none()
           }
           publishLifecycle(page.value, {
             _tag: "FrameAdded",

@@ -388,14 +388,23 @@ export const followDocuments = (
 /** A page's open state, waiting while it is still opening; a closed page is gone. */
 export const openState = (page: Model.PageEntry, id: Diagnostics.OperationId) => {
   const opened = page.state.changes.pipe(
-    Stream.map((state) => state.status),
-    Stream.filter((status) => status._tag !== "Opening"),
+    Stream.filter((state) => state.status._tag !== "Opening" || state.failed !== undefined),
     Stream.runHead,
     Effect.flatMap((state): Effect.Effect<Extract<Model.PageStatus, { _tag: "Open" }>, SendFailure> => {
       if (Option.isNone(state)) {
         return Effect.fail(gone({ _tag: "Page", id: page.id }, new Target.Vanished({}), id))
       }
-      const value = state.value
+      const value = state.value.status
+      if (value._tag === "Opening") {
+        return Effect.fail<SendFailure>({
+          _tag: "Reason",
+          reason: new Reason.BackendFailure({
+            kind: "Rejected",
+            method: "page initialization",
+            hint: `The page failed to initialize: ${state.value.failed}`
+          })
+        })
+      }
       return value._tag === "Open"
         ? Effect.succeed(value)
         : Effect.fail(

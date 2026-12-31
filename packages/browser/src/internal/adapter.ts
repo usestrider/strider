@@ -286,8 +286,15 @@ export type Fact =
     readonly frame: Target.NavigableId
     readonly parent: Target.NavigableId
     readonly page: Target.NavigableId
-    /** Already running as Strider attached to it, so it may be blocked and have no document until it answers. */
-    readonly running?: true | undefined
+  }
+  | {
+    /**
+     * A frame attached while already running has yet to answer its setup (`pending`), as it may for as long as it is
+     * blocked, or that setup has ended: with its document, or with none, as when its renderer or its session is gone.
+     */
+    readonly _tag: "FramePending"
+    readonly frame: Target.NavigableId
+    readonly pending: boolean
   }
   | {
     readonly _tag: "NavigableRemoved"

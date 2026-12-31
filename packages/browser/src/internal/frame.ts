@@ -74,8 +74,7 @@ const frameIn = (owner: Owner, state: Model.PageState): View["frame"] => {
 }
 
 /** Whether the frame was attached while already running and hasn't answered since. */
-const unanswered = (view: View) =>
-  Option.exists(view.frame, (each) => each.running === true && Option.isNone(each.document))
+const unanswered = (view: View) => Option.exists(view.frame, (each) => each.running === true)
 
 /** The page's state and the frame's current document's, together: a read of state the model already keeps. */
 const view = (owner: Owner): Readable<View> => {
@@ -140,6 +139,19 @@ export const make = (owner: Owner): Frame.Frame => {
   const state = view(owner)
   const target: Target.Description = { _tag: "Frame", id: frame }
 
+  /** Waits while the frame's setup is pending; a `Timeout` of a deadline that ends the wait says so. */
+  const answered = Effect.suspend(() =>
+    unanswered(state.getUnsafe())
+      ? SetupWait.awaitingAttached(
+        state.changes.pipe(
+          Stream.filter((each) => !unanswered(each) || Option.isSome(pageEnded(each))),
+          Stream.runHead,
+          Effect.asVoid
+        )
+      )
+      : Effect.void
+  )
+
   /** The frame leaving its page, or the page closing: either fails what runs against it. */
   const ended = Effect.flatMap(
     state.changes.pipe(
@@ -196,11 +208,11 @@ export const make = (owner: Owner): Frame.Frame => {
           ),
           Effect.as(Runtime.navigationPending(entry, frame), Option.some<DocumentWait>({ _tag: "Navigating" }))
         )
-        const waited = yield* (unanswered(state.getUnsafe()) ? SetupWait.awaitingAttached(documented) : documented)
-          .pipe(
-            BrowserClock.until(at),
-            Effect.map(Option.flatten)
-          )
+        const waited = yield* answered.pipe(
+          Effect.andThen(documented),
+          BrowserClock.until(at),
+          Effect.map(Option.flatten)
+        )
         if (Option.isNone(waited)) return yield* Effect.fail<Evaluation.Failure>({ _tag: "Deadline" })
         if (waited.value._tag === "Navigating") continue
         const document = Option.flatMap(waited.value.view.frame, (each) => each.document)
@@ -261,17 +273,7 @@ export const make = (owner: Owner): Frame.Frame => {
     check: Access.check(owner.grant),
     gone,
     // A navigation waits for the frame, as a page's waits for its page
-    answered: Effect.suspend(() =>
-      unanswered(state.getUnsafe())
-        ? SetupWait.awaitingAttached(
-          state.changes.pipe(
-            Stream.filter((each) => !unanswered(each) || Option.isSome(pageEnded(each))),
-            Stream.runHead,
-            Effect.asVoid
-          )
-        )
-        : Effect.void
-    )
+    answered
   }
 
   const goto = (url: string, options?: Page.GotoOptions | undefined) => {

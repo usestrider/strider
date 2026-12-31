@@ -288,9 +288,7 @@ const attached = (
         : undefined
       const created = newTarget(state, kind, info, session, known?.page ?? parentFrame?.page ?? parentPage, known)
       const frame = known ??
-        (parentFrame === undefined
-          ? undefined
-          : addFrame(state, info.targetId, parentFrame, created, !params.waitingForDebugger))
+        (parentFrame === undefined ? undefined : addFrame(state, info.targetId, parentFrame, created))
       const under = created.page === undefined ? undefined : state.navigables.get(created.page.id)?.document?.loaderId
       const target = { ...created, frame, attachedBy: parent, under }
       // Chromium's own attach of a restored iframe that was left alone
@@ -304,6 +302,10 @@ const attached = (
       if (frame !== undefined) {
         frame.owner = target
         handOver(state, frame)
+        if (!params.waitingForDebugger) {
+          frame.pendingSetup = target
+          state.buffer.emit({ _tag: "FramePending", frame: frame.id, pending: true })
+        }
       }
       const until = !params.waitingForDebugger
         ? state.setupWait.running()
@@ -951,7 +953,16 @@ const crashed = (state: State, target: TargetEntry, evidence: string, received: 
   }
 }
 
+/** Reports that the setup a frame was pending on has ended, however it did, unless a later attach's is pending. */
+const settled = (state: State, target: TargetEntry) => {
+  const frame = target.frame
+  if (frame === undefined || frame.pendingSetup !== target) return
+  frame.pendingSetup = undefined
+  state.buffer.emit({ _tag: "FramePending", frame: frame.id, pending: false })
+}
+
 const rendererEnded = (state: State, target: TargetEntry) => {
+  settled(state, target)
   Deferred.doneUnsafe(target.rendererChecked ??= Deferred.makeUnsafe(), Effect.void)
   const { droppedOwnHold, surviving } = dropTargetState(state, target, "cdp: the iframe's renderer crashed")
   const pageEnd = target.page === undefined ? undefined : state.endedPages.get(target.page.id)
@@ -1036,6 +1047,7 @@ const endTarget = (state: State, target: TargetEntry, reason: Protocol.SessionEn
   // The protocol client fails pending commands at session end. A successful reply on that session arrived earlier.
   if (frame !== undefined) beforeUnloadRendererEnding(state, frame, target, Infinity)
   target.ended = true
+  settled(state, target)
   if (reason.why === "connectionLost" || reason.why === "modelUnavailable") target.lost = true
   if (target.workerReady !== undefined) Deferred.doneUnsafe(target.workerReady, Effect.void)
   Deferred.doneUnsafe(target.rendererChecked ??= Deferred.makeUnsafe(), Effect.void)
@@ -1710,6 +1722,7 @@ const snapshot = Effect.fnUntraced(function*(
           Deferred.doneUnsafe(page.ready, Effect.void)
         }
       }
+      settled(state, target)
       return state.buffer.flush
     })
   } satisfies ProtocolClient.Synced

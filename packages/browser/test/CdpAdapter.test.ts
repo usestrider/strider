@@ -48,6 +48,7 @@ import * as Input from "../src/internal/input.ts"
 import * as Keys from "../src/internal/keys.ts"
 import type * as Launch from "../src/internal/launch.ts"
 import * as Matrix from "../src/internal/matrix.ts"
+import * as Model from "../src/internal/model.ts"
 import * as ProtocolClient from "../src/internal/protocolClient.ts"
 import * as Readable from "../src/internal/readable.ts"
 import type * as Page from "../src/Page.ts"
@@ -13516,4 +13517,92 @@ describe("CDP setup of a tab that was already open", () => {
       const { connecting } = yield* connectedToBlockedTab("service_worker")
       yield* Fiber.join(connecting).pipe(Effect.timeout("5 seconds"))
     }).pipe(short, Effect.scoped))
+})
+
+describe("CDP setup of a cross-site iframe that was already there", () => {
+  it.live("holds no call on it once its session passes the held-event cap", () =>
+    Effect.gen(function*() {
+      const browser = yield* makeBrowser
+      const sent: Array<string> = []
+      yield* Effect.gen(function*() {
+        while (true) {
+          const command = yield* browser.next
+          sent.push(command.method)
+          // The iframe's renderer is blocked: nothing sent on its session is answered
+          if (command.sessionId === "S2") continue
+          const result = command.method === "Browser.getVersion"
+            ? {
+              protocolVersion: "1.3",
+              product: "Chrome/155.0.8059.79",
+              revision: "test",
+              userAgent: "HeadlessChrome",
+              jsVersion: "test"
+            }
+            : command.method === "Target.getBrowserContexts"
+            ? { browserContextIds: [] }
+            : command.method === "Page.getFrameTree"
+            ? {
+              frameTree: {
+                frame: {
+                  id: "T1",
+                  loaderId: "L1",
+                  url: "https://example.test/",
+                  securityOrigin: "https://example.test",
+                  mimeType: "text/html"
+                }
+              }
+            }
+            : command.method === "Page.createIsolatedWorld"
+            ? { executionContextId: 7 }
+            : command.method === "Runtime.evaluate"
+            ? { result: { type: "string", value: "complete" } }
+            : command.method === "Runtime.getIsolateId"
+            ? { id: "main" }
+            : command.method === "Page.navigate"
+            ? { frameId: "T2", errorText: "net::ERR_ABORTED" }
+            : {}
+          yield* browser.receive({ id: command.id, sessionId: command.sessionId, result })
+        }
+      }).pipe(Effect.forkScoped)
+      const model = yield* Model.make()
+      const connection = yield* CdpAdapter.connect(browser.transport, { ownership: "attached", sink: model.sink })
+      const api = yield* BrowserImpl.make(yield* model.attach(connection))
+      const attach = (sessionId: string, targetInfo: object) =>
+        browser.receive({
+          method: "Target.attachedToTarget",
+          params: {
+            sessionId,
+            targetInfo: { title: "", attached: true, ...targetInfo },
+            waitingForDebugger: false
+          }
+        })
+      yield* attach("S1", { targetId: "T1", type: "page", url: "https://example.test/" })
+      // Chromium attaches an iframe once its page is set up
+      yield* Effect.sleep("300 millis")
+      yield* attach("S2", {
+        targetId: "T2",
+        type: "iframe",
+        url: "https://cross.test/",
+        parentFrameId: "T1"
+      })
+      yield* Effect.sleep("300 millis")
+      const page = yield* (yield* api.defaultContext.pages)[0]!.control
+      const tree = yield* page.frames.waitFor((tree) => tree.children.length === 1)
+      const frame = yield* page.frameById(tree.children[0]!.id)
+      const goto = frame.goto("https://cross.test/next").pipe(Deadline.within("500 millis"), Effect.flip)
+      const evaluate = frame.evaluate(() => 1).pipe(Deadline.within("500 millis"), Effect.flip)
+      const unanswered = /hasn't answered since Strider attached/
+
+      assert.match(String(yield* goto), unanswered)
+      assert.match(String(yield* evaluate), unanswered)
+      assert.notInclude(sent, "Page.navigate")
+
+      for (let index = 0; index <= 10_000; index++) {
+        yield* browser.receive({ sessionId: "S2", method: "Page.frameResized", params: {} })
+      }
+      yield* Effect.sleep("300 millis")
+      assert.notMatch(String(yield* goto), unanswered)
+      assert.include(sent, "Page.navigate")
+      assert.notMatch(String(yield* evaluate), unanswered)
+    }).pipe(Effect.scoped))
 })

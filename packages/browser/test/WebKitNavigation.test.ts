@@ -1989,6 +1989,44 @@ describe("WebKit's error page after a failed load", () => {
 })
 
 describe("WebKit setup of a tab opened after attaching", () => {
+  it.live("reports why a tab failed to initialize, rather than that it hasn't answered", () =>
+    Effect.gen(function*() {
+      const browser = yield* makeBrowser
+      // The connection's own handshake is answered, and nothing sent to the tab is
+      yield* Effect.gen(function*() {
+        while (true) {
+          const command = yield* browser.next
+          if (command.method.startsWith("Envelope.")) yield* browser.receive({ id: command.id, result: {} })
+        }
+      }).pipe(Effect.forkScoped)
+      const model = yield* Model.make()
+      const connection = yield* WebKitAdapter.connect(browser.transport, { ownership: "attached", sink: model.sink })
+      const api = yield* Browser.make(yield* model.attach(connection))
+      yield* browser.receive({
+        method: "Envelope.pageProxyCreated",
+        params: { browserContextId: "default", pageProxyId: "5" }
+      })
+      yield* browser.receive({
+        pageProxyId: "5",
+        method: "Target.targetCreated",
+        params: { targetInfo: { targetId: "t", type: "page" } }
+      })
+      yield* Effect.sleep("100 millis")
+      const page = yield* (yield* api.defaultContext.pages)[0]!.control
+      const call = page.evaluateInMainWorld(() => 1).pipe(Deadline.within("500 millis"), Effect.flip)
+      assert.match(String(yield* call), /hasn't answered since Strider attached/)
+
+      for (let index = 0; index <= 10_000; index++) {
+        yield* browser.receive({
+          pageProxyId: "5",
+          method: "Target.dispatchMessageFromTarget",
+          params: { targetId: "t", message: JSON.stringify({ method: "Page.frameResized", params: {} }) }
+        })
+      }
+      yield* Effect.sleep("300 millis")
+      assert.match(String(yield* call), /The page failed to initialize/)
+    }).pipe(Effect.scoped))
+
   it.live("keeps it past the command timeout, since it is already running", () =>
     Effect.gen(function*() {
       const browser = yield* makeBrowser

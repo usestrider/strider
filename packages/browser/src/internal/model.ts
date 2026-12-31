@@ -435,7 +435,7 @@ export interface FrameEntry {
   readonly id: Target.NavigableId
   readonly parent: Target.NavigableId
   readonly document: Option.Option<Target.DocumentId>
-  /** Attached while already running: until it has a document, it hasn't answered since. */
+  /** Set while a frame attached while already running hasn't answered its setup, and that setup hasn't ended. */
   readonly running?: boolean | undefined
   readonly url: Url.Url
   /** Its name, as the backend reported it with its current document. */
@@ -482,6 +482,8 @@ export interface PageState {
   /** Active dialog details, independent of the bounded event history. */
   readonly dialog: Option.Option<PromptEvent>
   readonly status: PageStatus
+  /** Why a page still opening never will. */
+  readonly failed?: string | undefined
   /** Its frames, in the order they were added, as `page.frames` shows them under the page. */
   readonly frames: ReadonlyArray<FrameEntry>
   /** Its dedicated workers. */

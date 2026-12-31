@@ -539,6 +539,8 @@ export interface FrameEntry extends Kit.NavigableNode<FrameEntry> {
   readonly page: PageEntry
   /** The session that owns the frame now: its page's, or its own when out of process. */
   owner: TargetEntry
+  /** The target attached while already running whose setup the frame is still pending on. */
+  pendingSetup?: TargetEntry | undefined
   /**
    * Set as the frame goes back to its parent's session, when its own session ends or a restored iframe's idle one does.
    * It lasts until the parent's session reports a commit, or `adopt` lists the frame again.

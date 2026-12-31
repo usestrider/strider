@@ -540,24 +540,12 @@ export const newFrame = (options: {
   removed: false
 })
 
-export const addFrame = (
-  state: State,
-  frameId: string,
-  parent: FrameEntry,
-  owner: TargetEntry,
-  running?: boolean
-): FrameEntry => {
+export const addFrame = (state: State, frameId: string, parent: FrameEntry, owner: TargetEntry): FrameEntry => {
   const frame = newFrame({ frameId, id: state.ids.navigable(), page: parent.page, parent, owner })
   parent.children.add(frame)
   state.frames.set(frameId, frame)
   state.navigables.set(frame.id, frame)
-  state.buffer.emit({
-    _tag: "FrameAdded",
-    frame: frame.id,
-    parent: parent.id,
-    page: parent.page.id,
-    ...(running === true ? { running } : {})
-  })
+  state.buffer.emit({ _tag: "FrameAdded", frame: frame.id, parent: parent.id, page: parent.page.id })
   return frame
 }
 
