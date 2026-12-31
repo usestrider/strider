@@ -316,9 +316,10 @@ export interface CapturedResponse<B> extends NetworkResponse, HttpIncomingMessag
  * keeps, where it gives the whole body as one chunk once it has loaded; Firefox and WebKit report none, so their
  * stream always does (`Browser.capabilities`, `network.bodyChunks`). A response a route fulfilled gives its body as
  * one chunk, read from the browser where Firefox decodes it. It fails with `BodyUnavailable`: `failed` when the load
- * fails, `evicted` when the browser no longer holds the body, `overLimit` over `BodyLimit`, `redirect` for a redirect
- * hop, and `released` once the subscription's scope has closed or its access is released. No deadline bounds it, so a
- * body that never ends, such as an event stream's, can be read as it comes. Ending the stream early stops reading it.
+ * fails or the body can't be decoded, `evicted` when the browser no longer holds the body, `overLimit` over
+ * `BodyLimit`, `redirect` for a redirect hop, and `released` once the subscription's scope has closed or its access is
+ * released. No deadline bounds it, so a body that never ends, such as an event stream's, can be read as it comes.
+ * Ending the stream early stops reading it.
  *
  * **Gotchas**
  *
@@ -724,7 +725,8 @@ export const history = (
  * - `redirect`: redirect hops have no body.
  * - `streaming`: the response is a stream, such as server-sent events.
  * - `overLimit`: it exceeded the collection limit, `BodyLimit`.
- * - `failed`: the request failed after its response started.
+ * - `failed`: the request failed after its response started, or the body couldn't be decoded by its
+ *   `Content-Encoding`.
  * - `released`: a streamed body's subscription scope closed, or its borrowed access was released, before or while
  *   it was read.
  *
