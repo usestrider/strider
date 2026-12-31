@@ -385,9 +385,10 @@ export interface ClientHints {
  *
  * **Gotchas**
  *
- * Settings may not cover `pagehide`. On Chromium, as a page navigates, requests sent there can go without
- * `extraHTTPHeaders` and `userAgent` and can reach the server under `network: "offline"`, and scripts there can read
- * the browser's own values. On Firefox and WebKit, requests sent as the page closes go without `extraHTTPHeaders`.
+ * Settings may not cover what a page does in a `pagehide` handler. On Chromium, as a page or a cross-site iframe
+ * navigates, requests sent there can go without `extraHTTPHeaders` and `userAgent` and can reach the server under
+ * `network: "offline"`, and scripts there can read the browser's own values. On Firefox and WebKit, requests sent as
+ * the page closes go without `extraHTTPHeaders`.
  *
  * **Example** (Sending headers for a context's life)
  *

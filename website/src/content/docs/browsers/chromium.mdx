@@ -324,8 +324,8 @@ worker running. One whose `self.serviceWorker` is still `null` once its script h
 logs a warning.
 
 **`pagehide` can miss routes and emulation.** As a page navigates or an iframe is removed,
-[routes](/docs/events/routes) can miss the requests a cross-site iframe sends in `pagehide`. As a page navigates,
-requests sent there can go without `extraHTTPHeaders` and `userAgent` and can reach the server under
+[routes](/docs/events/routes) can miss the requests a cross-site iframe sends in `pagehide`. As a page or a cross-site
+iframe navigates, requests sent there can go without `extraHTTPHeaders` and `userAgent` and can reach the server under
 `network: "offline"`, and scripts there can read the browser's own values.
 
 **`console.timeLog` reads as `log`.** Chromium sends it as a plain message, so its

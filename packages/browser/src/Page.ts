@@ -2117,7 +2117,7 @@ export interface Page extends ReadonlyPage {
    *
    * **Gotchas**
    *
-   * A call made in `pagehide` doesn't reach the handler, in any browser.
+   * A call made from a `pagehide` handler doesn't reach the host's handler, in any browser.
    *
    * **Example** (Reading a value the test holds)
    *
@@ -2262,10 +2262,10 @@ export interface Page extends ReadonlyPage {
    *   share a renderer, where only one value applies.
    * - On Chromium, a frame or popup that shared a renderer already emulating the locale can run the first scripts of
    *   a document on another site without it.
-   * - Settings may not cover `pagehide`. On Chromium, as a page navigates, requests sent there can go without
-   *   `extraHTTPHeaders` and `userAgent` and can reach the server under `network: "offline"`, and scripts there can
-   *   read the browser's own values. On Firefox and WebKit, requests sent as the page closes go without
-   *   `extraHTTPHeaders`.
+   * - Settings may not cover what a page does in a `pagehide` handler. On Chromium, as a page or a cross-site iframe
+   *   navigates, requests sent there can go without `extraHTTPHeaders` and `userAgent` and can reach the server under
+   *   `network: "offline"`, and scripts there can read the browser's own values. On Firefox and WebKit, requests sent
+   *   as the page closes go without `extraHTTPHeaders`.
    *
    * **Example** (A phone-sized viewport for one step)
    *
