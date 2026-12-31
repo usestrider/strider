@@ -10,7 +10,7 @@ import * as Exit from "effect/Exit"
 import * as Network from "../../cdp/Network.ts"
 import * as Protocol from "../../protocol/Protocol.ts"
 import * as Kit from "../adapterKit.ts"
-import type { KeptBody, RequestEntry, State, TargetEntry, WorkerBody } from "./state.ts"
+import { type KeptBody, type RequestEntry, requestKey, type State, type TargetEntry, type WorkerBody } from "./state.ts"
 
 /** The types whose bytes the renderer reads from its resource cache, whatever it buffered for the network domain. */
 const cachedTypes: ReadonlySet<string> = new Set(["script", "stylesheet", "image", "font"])
@@ -186,6 +186,8 @@ export const keepUnderWay = (
     Effect.forEach(Array.from(state.requests.values()), (request) =>
       Effect.suspend(() => {
         if ((request.responder ?? request.target) !== target) return Effect.void
+        // One forgotten while an earlier command was written: no later event would end what keeping it starts
+        if (state.requests.get(requestKey(request.target, request.requestId)) !== request) return Effect.void
         // Where some of its bytes may have passed the renderer's buffer by, streaming it would keep only the rest:
         // Chromium's own read is left to answer
         const missed = request.unbuffered === true && request.responseStatus !== undefined
