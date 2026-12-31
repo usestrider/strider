@@ -583,7 +583,8 @@ export const register = <E, R>(
         })
       )
       Events.end(connection.events, { normal: !destroyed, reason })
-      yield* Scope.close(connection.scope, Exit.void).pipe(Effect.forkIn(scope))
+      // Marked, as what the handler added to the connection's scope runs as it closes
+      yield* registration.handler(Scope.close(connection.scope, Exit.void)).pipe(Effect.forkIn(scope))
     }, Effect.uninterruptible)
     const terminate = Effect.fnUntraced(function*(connection: Connection, reason: string) {
       yield* SubscriptionRef.set(connection.status, "closed")

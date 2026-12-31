@@ -67,6 +67,7 @@ export const registration = (
   const id = Symbol()
   // Parallel, so that closing it interrupts every handler at once, one that doesn't end holding up no other
   const handlers = Scope.makeUnsafe("parallel")
+  const handler = Effect.updateService(Running, (running: ReadonlySet<symbol>) => new Set([...running, id]))
   let results: { readonly gone: Deferred.Deferred<void>; readonly ended: Deferred.Deferred<void> } | undefined
   const run = (returnsOnceGone: (running: ReadonlySet<symbol>) => boolean): Effect.Effect<void> =>
     // Uninterruptible from publishing the results until something is bound to complete them
@@ -89,7 +90,8 @@ export const registration = (
                   Effect.forkDetach({ startImmediately: true }),
                   Effect.tap(() => Deferred.done(gone, exit)),
                   Effect.flatMap(Fiber.join),
-                  Effect.andThen(end),
+                  // Marked, as it may close a scope that handlers added finalizers to
+                  Effect.andThen(handler(end)),
                   Effect.andThen(exit),
                   Effect.onExit((exit) => Deferred.done(ended, exit))
                 )
@@ -106,7 +108,7 @@ export const registration = (
     /** Where each handler's fiber is forked, or added: the removal interrupts them. */
     handlers,
     /** Marks what a handler runs as this registration's. Apply it inside the services the handler is given. */
-    handler: Effect.updateService(Running, (running: ReadonlySet<symbol>) => new Set([...running, id])),
+    handler,
     remove: run((running) => running.size > 0),
     /**
      * Removes the registration as the scope this runs in closes, returning as `finalizer` does above. The removal runs
