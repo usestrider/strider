@@ -35,6 +35,7 @@ import * as TimeZone from "../timeZone.ts"
 import * as WorldNames from "../worldNames.ts"
 import * as HostBridge from "./hostBridge.ts"
 import { dialogOpen, navigationPending, releaseOn } from "./release.ts"
+import * as InFlight from "./inFlight.ts"
 import {
   autoAttachLock,
   type ContextEntry,
@@ -1386,7 +1387,8 @@ const writeBodyCollection = Effect.fnUntraced(function*(
   state: State,
   target: TargetEntry,
   where: Declarations.Placement,
-  send: SendBodyCollection
+  send: SendBodyCollection,
+  running = true
 ) {
   const owner = streamOwner(state, target)
   if (owner !== undefined) {
@@ -1395,14 +1397,23 @@ const writeBodyCollection = Effect.fnUntraced(function*(
   }
   const limit = state.registry.heldBodyLimit(where)
   const desired = Option.isSome(limit) ? limit.value : undefined
+  if (desired === undefined && !state.registry.bodyStreams(where)) InFlight.free(state, target)
   if (target.durableMessages === desired) return
+  // A target still paused has no request under way, and those it starts come after the write
+  const switching = running && target.durableMessages === undefined && desired !== undefined
+  if (switching) {
+    yield* InFlight.keepUnderWay(state, target, desired, owner !== undefined && state.bodyStreams.has(owner))
+    target.switchingBodies = desired
+  }
   target.durableMessages = "unknown"
   const command = Network.configureDurableMessages(
     desired === undefined ? {} : { maxTotalBufferSize: 10 * desired, maxResourceBufferSize: desired }
   )
   yield* send(command, () => {
     target.durableMessages = desired
-  })
+  }).pipe(Effect.ensuring(Effect.sync(() => {
+    target.switchingBodies = undefined
+  })))
   yield* writeBodyMirror(state, target, desired)
 })
 
@@ -1826,7 +1837,7 @@ export const configureTarget = Effect.fnUntraced(
     if (setup === undefined) yield* keepBodies(state, target, placement(page))
     else {
       yield* bodyCollectionLock(target).takeScoped(1)
-      yield* writeBodyCollection(state, target, placement(page), setup.send)
+      yield* writeBodyCollection(state, target, placement(page), setup.send, false)
     }
     // An out-of-process frame's chooser opens in its own target, which intercepts it as a page's does
     if (state.registry.fileChooser(placement(page)) && choosesFiles(target)) {

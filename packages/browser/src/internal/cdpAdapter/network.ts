@@ -28,6 +28,7 @@ import { carryIntercepts } from "./declare.ts"
 import { postData, resourceTypes } from "./mapping.ts"
 import * as Moving from "./moving.ts"
 import { emitResponse, mayMissExtraInfo, release, releaseIfExtraInfoMayBeMissing, servedBy } from "./responses.ts"
+import * as InFlight from "./inFlight.ts"
 import {
   collecting,
   credentialsScope,
@@ -538,6 +539,8 @@ const redirect = (
   request.servedFromCache = false
   request.received = undefined
   request.receivedStatus = undefined
+  request.streamed = undefined
+  request.responseStatus = undefined
   request.requestHeaders = next.headers
   request.sentReported = false
   request.redirects++
@@ -739,6 +742,7 @@ export const register = (handlers: Kit.Handlers<Event>) => {
           attribution: pending ?? { target, fulfilled: false },
           wallTime: Kit.wallTime(params.wallTime * 1000)
         })
+        InFlight.redirected(state, request)
       } else {
         // A CORS preflight names no frame, only the request it precedes, whose frame or worker it takes: on this
         // target, or, for a preflight on a page's session, one of its dedicated workers
@@ -818,6 +822,10 @@ export const register = (handlers: Kit.Handlers<Event>) => {
         }
         state.requests.set(key, request)
         state.hops.set(request.hop, request)
+        // It may have started before the renderer got the command that stops its buffer
+        if (target.switchingBodies !== undefined) {
+          state.buffer.later(InFlight.keep(state, request, target.switchingBodies))
+        }
       }
       if (request.navigation !== undefined && (params.requestId as string) === (params.loaderId as string)) {
         request.navigation.documentHop = request.hop
@@ -878,6 +886,9 @@ export const register = (handlers: Kit.Handlers<Event>) => {
       if (request.workerScript) unannouncedRedirects(state, request, params.response)
       request.network = servedBy(request, params.response) === "network" && params.response.status !== 304
       request.framing = Sizes.cdpFraming(params.response)
+      request.responseStatus = params.response.status
+      // An event stream has no end to read its body at
+      if (request.kept !== undefined && params.response.mimeType === "text/event-stream") request.kept = undefined
       request.workerBody = params.response.fromServiceWorker === true && target.bodyMirror !== undefined
         ? { bytes: 0, read: undefined }
         : undefined
@@ -907,6 +918,7 @@ export const register = (handlers: Kit.Handlers<Event>) => {
       if (awaited(Network.dataReceived.method, params.requestId, params, event)) return
       const request = state.requests.get(requestKey(target, params.requestId))
       if (request?.workerBody !== undefined) request.workerBody.bytes += params.dataLength
+      if (request?.kept !== undefined) InFlight.received(request.kept, params)
       if (request !== undefined && params.data !== undefined) {
         for (const listener of request.chunks ?? []) listener(params.data)
       } else if (request !== undefined && bodyStreamed(state, request)) {
@@ -968,6 +980,7 @@ export const register = (handlers: Kit.Handlers<Event>) => {
       if (request.held !== undefined) request.held.after.push(finish)
       else finish()
       if (request.workerBody !== undefined) readWorkerBody(state, target, request, request.workerBody)
+      InFlight.finished(state, request)
       Deferred.doneUnsafe(request.finished, Effect.void)
       // ExtraInfo can still come after this, except where we already have evidence it may have been lost.
       releaseIfExtraInfoMayBeMissing(state, request)
@@ -1153,6 +1166,9 @@ const hopOf = (state: State, hop: NetworkRequest.HopId): Effect.Effect<RequestEn
     return request === undefined ? Effect.fail(notKept(state, hop)) : Effect.succeed(request)
   })
 
+const overLimit = ({ bytes, limit }: { readonly bytes: number; readonly limit: number }) =>
+  Kit.unsupported("body.overLimit", `The body is ${bytes} bytes, over the collection's ${limit}`)
+
 export const responseBody = Effect.fnUntraced(function*(state: State, hop: NetworkRequest.HopId) {
   const request = yield* hopOf(state, hop)
   if (request.hop !== hop) {
@@ -1163,13 +1179,19 @@ export const responseBody = Effect.fnUntraced(function*(state: State, hop: Netwo
     Effect.mapError((error) => Kit.unsupported("body.failed", `The request failed (${error}), so it has no body`))
   )
   const kept = request.workerBody?.read === undefined ? undefined : yield* Deferred.await(request.workerBody.read)
-  // Each reader gets its own copy: a stream's consumer may write to its chunk
-  if (kept?._tag === "Read") return kept.bytes.slice()
-  if (kept?._tag === "OverLimit") {
+  if (request.kept?.read !== undefined) {
+    const body = yield* Deferred.await(request.kept.read)
+    if (body._tag === "Read") return body.bytes.slice()
     return yield* Effect.fail(
-      Kit.unsupported("body.overLimit", `The body is ${kept.bytes} bytes, over the collection's ${kept.limit}`)
+      body._tag === "OverLimit" ? overLimit(body) : Kit.unsupported(
+        "body.notCollected",
+        "The request started before the subscription, so the browser doesn't have its whole body"
+      )
     )
   }
+  // Each reader gets its own copy: a stream's consumer may write to its chunk
+  if (kept?._tag === "Read") return kept.bytes.slice()
+  if (kept?._tag === "OverLimit") return yield* Effect.fail(overLimit(kept))
   const { body, base64Encoded } = yield* Kit.protocol(
     Network.getResponseBody({ requestId: request.requestId as Network.RequestId }).pipe(
       Protocol.on((request.responder ?? request.target).session)
@@ -1251,6 +1273,8 @@ export const handOver = (state: State, frame: FrameEntry) => {
   for (const request of Array.from(state.requests.values())) {
     if (request.frame !== frame || request.target === to || request.resourceType !== "document") continue
     mayMissExtraInfo(state, request)
+    // The session it goes to wasn't asked for its bytes
+    if (request.kept !== undefined) request.kept.partial = true
     if (!Deferred.isDoneUnsafe(request.finished)) state.requests.move(request, to)
   }
 }
@@ -1299,8 +1323,9 @@ export const responseBodyChunks = (
     }
     yield* settled(state, request)
     // A service worker's body is read whole from its mirror as it finishes: streaming it on the target's session,
-    // under durable messages, returns only what comes after the command
-    if (Deferred.isDoneUnsafe(request.finished) || request.workerBody !== undefined) {
+    // under durable messages, returns only what comes after the command. One kept since before durable messages is
+    // whole only as kept
+    if (Deferred.isDoneUnsafe(request.finished) || request.workerBody !== undefined || request.kept !== undefined) {
       return Stream.fromEffect(responseBody(state, hop))
     }
     const session = (request.responder ?? request.target).session
@@ -1328,6 +1353,7 @@ export const responseBodyChunks = (
         else state.streaming.set(session, count)
       })
     )
+    request.streamed = true
     const { bufferedData } = yield* Kit.protocol(
       Network.streamResourceContent({ requestId: request.requestId as Network.RequestId }).pipe(Protocol.on(session))
     )
