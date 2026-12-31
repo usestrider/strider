@@ -509,6 +509,29 @@ describe("Evaluation argument reconstruction", () => {
       })()`)) as unknown
     const two = { type: "number", value: 2 }
 
+    it("serializes a number when the page wraps the Map constructor in a proxy", () => {
+      const setup = `globalThis.Map = new Proxy(Map, {
+        construct() { throw new Error("called the page's Map") }
+      })`
+      assert.deepStrictEqual(serialized(setup, "2"), two)
+    })
+
+    it("keeps an array's contents when the page replaces Map.get with another native method", () => {
+      assert.deepStrictEqual(serialized("Map.prototype.get = Map.prototype.has", "[2]"), {
+        type: "array",
+        value: [two]
+      })
+    })
+
+    for (const method of ["get", "set"]) {
+      it(`serializes ordinary arguments when the page wraps Map.prototype.${method} in a proxy`, () => {
+        const setup = `Map.prototype.${method} = new Proxy(Map.prototype.${method}, {
+          apply() { throw new Error("called the page's ${method}") }
+        })`
+        assert.deepStrictEqual(serialized(setup, "[2]"), { type: "array", value: [two] })
+      })
+    }
+
     for (
       const [page, setup] of [
         ["a page", ""],
