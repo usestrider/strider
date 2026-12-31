@@ -27328,13 +27328,19 @@ describe("CDP bodies under way as Chromium starts keeping them", () => {
   const underWay = Effect.fnUntraced(function*(type: string, maxBytes = 1024, duringSwitch = false, repliedAt = 0) {
     const log: Array<string> = []
     const streamed = yield* Deferred.make<string, Protocol.ProtocolError>()
-    const copy = { body: "" }
+    const copy = { body: "", prefixBeforeSwitch: "" }
     const wire = {
       ...session,
       send: (command: Protocol.Command<string, unknown, unknown>) =>
         Effect.sync(() => {
           log.push(command.method)
-          if (duringSwitch && command.method === durableCommand) start()
+          if (duringSwitch && command.method === durableCommand) {
+            start()
+            if (copy.prefixBeforeSwitch !== "") {
+              respond()
+              data(copy.prefixBeforeSwitch, false)
+            }
+          }
           return command.method === "Network.getResponseBody" ? { body: copy.body, base64Encoded: false } : {}
         }),
       start: (command: Protocol.Command<string, unknown, unknown>) =>
@@ -27464,6 +27470,21 @@ describe("CDP bodies under way as Chromium starts keeping them", () => {
       yield* Deferred.succeed(streamed, "")
       data("last")
       finish()
+      const body = yield* read
+      assert.deepStrictEqual(log.slice(0, 2), [durableCommand, streamCommand])
+      assert.strictEqual(body, "body.notCollected")
+    }))
+
+  it.effect("refuses a prefix when a load ends after the switch but before the stream command reaches it", () =>
+    Effect.gen(function*() {
+      const { collect, copy, data, finish, log, read, streamed } = yield* underWay("Fetch", 1024, true)
+      // The renderer buffered the first chunk before applying the durable write. The load has no durable writer.
+      copy.prefixBeforeSwitch = "first"
+      copy.body = "first"
+      yield* collect
+      data("last", false)
+      finish()
+      yield* Deferred.fail(streamed, alreadyFinished)
       const body = yield* read
       assert.deepStrictEqual(log.slice(0, 2), [durableCommand, streamCommand])
       assert.strictEqual(body, "body.notCollected")
