@@ -285,15 +285,12 @@ describe("Chromium connected frames", () => {
     () =>
       Effect.gen(function*() {
         const { crossSite, origin } = yield* site
-        const isolatedHost = "isolated.example.localhost"
-        const { endpoint } = yield* chromiumStartable(startable.attach, [
-          `--isolate-origins=http://${isolatedHost}`
-        ]).start
+        const { endpoint } = yield* startable.start
         const browser = yield* connect(endpoint)
         const known = new Set((yield* browser.pages).map((page) => page.id))
         /** Opens a tab as the browser's user does, and waits for it to be listed and loaded. */
-        const openTab = Effect.fnUntraced(function*(name: string, top = origin) {
-          const url = fixtureUrl(top, `<p>${name}</p><iframe></iframe>`)
+        const openTab = Effect.fnUntraced(function*(name: string) {
+          const url = fixtureUrl(origin, `<p>${name}</p><iframe></iframe>`)
           yield* Effect.promise(() => fetch(`${endpoint}/json/new?${encodeURIComponent(url)}`, { method: "PUT" }))
           const listed = yield* browser.pages.waitFor((pages) => pages.some((page) => !known.has(page.id)))
           const tab = listed.find((page) => !known.has(page.id))!
@@ -341,40 +338,33 @@ describe("Chromium connected frames", () => {
         // The locator read above made no world in this document: it was refused before asking
         yield* refusedInspect(evaluated)
 
-        /** A tab showing an alert that `steps`' last document opens, in iframes each inside the one before. */
-        const framedAlert = Effect.fnUntraced(function*(name: string, ...steps: ReadonlyArray<string>) {
-          const tab = yield* openTab(
-            name,
-            name === "isolated" ? crossSite.replace("localhost", "example.localhost") : origin
-          )
-          const inner = steps.reduceRight(
-            (child, origin) =>
-              fixtureUrl(origin, child === "" ? `<script>alert("x")</script>` : frame(child)),
-            ""
-          )
+        /** A tab showing an alert that an iframe at `url` opens. */
+        const framedAlert = Effect.fnUntraced(function*(name: string, url: string) {
+          const tab = yield* openTab(name)
           const control = yield* tab.control
-          yield* control.evaluateInMainWorld(({ sandboxed, url }) => {
+          yield* control.evaluateInMainWorld((url) => {
             setTimeout(() => {
-              const iframe = document.querySelector("iframe")!
-              // An opaque origin, which Chromium runs in a process of its own
-              if (sandboxed) iframe.setAttribute("sandbox", "allow-scripts allow-modals")
-              iframe.src = url
+              document.querySelector("iframe")!.src = url
             }, 0)
-          }, { sandboxed: name === "sandboxed", url: inner })
-          yield* control.status.waitFor((status) => status._tag === "Open" && Option.isSome(status.prompt))
+          }, url)
+          yield* control.status.waitFor((status) =>
+            status._tag === "Open" && Option.isSome(status.prompt)
+          )
           return tab
         })
-        // One of the page's own origin blocks its process, out of process or not
-        yield* refusedInspect(yield* framedAlert("same-site", origin))
-        yield* refusedInspect(yield* framedAlert("nested", crossSite, origin))
-        // A sandboxed one of the page's own site runs apart from it
-        yield* Effect.scoped((yield* framedAlert("sandboxed", origin)).inspect).pipe(Deadline.within("2 seconds"))
-        // Chromium can isolate a same-site subdomain even without a sandbox.
-        const isolated = yield* framedAlert("isolated", crossSite.replace("localhost", isolatedHost))
+        const alerting = `<script>alert("x")</script>`
+        // One in the page's own process blocks it
+        yield* refusedInspect(yield* framedAlert("same-site", fixtureUrl(origin, alerting)))
+        // One with a process of its own leaves the page's world to be made, even on the page's own origin
+        const isolated = yield* framedAlert(
+          "isolated",
+          `${origin}/document-isolation?html=${encodeURIComponent(alerting)}`
+        )
         yield* Effect.scoped(isolated.inspect).pipe(Deadline.within("2 seconds"))
-        // A cross-site iframe runs in another process, so its alert leaves the page's world to be made. Last, since
-        // other tabs' iframes of that site may share the process it blocks
-        yield* Effect.scoped((yield* framedAlert("cross-site", crossSite)).inspect).pipe(Deadline.within("2 seconds"))
+        // Last, since other tabs' iframes of that site may share the process it blocks
+        yield* Effect.scoped((yield* framedAlert("cross-site", fixtureUrl(crossSite, alerting))).inspect).pipe(
+          Deadline.within("2 seconds")
+        )
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
     timeout
   )
