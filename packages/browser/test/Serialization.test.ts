@@ -23,6 +23,37 @@ const refusal = (run: () => unknown) => {
 }
 
 describe("Serialization", () => {
+  it("carries array arguments by index even when a data property shadows Symbol.iterator", () => {
+    const items = Object.assign([1, 2], { [Symbol.iterator]: 0 })
+    assert.deepStrictEqual(Serialization.toRemote(items), Serialization.toRemote([1, 2]))
+  })
+
+  it("carries the indexed values of an array argument with a custom iterator", () => {
+    const items = Object.assign([1, 2], { [Symbol.iterator]: Array.prototype.keys })
+    assert.deepStrictEqual(Serialization.toRemote(items), Serialization.toRemote([1, 2]))
+  })
+
+  it("carries a sparse argument's empty slots as undefined", () => {
+    assert.deepStrictEqual(Serialization.toRemote(new Array(2)), Serialization.toRemote([undefined, undefined]))
+  })
+
+  it("carries an array argument even when a data property shadows map", () => {
+    assert.deepStrictEqual(Serialization.toRemote(Object.assign([1], { map: null })), Serialization.toRemote([1]))
+  })
+
+  it("carries a valid date even when data properties shadow its methods", () => {
+    const date = Object.assign(new Date(0), { getTime: 0, toISOString: 0 })
+    const expected: Adapter.RemoteValue = { type: "date", value: "1970-01-01T00:00:00.000Z" }
+    assert.deepStrictEqual(Serialization.toRemote(date), expected)
+    assert.deepStrictEqual(Serialization.result(date), expected)
+  })
+
+  it("refuses an invalid date even when data properties shadow its methods", () => {
+    const date = Object.assign(new Date(NaN), { getTime: 0, toISOString: 0 })
+    assert.strictEqual(refusedAt(date), "args[0]")
+    assert.strictEqual(refusal(() => Serialization.result(date)).path, "result")
+  })
+
   it("refuses a function or symbol anywhere inside an argument, at its path", () => {
     assert.strictEqual(refusedAt({ cb: () => 1 }), "args[0].cb")
     assert.strictEqual(refusedAt({ nested: { s: Symbol("s") } }), "args[0].nested.s")
@@ -30,6 +61,38 @@ describe("Serialization", () => {
     assert.strictEqual(refusedAt(new Map([["k", () => 1]])), "args[0].get(k)")
     assert.strictEqual(refusedAt(new Set([1, Symbol("s")])), "args[0].<set 1>")
     assert.strictEqual(refusedAt([{ list: [new Set([() => 1])] }]), "args[0][0].list[0].<set 0>")
+  })
+
+  it("refuses an invalid date in an argument or a result, at its path", () => {
+    const invalid = new Date(NaN)
+    const cases: ReadonlyArray<readonly [unknown, string]> = [
+      [invalid, ""],
+      [{ list: [{ when: invalid }] }, ".list[0].when"],
+      [new Set([invalid]), ".<set 0>"],
+      [new Map([["when", invalid]]), ".get(when)"],
+      [new Map([[invalid, 1]]), ".<key>"]
+    ]
+    for (const [value, path] of cases) {
+      const argument = refusal(() => Serialization.toRemote(value, "args[0]"))
+      assert.strictEqual(argument.path, `args[0]${path}`)
+      assert.include(argument.hint, "invalid Date")
+      const result = refusal(() => Serialization.result(value))
+      assert.strictEqual(result.path, `result${path}`)
+      assert.strictEqual(result.hint, argument.hint)
+    }
+  })
+
+  it("carries a map key that has no string form, and names its entry without one", () => {
+    const key = Object.create(null)
+    const crossed: Adapter.RemoteValue = {
+      type: "map",
+      value: [[{ type: "object", value: [] }, { type: "number", value: 1 }]]
+    }
+    assert.deepStrictEqual(Serialization.toRemote(new Map([[key, 1]])), crossed)
+    assert.deepStrictEqual(Serialization.result(new Map([[key, 1]])), crossed)
+    assert.strictEqual(refusedAt(new Map([[key, () => 1]])), "args[0].get(…)")
+    assert.strictEqual(refusedAt(new Map([[1, () => 1]])), "args[0].get(1)")
+    assert.strictEqual(refusedAt(new Map([[null, () => 1]])), "args[0].get(null)")
   })
 
   it("leaves functions and symbols out of a result's objects, maps and sets, and as undefined in its arrays", () => {
