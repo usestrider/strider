@@ -187,7 +187,17 @@ export const commit = (
     removeFrame(state, child, new L1Target.FrameDetached({}), "webkit: the parent's document was replaced")
   }
   const old = frame.document
-  if (old !== undefined && frame.parent === undefined) endWorkers(state, frame.page, new L1Target.RealmDestroyed({}))
+  if (old !== undefined && frame.parent === undefined) {
+    endWorkers(state, frame.page, new L1Target.RealmDestroyed({}))
+    // WebKit reports no end for a WebSocket's handshake the replaced document left. It names no frame, so only the
+    // main document's replacement shows it was left
+    for (const [key, request] of state.requests) {
+      if (
+        request.resourceType === "webSocket" && !Deferred.isDoneUnsafe(request.finished) &&
+        (request.session === frame.page.target.session || request.worker?.target.page === frame.page)
+      ) state.retire(key)
+    }
+  }
   const document: DocumentEntry = {
     id: state.ids.document(),
     frame,
