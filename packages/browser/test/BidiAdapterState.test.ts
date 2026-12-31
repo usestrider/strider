@@ -13496,6 +13496,26 @@ describe("BiDi readiness of a context's first document", () => {
       assert.deepStrictEqual(readiness(), ["interactive", "complete"])
     }))
 
+  it.effect("waits without a limit for a document already there as the client attached", () =>
+    Effect.gen(function*() {
+      const floors: Array<Option.Option<number>> = []
+      const { state } = yield* withPage({
+        "script.evaluate": Effect.map(Effect.service(ProtocolClient.CommandFloor), (floor) => {
+          floors.push(floor)
+          return readyState("complete")
+        })
+      })
+      Tree.addNavigable(state, {
+        context: "C2" as BrowsingContext.BrowsingContext,
+        userContext: "default",
+        originalOpener: null,
+        url: "http://busy.example/"
+      }, true)
+      yield* state.buffer.flush
+      yield* settle
+      assert.deepStrictEqual(floors, [Option.some(Number.POSITIVE_INFINITY)])
+    }))
+
   it.effect("drops an answer when a navigation started after it was asked", () =>
     Effect.gen(function*() {
       const gate = yield* Deferred.make<void>()

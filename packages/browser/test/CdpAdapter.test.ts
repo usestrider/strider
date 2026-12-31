@@ -16,6 +16,7 @@ import {
 } from "@usestrider/browser"
 import * as Context from "effect/Context"
 import * as Deferred from "effect/Deferred"
+import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
@@ -13438,4 +13439,81 @@ describe("CDP settings that frames of a renderer share", () => {
         assert.deepStrictEqual(since().filter((command) => command.method.startsWith("Emulation.")), [])
       })
     ))
+})
+
+describe("CDP setup of a tab that was already open", () => {
+  // Attaches as a tab's renderer is blocked: nothing sent on its session is answered
+  const connectedToBlockedTab = Effect.fnUntraced(function*(type: "page" | "service_worker") {
+    const browser = yield* makeBrowser
+    const facts: Array<Adapter.Fact> = []
+    const attach = browser.receive({
+      method: "Target.attachedToTarget",
+      params: {
+        sessionId: "S1",
+        targetInfo: { targetId: "T1", type, title: "", url: "https://example.test/", attached: true },
+        waitingForDebugger: false
+      }
+    })
+    yield* Effect.gen(function*() {
+      let attached = false
+      while (true) {
+        const command = yield* browser.next
+        if (command.sessionId === "S1") continue
+        if (type === "service_worker" && command.method === "Target.setAutoAttach" && !attached) {
+          attached = true
+          yield* attach
+        }
+        const result = command.method === "Browser.getVersion"
+          ? {
+            protocolVersion: "1.3",
+            product: "Chrome/155.0.8059.79",
+            revision: "test",
+            userAgent: "HeadlessChrome",
+            jsVersion: "test"
+          }
+          : command.method === "Target.getBrowserContexts"
+          ? { browserContextIds: [] }
+          : {}
+        yield* browser.receive({ id: command.id, sessionId: command.sessionId, result })
+      }
+    }).pipe(Effect.forkScoped)
+    const connecting = yield* CdpAdapter.connect(browser.transport, {
+      ownership: "attached",
+      sink: (fact) => Effect.sync(() => void facts.push(fact))
+    }).pipe(Effect.forkScoped)
+    return { browser, facts, connecting, attach }
+  })
+
+  const pageEnded = (facts: ReadonlyArray<Adapter.Fact>) =>
+    facts.some((fact) => fact._tag === "NavigableRemoved" || fact._tag === "PageClosed")
+
+  const settle = Effect.sleep("500 millis")
+  const short = Effect.provideService(Protocol.CommandTimeout, Duration.millis(100))
+
+  for (const end of ["it closes", "its events pass the cap"] as const) {
+    it.live(`keeps it past the command timeout, until ${end}`, () =>
+      Effect.gen(function*() {
+        const { attach, browser, connecting, facts } = yield* connectedToBlockedTab("page")
+        yield* Fiber.join(connecting)
+        yield* attach
+        yield* settle
+        assert.isTrue(facts.some((fact) => fact._tag === "PageAdded"))
+        assert.isFalse(pageEnded(facts), JSON.stringify(facts.map((fact) => fact._tag)))
+        if (end === "it closes") {
+          yield* browser.receive({ method: "Target.detachedFromTarget", params: { sessionId: "S1" } })
+        } else {
+          for (let index = 0; index <= 10_000; index++) {
+            yield* browser.receive({ sessionId: "S1", method: "Page.frameResized", params: {} })
+          }
+        }
+        yield* settle
+        assert.isTrue(pageEnded(facts), JSON.stringify(facts.map((fact) => fact._tag)))
+      }).pipe(short, Effect.scoped))
+  }
+
+  it.live("doesn't hold up a connect past the limit for a service worker that doesn't answer", () =>
+    Effect.gen(function*() {
+      const { connecting } = yield* connectedToBlockedTab("service_worker")
+      yield* Fiber.join(connecting).pipe(Effect.timeout("5 seconds"))
+    }).pipe(short, Effect.scoped))
 })
