@@ -622,10 +622,11 @@ export interface Connection {
  *
  * Once it is removed, no document has the route, one opened while it was being removed included.
  *
- * `remove` interrupts the handlers still running. Called outside a handler, it returns once they have ended. Called
- * in a handler, of this registration or another, it returns once the route is gone, without waiting for them, and a
- * handler of this route is interrupted by it, though its finalizers run on. Closing the route's scope waits for the
- * handlers to end, unless one of them is closing it.
+ * `remove` interrupts the handlers still running. Called in the handler of a WebSocket route, this one or another,
+ * or of a binding, it returns once the route is gone, without waiting for them; a fiber such a handler starts counts
+ * as in it. Called anywhere else, it returns once they have ended. A handler of this route that calls it is
+ * interrupted by it, though its finalizers run on. Closing the route's scope waits for the handlers to end, unless
+ * one of them is closing it.
  *
  * @stability unstable
  * @category models

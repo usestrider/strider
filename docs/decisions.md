@@ -2297,9 +2297,10 @@ by a scope closing, which skips those routes the same way.
 
 `remove` on a binding or a WebSocket route interrupts its running handlers, all at once, and separates two points:
 the registration being gone (unregistered, out of every document, its sockets closed, its name free), and its
-handlers having ended. A caller outside a handler gets the second. A caller in any handler gets the first: a handler
-waiting for its own end, from a finalizer that can't be interrupted, never returns, and neither do two that each
-remove the other's registration. Closing the scope the registration was made in waits for the handlers unless one of
+handlers having ended. A caller in the handler of any binding or WebSocket route gets the first: a handler waiting
+for its own end, from a finalizer that can't be interrupted, never returns, and neither do two that each remove the
+other's registration. Every other caller gets the second, one in another kind of handler included, as removing those
+registrations waits for no handler. Closing the scope the registration was made in waits for the handlers unless one of
 them is closing it, as `addLocatorHandler`'s does. Rejected: never waiting for the handlers, which is simpler and
 takes from a caller outside them what it is told today, that they have ended; and waiting only where the caller is
 not this registration's handler, which leaves the two-registration case stuck.

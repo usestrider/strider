@@ -137,10 +137,11 @@ export type Handler<A extends ReadonlyArray<unknown>, B, E, R> = (
  *
  * **Details**
  *
- * `remove` interrupts the handlers still running. Called outside a handler, it returns once they have ended. Called
- * in a handler, of this registration or another, it returns once the binding is gone, without waiting for them, and
- * a handler of this binding is interrupted by it, though its finalizers run on. Closing the binding's scope waits
- * for the handlers to end, unless one of them is closing it.
+ * `remove` interrupts the handlers still running. Called in the handler of a binding, this one or another, or of a
+ * WebSocket route, it returns once the binding is gone, without waiting for them; a fiber such a handler starts
+ * counts as in it. Called anywhere else, it returns once they have ended. A handler of this binding that calls it is
+ * interrupted by it, though its finalizers run on. Closing the binding's scope waits for the handlers to end, unless
+ * one of them is closing it.
  *
  * **Example** (Removing a binding early)
  *
