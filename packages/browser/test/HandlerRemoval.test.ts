@@ -83,6 +83,30 @@ it.effect("returns to a caller outside a route's handlers only once their finali
       assert.isTrue(finalizer.ended())
     }), answers))
 
+it.effect("closes a route's scope from outside only once its handlers' finalizers have ended", () =>
+  harness((getBridge) =>
+    Effect.gen(function*() {
+      const context = yield* Browser.newContext()
+      const running = yield* Deferred.make<void>()
+      const finalizer = yield* held
+      const scope = yield* Scope.make()
+      yield* context.routeWebSocket("**", (socket) =>
+        socket.open({}).pipe(
+          Effect.tap(() => Deferred.succeed(running, undefined)),
+          Effect.tap(() => Effect.never),
+          Effect.ensuring(finalizer.finalizer)
+        ), { implementation: "script" }).pipe(Scope.provide(scope))
+      connect(getBridge())
+      yield* Deferred.await(running)
+      const removal = yield* Effect.forkChild(Scope.close(scope, Exit.void))
+      yield* Deferred.await(finalizer.started)
+      yield* settle
+      assert.isUndefined(removal.pollUnsafe())
+      yield* Deferred.succeed(finalizer.release, undefined)
+      yield* Fiber.join(removal)
+      assert.isTrue(finalizer.ended())
+    }), answers))
+
 it.effect("returns to a caller outside a binding's handlers only once their finalizers have ended", () =>
   harness(
     (getBridge) =>
