@@ -863,7 +863,9 @@ under its identity shows the drop. Where it never started, a commit and load alo
 the earlier document and still start a reload, under the command's identity or another. So once that document has
 loaded, the page is asked: a command sent before the commit reaches the page's process first, and Firefox reports its
 start before the answer. It is asked twice, since a reload first asks Firefox's parent process about session history.
-A start under another identity takes the command waiting at that URL. A document that never finishes loading leaves
+A start under another identity takes the command waiting at that URL. A reload reloads whatever document the frame has by then, so a start for the URL of
+a document committed since the reload was sent, which no other command waits for, is the reload's, and it loads that
+document rather than the one the page had at the send. A document that never finishes loading leaves
 the command to its deadline.
 Rejected: reading every commit with no start as an earlier load's, since a command whose identity does commit with
 none would then wait out its deadline; reading the earlier document's load as proof of a drop; and retries, timers,

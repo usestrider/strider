@@ -479,7 +479,9 @@ Adapter responsibilities:
     identity only a commit holds takes it over. Firefox can
     drop the command's load for that document: the command is then superseded by the earlier load, at that commit where
     its own request was aborted, and otherwise once the document has loaded and the page has answered twice with no
-    start. Clear aliases when their
+    start. A reload reloads whatever
+    document the frame has by then, so a start for the URL of a document committed since the reload was sent, which no
+    other command waits for, is the reload's. Clear aliases when their
     navigation and outstanding command correlation end, and on context removal. Firefox can also commit the error
     page of a failed navigation it was still loading under the identity of the navigation that overlaps it, and then
     commit that navigation's own document under the same identity: an error page whose destination is the failed
