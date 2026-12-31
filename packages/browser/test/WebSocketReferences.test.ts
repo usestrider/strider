@@ -6,6 +6,7 @@ import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as Scope from "effect/Scope"
 import * as TestClock from "effect/testing/TestClock"
+import * as vm from "node:vm"
 import type * as Adapter from "../src/internal/adapter.ts"
 import { harness } from "./utils/WebSocketHostHarness.ts"
 
@@ -342,3 +343,47 @@ for (const kind of ["route", "observation"] as const) {
     )
   })
 }
+
+it.effect("restores the native constructor when an observation starts before a route's handle arrives", () => {
+  const sent = Deferred.makeUnsafe<void>()
+  const answer = Deferred.makeUnsafe<void>()
+  class Native extends EventTarget {
+    send() {}
+  }
+  const context = vm.createContext({ WebSocket: Native, EventTarget, queueMicrotask, Blob })
+  const handles = new Map<Adapter.HandleId, unknown>()
+  const evaluate: Adapter.AdapterConnection["evaluate"] = Effect.fnUntraced(function*(_realm, call) {
+    const run = vm.runInContext(`(${call.functionDeclaration})`, context)
+    const result = run(...call.arguments.map((arg) => arg._tag === "Handle" ? handles.get(arg.handle) : undefined))
+    if (call.awaitPromise) {
+      yield* Effect.promise(() => Promise.resolve(result))
+      return { _tag: "Value", value: { type: "undefined" } } as const
+    }
+    const handle = String(handles.size) as Adapter.HandleId
+    handles.set(handle, result)
+    // The constructor has changed in the page, but the host has yet to receive its reference.
+    if (handles.size === 1) {
+      yield* Deferred.succeed(sent, undefined)
+      yield* Deferred.await(answer)
+    }
+    return { _tag: "Value", value: { type: "object", handle } } as const
+  })
+  return harness(
+    () =>
+      Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        const route = yield* observeOrRoute(page, "route").pipe(Effect.forkChild)
+        yield* Deferred.await(sent)
+        const observation = yield* observeOrRoute(page, "observation").pipe(Effect.forkChild)
+        yield* settle
+        yield* Deferred.succeed(answer, undefined)
+        const first = yield* Fiber.join(route)
+        const second = yield* Fiber.join(observation)
+        yield* first.remove
+        yield* second.remove
+        assert.strictEqual(context.WebSocket, Native)
+      }),
+    evaluate,
+    { realm: () => Effect.succeed(Target.RealmId.make("loaded")) }
+  )
+})
