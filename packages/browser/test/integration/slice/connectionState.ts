@@ -45,7 +45,8 @@ export interface Startable {
 
 /** Chromium with a debugging port, attached through its HTTP endpoint. */
 export const chromiumStartable = (
-  attach: (endpoint: string) => Layer.Layer<Browser.Browser, unknown, Socket.WebSocketConstructor>
+  attach: (endpoint: string) => Layer.Layer<Browser.Browser, unknown, Socket.WebSocketConstructor>,
+  args?: ReadonlyArray<string>
 ): Startable => ({
   executable: chromium.executable,
   attach,
@@ -54,7 +55,7 @@ export const chromiumStartable = (
     const dir = yield* fs.makeTempDirectoryScoped({ prefix: "strider-connection-" })
     const launched = yield* Launch.spawn(
       chromium.executable,
-      ChromiumLauncher.argsFor({ startupWindow: true }, dir, "port"),
+      ChromiumLauncher.argsFor({ startupWindow: true, args }, dir, "port"),
       dir,
       {}
     )
