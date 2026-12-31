@@ -30,7 +30,7 @@ const restoring = (answering: (realm: Target.RealmId) => Effect.Effect<boolean>)
       return state.realm
     })
   const evaluate: Adapter.AdapterConnection["evaluate"] = (realm, request) =>
-    Effect.suspend(() => {
+    Effect.suspend((): ReturnType<Adapter.AdapterConnection["evaluate"]> => {
       const source = request.functionDeclaration
       if (source.includes(".settle(")) {
         state.sent.push(realm)
