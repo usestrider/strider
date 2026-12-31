@@ -2868,7 +2868,7 @@ describe("BiDi cleanup of several items", () => {
   const scripts = Array.from({ length: 20 }, (_, index) => `P${20 - index}` as Script.PreloadScript)
   const removeAll = Effect.gen(function*() {
     const browser = yield* makeBrowser
-    const client = yield* ProtocolClient.make(browser.transport, BidiWire.wire)
+    const client = yield* ProtocolClient.make(browser.transport, BidiWire.wire, { replyClock: yield* Clock.Clock })
     const removing = yield* Cleanup.boundedEach(
       scripts,
       (script) => client.root.send(Script.removePreloadScript({ script }))
