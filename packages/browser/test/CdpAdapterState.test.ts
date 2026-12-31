@@ -26464,55 +26464,60 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       })
     ))
 
-  it.live("lists both restored cross-site iframes when only the outer attach fails", () =>
-    run((h) =>
-      Effect.gen(function*() {
-        h.attaching.refuseTarget = "outer"
-        yield* h.attachIframe("outer", "T1")
-        yield* h.settle
-        const both = ["https://inner.test/", "https://outer.test/"]
-        assert.deepStrictEqual(h.frames(), both)
-        yield* h.emit("Network.requestWillBeSent", {
-          ...childSent("https://inner.test/held"),
-          frameId: "inner",
-          loaderId: "loader-inner",
-          documentURL: "https://inner.test/"
-        }, "inner")
-        yield* h.settle
-        yield* leave(h, "outer")
-        // The restore brings back the outer iframe, whose auto-attach then brings back the inner one
-        h.attaching.replays["again-outer Target.setAutoAttach"] = [["Target.attachedToTarget", {
-          sessionId: "again-inner",
-          waitingForDebugger: false,
-          targetInfo: {
-            targetId: "inner",
-            type: "iframe",
-            title: "",
-            url: "https://inner.test/",
-            attached: true,
-            parentFrameId: "outer"
-          }
-        }]]
-        yield* h.leaveAndReturn
-        yield* h.emit("Target.attachedToTarget", {
-          sessionId: "again-outer",
-          waitingForDebugger: false,
-          targetInfo: {
-            targetId: "outer",
-            type: "iframe",
-            title: "",
-            url: "https://outer.test/",
-            attached: true,
-            parentFrameId: "T1"
-          }
+  // With a route, both iframes are asked for whatever is in flight
+  for (const routed of [true, false]) {
+    const where = routed ? "a route" : "no route"
+    it.live(`lists both restored cross-site iframes when only the outer attach fails, with ${where}`, () =>
+      run((h) =>
+        Effect.gen(function*() {
+          if (routed) yield* route(h)
+          h.attaching.refuseTarget = "outer"
+          yield* h.attachIframe("outer", "T1")
+          yield* h.settle
+          const both = ["https://inner.test/", "https://outer.test/"]
+          assert.deepStrictEqual(h.frames(), both)
+          yield* h.emit("Network.requestWillBeSent", {
+            ...childSent("https://inner.test/held"),
+            frameId: "inner",
+            loaderId: "loader-inner",
+            documentURL: "https://inner.test/"
+          }, "inner")
+          yield* h.settle
+          yield* leave(h, "outer")
+          // The restore brings back the outer iframe, whose auto-attach then brings back the inner one
+          h.attaching.replays["again-outer Target.setAutoAttach"] = [["Target.attachedToTarget", {
+            sessionId: "again-inner",
+            waitingForDebugger: false,
+            targetInfo: {
+              targetId: "inner",
+              type: "iframe",
+              title: "",
+              url: "https://inner.test/",
+              attached: true,
+              parentFrameId: "outer"
+            }
+          }]]
+          yield* h.leaveAndReturn
+          yield* h.emit("Target.attachedToTarget", {
+            sessionId: "again-outer",
+            waitingForDebugger: false,
+            targetInfo: {
+              targetId: "outer",
+              type: "iframe",
+              title: "",
+              url: "https://outer.test/",
+              attached: true,
+              parentFrameId: "T1"
+            }
+          })
+          yield* h.restore
+          yield* h.settle
+          assert.deepStrictEqual(h.frames(), both)
         })
-        yield* h.restore
-        yield* h.settle
-        assert.deepStrictEqual(h.frames(), both)
-      })
-    ))
+      ))
+  }
 
-  // An iframe inside another is listed only with its parent, so a request of either has both asked for
+  // Chromium attaches an iframe left alone under its parent's kept session, so a request of either has both asked for
   // Chromium 155 reports only the outer iframe's detach, which ends the inner one's session first. Reported after the
   // outer one's, the inner iframe is kept second
   for (

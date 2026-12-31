@@ -523,9 +523,8 @@ const keep = (state: State, target: TargetEntry) => {
 /**
  * Asks for the sessions of the iframes cached with a document of a page, where the page has something to keep on them
  * (`hasKeepsakes`) or one of them has a request in flight, whose end only a session hears. All of them are asked for,
- * or none: an iframe inside another is listed only once its parent is, which one left without a session is only later,
- * with nothing to list the inner one then, and Chromium attaches one left alone under its parent's kept session while
- * the page is still cached.
+ * or none: Chromium attaches an iframe left alone under its parent's kept session while the page is still cached, where
+ * it would be set up as a new one, with no parent listed.
  */
 const askCached = (state: State, page: PageEntry, loaderId: string | undefined) => {
   const cached = Array.from(state.keptFrames.values()).filter((kept) =>
@@ -660,7 +659,8 @@ const detachSurplus = (state: State, kept: KeptFrame) => {
 /**
  * The first session of a kept iframe is set up as the iframe's, with everything written at once and nothing that runs
  * script in the document, which would evict a cached page. A second is left idle: two enabled sessions would each
- * report the same binding call.
+ * report the same binding call. It lists a restored iframe that had no parent listed (`adopt`), as where the parent's
+ * attach was refused: Chromium attaches it under its parent's new session, once the parent is listed.
  */
 const attachedKept = (
   state: State,
@@ -675,6 +675,7 @@ const attachedKept = (
     state.idleSessions.set(session, kept)
     idle(state, session, received)
     if (kept.explicit === session.key) detachSurplus(state, kept)
+    if (kept.restored === true) adopt(state, kept)
     return
   }
   kept.session = session
@@ -701,7 +702,9 @@ const attachedKept = (
 
 /**
  * Lists a restored iframe again, on the session kept for it. The contexts it reported and what it heard while cached are
- * folded, or added to `heard` for the caller to fold among what else the restore kept.
+ * folded, or added to `heard` for the caller to fold among what else the restore kept. One whose session hasn't
+ * attached, or whose parent isn't listed, is marked as restored, to be listed as a session of its attaches
+ * (`attachedKept`).
  */
 const adopt = (state: State, kept: KeptFrame, heard?: Array<Deferrable>): boolean => {
   const target = kept.target
@@ -713,7 +716,10 @@ const adopt = (state: State, kept: KeptFrame, heard?: Array<Deferrable>): boolea
   let frame = state.frames.get(kept.targetId)
   if (frame === undefined) {
     const parent = kept.parentFrameId === undefined ? undefined : state.frames.get(kept.parentFrameId)
-    if (parent === undefined) return false
+    if (parent === undefined) {
+      kept.restored = true
+      return false
+    }
     frame = addFrame(state, kept.targetId, parent, target)
   }
   frame.owner = target

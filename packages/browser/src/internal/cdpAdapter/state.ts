@@ -199,7 +199,10 @@ export interface KeptFrame {
   superseded?: boolean | undefined
   /** The frame tree read while cached. */
   tree?: { readonly frameTree: Page.FrameTree; readonly received: number } | undefined
-  /** Whether the document was restored before the session attached. */
+  /**
+   * Whether the document was restored before the iframe could be listed: before its session attached, or with its parent
+   * not listed. It is listed as a session of its attaches.
+   */
   restored?: boolean | undefined
 }
 
