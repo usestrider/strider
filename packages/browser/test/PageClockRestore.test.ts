@@ -183,9 +183,51 @@ describe("PageClock restore", () => {
       assert.strictEqual(document.run("seen"), 1100)
     })))
 
+  it.effect("runs a controlled frame that came due before the cached page's clock resumed", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const { cache, clock, document, restore } = setup()
+      // A hidden frame gets no real animation frames.
+      document.run("globalThis.requestAnimationFrame = () => 1; globalThis.cancelAnimationFrame = () => {}")
+      yield* clock.install({ mode: "controlled", at: 1000 })
+      document.run("var count = 0; requestAnimationFrame(() => count++)")
+      yield* cache
+      yield* clock.adjust("1 minute")
+      yield* clock.resume
+      yield* restore
+      assert.strictEqual(document.run("count"), 1)
+    })))
+
+  it.effect("leaves a frame waiting when the cached clock moved only before it paused", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const { cache, clock, document, restore } = setup()
+      // A fixed clock's adjustment doesn't drive a real frame.
+      document.run("globalThis.requestAnimationFrame = () => 1; globalThis.cancelAnimationFrame = () => {}")
+      yield* clock.install({ mode: "fixed", at: 1000 })
+      document.run("var count = 0; requestAnimationFrame(() => count++)")
+      yield* cache
+      yield* clock.adjust("1 minute")
+      yield* clock.pauseAt(1000)
+      yield* restore
+      assert.strictEqual(document.run("count"), 0)
+      yield* clock.adjust(16)
+      assert.strictEqual(document.run("count"), 1)
+    })))
+
   const fixed = { mode: "fixed", at: 1000 } as const
   const controlled = { mode: "controlled", at: 1000 } as const
   const offset = { mode: "offset", by: 0 } as const
+
+  it.effect("gives a timer set after reinstall on an open page the time set by the next jump", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const { clock, document } = setup()
+      const first = yield* clock.install(fixed)
+      yield* first.remove
+      yield* clock.install(controlled)
+      document.run("var seen; setTimeout(() => { seen = Date.now() }, 0)")
+      yield* clock.setTime(61_000)
+      assert.strictEqual(document.run("seen"), 61_000)
+    })))
+
   const rows = [
     [
       "a fixed clock moved and set on",
@@ -401,6 +443,23 @@ describe("PageClock restore", () => {
       yield* restore
       yield* real
       assert(document.run<number>("fired") >= 2, String(document.run("fired")))
+    })))
+
+  it.effect("preserves a running timer's delay through time spent cached after a controlled reinstall", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const { cache, clock, document, restore } = setup()
+      const first = yield* clock.install(fixed)
+      document.run("var fired = false; setTimeout(() => { fired = true }, 60000)")
+      yield* cache
+      yield* first.remove
+      yield* clock.install(controlled)
+      // None of this real time passes on the new clock.
+      yield* real
+      yield* restore
+      yield* clock.adjust(59_700)
+      assert.strictEqual(document.run("fired"), false)
+      yield* clock.adjust(300)
+      assert.strictEqual(document.run("fired"), true)
     })))
 
   it.effect("takes no time for the pause of a clock installed again while cached", () =>
