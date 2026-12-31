@@ -155,9 +155,10 @@ const hideAdmin = Effect.fn("hideAdmin")(function*(page: Page.Page) {
 ## Removing a route early
 
 A route lasts as long as the scope it was registered in. `remove` ends it sooner: it closes the sockets that route
-owns with code 1000 and leaves other routes in force. It takes the route out of each document that answers, one
-opened while it was being removed included. Navigation, a closed page, and the end of a frame or worker close the
-sockets they own as well.
+owns with code 1000 and leaves other routes in force. It takes the route out of every document, including one opened
+while it was being removed. If a document is still installing the route when `remove` returns, Strider removes it when
+the installation finishes. Navigation, a closed page, and the end of a frame or worker close the sockets they own as
+well.
 
 `remove` also interrupts the handlers still running, and returns once they have ended. Called in the handler of a
 WebSocket route, this one or another, or of a binding, it returns as soon as the route is gone, so a finalizer can

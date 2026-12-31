@@ -213,7 +213,11 @@ export const installation = (runtime: Runtime.Runtime, options: {
           Effect.ensuring(Deferred.succeed(done, undefined))
         )
       }),
-    /** Keeps the reference to a document's script, or takes the script out where the removal has gone past it. */
+    /**
+     * Keeps the reference to a document's script, or takes the script out where the removal has gone past it. It is
+     * bounded as cleanup is, unlike the installation it runs after, so a release the page doesn't answer doesn't keep
+     * the realm's turn.
+     */
     keep: <E, R>(
       realm: Target.RealmId,
       handle: Adapter.HandleId,
@@ -222,14 +226,13 @@ export const installation = (runtime: Runtime.Runtime, options: {
       Effect.suspend((): Effect.Effect<void, E, R> => {
         if (!passed) return capture
         const adapter = runtime.model.adapter
-        // Cleanup, so bounded as any removal is, unlike the installation this runs after
         const removal = adapter.evaluate(realm, {
           functionDeclaration: Shim.command(options.token, { type: "remove" }),
           arguments: [{ _tag: "Handle", handle }],
           awaitPromise: true,
           result: "value",
           userActivation: false
-        }).pipe(Operation.detached)
+        })
         const owner = Option.getOrUndefined(runtime.model.realmPage(realm))
         return (owner === undefined ? Effect.asVoid(removal) : Effect.asVoid(runtime.model.inPage(owner, removal)))
           .pipe(
@@ -237,7 +240,7 @@ export const installation = (runtime: Runtime.Runtime, options: {
             // Built only once the removal has run: an adapter may drop the handle as the release is made
             Effect.ensuring(Effect.suspend(() => Effect.ignore(adapter.releaseHandles([handle]))))
           )
-      }),
+      }).pipe(Operation.detached),
     /**
      * Waits, for the removal, for the step under way, as long as for the reply to a command and no longer than
      * `budget`, and not at all for a document with a dialog open, which can't answer under it. Gives the page of one
