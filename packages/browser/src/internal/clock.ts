@@ -1001,6 +1001,9 @@ const stateOf = (mode: PageClock.Mode): State | string => {
   }
 }
 
+/** How long after an operation's deadline a document goes on waiting for its page's own tasks. */
+const pageGraceMillis = 100
+
 /** A page clock over a timeline. */
 export const make = (owner: Owner, key: object): PageClock.PageClock => {
   const timeline = {
@@ -1237,12 +1240,13 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
         after,
         declaring: Math.max(0, Date.now() - now)
       }
-      // The page stops waiting for its own tasks once the operation's time is up, so its clock stays usable
+      // The page stops waiting for its own tasks once the operation's time is up, so its clock stays usable. It stops a
+      // little after: one that stopped with the deadline could answer before it, and the operation would succeed
       const budget = Effect.map(
         Deadline.remaining,
         Option.match({
           onNone: () => Infinity,
-          onSome: (left) => Math.max(0, Duration.toMillis(left))
+          onSome: (left) => Math.max(0, Duration.toMillis(left)) + pageGraceMillis
         })
       )
       const reached = new Set<unknown>()
