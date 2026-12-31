@@ -222,15 +222,16 @@ export const make = (owner: Owner): Frame.Frame => {
           )
         }
         const again = follow()
+        const answer = runtime.model.adapter.realm(document.value, world).pipe(
+          Effect.map((realm) => ({ _tag: "Realm" as const, realm })),
+          Effect.catch((error) =>
+            !Deadline.isTimeout(error) && error.reason._tag === "Gone"
+              ? Effect.succeed(new Runtime.Again(Runtime.reportedGone(document.value, error)))
+              : Effect.fail(Evaluation.unanswered(Evaluation.fromAdapter(error, id, runtime.backend), entry, "frame"))
+          )
+        )
         const found = yield* Effect.raceFirst(
-          runtime.model.adapter.realm(document.value, world).pipe(
-            Effect.map((realm) => ({ _tag: "Realm" as const, realm })),
-            Effect.catch((error) =>
-              !Deadline.isTimeout(error) && error.reason._tag === "Gone"
-                ? Effect.succeed(new Runtime.Again(Runtime.reportedGone(document.value, error)))
-                : Effect.fail(Evaluation.fromAdapter(error, id, runtime.backend))
-            )
-          ),
+          Evaluation.unlessPromptBlocked(Option.some(entry), answer),
           Effect.as(Runtime.navigationPending(entry, frame), new Runtime.Again())
         )
         if (found._tag === "Realm") return { realm: found.realm, document }

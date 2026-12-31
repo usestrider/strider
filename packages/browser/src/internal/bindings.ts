@@ -92,7 +92,9 @@ export const install = (
     }
     const keys = ownKeys(value)
     for (let i = 0; i < keys.length; i++) {
-      text += (i === 0 ? "" : ",") + stringify(keys[i]) + ":" + json(value[keys[i]])
+      // Left out, as JSON.stringify does: the serializer's `ref` and `value` where it has none
+      if (value[keys[i]] === undefined) continue
+      text += (text === "" ? "" : ",") + stringify(keys[i]) + ":" + json(value[keys[i]])
     }
     return "{" + text + "}"
   }
@@ -330,36 +332,20 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
       exposed.set(context, names)
       Restoration.addStep(context, catchUp(runtime, names))
     }
-    const taken: "page" | "context" | undefined = names.context.has(name)
-      ? "context"
-      : page === undefined
-      ? ([...names.pages.values()].some((set) => set.has(name)) ? "page" : undefined)
-      : names.pages.get(page.id)?.has(name)
-      ? "page"
-      : undefined
-    if (taken !== undefined) {
-      return yield* Effect.fail(fail(
-        new Binding.NameTaken({
-          name,
-          by: taken,
-          hint: `Release the binding that exposes it on the ${taken} first, or choose another name`
-        })
-      ))
-    }
-    const owned = page === undefined ? names.context : (() => {
-      let set = names.pages.get(page.id)
-      if (set === undefined) names.pages.set(page.id, set = new Map())
-      return set
-    })()
     const number = ++names.issued
     const token = `${names.id}.${number}`
     const entry: Exposed = { token, number }
-    owned.set(name, entry)
+    // Set as the name is reserved; only while it is this registration's, as once freed another may hold the name
+    let owned: Map<string, Exposed> | undefined
+    const free = () => {
+      if (owned?.get(name) === entry) owned.delete(name)
+    }
     const services = yield* Effect.context<R>()
     const environment = yield* Effect.context<never>()
     const budget = yield* Deadline.DefaultBudget
     const clock = yield* BrowserClock.CurrentClock
-    const scope = yield* Scope.fork(yield* Effect.scope)
+    // Not the caller's child: closing that must not wait for a handler where one of them is what closes it
+    const scope = yield* Scope.make()
     // Apart from the bridge's, to unregister the init script before the function is removed from open documents,
     // while the calls made meanwhile still find their channel
     const declarationScope = yield* Scope.fork(scope)
@@ -382,9 +368,32 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
       readonly realm: Target.RealmId
       readonly payload: Effect.Effect<string, Adapter.AdapterError>
       readonly source: Binding.Source
-      readonly ownership: { readonly isAlive: () => boolean; readonly release?: Effect.Effect<void> | undefined }
+      readonly release: Effect.Effect<void>
     }
     const incoming = yield* Queue.unbounded<Call>()
+    /** The releases of the calls received and not yet let go of. */
+    const held = new Set<Effect.Effect<void>>()
+    /** A call's release, run once, however it is let go of. */
+    const releaseOf = (release: Effect.Effect<void>) => {
+      let released = false
+      const once: Effect.Effect<void> = Effect.suspend(() => {
+        if (released) return Effect.void
+        released = true
+        held.delete(once)
+        return release.pipe(
+          Effect.interruptible,
+          BrowserClock.timeoutOn(clock, Duration.toMillis(budget)),
+          Effect.flatMap((result) =>
+            Option.isSome(result)
+              ? Effect.void
+              : Handlers.report(`Binding "${name}" call release failed`, Cause.die("release did not complete"))
+          ),
+          Effect.catchCause((cause) => Handlers.report(`Binding "${name}" call release failed`, cause))
+        )
+      }).pipe(Effect.uninterruptible)
+      held.add(once)
+      return once
+    }
     const settle = (realm: Target.RealmId, id: number, ok: boolean, value: unknown) => {
       let remote: Adapter.RemoteValue
       try {
@@ -447,6 +456,7 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
         }
         const exit = yield* Effect.suspend(() => handler(args.value, source)).pipe(
           Effect.flatMap(Schema.encodeEffect(schemas.result)),
+          registration.handler,
           Effect.provideContext(services),
           Effect.exit
         )
@@ -477,7 +487,12 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
       captured: (_realm, handle) => adapter.releaseHandles([handle]).pipe(Effect.ignore),
       receive: (realm, payload, origin, ownership) => {
         if (!live || origin._tag !== "Frame") return false
-        const call: Call = { realm, payload, source: { page: origin.page, frame: origin.frame }, ownership }
+        const call: Call = {
+          realm,
+          payload,
+          source: { page: origin.page, frame: origin.frame },
+          release: releaseOf(ownership.release ?? Effect.void)
+        }
         Queue.offerUnsafe(incoming, call)
         return true
       },
@@ -539,10 +554,10 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
             if (departed.size > departedLimit) forget(departed.values().next().value!)
           })
         ),
-        Effect.forkIn(scope)
+        Effect.forkIn(registration.handlers)
       )
     })
-    yield* Stream.fromQueue(incoming).pipe(
+    const intake = Stream.fromQueue(incoming).pipe(
       // In the order they came, so that a call sent again is checked before an answer sent since drops its record
       Stream.runForEach((call) =>
         call.payload.pipe(
@@ -554,7 +569,7 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
               : receiveCall(call, result.value)
           ),
           Effect.catchCause((cause) => !live ? Effect.void : Handlers.report(`Binding "${name}" call failed`, cause)),
-          Effect.ensuring(Effect.suspend(() => call.ownership.release ?? Effect.void))
+          Effect.ensuring(call.release)
         )
       ),
       Operation.detached,
@@ -587,7 +602,7 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
     const cleanup = Effect.gen(function*() {
       if (!live) return
       live = false
-      owned.delete(name)
+      free()
       // First, so that no document opened from here on gets the function after the open ones are listed
       yield* Scope.close(declarationScope, Exit.void).pipe(
         Effect.catchCause((cause) => Handlers.report(`Binding "${name}" unregistration failed`, cause))
@@ -605,22 +620,52 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
         else yield* removeFrom(each)
       }
       yield* Effect.forEach(blocked, removeFrom, { concurrency: "unbounded", discard: true })
-    }).pipe(
-      Effect.ensuring(
+    }).pipe(Operation.detached)
+    const registration = DeclarationCleanup.registration(
+      cleanup,
+      Effect.sync(() => {
+        live = false
+        free()
+      }),
+      // Calls still queued as the intake stops are released here, each apart, so that one holds up no other
+      Effect.all([
         Scope.close(scope, Exit.void).pipe(
           Effect.catchCause((cause) => Handlers.report(`Binding "${name}" teardown failed`, cause))
+        ),
+        Effect.suspend(() =>
+          Effect.forEach([...held], (release) => release, { concurrency: "unbounded", discard: true })
         )
-      ),
-      Operation.detached
-    )
-    const remove = DeclarationCleanup.once(
-      cleanup,
-      Scope.close(scope, Exit.void).pipe(
-        Effect.catchCause((cause) => Handlers.report(`Binding "${name}" teardown failed`, cause))
-      ),
+      ], { concurrency: "unbounded", discard: true }),
       runtime.model.scope
     )
-    yield* Effect.addFinalizer(() => remove)
+    const remove = registration.remove
+    // Checked and reserved in one step, and nothing interrupts before the finalizer that frees the name is added
+    yield* Effect.suspend(() => {
+      const taken: "page" | "context" | undefined = names.context.has(name)
+        ? "context"
+        : page === undefined
+        ? ([...names.pages.values()].some((set) => set.has(name)) ? "page" : undefined)
+        : names.pages.get(page.id)?.has(name)
+        ? "page"
+        : undefined
+      if (taken !== undefined) {
+        return Effect.fail(fail(
+          new Binding.NameTaken({
+            name,
+            by: taken,
+            hint: `Release the binding that exposes it on the ${taken} first, or choose another name`
+          })
+        ))
+      }
+      if (page === undefined) owned = names.context
+      else {
+        owned = names.pages.get(page.id)
+        if (owned === undefined) names.pages.set(page.id, owned = new Map())
+      }
+      owned.set(name, entry)
+      return registration.addFinalizer
+    }).pipe(Effect.uninterruptible)
+    yield* intake
     yield* Effect.gen(function*() {
       yield* adapter.declare(
         page === undefined ? { _tag: "UserContext", context: context.id } : { _tag: "Page", page: page.id },

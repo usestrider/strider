@@ -457,6 +457,7 @@ interface Source {
 /** A source with a document open on it, which its storage is read from. */
 interface OpenSource extends Source {
   readonly document: Target.DocumentId
+  readonly page: Model.PageEntry
 }
 
 /**
@@ -517,14 +518,16 @@ const ancestorKeyed = (runtime: Runtime.Runtime) =>
 
 /** Each document open in a context's pages and frames, with the URLs of the documents from its page's down to it. */
 const openDocuments = Effect.fnUntraced(function*(runtime: Runtime.Runtime, context: UserContext.Id) {
-  const open: Array<{ readonly document: Target.DocumentId; readonly chain: ReadonlyArray<URL> }> = []
+  const open: Array<
+    { readonly document: Target.DocumentId; readonly page: Model.PageEntry; readonly chain: ReadonlyArray<URL> }
+  > = []
   for (const page of yield* runtime.model.pages.get) {
     if (page.context !== context) continue
     const { frames, status: state } = yield* page.state.get
     if (state._tag !== "Open") continue
     const top = URL.parse(state.url)
     if (top === null) continue
-    open.push({ document: state.document.id, chain: [top] })
+    open.push({ document: state.document.id, page, chain: [top] })
     const byId = new Map(frames.map((frame) => [frame.id, frame]))
     for (const frame of frames) {
       if (Option.isNone(frame.document)) continue
@@ -542,7 +545,7 @@ const openDocuments = Effect.fnUntraced(function*(runtime: Runtime.Runtime, cont
         chain.unshift(at)
         parent = above.parent
       }
-      if (parent === page.id) open.push({ document: frame.document.value, chain: [top, ...chain] })
+      if (parent === page.id) open.push({ document: frame.document.value, page, chain: [top, ...chain] })
     }
   }
   return open
@@ -556,9 +559,9 @@ const sourcesOf = Effect.fnUntraced(function*(
   ancestorKeyed: boolean
 ) {
   const sources = new Map<string, OpenSource>()
-  for (const { chain, document } of yield* openDocuments(runtime, context)) {
+  for (const { chain, document, page } of yield* openDocuments(runtime, context)) {
     const source = sourceAt(chain, hosts, ancestorKeyed)
-    if (source !== undefined && !sources.has(keyOf(source))) sources.set(keyOf(source), { ...source, document })
+    if (source !== undefined && !sources.has(keyOf(source))) sources.set(keyOf(source), { ...source, document, page })
   }
   return [...sources.values()]
 })
@@ -624,7 +627,7 @@ export const exportState = (
     const keyed = yield* ancestorKeyed(runtime)
     const open = yield* sourcesOf(runtime, context.id, hosts, keyed)
     for (const source of open) {
-      const text = yield* readDocument(runtime, source.document, Option.none(), id).pipe(
+      const text = yield* readDocument(runtime, source.document, source.page, false, id).pipe(
         Effect.map(Option.some),
         // A document that ended since it was listed has nothing to read: its origin is read elsewhere or not at all
         Effect.catchIf((failure) => failure._tag === "Gone", () => Effect.succeedNone),
@@ -647,7 +650,7 @@ export const exportState = (
               chain: source.chain,
               fail: read
             })
-            const text = yield* readDocument(runtime, document, Option.some(seed.entry), id).pipe(
+            const text = yield* readDocument(runtime, document, seed.entry, true, id).pipe(
               Effect.mapError((failure) =>
                 read(failure._tag === "Reason" ? failure.reason : failure)
               )
@@ -669,24 +672,27 @@ export const exportState = (
 const readDocument = Effect.fnUntraced(function*(
   runtime: Runtime.Runtime,
   document: Target.DocumentId,
-  page: Option.Option<Model.PageEntry>,
+  page: Model.PageEntry,
+  // Whether the read is one the operation sends, to the seed page, rather than a look at a page that was open
+  dispatched: boolean,
   id: Diagnostics.OperationId
 ) {
   const record = yield* Operation.record
   const realm = yield* Evaluation.documentRealm(
     runtime,
+    Option.some(page),
     document,
     yield* Runtime.ownWorld(runtime, Evaluation.isolatedWorld),
     id
   )
   const value = yield* Evaluation.call(runtime, {
-    ...(Option.isSome(page) ? { dispatch: record } : {}),
+    ...(dispatched ? { dispatch: record } : {}),
     realm,
     functionDeclaration: readOrigin.toString(),
     arguments: [],
     result: "value",
     userActivation: false,
-    page,
+    page: Option.some(page),
     at: record.budget.at,
     id
   })
@@ -1209,6 +1215,7 @@ export const applyState = (
         yield* Effect.gen(function*() {
           const realm = yield* Evaluation.documentRealm(
             runtime,
+            Option.some(seed.entry),
             document,
             yield* Runtime.ownWorld(runtime, Evaluation.isolatedWorld),
             id

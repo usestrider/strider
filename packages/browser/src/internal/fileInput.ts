@@ -332,6 +332,7 @@ export const checkSelection = Effect.fnUntraced(
     if (selected.length <= 1 && selected.every((kind) => kind === "Unknown")) return
     const realm = yield* Evaluation.documentRealm(
       runtime,
+      options.page,
       node.document,
       yield* Runtime.ownWorld(runtime, Evaluation.isolatedWorld),
       options.id
@@ -375,6 +376,7 @@ export const prepareMade = Effect.fnUntraced(
       files.reduce((total, file) => total + file.data.length, 0) <= chunkSize
     const realm = yield* Evaluation.documentRealm(
       runtime,
+      options.page,
       node.document,
       yield* Runtime.ownWorld(runtime, single ? Runtime.utilityWorld : Evaluation.isolatedWorld),
       options.id
@@ -719,6 +721,7 @@ export const drop = Effect.fnUntraced(
     const setup = yield* raceNav(Effect.gen(function*() {
       const realm = yield* Evaluation.documentRealm(
         runtime,
+        options.page,
         node.document,
         yield* Runtime.ownWorld(runtime, Evaluation.isolatedWorld),
         options.id

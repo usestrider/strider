@@ -266,7 +266,8 @@ export const removeFrame = (
     }
     for (const realm of frame.pendingRealms.splice(0)) removeRealm(state, realm, reason)
     // Held responses go with the headers they have when the frame ends
-    releaseHeld(state, (_, held) => held === frame)
+    // By Chromium's id: a request a restored frame sent still has the entry the frame had before
+    releaseHeld(state, (_, held) => held?.frameId === frame.frameId)
     // Removed ahead of its session's end, an out-of-process frame's button is gone already
     loseFrameButton(state, frame)
     // A held mouse kept by a frame that is gone goes back to the page, and the frame starts no drag

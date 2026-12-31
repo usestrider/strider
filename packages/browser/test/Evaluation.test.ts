@@ -436,10 +436,11 @@ describe("Evaluation argument reconstruction", () => {
     })()`)
     assert.deepStrictEqual(JSON.parse(encoded).value, {
       type: "object",
+      ref: 2,
       value: [
-        ["shared", { type: "object", value: [] }],
-        ["again", { type: "object", value: [] }],
-        ["self", { type: "object" }]
+        ["shared", { type: "object", ref: 1, value: [] }],
+        ["again", { type: "object", ref: 1 }],
+        ["self", { type: "object", ref: 2 }]
       ]
     })
     assert.strictEqual(compiled, 42)
@@ -507,6 +508,66 @@ describe("Evaluation argument reconstruction", () => {
         return JSON.stringify(serialize(${value}, [], [], 0))
       })()`)) as unknown
     const two = { type: "number", value: 2 }
+
+    // Each puts something in the way of the lookup of an object met again, which every object goes through
+    const bound = (name: string) => `function ${name}() { throw new Error("called the page's ${name}") }.bind(null)`
+    const throwing = (name: string, trap: string) =>
+      `new Proxy(${name}, { ${trap}() { throw new Error("called the page's ${name}") } })`
+    for (
+      const [page, setup] of [
+        ["wraps the Map constructor in a proxy", `globalThis.Map = ${throwing("Map", "construct")}`],
+        ["replaces Map.get with another native method", "Map.prototype.get = Map.prototype.has"],
+        ["replaces Map.get with WeakMap's", "Map.prototype.get = WeakMap.prototype.get"],
+        ["wraps Map.prototype.get in a proxy", `Map.prototype.get = ${throwing("Map.prototype.get", "apply")}`],
+        ["wraps Map.prototype.set in a proxy", `Map.prototype.set = ${throwing("Map.prototype.set", "apply")}`],
+        ["replaces Map.get with a bound function", `Map.prototype.get = ${bound("get")}`],
+        [
+          "replaces Map.get with a bound function whose source names it, as WebKit writes one",
+          `const replaced = ${bound("get")}
+          const toString = Function.prototype.toString
+          Function.prototype.toString = function() {
+            return this === replaced ? "function get() { [native code] }" : toString.call(this)
+          }
+          Map.prototype.get = replaced`
+        ]
+      ] as const
+    ) {
+      it(`serializes arrays, and one met again, when the page ${page}`, () => {
+        assert.deepStrictEqual(serialized(setup, "[2]"), { type: "array", value: [two] })
+        assert.deepStrictEqual(serialized(setup, "(() => { const a = [2]; return [a, a] })()"), {
+          type: "array",
+          value: [{ type: "array", ref: 1, value: [two] }, { type: "array", ref: 1 }]
+        })
+      })
+    }
+
+    for (
+      const [page, setup] of [
+        ["a page", ""],
+        ["a page that replaced Map's methods", "Map.prototype.get = Map.prototype.set = () => { throw 1 }"],
+        ["a page that replaced Map", "globalThis.Map = class {}"]
+      ] as const
+    ) {
+      it(`sends an object's contents once, and refers to it at its other places, on ${page}`, () => {
+        const shared = `(() => {
+          const o = { list: [] }
+          o.self = o
+          return [o, o, o.list]
+        })()`
+        assert.deepStrictEqual(serialized(setup, shared), {
+          type: "array",
+          value: [
+            {
+              type: "object",
+              ref: 1,
+              value: [["list", { type: "array", ref: 2, value: [] }], ["self", { type: "object", ref: 1 }]]
+            },
+            { type: "object", ref: 1 },
+            { type: "array", ref: 2 }
+          ]
+        })
+      })
+    }
 
     for (const name of ["Map", "Set"]) {
       it(`serializes where the page has its own ${name} class`, () => {

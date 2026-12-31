@@ -562,6 +562,7 @@ export const connect = Effect.fnUntraced(
         ),
       // `Page.documentOpened`
       reportsDocumentOpen: true,
+      answersUnderDialog: false,
       writesJpeg: true,
       defaultContext: state.defaultContext,
       closed: client.closed,
@@ -579,6 +580,7 @@ export const connect = Effect.fnUntraced(
       traverse: (id, delta, options) => Navigation.traverse(state, id, delta, options),
       restored: (document) => Navigation.restored(state, document),
       realm: (document, world) => Evaluation.realm(state, document, world),
+      worldHeld: (document, world) => Evaluation.worldHeld(state, document, world),
       settled: (id) => Evaluation.settled(state, id),
       evaluate: (realm, call) => Evaluation.evaluate(state, realm, call),
       releaseHandles: (list) => Evaluation.releaseHandles(state, list),

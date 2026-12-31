@@ -381,6 +381,16 @@ export const answersAlertInSameProcessPopup: Readonly<Record<"Chromium" | "Firef
 }
 
 /**
+ * Whether the browser answers calls into a page while a dialog is open on it, so finding the frame an iframe holds
+ * still succeeds there: Chromium and stock WebKit answer none until the dialog closes.
+ */
+export const answersUnderDialog: Readonly<Record<"Chromium" | "Firefox" | "WebKit", boolean>> = {
+  Chromium: false,
+  Firefox: true,
+  WebKit: false
+}
+
+/**
  * Whether an option inside a listbox select (`size` above 1) is visible, so an action can click it: stock WebKit
  * gives such an option no box of its own, so it is never visible there.
  */

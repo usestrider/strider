@@ -2312,6 +2312,18 @@ interrupting on removal, which cut the handler off mid-decision, so the request 
 network without asking the routes below, still in force; and continuing the request when its handler is interrupted
 by a scope closing, which skips those routes the same way.
 
+## Removing a route or binding that runs handlers
+
+`remove` on a binding or a WebSocket route interrupts its running handlers, all at once, and separates two points:
+the registration being gone (unregistered, out of every document, its sockets closed, its name free), and its
+handlers having ended. A caller in the handler of any binding or WebSocket route gets the first: a handler waiting
+for its own end, from a finalizer that can't be interrupted, never returns, and neither do two that each remove the
+other's registration. Every other caller gets the second, one in another kind of handler included, as removing those
+registrations waits for no handler. Closing the scope the registration was made in waits for the handlers unless one of
+them is closing it, as `addLocatorHandler`'s does. Rejected: never waiting for the handlers, which is simpler and
+takes from a caller outside them what it is told today, that they have ended; and waiting only where the caller is
+not this registration's handler, which leaves the two-registration case stuck.
+
 ## A changed request is read beside the one the page made
 
 A `NetworkRequest` is published when the page sends it, before any route decides, and stays the request the page made.
@@ -3722,3 +3734,7 @@ table already has its shortcuts.
 ## A binding call's arguments go with the call
 
 A call of an exposed function takes its arguments by value in the page as it is made, and sends them at once, a message a call. Reading them back from the document afterwards was rejected: a document that has gone takes them with it, which lost calls made just before a navigation, not only those from `pagehide`. Sending a burst in one message from a microtask was rejected, as the microtask doesn't run when an iframe is removed, and the listeners that would send it sooner can be removed by `document.open()`. Where the channel is replaced in a restored document, as on Firefox, the page sends an unanswered call again and the host ignores one it has received, since only the host knows what arrived. The cost is a longer script in every document, with a serializer of its own in place of the browser's, shared with the WebKit helper.
+
+## A repeated object in a result arrives as one object
+
+An object, array, map, or set that a result holds in several places is one JavaScript object in each of them, as it was in the page, on every backend and in a binding's arguments, and one that contains itself is refused. The browsers send its contents once, so sharing keeps the work in proportion to the reply. Rejected: a copy at each place, which lets a small reply from a page grow without bound in Strider's process, 40 nested pairs of one object being about 10¹² objects; and rebuilding cycles, since a value that crosses by value is data, and an argument that contains itself is refused the same way.

@@ -713,6 +713,7 @@ export const connect = Effect.fnUntraced(
         ),
       // Its `historyUpdated` is also what a `history.pushState` to the same URL sends
       reportsDocumentOpen: false,
+      answersUnderDialog: true,
       writesJpeg: true,
       defaultContext: state.defaultContext,
       closed: client.closed,
@@ -733,6 +734,7 @@ export const connect = Effect.fnUntraced(
       traverse: (id, delta) => Navigation.traverse(state, id, delta),
       restored: (document) => restored(state, document),
       realm: (document, world) => Evaluation.realm(state, document, world),
+      worldHeld: () => false,
       settled: (id, lost) => Evaluation.settled(state, id, lost),
       evaluate: (realm, call) => Evaluation.evaluate(state, realm, call),
       releaseHandles: (list) => Evaluation.releaseHandles(state, list),

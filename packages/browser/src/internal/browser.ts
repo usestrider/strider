@@ -539,20 +539,24 @@ export const make = Effect.fnUntraced(function*(model: Model.Model, launchedNetw
           entry,
           yield* Runtime.ownWorld(runtime, Evaluation.isolatedWorld),
           id,
-          budget.at
+          budget.at,
+          // It only installs the world, which may be there already, or be made under a dialog
+          "whenHeld"
         ).pipe(
           Effect.mapError((failure) =>
             new Page.PageError({
               operation: "Page.inspect",
-              reason: new Page.InitializationFailed({
-                step: "install the isolated world",
-                hint: failure._tag === "Deadline"
-                  ? failure.hint ??
-                    "The page had no document to install it in before the deadline; a page attached with a dialog open reports none until it closes"
-                  : failure._tag === "Gone"
-                  ? failure.error.message
-                  : failure.reason.message
-              }),
+              reason: failure._tag === "Reason" && failure.reason._tag === "PromptBlocking"
+                ? failure.reason
+                : new Page.InitializationFailed({
+                  step: "install the isolated world",
+                  hint: failure._tag === "Deadline"
+                    ? failure.hint ??
+                      "The page had no document to install it in before the deadline; a page attached with a dialog open reports none until it closes"
+                    : failure._tag === "Gone"
+                    ? failure.error.message
+                    : failure.reason.message
+                }),
               diagnostics: Operation.diagnostics(id)
             })
           )

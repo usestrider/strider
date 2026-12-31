@@ -6,7 +6,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import * as NodeSocket from "@effect/platform-node/NodeSocket"
 import { assert, describe, it } from "@effect/vitest"
-import { Browser, Deadline, Dialog, Expect, type Frame, type Page } from "@usestrider/browser"
+import { Browser, Deadline, Dialog, Expect, type Frame, Locator, type Page } from "@usestrider/browser"
 import { Chromium } from "@usestrider/browser/chromium"
 import { Protocol } from "@usestrider/browser/protocol"
 import * as Context from "effect/Context"
@@ -81,6 +81,14 @@ const unansweredByDialog = <A, E, R>(call: Effect.Effect<A, E, R>) =>
     Deadline.within("1 second"),
     Effect.flip,
     Effect.map((error) => assert.match(String(error), /hasn't answered since Strider attached.*dialog/i))
+  )
+
+/** Checks that `inspect` fails at once on a page whose undecided alert keeps its world from being made. */
+const refusedInspect = (tab: Page.ObservedPage) =>
+  Effect.scoped(tab.inspect).pipe(
+    Deadline.within("1 second"),
+    Effect.flip,
+    Effect.map((error) => assert(error._tag === "PageError" && error.reason._tag === "PromptBlocking", String(error)))
   )
 
 describe("Chromium connected frames", () => {
@@ -268,6 +276,94 @@ describe("Chromium connected frames", () => {
         assert.strictEqual(
           yield* iframe.evaluate(() => document.querySelector("p")?.textContent).pipe(Deadline.within("5 seconds")),
           "child"
+        )
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+    timeout
+  )
+  it.live(
+    "an undecided alert blocks evaluation, frame resolution, storage export and a first inspect, but not one whose world exists or can be made",
+    () =>
+      Effect.gen(function*() {
+        const { crossSite, origin } = yield* site
+        const { endpoint } = yield* startable.start
+        const browser = yield* connect(endpoint)
+        const known = new Set((yield* browser.pages).map((page) => page.id))
+        /** Opens a tab as the browser's user does, and waits for it to be listed and loaded. */
+        const openTab = Effect.fnUntraced(function*(name: string) {
+          const url = fixtureUrl(origin, `<p>${name}</p><iframe></iframe>`)
+          yield* Effect.promise(() => fetch(`${endpoint}/json/new?${encodeURIComponent(url)}`, { method: "PUT" }))
+          const listed = yield* browser.pages.waitFor((pages) => pages.some((page) => !known.has(page.id)))
+          const tab = listed.find((page) => !known.has(page.id))!
+          known.add(tab.id)
+          yield* tab.status.waitFor((status) =>
+            status._tag === "Open" && status.url === url && status.document.readiness === "complete"
+          )
+          return tab
+        })
+        /** Opens an alert nothing will decide, without making the page's isolated world. */
+        const alertOn = Effect.fnUntraced(function*(page: Page.Page) {
+          yield* page.evaluateInMainWorld(() => {
+            setTimeout(() => alert("x"), 0)
+          })
+          yield* page.status.waitFor((status) => status._tag === "Open" && Option.isSome(status.prompt))
+        })
+
+        const evaluated = yield* openTab("evaluated")
+        const page = yield* evaluated.control
+        yield* alertOn(page)
+        const error = yield* page.evaluate(() => document.readyState).pipe(Deadline.within("2 seconds"), Effect.flip)
+        assert(error._tag === "PageError" && error.reason._tag === "PromptBlocking", String(error))
+
+        // Neither the locator engine nor the storage reader has run in this document.
+        const resolved = yield* page.frame(page.locator("iframe")).resolve.pipe(
+          Deadline.within("2 seconds"),
+          Effect.flip
+        )
+        const exported = yield* Effect.scoped(
+          Effect.flatMap(page.context.control, (context) =>
+            context.exportStorageState.pipe(Deadline.within("2 seconds"), Effect.flip))
+        )
+        assert(
+          Locator.isLocatorError(resolved) && resolved.reason._tag === "PromptBlocking",
+          `${resolved}\n${exported}`
+        )
+        assert.include(String(exported), "An open alert \"x\" blocks the page")
+
+        const inspected = yield* openTab("inspected")
+        // The first inspect makes the world, before the dialog opens
+        yield* Effect.scoped(inspected.inspect)
+        yield* alertOn(yield* inspected.control)
+        yield* Effect.scoped(inspected.inspect).pipe(Deadline.within("2 seconds"))
+
+        // The locator read above made no world in this document: it was refused before asking
+        yield* refusedInspect(evaluated)
+
+        /** A tab showing an alert that an iframe at `url` opens. */
+        const framedAlert = Effect.fnUntraced(function*(name: string, url: string) {
+          const tab = yield* openTab(name)
+          const control = yield* tab.control
+          yield* control.evaluateInMainWorld((url) => {
+            setTimeout(() => {
+              document.querySelector("iframe")!.src = url
+            }, 0)
+          }, url)
+          yield* control.status.waitFor((status) =>
+            status._tag === "Open" && Option.isSome(status.prompt)
+          )
+          return tab
+        })
+        const alerting = `<script>alert("x")</script>`
+        // One in the page's own process blocks it
+        yield* refusedInspect(yield* framedAlert("same-site", fixtureUrl(origin, alerting)))
+        // One with a process of its own leaves the page's world to be made, even on the page's own origin
+        const isolated = yield* framedAlert(
+          "isolated",
+          `${origin}/document-isolation?html=${encodeURIComponent(alerting)}`
+        )
+        yield* Effect.scoped(isolated.inspect).pipe(Deadline.within("2 seconds"))
+        // Last, since other tabs' iframes of that site may share the process it blocks
+        yield* Effect.scoped((yield* framedAlert("cross-site", fixtureUrl(crossSite, alerting))).inspect).pipe(
+          Deadline.within("2 seconds")
         )
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
     timeout

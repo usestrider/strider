@@ -44,48 +44,37 @@ import * as DevToolsActivePort from "../../../src/internal/devToolsActivePort.ts
 import { handoff } from "../../../src/internal/handoff.ts"
 import * as Operation from "../../../src/internal/operation.ts"
 import { assertPinned, chromium } from "../browsers.ts"
+import { listenOnLoopback } from "../ports.ts"
 
-const serveWithDiscoveredGate = (gate?: Deferred.Deferred<ServerResponse>) =>
-  Effect.acquireRelease(
-    Effect.promise(async () => {
-      const server = createServer((request, response) => {
-        if (gate && request.url === "/discovered") {
-          Effect.runSync(Deferred.succeed(gate, response))
-          return
-        }
-        if (request.url === "/claims-download") {
-          response.setHeader("Content-Type", "application/octet-stream")
-          response.setHeader("Content-Disposition", "attachment; filename=\"claims.txt\"")
-          response.end("claims bytes")
-          return
-        }
-        if (request.url === "/defaults") {
-          response.setHeader("Content-Type", "text/html")
-          response.end(
-            `<title>defaults</title><input type="file" id="file"><button onclick="document.querySelector('#file').click()">Upload</button><a href="/claims-download" download>Export</a>`
-          )
-          return
-        }
-        response.setHeader("Content-Type", "text/html")
-        response.end(
-          request.url === "/start"
-            ? `<script>window.activate = () => { location.href = '/prerendered' };</script>`
-            : `<title>${request.url}</title><button onclick="document.title='controlled'">Control</button>`
-        )
-      })
-      await new Promise<void>((resolve) => server.listen(0, "0.0.0.0", resolve))
-      const address = server.address()
-      assert(address && typeof address !== "string")
-      return { origin: `http://localhost:${address.port}`, crossSite: `http://127.0.0.1:${address.port}`, server }
-    }),
-    ({ server }) =>
-      Effect.promise(() =>
-        new Promise<void>((resolve) => {
-          server.closeAllConnections()
-          server.close(() => resolve())
-        })
+const serveWithDiscoveredGate = Effect.fnUntraced(function*(gate?: Deferred.Deferred<ServerResponse>) {
+  const server = createServer((request, response) => {
+    if (gate && request.url === "/discovered") {
+      Effect.runSync(Deferred.succeed(gate, response))
+      return
+    }
+    if (request.url === "/claims-download") {
+      response.setHeader("Content-Type", "application/octet-stream")
+      response.setHeader("Content-Disposition", "attachment; filename=\"claims.txt\"")
+      response.end("claims bytes")
+      return
+    }
+    if (request.url === "/defaults") {
+      response.setHeader("Content-Type", "text/html")
+      response.end(
+        `<title>defaults</title><input type="file" id="file"><button onclick="document.querySelector('#file').click()">Upload</button><a href="/claims-download" download>Export</a>`
       )
-  )
+      return
+    }
+    response.setHeader("Content-Type", "text/html")
+    response.end(
+      request.url === "/start"
+        ? `<script>window.activate = () => { location.href = '/prerendered' };</script>`
+        : `<title>${request.url}</title><button onclick="document.title='controlled'">Control</button>`
+    )
+  })
+  const port = yield* listenOnLoopback(server)
+  return { origin: `http://localhost:${port}`, crossSite: `http://127.0.0.1:${port}`, server }
+})
 
 const serve = serveWithDiscoveredGate()
 

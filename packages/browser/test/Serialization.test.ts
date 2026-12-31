@@ -1,4 +1,5 @@
 import { assert, describe, it } from "@effect/vitest"
+import type * as Adapter from "../src/internal/adapter.ts"
 import * as Serialization from "../src/internal/serialization.ts"
 
 const refusedAt = (value: unknown) => {
@@ -69,5 +70,81 @@ describe("Serialization.fromRemote", () => {
   it("keeps the generic hint for other values", () => {
     const error = refusal(() => Serialization.fromRemote({ type: "weakmap" }))
     assert.strictEqual(error.hint, "A weakmap doesn't cross by value; use evaluateHandle")
+  })
+})
+
+describe("Serialization.fromRemote of an object in several places", () => {
+  const one: Adapter.RemoteValue = { type: "number", value: 1 }
+  const full: Adapter.RemoteValue = { type: "object", ref: 1, value: [["a", one]] }
+  const again: Adapter.RemoteValue = { type: "object", ref: 1 }
+  const decode = (value: Adapter.RemoteValue) => Serialization.fromRemote(value) as any
+
+  it("gives one object for each place that refers to it, whatever contains it", () => {
+    for (const type of ["object", "array", "map", "set"] as const) {
+      const value = type === "object" || type === "map" ? [["a", one] as const] : [one]
+      const [first, second] = decode({
+        type: "array",
+        value: [{ type, ref: 1, value } as Adapter.RemoteValue, { type, ref: 1 }]
+      })
+      assert.strictEqual(second, first)
+    }
+  })
+
+  it("finds the contents wherever in the reply they are", () => {
+    const later = decode({ type: "array", value: [again, full] })
+    assert.deepStrictEqual(later, [{ a: 1 }, { a: 1 }])
+    assert.strictEqual(later[0], later[1])
+    // A map's entry whose value is a function is left out, and its key may hold the only contents
+    const dropped = decode({
+      type: "object",
+      value: [["m", { type: "map", value: [[full, { type: "function" }]] }], ["y", again]]
+    })
+    assert.deepStrictEqual(dropped, { m: new Map(), y: { a: 1 } })
+  })
+
+  it("refuses as too deep an object the reply holds no contents of", () => {
+    const error = refusal(() => decode({ type: "array", value: [again, again] }))
+    assert.strictEqual(error.path, "result[0]")
+    assert.include(error.hint, "nested deeper")
+  })
+
+  it("refuses a cycle through any container as one, at its path", () => {
+    const back = (type: "object" | "array" | "map" | "set"): Adapter.RemoteValue => ({ type, ref: 1 })
+    const cycles: ReadonlyArray<readonly [Adapter.RemoteValue, string]> = [
+      [{ type: "object", ref: 1, value: [["self", back("object")]] }, "result.self"],
+      [{ type: "array", ref: 1, value: [back("array")] }, "result[0]"],
+      [{ type: "set", ref: 1, value: [back("set")] }, "result.<set>"],
+      [{ type: "map", ref: 1, value: [["k", back("map")]] }, "result.get(k)"],
+      [{ type: "map", ref: 1, value: [[back("map"), one]] }, "result.<key>"]
+    ]
+    for (const [value, path] of cycles) {
+      const error = refusal(() => decode(value))
+      assert.strictEqual(error.path, path)
+      assert.strictEqual(error.hint, "The value refers to itself, which can't cross by value")
+    }
+  })
+
+  it("makes a repeated date and regexp anew, with the contents sent once", () => {
+    const dates = decode({ type: "array", value: [{ type: "date", ref: 1, value: 0 }, { type: "date", ref: 1 }] })
+    assert.deepStrictEqual(dates, [new Date(0), new Date(0)])
+    assert.notStrictEqual(dates[0], dates[1])
+    const patterns = decode({
+      type: "array",
+      value: [{ type: "regexp", ref: 2, value: { pattern: "a", flags: "g" } }, { type: "regexp", ref: 2 }]
+    })
+    assert.deepStrictEqual(patterns, [/a/g, /a/g])
+    assert.notStrictEqual(patterns[0], patterns[1])
+  })
+
+  it("reads 60 nested pairs of one object in time linear in the reply", () => {
+    let value: Adapter.RemoteValue = { type: "array", ref: 0, value: [] }
+    for (let ref = 1; ref <= 60; ref++) {
+      value = { type: "array", ref, value: [value, { type: "array", ref: ref - 1 }] }
+    }
+    let result = decode(value)
+    for (let depth = 0; depth < 60; depth++) {
+      assert.strictEqual(result[0], result[1])
+      result = result[0]
+    }
   })
 })

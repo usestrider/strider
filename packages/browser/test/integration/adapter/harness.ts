@@ -21,6 +21,7 @@ import type * as Browser from "../../../src/Browser.ts"
 import type * as Deadline from "../../../src/Deadline.ts"
 import type * as Adapter from "../../../src/internal/adapter.ts"
 import { openssl } from "../browsers.ts"
+import { listenOnLoopback } from "../ports.ts"
 
 // ── The site ──
 
@@ -82,6 +83,14 @@ const routes: Record<string, Route> = {
       "cross-origin-opener-policy": "same-origin"
     })
     response.end(new URL(request.url ?? "/", "http://site").searchParams.get("html") ?? "<title>coop</title>")
+  },
+  // Any page, as `/fixture`, under Document-Isolation-Policy, which gives it a process apart from others of its origin
+  "/document-isolation": (request, response) => {
+    response.writeHead(200, {
+      "content-type": "text/html; charset=utf-8",
+      "document-isolation-policy": "isolate-and-credentialless"
+    })
+    response.end(new URL(request.url ?? "/", "http://site").searchParams.get("html") ?? "")
   },
   // Any page, as `/fixture`, under a policy that forbids eval
   "/csp": (request, response) => {
@@ -503,9 +512,12 @@ const upgrade = (request: http.IncomingMessage, socket: net.Socket) => {
   })
 }
 
-/** Serves the site for the scope. */
-export const site: Effect.Effect<Site, never, Scope.Scope> = Effect.acquireRelease(
-  Effect.callback<{ server: http.Server; upgraded: Set<net.Socket>; site: Site }>((resume) => {
+/**
+ * Serves the site for the scope, on both loopback addresses at one port. The port is `firstCandidate` when it is free on
+ * both.
+ */
+export const siteFrom = (firstCandidate?: number): Effect.Effect<Site, never, Scope.Scope> =>
+  Effect.gen(function*() {
     const served: Array<Served> = []
     const waiting = new Set<{ readonly path: string; readonly resume: () => void }>()
     const requested = (path: string) =>
@@ -565,35 +577,25 @@ export const site: Effect.Effect<Site, never, Scope.Scope> = Effect.acquireRelea
       if (answers !== undefined) return void answers.push(answer)
       answer()
     })
-    // closeAllConnections() doesn't reach upgraded sockets, so the release destroys them itself.
     // http.Server drops its built-in socket error listener on "upgrade", so guard the socket here.
-    const upgraded = new Set<net.Socket>()
     server.on("upgrade", (request: http.IncomingMessage, socket: net.Socket) => {
-      upgraded.add(socket)
-      socket.on("close", () => upgraded.delete(socket))
       socket.on("error", () => socket.destroy())
       upgrade(request, socket)
     })
-    server.listen(0, "127.0.0.1", () => {
-      const { port } = server.address() as net.AddressInfo
-      siteRef = {
-        origin: `http://127.0.0.1:${port}`,
-        crossSite: `http://localhost:${port}`,
-        served,
-        requested,
-        release,
-        hold
-      }
-      resume(Effect.succeed({ server, upgraded, site: siteRef }))
-    })
-  }),
-  ({ server, upgraded }) =>
-    Effect.callback<void>((resume) => {
-      for (const socket of upgraded) socket.destroy()
-      server.closeAllConnections()
-      server.close(() => resume(Effect.void))
-    })
-).pipe(Effect.map(({ site }) => site))
+    const port = yield* listenOnLoopback(server, firstCandidate)
+    siteRef = {
+      origin: `http://127.0.0.1:${port}`,
+      crossSite: `http://localhost:${port}`,
+      served,
+      requested,
+      release,
+      hold
+    }
+    return siteRef
+  })
+
+/** The site the tests serve their pages from, for the scope. */
+export const site = siteFrom()
 
 /**
  * A site over TLS whose certificate nothing trusts, for the scope: self-signed, for `127.0.0.1`, made with the Nix
