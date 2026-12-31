@@ -322,7 +322,8 @@ export const call = (
  */
 export const unlessPromptBlocked = <A, E, R>(
   page: Option.Option<Model.PageEntry>,
-  self: Effect.Effect<A, E, R>
+  self: Effect.Effect<A, E, R>,
+  blocks?: () => boolean
 ): Effect.Effect<A, E | Failure<CallReason>, R> =>
   Option.match(page, {
     onNone: () => self,
@@ -330,7 +331,7 @@ export const unlessPromptBlocked = <A, E, R>(
       Effect.raceFirst(
         self,
         Effect.mapError(
-          Runtime.promptBlocked(page),
+          Runtime.promptBlocked(page, false, blocks),
           (failure): Failure<CallReason> => failure._tag === "Reason" ? failure : { _tag: "Deadline" }
         )
       )
@@ -355,7 +356,7 @@ export const unanswered = <R extends EvaluationReason>(
 /**
  * The realm of a world in a page's current document. A document that ends before the realm is found is
  * followed to the next one: nothing ran in it. Under a dialog nothing will decide it fails with `PromptBlocking`,
- * or with `underPrompt: "wait"` it waits for a browser that may still answer.
+ * or with `underPrompt: "whenHeld"` only where that dialog keeps the browser from making the world.
  */
 export const pageRealm = (
   runtime: Runtime.Runtime,
@@ -363,7 +364,7 @@ export const pageRealm = (
   world: Adapter.World,
   id: Diagnostics.OperationId,
   at: MonotonicInstant.MonotonicInstant,
-  underPrompt: "fail" | "wait" = "fail"
+  underPrompt: "fail" | "whenHeld" = "fail"
 ): Effect.Effect<Target.RealmId, Failure> =>
   Effect.gen(function*() {
     const follow = Runtime.followDocuments(runtime, page, at)
@@ -395,7 +396,13 @@ export const pageRealm = (
         })
       )
       const realm = yield* Effect.raceFirst(
-        underPrompt === "wait" ? answer : unlessPromptBlocked(Option.some(page), answer),
+        unlessPromptBlocked(
+          Option.some(page),
+          answer,
+          underPrompt === "whenHeld"
+            ? () => runtime.model.adapter.worldHeld(open.state.document.id, world)
+            : undefined
+        ),
         Effect.as(Runtime.navigationPending(page, page.id), new Runtime.Again())
       )
       if (realm._tag === "Realm") return realm.id

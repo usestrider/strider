@@ -174,19 +174,36 @@ const reserveId = (state: State, targetId: string, popup: L1Target.NavigableId):
 }
 
 /**
- * Moves the unfinished requests of a dedicated worker's ended entry to the one it is attached again as, as the
- * back/forward cache restores it, so what reads them finds its live session.
+ * Moves the unfinished requests of an iframe's or a dedicated worker's ended entry to the one it is attached again as,
+ * as the back/forward cache keeps and restores it, so their later events are found and what reads them finds its live
+ * session. One whose `ExtraInfo` comes on another session from then on, as an iframe's and its workers' do, may lose it
+ * between the two, and its new session wasn't asked for its bytes. A page's own worker's stays on the page's session.
  */
-const takeOverRequests = (state: State, worker: TargetEntry) => {
+const takeOverRequests = (state: State, next: TargetEntry) => {
   const before = (entry: TargetEntry | undefined) =>
-    entry !== undefined && entry.ended && entry.kind === "worker" && entry.targetId === worker.targetId
+    entry !== undefined && entry.ended && entry.kind === next.kind && entry.targetId === next.targetId
   // A copy: a moved request is put back in the table
   for (const request of Array.from(state.requests.values())) {
     if (Deferred.isDoneUnsafe(request.finished)) continue
-    if (before(request.worker)) request.worker = worker
-    if (before(request.responder)) request.responder = worker
-    if (before(request.target)) state.requests.move(request, worker)
+    if (before(request.worker)) request.worker = next
+    if (before(request.responder)) request.responder = next
+    if (!before(request.target)) continue
+    if (requestScope(request.target).session !== requestScope(next).session) {
+      mayMissExtraInfo(state, request)
+      if (request.kept !== undefined) request.kept.moved = true
+    }
+    state.requests.move(request, next)
   }
+}
+
+/** Whether a request sent from an iframe's process, by the iframe or a dedicated worker in it, has not ended. */
+const hasUnfinishedRequests = (state: State, targetId: string) => {
+  for (const request of state.requests.values()) {
+    if (Deferred.isDoneUnsafe(request.finished)) continue
+    const scope = requestScope(request.target)
+    if (scope.kind === "iframe" && scope.targetId === targetId) return true
+  }
+  return false
 }
 
 const attached = (
@@ -317,6 +334,8 @@ const attached = (
       target.event.target = target
       state.targets.set(session, target)
       state.targetsById.set(info.targetId, target)
+      // An iframe held for the debugger has a new renderer, which answers for nothing sent before
+      if (!params.waitingForDebugger) takeOverRequests(state, target)
       if (frame !== undefined) {
         frame.owner = target
         handOver(state, frame)
@@ -498,13 +517,35 @@ const keep = (state: State, target: TargetEntry) => {
     loaderId: target.under
   }
   state.keptFrames.set(target.targetId, kept)
-  if (hasKeepsakes(state, page)) state.buffer.later(Effect.forkIn(ask(state, kept), state.cleanupScope))
+  askCached(state, page, target.under)
+}
+
+/**
+ * Asks for the sessions of the iframes cached with a document of a page, where the page has something to keep on them
+ * (`hasKeepsakes`) or one of them has a request in flight, whose end only a session hears. All of them are asked for,
+ * or none: Chromium attaches an iframe left alone under its parent's kept session while the page is still cached, where
+ * it would be set up as a new one, with no parent listed.
+ */
+const askCached = (state: State, page: PageEntry, loaderId: string | undefined) => {
+  const cached = Array.from(state.keptFrames.values()).filter((kept) =>
+    kept.page === page && kept.loaderId === loaderId
+  )
+  if (
+    !hasKeepsakes(state, page) &&
+    !cached.some((kept) => kept.asked === true || hasUnfinishedRequests(state, kept.targetId))
+  ) return
+  for (const kept of cached) {
+    // One Chromium has attached already is its restore's to set up
+    if (kept.asked === true || kept.arrived !== undefined) continue
+    state.buffer.later(Effect.forkIn(ask(state, kept), state.cleanupScope))
+  }
 }
 
 /**
  * Whether a page has a route, a binding, an init script, or an override in force, which its cached iframes need on a
  * session of their own to have them as they're restored. A viewport is the page's alone, and focus emulation, which
- * every context declares, is only ever written at the restore.
+ * every context declares, is only ever written at the restore. Cached iframes are given sessions without one of these
+ * where one of them has a request in flight (`askCached`).
  */
 const hasKeepsakes = (state: State, page: PageEntry): boolean => {
   const where = placement(page)
@@ -618,7 +659,8 @@ const detachSurplus = (state: State, kept: KeptFrame) => {
 /**
  * The first session of a kept iframe is set up as the iframe's, with everything written at once and nothing that runs
  * script in the document, which would evict a cached page. A second is left idle: two enabled sessions would each
- * report the same binding call.
+ * report the same binding call. It lists a restored iframe that had no parent listed (`adopt`), as where the parent's
+ * attach was refused: Chromium attaches it under its parent's new session, once the parent is listed.
  */
 const attachedKept = (
   state: State,
@@ -633,6 +675,7 @@ const attachedKept = (
     state.idleSessions.set(session, kept)
     idle(state, session, received)
     if (kept.explicit === session.key) detachSurplus(state, kept)
+    if (kept.restored === true) adopt(state, kept)
     return
   }
   kept.session = session
@@ -648,6 +691,7 @@ const attachedKept = (
   kept.target = target
   state.targets.set(session, target)
   state.targetsById.set(info.targetId, target)
+  takeOverRequests(state, target)
   state.control.sync(
     session,
     snapshot(state, target, kept.page, false, true, true, Effect.void, true).pipe(Effect.scoped),
@@ -658,7 +702,9 @@ const attachedKept = (
 
 /**
  * Lists a restored iframe again, on the session kept for it. The contexts it reported and what it heard while cached are
- * folded, or added to `heard` for the caller to fold among what else the restore kept.
+ * folded, or added to `heard` for the caller to fold among what else the restore kept. One whose session hasn't
+ * attached, or whose parent isn't listed, is marked as restored, to be listed as a session of its attaches
+ * (`attachedKept`).
  */
 const adopt = (state: State, kept: KeptFrame, heard?: Array<Deferrable>): boolean => {
   const target = kept.target
@@ -670,7 +716,10 @@ const adopt = (state: State, kept: KeptFrame, heard?: Array<Deferrable>): boolea
   let frame = state.frames.get(kept.targetId)
   if (frame === undefined) {
     const parent = kept.parentFrameId === undefined ? undefined : state.frames.get(kept.parentFrameId)
-    if (parent === undefined) return false
+    if (parent === undefined) {
+      kept.restored = true
+      return false
+    }
     frame = addFrame(state, kept.targetId, parent, target)
   }
   frame.owner = target
@@ -1035,9 +1084,7 @@ const leftHeld = (state: State, session: ProtocolClient.Session) => {
   for (const kept of state.keptFrames.values()) {
     if (kept.arrived !== session) continue
     kept.arrived = undefined
-    if (isLeft(state, kept.page, kept.loaderId) && hasKeepsakes(state, kept.page)) {
-      state.buffer.later(Effect.forkIn(ask(state, kept), state.cleanupScope))
-    }
+    if (isLeft(state, kept.page, kept.loaderId)) askCached(state, kept.page, kept.loaderId)
   }
 }
 

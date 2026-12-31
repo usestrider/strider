@@ -444,6 +444,7 @@ export const connect = (
       traverse: (id) => Effect.as(pageOf(id), Option.none<PageNavigation.Id>()),
       restored: () => Effect.void,
       realm: () => unsupported("engine"),
+      worldHeld: () => false,
       evaluate: () => unsupported("engine"),
       releaseHandles: () => Effect.void,
       settled: () => Effect.void,
