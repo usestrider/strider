@@ -25683,6 +25683,101 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       ))
   }
 
+  const attachWorker = (h: Harness, id: string, sessionId: string, parent: string) =>
+    h.emit("Target.attachedToTarget", {
+      sessionId,
+      waitingForDebugger: false,
+      targetInfo: {
+        targetId: id,
+        type: "worker",
+        title: "",
+        url: `${child}${id}.js`,
+        attached: true,
+        parentFrameId: "child"
+      }
+    }, parent).pipe(Effect.andThen(h.settle))
+  const detachedSessions = (h: Harness) =>
+    h.sent.filter((command) => command.method === "Target.detachFromTarget").map((command) => command.params.sessionId)
+  /** A cross-site iframe with a dedicated worker, which has a fetch in flight as its page is left. */
+  const leftWithWorker = Effect.fnUntraced(function*(h: Harness) {
+    yield* route(h)
+    yield* h.attachIframe("child", "T1")
+    yield* h.settle
+    yield* attachWorker(h, "W", "worker", "child")
+    yield* leave(h)
+  })
+
+  it.live("keeps a cached iframe's worker attached after the next page has committed", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* leftWithWorker(h)
+        yield* attachWorker(h, "W", "kept-W", "kept-child")
+        assert.include(to(h, "kept-W"), "Network.enable")
+        assert.notInclude(detachedSessions(h), "kept-W")
+      })
+    ))
+
+  it.live("reports no realm for a cached iframe's worker until its page is restored", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* leftWithWorker(h)
+        h.attaching.replays["kept-W Runtime.enable"] = [["Runtime.executionContextCreated", context(5, "")]]
+        const before = h.realms()
+        yield* attachWorker(h, "W", "kept-W", "kept-child")
+        assert.notInclude(to(h, "kept-W"), "Runtime.enable")
+        assert.strictEqual(h.realms(), before)
+        yield* goBack(h)
+        assert.include(to(h, "kept-W"), "Runtime.enable")
+        const workers = h.facts.filter((fact) => fact._tag === "RealmAdded" && fact.kind._tag === "Worker")
+        assert.lengthOf(workers, 1)
+        // The restore asks for no second session on it
+        assert.strictEqual(attaches(h).filter((command) => command.params.targetId === "W").length, 0)
+      })
+    ))
+
+  it.live("reports a fetch of a worker started by a cached iframe's worker ending when answered while cached", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* h.attachIframe("child", "T1")
+        yield* h.settle
+        yield* attachWorker(h, "W", "worker", "child")
+        yield* attachWorker(h, "N", "nested", "worker")
+        yield* h.emit("Network.requestWillBeSent", childSent(`${child}held`), "nested")
+        yield* h.emit(
+          "Network.requestWillBeSentExtraInfo",
+          { requestId: "R1", associatedCookies: [], headers: {}, connectTiming: { requestTime: 0 } },
+          "child"
+        )
+        yield* h.settle
+        yield* leave(h)
+        yield* attachWorker(h, "W", "kept-W", "kept-child")
+        yield* attachWorker(h, "N", "kept-N", "kept-W")
+        assert.include(to(h, "kept-N"), "Network.enable")
+        assert.notInclude(to(h, "kept-N"), "Runtime.enable")
+        yield* responseExtraInfo(h, "kept-child")
+        yield* h.settle
+        yield* h.leaveAndReturn
+        yield* answered(h, "kept-N")
+        yield* h.emit("Runtime.executionContextCreated", context(2, "T1"))
+        yield* h.restore
+        yield* h.settle
+        assert.include(to(h, "kept-N"), "Runtime.enable")
+        assert.lengthOf(hopsTo(h, `${child}held`), 1)
+        assert.deepStrictEqual(finished(h), hopsTo(h, `${child}held`))
+      })
+    ))
+
+  it.live("detaches a worker of a cached document attached on the page's own session", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* attachWorker(h, "W", "worker", "P")
+        yield* leave(h, "worker")
+        yield* attachWorker(h, "W", "stray", "P")
+        assert.include(detachedSessions(h), "stray")
+        assert.notInclude(to(h, "stray"), "Network.enable")
+      })
+    ))
+
   it.live("reports the end of a fetch by a worker in a restored cross-site iframe", () =>
     run((h) =>
       Effect.gen(function*() {
