@@ -40,7 +40,26 @@ import * as WebSocketDecision from "./webSocketDecision.ts"
 import * as Shim from "./webSocketShim.ts"
 
 // A context shares one constructor shim per realm across registrations.
-const installationLocks = new WeakMap<Model.ContextEntry, Semaphore.Semaphore>()
+/** Each realm's installations, in turn: each is given the script the one before it made. */
+const installationLocks = new WeakMap<
+  Model.ContextEntry,
+  Map<Target.RealmId, { readonly semaphore: Semaphore.Semaphore; users: number }>
+>()
+const inTurnIn =
+  (entry: Model.ContextEntry, realm: Target.RealmId) =>
+  <A, E, R>(self: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
+    Effect.suspend(() => {
+      let locks = installationLocks.get(entry)
+      if (locks === undefined) installationLocks.set(entry, locks = new Map())
+      let lock = locks.get(realm)
+      if (lock === undefined) locks.set(realm, lock = { semaphore: Semaphore.makeUnsafe(1), users: 0 })
+      lock.users++
+      return lock.semaphore.withPermits(1)(self).pipe(
+        Effect.ensuring(Effect.sync(() => {
+          if (--lock.users === 0) locks.delete(realm)
+        }))
+      )
+    })
 const installations = new WeakMap<
   Model.ContextEntry,
   Map<Target.RealmId, {
@@ -153,6 +172,73 @@ export const realmRemoval = (runtime: Runtime.Runtime, options: {
         })
       )
     })
+  }
+}
+
+/**
+ * The steps that put a registration's script in place, one at a time: its declaration, then each document already
+ * loaded. None is sent once the registration's removal has begun. The removal waits for the one under way, so that it
+ * visits the document that one installs in, and a document that answers after it stopped waiting has its script taken
+ * out by the step itself.
+ */
+export const installation = (runtime: Runtime.Runtime, options: {
+  readonly inForce: () => boolean
+  readonly token: string
+  /** What a failure is reported as, once nothing else hears of it. */
+  readonly failure: string
+  /** How long, in milliseconds, the removal waits for the step under way. */
+  readonly budget: number
+}) => {
+  let underWay: Deferred.Deferred<void> | undefined
+  let passed = false
+  const report = (cause: Cause.Cause<unknown>) =>
+    gone(Option.getOrUndefined(Cause.findErrorOption(cause)))
+      ? Effect.void
+      : Handlers.report(options.failure, cause)
+  return {
+    /** Sends a step, unless the registration is no longer in force. */
+    step: <A, E, R>(send: Effect.Effect<A, E, R>): Effect.Effect<Option.Option<A>, E, R> =>
+      Effect.suspend((): Effect.Effect<Option.Option<A>, E, R> => {
+        if (!options.inForce()) return Effect.succeedNone
+        const done = underWay = Deferred.makeUnsafe<void>()
+        return send.pipe(
+          Effect.asSome,
+          Effect.tapCause((cause) => passed ? report(cause) : Effect.void),
+          Effect.ensuring(Deferred.succeed(done, undefined))
+        )
+      }),
+    /** Keeps the reference to a document's script, or takes the script out where the removal has gone past it. */
+    keep: <E, R>(
+      realm: Target.RealmId,
+      handle: Adapter.HandleId,
+      capture: Effect.Effect<void, E, R>
+    ): Effect.Effect<void, E, R> =>
+      Effect.suspend((): Effect.Effect<void, E, R> => {
+        if (!passed) return capture
+        const adapter = runtime.model.adapter
+        const removal = adapter.evaluate(realm, {
+          functionDeclaration: Shim.command(options.token, { type: "remove" }),
+          arguments: [{ _tag: "Handle", handle }],
+          awaitPromise: true,
+          result: "value",
+          userActivation: false
+        })
+        const owner = Option.getOrUndefined(runtime.model.realmPage(realm))
+        return (owner === undefined ? Effect.asVoid(removal) : Effect.asVoid(runtime.model.inPage(owner, removal)))
+          .pipe(
+            Effect.catchCause(report),
+            Effect.ensuring(Effect.ignore(adapter.releaseHandles([handle])))
+          )
+      }),
+    /** Waits, for the removal, for the step under way. */
+    settled: Effect.flatMap(BrowserClock.CurrentClock, (clock) =>
+      (underWay === undefined
+        ? Effect.void
+        : Deferred.await(underWay).pipe(BrowserClock.timeoutOn(clock, options.budget), Effect.asVoid)).pipe(
+          Effect.ensuring(Effect.sync(() => {
+            passed = true
+          }))
+        ))
   }
 }
 
@@ -341,12 +427,6 @@ export const register = <E, R>(
       installations.set(entry, holders)
     }
     const shared = holders
-    let installationLock = installationLocks.get(entry)
-    if (installationLock === undefined) {
-      installationLock = Semaphore.makeUnsafe(1)
-      installationLocks.set(entry, installationLock)
-    }
-    const installLock = installationLock
     const captured = new Map<Target.RealmId, Deferred.Deferred<void>>()
     const reference = (realm: Target.RealmId) => {
       let ready = captured.get(realm)
@@ -1271,6 +1351,12 @@ export const register = <E, R>(
         Effect.uninterruptible
       )
     )
+    const installing = installation(runtime, {
+      inForce: () => live,
+      token,
+      failure: "WebSocket routing installation failed",
+      budget: Duration.toMillis(budget)
+    })
     const cleanup = Effect.gen(function*() {
       if (!live) return
       live = false
@@ -1320,6 +1406,7 @@ export const register = <E, R>(
       yield* Queue.clear(incoming)
       // Then so that no document opened from here on runs the script, and out of those that did meanwhile
       yield* unregister
+      yield* installing.settled
       // Listed after unregistering, so that a popup opened until then is among them
       yield* removal.since(yield* pagesNow)
     }).pipe(
@@ -1335,16 +1422,18 @@ export const register = <E, R>(
       const scope: Adapter.DeclarationScope = page === undefined
         ? { _tag: "UserContext", context: entry.id }
         : { _tag: "Page", page: page.id }
-      yield* adapter.declare(scope, {
-        _tag: "InitScript",
-        source,
-        world: { _tag: "Main" },
-        phase: "environment",
-        workers: options.workers ?? false,
-        timing: options.timing ?? "beforeAuthorScript",
-        after: [],
-        hostBridge: bridge
-      }).pipe(Scope.provide(declarationScope), Effect.mapError(mapped))
+      yield* installing.step(
+        adapter.declare(scope, {
+          _tag: "InitScript",
+          source,
+          world: { _tag: "Main" },
+          phase: "environment",
+          workers: options.workers ?? false,
+          timing: options.timing ?? "beforeAuthorScript",
+          after: [],
+          hostBridge: bridge
+        }).pipe(Scope.provide(declarationScope), Effect.mapError(mapped))
+      )
       // Install into already loaded documents as well as future ones. Existing sockets remain native.
       const current = yield* entry.state.get
       for (const each of current.pages) {
@@ -1355,10 +1444,10 @@ export const register = <E, R>(
           ...state.frames.flatMap((frame) => Option.toArray(frame.document))
         ]
         for (const document of documents) {
+          if (!live) return
           yield* adapter.realm(document, { _tag: "Main" }).pipe(
-            Effect.mapError(mapped),
             Effect.flatMap((realm) => {
-              return installLock.withPermits(1)(Effect.suspend(() => {
+              const evaluation = Effect.suspend(() => {
                 const old = shared.get(realm)
                 return adapter.evaluate(realm, {
                   functionDeclaration: `(old) => {
@@ -1372,25 +1461,35 @@ export const register = <E, R>(
                   awaitPromise: false,
                   result: "handle",
                   userActivation: false
-                }).pipe(
-                  Effect.mapError(mapped),
-                  Effect.flatMap((result) => {
-                    if (result._tag === "Value" && "handle" in result.value && result.value.handle !== undefined) {
-                      return bridge.captured(realm, result.value.handle)
-                    }
-                    return Effect.fail(
-                      fail(
-                        new Reason.BackendFailure({
-                          kind: "Rejected",
-                          method: "WebSocketRoute.install",
-                          hint: "Installation did not return a handle"
-                        })
-                      )
+                })
+              }).pipe(
+                Effect.flatMap((result) =>
+                  result._tag === "Value" && "handle" in result.value && result.value.handle !== undefined
+                    ? Effect.as(
+                      installing.keep(realm, result.value.handle, bridge.captured(realm, result.value.handle)),
+                      true
                     )
+                    : Effect.succeed(false)
+                )
+              )
+              return BoundedAdapter.following(
+                installing.step(evaluation).pipe(inTurnIn(entry, realm)),
+                "the call into the page",
+                runtime.model.scope
+              )
+            }),
+            Effect.mapError(mapped),
+            Effect.flatMap((installed) =>
+              Option.isNone(installed) || installed.value ? Effect.void : Effect.fail(
+                fail(
+                  new Reason.BackendFailure({
+                    kind: "Rejected",
+                    method: "WebSocketRoute.install",
+                    hint: "Installation did not return a handle"
                   })
                 )
-              }))
-            }),
+              )
+            ),
             Effect.catch((error) => error._tag === "TargetGone" ? Effect.void : Effect.fail(error))
           )
         }

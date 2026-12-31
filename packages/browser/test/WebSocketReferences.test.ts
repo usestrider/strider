@@ -1,5 +1,5 @@
 import { assert, it } from "@effect/vitest"
-import { Browser, Target } from "@usestrider/browser"
+import { Browser, type Page, Target, type UserContext } from "@usestrider/browser"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
@@ -123,7 +123,7 @@ for (const kind of ["route", "observation"] as const) {
 type Kind = "route" | "observation"
 
 const observeOrRoute = (
-  target: Browser.Page | Browser.Context,
+  target: Page.Page | UserContext.UserContext,
   kind: Kind
 ): Effect.Effect<{ readonly remove: Effect.Effect<void> }, unknown, Scope.Scope> =>
   kind === "route"
@@ -132,7 +132,7 @@ const observeOrRoute = (
 
 /** Whether an evaluation takes a registration's script out, rather than installing it. */
 const removes = (call: Adapter.EvaluationCall) =>
-  call.functionDeclaration.includes('"remove"') && !call.functionDeclaration.includes("old ??")
+  call.functionDeclaration.includes("\"remove\"") && !call.functionDeclaration.includes("old ??")
 
 const shim = { _tag: "Value", value: { type: "object", handle: "shim" as Adapter.HandleId } } as const
 
@@ -148,17 +148,16 @@ const unanswered = (held: number) => {
   const realms: Array<Target.RealmId> = []
   const sent = Deferred.makeUnsafe<void>()
   const answer = Deferred.makeUnsafe<void>()
-  const evaluate: Adapter.AdapterConnection["evaluate"] = (realm, call) =>
-    Effect.gen(function*() {
-      if (!realms.includes(realm)) realms.push(realm)
-      const document = realms.indexOf(realm) + 1
-      log.push(`${removes(call) ? "remove" : "install"} ${document}`)
-      if (!removes(call) && document === held) {
-        yield* Deferred.succeed(sent, undefined)
-        yield* Deferred.await(answer)
-      }
-      return shim
-    })
+  const evaluate: Adapter.AdapterConnection["evaluate"] = Effect.fnUntraced(function*(realm, call) {
+    if (!realms.includes(realm)) realms.push(realm)
+    const document = realms.indexOf(realm) + 1
+    log.push(`${removes(call) ? "remove" : "install"} ${document}`)
+    if (!removes(call) && document === held) {
+      yield* Deferred.succeed(sent, undefined)
+      yield* Deferred.await(answer)
+    }
+    return shim
+  })
   return {
     log,
     sent,

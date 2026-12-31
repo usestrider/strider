@@ -20,6 +20,7 @@ import type * as Target from "../Target.ts"
 import * as Url from "../Url.ts"
 import * as WebSocketObservation from "../WebSocketObservation.ts"
 import * as Adapter from "./adapter.ts"
+import * as BoundedAdapter from "./boundedAdapter.ts"
 import * as BrowserClock from "./browserClock.ts"
 import * as DeclarationCleanup from "./declarationCleanup.ts"
 import * as Events from "./events.ts"
@@ -363,6 +364,12 @@ export const observe = (
         Effect.uninterruptible
       )
     })
+    const installing = Routes.installation(runtime, {
+      inForce: () => live,
+      token,
+      failure: "WebSocket observation installation failed",
+      budget: Duration.toMillis(budget)
+    })
     const cleanup = Effect.suspend(() => {
       live = false
       const removal = Routes.realmRemoval(runtime, {
@@ -395,6 +402,7 @@ export const observe = (
         // Then so that no document opened from here on runs the script, and out of those that did meanwhile. The pages
         // are listed after unregistering, so that a popup opened until then is among them.
         Effect.andThen(unregister),
+        Effect.andThen(installing.settled),
         Effect.andThen(pagesNow),
         Effect.flatMap(removal.since)
       )
@@ -405,16 +413,18 @@ export const observe = (
     const declarationScope: Adapter.DeclarationScope = page === undefined
       ? { _tag: "UserContext", context: entry.id }
       : { _tag: "Page", page: page.id }
-    yield* adapter.declare(declarationScope, {
-      _tag: "InitScript",
-      source,
-      world: { _tag: "Main" },
-      phase: "environment",
-      workers: options.workers ?? false,
-      timing: options.timing ?? "beforeAuthorScript",
-      after: [],
-      hostBridge: bridge
-    }).pipe(Scope.provide(registration), Effect.onError(() => remove))
+    yield* installing.step(
+      adapter.declare(declarationScope, {
+        _tag: "InitScript",
+        source,
+        world: { _tag: "Main" },
+        phase: "environment",
+        workers: options.workers ?? false,
+        timing: options.timing ?? "beforeAuthorScript",
+        after: [],
+        hostBridge: bridge
+      }).pipe(Scope.provide(registration))
+    ).pipe(Effect.onError(() => remove))
     // Documents already loaded are watched too, from now on: their sockets already open are not.
     const current = yield* entry.state.get
     for (const each of current.pages) {
@@ -425,26 +435,34 @@ export const observe = (
         ...state.frames.flatMap((frame) => Option.toArray(frame.document))
       ]
       for (const document of documents) {
+        if (!live) return { remove }
         yield* adapter.realm(document, { _tag: "Main" }).pipe(
           Effect.flatMap((realm) => {
-            // A route's script already in the document is joined, so routed sockets stay unobserved
-            const routed = Routes.installed(entry, realm)
-            return adapter.evaluate(realm, {
-              functionDeclaration: `(old) => {
+            const evaluation = Effect.suspend(() => {
+              // A route's script already in the document is joined, so routed sockets stay unobserved
+              const routed = Routes.installed(entry, realm)
+              return adapter.evaluate(realm, {
+                functionDeclaration: `(old) => {
                 const holder = old ?? (${Shim.install.toString()})();
                 holder.observe(${JSON.stringify(name)}, ${JSON.stringify(token)}, ${JSON.stringify(transport)});
                 return holder;
               }`,
-              arguments: routed === undefined ? [] : [{ _tag: "Handle", handle: routed }],
-              awaitPromise: false,
-              result: "handle",
-              userActivation: false
+                arguments: routed === undefined ? [] : [{ _tag: "Handle", handle: routed }],
+                awaitPromise: false,
+                result: "handle",
+                userActivation: false
+              })
             }).pipe(
               Effect.flatMap((result) =>
                 result._tag === "Value" && "handle" in result.value && result.value.handle !== undefined
-                  ? bridge.captured(realm, result.value.handle)
+                  ? installing.keep(realm, result.value.handle, bridge.captured(realm, result.value.handle))
                   : Effect.die("Watching a loaded document's WebSockets returned no handle")
               )
+            )
+            return BoundedAdapter.following(
+              installing.step(evaluation),
+              "the call into the page",
+              runtime.model.scope
             )
           }),
           Effect.catchIf(

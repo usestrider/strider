@@ -36,6 +36,7 @@ import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as Option from "effect/Option"
+import type * as Scope from "effect/Scope"
 import * as Deadline from "../Deadline.ts"
 import type * as Dialog from "../Dialog.ts"
 import type * as Target from "../Target.ts"
@@ -283,6 +284,35 @@ const creating = <A, E, R>(
             Effect.flatMap((running) => Option.isSome(acquirer) ? acquirer.value.abandoned(running) : Effect.void)
           )
       )
+    )
+  })
+
+/**
+ * `call`, whose answer is taken even where the caller stops waiting for it: it runs in a fiber of `scope`, apart from
+ * the operation, its commands waiting for their replies at least until the operation's deadline, or for
+ * `Protocol.CommandTimeout` where that is longer. The caller waits for it as for a read.
+ */
+export const following = <A, E, R>(
+  call: Effect.Effect<A, E, R>,
+  what: string,
+  scope: Scope.Scope
+): Effect.Effect<A, E | Deadline.Timeout, R> =>
+  Effect.flatMap(Operation.current, (current) => {
+    const floor = Option.map(current, (record) => record.budget.at)
+    return call.pipe(
+      Effect.provideService(ProtocolClient.CommandFloor, floor),
+      Operation.detached,
+      Effect.interruptible,
+      Effect.forkIn(scope, { startImmediately: true }),
+      Effect.flatMap((fiber) => {
+        if (Option.isNone(current)) return Fiber.join(fiber)
+        const record = current.value
+        const kind = read(what)
+        const answer = Fiber.join(fiber).pipe(
+          Effect.mapError((error) => noReply(error) ? record.timeout(hint(record, kind)()) : error)
+        )
+        return noting(record, kind, record.bound(answer, hint(record, kind)))
+      })
     )
   })
 
