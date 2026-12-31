@@ -5560,6 +5560,129 @@ export const declarations = (
           }))
         }), timeout)
 
+      it.effect("starts a document that a timer opens during a clock operation at the operation's time", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const hour = 3_600_000
+          const controlled = { mode: "controlled", at: "2026-01-01T00:00:00Z" } as const
+          const offset = { mode: "offset", by: 0 } as const
+          const all = [
+            { row: "adjust, controlled", mode: controlled, by: 1000, redirects: true },
+            { row: "setTime, controlled", mode: controlled, by: 1000, operation: "setTime" },
+            { row: "adjust, offset", mode: offset, by: hour, redirects: true },
+            { row: "pauseAt, offset", mode: offset, by: hour, operation: "pauseAt" },
+            { row: "a context's popup", mode: controlled, by: 1000, popup: true }
+          ] as const
+          // Stock WebKit blocks a popup opened by one of the clock's timers, whatever the user did just before
+          const rows = all.filter((row) =>
+            !(name === "WebKit" && "popup" in row)
+          )
+          // `early` counts the seconds by which a new document's first script read less than the operation's time, and
+          // `behind` those by which the document is behind its opener once the operation has returned, or ahead of it
+          // where negative
+          const seconds = (millis: number) =>
+            Math.max(0, Math.round(millis / 1000))
+          const results: Array<unknown> = []
+          const first = "<script>window.first = Date.now(); window.opener?.postMessage(window.first, '*')</script>"
+          for (const row of rows) {
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              const popup = "popup" in row
+              const clock = popup ? page.context.clock : page.clock
+              const operate = (before: number) =>
+                "operation" in row ? clock[row.operation](before + row.by) : clock.adjust(row.by)
+              const registration = yield* clock.install(row.mode)
+              yield* page.goto(fixtureUrl(origin, "<button>go</button>"), { waitUntil: "load" })
+              const before = yield* page.evaluateInMainWorld(({ popup, src }) => {
+                const self = window as unknown as { opened: Promise<unknown>; popup: Window | null }
+                setTimeout(() => {
+                  if (popup) {
+                    self.opened = new Promise((resolve) =>
+                      addEventListener("message", resolve, { once: true })
+                    )
+                    self.popup = window.open(src)
+                    return
+                  }
+                  const blank = document.createElement("iframe")
+                  blank.id = "blank"
+                  const loaded = document.createElement("iframe")
+                  loaded.id = "loaded"
+                  self.opened = new Promise((resolve) =>
+                    loaded.addEventListener("load", resolve)
+                  )
+                  loaded.src = src
+                  document.body.append(blank, loaded)
+                }, 500)
+                return Date.now()
+              }, { popup, src: fixtureUrl(origin, first) })
+              // Chromium opens a popup only within a while of the user's doing something
+              if (popup) {
+                yield* page.getByRole("button").click()
+              }
+              yield* operate(before)
+              const { now, others, read } = yield* page.evaluateInMainWorld(async (popup) => {
+                type Opened = Window & typeof globalThis & { first: number }
+                const self = window as unknown as { opened: Promise<unknown>; popup: Opened | null }
+                await self.opened
+                const frame = (id: string) =>
+                  (document.getElementById(id) as HTMLIFrameElement).contentWindow as Opened
+                const opened = popup ? self.popup! : frame("loaded")
+                const read = { read: opened.first, now: Date.now(), others: [opened.Date.now()] }
+                if (popup) {
+                  opened.close()
+                } else read.others.push(frame("blank").Date.now())
+                return read
+              }, popup)
+              results.push({
+                row: row.row,
+                early: seconds(before + row.by - read),
+                behind: others.map((time) =>
+                  Math.round((now - time) / 1000) || 0
+                )
+              })
+              yield* registration.remove
+            }))
+            if (!("redirects" in row)) {
+              continue
+            }
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              const registration = yield* page.clock.install(row.mode)
+              yield* page.goto(fixtureUrl(origin, "<p>clock</p>"), { waitUntil: "load" })
+              const before = yield* page.evaluateInMainWorld(
+                (src) => {
+                  setTimeout(() =>
+                    location.assign(src), 500)
+                  return Date.now()
+                },
+                fixtureUrl(
+                  origin,
+                  `<pre id="first"></pre>${first}<script>document.getElementById('first').textContent = window.first</script>`
+                )
+              )
+              yield* page.clock.adjust(row.by)
+              const out = page.locator("#first")
+              yield* Expect.that(
+                out.readText,
+                Condition.make("finished", (text: string) =>
+                  text !== "")
+              )
+              results.push({
+                row: `${row.row}, redirect`,
+                early: seconds(before + row.by - Number(yield* out.readText))
+              })
+              yield* registration.remove
+            }))
+          }
+          assert.deepStrictEqual(
+            results,
+            rows.flatMap((row) => [
+              { row: row.row, early: 0, behind: "popup" in row ? [0] : [0, 0] },
+              ..."redirects" in row ? [{ row: `${row.row}, redirect`, early: 0 }] : []
+            ])
+          )
+        }), timeout)
+
       it.effect("freezes, shifts and resumes time, and says what's wrong", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
