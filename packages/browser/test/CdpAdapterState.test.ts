@@ -27095,6 +27095,11 @@ describe("CDP records of requests with no reported end", () => {
         senders.map(([when, initiator]) => [when, initiator._tag === "Worker" ? initiator.realm : initiator._tag]),
         [["sent", current], ["paused", current]]
       )
+      // The pause is on the still-open page, but the worker ends before the route decides.
+      assert.strictEqual(state.obligations.size, 1)
+      end(restored)
+      yield* state.buffer.flush
+      assert.strictEqual(state.obligations.size, 0)
     }).pipe(Effect.scoped))
 
   it.effect("names no frame but its page on a redirect reported before its iframe was removed", () =>
