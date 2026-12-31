@@ -48,7 +48,15 @@ export const source = String.raw`(constructorOf) => {
   const test = RegExp.prototype.test
   const nativeCode = /\{\s*\[native code\]\s*\}$/
 
-  const tag = (value) => apply(toStringTag, value, []).slice(8, -1)
+  // Reading a tag runs the page's getter, and one that throws, as one that reads a private field does on a copy of
+  // its class, is no tag
+  const tag = (value) => {
+    try {
+      return apply(toStringTag, value, []).slice(8, -1)
+    } catch {
+      return ""
+    }
+  }
 
   // What a value is, is told by what it holds inside, which each of these reads or throws: any object can set
   // Symbol.toStringTag

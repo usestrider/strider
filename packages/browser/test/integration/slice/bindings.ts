@@ -111,7 +111,14 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
                 new Intl.NumberFormat(),
                 new DataView(new ArrayBuffer(1)),
                 Object.create(Array.prototype),
-                ...["Map", "Set", "Date", "Error"].map((tag) => ({ [Symbol.toStringTag]: tag, tag }))
+                ...["Map", "Set", "Date", "Error"].map((tag) => ({ [Symbol.toStringTag]: tag, tag })),
+                // A tag that can't be read is none
+                {
+                  a: 1,
+                  get [Symbol.toStringTag](): string {
+                    throw new Error("no tag")
+                  }
+                }
               ].map((value) => (window as any).readValue(value).catch((error: Error) => error.message))
             )
           )
@@ -125,7 +132,8 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
             { tag: "Map" },
             { tag: "Set" },
             { tag: "Date" },
-            { tag: "Error" }
+            { tag: "Error" },
+            { a: 1 }
           ])
           // One tagged as a RegExp has no pattern, and the call made beside it still arrives
           const heard = yield* listening(page)
