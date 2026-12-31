@@ -110,17 +110,37 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
           assert.deepStrictEqual(result, { window: 1 })
         }).pipe(Effect.scoped))
 
-      it.effect("accepts numbers when the page has replaced Set before exposure", () =>
+      it.effect("accepts numbers when the page has replaced built-ins before exposure", () =>
         Effect.gen(function*() {
           const page = yield* newPage
           yield* page.evaluateInMainWorld(() => {
-            class Set {
-              values: Array<unknown> = []
+            for (const name of ["Map", "Set", "Date", "Error", "WeakMap", "ArrayBuffer", "Node"]) {
+              ;(window as any)[name] = class {
+                own = true
+              }
             }
-            Object.assign(window, { Set })
           })
           yield* page.exposeBinding("sum", numbers, ([a, b]) => Effect.succeed(a + b))
           assert.strictEqual(yield* outcome(page, "sum", [2, 3]), "resolved 5")
+        }).pipe(Effect.scoped))
+
+      it.effect("refuses another origin's window", () =>
+        Effect.gen(function*() {
+          const page = yield* newPage
+          const { crossSite, origin } = yield* site
+          yield* page.exposeBinding("readValue", {
+            arguments: Schema.Tuple([Schema.Unknown]),
+            result: Schema.Unknown
+          }, ([value]) => Effect.succeed(value))
+          yield* framed(page, origin, crossSite)
+          const result = yield* page.evaluateInMainWorld(() =>
+            (window as any).readValue(document.querySelector<HTMLIFrameElement>("#cross")!.contentWindow).then(
+              () => "resolved",
+              (error: Error) => error.message
+            ) as Promise<string>
+          )
+          assert.include(result, "args[0]")
+          assert.include(result, "A window doesn't cross by value")
         }).pipe(Effect.scoped))
 
       /** Exposes `told`, which records what it is given; `heard` waits for that many calls. */

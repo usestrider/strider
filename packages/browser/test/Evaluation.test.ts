@@ -13,6 +13,7 @@ import * as Evaluation from "../src/internal/evaluation.ts"
 import * as Argument from "../src/internal/evaluationArgument.ts"
 import * as Fake from "../src/internal/fake.ts"
 import * as Operation from "../src/internal/operation.ts"
+import * as Serializer from "../src/internal/pageSerializer.ts"
 import type * as Runtime from "../src/internal/runtime.ts"
 import * as Serialization from "../src/internal/serialization.ts"
 import * as Utility from "../src/internal/webkitUtility.ts"
@@ -498,6 +499,80 @@ describe("Evaluation argument reconstruction", () => {
     assert.include(result, "\"value\":42")
   })
 
+  describe("on a page that replaced built-ins before the serializer took them", () => {
+    const serialized = (setup: string, value: string) =>
+      JSON.parse(runInNewContext(`(() => {
+        ${setup}
+        const serialize = (${Serializer.source})((name) => globalThis[name])
+        return JSON.stringify(serialize(${value}, [], [], 0))
+      })()`)) as unknown
+    const two = { type: "number", value: 2 }
+
+    for (const name of ["Map", "Set"]) {
+      it(`serializes where the page has its own ${name} class`, () => {
+        assert.deepStrictEqual(serialized(`globalThis.${name} = class {}`, "2"), two)
+      })
+
+      it(`refuses one of the browser's where the page has its own ${name} class`, () => {
+        const literal = name === "Map" ? "new OwnMap()" : "new OwnSet()"
+        assert.deepStrictEqual(
+          serialized(`const Own${name} = ${name}; globalThis.${name} = class {}`, literal),
+          { type: "proxy" }
+        )
+      })
+    }
+
+    it("doesn't take an object of the page's own Set class for a Set", () => {
+      assert.deepStrictEqual(
+        serialized("globalThis.Set = class Set { get size() { return 0 } add() {} }", "new Set()"),
+        { type: "object", value: [] }
+      )
+    })
+
+    it("doesn't run a function the page wrapped Set.prototype.values in", () => {
+      assert.deepStrictEqual(
+        serialized("Set.prototype.values = function() { return [9][Symbol.iterator]() }", "new Set([1])"),
+        { type: "set", value: [{ type: "number", value: 1 }] }
+      )
+    })
+
+    it("keeps a subclass in Set's place", () => {
+      assert.deepStrictEqual(
+        serialized("globalThis.Set = class extends Set {}", "new Set([1])"),
+        { type: "set", value: [{ type: "number", value: 1 }] }
+      )
+    })
+
+    it("tells an error where the page has its own Error class", () => {
+      assert.deepStrictEqual(serialized("globalThis.Error = class {}", "new TypeError()"), { type: "error" })
+    })
+
+    for (const name of ["WeakMap", "WeakSet", "ArrayBuffer"]) {
+      it(`refuses one of the browser's where the page has its own ${name} class`, () => {
+        assert.deepStrictEqual(
+          serialized(
+            `const Own = ${name}; globalThis.${name} = class {}`,
+            name === "ArrayBuffer" ? "new Own(1)" : "new Own()"
+          ),
+          { type: "proxy" }
+        )
+      })
+    }
+
+    it("reads a date where the page's Date shares the browser's prototype", () => {
+      const setup = `const Real = Date
+        globalThis.Date = function Date() {}
+        Date.prototype = Real.prototype
+        Real.prototype.toISOString = () => "no"
+        globalThis.RealDate = Real`
+      assert.deepStrictEqual(serialized(setup, "new RealDate(5)"), { type: "date", value: 5 })
+    })
+
+    it("reads a date by valueOf where the page replaced getTime", () => {
+      assert.deepStrictEqual(serialized("Date.prototype.getTime = () => 9", "new Date(5)"), { type: "date", value: 5 })
+    })
+  })
+
   it("keeps interleaved staged functions separate and uses intrinsics captured before replacement", () => {
     const results = runInNewContext(`(() => {
       const helper = ${Utility.source}
@@ -637,10 +712,13 @@ describe("Evaluation argument reconstruction", () => {
       const counted = (object, name, key) => {
         const descriptor = Object.getOwnPropertyDescriptor(object, name)
         const original = descriptor[key]
-        descriptor[key] = function(...args) {
-          checks++
-          return Reflect.apply(original, this, args)
-        }
+        // The serializer uses only the browser's own, and a proxy's source reads as one
+        descriptor[key] = new Proxy(original, {
+          apply(target, self, args) {
+            checks++
+            return Reflect.apply(target, self, args)
+          }
+        })
         Object.defineProperty(object, name, descriptor)
       }
       // The context has no nodes, so one constructor stands in for theirs
