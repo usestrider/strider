@@ -2812,6 +2812,43 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
         )
 
         it.effect(
+          "goes back to a page whose cached iframe is blocked by another tab's alert",
+          () =>
+            Effect.gen(function*() {
+              const { origin } = yield* heldSite
+              yield* Effect.scoped(Effect.gen(function*() {
+                const page = yield* SharedContext.newPage
+                const other = yield* SharedContext.newPage
+                const blocked = origin.replace("127.0.0.1", "localhost")
+                yield* other.goto(blocked, { waitUntil: "load" })
+                yield* page.goto(`${origin}/first`, { waitUntil: "load" })
+                yield* page.evaluateInMainWorld((src: string) =>
+                  new Promise<void>((done) => {
+                    const frame = document.createElement("iframe")
+                    frame.onload = () => done()
+                    frame.src = src
+                    document.body.append(frame)
+                  }), `${blocked}/quiet`)
+                const release = yield* Deferred.make<void>()
+                yield* Dialog.handle(
+                  other,
+                  (dialog) => Deferred.await(release).pipe(Effect.andThen(Dialog.dismissAll(dialog)))
+                )
+                const opened = yield* Dialog.next(other)
+                yield* other.evaluateInMainWorld(() => alert("hold")).pipe(Effect.forkScoped)
+                yield* opened
+                yield* Effect.gen(function*() {
+                  yield* page.goto(`${origin}/second`, { waitUntil: "load" })
+                  // A browser that gives up on restoring the cached page loads the entry again
+                  const result = yield* page.back().pipe(Deadline.within("15 seconds"))
+                  assert.strictEqual(Option.getOrThrow(result)._tag, "Committed")
+                }).pipe(Effect.ensuring(Deferred.succeed(release, undefined)))
+              }))
+            }),
+          timeout
+        )
+
+        it.effect(
           "reports the end of a fetch of a cross-site iframe's worker in flight as its page is restored",
           () =>
             Effect.gen(function*() {
