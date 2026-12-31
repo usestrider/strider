@@ -902,6 +902,8 @@ const isAccessKey = (state: State, { key, modifiers }: Extract<Adapter.InputEven
  * names its frames, where the named frame is the one unless it has gone. A page with no out-of-process frame below the
  * command's session costs no call. A release looks up nothing: at the point of the last held move it takes the frame
  * that move found, while that frame is there, and otherwise waits for its answer.
+ * A session that ended with the connection or the model lost ends no such wait: it says nothing of the command, which
+ * is left to fail or be answered.
  *
  * No input follows a drag that is to be canceled until Chromium has answered its `dragCancel`: where an earlier call's
  * `Escape` was cut short, the drag's press was lost, or the drag was announced after its release, the call sends it
@@ -1144,7 +1146,9 @@ export const dispatchInput = Effect.fnUntraced(
     // answers it if that frame goes first. A session that ends fails its own commands, but one sent on a session above
     // the frame's hears nothing, so a held move or a release is watched here: it stops waiting once that frame's
     // session ends or its renderer crashes, which counts as sent. This works around Chromium
-    const gone = (target: TargetEntry) => target.ended || rendererGone(target)
+    // A session that ended with the connection or the model lost says nothing of what was sent above it, which is
+    // left to fail or be answered
+    const gone = (target: TargetEntry) => target.ended && target.lost !== true || rendererGone(target)
     const below = (target: TargetEntry, on: TargetEntry) =>
       target.targetId !== on.targetId &&
       (on.targetId === page.target.targetId ||
