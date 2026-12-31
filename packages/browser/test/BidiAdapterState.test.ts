@@ -13516,6 +13516,43 @@ describe("BiDi readiness of a context's first document", () => {
       assert.deepStrictEqual(floors, [Option.some(Number.POSITIVE_INFINITY)])
     }))
 
+  for (const end of ["its tab closes", "another document commits"] as const) {
+    it.effect(`stops waiting for an adopted document's readiness when ${end}`, () =>
+      Effect.gen(function*() {
+        const started = yield* Deferred.make<void>()
+        const stopped = yield* Deferred.make<void>()
+        const { state } = yield* withPage({
+          "script.evaluate": Deferred.succeed(started, undefined).pipe(
+            Effect.andThen(Effect.never),
+            Effect.ensuring(Deferred.succeed(stopped, undefined))
+          )
+        })
+        const tab = Tree.addNavigable(state, {
+          context: "C2" as BrowsingContext.BrowsingContext,
+          userContext: "default",
+          originalOpener: null,
+          url: "http://busy.example/"
+        }, true)!
+        yield* state.buffer.flush
+        yield* Deferred.await(started)
+        assert.isFalse(yield* Deferred.isDone(stopped))
+        if (end === "its tab closes") {
+          Tree.removeNavigable(state, tab, new Target.PageClosed({ by: "script" }), "test")
+          assert.isTrue(tab.removed)
+        } else {
+          const document = tab.document
+          const handlers = Navigation.register(Kit.handlers<State.Event>())
+          const navigation = { context: tab.bidi, navigation: "N1", url: "http://next.example/" }
+          handlers.apply("browsingContext.navigationStarted", { ...navigation, timestamp: 1 }, { state })
+          handlers.apply("browsingContext.navigationCommitted", { ...navigation, timestamp: 2 }, { state })
+          assert.notStrictEqual(tab.document, document)
+        }
+        yield* state.buffer.flush
+        yield* settle
+        assert.isTrue(yield* Deferred.isDone(stopped), "still waiting for the old document's readyState")
+      }))
+  }
+
   it.effect("drops an answer when a navigation started after it was asked", () =>
     Effect.gen(function*() {
       const gate = yield* Deferred.make<void>()
