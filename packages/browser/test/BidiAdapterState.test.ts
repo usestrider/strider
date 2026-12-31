@@ -53,6 +53,7 @@ import * as Fold from "../src/internal/fold.ts"
 import * as L1Obligations from "../src/internal/obligations.ts"
 import * as Operation from "../src/internal/operation.ts"
 import * as ProtocolClient from "../src/internal/protocolClient.ts"
+import * as Retired from "../src/internal/retired.ts"
 import * as WorldNames from "../src/internal/worldNames.ts"
 import type * as MonotonicInstant from "../src/MonotonicInstant.ts"
 import * as Request from "../src/NetworkRequest.ts"
@@ -19273,4 +19274,26 @@ describe("BidiAdapter traversal that moves an iframe", () => {
         if (ending !== "the page closing") yield* world.again
       }))
   }
+})
+
+describe("BiDi requests of a removed navigable", () => {
+  it.effect("forgets one Firefox reports no end for once enough newer ones have ended", () =>
+    Effect.gen(function*() {
+      const { page, state } = yield* withPage()
+      const url = "http://example.test/held"
+      Network.register(Kit.handlers<State.Event>()).apply("network.beforeRequestSent", {
+        context: "C1",
+        navigation: null,
+        url,
+        timestamp: 1,
+        redirectCount: 0,
+        isBlocked: false,
+        request: { request: "held", url, method: "GET", headers: [], destination: "", bodySize: 0 }
+      }, { state })
+      const hop = state.requests.get("held")!.hop
+      Tree.removeNavigable(state, page, new Target.PageClosed({ by: "script" }), "test")
+      for (let i = 0; i < Retired.finishedRequests; i++) state.retire(`later ${i}`)
+      assert.isFalse(state.requests.has("held"))
+      assert.isFalse(state.hops.has(hop))
+    }).pipe(Effect.scoped))
 })

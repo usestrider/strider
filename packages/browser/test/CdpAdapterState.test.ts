@@ -110,7 +110,8 @@ const withPage = Effect.fnUntraced(function*(protocolSession = session, requestT
     buffer,
     control,
     root: () => protocolSession,
-    release: Responses.release
+    release: Responses.release,
+    forgetting: Network.forgetting
   })
   const context = new State.ContextEntry(state.defaultContext, undefined, true)
   if (requestTiming) context.requestTiming = new Map()
@@ -19482,7 +19483,8 @@ describe("CDP popup opener reservations", () => {
       buffer,
       control: localControl,
       root: () => session,
-      release: Responses.release
+      release: Responses.release,
+      forgetting: Network.forgetting
     })
     state.contexts.set(state.defaultContext, new State.ContextEntry(state.defaultContext, undefined, true))
     const attach = (id: string, openerId?: string) => {
@@ -19826,7 +19828,7 @@ describe("CDP carried header lifetime", () => {
       const key = State.requestKey(target, "R")
       // Another frame's commit marks the change of a request that goes on
       yield* commit
-      state.requests.set(key, { ...state.requests.get(key)!, document: undefined })
+      state.requests.set(key, { ...state.requests.get(key)!, document: undefined, sentUnder: undefined })
       yield* pause("job-1.1", `${origin}/landed`, "R", "job-1.0")
       const hop = state.pendingAttribution.get(key)![0]!.hop
       yield* Obligations.resolve(state, [...state.obligations.keys()][0]!, {
@@ -19926,7 +19928,7 @@ describe("CDP carried header lifetime", () => {
         if (proxied) page.context.proxy = proxy
         const key = State.requestKey(target, "R")
         yield* commit
-        state.requests.set(key, { ...state.requests.get(key)!, document: undefined })
+        state.requests.set(key, { ...state.requests.get(key)!, document: undefined, sentUnder: undefined })
         yield* pause("job-1.1", `${origin}/elsewhere`, "R", "job-1.0")
         jobs.clear()
         yield* pause("job-2.0", `${origin}/unrelated`, "other")
@@ -19981,6 +19983,24 @@ describe("CDP carried header lifetime", () => {
       const response = paused()
       assert.strictEqual(response.phase, "response")
       assert.strictEqual(response.attribution, request.attribution)
+    }).pipe(Effect.scoped))
+
+  it.effect("forgets the request and hop of a redirected keepalive fetch left behind by a navigation", () =>
+    Effect.gen(function*() {
+      const { commit, jobs, pause, state, target } = yield* continued()
+      const key = State.requestKey(target, "R")
+      const hop = state.requests.get(key)!.hop
+      // A top-level navigation leaves the fetch with no loadingFailed or loadingFinished.
+      yield* commit
+      jobs.delete("job-1.0")
+      jobs.add("job-1.1")
+      yield* pause("job-1.1", `${origin}/landed`, "R", "job-1.0")
+      jobs.clear()
+      yield* pause("job-2.0", `${origin}/unrelated`, "other")
+      assert.isFalse(state.carried.has("R"))
+      for (let i = 0; i < Retired.finishedRequests; i++) state.retire(`later ${i}`)
+      assert.isFalse(state.requests.has(key))
+      assert.isFalse(state.hops.has(hop))
     }).pipe(Effect.scoped))
 
   it.effect("routes a redirect of a page that navigated, with no failure reported, past a worker", () =>
@@ -26606,6 +26626,88 @@ describe("CDP frames of a page the back/forward cache restores", () => {
     return { facts, state, urls: listed.map((frame) => frame.document?.url).sort() }
   })
 
+  it.effect("keeps an iframe's live fetch when the page returns before the request history fills", () =>
+    Effect.gen(function*() {
+      const frameTree = tree(node("same"))
+      const reading = {
+        ...session,
+        sendSequenced: () => Effect.succeed({ result: { frameTree }, received: 7 })
+      } as unknown as ProtocolClient.Session
+      const { facts, page, state, target } = yield* withPage(reading)
+      Object.assign(target, { page })
+      const handlers = Navigation.register(Network.register(Kit.handlers<State.Event>()))
+      const apply = (method: string, params: object) => {
+        target.event.received++
+        handlers.apply(method, params, target.event)
+      }
+      apply("Page.frameNavigated", { frame: frameTree.frame, type: "Navigation" })
+      apply("Page.frameAttached", { frameId: "same", parentFrameId: "T1" })
+      apply("Page.frameNavigated", {
+        frame: { ...frameInfo("same", "loader-same"), parentId: "T1" },
+        type: "Navigation"
+      })
+      const child = { frameId: "same", loaderId: "loader-same" }
+      apply("Network.requestWillBeSent", { ...sent(`${url}held`), ...child, documentURL: `${url}same` })
+      const key = State.requestKey(target, "R1")
+      const hop = state.requests.get(key)!.hop
+      apply("Page.frameNavigated", { frame: frameInfo("T1", "L2", `${url}away`), type: "Navigation" })
+      apply("Page.frameNavigated", { frame: frameTree.frame, type: "BackForwardCacheRestore" })
+      // Chromium lists the same frame and loader again in Page.getFrameTree before the fetch answers.
+      yield* state.buffer.flush
+      yield* Navigation.restored(state, state.frames.get("T1")!.document!.id)
+      assert.strictEqual(state.frames.get("same")?.document?.loaderId, "loader-same")
+      assert.isTrue(state.hops.has(hop))
+      for (let i = 0; i < Retired.finishedRequests; i++) state.retire(`later ${i}`)
+      const response = landedAs({ hasExtraInfo: false, fromDiskCache: false })
+      apply("Network.responseReceived", {
+        ...response,
+        ...child,
+        response: { ...response.response, url: `${url}held` }
+      })
+      apply("Network.loadingFinished", { requestId: "R1", timestamp: 1, encodedDataLength: 4 })
+      yield* state.buffer.flush
+      assert.isTrue(facts.some((fact) => fact._tag === "RequestFinished" && fact.hop === hop))
+    }).pipe(Effect.scoped))
+
+  it.effect("forgets a restored iframe's fetch once its page is left again", () =>
+    Effect.gen(function*() {
+      const frameTree = tree(node("same"))
+      const reading = {
+        ...session,
+        sendSequenced: () => Effect.succeed({ result: { frameTree }, received: 7 })
+      } as unknown as ProtocolClient.Session
+      const { page, state, target } = yield* withPage(reading)
+      Object.assign(target, { page })
+      const handlers = Navigation.register(Network.register(Kit.handlers<State.Event>()))
+      const apply = (method: string, params: object) => {
+        target.event.received++
+        handlers.apply(method, params, target.event)
+      }
+      apply("Page.frameNavigated", { frame: frameTree.frame, type: "Navigation" })
+      apply("Page.frameAttached", { frameId: "same", parentFrameId: "T1" })
+      apply("Page.frameNavigated", {
+        frame: { ...frameInfo("same", "loader-same"), parentId: "T1" },
+        type: "Navigation"
+      })
+      const child = { frameId: "same", loaderId: "loader-same" }
+      apply("Network.requestWillBeSent", { ...sent(`${url}held`), ...child, documentURL: `${url}same` })
+      const key = State.requestKey(target, "R1")
+      const hop = state.requests.get(key)!.hop
+      apply("Page.frameNavigated", { frame: frameInfo("T1", "L2", `${url}away`), type: "Navigation" })
+      apply("Page.frameNavigated", { frame: frameTree.frame, type: "BackForwardCacheRestore" })
+      // Chromium lists the same frame and loader again in Page.getFrameTree before the fetch answers.
+      yield* state.buffer.flush
+      yield* Navigation.restored(state, state.frames.get("T1")!.document!.id)
+      assert.strictEqual(state.frames.get("same")?.document?.loaderId, "loader-same")
+      assert.isTrue(state.hops.has(hop))
+      for (let i = 0; i < Retired.finishedRequests; i++) state.retire(`later ${i}`)
+      assert.isTrue(state.requests.has(key), "its record is dropped while the page is back")
+      apply("Page.frameNavigated", { frame: frameInfo("T1", "L3", `${url}again`), type: "Navigation" })
+      for (let i = 0; i < Retired.finishedRequests; i++) state.retire(`after ${i}`)
+      assert.isFalse(state.requests.has(key))
+      assert.isFalse(state.hops.has(hop))
+    }).pipe(Effect.scoped))
+
   it.effect("keeps a URL a frame's history changed behind the tree's reply", () =>
     Effect.gen(function*() {
       const { urls } = yield* restoredBehind(
@@ -26646,6 +26748,310 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       )
       assert.deepStrictEqual(urls, ["about:blank", `${url}same`])
       assert.isTrue(facts.some((fact) => fact._tag === "DocumentOpened"))
+    }).pipe(Effect.scoped))
+})
+
+describe("CDP records of requests with no reported end", () => {
+  // The events of each case are those Chromium 155.0.8059.79 sends: it reports no loadingFinished or loadingFailed.
+  const left = Effect.fnUntraced(function*() {
+    const { facts, page, state, target } = yield* withPage()
+    Object.assign(target, { page })
+    state.targets.set(target.session, target)
+    const handlers = Navigation.register(Network.register(Kit.handlers<State.Event>()))
+    const event = { state, target, received: 0 }
+    const commit = (loaderId: string) =>
+      handlers.apply("Page.frameNavigated", {
+        frame: { id: "T1", loaderId, url: origin, securityOrigin: origin, mimeType: "text/html" },
+        type: "Navigation"
+      }, event)
+    commit("L1")
+    /** A target of another process: an out-of-process iframe's, or a dedicated worker's. */
+    const attach = (kind: "iframe" | "worker", targetId: string, sessionId = targetId) => {
+      const attached: State.TargetEntry = {
+        ...target,
+        kind,
+        targetId,
+        attachedBy: target,
+        page,
+        frame: undefined,
+        session: { ...session, key: sessionId as Protocol.SessionKey }
+      }
+      attached.event = State.dispatchContext(state, attached)
+      state.targets.set(attached.session, attached)
+      state.targetsById.set(targetId, attached)
+      return attached
+    }
+    const end = (ending: State.TargetEntry) =>
+      Targets.ended(state, ending.session, new Protocol.SessionEnded({ why: "detached" }))
+    /** Asserts the record is there, lets `leave` happen, then ends more requests than the history holds. */
+    const forgets = Effect.fnUntraced(function*(key: string, leave: () => void) {
+      const request = state.requests.get(key)
+      assert.isDefined(request)
+      const hop = request!.hop
+      leave()
+      yield* state.buffer.flush
+      for (let i = 0; i < Retired.finishedRequests; i++) state.retire(`later ${i}`)
+      assert.isFalse(state.requests.has(key), "its request record is kept")
+      assert.isFalse(state.hops.has(hop), "its hop is kept")
+    })
+    /** Ends more requests than the history holds. */
+    const fill = () => {
+      for (let i = 0; i < Retired.finishedRequests; i++) state.retire(`later ${Math.random()}`)
+    }
+    return { attach, commit, end, event, facts, fill, forgets, handlers, page, state, target }
+  })
+
+  it.effect("forgets a fetch in flight as its page navigates", () =>
+    Effect.gen(function*() {
+      const { commit, event, forgets, handlers, target } = yield* left()
+      handlers.apply("Network.requestWillBeSent", sent(`${origin}/held`), event)
+      yield* forgets(State.requestKey(target, "R1"), () => commit("L2"))
+    }).pipe(Effect.scoped))
+
+  it.effect("forgets a fetch of a cross-site iframe that is removed", () =>
+    Effect.gen(function*() {
+      const { attach, end, event, forgets, handlers, state } = yield* left()
+      handlers.apply("Page.frameAttached", { frameId: "F2", parentFrameId: "T1" }, event)
+      const iframe = attach("iframe", "F2")
+      const frame = state.frames.get("F2")!
+      frame.owner = iframe
+      Object.assign(iframe, { frame })
+      handlers.apply("Network.requestWillBeSent", { ...sent(`${origin}/held`), frameId: "F2" }, {
+        state,
+        target: iframe,
+        received: 0
+      })
+      yield* forgets(State.requestKey(iframe, "R1"), () => {
+        handlers.apply("Page.frameDetached", { frameId: "F2", reason: "remove" }, event)
+        end(iframe)
+      })
+    }).pipe(Effect.scoped))
+
+  it.effect("forgets a fetch in flight as its page closes", () =>
+    Effect.gen(function*() {
+      const { end, event, forgets, handlers, target } = yield* left()
+      handlers.apply("Network.requestWillBeSent", sent(`${origin}/held`), event)
+      yield* forgets(State.requestKey(target, "R1"), () => end(target))
+    }).pipe(Effect.scoped))
+
+  for (const how of ["is terminated", "goes as its page navigates"] as const) {
+    it.effect(`forgets a dedicated worker's fetch in flight as the worker ${how}`, () =>
+      Effect.gen(function*() {
+        const { attach, commit, end, forgets, handlers, state } = yield* left()
+        const worker = attach("worker", "W1")
+        handlers.apply(
+          "Network.requestWillBeSent",
+          { ...sent(`${origin}/held`), loaderId: "", frameId: undefined },
+          { state, target: worker, received: 0 }
+        )
+        yield* forgets(State.requestKey(worker, "R1"), () => {
+          end(worker)
+          if (how !== "is terminated") commit("L2")
+        })
+      }).pipe(Effect.scoped))
+  }
+
+  it.effect("forgets a CORS preflight in flight as its page navigates", () =>
+    Effect.gen(function*() {
+      const { commit, event, forgets, handlers, target } = yield* left()
+      const url = "http://localhost:8000/held"
+      handlers.apply("Network.requestWillBeSent", sent(url), event)
+      handlers.apply("Network.requestWillBeSent", {
+        ...sent(url),
+        requestId: "preflight",
+        loaderId: "",
+        documentURL: url,
+        request: { url, method: "OPTIONS", headers: {} },
+        initiator: { type: "preflight", url, requestId: "R1" },
+        type: "Other",
+        frameId: undefined
+      }, event)
+      yield* forgets(State.requestKey(target, "preflight"), () => commit("L2"))
+    }).pipe(Effect.scoped))
+
+  it.effect("reports a restored worker's own fetch ending on its new session after the history fills", () =>
+    Effect.gen(function*() {
+      const { attach, commit, end, facts, fill, handlers, state } = yield* left()
+      const worker = attach("worker", "W1")
+      const url = `${origin}/held`
+      handlers.apply("Network.requestWillBeSent", {
+        ...sent(url),
+        loaderId: "",
+        frameId: undefined
+      }, { state, target: worker, received: 0 })
+      const key = State.requestKey(worker, "R1")
+      const hop = state.requests.get(key)!.hop
+      end(worker)
+      commit("L2")
+      commit("L1")
+      // Chromium reattaches the same worker on another session before its fetch answers.
+      const restored = attach("worker", "W1", "restored")
+      fill()
+      const event = { state, target: restored, received: 1 }
+      const response = landedAs({ hasExtraInfo: false, fromDiskCache: false })
+      handlers.apply("Network.responseReceived", {
+        ...response,
+        loaderId: "",
+        frameId: undefined,
+        response: { ...response.response, url }
+      }, event)
+      handlers.apply("Network.loadingFinished", { requestId: "R1", timestamp: 1, encodedDataLength: 4 }, event)
+      yield* state.buffer.flush
+      assert.isTrue(facts.some((fact) => fact._tag === "RequestFinished" && fact.hop === hop))
+      fill()
+      assert.isFalse(state.requests.has(key))
+      assert.isFalse(state.hops.has(hop))
+    }).pipe(Effect.scoped))
+
+  it.effect("keeps a preflight of a restored dedicated worker until it ends or the worker goes again", () =>
+    Effect.gen(function*() {
+      const { attach, end, event, facts, fill, handlers, state, target } = yield* left()
+      const url = "http://localhost:8000/held"
+      const preflight = (requestId: string, initiator: string) =>
+        handlers.apply("Network.requestWillBeSent", {
+          ...sent(url),
+          requestId,
+          loaderId: "",
+          documentURL: url,
+          request: { url, method: "OPTIONS", headers: {} },
+          initiator: { type: "preflight", url, requestId: initiator },
+          type: "Other",
+          frameId: undefined
+        }, event)
+      const worker = attach("worker", "W1")
+      for (const id of ["R1", "R2"]) {
+        handlers.apply(
+          "Network.requestWillBeSent",
+          { ...sent(url), requestId: id, loaderId: "", frameId: undefined },
+          { state, target: worker, received: 0 }
+        )
+      }
+      preflight("ending", "R1")
+      preflight("held", "R2")
+      const ending = State.requestKey(target, "ending")
+      const held = State.requestKey(target, "held")
+      const hop = state.requests.get(ending)!.hop
+      // Cached with its page, then restored: the same worker, attached again
+      end(worker)
+      const restored = attach("worker", "W1")
+      fill()
+      assert.isTrue(state.requests.has(ending), "its record is dropped while the worker is back")
+      handlers.apply("Network.loadingFinished", { requestId: "ending", timestamp: 1, encodedDataLength: 0 }, event)
+      yield* state.buffer.flush
+      assert.isTrue(facts.some((fact) => fact._tag === "RequestFinished" && fact.hop === hop))
+      end(restored)
+      fill()
+      assert.isFalse(state.requests.has(held))
+    }).pipe(Effect.scoped))
+
+  it.effect("forgets a dedicated worker's script in flight as its page navigates", () =>
+    Effect.gen(function*() {
+      const { commit, event, forgets, handlers, target } = yield* left()
+      const url = `${origin}/worker.js`
+      handlers.apply("Network.requestWillBeSent", {
+        ...sent(url),
+        requestId: "W1",
+        loaderId: "",
+        documentURL: url,
+        initiator: { type: "other" },
+        type: "Script"
+      }, event)
+      yield* forgets(State.requestKey(target, "W1"), () => commit("L2"))
+    }).pipe(Effect.scoped))
+
+  it.effect("forgets a WebSocket handshake in flight as its page navigates", () =>
+    Effect.gen(function*() {
+      const { commit, event, forgets, handlers, target } = yield* left()
+      handlers.apply("Network.webSocketCreated", {
+        requestId: "socket",
+        url: "ws://127.0.0.1:8000/held",
+        initiator: { type: "script" }
+      }, event)
+      handlers.apply("Network.webSocketWillSendHandshakeRequest", {
+        requestId: "socket",
+        timestamp: 0,
+        wallTime: 0,
+        request: { headers: {} }
+      }, event)
+      yield* forgets(State.requestKey(target, "socket"), () => commit("L2"))
+    }).pipe(Effect.scoped))
+
+  it.effect("keeps a live request's record, pending attribution, and authentication records until it ends", () =>
+    Effect.gen(function*() {
+      const { event, fill, handlers, state, target } = yield* left()
+      handlers.apply("Network.requestWillBeSent", sent(`${origin}/held`), event)
+      const key = State.requestKey(target, "R1")
+      state.pendingAttribution.set(key, [{ target, fulfilled: false, pausedOn: target }])
+      target.proxyAuth = new Map([["auth", { networkId: "R1" }]]) as NonNullable<State.TargetEntry["proxyAuth"]>
+      state.retire(key)
+      fill()
+      assert.isTrue(state.requests.has(key))
+      assert.isTrue(state.pendingAttribution.has(key))
+      assert.strictEqual(target.proxyAuth.size, 1)
+      handlers.apply("Network.loadingFailed", {
+        requestId: "R1",
+        timestamp: 0,
+        type: "Fetch",
+        errorText: "net::ERR_ABORTED",
+        canceled: false
+      }, event)
+      fill()
+      assert.isFalse(state.requests.has(key))
+      assert.isFalse(state.pendingAttribution.has(key))
+      assert.strictEqual(target.proxyAuth.size, 0)
+    }).pipe(Effect.scoped))
+
+  it.effect("reports the end of a request of a page the back/forward cache restored past the bound", () =>
+    Effect.gen(function*() {
+      const { commit, event, facts, fill, handlers, state, target } = yield* left()
+      handlers.apply("Network.requestWillBeSent", sent(`${origin}/held`), event)
+      const key = State.requestKey(target, "R1")
+      commit("L2")
+      commit("L1")
+      fill()
+      assert.isTrue(state.requests.has(key))
+      handlers.apply("Network.loadingFinished", { requestId: "R1", timestamp: 0, encodedDataLength: 0 }, event)
+      yield* state.buffer.flush
+      assert.isTrue(facts.some((fact) => fact._tag === "RequestFinished"))
+    }).pipe(Effect.scoped))
+
+  it.effect("drops a forgotten request's credential attempt", () =>
+    Effect.gen(function*() {
+      const { commit, event, fill, handlers, state, target } = yield* left()
+      handlers.apply("Network.requestWillBeSent", sent(`${origin}/held`), event)
+      const attempted = new Map<string, State.TargetEntry | undefined>([["R1", undefined]])
+      state.credentialsAttempted.set(State.credentialsScope(target), attempted)
+      commit("L2")
+      assert.isTrue(attempted.has("R1"))
+      fill()
+      assert.isFalse(attempted.has("R1"))
+    }).pipe(Effect.scoped))
+
+  it.effect("holds no page readiness for a preflight's or a worker script's held response", () =>
+    Effect.gen(function*() {
+      const { event, handlers, state, target } = yield* left()
+      const url = `${origin}/worker.js`
+      handlers.apply("Network.requestWillBeSent", {
+        ...sent(url),
+        requestId: "W1",
+        loaderId: "",
+        documentURL: url,
+        initiator: { type: "other" },
+        type: "Script"
+      }, event)
+      handlers.apply("Network.requestWillBeSent", sent(`${origin}/held`), event)
+      handlers.apply("Network.requestWillBeSent", {
+        ...sent(`${origin}/held`),
+        requestId: "preflight",
+        loaderId: "",
+        initiator: { type: "preflight", requestId: "R1" },
+        type: "Other",
+        frameId: undefined
+      }, event)
+      for (const id of ["W1", "preflight"]) state.held.add(state.requests.get(State.requestKey(target, id))!)
+      const document = state.frames.get("T1")!.document!
+      Responses.reportReadiness(state, document, "complete")
+      assert.isUndefined(document.pendingReadiness)
     }).pipe(Effect.scoped))
 })
 
