@@ -573,6 +573,33 @@ describe("Evaluation argument reconstruction", () => {
     ])
   })
 
+  it("keeps a map from another window when a polyfill replaced its constructor and its subclass sets a tag", () => {
+    const helper = runInNewContext(Utility.source)
+    const map = runInNewContext(`(() => {
+      Map.prototype.constructor = function Polyfill() {}
+      class Named extends Map {
+        get [Symbol.toStringTag]() { return "Named" }
+      }
+      return new Named([["key", 1]])
+    })()`)
+    const result = JSON.parse(helper.run(() => map, [], [], "value", false))
+    assert.deepStrictEqual(result.value, { type: "map", value: [["key", { type: "number", value: 1 }]] })
+  })
+
+  it("copies fields without invoking an object's tag getter", () => {
+    const helper = runInNewContext(Utility.source)
+    const value = {
+      count: 0,
+      get [Symbol.toStringTag]() {
+        this.count++
+        return "Object"
+      }
+    }
+    const result = JSON.parse(helper.run(() => value, [], [], "value", false))
+    assert.deepStrictEqual(result.value, { type: "object", value: [["count", { type: "number", value: 0 }]] })
+    assert.strictEqual(value.count, 0)
+  })
+
   it("runs a check that throws only on a value its built-in or tag says may be of that kind", () => {
     const counts = runInNewContext(`(() => {
       let checks = 0

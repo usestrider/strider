@@ -95,6 +95,22 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
           )
         return heard
       })
+      it.effect("does not call a binding named String while reading its arguments", () =>
+        Effect.gen(function*() {
+          const page = yield* newPage
+          const calls: Array<unknown> = []
+          yield* page.exposeBinding("String", {
+            arguments: Schema.Tuple([Schema.Unknown]),
+            result: Schema.Undefined
+          }, ([value]) =>
+            Effect.sync(() => {
+              calls.push(value)
+              return undefined
+            }))
+          yield* page.evaluateInMainWorld(() => (window as any).String(new Map([[1, 2]])) as Promise<void>)
+          assert.deepStrictEqual(calls, [new Map([[1, 2]])])
+        }).pipe(Effect.scoped))
+
       it.effect("carries built-ins and objects tagged as one by their own properties, losing no other call", () =>
         Effect.gen(function*() {
           const page = yield* newPage
