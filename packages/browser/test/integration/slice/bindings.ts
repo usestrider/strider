@@ -809,7 +809,7 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
           )
         }).pipe(Effect.scoped))
 
-      it.effect("an unanswered dialog adds no extra command timeout to context binding removal", () =>
+      it.effect("removing a context binding waits once for a page with a dialog and takes it from the other pages", () =>
         Effect.gen(function*() {
           const context = yield* Browser.newContext()
           const page = yield* context.newPage
@@ -830,9 +830,12 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
           yield* Deferred.succeed(decide, undefined)
           yield* Fiber.join(alerting)
           const remaining = yield* other.evaluateInMainWorld(() => typeof (window as any).sum)
+          const blocked = yield* page.evaluateInMainWorld(() => typeof (window as any).sum)
           // Chromium can wait for two commands to unregister the declaration, WebKit one, then one to delete
           // the function. Listing the page's documents must not spend another command timeout.
           assert.isBelow(elapsed, name === "Chromium" ? 3500 : 2500, `other page still has ${remaining}`)
+          assert.strictEqual(remaining, "undefined")
+          assert.strictEqual(blocked, "undefined")
         }).pipe(Effect.scoped, Protocol.withCommandTimeout("1 second")))
 
       it.effect("a context binding is there before the page's scripts, in popups and in cross-site frames", () =>
