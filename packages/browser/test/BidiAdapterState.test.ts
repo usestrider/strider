@@ -9048,6 +9048,140 @@ describe("BidiAdapter state", () => {
 
   const arrived = "http://example.test/arrived"
   const slowPage = "http://example.test/slow-page"
+
+  // Variants of the earlier load's commit, with other starts or commands interleaved. The replies identify M and N.
+  const overlappingReload = Effect.fnUntraced(
+    function*(scenario: "answer" | "reject" | "busy" | "changed" | "interrupt" = "answer") {
+      const entered = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      let calls = 0
+      const { facts, page, sent, state } = yield* withPage({
+        "browsingContext.reload": Effect.suspend(() =>
+          calls++ === 0
+            ? Effect.andThen(
+              Deferred.succeed(entered, undefined),
+              Effect.as(Deferred.await(release), { navigation: "M", url: arrived })
+            )
+            : Effect.succeed({ navigation: "N", url: arrived })
+        ),
+        "browsingContext.navigate": { navigation: "N", url: arrived },
+        "script.evaluate": scenario === "busy"
+          ? Effect.never
+          : scenario === "reject"
+          ? Effect.fail(
+            new Protocol.ProtocolError({
+              reason: new Protocol.Rejected({
+                method: "script.evaluate",
+                reason: "Unrecognized",
+                code: "unexpected alert open",
+                description: "A user prompt is open"
+              })
+            })
+          )
+          : { type: "success", realm: "R2", result: { type: "number", value: 0 } }
+      })
+      const handlers = Evaluation.register(Contexts.register(Navigation.register(Kit.handlers<State.Event>())))
+      const event = (name: string, navigation: string, timestamp: number, url = arrived) =>
+        handlers.apply(`browsingContext.${name}`, { context: "C1", navigation, url, timestamp }, { state })
+      const ends = (id: string) =>
+        facts.filter((fact) => fact._tag === "NavigationEnded").filter((fact) => fact.navigation === id)
+          .map((fact) => fact.outcome)
+      const reload = Navigation.reload(state, page.id, { ignoreCache: false })
+      const goto = Navigation.navigate(state, page.id, arrived, {
+        referrer: Option.none(),
+        referrerPolicy: Option.none()
+      })
+      event("navigationCommitted", "D", 500, scenario === "changed" ? slowPage : arrived)
+      event("navigationStarted", "A", 510)
+      const command = yield* Effect.forkChild(reload)
+      yield* Deferred.await(entered)
+      const first = page.expected.list.at(-1)!.id
+      event("navigationFailed", "A", 520)
+      event("navigationCommitted", "M", 530)
+      if (scenario === "interrupt") {
+        yield* Fiber.interrupt(command)
+      } else {
+        yield* Deferred.succeed(release, undefined)
+        assert.strictEqual(yield* Fiber.join(command), first)
+      }
+      const loaded = Effect.gen(function*() {
+        event("load", "M", 531)
+        for (let turn = 0; turn < 10; turn++) yield* state.buffer.flush
+        if (scenario === "busy" || scenario === "reject") assert.include(sent, "script.evaluate")
+      })
+      const committed = Effect.fnUntraced(function*(id: string, navigation: string) {
+        handlers.apply("script.realmDestroyed", { realm: "R1" }, { state })
+        handlers.apply("script.realmCreated", {
+          type: "window",
+          context: "C1",
+          realm: "R2",
+          origin: new URL(arrived).origin
+        }, { state })
+        event("navigationCommitted", navigation, 546)
+        yield* state.buffer.flush
+        assert.deepStrictEqual(ends(id), [{ _tag: "Committed", document: page.document!.id, response: Option.none() }])
+      })
+      return { committed, ends, event, first, goto, loaded, reload }
+    }
+  )
+
+  it.effect("keeps a reload on its named identity when the page starts loading the new document's URL first", () =>
+    Effect.gen(function*() {
+      const t = yield* overlappingReload("changed")
+      t.event("navigationStarted", "N", 533)
+      t.event("navigationStarted", "M", 540)
+      yield* t.committed(t.first, "M")
+    }))
+
+  for (const other of ["reload", "goto"] as const) {
+    it.effect(`keeps a second ${other}'s named start when a reload waits at the same URL`, () =>
+      Effect.gen(function*() {
+        const t = yield* overlappingReload()
+        const second = yield* t[other]
+        t.event("navigationStarted", "N", 533)
+        yield* t.committed(second, "N")
+      }))
+  }
+
+  it.effect("leaves a reload pending when a prompt prevents the page from answering", () =>
+    Effect.gen(function*() {
+      const t = yield* overlappingReload("reject")
+      yield* t.loaded
+      assert.deepStrictEqual(t.ends(t.first), [])
+    }))
+
+  it.effect("lets a reload finish while its page evaluation is still pending", () =>
+    Effect.gen(function*() {
+      const t = yield* overlappingReload("busy")
+      yield* t.loaded
+      t.event("navigationStarted", "M", 540)
+      yield* t.committed(t.first, "M")
+    }))
+
+  it.effect("ends a later reload at its own commit with no start after the earlier load superseded the first reload", () =>
+    Effect.gen(function*() {
+      const t = yield* overlappingReload()
+      yield* t.loaded
+      assert.deepStrictEqual(t.ends(t.first).map((outcome) => outcome._tag), ["Superseded"])
+      const next = yield* t.reload
+      yield* t.committed(next, "N")
+    }))
+
+  it.effect("ends a later reload at its own commit with no start after the first caller is interrupted", () =>
+    Effect.gen(function*() {
+      const t = yield* overlappingReload("interrupt")
+      const next = yield* t.reload
+      yield* t.committed(next, "N")
+    }))
+
+  it.effect("ignores an old start while checking whether Firefox dropped a reload", () =>
+    Effect.gen(function*() {
+      const t = yield* overlappingReload()
+      t.event("navigationStarted", "N", 519, slowPage)
+      yield* t.loaded
+      assert.deepStrictEqual(t.ends(t.first).map((outcome) => outcome._tag), ["Superseded"])
+    }))
+
   const reloads = { method: "browsingContext.reload", interrupted: arrived, stale: arrived } as const
   const gotos = { method: "browsingContext.navigate", interrupted: slowPage, stale: slowPage } as const
   const errorPages = {
