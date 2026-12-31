@@ -9132,7 +9132,7 @@ describe("CDP adopted out-of-process frames", () => {
       assert.strictEqual(frame.owner, reattached)
       yield* state.buffer.flush
       assert.deepStrictEqual(fixture.facts.filter((fact) => fact._tag === "FrameAdded"), [
-        { _tag: "FrameAdded", frame: frame.id, parent: fixture.page.id, page: fixture.page.id }
+        { _tag: "FrameAdded", frame: frame.id, parent: fixture.page.id, page: fixture.page.id, adopted: true }
       ])
     }).pipe(Effect.scoped))
 })

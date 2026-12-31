@@ -3,7 +3,6 @@
  * each document's state, is the model's already, so a page whose frames no one holds does no more work.
  */
 import * as Deferred from "effect/Deferred"
-import * as SetupWait from "./setupWait.ts"
 import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
 import * as Stream from "effect/Stream"
@@ -29,6 +28,7 @@ import * as PageImpl from "./page.ts"
 import type { Readable } from "./readable.ts"
 import * as Redaction from "./redaction.ts"
 import * as Runtime from "./runtime.ts"
+import * as SetupWait from "./setupWait.ts"
 import * as Urls from "./urls.ts"
 import * as Watchable from "./watchable.ts"
 
@@ -47,7 +47,11 @@ export interface Owner {
 interface View {
   readonly page: Model.PageState
   readonly frame: Option.Option<
-    { readonly url: Url.Url; readonly document: Option.Option<Target.DocumentId>; readonly adopted?: boolean | undefined }
+    {
+      readonly url: Url.Url
+      readonly document: Option.Option<Target.DocumentId>
+      readonly adopted?: boolean | undefined
+    }
   >
   readonly document: Option.Option<Model.DocumentState>
 }

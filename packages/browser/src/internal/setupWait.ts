@@ -34,10 +34,13 @@ const unanswered =
 
 /** Runs `self`, a wait for such a page: a `Timeout` that ends it says so. */
 export const awaitingAttached = <A, E, R>(self: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
-  Effect.flatMap(Operation.current, Option.match({
-    onNone: () => self,
-    onSome: (record) => record.awaitingPage(unanswered, self)
-  }))
+  Effect.flatMap(
+    Operation.current,
+    Option.match({
+      onNone: () => self,
+      onSome: (record) => record.awaitingPage(unanswered, self)
+    })
+  )
 
 /**
  * How long past the waiter's deadline a setup command still waits, so that the waiter's deadline ends the wait, with

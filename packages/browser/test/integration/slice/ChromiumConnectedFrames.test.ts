@@ -46,7 +46,7 @@ const connectedPastDialog = Effect.fnUntraced(function*(endpoint: string, url: s
       Effect.andThen(Deferred.await(release)),
       Effect.andThen(Dialog.acceptAll(dialog))
     ))
-  yield* loaded.goto(url)
+  yield* loaded.goto(url, { waitUntil: "load" })
   yield* Deferred.await(opened).pipe(Effect.timeout("5 seconds"))
   const second = yield* connect(endpoint).pipe(Protocol.withCommandTimeout("1 second"))
   yield* Effect.sleep("3 seconds")
@@ -269,5 +269,4 @@ describe("Chromium connected frames", () => {
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
     timeout
   )
-
 })

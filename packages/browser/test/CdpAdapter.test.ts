@@ -13484,8 +13484,7 @@ describe("CDP setup of a tab that was already open", () => {
     return { browser, facts, connecting, attach }
   })
 
-  const pageEnded = (facts: ReadonlyArray<Adapter.Fact>) =>
-    facts.some((fact) => fact._tag === "NavigableRemoved" || fact._tag === "PageClosed")
+  const pageEnded = (facts: ReadonlyArray<Adapter.Fact>) => facts.some((fact) => fact._tag === "NavigableRemoved")
 
   const settle = Effect.sleep("500 millis")
   const short = Effect.provideService(Protocol.CommandTimeout, Duration.millis(100))
