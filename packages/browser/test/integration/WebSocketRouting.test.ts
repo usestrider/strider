@@ -635,6 +635,44 @@ for (const [name, backend] of backends) {
         }), 60_000)
 
       it.effect(
+        "routes a context's sockets in a window.open() popup, its opener and a later page",
+        () =>
+          Effect.gen(function*() {
+            // Stock WebKit blocks the popup.
+            if (name === "WebKit") return
+            const served = yield* site
+            const context = yield* Browser.newContext()
+            const page = yield* context.newPage
+            yield* page.goto(`${served.origin}/fixture`, { waitUntil: "load" })
+            yield* context.routeWebSocket("**/socket", (connection) =>
+              connection.open({
+                fromPage: (_, endpoint) => endpoint.send({ _tag: "Text", data: "routed" })
+              }), { implementation: "script" })
+            const ping = (target: typeof page, through: "window" | "popup") =>
+              target.evaluateInMainWorld((through) =>
+                new Promise<string>((resolve) => {
+                  const from = through === "window" ? window : (window as any).popup
+                  const ws = new from.WebSocket("ws://example.invalid/socket")
+                  ws.onopen = () => ws.send("ping")
+                  ws.onmessage = (event: MessageEvent) => {
+                    resolve(String(event.data))
+                    ws.close()
+                  }
+                  ws.onclose = () => resolve("closed")
+                }), through)
+            // A key press, so that the popup isn't blocked
+            yield* page.keyboard.press("a")
+            yield* page.evaluateInMainWorld(() => void ((window as any).popup = window.open()))
+            assert.strictEqual(yield* ping(page, "popup"), "routed")
+            assert.strictEqual(yield* ping(page, "window"), "routed")
+            const later = yield* context.newPage
+            yield* later.goto(`${served.origin}/fixture`, { waitUntil: "load" })
+            assert.strictEqual(yield* ping(later, "window"), "routed")
+          }).pipe(Effect.scoped),
+        60_000
+      )
+
+      it.effect(
         "keeps a context's HTTP routes and headers on a target=_blank popup's first navigation",
         () =>
           Effect.gen(function*() {

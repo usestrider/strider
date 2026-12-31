@@ -12035,8 +12035,17 @@
         },
         "context": {
           "type": {
-            "_tag": "Ref",
-            "shape": "browsingContext#BrowsingContext"
+            "_tag": "Union",
+            "members": [
+              {
+                "_tag": "Ref",
+                "shape": "browsingContext#BrowsingContext"
+              },
+              {
+                "_tag": "Literal",
+                "value": null
+              }
+            ]
           },
           "optional": true,
           "traits": {
