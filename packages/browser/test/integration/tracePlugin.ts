@@ -62,8 +62,8 @@ export const instrument = (source: string, id: string) => {
       1
     )
     replace(
-      "Effect.as(reachedNow)\n    )\n  }",
-      "Effect.as(reachedNow), Effect.tap(() => Effect.sync(() => __end(\"restored\")))\n    )\n  }",
+      "return restoredWait\n  }",
+      "return restoredWait.pipe(Effect.tap(() => Effect.sync(() => __end(\"restored\"))))\n  }",
       1
     )
     replace(

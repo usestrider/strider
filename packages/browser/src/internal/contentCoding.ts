@@ -30,22 +30,28 @@ const decoders: ReadonlyMap<string, Decoder> = new Map<string, Decoder>([
   ...(zstd === undefined ? [] : [["zstd", (body: Uint8Array) => zstd(body)] as const])
 ])
 
+/** The codings the headers' `Content-Encoding` names, `identity` aside, in the order they are listed. */
+export const named = (headers: Readonly<Record<string, string>>): ReadonlyArray<string> => {
+  const found: Array<string> = []
+  for (const name in headers) {
+    if (name.length !== 16 || name.toLowerCase() !== "content-encoding") continue
+    for (const token of headers[name]!.split(/[,\n]/)) {
+      const coding = token.trim().toLowerCase()
+      if (coding !== "" && coding !== "identity") found.push(coding)
+    }
+  }
+  return found
+}
+
 /**
  * What the headers' `Content-Encoding` asks of a body: nothing, when they name no coding but `identity`, or a
  * coding the host can't decode, which goes to the page as given; otherwise the codings in the order they were
  * applied, which decode in reverse.
  */
 export const codings = (headers: Readonly<Record<string, string>>): ReadonlyArray<string> | undefined => {
-  let named: Array<string> | undefined
-  for (const name in headers) {
-    if (name.length !== 16 || name.toLowerCase() !== "content-encoding") continue
-    for (const token of headers[name]!.split(/[,\n]/)) {
-      const coding = token.trim().toLowerCase()
-      if (coding !== "" && coding !== "identity") (named ??= []).push(coding)
-    }
-  }
-  if (named === undefined || named.some((coding) => !decoders.has(coding))) return undefined
-  return named
+  const found = named(headers)
+  if (found.length === 0 || found.some((coding) => !decoders.has(coding))) return undefined
+  return found
 }
 
 /** A body as the page should receive it. */
@@ -58,11 +64,11 @@ export type Decoded =
 export const decode = (headers: Readonly<Record<string, string>>, body: Uint8Array): Decoded => {
   // An empty body has nothing to decode, and every decoder rejects zero bytes
   if (body.length === 0) return { _tag: "Unchanged" }
-  const named = codings(headers)
-  if (named === undefined) return { _tag: "Unchanged" }
+  const applied = codings(headers)
+  if (applied === undefined) return { _tag: "Unchanged" }
   try {
     let decoded = body
-    for (let i = named.length - 1; i >= 0; i--) decoded = decoders.get(named[i]!)!(decoded)
+    for (let i = applied.length - 1; i >= 0; i--) decoded = decoders.get(applied[i]!)!(decoded)
     return { _tag: "Decoded", body: decoded }
   } catch {
     return { _tag: "Undecodable" }
@@ -89,4 +95,15 @@ export const forPage = (decision: Adapter.Decision, failable: boolean): Adapter.
     case "Undecodable":
       return failable ? { _tag: "Fail", error: "failed" } : decision
   }
+}
+
+/**
+ * The content of a fulfilled response as `forPage` sends it: its body decoded by the decision's own status and
+ * headers, or as given where it doesn't decode. It is what the page reads from a backend that is sent the content.
+ * Each call returns a copy of its own.
+ */
+export const contentOf = (fulfillment: Adapter.Fulfillment): Uint8Array => {
+  const sent = forPage(fulfillment, false)
+  // Not `slice`, which shares a Node `Buffer`'s bytes
+  return new Uint8Array(sent._tag === "Fulfill" ? sent.body : fulfillment.body)
 }

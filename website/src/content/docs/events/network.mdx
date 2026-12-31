@@ -72,13 +72,14 @@ const addToCart = Effect.fn("addToCart")(function*(page: Page.Page) {
 ```
 
 - The body is copied out of the browser, so it outlives the page. A response a [route](/docs/events/routes) fulfilled
-  is read from the bytes the route sent, which Strider keeps, so it's readable even when the browser kept no copy or
-  the page canceled the load.
+  is read from the route's body, which Strider keeps, with its `Content-Encoding` decoded, so it's readable even when
+  the browser kept no copy or the page canceled the load. Firefox decodes an encoded body itself, so there an encoded
+  one is read from the browser.
 - On Firefox and WebKit, a textual response's body read from the browser, such as JavaScript or HTML, is the text the
   browser decoded, so bytes that aren't valid text in its encoding aren't returned exactly: Firefox gives a body that
   isn't valid UTF-8 as Latin-1 text, and can drop a body's final bytes when they look like an unfinished UTF-8
   character, and WebKit replaces invalid bytes and drops a byte-order mark. Chromium returns the bytes as sent, and a
-  response a route fulfilled gives a subscription the exact bytes the route sent on every browser.
+  response a route fulfilled gives the route's decoded body exactly, except where Firefox decodes it.
   [`capabilities.has("network.responseBody.textBytes")`](/docs/browsers/choosing#checking-capabilities) says which
   browsers return exact bytes when reading from the browser.
 - Collection ends with the subscription's scope or when borrowed inspect access is released; a subscription started with an expired grant fails with `TargetGone`.
@@ -88,12 +89,13 @@ const addToCart = Effect.fn("addToCart")(function*(page: Page.Page) {
     served from its cache, such as a stylesheet a reload takes from the memory cache, has no body: it fails with
     `why: "notCollected"`.
   - `MalformedBody`: the body isn't what it was read as.
-  - `Unsupported`: the browser cannot supply this body's bytes. On Firefox, a terminal response with status 301,
-    302, 303, 307, or 308 without a `Location` header fails immediately with capability
-    `"network.responseBody.terminalRedirect"`, because Firefox does not answer `network.getData` for it. Other
-    statuses remain readable, and Chromium and WebKit return these bodies normally. A response a route fulfilled
-    is read from the bytes the route sent, so it isn't refused. Followed redirect hops
-    still fail with `BodyUnavailable`, `why: "redirect"`; their final response's body can be collected.
+  - `Unsupported`: the browser cannot supply this body's bytes. On Firefox, a terminal response with status 301, 302,
+    303, 307, or 308 without a `Location` header fails immediately with capability
+    `"network.responseBody.terminalRedirect"`, because Firefox does not answer `network.getData` for it. A body over the
+    limit fails with `why: "overLimit"` instead. Other statuses remain readable, and Chromium and WebKit return these
+    bodies normally. A response a route fulfilled is read from the route's body, so it isn't refused, except where
+    Firefox decodes that body: one that isn't empty, with a `Content-Encoding` other than `identity`. Followed redirect
+    hops still fail with `BodyUnavailable`, `why: "redirect"`; their final response's body can be collected.
 - Reading a body needs [read access](/docs/pages/attaching#access-levels) to the page.
 
 The default response body limit is 10 MiB. `NetworkResponse.withBodyLimit` sets the limit that subscriptions and
@@ -153,13 +155,13 @@ const feedText = Effect.fn("feedText")(function*(page: Page.Page) {
   bodies: there the body comes whole once it has loaded. Firefox and WebKit always give it whole, as one chunk.
   `Browser.capabilities` says which (`network.bodyChunks`).
 - A streamed body isn't kept past a navigation on Chromium or WebKit: read after the page navigates away, it fails
-  with `why: "evicted"`. Firefox still has it, and a response a route fulfilled reads the route's bytes, as one
+  with `why: "evicted"`. Firefox still has it, and a response a route fulfilled gives its body as one
   chunk, on every browser. On Chromium, a response a service worker made, on a page where a decoded subscription or
   a recording also keeps bodies, is kept as it finishes loading, so it still reads after the page navigates away.
   A popup's initial document, when a service worker serves it, has no body: reading it fails with `why: "evicted"`.
 - On Chromium, a dedicated worker's script body read from the browser goes with the worker: read after the worker
   ends, it fails with `why: "evicted"`. Firefox and WebKit still have it, and a script a route fulfilled is still
-  read from the route's bytes after the worker ends.
+  read after the worker ends.
 - On WebKit, a 401 response waits for its body before arriving. On Firefox, a challenged 401 or 407 that Firefox
   declines without prompting (such as `fetch` with `credentials: "omit"`) is likewise delivered once its body ends,
   the request fails, or its page closes.

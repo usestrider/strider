@@ -116,7 +116,7 @@ export interface Fold {
    * Keeps the body a route fulfills a hop with, or forgets it when the decision wasn't applied: on the hop, or until
    * its request event comes.
    */
-  readonly fulfilled: (hop: NetworkRequest.HopId, body: Option.Option<Uint8Array>) => void
+  readonly fulfilled: (hop: NetworkRequest.HopId, fulfillment: Option.Option<Adapter.Fulfillment>) => void
   readonly lost: Deferred.Deferred<void>
 
   // Commands
@@ -254,6 +254,8 @@ interface Reports {
 export const make = Effect.fnUntraced(function*(options: {
   /** Releases a popup its opener's owner releases (`ownership.ts`). */
   readonly release: (page: Model.PageEntry, by: Scope.Scope) => Effect.Effect<void>
+  /** Starts the work of a restore from the back/forward cache (`restoration.ts`), without waiting for it. */
+  readonly restored?: ((page: Model.PageEntry, document: Model.DocumentEntry) => Effect.Effect<void>) | undefined
   /** The browser's console arguments kept for subscriptions to calls (`consoleArguments.ts`); a fresh table if absent. */
   readonly consoleArguments?: ConsoleArguments.Table | undefined
 }) {
@@ -557,12 +559,12 @@ export const make = Effect.fnUntraced(function*(options: {
   }
   // The requests routes changed before their request event came, which the event's hop takes, bounded as the hops are
   const continuedEarly = new Map<NetworkRequest.HopId, Model.ContinuedRequest>()
-  // Bodies routes fulfilled hops with before the hops' request events, bounded as the hops are
-  const fulfilledEarly = new Map<NetworkRequest.HopId, Uint8Array>()
+  // Responses routes fulfilled hops with before the hops' request events, bounded as the hops are
+  const fulfilledEarly = new Map<NetworkRequest.HopId, Adapter.Fulfillment>()
   const takeFulfilled = (hop: NetworkRequest.HopId) => {
-    const body = fulfilledEarly.get(hop)
+    const fulfillment = fulfilledEarly.get(hop)
     fulfilledEarly.delete(hop)
-    return Option.fromUndefinedOr(body)
+    return Option.fromUndefinedOr(fulfillment)
   }
   // Hops the adapter named before their request event, until the event comes or the adapter withdraws them
   const issued = new Map<NetworkRequest.HopId, Deferred.Deferred<Model.IssuedHop>>()
@@ -1635,6 +1637,8 @@ export const make = Effect.fnUntraced(function*(options: {
               }
               yield* update(document.state, (state) => ({ ...state, readiness: "complete" as const }))
             }
+            const page = document === undefined ? undefined : pages.get(document.navigable)
+            if (page !== undefined && options.restored !== undefined) yield* options.restored(page, document!)
           }
           if ("document" in fact.outcome) {
             const document = documents.get(fact.outcome.document)
@@ -2131,18 +2135,18 @@ export const make = Effect.fnUntraced(function*(options: {
         hops.get(canonicalHop(request.hop)),
         (hop) => hop.request === request || handed.has(request)
       ),
-    fulfilled: (id, body) => {
+    fulfilled: (id, fulfillment) => {
       const target = canonicalHop(id)
       const hop = hops.get(target)
       if (Option.isSome(hop)) {
-        hop.value.fulfilled = body
+        hop.value.fulfilled = fulfillment
         return
       }
-      if (Option.isNone(body) || Deferred.isDoneUnsafe(lost) || !issued.has(target)) {
+      if (Option.isNone(fulfillment) || Deferred.isDoneUnsafe(lost) || !issued.has(target)) {
         fulfilledEarly.delete(target)
         return
       }
-      fulfilledEarly.set(target, body.value)
+      fulfilledEarly.set(target, fulfillment.value)
       if (fulfilledEarly.size > maxHops) fulfilledEarly.delete(fulfilledEarly.keys().next().value!)
     },
     lost,

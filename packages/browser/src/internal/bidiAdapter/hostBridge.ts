@@ -294,9 +294,25 @@ export const prepare = Effect.fnUntraced(
       }
       bridge.ended(realm.id, reason)
     }
+    const connect = (realm: RealmEntry) =>
+      closed || realm.ended || realm.world._tag !== "Main" || realm.navigable === undefined ||
+        !Declarations.covers(scope, placement(realm.navigable))
+        ? Effect.void
+        : sendInRealm(
+          state,
+          realm,
+          Script.callFunction({
+            functionDeclaration: `(send) => { globalThis[${JSON.stringify(bridge.name)}] = send }`,
+            target: { realm: realm.bidi },
+            arguments: [channel(bridge)],
+            awaitPromise: false
+          }),
+          () => !closed
+        ).pipe(Effect.asVoid, Effect.mapError(Adapter.protocolError))
     yield* Effect.acquireRelease(
       Effect.sync(() => {
         state.realmEnds.add(ended)
+        if (bridge.reconnects === true) state.hostBridges.add(connect)
         const table = flushers ??= new WeakMap()
         let list = table.get(state)
         if (list === undefined) {
@@ -337,6 +353,7 @@ export const prepare = Effect.fnUntraced(
           pendingDeliveries.clear()
           for (const [bidi, handles] of toDisown) disownHandles(state, bidi, handles)
           state.realmEnds.delete(ended)
+          state.hostBridges.delete(connect)
           const list = flushers?.get(state)
           if (list !== undefined) {
             list.delete(flushOnDelivered)
@@ -348,21 +365,11 @@ export const prepare = Effect.fnUntraced(
     if (closed) return
     for (const realm of state.realms.values()) {
       if (closed) return
-      if (
-        realm.ended || realm.world._tag !== "Main" || realm.navigable === undefined ||
-        !Declarations.covers(scope, placement(realm.navigable))
-      ) continue
-      yield* sendInRealm(
-        state,
-        realm,
-        Script.callFunction({
-          functionDeclaration: `(send) => { globalThis[${JSON.stringify(bridge.name)}] = send }`,
-          target: { realm: realm.bidi },
-          arguments: [channel(bridge)],
-          awaitPromise: false
-        }),
-        () => !closed
-      ).pipe(Effect.mapError(Adapter.protocolError))
+      yield* connect(realm)
     }
   }
 )
+
+/** Gives a restored realm the channel of each host bridge that reconnects. */
+export const reconnect = (state: State, realm: RealmEntry): Effect.Effect<void> =>
+  Effect.forEach(state.hostBridges, (connect) => Effect.ignore(connect(realm)), { discard: true })

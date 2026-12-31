@@ -17,6 +17,7 @@ import * as Fiber from "effect/Fiber"
 import * as Headers from "effect/http/Headers"
 import * as Option from "effect/Option"
 import * as Scope from "effect/Scope"
+import type * as Adapter from "../src/internal/adapter.ts"
 import * as Fold from "../src/internal/fold.ts"
 import * as Handles from "../src/internal/handles.ts"
 import type * as Runtime from "../src/internal/runtime.ts"
@@ -38,6 +39,8 @@ const request = (id: number, initiator: NetworkRequest.Initiator) =>
     wallTime: 0,
     at: 0 as NetworkRequest.NetworkRequest["at"]
   })
+
+const fulfillment = (body: Uint8Array): Adapter.Fulfillment => ({ _tag: "Fulfill", status: 200, headers: {}, body })
 
 describe("Request header lifetime", () => {
   it.effect("settles an already-retained waiter when the unfinished hop is evicted", () =>
@@ -420,15 +423,15 @@ describe("Early fulfilled body lifetime", () => {
       const pending = request(0, { _tag: "Unattributed" })
       const body = new TextEncoder().encode("still pending")
       yield* fold.sink({ _tag: "HopIssued", hop: pending.hop })
-      fold.fulfilled(pending.hop, Option.some(body))
+      fold.fulfilled(pending.hop, Option.some(fulfillment(body)))
       for (let id = 1; id <= Fold.maxHops; id++) {
         const abandoned = request(id, { _tag: "Unattributed" })
         yield* fold.sink({ _tag: "HopIssued", hop: abandoned.hop })
-        fold.fulfilled(abandoned.hop, Option.some(new Uint8Array([id % 256])))
+        fold.fulfilled(abandoned.hop, Option.some(fulfillment(new Uint8Array([id % 256]))))
         yield* fold.sink({ _tag: "HopWithdrawn", hop: abandoned.hop, targetClosed: true })
       }
       yield* fold.sink({ _tag: "RequestSent", request: pending })
-      assert.deepStrictEqual(Option.getOrThrow(fold.hop(pending.hop)).fulfilled, Option.some(body))
+      assert.deepStrictEqual(Option.getOrThrow(fold.hop(pending.hop)).fulfilled, Option.some(fulfillment(body)))
     }))
 
   it.effect("ignores late fold.fulfilled for unissued or withdrawn hops without evicting pending bodies", () =>
@@ -437,22 +440,22 @@ describe("Early fulfilled body lifetime", () => {
       const pending = request(0, { _tag: "Unattributed" })
       const body = new TextEncoder().encode("still pending")
       yield* fold.sink({ _tag: "HopIssued", hop: pending.hop })
-      fold.fulfilled(pending.hop, Option.some(body))
+      fold.fulfilled(pending.hop, Option.some(fulfillment(body)))
       for (let id = 1; id <= Fold.maxHops + 5; id++) {
         const unissued = request(id, { _tag: "Unattributed" })
-        fold.fulfilled(unissued.hop, Option.some(new Uint8Array([1])))
+        fold.fulfilled(unissued.hop, Option.some(fulfillment(new Uint8Array([1]))))
       }
       for (let id = Fold.maxHops + 6; id <= Fold.maxHops * 2 + 10; id++) {
         const withdrawn = request(id, { _tag: "Unattributed" })
         yield* fold.sink({ _tag: "HopIssued", hop: withdrawn.hop })
         yield* fold.sink({ _tag: "HopWithdrawn", hop: withdrawn.hop, targetClosed: false })
-        fold.fulfilled(withdrawn.hop, Option.some(new Uint8Array([2])))
+        fold.fulfilled(withdrawn.hop, Option.some(fulfillment(new Uint8Array([2]))))
       }
       const unissuedLater = request(1, { _tag: "Unattributed" })
       yield* fold.sink({ _tag: "RequestSent", request: unissuedLater })
       assert.isTrue(Option.isNone(Option.getOrThrow(fold.hop(unissuedLater.hop)).fulfilled))
       yield* fold.sink({ _tag: "RequestSent", request: pending })
-      assert.deepStrictEqual(Option.getOrThrow(fold.hop(pending.hop)).fulfilled, Option.some(body))
+      assert.deepStrictEqual(Option.getOrThrow(fold.hop(pending.hop)).fulfilled, Option.some(fulfillment(body)))
     }))
 
   it.effect("drops early fulfilled bodies when HopIssued overflows maxHops", () =>
@@ -460,7 +463,7 @@ describe("Early fulfilled body lifetime", () => {
       const fold = yield* Fold.make({ release: () => Effect.void })
       const overflowed = request(0, { _tag: "Unattributed" })
       yield* fold.sink({ _tag: "HopIssued", hop: overflowed.hop })
-      fold.fulfilled(overflowed.hop, Option.some(new TextEncoder().encode("dropped")))
+      fold.fulfilled(overflowed.hop, Option.some(fulfillment(new TextEncoder().encode("dropped"))))
       for (let id = 1; id <= Fold.maxHops; id++) {
         yield* fold.sink({ _tag: "HopIssued", hop: request(id, { _tag: "Unattributed" }).hop })
       }
@@ -489,7 +492,7 @@ describe("Provisional hop adoption", () => {
       }
       yield* fold.sink({ _tag: "HopIssued", hop: provisional })
       const issued = Option.getOrThrow(fold.issuedHop(provisional))
-      fold.fulfilled(provisional, Option.some(body))
+      fold.fulfilled(provisional, Option.some(fulfillment(body)))
       yield* fold.continued(provisional, continued)
       yield* fold.sink({ _tag: "RequestSent", request: real, adopted: provisional })
 
@@ -499,7 +502,7 @@ describe("Provisional hop adoption", () => {
       const kept = Option.getOrThrow(fold.hop(real.hop))
       assert.strictEqual(settled.hop, kept)
       assert.strictEqual(Option.getOrThrow(fold.hop(provisional)), kept)
-      assert.deepStrictEqual(kept.fulfilled, Option.some(body))
+      assert.deepStrictEqual(kept.fulfilled, Option.some(fulfillment(body)))
       assert.deepStrictEqual((yield* kept.state.get).continued, Option.some(continued))
 
       const response = new NetworkResponse.NetworkResponse({
@@ -550,7 +553,7 @@ describe("Provisional hop adoption", () => {
         })
       }
       const kept = Option.getOrThrow(fold.hop(first.hop))
-      const body = Option.some(new TextEncoder().encode("first route"))
+      const body = Option.some(fulfillment(new TextEncoder().encode("first route")))
       fold.fulfilled(provisional, body)
       assert.deepStrictEqual(kept.fulfilled, body)
     }))
@@ -642,8 +645,8 @@ describe("Provisional hop adoption", () => {
       yield* fold.sink({ _tag: "HopIssued", hop: provisional })
       yield* fold.sink({ _tag: "RequestSent", request: real, adopted: provisional })
 
-      fold.fulfilled(provisional, Option.some(body))
-      assert.deepStrictEqual(Option.getOrThrow(fold.hop(real.hop)).fulfilled, Option.some(body))
+      fold.fulfilled(provisional, Option.some(fulfillment(body)))
+      assert.deepStrictEqual(Option.getOrThrow(fold.hop(real.hop)).fulfilled, Option.some(fulfillment(body)))
       // Rollback clears the fulfilled body on the real hop.
       fold.fulfilled(provisional, Option.none())
       assert.isTrue(Option.isNone(Option.getOrThrow(fold.hop(real.hop)).fulfilled))

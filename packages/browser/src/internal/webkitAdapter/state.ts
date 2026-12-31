@@ -286,12 +286,7 @@ export const reportingGone =
       const gone = (reason: L1Target.CloseReason) => Kit.gone({ _tag: "Page", id: page.id }, reason)
       const targetGone = Kit.isTargetGone(error)
       if (!targetGone && error.reason._tag !== "Rejected") return Effect.fail(failure)
-      if (
-        error.reason._tag === "SessionEnded" &&
-        (error.reason.why === "connectionLost" || error.reason.why === "modelUnavailable")
-      ) {
-        return Effect.fail(gone(state.endedPages.get(page.id) ?? Kit.sessionEndReason(state, error)!))
-      }
+      if (Kit.isLost(error)) return Effect.fail(Kit.goneLost(page.id, state, state.endedPages.get(page.id), error))
       return Effect.flatMap(known(state, page), (reason) =>
         Effect.fail(
           reason !== undefined

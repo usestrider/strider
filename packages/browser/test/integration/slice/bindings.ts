@@ -1,6 +1,6 @@
 /** Host bindings through the public API, one case per rule, on every backend. */
 import { assert, describe, layer } from "@effect/vitest"
-import { Binding, Browser, Expect, NetworkRequestEnd, Popup, Reason, Route } from "@usestrider/browser"
+import { Binding, Browser, Dialog, Expect, NetworkRequestEnd, PageNavigation, Popup, Reason, Route } from "@usestrider/browser"
 import type { Page } from "@usestrider/browser"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
@@ -12,8 +12,10 @@ import type * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import * as Schema from "effect/Schema"
 import * as Scope from "effect/Scope"
+import * as Protocol from "../../../src/protocol/Protocol.ts"
 import { site } from "../adapter/harness.ts"
 import { fullySupports, supports } from "./capabilities.ts"
+import { leaveFromPage } from "./leaveFromPage.ts"
 import * as SharedContext from "./sharedContext.ts"
 import { newPage } from "./sharedContext.ts"
 
@@ -35,6 +37,25 @@ const outcome = (page: Page.Page, name: string, args: ReadonlyArray<unknown>) =>
     [name, args] as const
   )
 const timeout = 60_000
+
+/**
+ * Loads a page of `origin` holding a same-site iframe and a cross-site one. Returns what runs a function in the main
+ * world of each of the three documents, in that order.
+ */
+const framed = Effect.fnUntraced(function*(page: Page.Page, origin: string, crossSite: string) {
+  const same = fixtureUrl(origin, "<p>same</p>")
+  const cross = fixtureUrl(crossSite, "<p>cross</p>")
+  yield* page.goto(
+    fixtureUrl(origin, `<iframe id="same" src="${same}"></iframe><iframe id="cross" src="${cross}"></iframe>`),
+    { waitUntil: "load" }
+  )
+  return Effect.fnUntraced(function*(run: () => string | Promise<string>) {
+    const inPage = yield* page.evaluateInMainWorld(run)
+    const inSame = yield* (yield* page.frame(page.locator("#same")).resolve).evaluateInMainWorld(run)
+    const inCross = yield* (yield* page.frame(page.locator("#cross")).resolve).evaluateInMainWorld(run)
+    return [inPage, inSame, inCross]
+  })
+})
 
 export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unknown>) =>
   describe(`${name} bindings`, () => {
@@ -361,6 +382,201 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
           assert.strictEqual(yield* outcome(page, "add", [4, 5]), "resolved 9")
         }).pipe(Effect.scoped))
 
+      if (name === "Firefox") {
+        it.effect("a restored page still hides a WebSocket route's channel", () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const page = yield* newPage
+            const route = yield* page.routeWebSocket("**/ws", () => Effect.never, {
+              implementation: "script",
+              timing: "bestEffort"
+            })
+            yield* page.goto(fixtureUrl(origin, "one"), { waitUntil: "load" })
+            const channels = page.evaluateInMainWorld(() =>
+              Object.getOwnPropertyNames(window).filter((key) => key.startsWith("__strider_ws_")).length
+            )
+            assert.strictEqual(yield* channels, 0)
+            yield* leaveFromPage(page, fixtureUrl(origin, "other"))
+            assert.strictEqual(Option.getOrThrow(yield* page.back())._tag, "Restored")
+            const restored = yield* channels
+            yield* route.remove
+            assert.deepStrictEqual([restored, yield* channels], [0, 0])
+          }).pipe(Effect.scoped))
+      }
+
+      it.effect("closing a binding's scope during installation leaves no function on the page", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* newPage
+          yield* page.goto(fixtureUrl(origin, "one"), { waitUntil: "load" })
+          const scope = yield* Scope.make()
+          const installing = yield* page.exposeBinding("late", numbers, ([a, b]) => Effect.succeed(a + b)).pipe(
+            Scope.provide(scope),
+            Effect.exit,
+            Effect.forkChild({ startImmediately: true })
+          )
+          yield* Scope.close(scope, Exit.void)
+          yield* Fiber.join(installing)
+          assert.strictEqual(yield* page.evaluateInMainWorld(() => typeof (window as any).late), "undefined")
+          // Nor does a later document get it
+          yield* page.goto(fixtureUrl(origin, "two"), { waitUntil: "load" })
+          assert.strictEqual(yield* page.evaluateInMainWorld(() => typeof (window as any).late), "undefined")
+        }).pipe(Effect.scoped))
+
+      it.effect("an iframe opened while a binding's scope closes loses the binding", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* newPage
+          yield* page.goto(fixtureUrl(origin, "one"), { waitUntil: "load" })
+          const scope = yield* Scope.make()
+          const started = yield* Deferred.make<void>()
+          yield* page.exposeBinding("late", numbers, () =>
+            Deferred.succeed(started, undefined).pipe(Effect.andThen(Effect.never))).pipe(Scope.provide(scope))
+          yield* page.evaluateInMainWorld(() => {
+            // Removal rejects the waiting call, so its catch opens the frame during cleanup.
+            ;(window as any).late(1, 2).catch(() => {
+              document.body.appendChild(document.createElement("iframe"))
+            })
+          })
+          yield* Deferred.await(started)
+          yield* Scope.close(scope, Exit.void)
+          assert.strictEqual(
+            yield* page.evaluateInMainWorld(() =>
+              typeof (window.frames[0] as any).late
+            ),
+            "undefined"
+          )
+        }).pipe(Effect.scoped))
+
+      // WebKit refuses `page.back()`.
+      if (name !== "WebKit") {
+        it.effect("a restored page and its iframes get a binding added while the page was cached", () =>
+          Effect.gen(function*() {
+            const { crossSite, origin } = yield* site
+            const page = yield* newPage
+            yield* page.exposeBinding("kept", numbers, ([a, b]) => Effect.succeed(a * b))
+            const inEach = yield* framed(page, origin, crossSite)
+            yield* page.evaluateInMainWorld(() => {
+              addEventListener("pageshow", () => {
+                const global = window as any
+                global.seen = typeof global.add
+                global.early = global.kept(3, 4)
+              })
+            })
+            yield* leaveFromPage(page, fixtureUrl(origin, "other"))
+            yield* page.exposeBinding("add", numbers, ([a, b]) => Effect.succeed(a + b))
+            assert.strictEqual(Option.getOrThrow(yield* page.back())._tag, "Restored")
+            // The page's own `pageshow` runs before the added binding arrives, and its call of the kept one is answered
+            assert.deepStrictEqual(
+              yield* page.evaluateInMainWorld(async () => [(window as any).seen, await (window as any).early]),
+              ["undefined", 12]
+            )
+            assert.deepStrictEqual(
+              yield* inEach(() => (window as any).kept(2, 3).then(String) as Promise<string>),
+              ["6", "6", "6"]
+            )
+            const got = yield* inEach(() => {
+              const add = (window as any).add
+              return add === undefined ? "undefined" : add(2, 3).then((sum: number) => `resolved ${sum}`) as string
+            })
+            // The page, its same-site iframe and its cross-site iframe
+            assert.deepStrictEqual(got, ["resolved 5", "resolved 5", "resolved 5"])
+          }).pipe(Effect.scoped))
+
+        it.effect("a restored page and its iframes lose a binding removed while the page was cached", () =>
+          Effect.gen(function*() {
+            const { crossSite, origin } = yield* site
+            const page = yield* newPage
+            const started = yield* Deferred.make<void>()
+            let calls = 0
+            const registration = yield* page.exposeBinding(
+              "wait",
+              numbers,
+              () =>
+                Effect.suspend(() => ++calls === 3 ? Deferred.succeed(started, undefined) : Effect.void).pipe(
+                  Effect.andThen(Effect.never)
+                )
+            )
+            const inEach = yield* framed(page, origin, crossSite)
+            yield* inEach(() => {
+              ;(window as any).waiting = (window as any).wait(1, 2).then(
+                () => "resolved",
+                (error: Error) => `rejected ${error.message}`
+              )
+              return "called"
+            })
+            yield* Deferred.await(started)
+            // The page's Number is itself a binding when the restored document drops its old bindings.
+            const number = yield* page.exposeBinding("Number", numbers, ([a]) => Effect.succeed(a))
+            yield* leaveFromPage(page, fixtureUrl(origin, "other"))
+            yield* registration.remove
+            yield* number.remove
+            // One that came and went while the page was cached leaves nothing in it
+            const passing = yield* page.exposeBinding("passing", numbers, ([a]) => Effect.succeed(a))
+            yield* passing.remove
+            assert.strictEqual(Option.getOrThrow(yield* page.back())._tag, "Restored")
+            const got = yield* inEach(() =>
+              Promise.race([
+                (window as any).waiting as Promise<string>,
+                new Promise<string>((resolve) => setTimeout(resolve, 1000, "still waiting"))
+              ]).then((call) => {
+                const held = Object.getOwnPropertySymbols(window).filter((key) =>
+                  Symbol.keyFor(key)?.startsWith("strider.binding.")
+                )
+                return `${typeof (window as any).wait}, call ${call}, ${held.length} held`
+              })
+            )
+            // No document holds anything of a binding removed
+            const removed = `undefined, call rejected Binding "wait" was removed, 0 held`
+            // The page, its same-site iframe and its cross-site iframe
+            assert.deepStrictEqual(got, [removed, removed, removed])
+          }).pipe(Effect.scoped))
+
+        it.effect("a page global that cannot be replaced leaves other bindings available on restore", () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const page = yield* newPage
+            const html = "<script>Object.defineProperty(window, \"existing\", { value: 42 })</script>"
+            yield* page.goto(fixtureUrl(origin, html), { waitUntil: "load" })
+            yield* leaveFromPage(page, fixtureUrl(origin, "other"))
+            yield* page.exposeBinding("existing", numbers, ([a]) => Effect.succeed(a))
+            yield* page.exposeBinding("add", numbers, ([a, b]) => Effect.succeed(a + b))
+            assert.strictEqual(Option.getOrThrow(yield* page.back())._tag, "Restored")
+            assert.strictEqual(yield* page.evaluateInMainWorld(() => typeof (window as any).add), "function")
+            assert.strictEqual(yield* outcome(page, "add", [2, 3]), "resolved 5")
+          }).pipe(Effect.scoped))
+
+        it.effect("a restored page gets a context's binding exposed again under its name while cached", () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const context = yield* Browser.newContext()
+            const page = yield* context.newPage
+            const first = yield* context.exposeBinding("combine", numbers, ([a, b]) => Effect.succeed(a + b))
+            yield* page.goto(fixtureUrl(origin, "<p>one</p>"), { waitUntil: "load" })
+            yield* page.evaluateInMainWorld(() => {
+              ;(window as any).before = (window as any).combine
+            })
+            yield* leaveFromPage(page, fixtureUrl(origin, "other"))
+            yield* first.remove
+            yield* context.exposeBinding("combine", numbers, ([a, b]) => Effect.succeed(a * b))
+            // A restore the page starts itself. Firefox 158 reports none that Strider can follow.
+            if (name === "Chromium") {
+              const restored = yield* PageNavigation.next(page, { url: "**" })
+              yield* page.evaluateInMainWorld(() => history.back())
+              assert.strictEqual((yield* restored)._tag, "Restored")
+            } else {
+              assert.strictEqual(Option.getOrThrow(yield* page.back())._tag, "Restored")
+            }
+            // Nothing waits for a restore the page started, so the page waits for its new function
+            const got = yield* page.evaluateInMainWorld(async () => {
+              const global = window as any
+              while (global.combine === global.before) await new Promise((resolve) => setTimeout(resolve, 10))
+              return await global.combine(2, 3)
+            })
+            assert.strictEqual(got, 6)
+          }).pipe(Effect.scoped))
+      }
+
       it.effect("lives in the main world only, not in workers", () =>
         Effect.gen(function*() {
           const served = yield* site
@@ -611,6 +827,59 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
             ["undefined", "undefined"]
           )
         })))
+
+      it.effect("a cross-site iframe navigating as a binding is removed loses the binding", () =>
+        Effect.gen(function*() {
+          const { crossSite, origin } = yield* site
+          const context = yield* Browser.newContext()
+          const page = yield* context.newPage
+          yield* page.goto(fixtureUrl(origin, "one"), { waitUntil: "load" })
+          const registration = yield* context.exposeBinding("late", numbers, ([a, b]) => Effect.succeed(a + b))
+          const opening = yield* context.newPage.pipe(Effect.forkScoped)
+          yield* page.evaluateInMainWorld((url) => {
+            const frame = document.createElement("iframe")
+            frame.src = url
+            document.body.append(frame)
+          }, fixtureUrl(crossSite, "<p>loaded</p>"))
+          yield* registration.remove
+          const other = yield* Fiber.join(opening)
+          assert.strictEqual(yield* other.evaluateInMainWorld(() => typeof (window as any).late), "undefined")
+          const frame = page.frame(page.locator("iframe"))
+          yield* Expect.toHaveText(frame.locator("p"), "loaded")
+          assert.strictEqual(
+            yield* (yield* frame.resolve).evaluateInMainWorld(() => typeof (window as any).late),
+            "undefined"
+          )
+        }).pipe(Effect.scoped))
+
+      it.effect("removing a context binding waits once for a page with a dialog and takes it from the other pages", () =>
+        Effect.gen(function*() {
+          const context = yield* Browser.newContext()
+          const page = yield* context.newPage
+          const other = yield* context.newPage
+          const binding = yield* context.exposeBinding("sum", numbers, ([a, b]) => Effect.succeed(a + b))
+          const shown = yield* Deferred.make<void>()
+          const decide = yield* Deferred.make<void>()
+          yield* Dialog.handle(page, (dialog) =>
+            Deferred.succeed(shown, undefined).pipe(
+              Effect.andThen(Deferred.await(decide)),
+              Effect.andThen(Dialog.dismissAll(dialog))
+            ))
+          const alerting = yield* page.evaluateInMainWorld(() => alert("Wait")).pipe(Effect.forkScoped)
+          yield* Deferred.await(shown)
+          const start = performance.now()
+          yield* binding.remove
+          const elapsed = performance.now() - start
+          yield* Deferred.succeed(decide, undefined)
+          yield* Fiber.join(alerting)
+          const remaining = yield* other.evaluateInMainWorld(() => typeof (window as any).sum)
+          const blocked = yield* page.evaluateInMainWorld(() => typeof (window as any).sum)
+          // Chromium can wait for two commands to unregister the declaration, WebKit one, then one to delete
+          // the function. Listing the page's documents must not spend another command timeout.
+          assert.isBelow(elapsed, name === "Chromium" ? 3500 : 2500, `other page still has ${remaining}`)
+          assert.strictEqual(remaining, "undefined")
+          assert.strictEqual(blocked, "undefined")
+        }).pipe(Effect.scoped, Protocol.withCommandTimeout("1 second")))
 
       it.effect("a context binding is there before the page's scripts, in popups and in cross-site frames", () =>
         Effect.scoped(Effect.gen(function*() {

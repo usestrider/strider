@@ -1447,9 +1447,16 @@ unusable entries and callbacks alive. This is a correctness rule, not an observa
 An action races its page's end only until its input may have reached the browser; from then, the input's answer is the
 action's outcome. So a click whose release runs `window.close()` completes, and the page reports its close, while input
 the browser refused because its page had already gone (Firefox's `NoSuchFrame`, a CDP session that ended before the
-release was written) fails with `TargetGone` and the page's reason. Chromium never answers a release whose page it
+gesture's own last event was written) fails with `TargetGone` and the page's reason. Only the page's own end counts: a
+lost connection or model fails the call with that reason however much of the input was answered, since a remote browser
+may still run the page with a key held. Chromium never answers a release whose page it
 closes, so a release written before the page's session ended counts as delivered, even with modifiers still to be put
-back, which isn't part of the gesture's own input. A crashed iframe is no evidence that input landed, since its session
+back, which isn't part of the gesture's own input. A key press's last event of its own is its key down there, not its
+release: the release is written only once the key down is answered, and a page that its `keydown` closes can end the
+session with no answer. A release sent alone is its own, and a character of several strokes is delivered at its last key
+down. Firefox and stock WebKit close such a page before the release, and the press can fail there. Writing the release
+together with the key down was rejected, since a `keydown` handler that opens a dialog, moves the focus, or navigates
+would change where the release goes. A crashed iframe is no evidence that input landed, since its session
 stays open, except under a call's last command. Firefox runs a command's actions one at a time and refuses the whole
 command where the page closed partway, in the same words as for a page already gone. So
 a touch's end goes in a command of its own, sent once the touch down is answered: that answer says the touch landed.
@@ -3066,8 +3073,12 @@ for a subscription that asks ([Pay for what you use](#pay-for-what-you-use)), an
 rather than hanging, so a body the browser dropped reads as an error. Unlike one, no deadline bounds it, since a body
 that never ends is what it is for. On Chromium, chunks come from a buffer in the renderer that keeping bodies past a
 navigation turns off, so a streamed collection doesn't keep them past one, and a page where another collection does
-reads its streamed bodies whole at their end. None of this applies to a response a route fulfilled: its body is the
-bytes the route sent, kept with its hop and read as one chunk whatever the browser kept. Rejected: a late
+reads its streamed bodies whole at their end. A response a route fulfilled gives its body from
+the route where Strider sent the browser the content itself (no `Content-Encoding`, or one the CDP or WebKit adapter
+decoded), kept with its hop and read as one chunk whatever the browser kept. Where the browser decodes it, as Firefox
+does, the body is read from the browser as a server's is: only Firefox knows what the page read, since it takes the
+first of two gzip members and a missing trailer where Node does not. Rejected: decoding on the host for every
+browser, which records content the page never read. Rejected: a late
 `NetworkResponse.body(target, response)` read of any delivered response, which would need every body kept without a
 subscription asking for it.
 

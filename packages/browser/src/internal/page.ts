@@ -485,7 +485,10 @@ export const navigateIn = <E>(
     ).pipe(Effect.mapError((error) => target.error(operation, error.reason, id)))
     const reached = yield* Navigated.reached(model, result, waitUntil, Option.some(budget.at))
     if (reached._tag === "Deadline") {
-      return yield* Effect.fail(record.timeout(Option.some(`The document committed but didn't reach ${waitUntil}`)))
+      const hint = result._tag === "Restored"
+        ? "The page was restored but wasn't brought up to date in time"
+        : `The document committed but didn't reach ${waitUntil}`
+      return yield* Effect.fail(record.timeout(Option.some(hint)))
     }
     if (yield* Navigated.detached(model, target.entry, result, reached)) return yield* detached
     return Option.some(result)
