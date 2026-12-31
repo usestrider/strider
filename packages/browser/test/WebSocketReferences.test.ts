@@ -1,5 +1,5 @@
 import { assert, it } from "@effect/vitest"
-import { Browser, type Page, Target, type UserContext } from "@usestrider/browser"
+import { Browser, type Dialog, type Page, Target, type UserContext } from "@usestrider/browser"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
@@ -282,6 +282,42 @@ for (const kind of ["route", "observation"] as const) {
             adapter.log.push("round trip")
           })
       }
+    )
+  })
+
+  it.effect(`doesn't wait to remove a WebSocket ${kind} for a document with a dialog open`, () => {
+    const adapter = unanswered(1)
+    return harness(
+      (_bridge, emit) =>
+        Effect.gen(function*() {
+          const page = yield* Browser.newPage()
+          const scope = yield* Scope.make()
+          const fiber = yield* observeOrRoute(page, kind).pipe(Scope.provide(scope), Effect.forkChild)
+          yield* Deferred.await(adapter.sent)
+          // Installing opened it, so the document answers only once it is closed
+          yield* emit({
+            _tag: "ObligationOpened",
+            obligation: "installing" as Adapter.ObligationId,
+            subject: {
+              _tag: "Prompt",
+              prompt: "installing" as Dialog.PromptId,
+              page: page.id,
+              kind: "alert",
+              message: "",
+              defaultValue: ""
+            }
+          })
+          yield* settle
+          const ending = yield* Scope.close(scope, Exit.void).pipe(Effect.forkChild)
+          yield* settle
+          assert.isDefined(ending.pollUnsafe(), "the removal waited for the document")
+          yield* adapter.answer
+          yield* Fiber.await(fiber)
+          yield* settle
+          assert.deepStrictEqual(adapter.log, ["install 1", "remove 1"])
+        }),
+      adapter.evaluate,
+      { realm: adapter.realm }
     )
   })
 

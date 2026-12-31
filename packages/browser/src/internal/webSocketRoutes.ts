@@ -241,7 +241,8 @@ export const installation = (runtime: Runtime.Runtime, options: {
       }),
     /**
      * Waits, for the removal, for the step under way, as long as for the reply to a command and no longer than
-     * `budget`. Gives the page of one that hasn't answered by then.
+     * `budget`, and not at all for a document with a dialog open, which can't answer under it. Gives the page of one
+     * that hasn't answered by then.
      */
     settled: Effect.gen(function*() {
       const step = underWay
@@ -250,7 +251,8 @@ export const installation = (runtime: Runtime.Runtime, options: {
         return undefined
       }
       const clock = yield* BrowserClock.CurrentClock
-      const millis = Math.min(options.budget, Duration.toMillis(yield* Protocol.CommandTimeout))
+      const blocked = step.page !== undefined && Option.isSome((yield* step.page.state.get).dialog)
+      const millis = blocked ? 0 : Math.min(options.budget, Duration.toMillis(yield* Protocol.CommandTimeout))
       const answered = yield* Deferred.await(step.done).pipe(BrowserClock.timeoutOn(clock, millis))
       passed = true
       return Option.isNone(answered) ? step.page : undefined
