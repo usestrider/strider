@@ -88,9 +88,7 @@ const refusedInspect = (tab: Page.ObservedPage) =>
   Effect.scoped(tab.inspect).pipe(
     Deadline.within("1 second"),
     Effect.flip,
-    Effect.map((error) =>
-      assert(error._tag === "PageError" && error.reason._tag === "PromptBlocking", String(error))
-    )
+    Effect.map((error) => assert(error._tag === "PageError" && error.reason._tag === "PromptBlocking", String(error)))
   )
 
 describe("Chromium connected frames", () => {
@@ -344,21 +342,27 @@ describe("Chromium connected frames", () => {
         const framedAlert = Effect.fnUntraced(function*(name: string, ...steps: ReadonlyArray<string>) {
           const tab = yield* openTab(name)
           const inner = steps.reduceRight(
-            (child, origin) => fixtureUrl(origin, child === "" ? `<script>alert("x")</script>` : frame(child)),
+            (child, origin) =>
+              fixtureUrl(origin, child === "" ? `<script>alert("x")</script>` : frame(child)),
             ""
           )
           const control = yield* tab.control
-          yield* control.evaluateInMainWorld((url) => {
+          yield* control.evaluateInMainWorld(({ sandboxed, url }) => {
             setTimeout(() => {
-              document.querySelector("iframe")!.src = url
+              const iframe = document.querySelector("iframe")!
+              // An opaque origin, which Chromium runs in a process of its own
+              if (sandboxed) iframe.setAttribute("sandbox", "allow-scripts allow-modals")
+              iframe.src = url
             }, 0)
-          }, inner)
+          }, { sandboxed: name === "sandboxed", url: inner })
           yield* control.status.waitFor((status) => status._tag === "Open" && Option.isSome(status.prompt))
           return tab
         })
         // A same-site one blocks the page's process, out of process or not
         yield* refusedInspect(yield* framedAlert("same-site", origin))
         yield* refusedInspect(yield* framedAlert("nested", crossSite, origin))
+        // A sandboxed one of the page's own site runs apart from it
+        yield* Effect.scoped((yield* framedAlert("sandboxed", origin)).inspect).pipe(Deadline.within("2 seconds"))
         // A cross-site iframe runs in another process, so its alert leaves the page's world to be made. Last, since
         // other tabs' iframes of that site may share the process it blocks
         yield* Effect.scoped((yield* framedAlert("cross-site", crossSite)).inspect).pipe(Deadline.within("2 seconds"))

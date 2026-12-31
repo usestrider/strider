@@ -81,8 +81,8 @@ it.effect("an evaluation that waits for its world past its deadline names the di
  * Runs `inspect`, with 1 second, on a tab the connection didn't open, whose world the browser hasn't made, and opens
  * an alert once it has asked for the world. The browser then makes it only where the dialog doesn't hold it.
  */
-const inspected = (options: { readonly dialogs: "leaveOpen" | "handled"; readonly held: boolean }) =>
-  Effect.gen(function*() {
+const inspected = Effect.fnUntraced(
+  function*(options: { readonly dialogs: "leaveOpen" | "handled"; readonly held: boolean }) {
     const asked = yield* Deferred.make<void>()
     const made = yield* Deferred.make<Target.RealmId>()
     const clock = BrowserClock.fromClock(yield* Effect.service(Clock.Clock))
@@ -123,7 +123,8 @@ const inspected = (options: { readonly dialogs: "leaveOpen" | "handled"; readonl
       yield* TestClock.adjust("1 second")
       return yield* Fiber.join(pending)
     })).pipe(Effect.provide(layer), Effect.provideService(BrowserClock.CurrentClock, clock))
-  })
+  }
+)
 
 it.effect("inspect fails with PromptBlocking when a dialog nothing decides keeps its world from being made", () =>
   Effect.gen(function*() {

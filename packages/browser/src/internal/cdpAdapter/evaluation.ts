@@ -24,6 +24,7 @@ import * as BrowserClock from "../browserClock.ts"
 import * as ConsoleFormat from "../consoleFormat.ts"
 import * as EpochTime from "../epochTime.ts"
 import * as Argument from "../evaluationArgument.ts"
+import { siteOfFrame } from "../frameSite.ts"
 import * as Groups from "../objectGroups.ts"
 import * as Operation from "../operation.ts"
 import * as ProtocolClient from "../protocolClient.ts"
@@ -1119,6 +1120,34 @@ export const realm = Effect.fnUntraced(function*(state: State, id: L1Target.Docu
   }
   return entry.id
 })
+
+/** Whether a frame's document has an opaque origin, as a sandboxed iframe's does: its context's origin says so. */
+const opaqueOrigin = (frame: FrameEntry) =>
+  [...frame.document?.realms ?? []].some((realm) =>
+    !realm.ended && realm.target === frame.owner && (realm.origin === "://" || realm.origin === "null")
+  )
+
+/**
+ * Whether a frame that opened a dialog blocks the process that runs `frame`. Its own session does. Another session
+ * shares that process when it is of the same site, unless its origin is opaque, which Chromium isolates.
+ */
+const blocks = (opener: FrameEntry, frame: FrameEntry) =>
+  opener.owner === frame.owner || (!opaqueOrigin(opener) && siteOfFrame(opener) === siteOfFrame(frame))
+
+/**
+ * Chromium makes no world in a process a dialog blocks. Every dialog is reported on the page's session, so the frame
+ * that opened it says which process that is. A dialog whose frame isn't known counts as blocking.
+ */
+export const worldHeld = (state: State, id: L1Target.DocumentId, world: Adapter.World) => {
+  const document = state.documents.get(id)
+  if (document === undefined || [...document.realms].some((realm) => !realm.ended && matchesWorld(realm, world))) {
+    return false
+  }
+  return [...state.obligations.values()].some((obligation) =>
+    obligation._tag === "Prompt" && obligation.target.page === document.frame.page &&
+    (obligation.frame === undefined || blocks(obligation.frame, document.frame))
+  )
+}
 
 const runEvaluate = Effect.fnUntraced(function*(
   state: State,

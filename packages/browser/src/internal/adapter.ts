@@ -1479,6 +1479,12 @@ export interface AdapterConnection {
    */
   readonly realm: (document: Target.DocumentId, world: World) => Effect.Effect<Target.RealmId, AdapterError>
   /**
+   * Whether an open dialog keeps the browser from making a document's world until it closes: the world doesn't exist,
+   * and the dialog blocks the process that would make it. Never where the browser makes worlds under a dialog, or
+   * makes none.
+   */
+  readonly worldHeld: (document: Target.DocumentId, world: World) => boolean
+  /**
    * A round trip on a navigable's connection: one command that changes nothing, then a wait until every event the
    * browser sent before its reply has been folded into the model. A navigable already gone needs no command.
    *

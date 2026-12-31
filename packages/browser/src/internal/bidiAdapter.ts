@@ -734,6 +734,7 @@ export const connect = Effect.fnUntraced(
       traverse: (id, delta) => Navigation.traverse(state, id, delta),
       restored: (document) => restored(state, document),
       realm: (document, world) => Evaluation.realm(state, document, world),
+      worldHeld: () => false,
       settled: (id, lost) => Evaluation.settled(state, id, lost),
       evaluate: (realm, call) => Evaluation.evaluate(state, realm, call),
       releaseHandles: (list) => Evaluation.releaseHandles(state, list),
