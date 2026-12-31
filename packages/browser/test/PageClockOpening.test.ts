@@ -291,6 +291,19 @@ describe("PageClock and documents that open during an operation", () => {
       assert.strictEqual(run("frame", "fired"), 1500)
     })))
 
+  it.effect("counts the time spent declaring an adjust as paused for a running document that missed the pause", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const { clock, hooks, list, open, run } = setup()
+      yield* clock.install({ mode: "fixed", at: 1000 })
+      open("frame", { listed: false })
+      run("frame", "var fired = false; setTimeout(() => fired = true, 10150)")
+      yield* clock.pauseAt(11000)
+      list("frame")
+      hooks.declaring = (register) => real(300).pipe(Effect.andThen(Effect.sync(register)))
+      yield* clock.adjust(1)
+      assert.deepStrictEqual(run("frame", "[Date.now(), fired]"), [11001, false])
+    })))
+
   it.effect("counts the time spent declaring resume once when a running document missed the pause", () =>
     Effect.scoped(Effect.gen(function*() {
       const { clock, hooks, list, open, run } = setup()

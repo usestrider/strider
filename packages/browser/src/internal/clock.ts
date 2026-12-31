@@ -5,10 +5,13 @@
  *
  * - **One timeline per scope** (CONCEPTS.md §7): a page's, or a context's for every page in it. L1 keeps its
  *   state, which is all a later document needs to start: the mode, and the wall time or offset. Each
- *   operation declares the init script again with the new state, then is applied to every current document of the
- *   scope, every frame's included. A document that opens while it runs starts at the operation's final time, ahead
- *   of the page that opened it until the operation returns, and a timer it sets counts from there. One listed only
- *   after the operation was sent is brought to the timeline before it returns. The newer declaration carries a
+ *   operation is applied to every current document of the scope, every frame's included, and declares the init
+ *   script again with the new state. What moves the clock (`adjust`, `setTime`, and `pauseAt` on a paused one) is
+ *   declared first: its timers open documents, such as an iframe or the page they redirect to, which then start at the
+ *   new time, ahead of the page that opened them until the operation returns, and a timer they set counts from there.
+ *   What stops or starts the clock (`resume`, and the pause `pauseAt` makes of a running or fixed one before it moves
+ *   it) is sent first: declaring takes time, in which the open documents would go on as they were. A document listed
+ *   only after the operation was sent is brought to the timeline before it returns. The newer declaration carries a
  *   higher version, and a shim keeps the newest state it is given, so no document takes an operation twice.
  * - **The engine is untouched**: it runs in its own world, which keeps the real timers and frames, so
  *   actionability and expectations run on native rendering. Where it shares the page's world, as on
@@ -112,8 +115,6 @@ interface Sync {
   readonly state: State
   readonly before: Marks
   readonly after: Marks
-  /** The milliseconds the host spent declaring the new state before it sent the operation. */
-  readonly declaring: number
 }
 
 /**
@@ -758,6 +759,17 @@ const shim = (
    */
   const catchUp = async (next: State, at: number, to: Marks) => {
     if (at <= current) return
+    bring(next, at, to)
+    catchingUp = true
+    try {
+      await fire([...frameQueue.values()])
+    } finally {
+      catchingUp = false
+      armFrame()
+    }
+  }
+  /** `catchUp`, up to where it runs what is due. */
+  const bring = (next: State, at: number, to: Marks) => {
     current = at
     // Whether this document's time went on with real time while it was out of reach
     let counted = state.mode !== "controlled"
@@ -785,20 +797,34 @@ const shim = (
     // the time that passed since a later install
     const now = perf()
     for (const timer of timers.values()) if (!timer.frame) timer.at = Math.min(timer.at, now + timer.wait)
-    catchingUp = true
-    try {
-      await fire([...frameQueue.values()])
-    } finally {
-      catchingUp = false
-      armFrame()
-    }
   }
-  /** Takes the state of an install or a declaration, running nothing. */
+  /**
+   * Takes the state of an install or a declaration, running nothing. A newer state of the same install reaches a
+   * window that has a clock already where it keeps its window for another document, or runs both scripts. With timers
+   * or frames waiting it was open before the operation, which it is sent as any other is, so it is left for that. With
+   * none, it is brought to the state now, its `performance.now()` moving with its wall time.
+   */
   const take = (next: State, at: number, to: Marks) => {
     if (at <= current) return
+    if (to.install === had.install) {
+      if (timers.size === 0 && frameQueue.size === 0) bring(next, at, to)
+      return
+    }
     current = at
     had = to
     become(next, -perf(), false)
+  }
+  /** `performance.now()` and the timers carry on from where they are, in controlled time. */
+  const pause = () => {
+    if (state.mode === "controlled") return
+    // The timeline is rounded up to a whole millisecond and the wall time with it, so a timer set in controlled time
+    // stays due at the wall time it was due at, and one set while running at the first whole millisecond at or after
+    // its delay
+    const from = Math.ceil(perf())
+    const now = state.mode === "offset" ? base + from : state.wall
+    toControlled(from, 0)
+    origin = now - ticks
+    state = { mode: "controlled", wall: now - ticks }
   }
   /** Runs an operation, in a document that first takes what it missed before it. */
   const operate = (sync: Sync, control: () => void | Promise<void>, budget: number) =>
@@ -826,31 +852,20 @@ const shim = (
     },
     adjust: (by: number, sync: Sync, budget: number) => operate(sync, () => advance(by), budget),
     setTime: (to: number, by: number | null, sync: Sync, budget: number) => operate(sync, () => jumpTo(to, by), budget),
+    pause: (sync: Sync, budget: number) => operate(sync, pause, budget),
     pauseAt: (to: number, sync: Sync, budget: number) =>
       operate(sync, async () => {
-        if (state.mode !== "controlled") {
-          // `performance.now()` and the timers carry on from where they are, the timeline rounded up to a whole
-          // millisecond and the wall time with it, so a timer set in controlled time stays due at the wall time it
-          // was due at, and one set while running at the first whole millisecond at or after its delay
-          const from = Math.ceil(perf())
-          const now = state.mode === "offset" ? base + from : state.wall
-          toControlled(from, 0)
-          origin = now - ticks
-          state = { mode: "controlled", wall: now - ticks }
-        }
+        pause()
         await jumpTo(to, null)
       }, budget),
     resume: (sync: Sync, budget: number) =>
       operate(sync, () => {
-        // Later documents count from when the host declared this, so a clock that wasn't running moves on by what
-        // that took
-        const now = state.mode === "offset" ? wall() : wall() + sync.declaring
+        const now = wall()
         // The wall time carries on from the controlled one, on the timeline that carries on from `ticks`; a fixed
         // clock's runs from its fixed time
         if (state.mode === "controlled") {
           base = state.wall
           toRunning()
-          skip(sync.declaring)
         } else if (state.mode === "fixed") base = Math.ceil(now - perf())
         state = { mode: "offset", by: now - realNow() }
       }, budget)
@@ -878,7 +893,7 @@ const installer = (
  */
 const operationSource = (
   key: string,
-  name: "adjust" | "setTime" | "pauseAt" | "resume",
+  name: "adjust" | "setTime" | "pause" | "pauseAt" | "resume",
   args: ReadonlyArray<number | null>
 ) =>
 (sync: Sync, budget: number) =>
@@ -1183,9 +1198,11 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
     })
 
   /**
-   * Declares the timeline's new state for later documents, then applies the operation to every current one; the
-   * timeline has the new state whether or not either worked. Fails with the first error a page's timer threw. `step`
-   * reads the timeline under the permit, so an operation waiting on another sees what that one left.
+   * Applies an operation to every current document and declares the timeline's new state for later ones; the timeline
+   * has the new state whether or not either worked. What moves the clock is declared first, so a document its timers
+   * open starts at the new time. What stops or starts it reaches the open documents first, so they have it no later
+   * than the timeline does. Fails with the first error a page's timer threw. `step` reads the timeline under the
+   * permit, so an operation waiting on another sees what that one left.
    */
   const apply = (
     operation: string,
@@ -1197,6 +1214,10 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
         /** The milliseconds it moves the timeline forward. */
         readonly skipped: number
         readonly run: (sync: Sync, budget: number) => string
+        /** Sends the operation before declaring its state, as one that starts the clock must. */
+        readonly sendFirst?: boolean
+        /** The state a running or fixed clock is paused at, firing nothing, before it is moved to `next`. */
+        readonly pause?: State
       }
       | PageClock.PageClockErrorReason
   ) =>
@@ -1206,26 +1227,50 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
       if (!("next" in stepped)) return yield* Effect.fail(clockError(operation, stepped))
       const { next, run, skipped } = stepped
       yield* Effect.annotateCurrentSpan("browser.clock.mode", next.mode)
-      const now = Date.now()
-      const previousState = installed.state
-      const before = marksAt(installed, now)
-      installed.version++
-      latest = installed.version
-      if ((previousState.mode === "controlled") !== (next.mode === "controlled")) {
-        installed.ran = before.ran
-        installed.paused = before.paused
-        installed.since = now
-        if (next.mode === "controlled") {
-          installed.pause = { at: installed.version, wall: next.wall - skipped, passed: before.skipped + before.ran }
+      /** Moves the timeline to `next`, and gives what carries that to a document. */
+      const commit = (next: State, skipped: number): Sync => {
+        const now = Date.now()
+        const state = installed.state
+        const before = marksAt(installed, now)
+        installed.version++
+        latest = installed.version
+        if ((state.mode === "controlled") !== (next.mode === "controlled")) {
+          installed.ran = before.ran
+          installed.paused = before.paused
+          installed.since = now
+          if (next.mode === "controlled") {
+            installed.pause = { at: installed.version, wall: next.wall - skipped, passed: before.skipped + before.ran }
+          }
         }
+        installed.state = next
+        installed.skipped += skipped
+        return { at: installed.version, state, before, after: marksAt(installed, now) }
       }
-      installed.state = next
-      installed.skipped += skipped
-      const after = marksAt(installed, now)
+      // The page stops waiting for its own tasks once the operation's time is up, so its clock stays usable
+      const budget = Effect.map(
+        Deadline.remaining,
+        Option.match({
+          onNone: () => Infinity,
+          onSome: (left) => Math.max(0, Duration.toMillis(left))
+        })
+      )
+      const send = (source: string, reached: Set<unknown>) =>
+        broadcast(source, installed.workers, true, reached).pipe(
+          Effect.mapError((hint) =>
+            Deadline.isTimeout(hint) ? hint : clockError(operation, backendFailure("evaluate", hint))
+          )
+        )
+      const paused = stepped.pause === undefined ? undefined : yield* Effect.exit(Effect.gen(function*() {
+        const sync = commit(stepped.pause!, 0)
+        return yield* send(operationSource(token, "pause", [])(sync, yield* budget), new Set())
+      }))
+      const committed = commit(next, skipped)
+      const reached = new Set<unknown>()
+      const sendStep = (sync: Sync) => Effect.exit(Effect.flatMap(budget, (budget) => send(run(sync, budget), reached)))
+      const sentFirst = stepped.sendFirst === true ? yield* sendStep(committed) : undefined
       const previous = installed.script
       const record = yield* Operation.record
       const { id } = record
-      // Declared before the documents are sent the operation, so one that opens meanwhile starts at its time
       const declared = yield* Effect.exit(Effect.uninterruptibleMask((restore) =>
         restore(declare(installed)).pipe(
           Effect.mapError(
@@ -1242,30 +1287,15 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
           })
         )
       ))
-      const sync = {
-        at: installed.version,
-        state: previousState,
-        before,
-        after,
-        declaring: Math.max(0, Date.now() - now)
-      }
-      // The page stops waiting for its own tasks once the operation's time is up, so its clock stays usable
-      const budget = Effect.map(
-        Deadline.remaining,
-        Option.match({
-          onNone: () => Infinity,
-          onSome: (left) => Math.max(0, Duration.toMillis(left))
-        })
-      )
-      const reached = new Set<unknown>()
-      const send = (source: string) =>
-        broadcast(source, installed.workers, true, reached).pipe(
-          Effect.mapError((hint) =>
-            Deadline.isTimeout(hint) ? hint : clockError(operation, backendFailure("evaluate", hint))
-          )
-        )
+      // Sent after the declaration, it carries the marks as of now: a document that missed a pause has counted the
+      // time the declaration took as well. What is sent in this order leaves the clock running or paused as it was
+      const sent = sentFirst ?? (yield* Effect.suspend(() => {
+        const after = marksAt(installed, Date.now())
+        return sendStep({ ...committed, before: { ...after, skipped: committed.before.skipped }, after })
+      }))
       const applied = yield* Effect.exit(Effect.gen(function*() {
-        const thrown = yield* send(run(sync, yield* budget))
+        const before = paused === undefined ? [] : yield* paused
+        const thrown = yield* sent
         // A document that opened before the declaration can be listed only by now: it is brought to the timeline
         const late = installer(
           token,
@@ -1275,7 +1305,7 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
           marksAt(installed, Date.now()),
           yield* budget
         )
-        const answers = [...thrown, ...yield* send(`function() { return ${late} }`)]
+        const answers = [...before, ...thrown, ...yield* send(`function() { return ${late} }`, reached)]
         // A page that stopped waiting can answer before the deadline: the operation still ran out of time
         if (answers.includes("stopped")) {
           return yield* record.bound(Effect.never, () => Option.some("a page was still waiting for its own tasks"))
@@ -1441,6 +1471,8 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
         }
         return {
           next: { mode: "controlled", wall: wall.value },
+          // A clock that isn't paused is paused first, and moved from there
+          ...installed.state.mode === "controlled" ? {} : { pause: { mode: "controlled" as const, wall: now } },
           skipped: wall.value - now,
           run: operationSource(token, "pauseAt", [wall.value])
         }
@@ -1452,6 +1484,7 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
       return {
         next: { mode: "offset", by: wall - now },
         skipped: 0,
+        sendFirst: true,
         run: operationSource(token, "resume", [])
       }
     })
