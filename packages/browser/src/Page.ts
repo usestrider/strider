@@ -1923,8 +1923,8 @@ export interface Page extends ReadonlyPage {
    * request, response, or failure is reported for it.
    *
    * A request sent from a `pagehide` handler, such as an analytics beacon, can go past the routes. In every browser
-   * they miss the ones sent as the page closes. On Chromium they can also miss a cross-site iframe's as the page
-   * navigates or the iframe is removed.
+   * they miss the ones sent as the page closes. On Chromium, requests from a cross-site iframe can bypass routes when
+   * the page or the iframe navigates. Removing an iframe can also let its requests through, even on the same site.
    *
    * The phase defaults to `"request"`. Response-only handlers require `{ phase: "response" }`, and
    * authentication handlers require `{ phase: "auth" }`. When options may omit the phase, the handler must
@@ -2262,10 +2262,11 @@ export interface Page extends ReadonlyPage {
    *   share a renderer, where only one value applies.
    * - On Chromium, a frame or popup that shared a renderer already emulating the locale can run the first scripts of
    *   a document on another site without it.
-   * - Settings may not cover what a page does in a `pagehide` handler. On Chromium, as a page or a cross-site iframe
-   *   navigates, requests sent there can go without `extraHTTPHeaders` and `userAgent` and can reach the server under
-   *   `network: "offline"`, and scripts there can read the browser's own values. On Firefox and WebKit, requests sent
-   *   as the page closes go without `extraHTTPHeaders`.
+   * - Settings may not cover what a page does in a `pagehide` handler. On Chromium, when a page or a cross-site iframe
+   *   navigates, requests from `pagehide` can lack the extra headers and use the browser's own user agent. When the
+   *   page navigates, scripts in `pagehide` can also read the browser's own language and color scheme. When the page
+   *   navigates or closes, requests from `pagehide` can reach the server even under `network: "offline"`. On Firefox
+   *   and WebKit, requests sent as the page closes go without `extraHTTPHeaders`.
    *
    * **Example** (A phone-sized viewport for one step)
    *

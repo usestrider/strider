@@ -385,10 +385,11 @@ export interface ClientHints {
  *
  * **Gotchas**
  *
- * Settings may not cover what a page does in a `pagehide` handler. On Chromium, as a page or a cross-site iframe
- * navigates, requests sent there can go without `extraHTTPHeaders` and `userAgent` and can reach the server under
- * `network: "offline"`, and scripts there can read the browser's own values. On Firefox and WebKit, requests sent as
- * the page closes go without `extraHTTPHeaders`.
+ * Settings may not cover what a page does in a `pagehide` handler. On Chromium, when a page or a cross-site iframe
+ * navigates, requests from `pagehide` can lack the extra headers and use the browser's own user agent. When the page
+ * navigates, scripts in `pagehide` can also read the browser's own language and color scheme. When the page navigates
+ * or closes, requests from `pagehide` can reach the server even under `network: "offline"`. On Firefox and WebKit,
+ * requests sent as the page closes go without `extraHTTPHeaders`.
  *
  * **Example** (Sending headers for a context's life)
  *
@@ -454,9 +455,10 @@ export interface Emulation {
   readonly geolocation?: Geolocation | "unavailable" | undefined
   readonly media?: Media | undefined
   /**
-   * Network conditions, or `"offline"` to fail every request. A context's conditions, like its `userAgent` and
-   * `locale`, reach its service and shared workers' requests on Chromium only (`network.serviceWorkers`). Unset,
-   * requests use the browser's own network, online and unthrottled.
+   * Network conditions, or `"offline"` to fail every request, though on Chromium one sent from a `pagehide` handler
+   * can still reach the server. A context's conditions, like its `userAgent` and `locale`, reach its service and
+   * shared workers' requests on Chromium only (`network.serviceWorkers`). Unset, requests use the browser's own
+   * network, online and unthrottled.
    *
    * @default undefined
    */
