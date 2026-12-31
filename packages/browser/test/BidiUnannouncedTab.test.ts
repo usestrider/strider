@@ -1,11 +1,16 @@
 /**
  * Firefox 158 can run a context's preload scripts in a new tab's first document, and answer a change to them, before
  * it sends `browsingContext.contextCreated` for that tab, though `browsingContext.getTree` already lists it. What a
- * context adds to or removes from its documents must reach such a tab too. Played over a fake transport.
+ * context adds to or removes from its documents must reach such a tab too. A tab it never announces holds a change
+ * up once, within a bound, and one that ends first, or is another context's, not at all. Played over a fake transport.
  */
 import { assert, describe, it } from "@effect/vitest"
 import { Browser, type UserContext } from "@usestrider/browser"
+import * as Deadline from "@usestrider/browser/Deadline"
+import * as Protocol from "@usestrider/browser/protocol/Protocol"
+import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
+import * as Exit from "effect/Exit"
 import * as Schema from "effect/Schema"
 import type * as Scope from "effect/Scope"
 import * as BidiAdapter from "../src/internal/bidiAdapter.ts"
@@ -24,6 +29,10 @@ const firefox = Effect.gen(function*() {
   const calls: Array<{ readonly realm: string; readonly source: string }> = []
   const tabs: Array<string> = []
   let late: "none" | "waiting" | "due" | "announced" = "none"
+  /** What becomes of the late tab once a tree has listed it, and the user context it is in. */
+  let fate: "announced" | "never" | "closed" = "announced"
+  let owner = "U1"
+  let trees = 0
   let preloads = 0
   /** The preload scripts registered, each with its channel's name, and those the late tab's document ran. */
   const registered = new Map<string, string | undefined>()
@@ -31,7 +40,7 @@ const firefox = Effect.gen(function*() {
 
   const info = (context: string) => ({
     context,
-    userContext: "U1",
+    userContext: context === "late" ? owner : "U1",
     originalOpener: null,
     parent: null,
     children: [],
@@ -90,7 +99,16 @@ const firefox = Effect.gen(function*() {
         yield* reply({ contexts: listed.map(info) })
         // Announced some time after a tree has listed it, so that asking for the tree alone isn't enough
         if (late === "due" && params.root === undefined) {
-          yield* Effect.sleep("20 millis").pipe(Effect.andThen(announceLate), Effect.forkDetach)
+          trees++
+          if (fate === "announced") {
+            yield* Effect.sleep("20 millis").pipe(Effect.andThen(announceLate), Effect.forkDetach)
+          } else if (fate === "closed") {
+            late = "none"
+            yield* Effect.sleep("20 millis").pipe(
+              Effect.andThen(event("browsingContext.contextDestroyed", info("late"))),
+              Effect.forkDetach
+            )
+          }
         }
         return
       }
@@ -138,10 +156,15 @@ const firefox = Effect.gen(function*() {
 
   return {
     layer,
-    openLateTab: Effect.sync(() => {
-      late = "waiting"
-      ran = [...registered.values()]
-    }),
+    openLateTab: (options?: { readonly fate?: "never" | "closed"; readonly userContext?: string }) =>
+      Effect.sync(() => {
+        late = "waiting"
+        fate = options?.fate ?? "announced"
+        owner = options?.userContext ?? "U1"
+        ran = [...registered.values()]
+      }),
+    /** The trees asked for while the late tab was open and unannounced. */
+    trees: () => trees,
     announceLate,
     /** What the late tab's document was sent. */
     sentToLateTab: () => calls.filter((call) => call.realm === "realm-late").map((call) => call.source),
@@ -167,7 +190,7 @@ const acrossLateTab = Effect.fnUntraced(function*(
     yield* context.newPage
     const change = yield* setup(context)
     const before = fake.sentTo("realm-tab-1").length
-    yield* fake.openLateTab
+    yield* fake.openLateTab()
     yield* change
     yield* fake.announceLate
     yield* Effect.sleep("100 millis")
@@ -225,11 +248,96 @@ describe("a tab Firefox announces after answering a preload script change", () =
       reached(sent, /"remove"/)
     }))
 
+  it.live("gets a context's WebSocket route as it is added", () =>
+    Effect.gen(function*() {
+      const sent = yield* acrossLateTab((context) =>
+        Effect.succeed(
+          context.routeWebSocket("**", () => Effect.die("no socket is opened"), { implementation: "script" })
+        )
+      )
+      reached(sent, /holder\.add\(/)
+    }))
+
+  it.live("gets a context's WebSocket observation as it is added", () =>
+    Effect.gen(function*() {
+      const sent = yield* acrossLateTab((context) =>
+        Effect.succeed(context.observeWebSockets({ implementation: "script" }))
+      )
+      reached(sent, /holder\.observe\(/)
+    }))
+
   it.live("gets a context's clock as it is installed", () =>
     Effect.gen(function*() {
       const sent = yield* acrossLateTab((context) =>
         Effect.succeed(context.clock.install({ mode: "controlled", at: "2026-01-01T09:00:00Z" }))
       )
       reached(sent, /function\(\) \{ return /)
+    }))
+})
+
+/** Exposes and removes a context's binding with a tab open that isn't announced, and times each step. */
+const changesBeside = Effect.fnUntraced(
+  function*(options: Parameters<Effect.Success<typeof firefox>["openLateTab"]>[0]) {
+    const fake = yield* firefox
+    return yield* Effect.gen(function*() {
+      const browser = yield* Browser.Browser
+      const context = yield* browser.newContext()
+      yield* context.newPage
+      yield* fake.openLateTab(options)
+      const expose = context.exposeBinding(
+        "late",
+        { arguments: Schema.Tuple([]), result: Schema.Void },
+        () => Effect.void
+      )
+      const timed = <A, E, R>(change: Effect.Effect<A, E, R>) =>
+        Effect.map(Effect.timed(change), ([took, value]) => ({ millis: Duration.toMillis(took), value }))
+      const added = yield* timed(expose)
+      const removed = yield* timed(added.value.remove)
+      return { added: added.millis, removed: removed.millis, trees: fake.trees() }
+    }).pipe(Effect.scoped, Effect.provide(fake.layer), Protocol.withCommandTimeout("500 millis"))
+  },
+  Effect.scoped
+)
+
+describe("a tab Firefox lists and doesn't announce", () => {
+  it.live("is waited for up to the command timeout, and only once", () =>
+    Effect.gen(function*() {
+      const { added, removed, trees } = yield* changesBeside({ fate: "never" })
+      assert.isAtLeast(added, 450)
+      assert.isBelow(removed, 450)
+      assert.strictEqual(trees, 2)
+    }))
+
+  it.live("is given up on at an operation's sooner deadline, and not waited for after", () =>
+    Effect.gen(function*() {
+      const fake = yield* firefox
+      yield* Effect.gen(function*() {
+        const browser = yield* Browser.Browser
+        const context = yield* browser.newContext()
+        yield* context.newPage
+        yield* fake.openLateTab({ fate: "never" })
+        const expose = context.exposeBinding(
+          "late",
+          { arguments: Schema.Tuple([]), result: Schema.Void },
+          () => Effect.void
+        )
+        const first = yield* Effect.exit(expose.pipe(Deadline.within("500 millis")))
+        assert.isTrue(Exit.isFailure(first))
+        const [took] = yield* Effect.timed(expose)
+        assert.isBelow(Duration.toMillis(took), 450)
+      }).pipe(Effect.scoped, Effect.provide(fake.layer))
+    }).pipe(Effect.scoped))
+
+  it.live("ends the wait as it closes", () =>
+    Effect.gen(function*() {
+      const { added } = yield* changesBeside({ fate: "closed" })
+      assert.isBelow(added, 450)
+    }))
+
+  it.live("is not waited for in another context", () =>
+    Effect.gen(function*() {
+      const { added, removed } = yield* changesBeside({ fate: "never", userContext: "U2" })
+      assert.isBelow(added, 450)
+      assert.isBelow(removed, 450)
     }))
 })

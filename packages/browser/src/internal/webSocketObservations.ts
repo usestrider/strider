@@ -27,7 +27,7 @@ import * as Handlers from "./handlers.ts"
 import * as InitScripts from "./initScripts.ts"
 import type * as Model from "./model.ts"
 import * as Operation from "./operation.ts"
-import type * as Runtime from "./runtime.ts"
+import * as Runtime from "./runtime.ts"
 import * as Routes from "./webSocketRoutes.ts"
 import * as Shim from "./webSocketShim.ts"
 
@@ -363,6 +363,9 @@ export const observe = (
         Effect.uninterruptible
       )
     })
+    const declarationScope: Adapter.DeclarationScope = page === undefined
+      ? { _tag: "UserContext", context: entry.id }
+      : { _tag: "Page", page: page.id }
     const cleanup = Effect.suspend(() => {
       live = false
       const removal = Routes.realmRemoval(runtime, {
@@ -395,6 +398,7 @@ export const observe = (
         // Then so that no document opened from here on runs the script, and out of those that did meanwhile. The pages
         // are listed after unregistering, so that a popup opened until then is among them.
         Effect.andThen(unregister),
+        Effect.andThen(Runtime.announcedPages(runtime, declarationScope)),
         Effect.andThen(pagesNow),
         Effect.flatMap(removal.since)
       )
@@ -402,9 +406,6 @@ export const observe = (
     // Runs apart from its callers, so that interrupting one neither cuts it short nor lets another return early
     const remove = DeclarationCleanup.once(cleanup, teardown, runtime.model.scope)
     yield* Effect.addFinalizer(() => remove)
-    const declarationScope: Adapter.DeclarationScope = page === undefined
-      ? { _tag: "UserContext", context: entry.id }
-      : { _tag: "Page", page: page.id }
     yield* adapter.declare(declarationScope, {
       _tag: "InitScript",
       source,
@@ -416,6 +417,7 @@ export const observe = (
       hostBridge: bridge
     }).pipe(Scope.provide(registration), Effect.onError(() => remove))
     // Documents already loaded are watched too, from now on: their sockets already open are not.
+    yield* Runtime.announcedPages(runtime, declarationScope)
     const current = yield* entry.state.get
     for (const each of current.pages) {
       if (page !== undefined && each.id !== page.id) continue

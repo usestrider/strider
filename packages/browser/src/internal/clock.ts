@@ -81,7 +81,7 @@ import * as InitScripts from "./initScripts.ts"
 import type * as Model from "./model.ts"
 import * as Operation from "./operation.ts"
 import type * as Restoration from "./restoration.ts"
-import type * as Runtime from "./runtime.ts"
+import * as Runtime from "./runtime.ts"
 import * as Spans from "./spans.ts"
 
 /** A timeline's state, as a document needs it to start. */
@@ -1183,6 +1183,8 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
       timing: "beforeAuthorScript",
       after: []
     }).pipe(Scope.provide(script), Effect.onError(() => Scope.close(script, Exit.void)))
+    // What follows goes through the pages the model lists
+    yield* Runtime.announcedPages(owner.runtime, owner.scope)
     return script
   })
 

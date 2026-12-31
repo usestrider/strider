@@ -736,6 +736,7 @@ export const connect = Effect.fnUntraced(
       realm: (document, world) => Evaluation.realm(state, document, world),
       worldHeld: () => false,
       settled: (id, lost) => Evaluation.settled(state, id, lost),
+      announced: (id) => Contexts.announced(state, id),
       evaluate: (realm, call) => Evaluation.evaluate(state, realm, call),
       releaseHandles: (list) => Evaluation.releaseHandles(state, list),
       textInsertion: "beforeInputAndEditingCommand",

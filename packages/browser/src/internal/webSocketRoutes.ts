@@ -1271,6 +1271,9 @@ export const register = <E, R>(
         Effect.uninterruptible
       )
     )
+    const declarationTarget: Adapter.DeclarationScope = page === undefined
+      ? { _tag: "UserContext", context: entry.id }
+      : { _tag: "Page", page: page.id }
     const cleanup = Effect.gen(function*() {
       if (!live) return
       live = false
@@ -1321,6 +1324,7 @@ export const register = <E, R>(
       // Then so that no document opened from here on runs the script, and out of those that did meanwhile
       yield* unregister
       // Listed after unregistering, so that a popup opened until then is among them
+      yield* Runtime.announcedPages(runtime, declarationTarget)
       yield* removal.since(yield* pagesNow)
     }).pipe(
       Effect.onExit((exit) => detach(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause))),
@@ -1332,10 +1336,7 @@ export const register = <E, R>(
     yield* intake
     yield* faultIntake
     yield* Effect.gen(function*() {
-      const scope: Adapter.DeclarationScope = page === undefined
-        ? { _tag: "UserContext", context: entry.id }
-        : { _tag: "Page", page: page.id }
-      yield* adapter.declare(scope, {
+      yield* adapter.declare(declarationTarget, {
         _tag: "InitScript",
         source,
         world: { _tag: "Main" },
@@ -1345,6 +1346,7 @@ export const register = <E, R>(
         after: [],
         hostBridge: bridge
       }).pipe(Scope.provide(declarationScope), Effect.mapError(mapped))
+      yield* Runtime.announcedPages(runtime, declarationTarget)
       // Install into already loaded documents as well as future ones. Existing sockets remain native.
       const current = yield* entry.state.get
       for (const each of current.pages) {
