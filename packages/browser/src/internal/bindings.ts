@@ -48,7 +48,9 @@ export const install = (
   serializerOf: any
 ) => {
   const global = globalThis as any
-  const key = global.Symbol.for("strider.binding." + token)
+  // Symbol, from a literal's own symbol key, as a page or a binding can replace the global
+  const symbols = ({} as any).constructor.getOwnPropertySymbols(([] as any).constructor.prototype)[0].constructor
+  const key = symbols.for("strider.binding." + token)
   if (global[key] !== undefined) return
   const P = global.Promise
   // Where a binding took Error's name, the one a thrown error inherits from. A binding's function has no prototype
@@ -65,7 +67,7 @@ export const install = (
   const stringify = global.JSON.stringify.bind(global.JSON)
   const debug = global.console.debug.bind(global.console)
   // The constructors kept as the document started come first (engine.ts, keepConstructors)
-  const kept = global[global.Symbol.for("@usestrider/browser/constructors")]
+  const kept = global[symbols.for("@usestrider/browser/constructors")]
   let serialize: any
   try {
     serialize = serializerOf((constructor: string) => {
@@ -114,14 +116,32 @@ export const install = (
   let next = 0
   let live = true
   // The host knows a call by its document and number, and a restored document by this name, which lasts through the
-  // restore. Taken as this installs, which in a new document is before its scripts can replace what makes it
+  // restore. A binding installed earlier gave the document its name, and may since have taken what one is made from
   let documentName = identity
+  if (documentName === "") {
+    for (const other of ({} as any).constructor.getOwnPropertySymbols(global)) {
+      try {
+        if (other.description.startsWith("strider.binding.")) documentName = global[other].document
+      } catch {}
+      if (documentName !== "") break
+    }
+  }
+  // Else it is made as this installs, which in a new document is before its scripts can replace what makes it
   if (documentName === "") {
     try {
       const words = global.crypto.getRandomValues(new global.Uint32Array(4))
       for (let i = 0; i < 4; i++) documentName += words[i].toString(36) + "."
-    } catch {}
-    documentName += global.performance?.timeOrigin + "." + global.performance?.now() + "." + global.Math.random()
+    } catch {
+      try {
+        documentName += global.performance.timeOrigin + "."
+      } catch {}
+      try {
+        documentName += global.performance.now() + "."
+      } catch {}
+      try {
+        documentName += global.Math.random()
+      } catch {}
+    }
   }
   const channel = () => transport === "console" ? debug : global[bridge]
   const send = (waiting: { text: string | undefined; channel: unknown }) => {
@@ -179,11 +199,13 @@ export const install = (
       },
       settle: (id: number, ok: boolean, value: unknown) => {
         const waiting = pending[id]
-        if (waiting === undefined) return
+        // Whether the call has its answer, which the host takes as delivered
+        if (waiting === undefined) return id <= next
         delete pending[id]
         waitingCount--
         if (ok) waiting.resolve(value)
         else waiting.reject(new E(value))
+        return true
       },
       remove: () => {
         live = false
@@ -204,7 +226,11 @@ const source = (name: string, bridge: string, token: string, transport: string, 
     [name, bridge, token, transport, identity].map((value) => JSON.stringify(value)).join(",")
   },${Serializer.source});`
 
-const keyOf = (token: string) => `globalThis[Symbol.for(${JSON.stringify("strider.binding." + token)})]`
+/** The binding in a document, read through no global that a page, or a binding, can replace. */
+const keyOf = (token: string) =>
+  `(function () { return this })()[({}).constructor.getOwnPropertySymbols([].constructor.prototype)[0].constructor.for(${
+    JSON.stringify("strider.binding." + token)
+  })]`
 
 /** A name exposed, with its script once declared. */
 interface Exposed {
@@ -506,9 +532,11 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
       readonly record: Documented
       readonly call: Waiting
     }
+    const answerFailed = `Binding "${name}" answer failed`
+    /** Sends an answer to the document in `realm`. Succeeds with whether the document says the call has it. */
     const send = (realm: Target.RealmId, id: number, answer: Answer) =>
       adapter.evaluate(realm, {
-        functionDeclaration: `(id, ok, value) => { ${keyOf(token)}?.settle(id, ok, value) }`,
+        functionDeclaration: `(id, ok, value) => ${keyOf(token)}?.settle(id, ok, value) === true`,
         arguments: [
           { _tag: "Value", value: { type: "number", value: id } },
           { _tag: "Value", value: { type: "boolean", value: answer.ok } },
@@ -518,17 +546,23 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
         result: "value",
         userActivation: false
       }).pipe(
-        Effect.as(true),
-        // The document isn't there: it has gone, or it is cached
+        Effect.flatMap((result) =>
+          result._tag === "Value" && result.value.type === "boolean" && result.value.value
+            ? Effect.succeed(true)
+            : Handlers.report(answerFailed, Cause.die(result)).pipe(Effect.as(false))
+        ),
         Effect.catch((error) =>
-          error._tag === "AdapterError" && error.reason._tag === "Gone" ? Effect.succeed(false) : Effect.fail(error)
+          // The document isn't there: it has gone, or it is cached
+          error._tag === "AdapterError" && error.reason._tag === "Gone"
+            ? Effect.succeed(false)
+            : Handlers.report(answerFailed, Cause.fail(error)).pipe(Effect.as(false))
         )
       )
-    /** Sends a call's answer to its document, or keeps it for a restore. Succeeds with whether the document has it. */
-    const deliver = (
-      answering: Answering,
-      answer: Answer
-    ): Effect.Effect<boolean, Effect.Error<ReturnType<typeof send>>> =>
+    /**
+     * Sends a call's answer to its document, or keeps it for a restore, as when the send goes unanswered: the document
+     * ignores an answer it already has. Succeeds with whether the document has it.
+     */
+    const deliver = (answering: Answering, answer: Answer): Effect.Effect<boolean> =>
       Effect.suspend(() => {
         const { call, id, key, record } = answering
         const realm = call.realm
@@ -541,6 +575,7 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
           // Restored while the answer was on its way to where the document was
           if (call.realm !== realm) return deliver(answering, answer)
           call.answer = answer
+          if (documents.get(key) === record) depart(key)
           return Effect.succeed(false)
         }))
       })
@@ -559,11 +594,6 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
         }
         return deliver(answering, { ok, value: remote })
       })
-    /** Counts the document of a call that stays unanswered among the departed. */
-    const unanswered = ({ key, record }: Answering) =>
-      Effect.sync(() => {
-        if (documents.get(key) === record) depart(key)
-      })
     entry.holds = (page) => [...documents.values()].some((record) => record.page === page)
     entry.restored = (page, document, realm) =>
       Effect.suspend(() => {
@@ -580,8 +610,7 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
         }
         return Effect.forEach(kept, ([answering, answer]) =>
           deliver(answering, answer).pipe(
-            Effect.flatMap((delivered) => delivered ? Effect.void : unanswered(answering)),
-            Effect.catchCause((cause) => Handlers.report(`Binding "${name}" answer failed`, cause))
+            Effect.catchCause((cause) => Handlers.report(answerFailed, cause))
           ), { concurrency: "unbounded", discard: true })
       })
     const failed = `Binding "${name}" handler failed`
@@ -635,8 +664,7 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
       }).pipe(
         Effect.catchCause((cause) =>
           Handlers.report(failed, cause).pipe(
-            Effect.andThen(settle(answering, false, failed)),
-            Effect.orElseSucceed(() => false)
+            Effect.andThen(settle(answering, false, failed))
           )
         )
       )
@@ -675,7 +703,8 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
       if (!Array.isArray(entry) || typeof entry[0] !== "string" || typeof entry[1] !== "number") return
       const [document, id, args, why] = entry as [string, number, Adapter.RemoteValue | null, unknown]
       const page = call.source.page
-      const key = `${page} ${document}`
+      // A document that could make no name is told apart by its realm, so a restore finds nothing of it
+      const key = `${page} ${document || call.realm}`
       let record = documents.get(key)
       if (record?.calls.has(id)) return
       if (record === undefined) documents.set(key, record = { page, calls: new Map() })
@@ -688,14 +717,10 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
       }
       const each = args === null
         ? Handlers.report(`Binding "${name}" call failed`, Cause.die(why)).pipe(
-          Effect.andThen(settle(answering, false, failed)),
-          Effect.orElseSucceed(() => false)
+          Effect.andThen(settle(answering, false, failed))
         )
         : answer(answering, args, call.source)
-      yield* each.pipe(
-        Effect.tap((delivered) => delivered ? Effect.void : unanswered(answering)),
-        Effect.forkIn(registration.handlers)
-      )
+      yield* each.pipe(Effect.forkIn(registration.handlers))
     })
     const intake = Stream.fromQueue(incoming).pipe(
       // In the order they came, so that a call sent again is checked before an answer sent since drops its record

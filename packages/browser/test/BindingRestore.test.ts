@@ -2,27 +2,42 @@
 import { assert, it } from "@effect/vitest"
 import { Browser, Target } from "@usestrider/browser"
 import * as Deferred from "effect/Deferred"
+import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import * as Schema from "effect/Schema"
 import * as Adapter from "../src/internal/adapter.ts"
+import * as Protocol from "../src/protocol/Protocol.ts"
 import { harness } from "./utils/WebSocketHostHarness.ts"
 
 const schemas = { arguments: Schema.Tuple([]), result: Schema.Int }
 
 const nothing = { _tag: "Value" as const, value: { type: "undefined" as const } }
+/** What a document that has taken an answer says. */
+const taken = { _tag: "Value" as const, value: { type: "boolean" as const, value: true } }
+/** What a send fails with where no reply comes. */
+const unanswered = new Adapter.AdapterError({
+  reason: {
+    _tag: "Protocol",
+    error: new Protocol.ProtocolError({
+      reason: new Protocol.NoReply({ method: "Runtime.callFunctionOn", timeout: Duration.seconds(1) })
+    })
+  }
+})
 
 /**
  * A page whose one document has a realm that each restore replaces. `answering` says what becomes of an answer sent
  * to a realm, and `named` what the document answers when asked for its name.
  */
-const restoring = (answering: (realm: Target.RealmId) => Effect.Effect<boolean>) => {
+const restoring = (answering: (realm: Target.RealmId) => Effect.Effect<boolean | "unanswered" | "threw">) => {
   const state = {
     realm: Target.RealmId.make("realm-0"),
     named: "",
     document: undefined as Target.DocumentId | undefined,
     swept: undefined as Deferred.Deferred<void> | undefined,
     /** The realm and the call's number of each answer sent. */
-    sent: [] as Array<string>
+    sent: [] as Array<string>,
+    /** The value of each answer sent. */
+    answers: [] as Array<unknown>
   }
   const realm: Adapter.AdapterConnection["realm"] = (document) =>
     Effect.sync(() => {
@@ -34,16 +49,24 @@ const restoring = (answering: (realm: Target.RealmId) => Effect.Effect<boolean>)
       const source = request.functionDeclaration
       if (source.includes(".settle(")) {
         state.sent.push(realm)
+        const value = request.arguments[2]
+        if (value?._tag === "Value" && value.value.type === "number") state.answers.push(value.value.value)
         return answering(realm).pipe(Effect.flatMap((there) =>
-          there ? Effect.succeed(nothing) : Effect.fail(
-            new Adapter.AdapterError({
-              reason: {
-                _tag: "Gone",
-                target: { _tag: "Realm", id: realm },
-                reason: new Target.RealmDestroyed({})
-              }
-            })
-          )
+          there === "unanswered"
+            ? Effect.fail(unanswered)
+            : there === "threw"
+            ? Effect.succeed({ _tag: "Exception" as const } as never)
+            : there
+            ? Effect.succeed(taken)
+            : Effect.fail(
+              new Adapter.AdapterError({
+                reason: {
+                  _tag: "Gone",
+                  target: { _tag: "Realm", id: realm },
+                  reason: new Target.RealmDestroyed({})
+                }
+              })
+            )
         ))
       }
       if (source.includes("let found = \"\"")) {
@@ -133,6 +156,54 @@ it.effect("keeps answers for the 64 documents that last went without theirs", ()
             yield* settle
           }
           assert.strictEqual(state.sent.length, 65)
+          yield* restore(emit, state, "realm-1", "1 document-0\n")
+          assert.strictEqual(state.sent.length, 65)
+          yield* restore(emit, state, "realm-2", "1 document-1\n")
+          assert.deepStrictEqual(state.sent.slice(65), ["realm-2"])
+        }),
+      evaluate,
+      { capture: false, realm }
+    )
+  }))
+
+for (const [how, outcome] of [["goes unanswered", "unanswered"], ["throws in the page", "threw"]] as const) {
+  it.effect(`keeps an answer whose send ${how} for the next restore`, () =>
+    Effect.gen(function*() {
+      const { evaluate, realm, state } = restoring((realm) => Effect.succeed(realm === "realm-2" || outcome))
+      yield* harness(
+        (getBridge, emit) =>
+          Effect.gen(function*() {
+            const context = yield* Browser.newContext()
+            const page = yield* context.newPage
+            yield* context.exposeBinding("answer", schemas, () => Effect.succeed(42))
+            call(getBridge(), page.id, state.realm, "document")
+            yield* settle
+            // Neither taken as delivered nor followed by another answer
+            assert.deepStrictEqual(state.sent, ["realm-0"])
+            yield* restore(emit, state, "realm-1", "1 document\n")
+            yield* restore(emit, state, "realm-2", "1 document\n")
+            assert.deepStrictEqual(state.sent, ["realm-0", "realm-1", "realm-2"])
+            assert.deepStrictEqual(state.answers, [42, 42, 42])
+          }),
+        evaluate,
+        { capture: false, realm }
+      )
+    }))
+}
+
+it.effect("counts a document whose answer's send goes unanswered among the 64", () =>
+  Effect.gen(function*() {
+    const { evaluate, realm, state } = restoring((realm) => Effect.succeed(realm !== "realm-0" || "unanswered"))
+    yield* harness(
+      (getBridge, emit) =>
+        Effect.gen(function*() {
+          const context = yield* Browser.newContext()
+          const page = yield* context.newPage
+          yield* context.exposeBinding("answer", schemas, () => Effect.succeed(42))
+          for (let i = 0; i <= 64; i++) {
+            call(getBridge(), page.id, state.realm, `document-${i}`)
+            yield* settle
+          }
           yield* restore(emit, state, "realm-1", "1 document-0\n")
           assert.strictEqual(state.sent.length, 65)
           yield* restore(emit, state, "realm-2", "1 document-1\n")

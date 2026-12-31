@@ -74,14 +74,20 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
     layer(SharedContext.layer(backend), { excludeTestServices: true, timeout })((suite) => {
       const it = SharedContext.guard(suite)
 
-      it.effect("a binding named Math leaves a later binding available in new documents", () =>
+      it.effect("bindings named Math, Symbol, and crypto leave a later binding available in new documents", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
           const page = yield* newPage
           yield* page.exposeBinding("Math", numbers, ([a, b]) => Effect.succeed(a * b))
-          yield* page.exposeBinding("sum", numbers, ([a, b]) => Effect.succeed(a + b))
+          // WebKit's script that prepares a realm for evaluating reads `Symbol` by name
+          if (name !== "WebKit") yield* page.exposeBinding("Symbol", numbers, ([a, b]) => Effect.succeed(a * b))
+          yield* page.exposeBinding("crypto", numbers, ([a, b]) => Effect.succeed(a * b))
+          const sum = yield* page.exposeBinding("sum", numbers, ([a, b]) => Effect.succeed(a + b))
           yield* page.goto(fixtureUrl(origin, "<p>new</p>"), { waitUntil: "load" })
           assert.strictEqual(yield* outcome(page, "sum", [2, 3]), "resolved 5")
+          // Where Symbol is a binding, the answer above was still delivered, and the page still loses the function
+          yield* sum.remove
+          assert.strictEqual(yield* page.evaluateInMainWorld(() => typeof (window as any).sum), "undefined")
         }).pipe(Effect.scoped))
 
       it.effect("reads a date without calling the page's replacement toISOString", () =>
