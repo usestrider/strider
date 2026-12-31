@@ -8840,6 +8840,13 @@ describe("BidiAdapter state", () => {
      * it commits that document and then starts the reload under a third identity, which is no drop.
      */
     readonly drops?: "unstarted" | "aborted" | "restarted"
+    /** The page's document as the reload is sent, when the interrupted load was loading another */
+    readonly from?: string
+    /**
+     * The interrupted load commits, under the reload's identity or its own, and Firefox then reloads its document
+     * under a third identity
+     */
+    readonly reloads?: "M" | "N"
     /** Where the last command resumes: before the old commit is read, before its own start, or after its load */
     readonly reply: "first" | "between" | "last"
   }) {
@@ -8894,7 +8901,7 @@ describe("BidiAdapter state", () => {
           })
       )
     // A reload is of the document the page has
-    event("browsingContext.navigationCommitted", info("D", 0, options.interrupted))
+    event("browsingContext.navigationCommitted", info("D", 0, options.from ?? options.interrupted))
 
     const first = loadOf === "command" ? yield* run() : undefined
     if (first !== undefined) yield* Deferred.await(entered[0])
@@ -8937,6 +8944,33 @@ describe("BidiAdapter state", () => {
       const by = facts.filter((fact) => fact._tag === "DocumentCommitted")
         .find((fact) => fact.document === document)!.createdBy
       return "navigation" in by ? by.navigation : undefined
+    }
+    if (options.reloads !== undefined) {
+      const loaded = options.interrupted
+      if (options.reply === "first") yield* reply
+      event("browsingContext.navigationCommitted", info(options.reloads, 530, loaded))
+      const old = page.document!.id
+      event("browsingContext.domContentLoaded", info("M", 526, loaded))
+      if (options.reply === "between") yield* reply
+      event("browsingContext.load", info("M", 527, loaded))
+      event("browsingContext.navigationStarted", info("T", 533, loaded))
+      event("network.beforeRequestSent", request("T", "third", 534, loaded))
+      event("network.responseStarted", { ...request("T", "third", 540, loaded), response })
+      event("network.responseCompleted", { ...request("T", "third", 541, loaded), response })
+      replaceRealm("R3")
+      event("browsingContext.navigationCommitted", info("T", 546, loaded))
+      event("browsingContext.load", info("T", 547, loaded))
+      if (options.reply === "last") yield* reply
+      for (let turn = 0; turn < 10; turn++) yield* state.buffer.flush
+      assert.deepStrictEqual(outcomes(reserved), [{
+        _tag: "Committed",
+        document: page.document!.id,
+        response: Option.some(state.requests.get("third")!.hop)
+      }])
+      assert.notStrictEqual(page.document!.id, old)
+      assert.strictEqual(createdBy(old), interrupted)
+      assert.strictEqual(outcomes(interrupted).length, 1)
+      return
     }
     if (options.drops !== undefined) {
       if (options.drops === "aborted") {
@@ -9061,6 +9095,21 @@ describe("BidiAdapter state", () => {
 
     it.effect(`keeps a reload that starts under a third identity after the old load, the reply ${when}`, () =>
       interrupting({ ...reloads, drops: "restarted", reply }))
+
+    for (const identity of ["M", "N"] as const) {
+      for (const loadOf of ["command", "page"] as const) {
+        it.effect(`follows a reload to the document a ${loadOf}'s load commits under ${identity === "M" ? "the reload's identity" : "its own"}, the reply ${when}`, () =>
+          interrupting({
+            ...reloads,
+            interrupted: slowPage,
+            stale: slowPage,
+            from: arrived,
+            reloads: identity,
+            loadOf,
+            reply
+          }))
+      }
+    }
   }
 
   it.effect("commits a reload's own document when the page's interrupted load commits under its identity", () =>
