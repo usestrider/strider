@@ -3513,6 +3513,42 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
       )
 
       it.effect(
+        "continues at center when a locator handler runs after the first covered scroll to end",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<!doctype html><style>body{margin:0}.cover{position:fixed;left:0;width:200px;background:red}</style>
+              <div id="s" style="width:200px;height:200px;overflow:auto">
+                <div style="height:1000px"></div><button id="go" style="display:block;width:100%;height:40px;border:0;padding:0">Go</button><div style="height:1000px"></div>
+              </div>
+              <div class="cover" id="upper" style="top:0;height:60px"></div>
+              <div class="cover" id="middle" style="top:60px;height:80px"></div>
+              <div class="cover" style="top:140px;height:60px"></div>
+              <div id="trigger" hidden>Dismiss</div>
+              <script>
+                s.scrollTop=920
+                s.onscroll=()=>{
+                  if(s.scrollTop===840) trigger.hidden=false
+                  if(s.scrollTop===920 && upper.hidden) middle.hidden=true
+                }
+              </script>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            // No alignment is free at first. The handler frees start immediately, but center becomes free
+            // only if the page gets its scroll event there.
+            yield* page.addLocatorHandler(page.locator("#trigger"), () =>
+              page.evaluateInMainWorld(() => {
+                document.getElementById("trigger")!.hidden = true
+                document.getElementById("upper")!.hidden = true
+              }))
+            yield* page.locator("#go").click()
+            assert.strictEqual(yield* page.evaluateInMainWorld(() => document.getElementById("s")!.scrollTop), 920)
+          })),
+        timeout
+      )
+
+      it.effect(
         "starts stability over when a locator handler outlasts the round that called it",
         () =>
           Effect.scoped(Effect.gen(function*() {
@@ -3544,7 +3580,11 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                 : undefined
               if (command?.command === "start" && command.final) final = true
               const result = yield* original(realm, call)
-              if (!final && command?.command === "resume" && command.decision === "continue") {
+              if (!final && command?.command === "resume" && command.decision !== "restart") {
+                // A live session samples on invalidate too. An expired one just returns its saved answer.
+                assert(result._tag === "Value" && result.value.type === "string")
+                const reply = JSON.parse(result.value.value) as Engine.CooperativeResponse
+                if (reply._tag !== "Check" && !(reply._tag === "Done" && reply.response._tag === "Ready")) return result
                 if (handled) after++
                 else if (++before === 3) {
                   // Show the trigger between samples, with the button still at the same coordinates.
