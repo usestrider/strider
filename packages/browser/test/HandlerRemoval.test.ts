@@ -485,3 +485,36 @@ for (const [name, { register, subject }] of Object.entries(deciding)) {
     }).pipe(Effect.scoped, Effect.provide(browser.layer))
   })
 }
+
+for (const trigger of ["removal", "realm end"] as const) {
+  it.effect(`finishes removal from a connection scope finalizer during ${trigger}`, () =>
+    Effect.gen(function*() {
+      const started = yield* Deferred.make<void>()
+      const run = yield* harness((getBridge) =>
+        Effect.gen(function*() {
+          const context = yield* Browser.newContext()
+          const ready = yield* Deferred.make<void>()
+          const route: { readonly remove: Effect.Effect<void> } = yield* context.routeWebSocket("**", (socket) =>
+            socket.open({}).pipe(Effect.tap(() =>
+              Effect.gen(function*() {
+                yield* Scope.addFinalizer(
+                  yield* Effect.scope,
+                  Deferred.succeed(started, undefined).pipe(Effect.andThen(route.remove))
+                )
+                yield* Deferred.succeed(ready, undefined)
+              })
+            )), { implementation: "script" })
+          connect(getBridge())
+          yield* Deferred.await(ready)
+          if (trigger === "realm end") {
+            getBridge().ended(realm)
+            yield* Deferred.await(started)
+          }
+          yield* route.remove
+        }), answers).pipe(Effect.scoped, Effect.forkDetach)
+      yield* Deferred.await(started)
+      yield* settle
+      assert.isDefined(run.pollUnsafe(), "the connection scope finalizer and removal are waiting for each other")
+      yield* Fiber.join(run)
+    }))
+}
