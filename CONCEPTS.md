@@ -650,8 +650,8 @@ Declarations are init scripts, HTTP and WebSocket routes, overrides, emulation, 
   drains conversion work, removes future scripts, and restores only the constructor still owned by its shim.
   Host commands and later registrations use a reference captured at installation, never a page-global holder;
   registrations in one realm share that reference until the last registration is removed or the realm ends.
-  Removal interrupts the handlers still running and, called in the handler of a WebSocket route or a binding,
-  doesn't wait for them to end, as for a binding (`docs/decisions.md`, "Removing a route or binding that runs handlers").
+  Removal interrupts the handlers still running, as a binding's does, and, called in the handler of a WebSocket route or a binding,
+  doesn't wait for them to end (`docs/decisions.md`, "Removing a route or binding that runs handlers").
 - **Init scripts** form an ordered bundle per world and revision. Built as below, with what the probes found on every backend: a script runs before `document.documentElement` exists, in every frame, and a throw is reported as the page's uncaught exception. On Firefox, a same-origin iframe's or popup's first document keeps its initial `about:blank` window, and WebDriver BiDi runs a preload script only in a new window, so the script runs in the blank document alone: what it put on `window` carries over, and the loaded document gets no run of its own (`initScripts.reusedWindow`: partial).
   - **Phases.** A reserved *environment phase* (library shims such as the page clock) runs before user scripts.
   - **Order.** Within a phase, array order applies, then explicit `after` dependencies, then registration sequence.
