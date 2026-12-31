@@ -5,9 +5,11 @@
  *
  * - **One timeline per scope** (CONCEPTS.md §7): a page's, or a context's for every page in it. L1 keeps its
  *   state, which is all a later document needs to start: the mode, and the wall time or offset. Each
- *   operation is applied to every current document of the scope, every frame's included, and the init script
- *   is declared again with the new state, so a later document starts where the timeline is. The newer
- *   declaration carries a higher version, and a shim already in a document keeps the newest state it is given.
+ *   operation declares the init script again with the new state, then is applied to every current document of the
+ *   scope, every frame's included. A document that opens while it runs starts at the operation's final time, ahead
+ *   of the page that opened it until the operation returns, and a timer it sets counts from there. One listed only
+ *   after the operation was sent is brought to the timeline before it returns. The newer declaration carries a
+ *   higher version, and a shim keeps the newest state it is given, so no document takes an operation twice.
  * - **The engine is untouched**: it runs in its own world, which keeps the real timers and frames, so
  *   actionability and expectations run on native rendering. Where it shares the page's world, as on
  *   stock WebKit, the shim leaves the real ones under a symbol the engine takes them from (QUIRKS.md, Q222).
@@ -109,6 +111,8 @@ interface Sync {
   readonly state: State
   readonly before: Marks
   readonly after: Marks
+  /** The milliseconds the host spent declaring the new state before it sent the operation. */
+  readonly declaring: number
 }
 
 /**
@@ -264,6 +268,8 @@ const shim = (
   let busy = false
   /** The controls run one after another: a host deadline can leave one running when the next arrives. */
   let chain: Promise<unknown> = Promise.resolve()
+  /** How many controls are running or waiting. */
+  let pending = 0
   /**
    * The timers, by an id real timers never reach, each due at a time on the timeline `performance.now()` reads.
    * On a controlled clock this includes its animation frames.
@@ -673,6 +679,7 @@ const shim = (
   const queue = (control: () => void | Promise<void>, budget = Infinity): Promise<string> => {
     // The budget counts from when the host sent the control, not from when the ones before it finish
     const stop = realPerf() + budget
+    pending++
     const next = chain.then(async () => {
       thrown = undefined
       until = stop
@@ -681,6 +688,7 @@ const shim = (
         await control()
       } finally {
         busy = false
+        pending--
         arm()
       }
       // `thrown` is set inside `control`, which narrowing can't see
@@ -786,8 +794,10 @@ const shim = (
   /** Runs an operation, in a document that first takes what it missed before it. */
   const operate = (sync: Sync, control: () => void | Promise<void>, budget: number) =>
     queue(async () => {
+      // A document that started from this operation's declaration, or a later one, is there already
+      if (current >= sync.at) return
       await catchUp(sync.state, sync.at - 1, sync.before)
-      current = Math.max(current, sync.at)
+      current = sync.at
       had = sync.after
       await control()
     }, budget)
@@ -797,8 +807,14 @@ const shim = (
       return current
     },
     /** A newer state of the timeline, from another declaration or a restore. */
-    set: (next: State, at: number, to: Marks, budget?: number) =>
-      queue(() => budget === undefined ? take(next, at, to) : catchUp(next, at, to), budget),
+    set: (next: State, at: number, to: Marks, budget?: number): Promise<string> => {
+      if (budget !== undefined) return queue(() => catchUp(next, at, to), budget)
+      // With nothing to wait for it is taken at once: a document can run its scripts right after this one
+      if (pending > 0) return queue(() => take(next, at, to))
+      take(next, at, to)
+      arm()
+      return Promise.resolve("done")
+    },
     adjust: (by: number, sync: Sync, budget: number) => operate(sync, () => advance(by), budget),
     setTime: (to: number, by: number | null, sync: Sync, budget: number) => operate(sync, () => jumpTo(to, by), budget),
     pauseAt: (to: number, sync: Sync, budget: number) =>
@@ -817,12 +833,15 @@ const shim = (
       }, budget),
     resume: (sync: Sync, budget: number) =>
       operate(sync, () => {
-        const now = wall()
+        // Later documents count from when the host declared this, so a clock that wasn't running moves on by what
+        // that took
+        const now = state.mode === "offset" ? wall() : wall() + sync.declaring
         // The wall time carries on from the controlled one, on the timeline that carries on from `ticks`; a fixed
         // clock's runs from its fixed time
         if (state.mode === "controlled") {
           base = state.wall
           toRunning()
+          skip(sync.declaring)
         } else if (state.mode === "fixed") base = Math.ceil(now - perf())
         state = { mode: "offset", by: now - realNow() }
       }, budget)
@@ -1021,10 +1040,12 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
     functionDeclaration: string,
     workers: boolean,
     awaitPromise: boolean,
-    pages = owner.pages()
+    /** The documents and workers sent to already, which are skipped and added to. */
+    reached = new Set<unknown>(),
+    pages = owner.pages
   ) =>
     Effect.flatMap(
-      Effect.forEach(pages, (page) => page.state.get),
+      Effect.suspend(() => Effect.forEach(pages(), (page) => page.state.get)),
       (states) =>
         Effect.forEach(
           [
@@ -1034,12 +1055,17 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
               ...state.frames.flatMap((frame) =>
                 Option.toArray(Option.map(frame.document, (id) => ({ id, url: frame.url })))
               )
-            ]).map((document) => ({ url: document.url, realm: adapter.realm(document.id, { _tag: "Main" }) })),
+            ]).map((document) => ({
+              key: document.id as unknown,
+              url: document.url,
+              realm: adapter.realm(document.id, { _tag: "Main" })
+            })),
             ...(workers ? states.flatMap((state) => state.workers) : []).map((worker) => ({
+              key: worker.realm as unknown,
               url: worker.url,
               realm: Effect.succeed(worker.realm)
             }))
-          ],
+          ].filter((where) => !reached.has(where.key) && reached.add(where.key)),
           (where) =>
             where.realm.pipe(
               Effect.flatMap((realm) =>
@@ -1099,7 +1125,7 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
       )
       yield* owner.runtime.model.inPage(
         page,
-        broadcast(`function() { return ${source} }`, installed.workers, true, [page])
+        broadcast(`function() { return ${source} }`, installed.workers, true, new Set(), () => [page])
       )
     })).pipe(Effect.orDie)
 
@@ -1146,8 +1172,8 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
     })
 
   /**
-   * Applies an operation to every document now, then declares the timeline's new state for later ones, which the
-   * timeline has whether or not the documents took it. Fails with the first error a page's timer threw. `step`
+   * Declares the timeline's new state for later documents, then applies the operation to every current one; the
+   * timeline has the new state whether or not either worked. Fails with the first error a page's timer threw. `step`
    * reads the timeline under the permit, so an operation waiting on another sees what that one left.
    */
   const apply = (
@@ -1184,31 +1210,61 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
       }
       installed.state = next
       installed.skipped += skipped
-      const sync = { at: installed.version, state: previousState, before, after: marksAt(installed, now) }
+      const after = marksAt(installed, now)
+      const previous = installed.script
+      const { id } = yield* Operation.record
+      // Declared before the documents are sent the operation, so one that opens meanwhile starts at its time
+      const declared = yield* Effect.exit(Effect.uninterruptibleMask((restore) =>
+        restore(declare(installed)).pipe(
+          Effect.mapError(
+            declareFailure(id, (reason) =>
+              clockError(
+                operation,
+                reason._tag === "Unsupported" ? backendFailure("declare", reason.hint) : reason,
+                id
+              ))
+          ),
+          Effect.tap((script) => {
+            installed.script = script
+            return Scope.close(previous, Exit.void)
+          })
+        )
+      ))
+      const sync = {
+        at: installed.version,
+        state: previousState,
+        before,
+        after,
+        declaring: Math.max(0, Date.now() - now)
+      }
       // The page stops waiting for its own tasks once the operation's time is up, so its clock stays usable
-      const budget = Option.match(yield* Deadline.remaining, {
-        onNone: () => Infinity,
-        onSome: (left) => Math.max(0, Duration.toMillis(left))
-      })
-      const applied = yield* Effect.exit(
-        broadcast(run(sync, budget), installed.workers, true).pipe(
+      const budget = Effect.map(
+        Deadline.remaining,
+        Option.match({
+          onNone: () => Infinity,
+          onSome: (left) => Math.max(0, Duration.toMillis(left))
+        })
+      )
+      const reached = new Set<unknown>()
+      const send = (source: string) =>
+        broadcast(source, installed.workers, true, reached).pipe(
           Effect.mapError((hint) =>
             Deadline.isTimeout(hint) ? hint : clockError(operation, backendFailure("evaluate", hint))
           )
         )
-      )
-      const previous = installed.script
-      const { id } = yield* Operation.record
-      const declared = yield* Effect.exit(
-        declare(installed).pipe(
-          Effect.mapError(declareFailure(id, (reason) =>
-            clockError(operation, reason._tag === "Unsupported" ? backendFailure("declare", reason.hint) : reason, id)))
+      const applied = yield* Effect.exit(Effect.gen(function*() {
+        const thrown = yield* send(run(sync, yield* budget))
+        // A document that opened before the declaration can be listed only by now: it is brought to the timeline
+        const late = installer(
+          token,
+          installed.state,
+          installed.version,
+          timedOut,
+          marksAt(installed, Date.now()),
+          yield* budget
         )
-      )
-      if (Exit.isSuccess(declared)) {
-        installed.script = declared.value
-        yield* Scope.close(previous, Exit.void)
-      }
+        return [...thrown, ...yield* send(`function() { return ${late} }`)]
+      }))
       const thrown = yield* applied
       yield* declared
       if (thrown.length > 0) {
@@ -1271,14 +1327,20 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
           Effect.mapError(declareFailure(id, fail)),
           Effect.onError(() => Scope.close(scope, Exit.void))
         )
-        // The documents loaded already get it now; what their scripts captured before keeps real time
-        yield* broadcast(
-          `function() { return ${
-            installer(token, state, installed.version, timedOut, marksAt(installed, Date.now()))
-          } }`,
-          workers,
-          false
-        ).pipe(
+        // The documents loaded already get it now; what their scripts captured before keeps real time. Listed again,
+        // to reach one that opened before the declaration and wasn't listed yet
+        const reached = new Set<unknown>()
+        const send = Effect.suspend(() =>
+          broadcast(
+            `function() { return ${
+              installer(token, state, installed.version, timedOut, marksAt(installed, Date.now()))
+            } }`,
+            workers,
+            false,
+            reached
+          )
+        )
+        yield* Effect.andThen(send, send).pipe(
           Effect.mapError((hint) => Deadline.isTimeout(hint) ? hint : fail(backendFailure("evaluate", hint))),
           Effect.onError(() => Scope.close(scope, Exit.void))
         )
