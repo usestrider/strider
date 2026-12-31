@@ -9125,12 +9125,52 @@ describe("BidiAdapter state", () => {
     }
   )
 
-  it.effect("keeps a reload on its named identity when the page starts loading the new document's URL first", () =>
+  // Firefox 158 keeps one navigation per tab: once the reload's identity is registered, it never starts after another
+  it.effect("returns the document of another identity's start at the URL the reload loads", () =>
     Effect.gen(function*() {
       const t = yield* overlappingReload("changed")
       t.event("navigationStarted", "N", 533)
-      t.event("navigationStarted", "M", 540)
-      yield* t.committed(t.first, "M")
+      yield* t.committed(t.first, "N")
+    }))
+
+  it.effect("supersedes a registered reload with a start at another URL", () =>
+    Effect.gen(function*() {
+      const t = yield* overlappingReload()
+      t.event("navigationStarted", "N", 533, slowPage)
+      yield* t.loaded
+      assert.deepStrictEqual(t.ends(t.first).map((outcome) => outcome._tag), ["Superseded"])
+    }))
+
+  it.effect("keeps a reload through a page's start received before its reply and folded after it", () =>
+    Effect.gen(function*() {
+      const { facts, page, state } = yield* withPage({
+        "browsingContext.reload": Effect.flatMap(ProtocolClient.ReplyReceived, (received) =>
+          Effect.sync(() => {
+            received?.(11)
+            return { navigation: "M", url: arrived }
+          }))
+      })
+      const handlers = Evaluation.register(Contexts.register(Navigation.register(Kit.handlers<State.Event>())))
+      const event = (name: string, navigation: string, timestamp: number, received: number, url = arrived) =>
+        handlers.apply(`browsingContext.${name}`, { context: "C1", navigation, url, timestamp }, { state, received })
+      event("navigationCommitted", "D", 500, 1)
+      const id = yield* Navigation.reload(state, page.id, { ignoreCache: false })
+      event("navigationStarted", "N", 510, 10, slowPage)
+      event("navigationStarted", "M", 520, 12)
+      handlers.apply("script.realmDestroyed", { realm: "R1" }, { state, received: 13 })
+      handlers.apply("script.realmCreated", {
+        type: "window",
+        context: "C1",
+        realm: "R2",
+        origin: new URL(arrived).origin
+      }, { state, received: 14 })
+      event("navigationCommitted", "M", 530, 15)
+      yield* state.buffer.flush
+      assert.deepStrictEqual(
+        facts.filter((fact) => fact._tag === "NavigationEnded").filter((fact) => fact.navigation === id)
+          .map((fact) => fact.outcome),
+        [{ _tag: "Committed", document: page.document!.id, response: Option.none() }]
+      )
     }))
 
   for (const other of ["reload", "goto"] as const) {
@@ -9140,6 +9180,7 @@ describe("BidiAdapter state", () => {
         const second = yield* t[other]
         t.event("navigationStarted", "N", 533)
         yield* t.committed(second, "N")
+        assert.deepStrictEqual(t.ends(t.first), [{ _tag: "Superseded", by: second }])
       }))
   }
 

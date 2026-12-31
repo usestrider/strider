@@ -150,7 +150,7 @@ export interface NavigableEntry extends Kit.NavigableNode<NavigableEntry> {
   readonly sentCommands: Array<PageNavigation.Id>
   /** Completed when a command's navigation ends, so the command stops waiting on a reply that may never come. */
   readonly commandEnds: Map<PageNavigation.Id, Deferred.Deferred<void>>
-  readonly commandNavigations: Map<string, Kit.Expected>
+  readonly commandNavigations: Map<string, Kit.Expected & { readonly received?: number | undefined }>
   /** Only unresolved terminal correlation waits; observation and other lifecycle events never wait behind it. */
   readonly pendingTerminals: Array<{
     readonly kind: "commit" | "failure" | "abort"
@@ -169,7 +169,7 @@ export interface NavigableEntry extends Kit.NavigableNode<NavigableEntry> {
   readonly navigations: Map<string, NavigationEntry>
   /**
    * The last load a waiting command replaced, until the next cross-document navigation starts: Firefox can commit its
-   * document under an identity with no start received.
+   * document, once, under an identity with no start received, and label its late document requests with another's.
    */
   replaced: NavigationEntry | undefined
   /**
@@ -434,6 +434,8 @@ export interface NavigationEntry extends Kit.NavigationNode {
    * commit was an earlier load's.
    */
   commitOnly?: boolean | undefined
+  /** Firefox committed a document for it. */
+  documentCommitted?: boolean | undefined
   /** Its identity committed the error page of an earlier navigation, whose document it is. */
   committedOthersErrorPage?: boolean | undefined
   /**
