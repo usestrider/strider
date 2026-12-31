@@ -29,6 +29,7 @@ import * as Transport from "../protocol/Transport.ts"
 import * as Target from "../Target.ts"
 import type * as UserContext from "../UserContext.ts"
 import * as Adapter from "./adapter.ts"
+import * as ContentCoding from "./contentCoding.ts"
 import * as Declarations from "./declarations.ts"
 import * as Urls from "./urls.ts"
 
@@ -510,6 +511,7 @@ export const connect = (
         }),
       clearCookies: (context) => Effect.sync(() => void cookies.delete(context)),
       permissionNames: (name) => [name],
+      fulfilledContent: (fulfillment) => Option.some(ContentCoding.contentOf(fulfillment)),
       grantPermissions: () => Effect.void,
       resetPermissions: () => Effect.void,
       responseBody: () => Effect.succeed(new Uint8Array()),

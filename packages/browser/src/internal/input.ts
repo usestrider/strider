@@ -727,6 +727,28 @@ const key = (
 /** The keyups that lift a held modifier for a gesture, which a failed gesture's accounting presses again. */
 const lifts = new WeakSet<Adapter.InputEvent>()
 
+/** The keys that put a gesture's modifiers back after it. */
+const restorations = new WeakSet<Adapter.InputEvent>()
+
+/** Whether an event releases a key that an earlier one of `events` pressed. */
+const releasesPressed = (
+  event: Adapter.InputEvent,
+  index: number,
+  events: ReadonlyArray<Adapter.InputEvent>
+): boolean =>
+  event._tag === "Key" && event.type === "up" &&
+  events.slice(0, index).some((each) =>
+    each._tag === "Key" && each.type === "down" && each.key === event.key && each.code === event.code
+  )
+
+/**
+ * The event by which a gesture's own input is delivered: the last that neither puts the keyboard back after it nor
+ * releases a key that the gesture pressed. A page takes a key at its key down, where its handler may close the page
+ * before the release is sent. A release sent alone, as a held key's is, is its own.
+ */
+export const finalEvent = (events: ReadonlyArray<Adapter.InputEvent>): Adapter.InputEvent | undefined =>
+  events.findLast((event, index) => !restorations.has(event) && !releasesPressed(event, index, events))
+
 /**
  * The events to send before a gesture and after it for its modifiers, and its flags: with `wanted` a list, the held
  * modifier keys it leaves out are released, the last pressed first, and pressed again after; the listed modifiers
@@ -768,6 +790,7 @@ const withModifiers = (
     after.push(key(at(), "down", held, modifiers(at())))
     keys = [...keys, held]
   }
+  for (const event of after) restorations.add(event)
   return { before, after, flags, during }
 }
 

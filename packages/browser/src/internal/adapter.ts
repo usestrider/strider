@@ -861,6 +861,9 @@ export interface NavigateOptions extends NavigationOutcomeOptions {
   readonly referrerPolicy: Option.Option<Page.ReferrerPolicy>
 }
 
+/** The decision that answers a request with a response of its own. */
+export type Fulfillment = Extract<Decision, { readonly _tag: "Fulfill" }>
+
 /** A decision for an obligation. */
 export type Decision =
   | {
@@ -1663,6 +1666,12 @@ export interface AdapterConnection {
    * wins by these.
    */
   readonly permissionNames: (name: string) => ReadonlyArray<string>
+  /**
+   * The content the page reads of a response fulfilled with `fulfillment`, where the adapter sent the browser that
+   * content itself, as a copy of its own. `None` where the browser decodes the body, so only its own read of the
+   * body says what the page read.
+   */
+  readonly fulfilledContent: (fulfillment: Fulfillment) => Option.Option<Uint8Array>
   /** Sets each permission, as `permissionNames` writes them, to `setting`, for one origin or, with none, every origin. */
   readonly grantPermissions: (
     context: UserContext.Id,

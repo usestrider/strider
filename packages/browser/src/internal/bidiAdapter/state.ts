@@ -979,7 +979,7 @@ export const closingReason = (state: State, page: NavigableEntry): L1Target.Clos
  * certain. Neither lock is held while waiting for the other, and nothing holding either may run a command through
  * `reportingGone`.
  */
-const certainEnd = (state: State, page: NavigableEntry): Effect.Effect<L1Target.CloseReason | undefined> =>
+export const certainEnd = (state: State, page: NavigableEntry): Effect.Effect<L1Target.CloseReason | undefined> =>
   Effect.suspend(() => {
     const ended = () => state.endedPages.get(page.id) ?? state.browserEnd
     const over = ended()

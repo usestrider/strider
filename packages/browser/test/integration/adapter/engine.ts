@@ -2271,7 +2271,7 @@ export const engine = (backend: Backend) =>
           Effect.gen(function*() {
             const { send, call } = yield* open(
               backend,
-              `<h2><span contenteditable>ancestor-private</span></h2><button aria-label="Public"><span contenteditable>ignored-private</span></button><input id="field" aria-label="Field" value="embedded-private"><button aria-labelledby="field"></button><div>Nearby public</div><div contenteditable></div><span id="label" contenteditable aria-label="Referenced public"></span><button aria-labelledby="label"></button><h3>Every <button role="combobox">chosen-private</button></h3><h3>Open <div role="menu" aria-label="menu public"></div></h3><h3>Pick <div role="listbox" aria-label="list public"></div></h3>`
+              `<h2><span contenteditable>ancestor-private</span></h2><button aria-label="Public"><span contenteditable>ignored-private</span></button><input id="field" aria-label="Field" value="embedded-private"><button aria-labelledby="field"></button><div>Nearby public</div><div contenteditable></div><span id="label" contenteditable aria-label="Referenced public"></span><button aria-labelledby="label"></button><h3>Every <button role="combobox">chosen-private</button></h3><h3>Open <div role="menu" aria-label="menu public"></div></h3><h3>Pick <div role="listbox" aria-label="list public"></div></h3><input id="day" type="date" value="2026-03-04"><button aria-labelledby="day"></button><h3>From <input type="date" value="2026-05-06" aria-label="date public"></h3><h3>Until <input type="date" role="button" value="2026-07-08"></h3>`
             )
             const answer = yield* send({
               op: "snapshot",
@@ -2302,6 +2302,17 @@ export const engine = (backend: Backend) =>
             assert.deepStrictEqual(names.get("Every chosen-private"), {
               _tag: "Accessible",
               value: "Every chosen-private",
+              fieldContent: true
+            })
+            assert.deepStrictEqual(names.get("2026-03-04"), {
+              _tag: "Accessible",
+              value: "2026-03-04",
+              fieldContent: true
+            })
+            assert.deepStrictEqual(names.get("From date public"), { _tag: "Accessible", value: "From date public" })
+            assert.deepStrictEqual(names.get("Until 2026-07-08"), {
+              _tag: "Accessible",
+              value: "Until 2026-07-08",
               fieldContent: true
             })
             assert.deepStrictEqual(names.get("Open menu public"), { _tag: "Accessible", value: "Open menu public" })
@@ -5406,9 +5417,21 @@ i::before {
               `<label id=l for=p>Load</label><button id=p>x</button><button aria-describedby="l p">one</button>
 <span id=q>x</span><button aria-describedby="q q">two</button>
 <label for=unit>Unit</label><div id=combo role=combobox tabindex=0><input id=unit></div>
-<button aria-describedby="combo combo">three</button>`
+<button aria-describedby="combo combo">three</button>
+<input id=day type=date value="2026-03-04" aria-label="Due"><button aria-describedby="day">four</button>
+<input id=start type=date value="2026-01-02"><button aria-describedby="start">five</button>
+<input id=empty type=date title="Tip"><button aria-describedby="empty">six</button>`
             )
-            for (const [name, description] of [["one", "Load x"], ["two", "x x"], ["three", "Unit"]] as const) {
+            for (
+              const [name, description] of [
+                ["one", "Load x"],
+                ["two", "x x"],
+                ["three", "Unit"],
+                ["four", "Due"],
+                ["five", "2026-01-02"],
+                ["six", ""]
+              ] as const
+            ) {
               assert.strictEqual(
                 count(
                   yield* send({
@@ -5632,6 +5655,17 @@ i::before {
 <span id="other">ref</span>
 <h2 data-t>Every <input type="date" role="combobox" disabled value="2026-01-02" aria-label="Unit"> days</h2>
 <label for="symbol">Every <svg width="9" height="9"><symbol><g role="menu" title="Unit"><text>a</text></g></symbol></svg> days</label> <input data-t id="symbol">
+<h2 data-t>Every <input type="date" value="2026-01-02" aria-label="Unit"> days</h2>
+<h2 data-t>Every <input type="date" value="2026-01-02" title="Tip"> days</h2>
+<label for="owned">Own</label><h2 data-t>Every <input type="date" value="2026-01-02" id="owned"> days</h2>
+<h2 data-t>Every <input type="date" value="2026-01-02"> days</h2>
+<h2 data-t>Every <input type="date" aria-label="Unit"> days</h2>
+<h2 data-t>Every <input type="time" value="12:30" aria-label="Unit"> days</h2>
+<label for="dated">Every <input type="date" value="2026-01-02"> days</label> <input data-t id="dated">
+<button data-t aria-labelledby="bare"></button><input type="date" value="2026-01-02" id="bare">
+<button data-t aria-labelledby="tipped"></button><input type="date" value="2026-01-02" title="Tip" id="tipped">
+<button data-t aria-labelledby="named"></button><input type="date" value="2026-01-02" aria-label="Unit" id="named">
+<button data-t aria-labelledby="emptyDate"></button><input type="date" title="Tip" id="emptyDate">
 <script>document.querySelector(".unchosen").selectedIndex = -1</script>`
             )
             assert.deepStrictEqual(namesOf(yield* send(marked)), [
@@ -5654,7 +5688,18 @@ i::before {
               "Every Unit days",
               "Every b days",
               "Every 2026-01-02 days",
-              "Every Unit days"
+              "Every Unit days",
+              "Every Unit days",
+              "Every Tip days",
+              "Every Own days",
+              "Every days",
+              "Every Unit days",
+              "Every Unit days",
+              "Every days",
+              "2026-01-02",
+              "2026-01-02",
+              "Unit",
+              ""
             ])
           }), timeout)
 

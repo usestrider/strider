@@ -42,6 +42,7 @@ import { createHash } from "node:crypto"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
+import { gzipSync } from "node:zlib"
 import { LocatorImpl } from "../../../src/internal/locator.ts"
 import { site } from "../adapter/harness.ts"
 import { fullySupports, keepsCutOffDocumentBody, reportsBlockedRequests, status, supports } from "./capabilities.ts"
@@ -1816,6 +1817,140 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
             assert.isUndefined(traceEntry.response.content._file)
             assert.isUndefined(traceEntry.response.content.text)
           })),
+        timeout
+      )
+      it.effect(
+        "records what the page reads from a route's concatenated or incomplete gzip body",
+        () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const page = yield* SharedContext.newPage
+            yield* page.goto(`${origin}/fixture?html=ready`)
+            const out = yield* Effect.acquireRelease(
+              Effect.sync(directory),
+              (dir) => Effect.sync(() => fs.rmSync(dir, { recursive: true, force: true }))
+            )
+            const file = path.join(out, "gzip.har")
+            const har = yield* Har.record(page, { content: "embed" })
+            const first = gzipSync("first")
+            const expected: Record<string, string | undefined> = {}
+            const actual: Record<string, string | undefined> = {}
+            for (
+              const [key, bytes] of [
+                ["concatenated", Buffer.concat([first, gzipSync("second")])],
+                ["truncated", first.subarray(0, -4)],
+                ["invalid", Buffer.from("oops")]
+              ] as const
+            ) {
+              const url = `${origin}/${key}.txt`
+              yield* page.route(url, () =>
+                Route.fulfill(HttpServerResponse.uint8Array(bytes, {
+                  contentType: "text/plain",
+                  headers: { "content-encoding": "gzip" }
+                })))
+              const ended = yield* NetworkRequestEnd.next(page, { url })
+              const responded = yield* NetworkResponse.next(page, { url, body: (message) => message.text })
+              const body = yield* page.evaluateInMainWorld(
+                (url) => fetch(url).then((r) => r.text()).catch(() => null),
+                url
+              )
+              yield* ended
+              // Firefox reads just the first gzip member and accepts a missing length trailer.
+              if (key === "concatenated") assert.include(["first", "firstsecond"], body)
+              if (body !== null) {
+                expected[key] = body
+                actual[key] = (yield* responded).body
+              }
+              expected[url] = body ?? undefined
+            }
+            yield* har.exportHar(file)
+            const entries: ReadonlyArray<HarEntry> = JSON.parse(fs.readFileSync(file, "utf8")).log.entries
+            for (const entry of entries) {
+              if (entry.request.url in expected) actual[entry.request.url] = entry.response.content.text
+            }
+            assert.deepStrictEqual(actual, expected)
+          }),
+        timeout
+      )
+
+      it.effect(
+        "records the bodies routes fulfilled hops with, in a HAR and a network trace",
+        () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const jsonUrl = `${origin}/fulfilled.json`
+            const gzipUrl = `${origin}/fulfilled.txt`
+            const cssUrl = `${origin}/fulfilled.css`
+            const json = `{"ok":true}`
+            const gzipped = "compressed text ".repeat(8)
+            const css = "body { color: red }"
+            const out = yield* Effect.acquireRelease(
+              Effect.sync(directory),
+              (dir) => Effect.sync(() => fs.rmSync(dir, { recursive: true, force: true }))
+            )
+            const harFile = path.join(out, "fulfilled.har")
+            const traceFile = path.join(out, "fulfilled.zip")
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(`${origin}/fixture?html=${encodeURIComponent("<title>Fulfilled</title>")}`)
+              yield* page.route(jsonUrl, () =>
+                Route.fulfill(HttpServerResponse.text(json, { contentType: "application/json" })))
+              yield* page.route(gzipUrl, () =>
+                Route.fulfill(HttpServerResponse.uint8Array(gzipSync(gzipped), {
+                  contentType: "text/plain",
+                  headers: { "content-encoding": "gzip" }
+                })))
+              yield* page.route(cssUrl, () =>
+                Route.fulfill(HttpServerResponse.text(css, { status: 404, contentType: "text/css" })))
+              const har = yield* Har.record(page, { content: "embed" })
+              const trace = yield* Trace.record(page, { network: true })
+              for (const url of [jsonUrl, gzipUrl]) {
+                const ended = yield* NetworkRequestEnd.next(page, { url })
+                yield* page.evaluateInMainWorld((url) =>
+                  fetch(url).then((response) =>
+                    response.text()
+                  ), url)
+                yield* ended
+              }
+              const ended = yield* NetworkRequestEnd.next(page, { url: cssUrl })
+              yield* page.evaluateInMainWorld((url) => {
+                const link = document.createElement("link")
+                link.rel = "stylesheet"
+                link.href = url
+                document.head.append(link)
+              }, cssUrl)
+              yield* ended
+              yield* har.exportHar(harFile)
+              yield* trace.exportTrace(traceFile)
+            }))
+
+            const files = yield* unzip(traceFile)
+            const harEntries: ReadonlyArray<HarEntry> = JSON.parse(fs.readFileSync(harFile, "utf8")).log.entries
+            const traceEntries: ReadonlyArray<HarEntry> = lines(files.get("trace.network"))
+              .filter((line) => line.type === "resource-snapshot")
+              .map((line) => line.snapshot)
+            const recorded = (entries: ReadonlyArray<HarEntry>) => {
+              const of = (url: string) => {
+                const entry = entries.find((entry) => entry.request.url === url)
+                if (entry === undefined) return "no entry"
+                const { _file, text: body } = entry.response.content
+                return {
+                  status: entry.response.status,
+                  body: _file === undefined ? body : text(files.get(_file))
+                }
+              }
+              return { json: of(jsonUrl), gzip: of(gzipUrl), css: of(cssUrl) }
+            }
+            const expected = {
+              json: { status: 200, body: json },
+              gzip: { status: 200, body: gzipped },
+              css: { status: 404, body: css }
+            }
+            assert.deepStrictEqual(
+              { har: recorded(harEntries), trace: recorded(traceEntries) },
+              { har: expected, trace: expected }
+            )
+          }),
         timeout
       )
 

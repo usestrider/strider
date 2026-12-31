@@ -7,6 +7,7 @@ import * as HttpServerResponse from "effect/http/HttpServerResponse"
 import type * as Layer from "effect/Layer"
 import * as Stream from "effect/Stream"
 import * as http from "node:http"
+import { gzipSync } from "node:zlib"
 import { fullySupports } from "./capabilities.ts"
 import * as SharedContext from "./sharedContext.ts"
 
@@ -115,6 +116,68 @@ export const fulfilledBodies = (name: string, backend: Layer.Layer<Browser.Brows
           timeout
         )
       }
+
+      it.effect(
+        "reads the body of a fetch a route fulfilled gzip-encoded, decoded",
+        () =>
+          Effect.gen(function*() {
+            const origin = yield* site
+            const page = yield* SharedContext.newPage
+            const text = "compressed text ".repeat(8)
+            yield* page.goto(`${origin}/start`, { waitUntil: "load" })
+            yield* page.route(`${origin}/data`, () =>
+              Route.fulfill(HttpServerResponse.uint8Array(gzipSync(text), {
+                contentType: "text/plain",
+                headers: { "content-encoding": "gzip" }
+              })))
+            const responded = yield* NetworkResponse.next(page, {
+              url: `${origin}/data`,
+              body: (message) => message.text
+            })
+            assert.strictEqual(yield* page.evaluateInMainWorld(() => fetch("/data").then((r) => r.text())), text)
+            assert.strictEqual((yield* responded).body, text)
+          }),
+        timeout
+      )
+
+      it.effect(
+        "holds a fulfilled gzip body to BodyLimit and reports overLimit when it exceeds it",
+        () =>
+          Effect.gen(function*() {
+            const origin = yield* site
+            const page = yield* SharedContext.newPage
+            const url = `${origin}/large`
+            const text = "x".repeat(4096)
+            yield* page.goto(`${origin}/start`, { waitUntil: "load" })
+            yield* page.route(url, () =>
+              Route.fulfill(HttpServerResponse.uint8Array(gzipSync(text), {
+                contentType: "text/plain",
+                headers: { "content-encoding": "gzip" }
+              })))
+            const read = Effect.fnUntraced(function*(limit: number) {
+              const responded = yield* NetworkResponse.next(page, {
+                url,
+                body: (message) => message.text
+              }).pipe(NetworkResponse.withBodyLimit(limit))
+              assert.strictEqual(yield* page.evaluateInMainWorld((url) => fetch(url).then((r) => r.text()), url), text)
+              return yield* responded.pipe(Effect.match({
+                onSuccess: (response) => response.body.length,
+                onFailure: (error) => {
+                  assert(NetworkResponse.isResponseError(error), String(error))
+                  assert(error.reason._tag === "BodyUnavailable", String(error))
+                  return error.reason.why
+                }
+              }))
+            })
+            // The route gives 38 bytes. Where the browser counts the encoded body, it fits the second limit.
+            const encoded = yield* fullySupports("network.sizes.encoded")
+            assert.deepStrictEqual(
+              [yield* Effect.scoped(read(12)), yield* Effect.scoped(read(1000))],
+              ["overLimit", encoded ? text.length : "overLimit"]
+            )
+          }),
+        timeout
+      )
 
       it.effect(
         "reads the body of a document a route fulfilled",

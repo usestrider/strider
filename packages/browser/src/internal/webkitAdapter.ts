@@ -24,6 +24,7 @@ import type * as L1Target from "../Target.ts"
 import * as VideoWriter from "../VideoWriter.ts"
 import * as Adapter from "./adapter.ts"
 import * as Kit from "./adapterKit.ts"
+import * as ContentCoding from "./contentCoding.ts"
 import * as Declarations from "./declarations.ts"
 import * as Geometry from "./geometry.ts"
 import * as Launch from "./launch.ts"
@@ -251,6 +252,7 @@ export const connect = Effect.fnUntraced(
       deleteCookies: (_context, list) => Storage.deleteCookies(Storage.inspectorAttached(state), list),
       clearCookies: (context) => Storage.clearCookiesAttached(state, context),
       permissionNames: (name) => [name],
+      fulfilledContent: (fulfillment) => Option.some(ContentCoding.contentOf(fulfillment)),
       grantPermissions: refuse("permissions", Capabilities.noPermissions),
       resetPermissions: refuse("permissions", Capabilities.noPermissions),
       responseBody: (hop) => Network.responseBody(state, hop),

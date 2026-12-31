@@ -17,6 +17,7 @@ import {
   Target,
   type WebSocketRoute
 } from "@usestrider/browser"
+import { BrowserToolkit, CapturePolicy } from "@usestrider/browser/ai"
 import * as Cause from "effect/Cause"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
@@ -958,6 +959,103 @@ export const stalledNavigation = <E>(name: string, backend: Layer.Layer<Browser.
             assert.include(childTimeout.hint.value, childNav.id)
             assert.include(childTimeout.message, childNav.id)
             assert.strictEqual(yield* childHandle.evaluateInMainWorld(() => (window as any).innerClicked), "new")
+          })),
+        timeout
+      )
+
+      it.effect(
+        "returns from the toolkit's click on a link to a server that never answers",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const served = yield* stallingServer
+            const page = yield* Browser.newPage()
+            yield* page.goto(served.fixture(`<a id="go" href="/never">Go</a>`), { waitUntil: "load" })
+            const tools = yield* BrowserToolkit.make({
+              context: page.context,
+              secrets: {},
+              capture: CapturePolicy.local
+            })
+
+            // Bounded from outside: the call's own deadline would end an unanswered optional read and still succeed
+            const { elapsed, exit } = yield* timed(
+              tools.handle("click", { page: "p1", target: "css=#go" }).pipe(
+                Effect.flatMap(Stream.runLast),
+                Effect.timeout("1 second")
+              )
+            )
+            yield* served.requested("/never")
+
+            assert(Exit.isSuccess(exit), `after ${elapsed} ms: ${String(exit)}`)
+            assert.isFalse(Option.getOrThrow(exit.value).isFailure)
+          })),
+        timeout
+      )
+
+      it.effect(
+        "waits out a pending navigation in the toolkit's click and reports validation on the page it clicks",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const served = yield* stallingServer
+            const page = yield* Browser.newPage()
+            yield* page.goto(served.fixture(`<button>Start</button>`), { waitUntil: "load" })
+            const tools = yield* BrowserToolkit.make({
+              context: page.context,
+              secrets: {},
+              capture: CapturePolicy.local
+            })
+            const click = (deadline: "1 second" | "5 seconds") =>
+              tools.handle("click", { page: "p1", target: "css=button" }).pipe(
+                Effect.flatMap(Stream.runLast),
+                Effect.map((last) => {
+                  const result = Option.getOrThrow(last)
+                  return { failed: result.isFailure, value: result.result as any }
+                }),
+                Deadline.within(deadline)
+              )
+            const nextNav = yield* PageNavigation.next(page)
+            const heldRequest = yield* NetworkRequest.next(page, { url: "**/held" })
+            const going = yield* Effect.forkChild(
+              page.goto(`${served.origin}/held`, { waitUntil: "load" }).pipe(Effect.ignore),
+              { startImmediately: true }
+            )
+            yield* Effect.all([served.requested("/held"), heldRequest], { concurrency: "unbounded" })
+
+            const short = yield* Effect.exit(click("1 second"))
+            const second = yield* Effect.forkChild(timed(click("5 seconds")), { startImmediately: true })
+            yield* Effect.sleep("200 millis")
+            const early = second.pollUnsafe() !== undefined
+            yield* served.respond(
+              "/held",
+              200,
+              `<form><input required oninvalid="document.body.dataset.invalid = 'yes'"><button>Send</button></form>`
+            )
+            const nav = yield* nextNav
+            yield* Fiber.join(going)
+            const { elapsed, exit } = yield* Fiber.join(second)
+            const invalid = yield* page.evaluateInMainWorld(() => document.body.dataset.invalid)
+
+            // Both clicks' outcomes, so a failure of the first doesn't hide the second's
+            const failures: Array<string> = []
+            const timedOutText = Exit.isSuccess(short) ? JSON.stringify(short.value) : String(short.cause)
+            if (
+              (Exit.isSuccess(short) && !short.value.failed) ||
+              !timedOutText.includes("pending navigation") ||
+              !timedOutText.includes("/held") ||
+              !timedOutText.includes(nav.id)
+            ) failures.push(`first click, navigation ${nav.id}: ${timedOutText}`)
+            const clicked = Exit.isSuccess(exit) ? JSON.stringify(exit.value) : String(exit.cause)
+            if (
+              early ||
+              !Exit.isSuccess(exit) ||
+              exit.value.failed ||
+              invalid !== "yes" ||
+              !clicked.includes("validation observed during click")
+            ) {
+              failures.push(
+                `second click, early=${early}, ${elapsed} ms, invalid=${invalid}: ${clicked}`
+              )
+            }
+            assert.deepStrictEqual(failures, [])
           })),
         timeout
       )

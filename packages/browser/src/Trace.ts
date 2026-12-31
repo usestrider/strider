@@ -179,13 +179,15 @@ export interface Recording extends Declaration.Registration {
  *   operation's result.
  * - `screencast` adds frames: the page's video where `Capability.Video` is supported, native frames otherwise
  *   (`Capability.Screencast`), or screenshots polled at a finite, positive interval.
- * - `network` adds the requests a `Har` would record, with their bodies, and each WebSocket's messages: as the
- *   browser reports them, or on Firefox, whose WebDriver BiDi reports none, as a page script reports them while
+ * - `network` adds the requests a `Har` would record, with their bodies, and each WebSocket's messages: as the browser
+ *   reports them, or on Firefox, whose WebDriver BiDi reports none, as a page script reports them while
  *   `observeWebSockets` is in place, where the handshake's entry carries `_observedBy: "script"`; when a page opens
  *   more than one same-URL socket whose handshakes can't be told apart by frame, script observation keeps their
  *   handshake entries with no messages rather than guessing. On Firefox and WebKit, a textual response body is the
  *   text the browser decoded, not always the bytes the server sent, as in a `Har` (`network.responseBody.textBytes`).
- *   The trace uses the `NetworkResponse.BodyLimit` in effect when it starts and leaves out bodies over that limit.
+ *   The body of a response a route fulfilled is the route's, with its `Content-Encoding` decoded, or where Firefox
+ *   decodes it, what Firefox decoded, as in a `Har`. The trace uses the `NetworkResponse.BodyLimit` in effect when it
+ *   starts and leaves out bodies over that limit.
  * - The network leaves out the bodies of the scripts a page loads, such as a `<script src>`'s, which the viewer
  *   never runs, unless `includeScriptBodies` is set; their entries stay, with their headers and sizes. JavaScript
  *   fetched with `fetch` or `XMLHttpRequest` can still include its body. A `Har` recorded beside the trace can

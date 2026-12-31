@@ -148,6 +148,12 @@ Names are case-insensitive, values must be strings valid as HTTP field values, a
 `InvalidInput`. Request route overrides take precedence; header order is not guaranteed. This setting works on
 Chromium, Firefox, and launched stock WebKit; attached stock WebKit refuses it.
 
+Settings may not cover what a page does in a `pagehide` handler. On Chromium, when a page or a cross-site iframe
+navigates, requests from `pagehide` can lack the extra headers and use the browser's own user agent. When the page
+navigates, scripts in `pagehide` can also read the browser's own language and color scheme. When the page navigates or
+closes, requests from `pagehide` can reach the server even under `network: "offline"`. On Firefox and WebKit, requests
+sent as the page closes go without `extraHTTPHeaders`.
+
 A field the browser can't apply, such as touch on Firefox, fails with `Unsupported` naming it, before anything is
 applied. [`browser.capabilities`](/docs/browsers/choosing#capabilities) lists what a backend can do.
 
