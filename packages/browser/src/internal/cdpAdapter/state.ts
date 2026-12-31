@@ -185,7 +185,10 @@ export interface KeptFrame {
    * renderer.
    */
   idle?: ProtocolClient.Session | undefined
-  /** Whether Strider has asked for a session on it: only where its page has something to keep on it. */
+  /**
+   * Whether Strider has asked for a session on it: only where its page has something to keep on it, or an iframe cached
+   * with the same document, itself or another, was left with a request in flight.
+   */
   asked?: boolean | undefined
   /**
    * The session Chromium attached the iframe with on restore, where Strider hadn't asked. One that ends while its
@@ -196,7 +199,10 @@ export interface KeptFrame {
   superseded?: boolean | undefined
   /** The frame tree read while cached. */
   tree?: { readonly frameTree: Page.FrameTree; readonly received: number } | undefined
-  /** Whether the document was restored before the session attached. */
+  /**
+   * Whether the document was restored before the iframe could be listed: before its session attached, or with its parent
+   * not listed. It is listed as a session of its attaches.
+   */
   restored?: boolean | undefined
 }
 
@@ -1068,9 +1074,9 @@ export interface RequestEntry {
   /**
    * The target whose session answers for the request's body: the one that sent it or, for a frame's document
    * request, the target that owns the frame now (`handOver`): the out-of-process frame's own once it attaches, and
-   * the parent's again if it rejoins the parent's process; or, for a dedicated worker the back/forward cache restored,
-   * the entry it is attached again as. Events of the request on a session it moved from still find it until it ends
-   * (`RequestTable`).
+   * the parent's again if it rejoins the parent's process; or, for a cross-site iframe the back/forward cache keeps or
+   * a dedicated worker it restores, the entry it is attached again as. Events of the request on a session it moved
+   * from still find it until it ends (`RequestTable`).
    */
   target: TargetEntry
   /**
@@ -1305,9 +1311,9 @@ export interface DragEntry {
  *
  * The back/forward cache restores a frame, its document, and a dedicated worker under the ids they had, as new entries,
  * and a request they sent is then no longer let go. The sending document is looked up by Chromium's ids, as they stand
- * now; a restored worker's unfinished requests move to its new entry as it is attached. Until a restore has listed the
- * frame or attached the worker, its request reads as let go, and so does a request of an incoming document until that
- * document's commit is seen.
+ * now; the unfinished requests of a cross-site iframe or a dedicated worker move to its new entry as it is attached
+ * again. Until a restore has listed the frame or attached the worker, its request reads as let go, and so does a request
+ * of an incoming document until that document's commit is seen.
  */
 export const letGoOf = (state: State, request: RequestEntry): "aborted" | "committed" | undefined => {
   if (Deferred.isDoneUnsafe(request.finished)) return "aborted"

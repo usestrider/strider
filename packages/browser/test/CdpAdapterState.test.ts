@@ -25082,6 +25082,7 @@ describe("CDP frames of a page the back/forward cache restores", () => {
     /** How Chromium answers `Target.attachToTarget`: at once, refusing, or once the test calls `answer`. */
     const attaching: {
       mode: "attach" | "refuse" | "hold"
+      refuseTarget?: string
       answer: Array<Effect.Effect<void>>
       /** What a session replays before its reply to an enabling command, by `session method`. */
       replays: Record<string, ReadonlyArray<readonly [string, object]>>
@@ -25121,9 +25122,9 @@ describe("CDP frames of a page the back/forward cache restores", () => {
           const answer = emit("Target.attachedToTarget", {
             sessionId,
             waitingForDebugger: false,
-            targetInfo: info(targetId, "iframe", { url: `https://${targetId}.test/` })
+            targetInfo: info(targetId, targetId === "W" ? "worker" : "iframe", { url: `https://${targetId}.test/` })
           }, command.sessionId).pipe(Effect.andThen(reply({ sessionId })))
-          if (attaching.mode === "attach") yield* answer
+          if (attaching.mode === "attach" && attaching.refuseTarget !== targetId) yield* answer
           else if (attaching.mode === "hold") attaching.answer.push(answer)
           else {yield* browser.receive({
               id: command.id,
@@ -25473,7 +25474,7 @@ describe("CDP frames of a page the back/forward cache restores", () => {
   const to = (h: Harness, sessionId: string) =>
     h.sent.filter((command) => command.sessionId === sessionId).map((command) => command.method)
   const attaches = (h: Harness) => h.sent.filter((command) => command.method === "Target.attachToTarget")
-  /** A route, without which a cached iframe gets no session of its own. */
+  /** A route, which gives a cached iframe a session of its own even with no request in flight. */
   const route = (h: Harness) =>
     h.adapter.declare({ _tag: "Browser" } as any, { _tag: "Intercept", patterns: ["*"], phases: ["request"] })
   /** The page, with a cross-site iframe, navigates away, which caches it. */
@@ -25531,6 +25532,226 @@ describe("CDP frames of a page the back/forward cache restores", () => {
         )
         assert.deepStrictEqual(h.frames(), [])
         yield* Scope.close(release, Exit.void)
+      })
+    ))
+
+  /**
+   * A cross-site iframe's fetch of `held`, in flight as its page is left, which gets the iframe a session of its own
+   * while cached. `routed` declares a route too.
+   */
+  const leftFetching = Effect.fnUntraced(function*(h: Harness, routed: boolean) {
+    if (routed) yield* route(h)
+    yield* h.attachIframe("child", "T1")
+    yield* h.settle
+    yield* h.emit("Network.requestWillBeSent", childSent(`${child}held`), "child")
+    yield* h.emit(
+      "Network.requestWillBeSentExtraInfo",
+      { requestId: "R1", associatedCookies: [], headers: {}, connectTiming: { requestTime: 0 } },
+      "child"
+    )
+    yield* h.settle
+    yield* leave(h)
+  })
+  const childFetch = { frameId: "child", loaderId: "loader-child", documentURL: child }
+  /** A request event with every field the protocol requires, which this harness decodes. */
+  const childSent = (url: string, redirect?: Parameters<typeof sent>[1]) => {
+    const event = sent(url, redirect)
+    return {
+      redirectHasExtraInfo: false,
+      ...event,
+      ...childFetch,
+      request: { ...event.request, initialPriority: "High", referrerPolicy: "no-referrer" },
+      ...(event.redirectResponse === undefined ? {} : { redirectResponse: received(event.redirectResponse) })
+    }
+  }
+  const received = <A extends object>(response: A) => ({
+    charset: "",
+    connectionReused: false,
+    connectionId: 1,
+    encodedDataLength: 0,
+    securityState: "secure",
+    ...response
+  })
+  const responseExtraInfo = (h: Harness, session: string) =>
+    h.emit("Network.responseReceivedExtraInfo", {
+      requestId: "R1",
+      blockedCookies: [],
+      headers: { "Content-Type": "text/plain" },
+      resourceIPAddressSpace: "Loopback",
+      statusCode: 200
+    }, session)
+  const answered = Effect.fnUntraced(function*(h: Harness, session: string) {
+    const response = landedAs({ hasExtraInfo: true, fromDiskCache: false })
+    yield* h.emit("Network.responseReceived", {
+      ...response,
+      ...childFetch,
+      response: received({ ...response.response, url: `${child}held` })
+    }, session)
+    yield* h.emit("Network.loadingFinished", { requestId: "R1", timestamp: 1, encodedDataLength: 4 }, session)
+    yield* h.settle
+  })
+  /** The hop of each request sent to `url`, and whether each hop finished. */
+  const hopsTo = (h: Harness, url: string) =>
+    h.facts.flatMap((fact) => fact._tag === "RequestSent" && fact.request.url === url ? [fact.request.hop] : [])
+  const finished = (h: Harness) => h.facts.flatMap((fact) => fact._tag === "RequestFinished" ? [fact.hop] : [])
+
+  // The iframe's new session is the one asked for as it was cached or, where that attach fails, the one Chromium attaches
+  // as the page is restored
+  for (const [routed, session] of [[true, "kept-child"], [false, "again-child"]] as const) {
+    it.live(`reports a restored cross-site iframe's fetch ending on ${session}`, () =>
+      run((h) =>
+        Effect.gen(function*() {
+          if (!routed) h.attaching.mode = "refuse"
+          yield* leftFetching(h, routed)
+          yield* goBack(h)
+          yield* responseExtraInfo(h, session)
+          yield* answered(h, session)
+          assert.lengthOf(hopsTo(h, `${child}held`), 1)
+          assert.deepStrictEqual(finished(h), hopsTo(h, `${child}held`))
+        })
+      ))
+  }
+
+  for (const routed of [true, false]) {
+    const where = routed ? "a route" : "no route"
+    it.live(`reports a cached iframe's fetch ending when it was answered while cached, with ${where}`, () =>
+      run((h) =>
+        Effect.gen(function*() {
+          yield* leftFetching(h, routed)
+          assert.strictEqual(attaches(h).length, 1)
+          // Chromium 155 reports the ExtraInfo while the page is cached, and the response and end as it is restored
+          yield* responseExtraInfo(h, "kept-child")
+          yield* h.settle
+          yield* h.leaveAndReturn
+          yield* h.emit("Target.attachedToTarget", {
+            sessionId: "again-child",
+            waitingForDebugger: false,
+            targetInfo: {
+              targetId: "child",
+              type: "iframe",
+              title: "",
+              url: child,
+              attached: true,
+              parentFrameId: "T1"
+            }
+          })
+          yield* answered(h, "kept-child")
+          yield* h.emit("Runtime.executionContextCreated", context(2, "T1"))
+          yield* h.restore
+          yield* h.settle
+          assert.lengthOf(hopsTo(h, `${child}held`), 1)
+          assert.deepStrictEqual(finished(h), hopsTo(h, `${child}held`))
+        })
+      ))
+  }
+
+  it.live("reports the end of a fetch by a worker in a restored cross-site iframe", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        const attachWorker = (sessionId: string, parent: string) =>
+          h.emit("Target.attachedToTarget", {
+            sessionId,
+            waitingForDebugger: false,
+            targetInfo: {
+              targetId: "W",
+              type: "worker",
+              title: "",
+              url: `${child}worker.js`,
+              attached: true,
+              parentFrameId: "child"
+            }
+          }, parent).pipe(Effect.andThen(h.settle))
+        yield* h.attachIframe("child", "T1")
+        yield* h.settle
+        yield* attachWorker("worker", "child")
+        yield* h.emit("Network.requestWillBeSent", { ...childSent(`${child}held`), loaderId: "" }, "worker")
+        // A dedicated worker's fetch has its ExtraInfo on the session of the iframe it is in
+        yield* h.emit(
+          "Network.requestWillBeSentExtraInfo",
+          { requestId: "R1", associatedCookies: [], headers: {}, connectTiming: { requestTime: 0 } },
+          "child"
+        )
+        yield* h.settle
+        yield* detach(h, "worker", "child")
+        yield* leave(h)
+        assert.strictEqual(attaches(h).length, 1)
+        yield* goBack(h)
+        // The restore asks for the worker again, on the iframe's new session
+        assert.include(to(h, "kept-W"), "Network.enable")
+        // The response's ExtraInfo never comes, as when Chromium sends it while the iframe has no session
+        yield* answered(h, "kept-W")
+        assert.lengthOf(hopsTo(h, `${child}held`), 1)
+        assert.deepStrictEqual(finished(h), hopsTo(h, `${child}held`))
+      })
+    ))
+
+  it.live("forgets a restored cross-site iframe's fetch once its page is left again", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* leftFetching(h, true)
+        yield* goBack(h)
+        yield* responseExtraInfo(h, "kept-child")
+        yield* h.emit("Network.responseReceived", {
+          ...landedAs({ hasExtraInfo: true, fromDiskCache: false }),
+          ...childFetch,
+          response: received({ ...landedAs().response, url: `${child}held` })
+        }, "kept-child")
+        yield* h.settle
+        assert.isTrue(h.facts.some((fact) => fact._tag === "ResponseReceived"))
+        yield* h.emit("Page.frameStartedNavigating", {
+          frameId: "T1",
+          loaderId: "L3",
+          url: `${url}again`,
+          navigationType: "differentDocument"
+        })
+        yield* detach(h, "again-child")
+        yield* h.emit("Page.frameNavigated", { frame: frameInfo("T1", "L3", `${url}again`), type: "Navigation" })
+        // As many of the next page's requests end as the history keeps
+        for (let i = 0; i < Retired.finishedRequests; i++) {
+          const requestId = `later-${i}`
+          const later = { ...childSent(`${url}later`), requestId, frameId: "T1", loaderId: "L3", documentURL: url }
+          yield* h.emit("Network.requestWillBeSent", later)
+          yield* h.emit("Network.loadingFailed", {
+            requestId,
+            timestamp: 1,
+            type: "Fetch",
+            errorText: "net::ERR_ABORTED",
+            canceled: true
+          })
+        }
+        yield* h.settle
+        yield* h.emit("Network.loadingFinished", { requestId: "R1", timestamp: 1, encodedDataLength: 4 }, "kept-child")
+        yield* h.settle
+        assert.deepStrictEqual(finished(h), [])
+      })
+    ))
+
+  it.live("reports a restored cross-site iframe's redirect as the next hop of its fetch", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* leftFetching(h, true)
+        yield* goBack(h)
+        const redirected = childSent(`${child}landed`, { location: "/landed", hasExtraInfo: false })
+        yield* h.emit("Network.requestWillBeSent", {
+          ...redirected,
+          redirectResponse: { ...redirected.redirectResponse!, url: `${child}held` }
+        }, "kept-child")
+        yield* h.settle
+        const [first] = hopsTo(h, `${child}held`)
+        assert.isDefined(first)
+        assert.deepStrictEqual(hopsTo(h, `${child}landed`), [first.replace(/0$/, "1")])
+      })
+    ))
+
+  // Not seen from Chromium: an ExtraInfo sent while the iframe had no session would be heard by none
+  it.live("reports a restored cross-site iframe's fetch ending when its response's ExtraInfo never comes", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* leftFetching(h, true)
+        yield* goBack(h)
+        yield* answered(h, "kept-child")
+        assert.lengthOf(hopsTo(h, `${child}held`), 1)
+        assert.deepStrictEqual(finished(h), hopsTo(h, `${child}held`))
       })
     ))
 
@@ -26242,6 +26463,135 @@ describe("CDP frames of a page the back/forward cache restores", () => {
         assert.deepStrictEqual(h.frames(), ["https://inner.test/", "https://outer.test/"])
       })
     ))
+
+  // With a route, both iframes are asked for whatever is in flight
+  for (const routed of [true, false]) {
+    const where = routed ? "a route" : "no route"
+    it.live(`lists both restored cross-site iframes when only the outer attach fails, with ${where}`, () =>
+      run((h) =>
+        Effect.gen(function*() {
+          if (routed) yield* route(h)
+          h.attaching.refuseTarget = "outer"
+          yield* h.attachIframe("outer", "T1")
+          yield* h.settle
+          const both = ["https://inner.test/", "https://outer.test/"]
+          assert.deepStrictEqual(h.frames(), both)
+          yield* h.emit("Network.requestWillBeSent", {
+            ...childSent("https://inner.test/held"),
+            frameId: "inner",
+            loaderId: "loader-inner",
+            documentURL: "https://inner.test/"
+          }, "inner")
+          yield* h.settle
+          yield* leave(h, "outer")
+          // The restore brings back the outer iframe, whose auto-attach then brings back the inner one
+          h.attaching.replays["again-outer Target.setAutoAttach"] = [["Target.attachedToTarget", {
+            sessionId: "again-inner",
+            waitingForDebugger: false,
+            targetInfo: {
+              targetId: "inner",
+              type: "iframe",
+              title: "",
+              url: "https://inner.test/",
+              attached: true,
+              parentFrameId: "outer"
+            }
+          }]]
+          yield* h.leaveAndReturn
+          yield* h.emit("Target.attachedToTarget", {
+            sessionId: "again-outer",
+            waitingForDebugger: false,
+            targetInfo: {
+              targetId: "outer",
+              type: "iframe",
+              title: "",
+              url: "https://outer.test/",
+              attached: true,
+              parentFrameId: "T1"
+            }
+          })
+          yield* h.restore
+          yield* h.settle
+          assert.deepStrictEqual(h.frames(), both)
+        })
+      ))
+  }
+
+  // Chromium attaches an iframe left alone under its parent's kept session, so a request of either has both asked for
+  // Chromium 155 reports only the outer iframe's detach, which ends the inner one's session first. Reported after the
+  // outer one's, the inner iframe is kept second
+  for (
+    const [busy, first] of [["inner", "inner"], ["inner", "outer"], ["outer", "inner"], ["outer", "outer"]] as const
+  ) {
+    it.live(`lists nested cross-site iframes, the ${busy} one's request in flight, the ${first} one kept first`, () =>
+      run((h) =>
+        Effect.gen(function*() {
+          // Chromium attaches the inner iframe under its parent's kept session too, as that one's auto-attach is set
+          h.attaching.replays["kept-outer Target.setAutoAttach"] = [["Target.attachedToTarget", {
+            sessionId: "under-outer",
+            waitingForDebugger: false,
+            targetInfo: {
+              targetId: "inner",
+              type: "iframe",
+              title: "",
+              url: "https://inner.test/",
+              attached: true,
+              parentFrameId: "outer"
+            }
+          }]]
+          yield* h.attachIframe("outer", "T1")
+          yield* h.settle
+          yield* h.attachIframe("inner", "outer", "outer")
+          yield* h.settle
+          const request = childSent(`https://${busy}.test/held`)
+          yield* h.emit("Network.requestWillBeSent", {
+            ...request,
+            frameId: busy,
+            loaderId: `loader-${busy}`,
+            documentURL: `https://${busy}.test/`
+          }, busy)
+          yield* h.settle
+          yield* h.emit("Page.frameStartedNavigating", {
+            frameId: "T1",
+            loaderId: "L2",
+            url,
+            navigationType: "differentDocument"
+          })
+          yield* detach(h, "outer")
+          if (first === "outer") yield* detach(h, "inner", "outer")
+          yield* h.emit("Page.frameNavigated", { frame: frameInfo("T1", "L2", url), type: "Navigation" })
+          yield* h.settle
+          yield* h.leaveAndReturn
+          // Chromium attaches the outer iframe again as the page is restored
+          yield* h.emit("Target.attachedToTarget", {
+            sessionId: "again-outer",
+            waitingForDebugger: false,
+            targetInfo: {
+              targetId: "outer",
+              type: "iframe",
+              title: "",
+              url: "https://outer.test/",
+              attached: true,
+              parentFrameId: "T1"
+            }
+          })
+          yield* h.restore
+          yield* h.settle
+          assert.deepStrictEqual(h.frames(), ["https://inner.test/", "https://outer.test/"])
+          assert.deepStrictEqual(
+            attaches(h).map((command) => command.params.targetId).sort(),
+            ["inner", "outer"]
+          )
+          yield* h.emit(
+            "Network.loadingFinished",
+            { requestId: "R1", timestamp: 1, encodedDataLength: 4 },
+            `kept-${busy}`
+          )
+          yield* h.settle
+          assert.deepStrictEqual(finished(h), hopsTo(h, `https://${busy}.test/held`))
+        })
+      ))
+  }
 
   it.live("reports a restored frame's pageshow history change even when the tree already shows its URL", () =>
     run((h) =>
