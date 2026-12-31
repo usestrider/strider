@@ -24822,6 +24822,36 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       })
     ))
 
+  it.live("reports a frame added and loaded in a kept iframe during pageshow as complete", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* cached(h)
+        h.trees.held = true
+        yield* goBack(h)
+        const since = h.facts.length
+        // Chromium 155 reports the new srcdoc frame and its load before the page's restore tree answers.
+        yield* h.emit("Page.frameAttached", { frameId: "added", parentFrameId: "child" }, "kept-child")
+        yield* h.emit("Page.frameNavigated", {
+          frame: { ...frameInfo("added", "L3", "about:srcdoc"), parentId: "child" },
+          type: "Navigation"
+        }, "kept-child")
+        for (const name of ["DOMContentLoaded", "load"]) {
+          yield* h.emit("Page.lifecycleEvent", { frameId: "added", loaderId: "L3", name, timestamp: 1 }, "kept-child")
+        }
+        yield* h.answerTree
+        const facts = h.facts.slice(since)
+        const commit = facts.find((fact) => fact._tag === "DocumentCommitted" && fact.url === "about:srcdoc")
+        assert.strictEqual(commit?._tag, "DocumentCommitted")
+        if (commit?._tag !== "DocumentCommitted") return
+        assert.deepStrictEqual(
+          facts.flatMap((fact) =>
+            fact._tag === "DocumentReadiness" && fact.document === commit.document ? [fact.readiness] : []
+          ),
+          ["interactive", "complete"]
+        )
+      })
+    ))
+
   it.live("keeps a restored iframe loading when it reopens while its kept session is still being set up", () =>
     run((h) =>
       Effect.gen(function*() {
