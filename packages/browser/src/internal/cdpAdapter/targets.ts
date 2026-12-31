@@ -517,7 +517,27 @@ const keep = (state: State, target: TargetEntry) => {
     loaderId: target.under
   }
   state.keptFrames.set(target.targetId, kept)
-  if (hasKeepsakes(state, page) || hasUnfinishedRequests(state, target.targetId)) {
+  askCached(state, page, target.under)
+}
+
+/**
+ * Asks for the sessions of the iframes cached with a document of a page, where the page has something to keep on them
+ * (`hasKeepsakes`) or one of them has a request in flight, whose end only a session hears. All of them are asked for,
+ * or none: an iframe inside another is listed only once its parent is, which one left without a session is only later,
+ * with nothing to list the inner one then, and Chromium attaches one left alone under its parent's kept session while
+ * the page is still cached.
+ */
+const askCached = (state: State, page: PageEntry, loaderId: string | undefined) => {
+  const cached = Array.from(state.keptFrames.values()).filter((kept) =>
+    kept.page === page && kept.loaderId === loaderId
+  )
+  if (
+    !hasKeepsakes(state, page) &&
+    !cached.some((kept) => kept.asked === true || hasUnfinishedRequests(state, kept.targetId))
+  ) return
+  for (const kept of cached) {
+    // One Chromium has attached already is its restore's to set up
+    if (kept.asked === true || kept.arrived !== undefined) continue
     state.buffer.later(Effect.forkIn(ask(state, kept), state.cleanupScope))
   }
 }
@@ -525,8 +545,8 @@ const keep = (state: State, target: TargetEntry) => {
 /**
  * Whether a page has a route, a binding, an init script, or an override in force, which its cached iframes need on a
  * session of their own to have them as they're restored. A viewport is the page's alone, and focus emulation, which
- * every context declares, is only ever written at the restore. An iframe with a request in flight gets a session too,
- * whatever the page has (`hasUnfinishedRequests`), to hear it end.
+ * every context declares, is only ever written at the restore. Cached iframes are given sessions without one of these
+ * where one of them has a request in flight (`askCached`).
  */
 const hasKeepsakes = (state: State, page: PageEntry): boolean => {
   const where = placement(page)
@@ -1058,12 +1078,7 @@ const leftHeld = (state: State, session: ProtocolClient.Session) => {
   for (const kept of state.keptFrames.values()) {
     if (kept.arrived !== session) continue
     kept.arrived = undefined
-    if (
-      isLeft(state, kept.page, kept.loaderId) &&
-      (hasKeepsakes(state, kept.page) || hasUnfinishedRequests(state, kept.targetId))
-    ) {
-      state.buffer.later(Effect.forkIn(ask(state, kept), state.cleanupScope))
-    }
+    if (isLeft(state, kept.page, kept.loaderId)) askCached(state, kept.page, kept.loaderId)
   }
 }
 

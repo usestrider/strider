@@ -26463,6 +26463,82 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       })
     ))
 
+  // An iframe inside another is listed only with its parent, so a request of either has both asked for
+  // Chromium 155 reports only the outer iframe's detach, which ends the inner one's session first. Reported after the
+  // outer one's, the inner iframe is kept second
+  for (
+    const [busy, first] of [["inner", "inner"], ["inner", "outer"], ["outer", "inner"], ["outer", "outer"]] as const
+  ) {
+    it.live(`lists nested cross-site iframes, the ${busy} one's request in flight, the ${first} one kept first`, () =>
+      run((h) =>
+        Effect.gen(function*() {
+          // Chromium attaches the inner iframe under its parent's kept session too, as that one's auto-attach is set
+          h.attaching.replays["kept-outer Target.setAutoAttach"] = [["Target.attachedToTarget", {
+            sessionId: "under-outer",
+            waitingForDebugger: false,
+            targetInfo: {
+              targetId: "inner",
+              type: "iframe",
+              title: "",
+              url: "https://inner.test/",
+              attached: true,
+              parentFrameId: "outer"
+            }
+          }]]
+          yield* h.attachIframe("outer", "T1")
+          yield* h.settle
+          yield* h.attachIframe("inner", "outer", "outer")
+          yield* h.settle
+          const request = childSent(`https://${busy}.test/held`)
+          yield* h.emit("Network.requestWillBeSent", {
+            ...request,
+            frameId: busy,
+            loaderId: `loader-${busy}`,
+            documentURL: `https://${busy}.test/`
+          }, busy)
+          yield* h.settle
+          yield* h.emit("Page.frameStartedNavigating", {
+            frameId: "T1",
+            loaderId: "L2",
+            url,
+            navigationType: "differentDocument"
+          })
+          yield* detach(h, "outer")
+          if (first === "outer") yield* detach(h, "inner", "outer")
+          yield* h.emit("Page.frameNavigated", { frame: frameInfo("T1", "L2", url), type: "Navigation" })
+          yield* h.settle
+          yield* h.leaveAndReturn
+          // Chromium attaches the outer iframe again as the page is restored
+          yield* h.emit("Target.attachedToTarget", {
+            sessionId: "again-outer",
+            waitingForDebugger: false,
+            targetInfo: {
+              targetId: "outer",
+              type: "iframe",
+              title: "",
+              url: "https://outer.test/",
+              attached: true,
+              parentFrameId: "T1"
+            }
+          })
+          yield* h.restore
+          yield* h.settle
+          assert.deepStrictEqual(h.frames(), ["https://inner.test/", "https://outer.test/"])
+          assert.deepStrictEqual(
+            attaches(h).map((command) => command.params.targetId).sort(),
+            ["inner", "outer"]
+          )
+          yield* h.emit(
+            "Network.loadingFinished",
+            { requestId: "R1", timestamp: 1, encodedDataLength: 4 },
+            `kept-${busy}`
+          )
+          yield* h.settle
+          assert.deepStrictEqual(finished(h), hopsTo(h, `https://${busy}.test/held`))
+        })
+      ))
+  }
+
   it.live("reports a restored frame's pageshow history change even when the tree already shows its URL", () =>
     run((h) =>
       Effect.gen(function*() {

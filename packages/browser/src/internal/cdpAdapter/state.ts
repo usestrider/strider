@@ -186,8 +186,8 @@ export interface KeptFrame {
    */
   idle?: ProtocolClient.Session | undefined
   /**
-   * Whether Strider has asked for a session on it: only where its page has something to keep on it, or the iframe was
-   * left with a request in flight.
+   * Whether Strider has asked for a session on it: only where its page has something to keep on it, or an iframe cached
+   * with the same document, itself or another, was left with a request in flight.
    */
   asked?: boolean | undefined
   /**
