@@ -489,9 +489,8 @@ export const withBodyLimit: {
  * On Firefox, a terminal response with status 301, 302, 303, 307, or 308 without a `Location` header fails body
  * collection immediately with `Unsupported`, capability `"network.responseBody.terminalRedirect"`: Firefox does not
  * answer the native body command for it. Other statuses remain readable, and Chromium and WebKit can collect these
- * terminal responses' bodies. A response a route fulfilled is read from the route's body, so it isn't refused. On
- * Firefox, the refusal also applies to a nonempty body a route fulfilled with a `Content-Encoding` other than
- * `identity`.
+ * terminal responses' bodies. A response a route fulfilled is read from the route's body, so it isn't refused, except
+ * where Firefox decodes that body (see `CapturedResponse`).
  *
  * On Firefox and WebKit, a textual body read from the browser is the text the browser decoded, not always the bytes
  * the server sent; a response a route fulfilled gives the route's decoded body exactly, except where Firefox decodes
@@ -598,9 +597,9 @@ export const next: {
  * `why: "streaming"`. Collection also ends when borrowed inspect access is released; an expired grant fails with
  * `TargetGone`. Firefox terminal responses with status 301, 302, 303, 307, or 308 without a `Location` header fail
  * body collection immediately with `Unsupported`, capability `"network.responseBody.terminalRedirect"`, because
- * Firefox does not answer the native body command for them. Other statuses remain readable, and a response a route
- * fulfilled is read from the route's body, so it isn't refused. The refusal also applies to a nonempty body a route
- * fulfilled with a `Content-Encoding` other than `identity`.
+ * Firefox does not answer the native body command for them. Other statuses remain readable. A response a route
+ * fulfilled is read from the route's body, so it isn't refused, except where Firefox decodes that body (see
+ * `CapturedResponse`).
  *
  * On Firefox and WebKit, a textual body read from the browser is the text the browser decoded, not always the bytes
  * the server sent; a response a route fulfilled gives the route's decoded body exactly, except where Firefox decodes

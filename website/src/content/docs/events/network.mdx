@@ -93,7 +93,7 @@ const addToCart = Effect.fn("addToCart")(function*(page: Page.Page) {
     303, 307, or 308 without a `Location` header fails immediately with capability
     `"network.responseBody.terminalRedirect"`, because Firefox does not answer `network.getData` for it. Other statuses
     remain readable, and Chromium and WebKit return these bodies normally. A response a route fulfilled is read from
-    the route's body, so it isn't refused. The refusal also applies to a nonempty body a route fulfilled with a
+    the route's body, so it isn't refused, except where Firefox decodes that body: one that isn't empty, with a
     `Content-Encoding` other than `identity`. Followed redirect hops still fail with `BodyUnavailable`,
     `why: "redirect"`; their final response's body can be collected.
 - Reading a body needs [read access](/docs/pages/attaching#access-levels) to the page.
