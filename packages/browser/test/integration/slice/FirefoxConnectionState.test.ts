@@ -34,9 +34,12 @@ describe("Firefox inspect under a dialog", () => {
         const tab = (yield* Context.get(context, Browser.Browser).pages)[0]!
         const html = `<script>setTimeout(() => alert("x"), 1500)</script>`
         yield* Effect.scoped(
-          Effect.flatMap(tab.control, (page) => page.goto(`${origin}/fixture?html=${encodeURIComponent(html)}`))
+          Effect.flatMap(tab.control, (page) =>
+            page.goto(`${origin}/fixture?html=${encodeURIComponent(html)}`, { waitUntil: "load" }))
         )
-        if (before) yield* Effect.scoped(tab.inspect)
+        if (before) {
+          yield* Effect.scoped(tab.inspect)
+        }
         yield* Effect.sleep("2500 millis")
         yield* Effect.scoped(tab.inspect).pipe(Deadline.within("2 seconds"))
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
