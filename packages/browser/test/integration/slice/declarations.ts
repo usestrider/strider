@@ -5489,7 +5489,8 @@ export const declarations = (
             !(name === "WebKit" && "popup" in row)
           )
           // `early` counts the seconds by which a new document's first script read less than the operation's time, and
-          // `behind` those by which the document is behind its opener once the operation has returned
+          // `behind` those by which the document is behind its opener once the operation has returned, or ahead of it
+          // where negative
           const seconds = (millis: number) =>
             Math.max(0, Math.round(millis / 1000))
           const results: Array<unknown> = []
@@ -5547,7 +5548,7 @@ export const declarations = (
                 row: row.row,
                 early: seconds(before + row.by - read),
                 behind: others.map((time) =>
-                  seconds(now - time)
+                  Math.round((now - time) / 1000) || 0
                 )
               })
               yield* registration.remove

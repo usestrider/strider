@@ -8,6 +8,7 @@ import * as Effect from "effect/Effect"
 import * as Fiber from "effect/Fiber"
 import * as Option from "effect/Option"
 import * as vm from "node:vm"
+import * as Deadline from "../src/Deadline.ts"
 import { AdapterError } from "../src/internal/adapter.ts"
 import * as Clock from "../src/internal/clock.ts"
 import type * as Model from "../src/internal/model.ts"
@@ -26,10 +27,12 @@ const setup = () => {
     evaluating?: (() => void) | undefined
   } = {}
   /** Opens a document, and gives what `Date.now()` read in its first script. */
-  const open = (id: string, options?: { readonly listed?: boolean }): number => {
+  const open = (id: string, options?: { readonly listed?: boolean; readonly rate?: number }): number => {
+    // How fast the document's monotonic clock runs: at more than 1, its budget ends before the host's deadline does
+    const rate = options?.rate ?? 1
     class Performance {
       now() {
-        return globalThis.performance.now()
+        return globalThis.performance.now() * rate
       }
       get timeOrigin() {
         return globalThis.performance.timeOrigin
@@ -44,6 +47,11 @@ const setup = () => {
       performance: new Performance(),
       reportError: () => {},
       open,
+      /** Keeps the document busy for `millis` of real time, which its clock doesn't move. */
+      spin: (millis: number) => {
+        const end = globalThis.performance.now() + millis
+        while (globalThis.performance.now() < end) {}
+      },
       list: (document: string) => listed.push(document)
     })
     const run = (source: string) => vm.runInContext(source, context)
@@ -198,6 +206,20 @@ describe("PageClock and documents that open during an operation", () => {
       yield* Fiber.interrupt(adjusting)
       assert.strictEqual(declared(), 1)
     })))
+
+  for (const late of [false, true]) {
+    it.effect(`times out when a document${late ? " listed late" : ""} stops waiting before the deadline`, () =>
+      Effect.scoped(Effect.gen(function*() {
+        const { clock, open, run } = setup()
+        yield* clock.install({ mode: "controlled", at: 1000 })
+        open("frame", { listed: !late, rate: 20 })
+        // Longer than the fast document's budget, and well within the host's deadline. A timer's error doesn't count
+        run("frame", "setTimeout(() => { spin(100); throw new Error('slow') }, 500)")
+        if (late) run("main", "setTimeout(() => list('frame'), 500)")
+        const error = yield* Effect.flip(clock.adjust(1000).pipe(Deadline.within("1 second")))
+        assert(Deadline.isTimeout(error), String(error))
+      })))
+  }
 
   it.effect("resumes an open document where a new one starts, after a slow declaration", () =>
     Effect.scoped(Effect.gen(function*() {
