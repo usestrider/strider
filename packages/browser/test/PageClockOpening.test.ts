@@ -346,11 +346,11 @@ describe("PageClock and documents that open during an operation", () => {
     })))
 
   /** How long the pause takes to reach the page's own document: its frame has it at once. */
-  const delay = 300
+  const delay = 600
   const stops = ["sending the pause", "declaring", "sending the jump", "a timeout sending the jump"] as const
   const pauses = [
     { name: "an offset clock", mode: { mode: "offset", by: 0 }, ahead: 10_000, timers: [5000, 10_150] },
-    { name: "an offset clock already past the target", mode: { mode: "offset", by: 0 }, ahead: 100, timers: [50, 250] },
+    { name: "an offset clock already past the target", mode: { mode: "offset", by: 0 }, ahead: 300, timers: [50, 500] },
     { name: "a fixed clock", mode: { mode: "fixed", at: 1000 }, ahead: 10_000, timers: [5000, 10_150] }
   ] as const
 
