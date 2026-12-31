@@ -25086,6 +25086,8 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       answer: Array<Effect.Effect<void>>
       /** What a session replays before its reply to an enabling command, by `session method`. */
       replays: Record<string, ReadonlyArray<readonly [string, object]>>
+      /** Hold the next auto-attach reply on this session until the test answers it. */
+      holdAutoAttach?: string | undefined
       /** The sessions whose `Runtime.enable` the test answers, through `pendingRead`. */
       held?: ReadonlyArray<string> | undefined
     } = {
@@ -25147,6 +25149,14 @@ describe("CDP frames of a page the back/forward cache restores", () => {
             const id = command.sessionId!.replace(/^(kept|again|third)-/, "")
             yield* reply({ frameTree: node(id, `https://${id}.test/`) })
           }
+          continue
+        }
+        if (
+          command.method === "Target.setAutoAttach" && command.sessionId === attaching.holdAutoAttach &&
+          command.sessionId !== undefined
+        ) {
+          attaching.holdAutoAttach = undefined
+          yield* Queue.offer(reads, command.id)
           continue
         }
         if (command.method === "Runtime.enable" && attaching.held?.includes(command.sessionId!) === true) {
@@ -25832,6 +25842,43 @@ describe("CDP frames of a page the back/forward cache restores", () => {
         yield* attachWorker(h, "W", "kept-W", "kept-child")
         assert.include(to(h, "kept-W"), "Network.enable")
         assert.notInclude(detachedSessions(h), "kept-W")
+      })
+    ))
+
+  it.live("keeps the connection when a cached iframe reports an undecodable attach during setup", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        h.attaching.held = ["kept-child"]
+        yield* leftWithWorker(h)
+        const id = yield* h.pendingRead
+        const closed = yield* h.adapter.closed.pipe(Effect.forkScoped)
+        yield* h.emit("Target.attachedToTarget", { sessionId: "bad", waitingForDebugger: false }, "kept-child")
+        yield* h.browser.receive({ id, sessionId: "kept-child", result: {} })
+        yield* h.settle
+        assert.isUndefined(closed.pollUnsafe())
+      })
+    ))
+
+  it.live("waits for the restored worker when its cached setup finishes during the restore", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* leftWithWorker(h)
+        h.attaching.holdAutoAttach = "kept-W"
+        h.attaching.held = ["kept-W"]
+        yield* attachWorker(h, "W", "kept-W", "kept-child")
+        const cachedSetup = yield* h.pendingRead
+        yield* goBack(h)
+        const runtime = yield* h.pendingRead
+        const listed = yield* h.listing.pipe(Effect.forkScoped)
+        yield* h.settle
+        assert.isUndefined(listed.pollUnsafe())
+        yield* h.browser.receive({ id: cachedSetup, sessionId: "kept-W", result: {} })
+        yield* h.settle
+        assert.isUndefined(listed.pollUnsafe(), "the worker has no realm yet")
+        yield* h.emit("Runtime.executionContextCreated", context(5, ""), "kept-W")
+        yield* h.browser.receive({ id: runtime, sessionId: "kept-W", result: {} })
+        yield* Fiber.join(listed)
+        assert.strictEqual(listedWorkers(h), 1)
       })
     ))
 
