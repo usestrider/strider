@@ -464,6 +464,22 @@ describe("PageClock restore", () => {
       assert.strictEqual(document.run("fired"), true)
     })))
 
+  it.effect("keeps a pageshow timer's delay when a controlled clock replaced a running one while cached", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const { cache, clock, document, list, restore } = setup()
+      const first = yield* clock.install(fixed)
+      yield* cache
+      yield* first.remove
+      yield* clock.install(controlled)
+      yield* real
+      yield* list
+      // The restored page runs pageshow before the clock reaches it.
+      document.run("var fired = false; setTimeout(() => { fired = true }, 5000)")
+      yield* restore
+      yield* clock.adjust(5000)
+      assert.strictEqual(document.run("fired"), true)
+    })))
+
   it.effect("takes no time for the pause of a clock installed again while cached", () =>
     Effect.scoped(Effect.gen(function*() {
       const { cache, clock, passed, restore, setTimers } = setup()
