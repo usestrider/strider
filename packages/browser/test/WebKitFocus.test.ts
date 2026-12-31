@@ -52,6 +52,7 @@ const fixture = Effect.fnUntraced(function*(
     contexts: new Map([[context.id, context]]),
     pages: new Map([[first.id, first], [second.id, second]]),
     pageHandles: new Map([[first, handles[0]!], [second, handles[1]!]]),
+    connections: new Map(),
     errorPageFor: new Map(),
     pairing: yield* Semaphore.make(1),
     setupWait: SetupWait.make(),

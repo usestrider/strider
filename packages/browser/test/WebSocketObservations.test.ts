@@ -1,5 +1,5 @@
 import { assert, describe, it } from "@effect/vitest"
-import { Target, type Url, type UserContext } from "@usestrider/browser"
+import { type NetworkConnection, Target, type Url, type UserContext } from "@usestrider/browser"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
@@ -111,5 +111,33 @@ describe("WebSocket observation", () => {
       assert.isTrue(Exit.isFailure(yield* Effect.exit(later)))
       yield* report({ type: "socketClosed", id: "chat" })
       assert.deepStrictEqual(yield* Deferred.await(chat!.closed), new Target.NetworkConnectionClosed({}))
+    })))
+
+  it.effect("ends a connection for the reason its end gives, over an error it reported", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const fold = yield* Fold.make({ release: () => Effect.void })
+      const pageId = "page" as Target.NavigableId
+      yield* fold.sink({
+        _tag: "PageAdded",
+        page: pageId,
+        context: "context" as UserContext.Id,
+        kind: "tab",
+        origin: { _tag: "Created" },
+        url: "about:blank" as Url.Url
+      })
+      const onPage = yield* Events.collect(Option.getOrThrow(fold.page(pageId)).events.connection, () => true)
+      const connection = "connection" as NetworkConnection.Id
+      yield* fold.sink({
+        _tag: "ConnectionOpened",
+        connection,
+        kind: "webSocket",
+        url: "ws://example.com/" as Url.Url,
+        navigable: Option.some(pageId)
+      })
+      const [opened] = (yield* onPage).map((entry) => entry.value)
+      yield* fold.sink({ _tag: "ConnectionFailed", connection, error: "broken" })
+      const reason = new Target.PageClosed({ by: "script" })
+      yield* fold.sink({ _tag: "ConnectionClosed", connection, reason })
+      assert.deepStrictEqual(yield* Deferred.await(opened!.closed), reason)
     })))
 })

@@ -3976,6 +3976,58 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
           }))
         }), timeout)
 
+      // Firefox's adapter lists no network connections, which the case above checks
+      if (name !== "Firefox") {
+        it.effect(
+          "ends a WebSocket its page leaves open as it navigates",
+          () =>
+            Effect.gen(function*() {
+              const { url } = yield* fixture(() =>
+                button(
+                  "Open",
+                  "window.socket = new WebSocket('ws://' + location.host + '/ws'); socket.onopen = () => document.getElementById('state').textContent = 'connected'"
+                ) + `<p id="state">waiting</p>`
+              )
+              yield* Effect.scoped(Effect.gen(function*() {
+                const page = yield* SharedContext.newPage
+                yield* page.goto(url, { waitUntil: "load" })
+                const opened = yield* NetworkConnection.next(page, { kind: "webSocket" })
+                yield* page.getByText("Open").click()
+                const socket = yield* opened
+                yield* page.getByText("connected").pipe(Expect.toBeVisible)
+                yield* page.goto(`${url}&next`, { waitUntil: "load" })
+                const reason = yield* socket.closed.pipe(Effect.timeoutOption("5 seconds"))
+                assert.strictEqual(Option.getOrUndefined(reason)?._tag, "NetworkConnectionClosed")
+              }))
+            }),
+          timeout
+        )
+      }
+
+      // Chromium alone reports an EventSource as a connection
+      if (name === "Chromium") {
+        it.effect("ends an EventSource the page closes", () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              button(
+                "Open",
+                "window.source = new EventSource('/events'); source.onmessage = () => document.getElementById('state').textContent = 'connected'"
+              ) + button("Close", "source.close()") + `<p id="state">waiting</p>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              const opened = yield* NetworkConnection.next(page, { kind: "eventSource" })
+              yield* page.getByText("Open").click()
+              const source = yield* opened
+              yield* page.getByText("connected").pipe(Expect.toBeVisible)
+              yield* page.getByText("Close").click()
+              const reason = yield* source.closed.pipe(Effect.timeoutOption("5 seconds"))
+              assert.strictEqual(Option.getOrUndefined(reason)?._tag, "NetworkConnectionClosed")
+            }))
+          }), timeout)
+      }
+
       it.effect(
         "ends a WebSocket whose handshake the server refuses as failed, where the backend can",
         () =>

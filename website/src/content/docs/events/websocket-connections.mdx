@@ -27,6 +27,9 @@ const watchChat = Effect.fn("watchChat")(function*(page: Page.Page) {
 })
 ```
 
+`closed` also completes, with `NetworkConnectionClosed`, when the page leaves a socket open as it loads another
+document, though the browser may cache the page being left.
+
 Chromium reports connections with their frames, and stock WebKit reports WebSockets. Firefox's WebDriver BiDi
 reports a socket's handshake and nothing after it, so a subscription there fails with `Unsupported` until a page
 script watches the page's sockets.

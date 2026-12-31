@@ -94,8 +94,15 @@ export const install = (secret?: string) => {
     if (route.transport === "console") debug({ __striderWebSocket: route.token, payload: stringify(envelope) })
     else route.binding?.(stringify(envelope))
   }
+  // The page must not see the binding once the shim holds it, nor when a second run of the script brings it again.
+  const hide = (name: string) => {
+    if (Object.getOwnPropertyDescriptor(global, name)?.configurable) delete global[name]
+  }
   const add = (name: string, token: string, pattern: Matcher, transport: string, rank: number) => {
-    if (routes.some((route) => route.token === token)) return
+    if (routes.some((route) => route.token === token)) {
+      if (transport === "binding") hide(name)
+      return
+    }
     let match: (url: string) => boolean
     if (pattern.form === "glob") {
       const regex = new RegExp(`^${pattern.source}$`)
@@ -108,13 +115,15 @@ export const install = (secret?: string) => {
       match = (url) => url === exact
     }
     const route = { name, token, match, transport, rank, binding: transport === "binding" ? global[name] : undefined }
-    // The page must not see the binding once the shim holds it.
-    if (route.binding !== undefined && Object.getOwnPropertyDescriptor(global, name)?.configurable) delete global[name]
+    if (route.binding !== undefined) hide(name)
     routes.push(route)
     emit(route, { type: "ready", id: "" })
   }
   const observe = (name: string, token: string, transport: string) => {
-    if (observers.some((observer) => observer.token === token)) return
+    if (observers.some((observer) => observer.token === token)) {
+      if (transport === "binding") hide(name)
+      return
+    }
     const observer = {
       name,
       token,
@@ -123,9 +132,7 @@ export const install = (secret?: string) => {
       lifecycle: 0,
       lost: false
     }
-    if (observer.binding !== undefined && Object.getOwnPropertyDescriptor(global, name)?.configurable) {
-      delete global[name]
-    }
+    if (observer.binding !== undefined) hide(name)
     observers.push(observer)
     if (nativeSend !== undefined && Native.prototype.send !== observedSend) Native.prototype.send = observedSend
     emit(observer, { type: "ready", id: "" })

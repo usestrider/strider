@@ -1328,6 +1328,56 @@ export const retireLeft = (state: State, left: (request: RequestEntry) => boolea
   }
 }
 
+/** A WebSocket or EventSource connection, with what opened it. */
+export interface ConnectionEntry {
+  readonly id: NetworkConnection.Id
+  readonly kind: "webSocket" | "eventSource"
+  /** The target whose events report it, whose end leaves it. */
+  readonly target: TargetEntry
+  /** The frame it was opened under, a page's handshake naming none: its main frame. A worker's has none. */
+  readonly frameId: string | undefined
+  /** That frame's document; while unknown, the next one the frame commits. */
+  loaderId: string | undefined
+}
+
+/**
+ * Ends the connections `left` picks, whose document or target its caller's event left: Chromium reports no
+ * `Network.webSocketClosed` for a socket left this way, nor an end for an EventSource's request. With `error`, one
+ * ends on it. With `withPage`, as where a target or a request ended, one of a closing page ends for the page's reason;
+ * a commit and a frame's removal show the page is alive. `ended` is why the session that ended did: where it lost the
+ * model, the connection ends for that, unless its page is closing. An ended page and a lost connection end their own.
+ */
+export const endConnections = (
+  state: State,
+  left: (connection: ConnectionEntry) => boolean,
+  options?: {
+    readonly error?: string | undefined
+    readonly withPage?: boolean | undefined
+    readonly ended?: Protocol.SessionEnded["why"] | undefined
+  }
+) => {
+  for (const [key, connection] of state.connections) {
+    if (!left(connection)) continue
+    state.connections.delete(key)
+    state.webSocketUrls.delete(key)
+    const { target } = connection
+    const page = target.page ?? target.frame?.page
+    // A page target's session ends only with its page
+    if (options?.ended === "connectionLost" || (target.kind === "page" && target.ended) || page?.ended === true) {
+      continue
+    }
+    if (options?.error !== undefined) {
+      state.buffer.emit({ _tag: "ConnectionFailed", connection: connection.id, error: options.error })
+    }
+    state.buffer.emit({
+      _tag: "ConnectionClosed",
+      connection: connection.id,
+      reason: (options?.withPage === true && page !== undefined ? closingReason(state, page) : undefined) ??
+        (options?.ended === "modelUnavailable" ? new L1Target.ModelUnavailable({}) : undefined)
+    })
+  }
+}
+
 /** A header change a route made that each later hop of its request's redirects carries. */
 export interface CarriedChange {
   readonly target: TargetEntry
@@ -1546,7 +1596,8 @@ export interface State extends Kit.Ending {
   readonly downloadsById: Map<Download.Id, DownloadEntry>
   readonly handles: Map<Adapter.HandleId, HandleEntry>
   readonly groups: Groups.Groups
-  readonly connections: Map<string, NetworkConnection.Id>
+  /** The connections open, by request key, until they close or what opened them is left (`endConnections`). */
+  readonly connections: Map<string, ConnectionEntry>
   /**
    * HTML drags Chromium started and the adapter intercepted, by page, until their drop is sent, Chromium has
    * answered their cancellation, their source renderer or the session of their press ends, or the page ends.

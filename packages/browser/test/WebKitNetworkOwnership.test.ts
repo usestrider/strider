@@ -3,6 +3,7 @@ import { assert, describe, it } from "@effect/vitest"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
+import type * as Adapter from "../src/internal/adapter.ts"
 import * as Kit from "../src/internal/adapterKit.ts"
 import * as Fold from "../src/internal/fold.ts"
 import * as Automation from "../src/internal/webkitAdapter/automation.ts"
@@ -10,6 +11,8 @@ import * as Network from "../src/internal/webkitAdapter/network.ts"
 import * as State from "../src/internal/webkitAdapter/state.ts"
 import * as Targets from "../src/internal/webkitAdapter/targets.ts"
 import * as Tree from "../src/internal/webkitAdapter/tree.ts"
+import * as Protocol from "../src/protocol/Protocol.ts"
+import * as L1Target from "../src/Target.ts"
 import type * as Url from "../src/Url.ts"
 
 const fixture = Effect.fnUntraced(function*() {
@@ -62,6 +65,7 @@ const fixture = Effect.fnUntraced(function*() {
     navigables: new Map([[frame.id, frame]]),
     requests: new Map(),
     webSocketUrls: new Map(),
+    connections: new Map(),
     hops: new Map(),
     workers: new Map(),
     targets: new Map([[session, target]]),
@@ -249,4 +253,149 @@ describe("WebKit requests a target's end leaves", () => {
       )
       assert.include(retired, key)
     }).pipe(Effect.scoped))
+  it.effect("ends a WebSocket its page's replaced document leaves open", () =>
+    Effect.gen(function*() {
+      const f = yield* fixture()
+      const connections = new Map()
+      Object.assign(f.state, { documents: new Map(), documentsByLoader: new Map(), connections })
+      const frame = [...f.state.navigables.values()][0]!
+      Object.assign(frame, { document: { id: f.state.ids.document(), loaderId: "old", realms: new Set() } })
+      yield* f.send("Network.webSocketCreated", { requestId: "3", url: "ws://localhost/held" })
+      yield* f.send("Network.webSocketWillSendHandshakeRequest", {
+        requestId: "3",
+        timestamp: 1,
+        walltime: 100,
+        request: { headers: {} }
+      })
+      yield* f.send("Network.webSocketHandshakeResponseReceived", {
+        requestId: "3",
+        timestamp: 2,
+        response: { status: 101, statusText: "Switching Protocols", headers: {} }
+      })
+      assert.strictEqual(connections.size, 1)
+      // Stock WebKit sends no webSocketClosed for it: the next thing it says of this page is the new document's commit
+      yield* f.state.buffer.run(() =>
+        Tree.commit(
+          f.state,
+          frame,
+          { loaderId: "new", url: "http://localhost/next", origin: "http://localhost" },
+          { _tag: "InitialBlank" },
+          "test"
+        )
+      )
+      assert.strictEqual(connections.size, 0)
+    }).pipe(Effect.scoped))
+
+  /** A fixture whose page has a main document, a socket on any session, and the connection ends it reports. */
+  const connected = Effect.fnUntraced(function*() {
+    const f = yield* fixture()
+    const facts: Array<Adapter.Fact> = []
+    const emit = f.state.buffer.emit
+    Object.assign(f.state.buffer, {
+      emit: (fact: Adapter.Fact) => {
+        facts.push(fact)
+        emit(fact)
+      }
+    })
+    Object.assign(f.state, { documents: new Map(), documentsByLoader: new Map() })
+    const page = [...f.state.pages.values()][0]!
+    const frame = page.main
+    const target = page.target!
+    const document = () => {
+      Object.assign(frame, { document: { id: f.state.ids.document(), loaderId: "old", realms: new Set() } })
+    }
+    document()
+    const socket = (requestId = "3") => f.send("Network.webSocketCreated", { requestId, url: "ws://localhost/held" })
+    const commit = (into: State.FrameEntry = frame, loaderId = "new") =>
+      f.state.buffer.run(() => {
+        Tree.commit(
+          f.state,
+          into,
+          { loaderId, url: "http://localhost/next", origin: "http://localhost" },
+          { _tag: "InitialBlank" },
+          "test"
+        )
+      })
+    const end = (why: Protocol.SessionEnded["why"]) =>
+      f.state.buffer.run(() => Targets.ended(f.state, target.session, new Protocol.SessionEnded({ why })))
+    const closed = () => facts.flatMap((fact) => fact._tag === "ConnectionClosed" ? [fact.reason] : [])
+    const ends = () => closed().length
+    const kept = () => f.state.connections.size + f.state.webSocketUrls.size
+    return { ...f, closed, commit, end, ends, frame, kept, page, socket, target }
+  })
+
+  it.effect("keeps a provisional target's socket through that target's commit", () =>
+    Effect.gen(function*() {
+      const { commit, ends, kept, socket, target } = yield* connected()
+      target.provisional = true
+      yield* socket()
+      target.provisional = false
+      yield* commit()
+      assert.strictEqual(ends(), 0)
+      yield* commit(undefined, "next")
+      assert.strictEqual(ends(), 1)
+      assert.strictEqual(kept(), 0)
+    }).pipe(Effect.scoped))
+
+  it.effect("keeps a page's socket through an iframe's commit", () =>
+    Effect.gen(function*() {
+      const { commit, ends, frame, page, socket } = yield* connected()
+      yield* socket()
+      yield* commit({ ...frame, parent: frame, page, children: new Set() } as State.FrameEntry)
+      assert.strictEqual(ends(), 0)
+    }).pipe(Effect.scoped))
+
+  it.effect("ends the socket of a target its page has moved on from", () =>
+    Effect.gen(function*() {
+      const { end, ends, kept, page, socket, target } = yield* connected()
+      yield* socket()
+      page.target = { ...target }
+      yield* end("targetDestroyed")
+      assert.strictEqual(ends(), 1)
+      assert.strictEqual(kept(), 0)
+    }).pipe(Effect.scoped))
+
+  it.effect("ends the socket of a target a closing page has moved on from for the page's reason", () =>
+    Effect.gen(function*() {
+      const { closed, end, page, socket, target } = yield* connected()
+      yield* socket()
+      page.target = { ...target }
+      page.closing = new L1Target.PageClosed({ by: "script" })
+      yield* end("targetDestroyed")
+      assert.deepStrictEqual(closed(), [new L1Target.PageClosed({ by: "script" })])
+    }).pipe(Effect.scoped))
+
+  it.effect("ends a socket a commit leaves as closed, though the page is closing", () =>
+    Effect.gen(function*() {
+      const { closed, commit, page, socket } = yield* connected()
+      yield* socket()
+      page.closing = new L1Target.PageClosed({ by: "script" })
+      yield* commit()
+      assert.deepStrictEqual(closed(), [undefined])
+    }).pipe(Effect.scoped))
+
+  it.effect("reports the socket end when only the page target loses its model", () =>
+    Effect.gen(function*() {
+      const { closed, end, kept, page, socket } = yield* connected()
+      Deferred.doneUnsafe(page.ready, Effect.void)
+      yield* socket()
+      // A failed resource tree resync ends the target session while its page proxy stays open.
+      yield* end("modelUnavailable")
+      assert.isFalse(page.ended)
+      assert.deepStrictEqual(closed(), [new L1Target.ModelUnavailable({})])
+      assert.strictEqual(kept(), 0)
+    }).pipe(Effect.scoped))
+
+  for (const why of ["closing", "connectionLost"] as const) {
+    it.effect(`leaves a socket to its page's own end, ${why}`, () =>
+      Effect.gen(function*() {
+        const { end, ends, kept, page, socket, state } = yield* connected()
+        yield* socket()
+        if (why === "closing") page.closing = new L1Target.PageClosed({ by: "script" })
+        yield* end(why === "closing" ? "targetDestroyed" : "connectionLost")
+        yield* state.buffer.run(() => Tree.endPage(state, page, new L1Target.PageClosed({ by: "script" }), "test"))
+        assert.strictEqual(ends(), 0)
+        assert.strictEqual(kept(), 0)
+      }).pipe(Effect.scoped))
+  }
 })

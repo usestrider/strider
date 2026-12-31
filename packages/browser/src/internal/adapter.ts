@@ -494,7 +494,12 @@ export type Fact =
     readonly frame: NetworkConnection.Frame
   }
   | { readonly _tag: "ConnectionFailed"; readonly connection: NetworkConnection.Id; readonly error: string }
-  | { readonly _tag: "ConnectionClosed"; readonly connection: NetworkConnection.Id }
+  | {
+    readonly _tag: "ConnectionClosed"
+    readonly connection: NetworkConnection.Id
+    /** Why it ended, where the backend knows better than how the connection closed: its page is closing. */
+    readonly reason?: Target.CloseReason | undefined
+  }
   | { readonly _tag: "ObligationOpened"; readonly obligation: ObligationId; readonly subject: ObligationSubject }
   | {
     readonly _tag: "ObligationEnded"
