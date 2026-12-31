@@ -132,6 +132,14 @@ setTimeout(() => {
     const pages = yield* Context.get(context, Browser.Browser).pages
     assert.strictEqual(pages.length, 1, "the connecting client lists the page")
     const page = yield* pages[0]!.control
+    const unanswered = <A, E, R>(call: Effect.Effect<A, E, R>) =>
+      call.pipe(
+        Deadline.within("500 millis"),
+        Effect.flip,
+        Effect.map((error) => assert.match(String(error), /hasn't answered since Strider attached/))
+      )
+    yield* unanswered(page.evaluateInMainWorld(() => 1))
+    yield* unanswered(page.goto(origin, { waitUntil: "load" }))
     assert.strictEqual(
       yield* page.evaluateInMainWorld(() => document.readyState).pipe(Deadline.within("10 seconds")),
       "complete"

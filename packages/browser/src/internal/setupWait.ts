@@ -26,7 +26,7 @@ import * as ProtocolClient from "./protocolClient.ts"
 export type Until = Option.Option<MonotonicInstant.MonotonicInstant>
 
 /** No limit: a setup command waits until it is answered or its session ends, whatever `Protocol.CommandTimeout` is. */
-const untilEnded: Until = Option.some(Number.POSITIVE_INFINITY as MonotonicInstant.MonotonicInstant)
+export const untilEnded: Until = Option.some(Number.POSITIVE_INFINITY as MonotonicInstant.MonotonicInstant)
 
 /** What a `Timeout` says of a wait for a page Strider attached to that hasn't answered since. */
 const unanswered =
