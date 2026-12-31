@@ -26669,6 +26669,45 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       assert.isTrue(facts.some((fact) => fact._tag === "RequestFinished" && fact.hop === hop))
     }).pipe(Effect.scoped))
 
+  it.effect("forgets a restored iframe's fetch once its page is left again", () =>
+    Effect.gen(function*() {
+      const frameTree = tree(node("same"))
+      const reading = {
+        ...session,
+        sendSequenced: () => Effect.succeed({ result: { frameTree }, received: 7 })
+      } as unknown as ProtocolClient.Session
+      const { facts, page, state, target } = yield* withPage(reading)
+      Object.assign(target, { page })
+      const handlers = Navigation.register(Network.register(Kit.handlers<State.Event>()))
+      const apply = (method: string, params: object) => {
+        target.event.received++
+        handlers.apply(method, params, target.event)
+      }
+      apply("Page.frameNavigated", { frame: frameTree.frame, type: "Navigation" })
+      apply("Page.frameAttached", { frameId: "same", parentFrameId: "T1" })
+      apply("Page.frameNavigated", {
+        frame: { ...frameInfo("same", "loader-same"), parentId: "T1" },
+        type: "Navigation"
+      })
+      const child = { frameId: "same", loaderId: "loader-same" }
+      apply("Network.requestWillBeSent", { ...sent(`${url}held`), ...child, documentURL: `${url}same` })
+      const key = State.requestKey(target, "R1")
+      const hop = state.requests.get(key)!.hop
+      apply("Page.frameNavigated", { frame: frameInfo("T1", "L2", `${url}away`), type: "Navigation" })
+      apply("Page.frameNavigated", { frame: frameTree.frame, type: "BackForwardCacheRestore" })
+      // Chromium lists the same frame and loader again in Page.getFrameTree before the fetch answers.
+      yield* state.buffer.flush
+      yield* Navigation.restored(state, state.frames.get("T1")!.document!.id)
+      assert.strictEqual(state.frames.get("same")?.document?.loaderId, "loader-same")
+      assert.isTrue(state.hops.has(hop))
+      for (let i = 0; i < Retired.finishedRequests; i++) state.retire(`later ${i}`)
+      assert.isTrue(state.requests.has(key), "its record is dropped while the page is back")
+      apply("Page.frameNavigated", { frame: frameInfo("T1", "L3", `${url}again`), type: "Navigation" })
+      for (let i = 0; i < Retired.finishedRequests; i++) state.retire(`after ${i}`)
+      assert.isFalse(state.requests.has(key))
+      assert.isFalse(state.hops.has(hop))
+    }).pipe(Effect.scoped))
+
   it.effect("keeps a URL a frame's history changed behind the tree's reply", () =>
     Effect.gen(function*() {
       const { urls } = yield* restoredBehind(
@@ -26828,6 +26867,47 @@ describe("CDP records of requests with no reported end", () => {
         frameId: undefined
       }, event)
       yield* forgets(State.requestKey(target, "preflight"), () => commit("L2"))
+    }).pipe(Effect.scoped))
+
+  it.effect("keeps a preflight of a restored dedicated worker until it ends or the worker goes again", () =>
+    Effect.gen(function*() {
+      const { attach, end, event, facts, fill, handlers, state, target } = yield* left()
+      const url = "http://localhost:8000/held"
+      const preflight = (requestId: string, initiator: string) =>
+        handlers.apply("Network.requestWillBeSent", {
+          ...sent(url),
+          requestId,
+          loaderId: "",
+          documentURL: url,
+          request: { url, method: "OPTIONS", headers: {} },
+          initiator: { type: "preflight", url, requestId: initiator },
+          type: "Other",
+          frameId: undefined
+        }, event)
+      const worker = attach("worker", "W1")
+      for (const id of ["R1", "R2"]) {
+        handlers.apply(
+          "Network.requestWillBeSent",
+          { ...sent(url), requestId: id, loaderId: "", frameId: undefined },
+          { state, target: worker, received: 0 }
+        )
+      }
+      preflight("ending", "R1")
+      preflight("held", "R2")
+      const ending = State.requestKey(target, "ending")
+      const held = State.requestKey(target, "held")
+      const hop = state.requests.get(ending)!.hop
+      // Cached with its page, then restored: the same worker, attached again
+      end(worker)
+      const restored = attach("worker", "W1")
+      fill()
+      assert.isTrue(state.requests.has(ending), "its record is dropped while the worker is back")
+      handlers.apply("Network.loadingFinished", { requestId: "ending", timestamp: 1, encodedDataLength: 0 }, event)
+      yield* state.buffer.flush
+      assert.isTrue(facts.some((fact) => fact._tag === "RequestFinished" && fact.hop === hop))
+      end(restored)
+      fill()
+      assert.isFalse(state.requests.has(held))
     }).pipe(Effect.scoped))
 
   it.effect("forgets a dedicated worker's script in flight as its page navigates", () =>
