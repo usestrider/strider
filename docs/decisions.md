@@ -3110,6 +3110,15 @@ durable messages returns only what comes after the command reaches the renderer,
 worker-answered navigations nearly every time; and turning durable messages off, which would bring these bodies back
 but drop every other body at its document's next navigation.
 
+## On Chromium, the adapter keeps the bodies of requests under way as durable messages start
+
+Turning durable messages on leaves a load that had already started with no whole copy in the browser, so the Chromium
+adapter streams each such request from before the switch and keeps its bytes itself, up to the largest limit of the
+collections covering the page, and refuses a body as `notCollected` where neither what it kept nor Chromium's copy is
+known to be whole, since `Network.getResponseBody` can answer with only the start and no error. Rejected: refusing
+every such request, when Chromium can give nearly all of them; and turning durable messages on for every page from the
+start, which would keep bodies for pages nothing reads.
+
 ## A context's base URL resolves what its pages are given, in one place
 
 `UserContext.Options.baseURL` is the one base a context's relative input resolves against, with no default. `goto`

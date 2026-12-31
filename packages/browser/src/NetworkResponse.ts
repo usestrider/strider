@@ -339,6 +339,10 @@ export interface CapturedResponse<B> extends NetworkResponse, HttpIncomingMessag
  * `network.responseBody.textBytes`). Chromium returns the bytes as sent, and a response a route fulfilled gives the
  * route's decoded body exactly, except where Firefox decodes it (see `CapturedResponse`).
  *
+ * On Chromium, the body of a request already under way when a page's first decoded `body` subscription or recording
+ * starts comes whole as it finishes loading, even once that subscription has closed. Where the browser doesn't have
+ * all of it, the stream fails with `BodyUnavailable`, `why: "notCollected"`.
+ *
  * **Example** (Counting a feed's bytes as they arrive)
  *
  * ```ts import.meta.vitest
@@ -511,6 +515,11 @@ export const withBodyLimit: {
  * memory cache: reading it fails with `BodyUnavailable`, `why: "notCollected"`. Chromium and WebKit return the body
  * of a response served from their cache.
  *
+ * On Chromium, a request already under way when a page's first decoded `body` subscription or recording starts is
+ * read whole. A stream of it that starts later gets the body in one chunk as it finishes loading, even once that
+ * subscription has closed. Where the browser doesn't have all of it, reading it fails with `BodyUnavailable`,
+ * `why: "notCollected"`.
+ *
  * On Chromium, a popup's initial document, when a service worker serves it, has no body to read: reading it fails
  * with `BodyUnavailable`, `why: "evicted"`.
  *
@@ -612,6 +621,11 @@ export const next: {
  * On Firefox, a response served from its cache can have no body to read, such as a stylesheet a reload takes from the
  * memory cache: reading it fails with `BodyUnavailable`, `why: "notCollected"`. Chromium and WebKit return the body
  * of a response served from their cache.
+ *
+ * On Chromium, a request already under way when a page's first decoded `body` subscription or recording starts is
+ * read whole. A stream of it that starts later gets the body in one chunk as it finishes loading, even once that
+ * subscription has closed. Where the browser doesn't have all of it, reading it fails with `BodyUnavailable`,
+ * `why: "notCollected"`.
  *
  * On Chromium, a popup's initial document, when a service worker serves it, has no body to read: reading it fails
  * with `BodyUnavailable`, `why: "evicted"`.
@@ -719,7 +733,7 @@ export const history = (
  * **Details**
  *
  * - `notCollected`: no subscription asked for it, or the browser kept none, as Firefox can for a response served
- *   from its cache.
+ *   from its cache, and Chromium for part of a request that started before the subscription.
  * - `evicted`: the browser discarded it or wouldn't hand it over, or too many requests were in flight for Strider to
  *   keep it, before it was read.
  * - `redirect`: redirect hops have no body.

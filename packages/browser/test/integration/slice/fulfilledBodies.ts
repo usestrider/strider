@@ -4,6 +4,7 @@
  */
 import { assert, describe, layer } from "@effect/vitest"
 import { type Browser, NetworkResponse, Route } from "@usestrider/browser"
+import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Fiber from "effect/Fiber"
 import * as HttpServerResponse from "effect/http/HttpServerResponse"
@@ -15,11 +16,21 @@ import { fullySupports } from "./capabilities.ts"
 import * as SharedContext from "./sharedContext.ts"
 
 const timeout = 60_000
-const site = Effect.gen(function*() {
+/** Serves the cases' pages. `/late` hands `late` what answers it, as it arrives. */
+const serve = Effect.fnUntraced(function*(late?: Deferred.Deferred<() => void>) {
   const server = http.createServer((request, response) => {
     if (request.url === "/styled") {
       response.writeHead(200, { "content-type": "text/html", "cache-control": "no-store" })
       response.end(`<link rel="stylesheet" href="/missing.css">`)
+    } else if (request.url === "/late") {
+      assert(late !== undefined)
+      Deferred.doneUnsafe(
+        late,
+        Effect.succeed(() => {
+          response.writeHead(200, { "content-type": "text/plain", "cache-control": "no-store" })
+          response.end("late")
+        })
+      )
     } else if (request.url === "/undecodable") {
       // Says gzip and isn't, and is cacheable, so a browser can answer a second fetch from its cache
       response.writeHead(200, {
@@ -44,6 +55,8 @@ const site = Effect.gen(function*() {
   assert(address !== null && typeof address !== "string")
   return `http://127.0.0.1:${address.port}`
 })
+
+const site = serve()
 
 export const fulfilledBodies = (name: string, backend: Layer.Layer<Browser.Browser, unknown>) =>
   describe(`${name} fulfilled bodies`, () => {
@@ -228,6 +241,32 @@ export const fulfilledBodies = (name: string, backend: Layer.Layer<Browser.Brows
             const response = yield* responded
             assert.strictEqual(response.status, 404)
             assert.strictEqual(response.body, "fulfilled missing")
+          }),
+        timeout
+      )
+
+      it.effect(
+        "reads the body of a request already under way",
+        () =>
+          Effect.gen(function*() {
+            const late = yield* Deferred.make<() => void>()
+            const origin = yield* serve(late)
+            const page = yield* SharedContext.newPage
+            yield* page.goto(`${origin}/start`, { waitUntil: "load" })
+            yield* page.evaluateInMainWorld(() => {
+              ;(globalThis as any).late = fetch("/late").then((r) => r.text())
+            })
+            const release = yield* Deferred.await(late)
+            const responded = yield* NetworkResponse.next(page, {
+              url: `${origin}/late`,
+              body: (message) => message.text
+            })
+            release()
+            assert.strictEqual(
+              yield* page.evaluateInMainWorld(() => (globalThis as any).late as Promise<string>),
+              "late"
+            )
+            assert.strictEqual((yield* responded).body, "late")
           }),
         timeout
       )

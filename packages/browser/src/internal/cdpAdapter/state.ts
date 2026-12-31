@@ -318,6 +318,16 @@ export interface TargetEntry {
   /** Serializes durable configuration through its reply, including commands staged before a target resumes. */
   bodyCollectionLock?: Semaphore.Semaphore | undefined
   /**
+   * From before the write that starts keeping bodies in the browser until the events read before its reply have
+   * folded: the limit under which a request that starts is kept by the adapter too (`inFlight.ts`).
+   */
+  switchingBodies?: { readonly limit: number } | undefined
+  /**
+   * From the write of a `Network.configureDurableMessages` that stops the renderer's buffer until the reply to one that
+   * starts it again.
+   */
+  unbuffering?: true | undefined
+  /**
    * A second session on a page's or out-of-process frame's target, attached while durable messages are on, that
    * keeps the bodies of responses a service worker makes, which durable messages don't keep (`bodyMirror` in
    * `declare.ts`). Its events aren't folded.
@@ -1008,6 +1018,45 @@ export interface AwaitingInitiator {
   readonly events: Array<() => void>
 }
 
+/** The body of a request that was under way as Chromium started keeping bodies in the browser (`inFlight.ts`). */
+export interface KeptBody {
+  /** The largest collection's limit now covering it, past which the bytes are dropped. */
+  limit: number
+  /** Its stream command was written before the one that stops the renderer's buffer. */
+  readonly beforeSwitch: boolean
+  /** The bytes reported are every byte of the hop: it was kept before its response came. */
+  readonly counted: boolean
+  /** The request went to another session, which may report what this one never sees. */
+  moved: boolean
+  /** The receive sequence number of `Network.streamResourceContent`'s reply, once it came. */
+  replyAt: number | undefined
+  /** What the reply carried, unless dropped, and how long it was. */
+  buffered: Uint8Array | undefined
+  bufferedLength: number | undefined
+  /** The chunks `Network.dataReceived` has carried since the reply. */
+  chunks: Array<Uint8Array>
+  /** What `Network.dataReceived` reported before the reply was applied, to be sorted by it. */
+  early: Array<{ readonly at: number; readonly length: number; chunk: Uint8Array | undefined }>
+  /** Bytes reported before the reply, which its bytes should hold. */
+  before: number
+  /** Bytes carried by chunks since the reply. */
+  carried: number
+  /** Bytes reported since the reply without their chunk. */
+  lacking: number
+  /** Bytes were let go, over the limit or at the body's settling. */
+  dropped: boolean
+  /** No collection covers it any more. */
+  freed: boolean
+  /**
+   * The load had finished before the renderer got the command, which proves the renderer's copy whole only where the
+   * command was written before the switch (`beforeSwitch`).
+   */
+  finishedBefore: boolean
+  readonly replied: Deferred.Deferred<void>
+  /** The body, settled from the request's end. */
+  read: Deferred.Deferred<WorkerBody> | undefined
+}
+
 /** A service worker's response body, as read from a body mirror as its request finished. */
 export type WorkerBody =
   | { readonly _tag: "Read"; readonly bytes: Uint8Array }
@@ -1061,6 +1110,17 @@ export interface RequestEntry {
   chunks?: Set<(data: string) => void> | undefined
   /** Bytes `Network.dataReceived` reported without them, on a page whose bodies are streamed. */
   receivedBytes?: number | undefined
+  /** The status of the current hop's response, once `Network.responseReceived` came. */
+  responseStatus?: number | undefined
+  /**
+   * Bytes may have come while the renderer wasn't buffering them: the hop started, or was under way, while durable
+   * messages were on.
+   */
+  unbuffered?: true | undefined
+  /** For a request whose body the adapter has kept: completed as the request is forgotten without having ended. */
+  keeping?: Deferred.Deferred<void> | undefined
+  /** For a request under way as the browser started keeping bodies: its body, kept by the adapter. */
+  kept?: KeptBody | undefined
   /**
    * For a response a service worker made on a target with a body mirror (`TargetEntry.bodyMirror`): the bytes
    * `Network.dataReceived` reported, and, from the request's end, the body as read from the mirror.
