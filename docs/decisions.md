@@ -2467,14 +2467,14 @@ intercept per page, shared by its records), following [Pay for what you use](#pa
 only while it has such a request. The exception is one of the first requests of a Chromium iframe's document as the
 iframe moves to its page's renderer: only the browser's session pauses its redirects, so every page pays until that
 request is answered or ends. A record ends at the first of its request's terminal evidence, the page's end, or, on
-Firefox, the bounded request history retiring the request, and one whose pause can't be installed is rolled back. On Firefox, a
-redirect another hop may follow (a 301, 302, 303, 307 or 308 with a `Location`) that a fetch completes without
-following looks like one it follows, which [Bounded redirect evidence](#bounded-redirect-evidence) leaves unsettled,
-so its record lasts until the page ends or the history retires the request, a retention bound rather than evidence
-that it ended: the page pays a pause per request until then, and nothing grows without bound. Pausing every request
-whenever a page has a route, as Playwright does, was rejected: it charges each request of a page with one narrow
-route a round trip. Re-applying the whole header map was rejected because it restores the headers a redirect drops.
-On Chromium, a page's report that a request was aborted isn't the request's end: the browser goes on with a
+Firefox, the bounded request history retiring the request, and one whose pause can't be installed is rolled back. On
+Firefox, a redirect another hop may follow (a 301, 302, 303, 307 or 308 with a `Location`) that a fetch completes
+without following looks like one it follows, which [Bounded redirect evidence](#bounded-redirect-evidence) leaves
+unsettled, so its record lasts until the page ends or the history retires the request, a retention bound rather than
+evidence that it ended: the page pays a pause per request until then, and nothing grows without bound. Pausing every
+request whenever a page has a route, as Playwright does, was rejected: it charges each request of a page with one
+narrow route a round trip. Re-applying the whole header map was rejected because it restores the headers a redirect
+drops. On Chromium, a page's report that a request was aborted isn't the request's end: the browser goes on with a
 `keepalive` fetch after its document, and reports nothing at all for one whose page navigates. So a record is marked
 at an abort or at its target's next commit, and Chromium is asked whether it still has a marked one, as the abort is
 reported and again as later requests pause: its interception job is there, or a redirect has moved it to the next

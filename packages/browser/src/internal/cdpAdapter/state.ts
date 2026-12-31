@@ -1279,9 +1279,17 @@ export interface State extends Kit.Ending {
   readonly hops: Map<NetworkRequest.HopId, RequestEntry>
   /** The requests whose response is held (`RequestEntry.held`), which `releaseHeld` reports when its wait ends. */
   readonly held: Set<RequestEntry>
-  /** Retires a finished request by its key: finished requests stay answerable while there is room (Q177). */
+  /**
+   * Retires a request's key: finished requests stay answerable while there is room (Q177). Forgetting a key also drops
+   * its pending pause attribution, so a redirect of a released request, which has no record left to finish, retires its
+   * key too.
+   */
   readonly retire: (key: string) => void
-  /** Fetch pauses preceding their Network hops, queued per request key until their hop arrives or ends. */
+  /**
+   * Fetch pauses preceding their Network hops, queued per request key until their hop arrives or ends. The hops of a
+   * request its page has let go of (`letGoOf`) never arrive: they stay until Chromium no longer has a request whose
+   * headers were changed, or the request history drops the key (`retire`).
+   */
   readonly pendingAttribution: Map<string, Array<Attribution>>
   /**
    * CORS preflights whose request event came before that of the request they precede, by the preflight's request
@@ -1531,9 +1539,12 @@ export const make = (options: {
     requests,
     hops,
     held: new Set(),
-    retire: Retired.make((key: string) => {
+    retire: Retired.make(function forget(key: string) {
       const request = requests.get(key)
-      if (request === undefined) return
+      // A released request's later hops wait for no event, and nothing else ends their attribution. One whose page
+      // navigated reports no end, so its record stays, as one still live does
+      dropPending(state, key)
+      if (request === undefined || !Deferred.isDoneUnsafe(request.finished)) return
       // A response still waiting for its headers goes with the ones it has
       options.release(state, request)
       requests.delete(key)
