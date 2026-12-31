@@ -220,6 +220,47 @@ describe("PageClock restore", () => {
       assert.strictEqual(document.run("fired"), false)
     })))
 
+  /** A document whose real frames arrive after 16 ms, with 40 timers to yield between before one cancels a frame. */
+  const cancelling = (document: ReturnType<typeof makeDocument>) =>
+    document.run(`
+      const later = setTimeout
+      globalThis.requestAnimationFrame = f => later(() => f(performance.now()), 16)
+      globalThis.cancelAnimationFrame = clearTimeout
+    `)
+  const frameCases = [
+    [
+      "a frame not yet due",
+      10,
+      `id = requestAnimationFrame(() => cancelled++); requestAnimationFrame(() => kept++)`
+    ],
+    [
+      "a frame a due timer requests",
+      1000,
+      `setTimeout(() => { id = requestAnimationFrame(() => cancelled++); requestAnimationFrame(() => kept++) }, 1)`
+    ]
+  ] as const
+  for (const [what, by, request] of frameCases) {
+    it.live(`lets a due timer cancel ${what} while a cached clock catches up`, () =>
+      Effect.scoped(Effect.gen(function*() {
+        const { cache, clock, document, restore } = setup()
+        cancelling(document)
+        yield* clock.install({ mode: "controlled", at: 1000 })
+        document.run(`
+          var cancelled = 0, kept = 0, id
+          ${request}
+          for (let i = 0; i < 40; i++) setTimeout(() => {}, 1)
+          setTimeout(() => cancelAnimationFrame(id), 2)
+        `)
+        yield* cache
+        yield* clock.adjust(by)
+        yield* clock.resume
+        yield* restore
+        // The frames still waiting get a real one once the clock has caught up
+        yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 100)))
+        assert.deepStrictEqual(document.run("[cancelled, kept]"), [0, 1])
+      })))
+  }
+
   it.effect("runs a frame once when the cached clock passed its boundary before it paused", () =>
     Effect.scoped(Effect.gen(function*() {
       const { cache, clock, document, restore } = setup()
@@ -501,6 +542,21 @@ describe("PageClock restore", () => {
       yield* restore
       yield* clock.adjust(5000)
       assert.strictEqual(document.run("fired"), true)
+    })))
+
+  it.effect("keeps a pageshow interval's period when a controlled clock replaced a running one while cached", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const { cache, clock, document, list, restore } = setup()
+      const first = yield* clock.install(fixed)
+      yield* cache
+      yield* first.remove
+      yield* clock.install(controlled)
+      yield* real
+      yield* list
+      document.run("var count = 0; setInterval(() => count++, 5000)")
+      yield* restore
+      yield* clock.adjust(5000)
+      assert.strictEqual(document.run("count"), 1)
     })))
 
   it.effect("takes no time for the pause of a clock installed again while cached", () =>

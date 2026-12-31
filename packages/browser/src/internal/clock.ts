@@ -50,6 +50,9 @@
  *   a page was cached is taken as the new one, its time counted from that install; what the removed one did
  *   meanwhile isn't applied. An animation frame still waiting as the page was left runs once on the restore if the
  *   clock has passed its next 16 ms boundary since, whichever mode the clock ends in.
+ *   A due timer can still cancel it, as it can a frame a due timer requests: real frames wait for the whole catch-up,
+ *   which lets the page's tasks run between timers. A timer the page sets before the clock reaches it, as in
+ *   `pageshow`, moves with the others, but once the clock is at its time it waits no longer than its delay.
  * - **Workers**, when installed with `workers: true`: the init script runs in the scope's dedicated
  *   workers too, and each operation reaches the current ones as it reaches documents.
  */
@@ -272,6 +275,8 @@ const shim = (
   /** The real timer set for a running clock's earliest timer, and the real frame set for its frames. */
   let driver: unknown = undefined
   let frameDriver: number | undefined = undefined
+  /** Whether a catch-up is running: real frames wait for it, so a due timer can still cancel a frame. */
+  let catchingUp = false
 
   const wall = (): number =>
     state.mode === "fixed" ? state.wall : state.mode === "offset" ? Math.floor(base + perf()) : state.wall + ticks
@@ -397,6 +402,7 @@ const shim = (
   /** Runs the animation frames a running clock queued before this real one, with its time. */
   const runFrames = (at: number) => {
     frameDriver = undefined
+    if (catchingUp) return
     const time = frameTime(at)
     for (const id of Array.from(frameQueue.keys())) {
       const timer = frameQueue.get(id)
@@ -406,9 +412,13 @@ const shim = (
       run(timer, time)
     }
   }
+  /** Sets the real frame that runs a running clock's frames, if any wait. */
+  const armFrame = () => {
+    if (frameDriver === undefined && !catchingUp && frameQueue.size > 0) frameDriver = realFrame(runFrames)
+  }
   const queueFrame = (timer: Timer) => {
     frameQueue.set(timer.id, timer)
-    if (frameDriver === undefined) frameDriver = realFrame(runFrames)
+    armFrame()
   }
   const schedule = (callback: unknown, delay: unknown, args: Array<unknown>, every: boolean, frame: boolean) => {
     const id = nextId++
@@ -745,11 +755,7 @@ const shim = (
     const pause = to.pause !== null && to.pause.at !== had.pause?.at ? to.pause : null
     had = to
     // Back goes before the mode changes, or a timer not due yet would be taken as due, and lose the delay it has left
-    if (missed < 0) {
-      move(missed)
-      // A timer set or rearmed since the restore, on the time the pause inflated, would wait the pause too
-      for (const timer of timers.values()) timer.at = Math.min(timer.at, perf() + timer.wait)
-    }
+    if (missed < 0) move(missed)
     become(next, undefined, true)
     if (missed > 0) {
       move(missed)
@@ -758,7 +764,17 @@ const shim = (
     }
     // `timeOrigin` counts from the last pause, whatever moved the clock or set its time after
     if (pause !== null) origin = pause.wall - (perf() - (to.skipped + to.ran - pause.passed))
-    await fire([...frameQueue.values()])
+    // A timer set or rearmed since the restore, before the clock got here, would also wait a pause taken off here, or
+    // the time that passed since a later install
+    const now = perf()
+    for (const timer of timers.values()) if (!timer.frame) timer.at = Math.min(timer.at, now + timer.wait)
+    catchingUp = true
+    try {
+      await fire([...frameQueue.values()])
+    } finally {
+      catchingUp = false
+      armFrame()
+    }
   }
   /** Takes the state of an install or a declaration, running nothing. */
   const take = (next: State, at: number, to: Marks) => {
