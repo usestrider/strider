@@ -53,12 +53,16 @@ import { makeBrowser, type Sent } from "./utils/FakeBrowser.ts"
 import { onTestClock, withProtocolScheduler } from "./utils/ProtocolScheduler.ts"
 
 describe("CDP page resynchronization", () => {
-  it.effect("installs a fresh frame tree when an already-ready page loses event integrity", () =>
+  it.effect.each([
+    { title: "installs a fresh frame tree when an already-ready page loses event integrity", dialog: false },
+    { title: "cancels a reload refused by a beforeunload dialog during resync", dialog: true }
+  ])("$title", ({ dialog }) =>
     withProtocolScheduler((drain) =>
       Effect.gen(function*() {
         const browser = yield* makeBrowser
         const facts: Array<Adapter.Fact> = []
         let loader = "initial"
+        let resync = false
         yield* Effect.gen(function*() {
           while (true) {
             const command = yield* browser.next
@@ -84,8 +88,34 @@ describe("CDP page resynchronization", () => {
                   }
                 }
               }
+              : command.method === "Page.createIsolatedWorld" ?
+              { executionContextId: 7 }
+              : command.method === "Runtime.evaluate" ?
+              { result: { type: "string", value: "complete" } }
+              : command.method === "Runtime.getIsolateId" ?
+              { id: "main" }
               : {}
             yield* browser.receive({ id: command.id, sessionId: command.sessionId, result })
+            if (dialog && resync && command.method === "Page.getFrameTree") {
+              const event = (method: string, params: object) => browser.receive({ sessionId: "S1", method, params })
+              const frameId = "T1"
+              const url = "https://example.test/initial"
+              yield* event("Page.frameStartedNavigating", {
+                frameId,
+                url,
+                loaderId: "reload",
+                navigationType: "reload"
+              })
+              yield* event("Page.javascriptDialogOpening", {
+                frameId,
+                url,
+                type: "beforeunload",
+                message: "",
+                hasBrowserHandler: true
+              })
+              yield* event("Page.javascriptDialogClosed", { frameId, result: false, userInput: "" })
+              yield* event("Page.frameStoppedLoading", { frameId })
+            }
           }
         }).pipe(Effect.forkScoped)
         yield* CdpAdapter.connect(browser.transport, {
@@ -111,10 +141,19 @@ describe("CDP page resynchronization", () => {
         })
         yield* drain
         assert.isTrue(facts.some((fact) => fact._tag === "PageReady"))
-        loader = "replacement"
+        resync = true
+        if (!dialog) loader = "replacement"
         // An undecodable frame event invalidates the fold; the fresh tree is the only evidence of the new document.
         yield* browser.receive({ sessionId: "S1", method: "Page.frameNavigated", params: { frame: {} } })
         yield* drain
+        if (dialog) {
+          assert.isTrue(facts.some((fact) => fact._tag === "PromptClosed"))
+          assert.isTrue(facts.some((fact) => fact._tag === "NavigationStarted"))
+          assert.deepStrictEqual(facts.flatMap((fact) => fact._tag === "NavigationEnded" ? [fact.outcome] : []), [
+            { _tag: "Canceled", reason: "beforeunload" }
+          ])
+          return
+        }
         const commits = facts.filter((fact) => fact._tag === "DocumentCommitted")
         assert.lengthOf(commits, 2)
         assert.strictEqual(commits[1]!.url, "https://example.test/replacement")
