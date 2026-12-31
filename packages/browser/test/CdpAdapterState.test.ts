@@ -26766,7 +26766,7 @@ describe("CDP records of requests with no reported end", () => {
       }, event)
     commit("L1")
     /** A target of another process: an out-of-process iframe's, or a dedicated worker's. */
-    const attach = (kind: "iframe" | "worker", targetId: string) => {
+    const attach = (kind: "iframe" | "worker", targetId: string, sessionId = targetId) => {
       const attached: State.TargetEntry = {
         ...target,
         kind,
@@ -26774,7 +26774,7 @@ describe("CDP records of requests with no reported end", () => {
         attachedBy: target,
         page,
         frame: undefined,
-        session: { ...session, key: targetId as Protocol.SessionKey }
+        session: { ...session, key: sessionId as Protocol.SessionKey }
       }
       attached.event = State.dispatchContext(state, attached)
       state.targets.set(attached.session, attached)
@@ -26867,6 +26867,40 @@ describe("CDP records of requests with no reported end", () => {
         frameId: undefined
       }, event)
       yield* forgets(State.requestKey(target, "preflight"), () => commit("L2"))
+    }).pipe(Effect.scoped))
+
+  it.effect("reports a restored worker's own fetch ending on its new session after the history fills", () =>
+    Effect.gen(function*() {
+      const { attach, commit, end, facts, fill, handlers, state } = yield* left()
+      const worker = attach("worker", "W1")
+      const url = `${origin}/held`
+      handlers.apply("Network.requestWillBeSent", {
+        ...sent(url),
+        loaderId: "",
+        frameId: undefined
+      }, { state, target: worker, received: 0 })
+      const key = State.requestKey(worker, "R1")
+      const hop = state.requests.get(key)!.hop
+      end(worker)
+      commit("L2")
+      commit("L1")
+      // Chromium reattaches the same worker on another session before its fetch answers.
+      const restored = attach("worker", "W1", "restored")
+      fill()
+      const event = { state, target: restored, received: 1 }
+      const response = landedAs({ hasExtraInfo: false, fromDiskCache: false })
+      handlers.apply("Network.responseReceived", {
+        ...response,
+        loaderId: "",
+        frameId: undefined,
+        response: { ...response.response, url }
+      }, event)
+      handlers.apply("Network.loadingFinished", { requestId: "R1", timestamp: 1, encodedDataLength: 4 }, event)
+      yield* state.buffer.flush
+      assert.isTrue(facts.some((fact) => fact._tag === "RequestFinished" && fact.hop === hop))
+      fill()
+      assert.isFalse(state.requests.has(key))
+      assert.isFalse(state.hops.has(hop))
     }).pipe(Effect.scoped))
 
   it.effect("keeps a preflight of a restored dedicated worker until it ends or the worker goes again", () =>
