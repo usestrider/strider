@@ -3303,6 +3303,49 @@ export const engine = (backend: Backend) =>
             assert.strictEqual(yield* framesRead(call), 1)
           }), timeout)
 
+        // Only the last of a covered target's alignments leaves it uncovered. The frames are counted, and where the
+        // scroller was at each, so the result doesn't depend on how fast they come.
+        for (
+          const { frames, html, name, position } of [
+            {
+              name: "an explicit position in a quarter-turned scroller",
+              position: { x: 3000, y: 3000 },
+              // Three frames where the point is first brought into view, and three at the start
+              frames: 6,
+              html:
+                `<!doctype html><style>body{margin:0;overflow:hidden}</style><div id="s" style="position:fixed;overflow:auto;left:-200px;top:calc(100vh + 350px);width:1200px;height:200px;transform:rotate(90deg)"><button id="go" style="display:block;width:6000px;height:6000px;border:0;padding:0">Go</button></div><div style="position:fixed;left:300px;top:calc(100vh - 100px);width:200px;height:100px;background:red"></div>`
+            },
+            {
+              name: "an element in a plain scroller",
+              position: null,
+              // Two frames where the page leaves the scroller, and three at the start
+              frames: 5,
+              html:
+                `<!doctype html><style>body{margin:0}</style><div id="s" style="width:200px;height:200px;overflow:auto"><div style="height:1000px"></div><button id="go" style="display:block;width:100%;height:40px;border:0;padding:0">Go</button><div style="height:1000px"></div></div><div style="position:fixed;left:0;top:60px;width:200px;height:140px;background:red"></div><script>s.scrollTop=920</script>`
+            }
+          ] as const
+        ) {
+          it.effect(`waits no frame where a scroll leaves ${name} covered`, () =>
+            Effect.gen(function*() {
+              const { call, send } = yield* open(
+                backend,
+                html,
+                countFrames(
+                  `(globalThis.engineTestPositions ??= []).push(document.getElementById("s").scrollLeft + "," + document.getElementById("s").scrollTop)`
+                )
+              )
+              const response = yield* send({
+                ...point(2),
+                cap: 10_000,
+                action: { _tag: "Point", position, guard: false }
+              })
+              assert(response._tag === "Ready", JSON.stringify(response))
+              const positions = yield* call("() => JSON.stringify(globalThis.engineTestPositions)", [])
+              assert(positions._tag === "Value" && positions.value.type === "string")
+              assert.strictEqual(yield* framesRead(call), frames, positions.value.value)
+            }), timeout)
+        }
+
         it.effect("refuses an action when rendering never arrives, even with an initial rectangle", () =>
           Effect.gen(function*() {
             const { send } = yield* open(

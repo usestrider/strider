@@ -3512,6 +3512,63 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         timeout
       )
 
+      it.effect(
+        "clicks a still button when its rendering updates come too far apart for one round to settle it",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<!doctype html><button id="go">Go</button><output id="out"></output>${recordsClick}`
+            )
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            const button = page.locator("#go")
+            assert(button instanceof LocatorImpl)
+            const adapter = button.owner.runtime.model.adapter
+            const descriptor = Object.getOwnPropertyDescriptor(adapter, "evaluate")!
+            const original = adapter.evaluate
+            yield* Effect.acquireRelease(
+              Effect.sync(() => {
+                Object.defineProperty(adapter, "evaluate", {
+                  ...descriptor,
+                  value: ((realm, call) => {
+                    const run = original(realm, call)
+                    if (call.functionDeclaration !== Engine.install) return run
+                    return Effect.andThen(
+                      original(realm, {
+                        ...call,
+                        arguments: [],
+                        // A round lasts a second at most, and the button is settled after two updates
+                        functionDeclaration: `() => {
+                          globalThis.requestAnimationFrame = (callback) => setTimeout(() => {
+                            const root = document.documentElement
+                            root.dataset.updates = Number(root.dataset.updates ?? 0) + 1
+                            callback(performance.now())
+                          }, 600)
+                          globalThis.cancelAnimationFrame = (id) => clearTimeout(id)
+                        }`
+                      }),
+                      run
+                    )
+                  }) as typeof adapter.evaluate
+                })
+              }),
+              () => Effect.sync(() => Object.defineProperty(adapter, "evaluate", descriptor))
+            )
+            const result = yield* button.click().pipe(Deadline.within("4 seconds"), Effect.result)
+            const updates = yield* page.evaluateInMainWorld(() => document.documentElement.dataset.updates)
+            assert(
+              Result.isSuccess(result),
+              Result.isFailure(result)
+                ? `${String(result.failure)} after ${updates} updates: ${
+                  JSON.stringify(Deadline.isTimeout(result.failure) ? result.failure.history : [])
+                }`
+                : ""
+            )
+            assert.strictEqual(JSON.parse(yield* page.locator("#out").readText).target, "go")
+          })),
+        timeout
+      )
+
       // With receivesPointer off, the click is sent to the first geometric centre and lands on whatever is there
       it.effect("clicks through to a cover when receivesPointer is disabled", () =>
         Effect.gen(function*() {
