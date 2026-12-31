@@ -9,6 +9,7 @@ import * as Automation from "../src/internal/webkitAdapter/automation.ts"
 import * as Network from "../src/internal/webkitAdapter/network.ts"
 import * as State from "../src/internal/webkitAdapter/state.ts"
 import * as Targets from "../src/internal/webkitAdapter/targets.ts"
+import * as Tree from "../src/internal/webkitAdapter/tree.ts"
 import type * as Url from "../src/Url.ts"
 
 const fixture = Effect.fnUntraced(function*() {
@@ -215,6 +216,37 @@ describe("WebKit requests a target's end leaves", () => {
       })
       const key = [...f.state.requests.keys()][0]!
       yield* f.state.buffer.run(() => Targets.endedEvent(f.event, { why: "targetClosed" } as never))
+      assert.include(retired, key)
+    }).pipe(Effect.scoped))
+  it.effect("retires a WebSocket's handshake as its page's document is replaced", () =>
+    Effect.gen(function*() {
+      const f = yield* fixture()
+      const retired: Array<string> = []
+      Object.assign(f.state, {
+        retire: (key: string) => void retired.push(key),
+        documents: new Map(),
+        documentsByLoader: new Map(),
+        connections: new Map()
+      })
+      yield* f.send("Network.webSocketCreated", { requestId: "3", url: "ws://localhost/held" })
+      yield* f.send("Network.webSocketWillSendHandshakeRequest", {
+        requestId: "3",
+        timestamp: 1,
+        walltime: 100,
+        request: { headers: {} }
+      })
+      const key = [...f.state.requests.keys()][0]!
+      const frame = [...f.state.navigables.values()][0]!
+      Object.assign(frame, { document: { id: f.state.ids.document(), loaderId: "old", realms: new Set() } })
+      yield* f.state.buffer.run(() =>
+        Tree.commit(
+          f.state,
+          frame,
+          { loaderId: "new", url: "http://localhost/next", origin: "http://localhost" },
+          { _tag: "InitialBlank" },
+          "test"
+        )
+      )
       assert.include(retired, key)
     }).pipe(Effect.scoped))
 })
