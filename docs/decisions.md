@@ -498,15 +498,17 @@ world and document. Removing a script affects future documents only, and nothing
 **Changing init scripts adds before it removes.** Chromium's and Firefox's protocols can't replace a registered script
 in one step, and a document created between a removal and an add runs none of the scripts, bindings, routes, or clock
 in force. So the replacement is added first, and the scripts keep a record in each document of which started, so a
-document that runs both runs each once. Firefox runs its preload scripts in the order they were added, so the old ones
-are removed last to first, which leaves the start of that order for the new ones to finish; after a failed removal, those
-still registered wait for the next write. On Chromium the record is reached by an event whose name only the connection
-knows, which puts nothing on the page global; where a caller's init script broke `CustomEvent` or `dispatchEvent`, a
-kept script can run twice, and code that wraps them can see the name. A document opened while a script is being added
-may run it after scripts it would normally come before, which is accepted, as the add has not returned. Rejected: sending the removal and the add without waiting, which still
-missed documents; and one browser script per declaration, which keeps a removal from touching the others but not their
-order, since Chromium runs scripts in the order they were added, so a context's script or a clock declared later would
-mean adding the others again.
+document that runs both runs each once. Firefox runs its preload scripts in the order they were added, and takes one
+off as it handles the removal, before it answers. So the old ones' removals are sent together, last to first: a document
+opened partway finds the start of the old order left for the new ones to finish, and a slow answer doesn't leave a
+script installed. On Chromium the record is reached by an event whose name only the connection knows, which puts nothing
+on the page global; where a caller's init script broke `CustomEvent` or `dispatchEvent`, a kept script can run twice,
+and code that wraps them can see the name. A document opened while a script is being added may run it after scripts it
+would normally come before, which is accepted, as the add has not returned. Rejected: sending the removal and the add
+without waiting, which still missed documents; waiting for each removal's answer before sending the next, where one slow
+answer left the rest installed; and one browser script per declaration, which keeps a removal from touching the others
+but not their order, since Chromium runs scripts in the order they were added, so a context's script or a clock declared
+later would mean adding the others again.
 
 **Every frame is resolved by its own document's engine, same-origin frames too.** Reaching into a same-origin iframe
 from the parent's engine works only for same-origin frames, and a cross-site frame needs the per-document route
