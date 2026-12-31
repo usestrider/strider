@@ -9122,6 +9122,43 @@ describe("CDP popup attachment", () => {
       }).pipe(Effect.scoped)
     ))
 
+  for (
+    const [title, last] of [["held move", "mouseMoved"], ["release", "mouseReleased"]] as const
+  ) {
+    it.effect(`fails a ${title} over a cross-site iframe when the connection drops under it`, () =>
+      withProtocolScheduler((drain) =>
+        Effect.gen(function*() {
+          const { adapter, attach, attachIframe, browser, commands, frameIds, withheld } = yield* popupHarness(
+            "attached",
+            {}
+          )
+          const page = yield* attach("S1", "T1", false)
+          yield* attachIframe("S1", "S2", "F1", "T1")
+          yield* drain
+          const input = Input.make()
+          input.position = point
+          const dispatch = (events: ReadonlyArray<Adapter.InputEvent>) =>
+            adapter.dispatchInput(page, events, undefined, [frameIds.at(-1)!])
+          // The button is held on the page, and then moved over the iframe
+          yield* dispatch([Input.buttonDown(input, "left")])
+          input.buttons.add("left")
+          const move = Input.move(input, point, 1)
+          if (last === "mouseReleased") yield* dispatch(move)
+          withheld.add(`Input.dispatchMouseEvent:${last}`)
+          commands.length = 0
+          const events = last === "mouseMoved" ? move : [Input.buttonUp(input, "left")]
+          const acting = yield* dispatch(events).pipe(Effect.exit, Effect.forkScoped)
+          yield* drain
+          assert.include(commands.at(-1)!.params, { type: last })
+          assert.strictEqual(commands.at(-1)!.sessionId, "S1")
+          assert.isUndefined(acting.pollUnsafe())
+          yield* browser.lose("test disconnect")
+          yield* drain
+          assertLost(yield* Fiber.join(acting), "ConnectionLost")
+        }).pipe(Effect.scoped)
+      ))
+  }
+
   it.effect("completes a click when the launched browser exits under its release", () =>
     withProtocolScheduler((drain) =>
       Effect.gen(function*() {
