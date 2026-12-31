@@ -919,13 +919,15 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
           const { origin } = yield* site
           const context = yield* Browser.newContext()
           yield* context.exposeBinding("add", numbers, ([a, b]) => Effect.succeed(a + b))
+          // A route's channel speaks as each document starts, a popup's before Firefox has announced the popup
+          yield* context.routeWebSocket("**/socket", (connection) => connection.open({}), { implementation: "script" })
           const page = yield* context.newPage
           yield* page.goto(fixtureUrl(origin, "<p>ready</p>"), { waitUntil: "load" })
           // A key press, so that the popup isn't blocked
           yield* page.keyboard.press("a")
-          yield* page.evaluateInMainWorld(() => void ((window as any).popup = window.open()))
+          // The popup calls in the task that opens it
           assert.strictEqual(
-            yield* page.evaluateInMainWorld(() => (window as any).popup.add(2, 3) as Promise<number>),
+            yield* page.evaluateInMainWorld(() => (window.open() as any).add(2, 3) as Promise<number>),
             5
           )
           assert.strictEqual(yield* outcome(page, "add", [2, 3]), "resolved 5")
