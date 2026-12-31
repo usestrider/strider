@@ -64,24 +64,28 @@ export const realmRemoval = (runtime: Runtime.Runtime, options: {
 }) => {
   const visited = new Set<Target.RealmId>()
   const unanswered = new Set<Model.PageEntry>()
-  const visit = Effect.fnUntraced(function*(owns: (page: Model.PageEntry | undefined) => boolean) {
-    for (const realm of options.realms()) {
+  const visit = Effect.fnUntraced(function*(
+    realms: () => Iterable<Target.RealmId>,
+    owns: (page: Model.PageEntry | undefined) => boolean
+  ) {
+    for (const realm of realms()) {
       if (visited.has(realm) || !owns(options.pageOf(realm))) continue
       visited.add(realm)
       if (!(yield* options.remove(realm))) return false
     }
     return true
   })
-  const visitPage = Effect.fnUntraced(function*(owner: Model.PageEntry) {
-    if (yield* visit((page) => page === owner)) return true
+  const visitPage = Effect.fnUntraced(function*(realms: () => Iterable<Target.RealmId>, owner: Model.PageEntry) {
+    if (yield* visit(realms, (page) => page === owner)) return true
     unanswered.add(owner)
     // What it has sent so far isn't tried again
-    for (const realm of options.realms()) {
+    for (const realm of realms()) {
       if (options.pageOf(realm) === owner) visited.add(realm)
     }
     return false
   })
   const inTurn = Effect.fnUntraced(function*(
+    realms: () => Iterable<Target.RealmId>,
     pages: ReadonlyArray<Model.PageEntry>,
     removeFrom: (owner: Model.PageEntry) => Effect.Effect<unknown>
   ) {
@@ -92,13 +96,20 @@ export const realmRemoval = (runtime: Runtime.Runtime, options: {
     }
     yield* Effect.forEach(blocked, removeFrom, { concurrency: "unbounded", discard: true })
     // What no listed page holds, such as a shared worker's realm
-    yield* visit((page) => page === undefined || !pages.includes(page))
+    yield* visit(realms, (page) => page === undefined || !pages.includes(page))
   })
   return {
-    known: (pages: ReadonlyArray<Model.PageEntry>) => inTurn(pages, visitPage),
+    known: (pages: ReadonlyArray<Model.PageEntry>) =>
+      Effect.suspend(() => {
+        // Those noticed by now: documents go on getting the script until it is unregistered
+        const noticed = [...options.realms()]
+        return inTurn(() => noticed, pages, (owner) => visitPage(() => noticed, owner))
+      }),
     since: Effect.fnUntraced(function*(pages: ReadonlyArray<Model.PageEntry>) {
       const clock = yield* BrowserClock.CurrentClock
+      // Those noticed are read as they arrive, since no new document runs the script
       yield* inTurn(
+        options.realms,
         pages,
         Effect.fnUntraced(function*(owner: Model.PageEntry) {
           // A page still opening, such as a popup, has documents the model doesn't hold yet
@@ -116,7 +127,7 @@ export const realmRemoval = (runtime: Runtime.Runtime, options: {
               )
             )
           }
-          yield* visitPage(owner)
+          yield* visitPage(options.realms, owner)
         })
       )
     })
