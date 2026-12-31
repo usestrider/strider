@@ -979,6 +979,122 @@ for (const [name, backend] of backends) {
           }),
         60_000
       )
+
+      it.effect(
+        "routes nothing in an iframe added as a route's removal closes its socket",
+        () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const page = yield* Browser.newPage()
+            yield* page.goto(`${origin}/fixture`, { waitUntil: "load" })
+            const answer = (data: string) => (connection: WebSocketRoute.Connection) =>
+              connection.open({ fromPage: (_, endpoint) => endpoint.send({ _tag: "Text", data }) })
+            const options = {
+              implementation: "script" as const,
+              timing: name === "WebKit" ? "bestEffort" as const : "beforeAuthorScript" as const
+            }
+            const route = yield* page.routeWebSocket("**/ws-echo", answer("removed"), options)
+            yield* page.routeWebSocket("**/ws-kept", answer("kept"), options)
+            const ask = (path: string, inFrame: boolean) =>
+              page.evaluateInMainWorld(({ inFrame, path }) =>
+                new Promise<string>((resolve) => {
+                  const target = (inFrame ? window.frames[0] : window) as any
+                  const socket = new target.WebSocket("ws://" + location.host + path)
+                  if (!inFrame) {
+                    socket.addEventListener("close", () => document.body.append(document.createElement("iframe")))
+                  }
+                  socket.onopen = () => socket.send("ping")
+                  socket.onmessage = (event: any) => resolve(String(event.data))
+                  setTimeout(() => resolve("nothing in 2 s, readyState " + socket.readyState), 2000)
+                }), { inFrame, path })
+            const before = yield* ask("/ws-echo", false)
+            yield* route.remove
+            const removed = yield* ask("/ws-echo", true)
+            const kept = yield* ask("/ws-kept", true)
+            assert.deepStrictEqual({ before, removed, kept }, { before: "removed", removed: "ping", kept: "kept" })
+          }),
+        60_000
+      )
+
+      for (const keep of [true, false]) {
+        it.effect(
+          `leaves no removed route in iframes added while it is removed, ${keep ? "beside" : "without"} another route`,
+          () =>
+            Effect.gen(function*() {
+              const { origin } = yield* site
+              const page = yield* Browser.newPage()
+              yield* page.goto(`${origin}/fixture`, { waitUntil: "load" })
+              const answer = (data: string) => (connection: WebSocketRoute.Connection) =>
+                connection.open({ fromPage: (_, endpoint) => endpoint.send({ _tag: "Text", data }) })
+              const options = {
+                implementation: "script" as const,
+                timing: name === "WebKit" ? "bestEffort" as const : "beforeAuthorScript" as const
+              }
+              const route = yield* page.routeWebSocket("**/ws-echo", answer("removed"), options)
+              if (keep) yield* page.routeWebSocket("**/ws-kept", answer("kept"), options)
+              // Two timers, offset, each add an iframe every few milliseconds, at most 500 in all. Resolves once five are in.
+              yield* page.evaluateInMainWorld(() =>
+                new Promise<void>((resolve) => {
+                  const state = window as any
+                  state.added = 0
+                  const add = () => {
+                    if (state.stop === true || state.added >= 500) return
+                    document.body.append(document.createElement("iframe"))
+                    if (++state.added === 5) resolve()
+                    setTimeout(add, 5)
+                  }
+                  add()
+                  setTimeout(add, 2)
+                })
+              )
+              yield* route.remove
+              const seen = yield* page.evaluateInMainWorld((keep) =>
+                new Promise<{ atReturn: number; total: number; wrong: Array<string | undefined> }>((resolve) => {
+                  const state = window as any
+                  const atReturn: number = state.added
+                  setTimeout(async () => {
+                    state.stop = true
+                    const frames = Array.from(
+                      document.querySelectorAll("iframe"),
+                      (frame) => frame.contentWindow as any
+                    )
+                    const check = async (frame: any, index: number) => {
+                      const native = String(frame.WebSocket).includes("[native code]")
+                      const globals = Object.getOwnPropertyNames(frame).filter((key) => key.startsWith("__strider_ws_"))
+                      const ask = (path: string) =>
+                        new Promise<string>((done) => {
+                          const socket = new frame.WebSocket("ws://" + location.host + path)
+                          socket.onopen = () => socket.send("ping")
+                          socket.onmessage = (event: any) => {
+                            done(String(event.data))
+                            socket.close()
+                          }
+                          setTimeout(() => done("no reply, readyState " + socket.readyState), 2000)
+                        })
+                      // With no other route the iframe's WebSocket is the browser's; with one, that route answers.
+                      const removed = await ask("/ws-echo")
+                      const kept = keep ? await ask("/ws-kept") : "kept"
+                      const ok = removed === "ping" && kept === "kept" && globals.length === 0 && (keep || native)
+                      return ok
+                        ? undefined
+                        : `#${index} native=${native} globals=${globals.length} removed=${removed} kept=${kept}`
+                    }
+                    // Eight frames at a time, so their sockets don't crowd each other.
+                    const results: Array<string | undefined> = []
+                    for (let first = 0; first < frames.length; first += 8) {
+                      results.push(
+                        ...await Promise.all(frames.slice(first, first + 8).map((frame, i) => check(frame, first + i)))
+                      )
+                    }
+                    resolve({ atReturn, total: frames.length, wrong: results.filter((each) => each !== undefined) })
+                  }, 50)
+                }), keep)
+              assert.isBelow(seen.atReturn, 500, "the page stopped adding iframes before the removal returned")
+              assert.deepStrictEqual(seen.wrong, [], `${seen.atReturn} of ${seen.total} iframes added by the return`)
+            }),
+          60_000
+        )
+      }
     })
   })
 }

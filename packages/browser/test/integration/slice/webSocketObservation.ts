@@ -128,6 +128,52 @@ export const webSocketObservation = (name: string, backend: Layer.Layer<Browser.
         timeout
       )
 
+      it.effect(
+        "leaves WebSocket native in an iframe added as the observation is removed",
+        () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const page = yield* Browser.newPage()
+            yield* page.goto(`${origin}/fixture?html=<title>socket</title>`, { waitUntil: "load" })
+            const registration = yield* page.observeWebSockets({ implementation: "script", timing: "bestEffort" })
+            // The removal puts the native constructor back, which is when the page adds its iframe.
+            yield* page.evaluateInMainWorld(() => {
+              let current = window.WebSocket
+              Object.defineProperty(window, "WebSocket", {
+                configurable: true,
+                get: () => current,
+                set: (value) => {
+                  current = value
+                  document.body.append(document.createElement("iframe"))
+                }
+              })
+            })
+            yield* registration.remove
+            const seen = yield* page.evaluateInMainWorld(() =>
+              new Promise<{ frames: number; native: boolean; later: boolean; reply: string }>((resolve) => {
+                const frame = window.frames[0] as any
+                const frames = window.frames.length
+                const native = String(frame.WebSocket).includes("[native code]")
+                // One added now, after the removal returned, for comparison.
+                const after = document.body.appendChild(document.createElement("iframe")).contentWindow as any
+                const later = String(after.WebSocket).includes("[native code]")
+                const socket = new frame.WebSocket("ws://" + location.host + "/ws")
+                socket.onopen = () => socket.send("ping")
+                socket.onmessage = (event: any) => {
+                  socket.close()
+                  resolve({ frames, native, later, reply: String(event.data) })
+                }
+                setTimeout(
+                  () => resolve({ frames, native, later, reply: "no reply, readyState " + socket.readyState }),
+                  2000
+                )
+              })
+            )
+            assert.deepStrictEqual(seen, { frames: 1, native: true, later: true, reply: "ping" })
+          }),
+        timeout
+      )
+
       it.effect("preserves native send coercion while observing", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
