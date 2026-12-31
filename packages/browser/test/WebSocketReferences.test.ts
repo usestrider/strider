@@ -1,5 +1,5 @@
 import { assert, it } from "@effect/vitest"
-import { Browser, type Dialog, type Page, Target, type UserContext } from "@usestrider/browser"
+import { Browser, Deadline, type Dialog, type Page, Target, type UserContext } from "@usestrider/browser"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
@@ -425,6 +425,58 @@ for (const kind of ["route", "observation"] as const) {
           yield* declaration.hostBridge.captured(realm, handle)
         })
       }
+    )
+  })
+}
+
+const orders = ["the first removed first", "the second removed first"] as const
+for (const [first, second] of [["observation", "observation"], ["observation", "route"]] as const) {
+  for (const order of orders) {
+    it.effect(`shares one shim between an ${first} and a later ${second}, ${order}`, () => {
+      const { context, Native, evaluate, answer } = loadedDocument()
+      return harness(
+        () =>
+          Effect.gen(function*() {
+            yield* Deferred.succeed(answer, undefined)
+            const page = yield* Browser.newPage()
+            const registrations = [yield* observeOrRoute(page, first), yield* observeOrRoute(page, second)]
+            if (order === "the second removed first") registrations.reverse()
+            for (const registration of registrations) yield* registration.remove
+            assert.strictEqual(context.WebSocket, Native)
+          }),
+        evaluate,
+        { realm: () => Effect.succeed(Target.RealmId.make("loaded")) }
+      )
+    })
+  }
+}
+
+for (const kind of ["route", "observation"] as const) {
+  it.effect(`gives up a WebSocket ${kind} at its deadline while another's installation is unanswered`, () => {
+    const adapter = unanswered(1)
+    return harness(
+      () =>
+        Effect.gen(function*() {
+          const page = yield* Browser.newPage()
+          const first = yield* observeOrRoute(page, "route").pipe(Effect.forkChild)
+          yield* Deferred.await(adapter.sent)
+          yield* Fiber.interrupt(first).pipe(Effect.forkChild)
+          yield* settle
+          const second = yield* observeOrRoute(page, kind).pipe(
+            Deadline.within("1 second"),
+            Effect.flip,
+            Effect.forkChild
+          )
+          yield* settle
+          assert.isUndefined(second.pollUnsafe())
+          yield* TestClock.adjust("1 second")
+          assert.isTrue(Deadline.isTimeout(yield* Fiber.join(second)))
+          yield* adapter.answer
+          yield* settle
+          assert.deepStrictEqual(adapter.log, ["install 1", "remove 1"])
+        }),
+      adapter.evaluate,
+      { realm: adapter.realm }
     )
   })
 }

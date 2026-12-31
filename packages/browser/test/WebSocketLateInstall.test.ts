@@ -21,6 +21,7 @@ const connected = Effect.gen(function*() {
   const browser = yield* makeBrowser
   const sent: Array<Sent> = []
   const held = yield* Deferred.make<Sent>()
+  const silent = { removals: false }
   const removed = yield* Deferred.make<Target.RealmId>()
   const realm = yield* Deferred.make<Target.RealmId>()
   const answer = (command: Sent, result: object) =>
@@ -33,6 +34,7 @@ const connected = Effect.gen(function*() {
         yield* Deferred.succeed(held, command)
         continue
       }
+      if (silent.removals && String(command.params?.functionDeclaration).includes("\"remove\"")) continue
       if (command.method === "Runtime.enable") {
         yield* browser.receive({
           sessionId: command.sessionId,
@@ -105,7 +107,7 @@ const connected = Effect.gen(function*() {
   })
   const main = yield* Deferred.await(realm)
   const page = yield* (yield* api.defaultContext.pages)[0]!.control
-  return { answer, browser, connection, held, page, realm: main, removed, sent }
+  return { answer, browser, connection, held, page, realm: main, removed, sent, silent }
 })
 
 const short = Effect.provideService(Protocol.CommandTimeout, Duration.millis(100))
@@ -181,4 +183,21 @@ it.live("stops following a call once its realm goes", () =>
     assert.strictEqual(yield* Deferred.await(removed), realm)
     const ended = yield* Fiber.await(following).pipe(Effect.timeout("1 second"))
     assert.isTrue(Exit.isFailure(ended))
+  }).pipe(short, Effect.scoped))
+
+it.live("releases the reference of a late take-out the page doesn't answer", () =>
+  Effect.gen(function*() {
+    const { answer, held, page, sent, silent } = yield* connected
+    const registering = yield* page.routeWebSocket("**", (socket) => socket.fail, { implementation: "script" }).pipe(
+      Deadline.within("200 millis"),
+      Effect.flip,
+      Effect.forkScoped
+    )
+    const evaluation = yield* Deferred.await(held)
+    yield* Fiber.join(registering)
+    yield* Effect.sleep("300 millis")
+    silent.removals = true
+    yield* answer(evaluation, { result: { type: "object", objectId: "shim" } })
+    yield* Effect.sleep("500 millis")
+    assert.isTrue(sent.some((command) => command.method === "Runtime.releaseObject"))
   }).pipe(short, Effect.scoped))
