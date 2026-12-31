@@ -349,9 +349,11 @@ describe("PageClock and documents that open during an operation", () => {
       const { clock, hooks, open, run } = setup()
       yield* clock.install({ mode: "offset", by: 0 })
       open("frame")
+      // Neither timer is due in real time. Only the first is due at the target or 100 ms beyond it.
+      run("main", "var fired = []; setTimeout(() => fired.push(1), 5000); setTimeout(() => fired.push(2), 10200)")
       // The pause reaches the page after a delay. The frame is still waiting when the caller interrupts.
       const answered = yield* Deferred.make<void>()
-      hooks.wait = (id) => id === "frame" ? Effect.never : real(100)
+      hooks.wait = (id) => id === "frame" ? Effect.never : real(300)
       hooks.answered = () => Deferred.succeed(answered, undefined)
       const task = yield* Effect.forkChild(clock.pauseAt(Date.now() + 10000))
       yield* Deferred.await(answered)
@@ -361,5 +363,8 @@ describe("PageClock and documents that open during an operation", () => {
       yield* clock.adjust(100)
       const now = open("later")
       assert.deepStrictEqual([run("main", "Date.now()"), run("frame", "Date.now()")], [now, now])
+      assert.deepStrictEqual(run("main", "fired"), [1])
+      yield* clock.adjust(300)
+      assert.deepStrictEqual(run("main", "fired"), [1, 2])
     })))
 })
