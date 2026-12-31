@@ -74,6 +74,55 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
     layer(SharedContext.layer(backend), { excludeTestServices: true, timeout })((suite) => {
       const it = SharedContext.guard(suite)
 
+      it.effect("reads a date without calling the page's replacement toISOString", () =>
+        Effect.gen(function*() {
+          const page = yield* newPage
+          yield* page.evaluateInMainWorld(() => {
+            const prototype = Date.prototype
+            const original = prototype.toISOString
+            prototype.toISOString = function() {
+              return original.call(new Date(this.getTime() + 3600000))
+            }
+          })
+          yield* page.exposeBinding("timestamp", {
+            arguments: Schema.Tuple([Schema.Date]),
+            result: Schema.Number
+          }, ([date]) => Effect.succeed(date.getTime()))
+          const time = yield* page.evaluateInMainWorld(() => (window as any).timestamp(new Date(0)) as Promise<number>)
+          assert.strictEqual(time, 0)
+        }).pipe(Effect.scoped))
+
+      it.effect("reads an enumerable window field in a dictionary only once", () =>
+        Effect.gen(function*() {
+          const page = yield* newPage
+          yield* page.exposeBinding("readValue", {
+            arguments: Schema.Tuple([Schema.Unknown]),
+            result: Schema.Unknown
+          }, ([value]) => Effect.succeed(value))
+          const result = yield* page.evaluateInMainWorld(() => {
+            let reads = 0
+            const data = Object.defineProperty(Object.create(null), "window", {
+              enumerable: true,
+              get: () => ++reads
+            })
+            return (window as any).readValue(data) as Promise<{ window: number }>
+          })
+          assert.deepStrictEqual(result, { window: 1 })
+        }).pipe(Effect.scoped))
+
+      it.effect("accepts numbers when the page has replaced Set before exposure", () =>
+        Effect.gen(function*() {
+          const page = yield* newPage
+          yield* page.evaluateInMainWorld(() => {
+            class Set {
+              values: Array<unknown> = []
+            }
+            Object.assign(window, { Set })
+          })
+          yield* page.exposeBinding("sum", numbers, ([a, b]) => Effect.succeed(a + b))
+          assert.strictEqual(yield* outcome(page, "sum", [2, 3]), "resolved 5")
+        }).pipe(Effect.scoped))
+
       /** Exposes `told`, which records what it is given; `heard` waits for that many calls. */
       const listening = Effect.fnUntraced(function*(page: Page.Page) {
         const told: Array<string> = []
