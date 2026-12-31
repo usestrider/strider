@@ -167,6 +167,21 @@ describe("PageClock restore", () => {
       assert.strictEqual(document.run("fired"), true)
     })))
 
+  it.effect("runs a pending frame when a missed pause lasted longer than its jump", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const { cache, clock, document, restore } = setup()
+      // No real frame arrives while the document is cached.
+      document.run("globalThis.requestAnimationFrame = () => 1; globalThis.cancelAnimationFrame = () => {}")
+      yield* clock.install({ mode: "fixed", at: 1000 })
+      document.run("var seen; requestAnimationFrame(() => { seen = Date.now() })")
+      yield* cache
+      yield* clock.pauseAt(1100)
+      // The clock was paused for longer than 100 ms, but the jump still passed the next frame.
+      yield* real
+      yield* restore
+      assert.strictEqual(document.run("seen"), 1100)
+    })))
+
   const fixed = { mode: "fixed", at: 1000 } as const
   const controlled = { mode: "controlled", at: 1000 } as const
   const offset = { mode: "offset", by: 0 } as const
