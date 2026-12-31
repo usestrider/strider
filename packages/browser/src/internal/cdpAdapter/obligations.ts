@@ -323,7 +323,7 @@ const paused = (
   // A redirect of a request the page has let go gets no Network event, so its chain's record, `known`, says whose it
   // is. Where the request history has dropped that too, a carried change marked as let go says as much
   const released = known !== undefined
-    ? letGoOf(known) !== undefined
+    ? letGoOf(state, known) !== undefined
     : networkId !== undefined && state.carried.get(networkId)?.letGo !== undefined
   if (canWait && !released && key !== undefined && known === undefined && Urls.iconPath(params.request.url)) {
     state.undecidedPauses.set(key, {
@@ -925,7 +925,7 @@ const decide = (
         pause: { session: obligation.through ?? obligation.target.session, requestId: obligation.requestId },
         letGo: state.carried.get(networkId)?.letGo ??
           (reported !== undefined
-            ? letGoOf(reported)
+            ? letGoOf(state, reported)
             : obligation.attribution?.redirectedFrom !== undefined
             ? "committed"
             : undefined)
