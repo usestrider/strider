@@ -3,6 +3,7 @@ import { Browser, Deadline, NetworkConnection, Subscription, Target } from "@use
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
+import * as Fiber from "effect/Fiber"
 import * as Option from "effect/Option"
 import * as Adapter from "../src/internal/adapter.ts"
 import * as Events from "../src/internal/events.ts"
@@ -242,3 +243,68 @@ it.effect("fails a connection wait, waiting or made later, when its script stops
       lost(yield* Effect.flip(later))
     })
   ))
+
+it.effect("a second observation removal waits for the first to restore the constructor", () =>
+  Effect.gen(function*() {
+    const started = yield* Deferred.make<void>()
+    const resume = yield* Deferred.make<void>()
+    let restored = false
+    yield* harness(
+      (bridge) =>
+        Effect.gen(function*() {
+          const context = yield* Browser.newContext()
+          const registration = yield* context.observeWebSockets({ implementation: "script" })
+          yield* bridge().captured(Target.RealmId.make("document"), "shim" as Adapter.HandleId)
+          const first = yield* registration.remove.pipe(Effect.forkScoped)
+          yield* Deferred.await(started)
+          const second = yield* registration.remove.pipe(
+            Effect.map(() => restored),
+            Effect.forkScoped({ startImmediately: true })
+          )
+          yield* Deferred.succeed(resume, undefined)
+          yield* Fiber.join(first)
+          assert.isTrue(yield* Fiber.join(second))
+        }),
+      () =>
+        Effect.gen(function*() {
+          yield* Deferred.succeed(started, undefined)
+          yield* Deferred.await(resume)
+          restored = true
+          return { _tag: "Value" as const, value: { type: "undefined" as const } }
+        })
+    )
+  }))
+
+it.effect("interrupting the caller still removes the observation from a document opened during removal", () =>
+  Effect.gen(function*() {
+    const started = yield* Deferred.make<void>()
+    const resume = yield* Deferred.make<void>()
+    const page = Target.RealmId.make("page")
+    const frame = Target.RealmId.make("iframe")
+    const restored: Array<Target.RealmId> = []
+    yield* harness(
+      (bridge) =>
+        Effect.gen(function*() {
+          const context = yield* Browser.newContext()
+          const registration = yield* context.observeWebSockets({ implementation: "script" })
+          yield* bridge().captured(page, "page-shim" as Adapter.HandleId)
+          const removing = yield* registration.remove.pipe(Effect.forkScoped)
+          yield* Deferred.await(started)
+          yield* bridge().captured(frame, "iframe-shim" as Adapter.HandleId)
+          const interrupted = yield* Fiber.interrupt(removing).pipe(Effect.forkScoped({ startImmediately: true }))
+          yield* Deferred.succeed(resume, undefined)
+          yield* Fiber.join(interrupted)
+          yield* registration.remove
+          assert.include(restored, frame)
+        }),
+      (realm) =>
+        Effect.gen(function*() {
+          if (realm === page) {
+            yield* Deferred.succeed(started, undefined)
+            yield* Deferred.await(resume)
+          }
+          restored.push(realm)
+          return { _tag: "Value" as const, value: { type: "undefined" as const } }
+        })
+    )
+  }))
