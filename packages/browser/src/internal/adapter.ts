@@ -276,6 +276,8 @@ export type Fact =
      * wait on its opener's popups with the failure.
      */
     readonly held?: boolean | undefined
+    /** Already running as Strider attached to it, so it may be blocked and stay opening until it answers. */
+    readonly running?: true | undefined
   }
   | { readonly _tag: "PageReady"; readonly page: Target.NavigableId }
   | { readonly _tag: "PageInitializationFailed"; readonly page: Target.NavigableId; readonly description: string }
@@ -285,7 +287,7 @@ export type Fact =
     readonly parent: Target.NavigableId
     readonly page: Target.NavigableId
     /** Already running as Strider attached to it, so it may be blocked and have no document until it answers. */
-    readonly adopted?: true | undefined
+    readonly running?: true | undefined
   }
   | {
     readonly _tag: "NavigableRemoved"

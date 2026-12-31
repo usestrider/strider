@@ -1279,7 +1279,7 @@ export const make = Effect.fnUntraced(function*(options: {
             closed: yield* Deferred.make<Target.CloseReason>(),
             input: yield* Semaphore.make(1),
             inputGuard: { holds: 0, broken: false, pending: new Set() },
-            adopted: fact.origin._tag === "Adopted",
+            running: fact.running === true,
             inputState: Input.make(),
             frameRefs: { numbers: new Map(), last: 0 },
             navigated: Events.navigated(),
@@ -1358,7 +1358,7 @@ export const make = Effect.fnUntraced(function*(options: {
             document: Option.none(),
             url: Urls.reported("about:blank"),
             name: Option.none(),
-            ...(fact.adopted === true ? { adopted: true } : {})
+            ...(fact.running === true ? { running: true } : {})
           }
           publishLifecycle(page.value, {
             _tag: "FrameAdded",

@@ -13496,7 +13496,8 @@ describe("CDP setup of a tab that was already open", () => {
         yield* Fiber.join(connecting)
         yield* attach
         yield* settle
-        assert.isTrue(facts.some((fact) => fact._tag === "PageAdded"))
+        // Attached after the connect, and marked so its calls say it hasn't answered
+        assert.deepStrictEqual(facts.flatMap((fact) => fact._tag === "PageAdded" ? [fact.running] : []), [true])
         assert.isFalse(pageEnded(facts), JSON.stringify(facts.map((fact) => fact._tag)))
         if (end === "it closes") {
           yield* browser.receive({ method: "Target.detachedFromTarget", params: { sessionId: "S1" } })

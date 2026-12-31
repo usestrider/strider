@@ -545,7 +545,7 @@ export const addFrame = (
   frameId: string,
   parent: FrameEntry,
   owner: TargetEntry,
-  adopted?: boolean
+  running?: boolean
 ): FrameEntry => {
   const frame = newFrame({ frameId, id: state.ids.navigable(), page: parent.page, parent, owner })
   parent.children.add(frame)
@@ -556,7 +556,7 @@ export const addFrame = (
     frame: frame.id,
     parent: parent.id,
     page: parent.page.id,
-    ...(adopted === true ? { adopted } : {})
+    ...(running === true ? { running } : {})
   })
   return frame
 }

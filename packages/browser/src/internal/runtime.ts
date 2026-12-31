@@ -408,7 +408,7 @@ export const openState = (page: Model.PageEntry, id: Diagnostics.OperationId) =>
     })
   )
   return Effect.suspend(() =>
-    page.adopted && page.state.getUnsafe().status._tag === "Opening" ? SetupWait.awaitingAttached(opened) : opened
+    page.running && page.state.getUnsafe().status._tag === "Opening" ? SetupWait.awaitingAttached(opened) : opened
   )
 }
 

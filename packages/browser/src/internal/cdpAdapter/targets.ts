@@ -207,6 +207,11 @@ const attached = (
           state.targetsById.get(info.openerId)?.page?.id ?? state.crashedTargets.get(info.openerId)?.id ??
             reserveId(state, info.openerId, id)
         )
+      const asked = !state.attachedAtConnect && info.openerId === undefined
+        ? state.setupWait.asked(context.id)
+        : Option.none()
+      // One a `newPage` may have asked for waits as long as that call, and no longer
+      const running = !params.waitingForDebugger && Option.isNone(asked)
       const page: PageEntry = {
         id,
         targetId: info.targetId,
@@ -219,7 +224,7 @@ const attached = (
         closing: undefined,
         closeRequested: undefined,
         ended: false,
-        running: !params.waitingForDebugger
+        running
       }
       Object.assign(target, { page })
       state.targets.set(session, target)
@@ -239,11 +244,9 @@ const attached = (
           : info.openerId === undefined
           ? { _tag: "Created" }
           : { _tag: "Opened", opener: openerId },
-        url: Urls.reported(info.url)
+        url: Urls.reported(info.url),
+        ...(running ? { running } : {})
       })
-      const asked = !state.attachedAtConnect && info.openerId === undefined
-        ? state.setupWait.asked(context.id)
-        : Option.none()
       // Held for Strider, a page answers its setup; one already running may be blocked
       const until = params.waitingForDebugger
         ? (state.attachedAtConnect ? state.setupWait.atLaunch() : asked)

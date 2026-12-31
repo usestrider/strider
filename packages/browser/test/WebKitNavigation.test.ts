@@ -1,6 +1,7 @@
 /** Stock WebKit's navigation outcomes, from the inspector's events, without a browser. */
 import { assert, describe, it } from "@effect/vitest"
 import * as Deferred from "effect/Deferred"
+import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
@@ -1985,4 +1986,38 @@ describe("WebKit's error page after a failed load", () => {
       yield* h.committed("0.5", "about:blank", 2)
       yield* assertRan(evaluation, h.evaluated, 2)
     }).pipe(Effect.scoped))
+})
+
+describe("WebKit setup of a tab opened after attaching", () => {
+  it.live("keeps it past the command timeout, since it is already running", () =>
+    Effect.gen(function*() {
+      const browser = yield* makeBrowser
+      const facts: Array<Adapter.Fact> = []
+      // The connection's own handshake is answered, and nothing sent to the tab is
+      yield* Effect.gen(function*() {
+        while (true) {
+          const command = yield* browser.next
+          if (command.method.startsWith("Envelope.")) yield* browser.receive({ id: command.id, result: {} })
+        }
+      }).pipe(Effect.forkScoped)
+      yield* WebKitAdapter.connect(browser.transport, {
+        ownership: "attached",
+        sink: (fact) => Effect.sync(() => void facts.push(fact))
+      })
+      yield* browser.receive({
+        method: "Envelope.pageProxyCreated",
+        params: { browserContextId: "default", pageProxyId: "5" }
+      })
+      yield* browser.receive({
+        pageProxyId: "5",
+        method: "Target.targetCreated",
+        params: { targetInfo: { targetId: "t", type: "page" } }
+      })
+      yield* Effect.sleep("500 millis")
+      assert.deepStrictEqual(facts.flatMap((fact) => fact._tag === "PageAdded" ? [fact.running] : []), [true])
+      assert.deepStrictEqual(
+        facts.filter((fact) => fact._tag === "PageInitializationFailed" || fact._tag === "NavigableRemoved"),
+        []
+      )
+    }).pipe(Effect.provideService(Protocol.CommandTimeout, Duration.millis(100)), Effect.scoped))
 })
