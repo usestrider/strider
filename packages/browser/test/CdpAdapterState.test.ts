@@ -26759,6 +26759,85 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       })
     ))
 
+  const destroyed7 = [
+    "Runtime.executionContextDestroyed",
+    { executionContextId: 7, executionContextUniqueId: "unique-7" }
+  ] as const
+  /** The console messages and exceptions reported, each with whether it names a realm that was added and then ended. */
+  const ofEndedRealms = (h: Harness) =>
+    h.facts.flatMap((fact, index) => {
+      if (fact._tag !== "ConsoleMessage" && fact._tag !== "UncaughtException") return []
+      const realm = Option.getOrUndefined(fact.realm)
+      const added = h.facts.slice(0, index).some((each) => each._tag === "RealmAdded" && each.realm === realm)
+      const ended = h.facts.slice(index).some((each) => each._tag === "RealmRemoved" && each.realm === realm)
+      return [[fact._tag === "ConsoleMessage" ? fact.message.text : fact.exception.message, added && ended]]
+    })
+
+  it.live("reports what was said in a context that ended while its iframe was cached", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* reportedThenLeft(h, true)
+        yield* hear(h, "kept-child", created, consoled("gone", 8), threw("Uncaught gone", 9), destroyed7)
+        yield* goBack(h)
+        assert.deepStrictEqual(ofEndedRealms(h), [["gone", true], ["gone", true]])
+      })
+    ))
+
+  it.live("reports what was said before a cached iframe's contexts were cleared", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* reportedThenLeft(h, true)
+        yield* hear(
+          h,
+          "kept-child",
+          created,
+          consoled("gone", 8),
+          threw("Uncaught gone", 9),
+          cleared,
+          ["Runtime.executionContextCreated", context(9, "child")],
+          [consoled("", 0)[0], { ...consoled("next", 10)[1], executionContextId: 9 }]
+        )
+        yield* goBack(h)
+        assert.deepStrictEqual(ofEndedRealms(h), [["gone", true], ["gone", true], ["next", false]])
+      })
+    ))
+
+  it.live("doesn't add again a context that ended while its iframe was cached", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* reportedThenLeft(h, true)
+        yield* hear(
+          h,
+          "kept-child",
+          created,
+          consoled("gone", 8),
+          destroyed7,
+          ["Runtime.executionContextCreated", context(9, "child")]
+        )
+        yield* goBack(h)
+        yield* leave(h, "again-child")
+        const realms = h.realms()
+        yield* goBack(h, "third-child")
+        // The page's realm and the iframe's remaining one
+        assert.strictEqual(h.realms(), realms + 2)
+        assert.deepStrictEqual(h.messages(), ["gone"])
+      })
+    ))
+
+  it.live("ends at once a listed realm whose context is destroyed as its iframe is cached again", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* reportedThenLeft(h, true)
+        yield* hear(h, "kept-child", created)
+        yield* goBack(h)
+        yield* detach(h, "again-child")
+        const ended = () => h.facts.filter((fact) => fact._tag === "RealmRemoved").length
+        const before = ended()
+        yield* hear(h, "kept-child", destroyed7)
+        assert.strictEqual(ended(), before + 1)
+      })
+    ))
+
   it.live("holds a browser message a cached iframe's session hears until the restore", () =>
     run((h) =>
       Effect.gen(function*() {
