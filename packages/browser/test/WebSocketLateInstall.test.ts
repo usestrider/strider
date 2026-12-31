@@ -21,7 +21,7 @@ const connected = Effect.gen(function*() {
   const browser = yield* makeBrowser
   const sent: Array<Sent> = []
   const held = yield* Deferred.make<Sent>()
-  const silent = { removals: false }
+  const silent = { removals: false, release: false }
   const removed = yield* Deferred.make<Target.RealmId>()
   const realm = yield* Deferred.make<Target.RealmId>()
   const answer = (command: Sent, result: object) =>
@@ -34,6 +34,7 @@ const connected = Effect.gen(function*() {
         yield* Deferred.succeed(held, command)
         continue
       }
+      if (silent.release && command.method === "Runtime.releaseObject" && command.params?.objectId === "shim") continue
       if (silent.removals && String(command.params?.functionDeclaration).includes("\"remove\"")) continue
       if (command.method === "Runtime.enable") {
         yield* browser.receive({
@@ -74,6 +75,9 @@ const connected = Effect.gen(function*() {
           ? { identifier: "script" }
           : command.method === "Runtime.evaluate"
           ? { result: { type: "string", value: "complete" } }
+          : command.method === "Runtime.callFunctionOn" &&
+              String(command.params?.functionDeclaration).includes("old ??")
+          ? { result: { type: "object", objectId: "next" } }
           : command.method === "Runtime.callFunctionOn"
           ? { result: { type: "undefined" } }
           : command.method === "Runtime.getIsolateId"
@@ -234,3 +238,28 @@ for (const kind of ["result", "exception"] as const) {
       }
     }).pipe(Effect.scoped))
 }
+
+it.live("lets another registration install when the late shim release gets no reply", () =>
+  Effect.gen(function*() {
+    const { answer, held, page, sent, silent } = yield* connected
+    const registering = yield* page.routeWebSocket("**", (socket) => socket.fail, { implementation: "script" }).pipe(
+      Deadline.within("200 millis"),
+      Effect.flip,
+      Effect.forkScoped
+    )
+    const evaluation = yield* Deferred.await(held)
+    assert.isTrue(Deadline.isTimeout(yield* Fiber.join(registering)))
+    silent.release = true
+    yield* answer(evaluation, { result: { type: "object", objectId: "shim" } })
+    yield* Effect.sleep("300 millis")
+    const release = sent.find((command) =>
+      command.method === "Runtime.releaseObject" && command.params?.objectId === "shim"
+    )
+    assert.isDefined(release)
+    const next = yield* page.observeWebSockets({ implementation: "script" }).pipe(
+      Deadline.within("500 millis"),
+      Effect.exit,
+      Effect.ensuring(answer(release, {}))
+    )
+    assert.isTrue(Exit.isSuccess(next), String(next))
+  }).pipe(short, Effect.scoped))
