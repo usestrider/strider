@@ -19,7 +19,8 @@
  * from 0 where the clock reached it, and `performance.timeOrigin` is the clock's time then, which stays put while
  * the clock does. After `pauseAt`, `performance.now()` carries on from where it was instead of starting from 0,
  * and `performance.timeOrigin` becomes the time it counts from. After `resume`, `performance.now()` carries on in
- * real time from where it was. Controlled time moves by whole milliseconds. On a fixed or offset clock,
+ * real time from where it was, and a clock that was paused keeps the `performance.timeOrigin` of its pause. Controlled
+ * time moves by whole milliseconds. On a fixed or offset clock that was never paused,
  * `performance.timeOrigin` is the browser's own, except in a frame whose own document replaced its blank first one,
  * where it stays the first document's, and `performance.now()` counts from it. `performance.now()` runs in real time, and moves forward with the timers when `adjust` moves the clock, or when
  * `setTime` moves an offset clock forward. An offset clock's wall time runs on that same timeline: it reads the
@@ -135,6 +136,23 @@ export interface PageClock {
    * Installs the clock in every current and later document of the page or context, until the registration is
    * removed or its scope closes. Removing it affects later documents only: a document it reached keeps the clock.
    * Fails with `Conflict` when a clock, installed on a page or on its context, already covers any of the same pages.
+   *
+   * **Details**
+   *
+   * A page restored from the back/forward cache catches up with a clock installed or moved while it was cached, its
+   * frames included: it takes the clock's time and mode, and each timer that came due meanwhile fires once, an interval
+   * too, as with `setTime`. A frame the page was waiting for when it was left runs once too, if the clock has since
+   * passed its time, the next multiple of 16 ms. A timer that `pageshow` sets is moved with the others, so it can fire
+   * as the clock catches up, but it never waits longer than its delay. `page.back()` and `page.forward()` return once
+   * that is done, though they can return before it while a dialog is open. After a restore the page starts itself, such
+   * as by `history.back()`, it happens soon after, except on Firefox, where such a restore goes unnoticed and the page
+   * doesn't catch up. The restored page's own `pageshow` runs first, before the clock catches up. A running clock's
+   * timer that came due in real time while the page was cached can fire before that too, even if the clock was paused
+   * meanwhile. A timer that fires as the clock catches up reads the clock's time and mode now, the ones the page has
+   * once the traversal returns, not those it would have read when it came due. With a context's clock, `page.back()`
+   * and `page.forward()` also wait for a clock operation still running in another page, each up to its own deadline. A
+   * clock removed and installed again while the page was cached is taken as the new one, with what passed since that
+   * install: what the removed one did meanwhile isn't applied.
    *
    * **Example** (Freezing the date)
    *

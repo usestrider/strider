@@ -16,6 +16,7 @@ import * as Logger from "effect/Logger"
 import * as Option from "effect/Option"
 import * as Queue from "effect/Queue"
 import * as Redacted from "effect/Redacted"
+import * as Scheduler from "effect/Scheduler"
 import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
 import { TestClock } from "effect/testing"
@@ -26753,8 +26754,8 @@ describe("CDP frames of a page the back/forward cache restores", () => {
 
 describe("CDP records of requests with no reported end", () => {
   // The events of each case are those Chromium 155.0.8059.79 sends: it reports no loadingFinished or loadingFailed.
-  const left = Effect.fnUntraced(function*() {
-    const { facts, page, state, target } = yield* withPage()
+  const left = Effect.fnUntraced(function*(wire = session) {
+    const { facts, page, state, target } = yield* withPage(wire)
     Object.assign(target, { page })
     state.targets.set(target.session, target)
     const handlers = Navigation.register(Network.register(Kit.handlers<State.Event>()))
@@ -26800,6 +26801,44 @@ describe("CDP records of requests with no reported end", () => {
     }
     return { attach, commit, end, event, facts, fill, forgets, handlers, page, state, target }
   })
+
+  it.effect("stops counting requests forgotten between stream writes as body collection starts", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const writing = yield* Deferred.make<void>()
+        const release = yield* Deferred.make<void>()
+        const wire = {
+          ...session,
+          drainObserved: Effect.void,
+          start: () =>
+            Deferred.succeed(writing, undefined).pipe(
+              Effect.andThen(Deferred.await(release)),
+              Effect.as(Effect.succeed({ result: { bufferedData: "" }, received: 1 }))
+            )
+        } as unknown as ProtocolClient.Session
+        const { commit, event, handlers, page, state, target } = yield* left(wire)
+        for (const requestId of ["first", "second"]) {
+          handlers.apply("Network.requestWillBeSent", { ...sent(`${origin}/held`), requestId }, event)
+        }
+        commit("L2")
+        yield* state.buffer.flush
+        // Both fetches were left without an end by the navigation. Two more loads will evict them.
+        for (let i = 0; i < Retired.finishedRequests - 2; i++) state.retire(`later ${i}`)
+        assert.strictEqual(state.requests.size, 2)
+        state.registry.add({ _tag: "Page", page: page.id }, heldBodies(1024), state.ids.registration())
+        const collecting = yield* Declare.reconcileTarget(state, target, page).pipe(Effect.forkChild)
+        yield* Deferred.await(writing)
+        for (const requestId of ["a", "b"]) {
+          handlers.apply("Network.requestWillBeSent", { ...sent(origin), loaderId: "L2", requestId }, event)
+          handlers.apply("Network.loadingFinished", { requestId, timestamp: 2, encodedDataLength: 0 }, event)
+        }
+        assert.isFalse(state.requests.has(State.requestKey(target, "second")))
+        yield* Deferred.succeed(release, undefined)
+        yield* Fiber.join(collecting)
+        yield* drain
+        assert.strictEqual(state.streaming.get(wire) ?? 0, 0)
+      }).pipe(Effect.scoped)
+    ))
 
   it.effect("forgets a fetch in flight as its page navigates", () =>
     Effect.gen(function*() {
@@ -27601,4 +27640,430 @@ describe("CDP readiness of a document already running", () => {
       assert.notInclude(sent, "Page.createIsolatedWorld")
       assert.notInclude(sent, "Runtime.evaluate")
     }).pipe(Effect.scoped))
+})
+
+describe("CDP bodies under way as Chromium starts keeping them", () => {
+  const url = landed.response.url
+  const streamCommand = "Network.streamResourceContent"
+  const alreadyFinished = new Protocol.ProtocolError({
+    reason: new Protocol.Rejected({
+      method: streamCommand,
+      reason: "Unrecognized",
+      code: -32602,
+      description: "Request with the provided ID has already finished loading"
+    })
+  })
+
+  const underWay = Effect.fnUntraced(
+    function*(type: string, maxBytes = 1024, duringSwitch = false, repliedAt = 0, later = false) {
+      const log: Array<string> = []
+      const streamed = yield* Deferred.make<string, Protocol.ProtocolError>()
+      const copy = { body: "", prefixBeforeSwitch: "", failDurable: 0 }
+      // Completes once the events read before a reply have folded
+      const folded = yield* Deferred.make<void>()
+      if (!later) yield* Deferred.succeed(folded, undefined)
+      const wire = {
+        ...session,
+        drainObserved: Deferred.await(folded),
+        send: (command: Protocol.Command<string, unknown, unknown>) =>
+          Effect.sync(() => {
+            log.push(command.method)
+            if (duringSwitch && command.method === durableCommand) {
+              start()
+              if (copy.prefixBeforeSwitch !== "") {
+                respond()
+                data(copy.prefixBeforeSwitch, false)
+              }
+            }
+            return command.method === "Network.getResponseBody" ? { body: copy.body, base64Encoded: false } : {}
+          }).pipe(Effect.tap(() =>
+            command.method === durableCommand && copy.failDurable-- > 0 ? Effect.fail(crashedReply) : Effect.void
+          )),
+        start: (command: Protocol.Command<string, unknown, unknown>) =>
+          Effect.sync(() => {
+            log.push(command.method)
+            return Deferred.await(streamed).pipe(
+              Effect.map((text) => ({ result: { bufferedData: btoa(text) }, received: repliedAt }))
+            )
+          })
+      } as unknown as ProtocolClient.Session
+      const { page, state, target, where } = yield* withBodyTarget("page", wire)
+      const handlers = Network.register(Kit.handlers<State.Event>())
+      const event = { state, target, received: 0 }
+      const start = (requestId = "R1") =>
+        handlers.apply("Network.requestWillBeSent", { ...sent(url), requestId, type }, event)
+      if (!duringSwitch && !later) start()
+      const collect = Effect.gen(function*() {
+        const registration = state.ids.registration()
+        state.registry.add(where, heldBodies(maxBytes), registration)
+        yield* Declare.reconcileTarget(state, target, page)
+        return {
+          release: Effect.suspend(() => {
+            state.registry.remove(registration)
+            return Declare.reconcileTarget(state, target, page)
+          })
+        }
+      })
+      const respond = () =>
+        handlers.apply("Network.responseReceived", {
+          ...landed,
+          type,
+          hasExtraInfo: false,
+          response: { ...landed.response }
+        }, event)
+      const data = (text: string, carried = true) =>
+        handlers.apply("Network.dataReceived", {
+          requestId: "R1",
+          timestamp: 1,
+          dataLength: text.length,
+          encodedDataLength: text.length,
+          ...(carried ? { data: btoa(text) } : {})
+        }, event)
+      const finish = () =>
+        handlers.apply("Network.loadingFinished", { requestId: "R1", timestamp: 2, encodedDataLength: 0 }, event)
+      const read = Effect.suspend(() => {
+        const hop = [...state.hops.keys()].at(-1)!
+        return Network.responseBody(state, hop).pipe(
+          Effect.map((bytes) => new TextDecoder().decode(bytes)),
+          Effect.catch((error) =>
+            Effect.succeed(error.reason._tag === "Unsupported" ? error.reason.capability : error.reason._tag)
+          )
+        )
+      })
+      const redirect = () =>
+        handlers.apply("Network.requestWillBeSent", { ...sent(`${url}next`, { location: `${url}next` }), type }, event)
+      return { state, log, streamed, copy, collect, start, redirect, respond, data, finish, read }
+    }
+  )
+
+  it.effect("stops streaming new requests after interruption while writing the streams before the switch", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const browser = yield* makeBrowser
+        const client = yield* ProtocolClient.make(browser.transport, CdpWire.wire)
+        const { state, target, where } = yield* withBodyTarget("page", client.root)
+        const handlers = Network.register(Kit.handlers<State.Event>())
+        const start = (requestId: string) =>
+          handlers.apply("Network.requestWillBeSent", { ...sent(url), requestId }, { state, target, received: 0 })
+        for (let i = 0; i < 4; i++) start(String(i))
+        const scope = yield* Scope.make()
+        const acquiring = yield* Declare.declare(state, where, heldBodies(1024)).pipe(
+          // Give the caller a turn between writes even with only a few requests in flight.
+          Effect.provideService(Scheduler.MaxOpsBeforeYield, 10),
+          Scope.provide(scope),
+          Effect.forkChild
+        )
+        const first = yield* browser.next
+        assert.strictEqual(first.method, streamCommand)
+        yield* Fiber.interrupt(acquiring)
+        yield* drain
+        assert.isUndefined(target.durableMessages)
+        yield* Scope.close(scope, Exit.void)
+        yield* drain
+        yield* browser.receive({ id: first.id, result: { bufferedData: "" } })
+        while ((yield* browser.pending) > 0) {
+          const command = yield* browser.next
+          assert.strictEqual(command.method, streamCommand)
+          yield* browser.receive({ id: command.id, result: { bufferedData: "" } })
+        }
+        yield* drain
+        for (let i = 0; i < 4; i++) {
+          handlers.apply("Network.loadingFailed", {
+            requestId: String(i),
+            timestamp: 2,
+            type: "Fetch",
+            errorText: "net::ERR_ABORTED"
+          }, { state, target, received: 1 })
+        }
+        yield* drain
+        const counting = state.streaming.get(client.root) ?? 0
+        start("later")
+        yield* drain
+        const extra: Array<string> = []
+        while ((yield* browser.pending) > 0) extra.push((yield* browser.next).method)
+        assert.deepStrictEqual({ counting, extra, switching: target.switchingBodies }, {
+          counting: 0,
+          extra: [],
+          switching: undefined
+        })
+      }).pipe(Effect.scoped)
+    ))
+
+  /** Interrupts a collection's setup once the first of two requests under way has had its stream command written. */
+  const interrupted = Effect.fnUntraced(function*() {
+    const browser = yield* makeBrowser
+    const client = yield* ProtocolClient.make(browser.transport, CdpWire.wire)
+    const { state, target, where } = yield* withBodyTarget("page", client.root)
+    const handlers = Network.register(Kit.handlers<State.Event>())
+    const event = { state, target, received: 0 }
+    for (const requestId of ["0", "1"]) {
+      handlers.apply("Network.requestWillBeSent", { ...sent(url), requestId }, event)
+    }
+    state.registry.add(where, { ...heldBodies(1024), streamed: true } as Adapter.Declaration, state.ids.registration())
+    const scope = yield* Scope.make()
+    const collect = Declare.declare(state, where, heldBodies(1024)).pipe(
+      Effect.provideService(Scheduler.MaxOpsBeforeYield, 10),
+      Scope.provide(scope),
+      Effect.forkChild
+    )
+    const acquiring = yield* collect
+    assert.strictEqual((yield* browser.next).method, streamCommand)
+    yield* Fiber.interrupt(acquiring)
+    return { browser, collect, event, handlers, state }
+  })
+
+  it.effect("ends a read of a request whose stream command an interruption left unwritten", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const { browser, event, handlers, state } = yield* interrupted()
+        yield* drain
+        handlers.apply("Network.loadingFinished", { requestId: "1", timestamp: 2, encodedDataLength: 0 }, event)
+        const hop = [...state.hops.keys()][1]!
+        const reading = yield* Network.responseBody(state, hop).pipe(Effect.forkChild)
+        yield* drain
+        while ((yield* browser.pending) > 0) {
+          const command = yield* browser.next
+          yield* browser.receive({ id: command.id, result: { body: "whole", base64Encoded: false } })
+          yield* drain
+        }
+        assert.isDefined(reading.pollUnsafe())
+      }).pipe(Effect.scoped)
+    ))
+
+  it.effect("streams at the next switch a request an interrupted one never reached", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const { browser, collect, event, handlers } = yield* interrupted()
+        yield* drain
+        handlers.apply("Network.responseReceived", { ...landed, requestId: "1", hasExtraInfo: false }, event)
+        yield* collect
+        yield* drain
+        const methods: Array<string> = []
+        while ((yield* browser.pending) > 0) methods.push((yield* browser.next).method)
+        assert.include(methods, streamCommand)
+      }).pipe(Effect.scoped)
+    ))
+
+  it.effect("treats the write after one that never reached the browser as a switch", () =>
+    Effect.gen(function*() {
+      const { collect, copy, log, start } = yield* underWay("Fetch")
+      copy.failDurable = 1
+      yield* collect.pipe(Effect.exit)
+      // Starts while the renderer still buffers, and is under way as the next write stops it
+      start("R2")
+      log.length = 0
+      yield* collect
+      assert.deepStrictEqual(log.slice(0, 2), [streamCommand, durableCommand])
+    }))
+
+  it.effect("streams a request before the switch, without waiting for the reply", () =>
+    Effect.gen(function*() {
+      const { collect, log } = yield* underWay("Fetch")
+      yield* collect
+      assert.deepStrictEqual(log, [streamCommand, durableCommand])
+    }))
+
+  it.effect("sends no command for a request that has finished", () =>
+    Effect.gen(function*() {
+      const { collect, finish, log, respond, state } = yield* underWay("Fetch")
+      respond()
+      finish()
+      yield* collect
+      assert.deepStrictEqual(log, [durableCommand])
+      assert.strictEqual(state.streaming.size, 0)
+    }))
+
+  it.effect("reads the kept bytes where they cover the body", () =>
+    Effect.gen(function*() {
+      const { collect, data, finish, read, respond, streamed } = yield* underWay("Fetch")
+      yield* collect
+      yield* Deferred.succeed(streamed, "first")
+      respond()
+      data("last")
+      finish()
+      assert.strictEqual(yield* read, "firstlast")
+    }))
+
+  it.effect("reads Chromium's copy of a type the renderer caches", () =>
+    Effect.gen(function*() {
+      const { collect, copy, data, finish, read, respond, streamed } = yield* underWay("Stylesheet")
+      copy.body = "firstlast"
+      yield* collect
+      yield* Deferred.succeed(streamed, "")
+      respond()
+      data("last")
+      finish()
+      assert.strictEqual(yield* read, "firstlast")
+    }))
+
+  it.effect("reads Chromium's copy of a load that finished before it could be streamed", () =>
+    Effect.gen(function*() {
+      const { collect, copy, finish, read, respond, streamed } = yield* underWay("Document")
+      copy.body = "whole"
+      yield* collect
+      respond()
+      finish()
+      yield* Deferred.fail(streamed, alreadyFinished)
+      assert.strictEqual(yield* read, "whole")
+    }))
+
+  it.effect("refuses a body that may be short", () =>
+    Effect.gen(function*() {
+      const { collect, copy, data, finish, read, respond, streamed } = yield* underWay("Fetch")
+      copy.body = "first"
+      yield* collect
+      yield* Deferred.succeed(streamed, "first")
+      respond()
+      // The reply is applied before a chunk that comes without its bytes
+      for (let i = 0; i < 20; i++) yield* Effect.yieldNow
+      data("last", false)
+      finish()
+      assert.strictEqual(yield* read, "body.notCollected")
+    }))
+
+  it.effect("refuses a suffix when a request starts during the switch and the renderer buffered no prefix", () =>
+    Effect.gen(function*() {
+      const { collect, data, finish, log, read, respond, streamed } = yield* underWay("Fetch", 1024, true)
+      yield* collect
+      respond()
+      data("first", false)
+      yield* Deferred.succeed(streamed, "")
+      data("last")
+      finish()
+      const body = yield* read
+      assert.deepStrictEqual(log.slice(0, 2), [durableCommand, streamCommand])
+      assert.strictEqual(body, "body.notCollected")
+    }))
+
+  it.effect("refuses a prefix when a load ends after the switch but before the stream command reaches it", () =>
+    Effect.gen(function*() {
+      const { collect, copy, data, finish, log, read, streamed } = yield* underWay("Fetch", 1024, true)
+      // The renderer buffered the first chunk before applying the durable write. The load has no durable writer.
+      copy.prefixBeforeSwitch = "first"
+      copy.body = "first"
+      yield* collect
+      data("last", false)
+      finish()
+      yield* Deferred.fail(streamed, alreadyFinished)
+      const body = yield* read
+      assert.deepStrictEqual(log.slice(0, 2), [durableCommand, streamCommand])
+      assert.strictEqual(body, "body.notCollected")
+    }))
+
+  it.effect("refuses a prefix of a redirect hop whose stream is refused as finished", () =>
+    Effect.gen(function*() {
+      const { collect, copy, data, finish, read, redirect, respond, streamed } = yield* underWay("Fetch")
+      // The hop's stream command is written after the switch, so the renderer may hold only what came before it
+      copy.body = "first"
+      yield* collect
+      redirect()
+      respond()
+      data("first", false)
+      data("last", false)
+      finish()
+      yield* Deferred.fail(streamed, alreadyFinished)
+      assert.strictEqual(yield* read, "body.notCollected")
+    }))
+
+  it.effect("trusts the refusal of a stream written before the switch, whatever length the copy reads at", () =>
+    Effect.gen(function*() {
+      const { collect, copy, data, finish, read, respond, streamed } = yield* underWay("Document")
+      // Text that isn't UTF-8 reads back at another length
+      copy.body = "whole"
+      yield* collect
+      respond()
+      data("who", false)
+      finish()
+      yield* Deferred.fail(streamed, alreadyFinished)
+      assert.strictEqual(yield* read, "whole")
+    }))
+
+  it.effect("keeps a request whose event folds after the switch's reply", () =>
+    Effect.gen(function*() {
+      const { collect, copy, data, finish, read, respond, start, streamed } = yield* underWay(
+        "Fetch",
+        1024,
+        false,
+        0,
+        true
+      )
+      copy.body = "first"
+      yield* collect
+      // Read before the reply, and folded only now
+      start()
+      respond()
+      data("first", false)
+      data("last", false)
+      yield* Deferred.succeed(streamed, "first")
+      finish()
+      assert.strictEqual(yield* read, "body.notCollected")
+    }))
+
+  it.effect("reads Chromium's copy of a short body where its length is the bytes counted", () =>
+    Effect.gen(function*() {
+      const { collect, copy, data, finish, read, respond, streamed } = yield* underWay("Fetch")
+      copy.body = "firstlast"
+      yield* collect
+      respond()
+      data("first", false)
+      yield* Deferred.succeed(streamed, "")
+      data("last")
+      finish()
+      assert.strictEqual(yield* read, "firstlast")
+    }))
+
+  it.effect("gives back what a request holds when it is forgotten without an end", () =>
+    Effect.gen(function*() {
+      const { collect, data, respond, state } = yield* underWay("Fetch")
+      yield* collect
+      respond()
+      data("first")
+      const request = [...state.hops.values()][0]!
+      const kept = request.kept!
+      assert.strictEqual(state.streaming.size, 1)
+      // The stream's reply never comes, as for a request left by a navigation
+      Network.forgetting(state, request)
+      for (let i = 0; i < 20; i++) yield* Effect.yieldNow
+      assert.strictEqual(state.streaming.size, 0)
+      assert.isUndefined(request.kept)
+      assert.deepStrictEqual(kept.early.map((event) => event.chunk), [undefined])
+      yield* Deferred.await(kept.replied)
+    }))
+
+  it.effect("takes a chunk sent before the reply from the reply alone", () =>
+    Effect.gen(function*() {
+      // As where a reader already streams the request: its chunks carry their bytes, which the reply holds too
+      const { collect, data, finish, read, respond, streamed } = yield* underWay("Fetch", 1024, false, 1)
+      yield* collect
+      respond()
+      data("last")
+      yield* Deferred.succeed(streamed, "firstlast")
+      finish()
+      assert.strictEqual(yield* read, "firstlast")
+    }))
+
+  it.effect("keeps no more than the collection's limit", () =>
+    Effect.gen(function*() {
+      const { collect, data, finish, read, respond, streamed } = yield* underWay("Fetch", 6)
+      yield* collect
+      yield* Deferred.succeed(streamed, "first")
+      respond()
+      data("last")
+      finish()
+      assert.strictEqual(yield* read, "body.overLimit")
+    }))
+
+  it.effect("frees the bytes once no collection covers the page", () =>
+    Effect.gen(function*() {
+      const { collect, data, finish, read, respond, state, streamed } = yield* underWay("Fetch")
+      const { release } = yield* collect
+      yield* Deferred.succeed(streamed, "first")
+      respond()
+      data("last")
+      finish()
+      assert.strictEqual(yield* read, "firstlast")
+      yield* release
+      assert.strictEqual(yield* read, "body.notCollected")
+      assert.deepStrictEqual([...state.hops.values()][0]!.kept!.chunks, [])
+    }))
 })
