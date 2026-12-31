@@ -1448,8 +1448,10 @@ An action races its page's end only until its input may have reached the browser
 action's outcome. So a click whose release runs `window.close()` completes, and the page reports its close, while input
 the browser refused because its page had already gone (Firefox's `NoSuchFrame`, a CDP session that ended before the
 release was written) fails with `TargetGone` and the page's reason. Chromium never answers a release whose page it
-closes, so a release written before the page's session ended counts as delivered. Firefox runs a command's actions one
-at a time and refuses the whole command where the page closed partway, in the same words as for a page already gone. So
+closes, so a release written before the page's session ended counts as delivered, even with modifiers still to be put
+back, which isn't part of the gesture's own input. A crashed iframe is no evidence that input landed, since its session
+stays open, except under a call's last command. Firefox runs a command's actions one at a time and refuses the whole
+command where the page closed partway, in the same words as for a page already gone. So
 a touch's end goes in a command of its own, sent once the touch down is answered: that answer says the touch landed.
 From just before the touch down is sent until the touch up is answered, the gesture owes a touch up, and one that fails
 or is interrupted while it owes it writes the touch up without waiting for its answer, so no tap leaves the touch down

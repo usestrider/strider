@@ -34,6 +34,7 @@ import * as Responses from "./responses.ts"
 import {
   canRestore,
   closingOf,
+  contentId,
   contextKey,
   type Deferrable,
   deferred,
@@ -48,6 +49,7 @@ import {
   type RealmEntry,
   realmOf,
   rendererGone,
+  replaying,
   reportedBefore,
   restorePending,
   type State,
@@ -352,12 +354,20 @@ function contextDestroyed(params: Runtime.ExecutionContextDestroyedParams, event
   if (realm !== undefined) removeRealm(state, realm, realmEnd(state, realm))
 }
 
+const heardAfresh = (_params: unknown, { target }: Event) => {
+  if (target !== undefined) replaying(target)
+}
+
 export const register = (handlers: Kit.Handlers<Event>) =>
   handlers
     .on(Runtime.executionContextCreated, contextCreated)
     .on(Runtime.executionContextDestroyed, contextDestroyed)
     // A worker's realm goes too: a service worker started again on its session clears it before its new one
-    .on(Runtime.executionContextsCleared, (_params, { state, target }) => {
+    .on(Runtime.executionContextsCleared, (params, event) => {
+      const { state, target } = event
+      // What Chromium keeps for the incoming document follows, which a cached iframe's session holds in order
+      if (target?.cached === true) (target.heard ??= []).push(deferred(params, event, heardAfresh))
+      else heardAfresh(params, event)
       target?.contexts?.clear()
       if (target !== undefined) target.orphans = undefined
       // With a traversal in flight, what follows on the page's session is the incoming document's
@@ -381,7 +391,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         orphaned(target, params.executionContextId as number, deferred(params, event, called))
         return
       }
-      if (reportedBefore(target, "console", params.timestamp)) return
+      if (reportedBefore(target, "console", params.timestamp, params.executionContextId, event.received)) return
       const stackTrace = Kit.stackFrames(params.stackTrace?.callFrames, 0)
       // Only where a subscriber asked for them does a message keep its arguments, each object as a handle: a
       // service or shared worker's messages where its context's subscriber did
@@ -437,10 +447,14 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       }
       // A worker's own console calls come again on its page's session as `worker` entries
       if (entry.source === "worker") return
+      // With a timestamp of 0, Chromium's note of how many entries its full store no longer shows
+      if (entry.timestamp === 0) return
       // Only a worker's target has a realm of its own
       const realm = target.realm
       const page = target.page
       if (realm === undefined && page === undefined) return
+      const content = contentId([entry.source, entry.level, entry.text, entry.url, entry.lineNumber])
+      if (reportedBefore(target, "entry", entry.timestamp, content, event.received)) return
       const stackTrace = Kit.stackFrames(entry.stackTrace?.callFrames, 0)
       // CDP's lines are 0-based; a location is 1-based. An entry with no stack names only a line
       const location = stackTrace.length > 0
@@ -485,8 +499,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       const realm = details.executionContextId === undefined
         ? target.realm
         : state.realmsByContext.get(contextKey(target, details.executionContextId as number))
-      if (reportedBefore(target, "exception", params.timestamp)) return
       const exception = details.exception
+      if (reportedBefore(target, "exception", params.timestamp, details.exceptionId, event.received)) return
       // `Uncaught TypeError: …`, or with no exception object, as for a script from another origin without CORS or a
       // timer an evaluation set, `Uncaught a string`
       const text = details.text.replace(/^Uncaught (\(in promise\) )?/, "")

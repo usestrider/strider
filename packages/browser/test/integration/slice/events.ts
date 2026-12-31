@@ -40,7 +40,6 @@ import { site } from "../adapter/harness.ts"
 import {
   answersAlertInSameProcessPopup,
   completesModifiedClosingClick,
-  completesModifiedClosingTap,
   supports,
   workerEndsWithSelfClosedPage
 } from "./capabilities.ts"
@@ -295,7 +294,7 @@ export const events = (name: string, backend: Layer.Layer<Browser.Browser, unkno
 
       it.effect("completes a tap with a modifier whose touchstart closes its popup", () =>
         Effect.gen(function*() {
-          if (!completesModifiedClosingTap[name as keyof typeof completesModifiedClosingTap]) return
+          if (!(yield* supports("input.touch"))) return
           const { url } = yield* fixture((origin) =>
             opener(
               "Open",
