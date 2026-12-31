@@ -484,8 +484,8 @@ export interface RequestEntry {
    */
   answering?: PendingAnswer | undefined
   /**
-   * Firefox's `fromCache` for the current hop's response, true for its cache and a service worker alike: a body it
-   * refuses for such a response is one it didn't keep from its cache.
+   * Firefox's `fromCache` for the current hop's response, true for its cache and a service worker alike: where it has
+   * no data for such a response's body, the hint mentions the cache.
    */
   fromCache: boolean
   /**
