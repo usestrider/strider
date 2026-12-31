@@ -16,6 +16,7 @@ export const harness = Effect.fnUntraced(
     evaluate?: Adapter.AdapterConnection["evaluate"],
     options?: {
       readonly capture?: boolean
+      readonly onUnregister?: Effect.Effect<void>
       readonly releaseHandles?: Adapter.AdapterConnection["releaseHandles"]
       readonly realm?: Adapter.AdapterConnection["realm"]
     }
@@ -35,20 +36,25 @@ export const harness = Effect.fnUntraced(
         ...(options?.realm === undefined ? {} : { realm: options.realm }),
         ...(options?.releaseHandles === undefined ? {} : { releaseHandles: options.releaseHandles }),
         declare: (scope, declaration) =>
-          fake.declare(scope, declaration).pipe(Effect.tap(() =>
-            Effect.sync(() => {
-              if (declaration._tag === "InitScript" && declaration.hostBridge !== undefined) {
-                const current = declaration.hostBridge
-                bridge = {
-                  ...current,
-                  receive: (realm, ...args) => {
-                    if (options?.capture !== false) Effect.runSync(current.captured(realm, "shim" as Adapter.HandleId))
-                    return current.receive(realm, ...args)
+          fake.declare(scope, declaration).pipe(
+            Effect.tap(() => Effect.addFinalizer(() => options?.onUnregister ?? Effect.void)),
+            Effect.tap(() =>
+              Effect.sync(() => {
+                if (declaration._tag === "InitScript" && declaration.hostBridge !== undefined) {
+                  const current = declaration.hostBridge
+                  bridge = {
+                    ...current,
+                    receive: (realm, ...args) => {
+                      if (options?.capture !== false) {
+                        Effect.runSync(current.captured(realm, "shim" as Adapter.HandleId))
+                      }
+                      return current.receive(realm, ...args)
+                    }
                   }
                 }
-              }
-            })
-          ))
+              })
+            )
+          )
       })))
     })
     yield* test(() => bridge, (fact) => emit(fact)).pipe(

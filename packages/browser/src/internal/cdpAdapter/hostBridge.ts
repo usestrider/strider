@@ -20,7 +20,7 @@ import type * as Adapter from "../adapter.ts"
 import type * as Kit from "../adapterKit.ts"
 import * as Declarations from "../declarations.ts"
 import * as Operation from "../operation.ts"
-import { releaseOn } from "./release.ts"
+import { dialogOpen, releaseOn } from "./release.ts"
 import {
   closingReason,
   contextKey,
@@ -143,6 +143,24 @@ export const flush = (state: State, target: TargetEntry): void => {
     }
   }
 }
+/**
+ * Takes an unregistered bridge's binding off a target, so that documents created from here on don't get it: one that
+ * runs no script of the bridge's would keep it on its global. The bridge still hears its captures until its scope
+ * closes.
+ */
+export const unbind = (state: State, target: TargetEntry, bridge: Adapter.HostBridge) =>
+  Effect.suspend(() => {
+    if (target.page === undefined || !installed?.get(target)?.names.has(bridge.name)) return Effect.void
+    // Another registration under the same name keeps the binding
+    const bridges = state.registry.bundles(placement(target.page)).get(Declarations.worldKey({ _tag: "Main" }))
+      ?.hostBridges
+    if (bridges?.some((each) => each.name === bridge.name)) return Effect.void
+    const removal = Runtime.removeBinding({ name: bridge.name }).pipe(Protocol.on(target.session), Effect.ignore)
+    // A dialog holds the reply until it closes, and the command takes effect without its being waited for
+    if (dialogOpen(state, target)) return Effect.sync(() => state.buffer.start(removal))
+    return releaseOn(state, target, removal)
+  })
+
 export const prepare = Effect.fnUntraced(
   function*(state: State, target: TargetEntry, given?: ReadonlyArray<Adapter.HostBridge>, send = true) {
     const commands: Array<ReturnType<typeof Runtime.addBinding>> = []

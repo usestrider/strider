@@ -21,6 +21,7 @@ import * as Url from "../Url.ts"
 import * as WebSocketObservation from "../WebSocketObservation.ts"
 import * as Adapter from "./adapter.ts"
 import * as BrowserClock from "./browserClock.ts"
+import * as DeclarationCleanup from "./declarationCleanup.ts"
 import * as Events from "./events.ts"
 import * as Handlers from "./handlers.ts"
 import * as InitScripts from "./initScripts.ts"
@@ -155,12 +156,16 @@ export const observe = (
     const clock = yield* BrowserClock.CurrentClock
     const scope = yield* Scope.fork(yield* Effect.scope)
     const bridgeScope = yield* Scope.fork(scope)
+    // The init script's registration, which removal ends while the bridge still listens
+    const registration = yield* Scope.fork(scope)
     const token = crypto.randomUUID()
     // Unrelated to the token: the page can see the binding's name until the script captures it.
     const name = `__strider_ws_${crypto.randomUUID().replaceAll("-", "")}`
     const transport = adapter.info.protocol === "webkit" ? "console" : "binding"
     const source = Shim.observeSource(name, token, transport, adapter.info.protocol === "bidi")
     let live = true
+    // Whether a realm's reference to its script is kept: past `live`, so that removal gets those still arriving
+    let accepting = true
     /** Each realm's reference to its script, and whether it is held yet. */
     const handles = new Map<Target.RealmId, Adapter.HandleId>()
     const captured = new Map<Target.RealmId, Deferred.Deferred<void>>()
@@ -307,7 +312,7 @@ export const observe = (
       scope: bridgeScope,
       captured: (realm, handle, isAlive) =>
         Effect.suspend(() => {
-          if (!live || isAlive?.() === false || handles.has(realm)) return adapter.releaseHandles([handle])
+          if (!accepting || isAlive?.() === false || handles.has(realm)) return adapter.releaseHandles([handle])
           handles.set(realm, handle)
           Deferred.doneUnsafe(reference(realm), Effect.void)
           return Effect.void
@@ -336,35 +341,66 @@ export const observe = (
         Queue.offerUnsafe(items, { _tag: "Ended", realm })
       }
     }
-    const remove = Effect.suspend(() => {
-      if (!live) return Effect.void
+    const unregister = Effect.suspend(() => Scope.close(registration, Exit.void)).pipe(
+      Effect.catchCause((cause) => Handlers.report("WebSocket observation unregistration failed", cause))
+    )
+    /** Releases what the registration holds, once, whether or not its removal ran. */
+    let tornDown: Deferred.Deferred<void> | undefined
+    const teardown = Effect.suspend(() => {
+      if (tornDown !== undefined) return Deferred.await(tornDown)
+      const done = tornDown = Deferred.makeUnsafe<void>()
       live = false
-      return Effect.forEach(
-        [...handles.keys()],
-        (realm) =>
-          command(realm, { type: "remove" }).pipe(
-            Effect.catchCause((cause) => Handlers.report("WebSocket observation removal failed", cause))
-          ),
-        { discard: true }
-      ).pipe(
-        // What was still open is reported no further: it ends as unobserved, not as closed
-        Effect.andThen(Effect.forEach(
-          [...open.entries()],
-          ([realm, sockets]) =>
-            Effect.forEach(
-              [...sockets.keys()],
-              (id) => report(realm, { _tag: "ConnectionUnobserved", connection: connectionId(token, realm, id) }),
-              { discard: true }
-            ),
-          { discard: true }
-        )),
-        Effect.ensuring(Effect.sync(() => [...losses.keys()].forEach(regain))),
-        Effect.ensuring(Scope.close(bridgeScope, Exit.void)),
+      return unregister.pipe(
+        Effect.ensuring(Effect.suspend(() => {
+          accepting = false
+          return Scope.close(bridgeScope, Exit.void)
+        })),
         Effect.ensuring(Effect.suspend(() => Effect.forEach([...handles.keys()], release, { discard: true }))),
         Effect.ensuring(Scope.close(scope, Exit.void)),
-        Effect.ensuring(Effect.suspend(() => Effect.forEach([...owned], (release) => release, { discard: true })))
+        Effect.ensuring(Effect.suspend(() => Effect.forEach([...owned], (release) => release, { discard: true }))),
+        Effect.ensuring(Deferred.succeed(done, undefined)),
+        Operation.detached,
+        Effect.uninterruptible
       )
-    }).pipe(Operation.detached)
+    })
+    const cleanup = Effect.suspend(() => {
+      live = false
+      const removal = Routes.realmRemoval(runtime, {
+        realms: () => handles.keys(),
+        pageOf: (realm) => Option.getOrUndefined(runtime.model.realmPage(realm)),
+        remove: (realm) => command(realm, { type: "remove" }),
+        failure: "WebSocket observation removal failed",
+        budget: Duration.toMillis(budget)
+      })
+      const pagesNow = page === undefined
+        ? Effect.map(entry.state.get, (state) => state.pages)
+        : Effect.succeed([page])
+      // First from the documents noticed so far, as unregistering waits for every page, one with a dialog open included
+      return pagesNow.pipe(
+        Effect.flatMap(removal.known),
+        // What was still open is reported no further: it ends as unobserved, not as closed
+        Effect.andThen(Effect.suspend(() =>
+          Effect.forEach(
+            [...open.entries()],
+            ([realm, sockets]) =>
+              Effect.forEach(
+                [...sockets.keys()],
+                (id) => report(realm, { _tag: "ConnectionUnobserved", connection: connectionId(token, realm, id) }),
+                { discard: true }
+              ),
+            { discard: true }
+          )
+        )),
+        Effect.ensuring(Effect.sync(() => [...losses.keys()].forEach(regain))),
+        // Then so that no document opened from here on runs the script, and out of those that did meanwhile. The pages
+        // are listed after unregistering, so that a popup opened until then is among them.
+        Effect.andThen(unregister),
+        Effect.andThen(pagesNow),
+        Effect.flatMap(removal.since)
+      )
+    }).pipe(Effect.ensuring(teardown), Operation.detached)
+    // Runs apart from its callers, so that interrupting one neither cuts it short nor lets another return early
+    const remove = DeclarationCleanup.once(cleanup, teardown, runtime.model.scope)
     yield* Effect.addFinalizer(() => remove)
     const declarationScope: Adapter.DeclarationScope = page === undefined
       ? { _tag: "UserContext", context: entry.id }
@@ -378,7 +414,7 @@ export const observe = (
       timing: options.timing ?? "beforeAuthorScript",
       after: [],
       hostBridge: bridge
-    }).pipe(Scope.provide(bridgeScope), Effect.onError(() => remove))
+    }).pipe(Scope.provide(registration), Effect.onError(() => remove))
     // Documents already loaded are watched too, from now on: their sockets already open are not.
     const current = yield* entry.state.get
     for (const each of current.pages) {
@@ -483,9 +519,11 @@ export const register = (
     watching.set(owner, (watching.get(owner) ?? 0) + 1)
     let removed = false
     const release = Effect.suspend(() => {
-      if (removed) return Effect.void
-      removed = true
-      watching.set(owner, (watching.get(owner) ?? 1) - 1)
+      // Counted out once; every caller waits for the removal
+      if (!removed) {
+        removed = true
+        watching.set(owner, (watching.get(owner) ?? 1) - 1)
+      }
       return remove
     })
     yield* Effect.addFinalizer(() => release)

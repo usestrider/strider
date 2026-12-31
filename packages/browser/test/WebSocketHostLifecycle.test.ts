@@ -8,10 +8,11 @@ import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as Logger from "effect/Logger"
 import * as Option from "effect/Option"
+import * as Scheduler from "effect/Scheduler"
 import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
 import * as TestClock from "effect/testing/TestClock"
-import type * as Adapter from "../src/internal/adapter.ts"
+import * as Adapter from "../src/internal/adapter.ts"
 import * as Kit from "../src/internal/adapterKit.ts"
 import * as Handles from "../src/internal/handles.ts"
 import * as Operation from "../src/internal/operation.ts"
@@ -1783,3 +1784,120 @@ it.effect("keeps the closed browser's reason when a message handler fails about 
     () =>
       Effect.succeed({ _tag: "Value", value: { type: "undefined" } })
   ))
+
+it.effect("goes on to the next document when the browser rejects a route's removal from one", () => {
+  const first = Target.RealmId.make("first")
+  const second = Target.RealmId.make("second")
+  const visited: Array<Target.RealmId> = []
+  return harness(
+    (getBridge, emit) =>
+      Effect.gen(function*() {
+        const context = yield* Browser.newContext()
+        const registration = yield* context.routeWebSocket("**", (socket) => socket.fail, { implementation: "script" })
+        const page = yield* context.newPage
+        const pageState = yield* Handles.page(page).entry.state.get
+        if (pageState.status._tag !== "Open") return yield* Effect.die("expected open page")
+        for (const realm of [first, second]) {
+          yield* emit({
+            _tag: "RealmAdded",
+            realm,
+            origin: "null",
+            kind: {
+              _tag: "Window",
+              navigable: page.id,
+              document: pageState.status.document.id,
+              world: { _tag: "Main" }
+            }
+          })
+          yield* getBridge().captured(realm, `${realm}-shim` as Adapter.HandleId)
+        }
+        yield* registration.remove
+        assert.deepStrictEqual(visited, [first, second])
+      }),
+    (realm) =>
+      Effect.suspend(() => {
+        visited.push(realm)
+        return realm === first
+          ? Effect.fail(
+            new Adapter.AdapterError({
+              reason: {
+                _tag: "Protocol",
+                error: new Protocol.ProtocolError({
+                  reason: new Protocol.Rejected({
+                    method: "Runtime.callFunctionOn",
+                    reason: "Unrecognized",
+                    code: -32000,
+                    description: "rejected"
+                  })
+                })
+              }
+            })
+          )
+          : Effect.succeed({ _tag: "Value" as const, value: { type: "undefined" as const } })
+      })
+  )
+})
+
+for (const kind of ["observation", "route"] as const) {
+  it.effect(`a second remove joins WebSocket ${kind} cleanup if the caller is interrupted as it forks`, () =>
+    Effect.gen(function*() {
+      const started = yield* Deferred.make<void>()
+      const resume = yield* Deferred.make<void>()
+      let visits = 0
+      let restored = false
+      yield* harness(
+        (getBridge) =>
+          Effect.gen(function*() {
+            const context = yield* Browser.newContext()
+            const registration = kind === "observation"
+              ? yield* context.observeWebSockets({ implementation: "script" })
+              : yield* context.routeWebSocket("**", (socket) => socket.open({}), { implementation: "script" })
+            yield* getBridge().captured(Target.RealmId.make("page"), "shim" as Adapter.HandleId)
+            // Give the caller an operation budget that expires just as it schedules cleanup.
+            const base = yield* Scheduler.Scheduler
+            let scheduled = false
+            let yielded = false
+            const scheduler: Scheduler.Scheduler = {
+              executionMode: base.executionMode,
+              shouldYield: () => {
+                if (!scheduled || yielded) return false
+                yielded = true
+                return true
+              },
+              makeDispatcher: () => {
+                const dispatcher = base.makeDispatcher()
+                return {
+                  scheduleTask(task, priority) {
+                    scheduled = true
+                    dispatcher.scheduleTask(task, priority)
+                  },
+                  flush: () => dispatcher.flush()
+                }
+              }
+            }
+            const caller = yield* registration.remove.pipe(
+              Effect.provideService(Scheduler.Scheduler, scheduler),
+              Effect.forkScoped({ startImmediately: true })
+            )
+            yield* Fiber.interrupt(caller)
+            yield* Deferred.await(started)
+            const second = yield* registration.remove.pipe(
+              Effect.map(() => restored),
+              Effect.forkScoped({ startImmediately: true })
+            )
+            yield* Effect.yieldNow
+            yield* Deferred.succeed(resume, undefined)
+            assert.isTrue(yield* Fiber.join(second), "the second removal returned before the first command finished")
+            assert.strictEqual(visits, 1)
+          }),
+        () =>
+          Effect.gen(function*() {
+            visits++
+            yield* Deferred.succeed(started, undefined)
+            yield* Deferred.await(resume)
+            restored = true
+            return { _tag: "Value" as const, value: { type: "undefined" as const } }
+          })
+      )
+    }))
+}
