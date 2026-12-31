@@ -24,6 +24,8 @@ const setup = () => {
   const listed: Array<string> = []
   const hooks: {
     declaring?: ((register: () => void) => Effect.Effect<void, AdapterError>) | undefined
+    wait?: ((id: string) => Effect.Effect<unknown>) | undefined
+    answered?: (() => Effect.Effect<unknown>) | undefined
     evaluating?: (() => void) | undefined
   } = {}
   /** A same-origin frame replaces its blank document, running the init scripts again in the same window. */
@@ -34,12 +36,13 @@ const setup = () => {
   const open = (id: string, options?: { readonly listed?: boolean; readonly rate?: number }): number => {
     // How fast the document's monotonic clock runs: at more than 1, its budget ends before the host's deadline does
     const rate = options?.rate ?? 1
+    const started = globalThis.performance.now()
     class Performance {
       now() {
-        return globalThis.performance.now() * rate
+        return (globalThis.performance.now() - started) * rate
       }
       get timeOrigin() {
-        return globalThis.performance.timeOrigin
+        return globalThis.performance.timeOrigin + started
       }
     }
     const context = vm.createContext({
@@ -49,7 +52,7 @@ const setup = () => {
       clearInterval,
       MessageChannel,
       requestAnimationFrame: (callback: (at: number) => void) =>
-        setTimeout(() => callback(globalThis.performance.now()), 16),
+        setTimeout(() => callback(globalThis.performance.now() - started), 16),
       cancelAnimationFrame: clearTimeout,
       performance: new Performance(),
       reportError: () => {},
@@ -78,12 +81,15 @@ const setup = () => {
     },
     realm: (id: string) => Effect.succeed(id),
     evaluate: (id: string, options: { readonly functionDeclaration: string; readonly awaitPromise: boolean }) =>
-      Effect.promise(async () => {
-        hooks.evaluating?.()
-        const result = documents.get(id)!(`(${options.functionDeclaration})()`)
-        const value = options.awaitPromise ? await result : "sent"
-        return { _tag: "Value", value: { type: "string", value } }
-      })
+      Effect.andThen(
+        hooks.wait?.(id) ?? Effect.void,
+        Effect.promise(async () => {
+          hooks.evaluating?.()
+          const result = documents.get(id)!(`(${options.functionDeclaration})()`)
+          const value = options.awaitPromise ? await result : "sent"
+          return { _tag: "Value", value: { type: "string", value } }
+        })
+      ).pipe(Effect.tap(() => hooks.answered?.() ?? Effect.void))
   }
   const runtime = {
     model: { adapter, inPage: (_page: unknown, effect: unknown) => effect },
@@ -320,5 +326,40 @@ describe("PageClock and documents that open during an operation", () => {
       // The pause moved the clock 10 seconds. The timer still has about 150 ms left on resume.
       const at = yield* Effect.promise(() => fired)
       assert(at > 11000, String(at))
+    })))
+
+  it.effect("keeps performance time nonnegative in a frame opened between the pause and the jump", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const { clock, hooks, open, run } = setup()
+      yield* clock.install({ mode: "fixed", at: 1000 })
+      hooks.declaring = (register) =>
+        real(300).pipe(Effect.andThen(Effect.sync(() => {
+          // The pause began before the frame existed. Its performance clock only started when it opened.
+          open("frame")
+          register()
+        })))
+      yield* clock.pauseAt(1050)
+      const elapsed = run<number>("frame", "performance.now()")
+      assert(elapsed >= 0, String(elapsed))
+      assert.strictEqual(run("frame", "Date.now()"), 1050)
+    })))
+
+  it.effect("brings every document to the same time after interrupting a partly delivered pause", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const { clock, hooks, open, run } = setup()
+      yield* clock.install({ mode: "offset", by: 0 })
+      open("frame")
+      // The pause reaches the page after a delay. The frame is still waiting when the caller interrupts.
+      const answered = yield* Deferred.make<void>()
+      hooks.wait = (id) => id === "frame" ? Effect.never : real(100)
+      hooks.answered = () => Deferred.succeed(answered, undefined)
+      const task = yield* Effect.forkChild(clock.pauseAt(Date.now() + 10000))
+      yield* Deferred.await(answered)
+      yield* Fiber.interrupt(task)
+      hooks.wait = undefined
+      hooks.answered = undefined
+      yield* clock.adjust(100)
+      const now = open("later")
+      assert.deepStrictEqual([run("main", "Date.now()"), run("frame", "Date.now()")], [now, now])
     })))
 })
