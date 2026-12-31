@@ -84,6 +84,7 @@ import type * as Handles from "./handles.ts"
 import type * as HarLog from "./harLog.ts"
 import * as HeaderFields from "./headerFields.ts"
 import type * as Model from "./model.ts"
+import { sizeBeforeRead } from "./networkResponse.ts"
 import * as Operation from "./operation.ts"
 import * as Recordings from "./recordings.ts"
 import * as Runtime from "./runtime.ts"
@@ -293,11 +294,11 @@ export const start = (
           return
         }
         if (end._tag !== "Finished") return
-        const sizeKnown = Option.isSome(end.bodyBytes)
-        if (sizeKnown && end.bodyBytes.value > responseBodyLimit) return
+        const size = sizeBeforeRead(hop, end)
+        if (Option.isSome(size) && size.value > responseBodyLimit) return
         recorded.body = yield* runtime.model.adapter.responseBody(recorded.request.hop).pipe(
           Effect.option,
-          Effect.map(Option.filter((bytes) => sizeKnown || bytes.length <= responseBodyLimit))
+          Effect.map(Option.filter((bytes) => Option.isSome(size) || bytes.length <= responseBodyLimit))
         )
       }
     })

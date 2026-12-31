@@ -284,6 +284,16 @@ const bodyChunks = (
 }
 
 /**
+ * A finished hop's body length to hold to `BodyLimit` before the browser is asked for the body: what the backend
+ * counts, or for a route's content that the adapter doesn't have, which has no transfer to count, the length the
+ * route gave, as the browser holds it. With neither, the body is held to the limit as read.
+ */
+export const sizeBeforeRead = (
+  hop: Model.HopEntry,
+  end: Extract<Model.HopEnd, { readonly _tag: "Finished" }>
+): Option.Option<number> => Option.orElse(end.bodyBytes, () => Option.map(hop.fulfilled, ({ body }) => body.length))
+
+/**
  * A hop's body, once the hop ends: its bytes, or why there are none. `wait` bounds the wait for the hop's end, when it
  * is given.
  */
@@ -327,12 +337,12 @@ const bodyBytes = Effect.fnUntraced(function*(
   if (end._tag === "Forgotten") {
     return yield* Effect.fail(unavailable(url, "evicted", "Too many requests were in flight to keep this one"))
   }
-  // The body's own length, where the backend counts it; otherwise as read, below
-  if (Option.isSome(end.bodyBytes) && end.bodyBytes.value > limit) return yield* overLimit(end.bodyBytes.value)
+  const size = sizeBeforeRead(hop, end)
+  if (Option.isSome(size) && size.value > limit) return yield* overLimit(size.value)
   const bytes = yield* runtime.model.adapter.responseBody(response.hop).pipe(
     Effect.mapError((error) => bodyError(runtime, url, error))
   )
-  if (Option.isNone(end.bodyBytes) && bytes.length > limit) return yield* overLimit(bytes.length)
+  if (Option.isNone(size) && bytes.length > limit) return yield* overLimit(bytes.length)
   return bytes
 })
 

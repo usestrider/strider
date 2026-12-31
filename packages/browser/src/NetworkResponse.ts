@@ -258,19 +258,20 @@ export class NetworkResponse extends Schema.Class<NetworkResponse>("@usestrider/
  *
  * The body of a response a route fulfilled is the route's, with its `Content-Encoding` decoded, read even where the
  * browser keeps no copy or the page cancels the load. Firefox decodes such a body itself, and not always as Node
- * would: it reads only the first of two gzip members, for one. So on Firefox the body of a fulfilled response with
- * a `Content-Encoding` other than `identity` is what Firefox decoded, read from the browser as a server's body is:
- * textual bytes that aren't valid aren't exact, it can be unavailable, as when it doesn't decode or the page cancels
- * the load, and a redirect status without a `Location` is refused. A HAR or trace records the same body.
+ * would: it reads only the first of two gzip members, for one. So on Firefox a nonempty body of a fulfilled response
+ * with a `Content-Encoding` other than `identity` is what Firefox decoded, read from the browser as a server's body
+ * is: textual bytes that aren't valid aren't exact, it can be unavailable, as when it doesn't decode or the page
+ * cancels the load, a redirect status without a `Location` is refused, and `BodyLimit` holds it by its encoded size. A
+ * HAR or trace records the same body.
  *
  * **Gotchas**
  *
- * On Firefox and WebKit, a textual response's body read from the browser, such as JavaScript or HTML, is the text
- * the browser decoded, so bytes that aren't valid text in its encoding aren't returned exactly: Firefox gives a body
- * that isn't valid UTF-8 as Latin-1 text, and can drop a body's final bytes when they look like an unfinished UTF-8
+ * On Firefox and WebKit, a textual response's body read from the browser, such as JavaScript or HTML, is the text the
+ * browser decoded, so bytes that aren't valid text in its encoding aren't returned exactly: Firefox gives a body that
+ * isn't valid UTF-8 as Latin-1 text, and can drop a body's final bytes when they look like an unfinished UTF-8
  * character, and WebKit replaces invalid bytes and drops a byte-order mark (`Browser.capabilities`,
- * `network.responseBody.textBytes`). Chromium returns the bytes as sent, and a response a route fulfilled gives
- * the route's body exactly, except one with a `Content-Encoding` on Firefox (see `CapturedResponse`).
+ * `network.responseBody.textBytes`). Chromium returns the bytes as sent, and a response a route fulfilled gives the
+ * route's decoded body exactly, except where Firefox decodes it (see `CapturedResponse`).
  *
  * **Example** (Hashing a script's bytes where the browser gives them exactly)
  *
@@ -313,29 +314,29 @@ export interface CapturedResponse<B> extends NetworkResponse, HttpIncomingMessag
  * `body` gives the bytes received so far, then each chunk as it arrives, and ends when the response has loaded.
  * Chromium reports chunks as they arrive, except on a page whose bodies a decoded subscription or a recording also
  * keeps, where it gives the whole body as one chunk once it has loaded; Firefox and WebKit report none, so their
- * stream always does (`Browser.capabilities`, `network.bodyChunks`). A response a route fulfilled gives its body
- * as one chunk, read from the browser where it has a `Content-Encoding` on Firefox. It fails with `BodyUnavailable`:
- * `failed` when the load fails, `evicted` when the browser no longer holds the body, `overLimit` over `BodyLimit`,
- * `redirect` for a redirect hop, and `released` once the subscription's scope has closed or its access is released. No deadline bounds it, so a body that never ends, such as an event stream's,
- * can be read as it comes. Ending the stream early stops reading it.
+ * stream always does (`Browser.capabilities`, `network.bodyChunks`). A response a route fulfilled gives its body as
+ * one chunk, read from the browser where Firefox decodes it. It fails with `BodyUnavailable`: `failed` when the load
+ * fails, `evicted` when the browser no longer holds the body, `overLimit` over `BodyLimit`, `redirect` for a redirect
+ * hop, and `released` once the subscription's scope has closed or its access is released. No deadline bounds it, so a
+ * body that never ends, such as an event stream's, can be read as it comes. Ending the stream early stops reading it.
  *
  * **Gotchas**
  *
- * The body is readable while the subscription's scope is open; it isn't kept once that scope closes. On Chromium,
- * a dedicated worker's script body read from the browser goes with the worker: once the worker ends, reading it
- * fails with `BodyUnavailable`, `why: "evicted"`, so read it while the worker runs (a script a route fulfilled is
- * without a `Content-Encoding` is still read after the worker ends).
+ * The body is readable while the subscription's scope is open; it isn't kept once that scope closes. On Chromium, a
+ * dedicated worker's script body read from the browser goes with the worker: once the worker ends, reading it fails
+ * with `BodyUnavailable`, `why: "evicted"`, so read it while the worker runs (a script a route fulfilled is still read
+ * after the worker ends).
  *
  * On stock WebKit, a 401 response waits for its body before it is delivered. On Firefox, a challenged 401 or 407
  * that Firefox declines without prompting (such as `fetch` with `credentials: "omit"`) is likewise delivered once
  * its body ends, the request fails, or its page closes.
  *
- * On Firefox and WebKit, a textual response's body read from the browser, such as JavaScript or HTML, is the text
- * the browser decoded, so bytes that aren't valid text in its encoding aren't returned exactly: Firefox gives a body
- * that isn't valid UTF-8 as Latin-1 text, and can drop a body's final bytes when they look like an unfinished UTF-8
+ * On Firefox and WebKit, a textual response's body read from the browser, such as JavaScript or HTML, is the text the
+ * browser decoded, so bytes that aren't valid text in its encoding aren't returned exactly: Firefox gives a body that
+ * isn't valid UTF-8 as Latin-1 text, and can drop a body's final bytes when they look like an unfinished UTF-8
  * character, and WebKit replaces invalid bytes and drops a byte-order mark (`Browser.capabilities`,
- * `network.responseBody.textBytes`). Chromium returns the bytes as sent, and a response a route fulfilled gives
- * the route's body exactly, except one with a `Content-Encoding` on Firefox (see `CapturedResponse`).
+ * `network.responseBody.textBytes`). Chromium returns the bytes as sent, and a response a route fulfilled gives the
+ * route's decoded body exactly, except where Firefox decodes it (see `CapturedResponse`).
  *
  * **Example** (Counting a feed's bytes as they arrive)
  *
@@ -370,8 +371,8 @@ export interface StreamedResponse extends NetworkResponse {
  * **Gotchas**
  *
  * On Firefox and WebKit, a textual body read from the browser is the text the browser decoded, not always the bytes
- * the server sent; a response a route fulfilled gives the route's body exactly, except one with a
- * `Content-Encoding` on Firefox (see `CapturedResponse`, `network.responseBody.textBytes`).
+ * the server sent; a response a route fulfilled gives the route's decoded body exactly, except where Firefox decodes
+ * it (see `CapturedResponse`, `network.responseBody.textBytes`).
  *
  * @see [Uses unstable Effect types](https://usestrider.dev/docs/versioning#unstable-effect-types): `effect/http/HttpIncomingMessage`
  * @stability unstable
@@ -486,14 +487,15 @@ export const withBodyLimit: {
  * Collection also ends when borrowed inspect access is released; an expired grant fails with `TargetGone`.
  *
  * On Firefox, a terminal response with status 301, 302, 303, 307, or 308 without a `Location` header fails body
- * collection immediately with `Unsupported`, capability `"network.responseBody.terminalRedirect"`: Firefox does
- * not answer the native body command for it. Other statuses remain readable, and Chromium and WebKit can collect
- * these terminal responses' bodies. A response a route fulfilled is read from the route's body, so it isn't
- * refused, unless it has a `Content-Encoding`.
+ * collection immediately with `Unsupported`, capability `"network.responseBody.terminalRedirect"`: Firefox does not
+ * answer the native body command for it. Other statuses remain readable, and Chromium and WebKit can collect these
+ * terminal responses' bodies. A response a route fulfilled is read from the route's body, so it isn't refused. On
+ * Firefox, the refusal also applies to a nonempty body a route fulfilled with a `Content-Encoding` other than
+ * `identity`.
  *
  * On Firefox and WebKit, a textual body read from the browser is the text the browser decoded, not always the bytes
- * the server sent; a response a route fulfilled gives the route's body exactly, except one with a
- * `Content-Encoding` on Firefox (see `CapturedResponse`, `network.responseBody.textBytes`).
+ * the server sent; a response a route fulfilled gives the route's decoded body exactly, except where Firefox decodes
+ * it (see `CapturedResponse`, `network.responseBody.textBytes`).
  *
  * On WebKit, response-body collection makes navigation and reload wait for the responded, committed main
  * document to finish loading and for document body reads already started on the page to settle. Unresponded or
@@ -590,19 +592,19 @@ export const next: {
  *
  * **Details**
  *
- * With `body: "stream"`, each response is delivered when it arrives, with its body as a stream
- * (`StreamedResponse`), which no deadline bounds. With a decoder, each body has `Deadline.DefaultBudget`, as read
- * when `stream` is called, to finish loading. One that doesn't,
- * such as an event stream's, fails the stream with `BodyUnavailable`, `why: "streaming"`.
- * Collection also ends when borrowed inspect access is released; an expired grant fails with `TargetGone`.
- * Firefox terminal responses with status 301, 302, 303, 307, or 308 without a `Location` header fail body collection
- * immediately with `Unsupported`, capability `"network.responseBody.terminalRedirect"`, because Firefox does not
- * answer the native body command for them. Other statuses remain readable, and a response a route fulfilled is read
- * from the route's body, so it isn't refused unless it has a `Content-Encoding`.
+ * With `body: "stream"`, each response is delivered when it arrives, with its body as a stream (`StreamedResponse`),
+ * which no deadline bounds. With a decoder, each body has `Deadline.DefaultBudget`, as read when `stream` is called,
+ * to finish loading. One that doesn't, such as an event stream's, fails the stream with `BodyUnavailable`,
+ * `why: "streaming"`. Collection also ends when borrowed inspect access is released; an expired grant fails with
+ * `TargetGone`. Firefox terminal responses with status 301, 302, 303, 307, or 308 without a `Location` header fail
+ * body collection immediately with `Unsupported`, capability `"network.responseBody.terminalRedirect"`, because
+ * Firefox does not answer the native body command for them. Other statuses remain readable, and a response a route
+ * fulfilled is read from the route's body, so it isn't refused. The refusal also applies to a nonempty body a route
+ * fulfilled with a `Content-Encoding` other than `identity`.
  *
  * On Firefox and WebKit, a textual body read from the browser is the text the browser decoded, not always the bytes
- * the server sent; a response a route fulfilled gives the route's body exactly, except one with a
- * `Content-Encoding` on Firefox (see `CapturedResponse`, `network.responseBody.textBytes`).
+ * the server sent; a response a route fulfilled gives the route's decoded body exactly, except where Firefox decodes
+ * it (see `CapturedResponse`, `network.responseBody.textBytes`).
  *
  * **Gotchas**
  *

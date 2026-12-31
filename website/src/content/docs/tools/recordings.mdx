@@ -205,8 +205,8 @@ that aren't valid text in its encoding aren't recorded exactly, and an embedded 
 base64 ([response bodies](/docs/events/network#decoding-bodies)).
 
 The body of a response a [route](/docs/events/routes) fulfilled is the route's, with its `Content-Encoding` decoded,
-recorded even when the browser kept no copy or the page canceled the load. On Firefox, one with a `Content-Encoding`
-is what Firefox decoded, recorded as a server's body is.
+recorded even when the browser kept no copy or the page canceled the load. Where Firefox decodes it, what Firefox
+decoded is recorded, as a server's body is.
 
 `include` keeps a [class of secret](#redaction) the export would otherwise redact; `Route.fromHar` matches on
 request bodies, so a fixture for it includes them.
