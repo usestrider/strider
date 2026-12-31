@@ -739,7 +739,8 @@ const shim = (
       anchor(next)
       if (pauses && next.mode === "controlled") origin = next.wall - ticks
     }
-    if (missed !== 0) await fire()
+    // With no time missed too: one left due in the past would be rearmed from there, and fire once for each period since
+    await fire()
   }
   /** Runs an operation, in a document that first takes what it missed before it. */
   const operate = (sync: Sync, control: () => void | Promise<void>, budget: number) =>
