@@ -3,7 +3,9 @@ import { Browser, Target } from "@usestrider/browser"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
+import * as Fiber from "effect/Fiber"
 import * as Scope from "effect/Scope"
+import * as TestClock from "effect/testing/TestClock"
 import type * as Adapter from "../src/internal/adapter.ts"
 import { harness } from "./utils/WebSocketHostHarness.ts"
 
@@ -115,5 +117,188 @@ for (const kind of ["route", "observation"] as const) {
         calls.push(call)
         return { _tag: "Value", value: { type: "object", handle: "shim" as Adapter.HandleId } } as const
       }), { realm: () => Effect.succeed(Target.RealmId.make("loaded")) })
+  })
+}
+
+type Kind = "route" | "observation"
+
+const observeOrRoute = (
+  target: Browser.Page | Browser.Context,
+  kind: Kind
+): Effect.Effect<{ readonly remove: Effect.Effect<void> }, unknown, Scope.Scope> =>
+  kind === "route"
+    ? target.routeWebSocket("**", (socket) => socket.fail, { implementation: "script" })
+    : target.observeWebSockets({ implementation: "script" })
+
+/** Whether an evaluation takes a registration's script out, rather than installing it. */
+const removes = (call: Adapter.EvaluationCall) =>
+  call.functionDeclaration.includes('"remove"') && !call.functionDeclaration.includes("old ??")
+
+const shim = { _tag: "Value", value: { type: "object", handle: "shim" as Adapter.HandleId } } as const
+
+/** Lets what was started run until it waits. */
+const settle = TestClock.adjust("1 millis")
+
+/**
+ * An adapter's evaluations, logged, whose installation in the `held`th document stays unanswered until `answer`. Each
+ * document is named by the order it was first evaluated in.
+ */
+const unanswered = (held: number) => {
+  const log: Array<string> = []
+  const realms: Array<Target.RealmId> = []
+  const sent = Deferred.makeUnsafe<void>()
+  const answer = Deferred.makeUnsafe<void>()
+  const evaluate: Adapter.AdapterConnection["evaluate"] = (realm, call) =>
+    Effect.gen(function*() {
+      if (!realms.includes(realm)) realms.push(realm)
+      const document = realms.indexOf(realm) + 1
+      log.push(`${removes(call) ? "remove" : "install"} ${document}`)
+      if (!removes(call) && document === held) {
+        yield* Deferred.succeed(sent, undefined)
+        yield* Deferred.await(answer)
+      }
+      return shim
+    })
+  return {
+    log,
+    sent,
+    answer: Deferred.succeed(answer, undefined),
+    evaluate,
+    realm: ((document) => Effect.succeed(Target.RealmId.make(`realm-${document}`))) satisfies Adapter.AdapterConnection[
+      "realm"
+    ]
+  }
+}
+
+for (const kind of ["route", "observation"] as const) {
+  for (const how of ["its scope closes", "its caller is interrupted"] as const) {
+    it.effect(`takes a WebSocket ${kind} out of a document it is installing in as ${how}`, () => {
+      const adapter = unanswered(1)
+      return harness(
+        () =>
+          Effect.gen(function*() {
+            const page = yield* Browser.newPage()
+            const scope = yield* Scope.make()
+            const fiber = yield* observeOrRoute(page, kind).pipe(Scope.provide(scope), Effect.forkChild)
+            yield* Deferred.await(adapter.sent)
+            const ending = yield* (how === "its scope closes"
+              ? Scope.close(scope, Exit.void)
+              : Fiber.interrupt(fiber)).pipe(Effect.forkChild)
+            yield* settle
+            yield* adapter.answer
+            yield* Fiber.await(ending)
+            yield* Fiber.await(fiber)
+            assert.deepStrictEqual(adapter.log, ["install 1", "remove 1"])
+          }),
+        adapter.evaluate,
+        { realm: adapter.realm }
+      )
+    })
+  }
+
+  it.effect(`installs a WebSocket ${kind} in no further document once its scope closes`, () => {
+    const adapter = unanswered(2)
+    return harness(
+      () =>
+        Effect.gen(function*() {
+          const context = yield* Browser.newContext()
+          yield* context.newPage
+          yield* context.newPage
+          yield* context.newPage
+          const scope = yield* Scope.make()
+          const fiber = yield* observeOrRoute(context, kind).pipe(Scope.provide(scope), Effect.forkChild)
+          yield* Deferred.await(adapter.sent)
+          const ending = yield* Scope.close(scope, Exit.void).pipe(Effect.forkChild)
+          yield* settle
+          yield* adapter.answer
+          yield* Fiber.await(ending)
+          yield* Fiber.await(fiber)
+          assert.deepStrictEqual(adapter.log, ["install 1", "install 2", "remove 1", "remove 2"])
+        }),
+      adapter.evaluate,
+      { realm: adapter.realm }
+    )
+  })
+
+  it.effect(`waits for a WebSocket ${kind}'s declaration before taking it out of new documents`, () => {
+    const adapter = unanswered(0)
+    const sent = Deferred.makeUnsafe<Adapter.HostBridge>()
+    const answer = Deferred.makeUnsafe<void>()
+    return harness(
+      () =>
+        Effect.gen(function*() {
+          const page = yield* Browser.newPage()
+          const scope = yield* Scope.make()
+          const fiber = yield* observeOrRoute(page, kind).pipe(Scope.provide(scope), Effect.forkChild)
+          const bridge = yield* Deferred.await(sent)
+          const ending = yield* Scope.close(scope, Exit.void).pipe(Effect.forkChild)
+          yield* settle
+          // A document opened meanwhile has run the init script
+          yield* bridge.captured(Target.RealmId.make("opened"), "shim" as Adapter.HandleId)
+          yield* Deferred.succeed(answer, undefined)
+          yield* Fiber.await(ending)
+          yield* Fiber.await(fiber)
+          assert.deepStrictEqual(adapter.log, ["remove 1"])
+        }),
+      adapter.evaluate,
+      {
+        realm: adapter.realm,
+        onDeclare: (declaration) =>
+          declaration._tag === "InitScript" && declaration.hostBridge !== undefined
+            ? Deferred.succeed(sent, declaration.hostBridge).pipe(Effect.andThen(Deferred.await(answer)))
+            : Effect.void
+      }
+    )
+  })
+
+  it.effect(`takes a WebSocket ${kind} out of a document that answers after its removal stopped waiting`, () => {
+    const adapter = unanswered(1)
+    return harness(
+      () =>
+        Effect.gen(function*() {
+          const page = yield* Browser.newPage()
+          const scope = yield* Scope.make()
+          const fiber = yield* observeOrRoute(page, kind).pipe(Scope.provide(scope), Effect.forkChild)
+          yield* Deferred.await(adapter.sent)
+          const ending = yield* Scope.close(scope, Exit.void).pipe(Effect.forkChild)
+          yield* settle
+          yield* TestClock.adjust("31 seconds")
+          yield* Fiber.await(ending)
+          yield* Fiber.await(fiber)
+          assert.deepStrictEqual(adapter.log, ["install 1"])
+          yield* adapter.answer
+          yield* settle
+          assert.deepStrictEqual(adapter.log, ["install 1", "remove 1", "release"])
+        }),
+      adapter.evaluate,
+      {
+        realm: adapter.realm,
+        releaseHandles: () =>
+          Effect.sync(() => {
+            adapter.log.push("release")
+          })
+      }
+    )
+  })
+
+  it.effect(`installs a WebSocket ${kind} in another page while an abandoned installation is unanswered`, () => {
+    const adapter = unanswered(1)
+    return harness(
+      () =>
+        Effect.gen(function*() {
+          const context = yield* Browser.newContext()
+          const first = yield* context.newPage
+          const second = yield* context.newPage
+          const fiber = yield* observeOrRoute(first, kind).pipe(Effect.forkChild)
+          yield* Deferred.await(adapter.sent)
+          yield* Fiber.interrupt(fiber).pipe(Effect.forkChild)
+          yield* settle
+          yield* observeOrRoute(second, kind)
+          assert.include(adapter.log, "install 2")
+          yield* adapter.answer
+        }),
+      adapter.evaluate,
+      { realm: adapter.realm }
+    )
   })
 }
