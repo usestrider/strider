@@ -74,6 +74,16 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
     layer(SharedContext.layer(backend), { excludeTestServices: true, timeout })((suite) => {
       const it = SharedContext.guard(suite)
 
+      it.effect("a binding named Math leaves a later binding available in new documents", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* newPage
+          yield* page.exposeBinding("Math", numbers, ([a, b]) => Effect.succeed(a * b))
+          yield* page.exposeBinding("sum", numbers, ([a, b]) => Effect.succeed(a + b))
+          yield* page.goto(fixtureUrl(origin, "<p>new</p>"), { waitUntil: "load" })
+          assert.strictEqual(yield* outcome(page, "sum", [2, 3]), "resolved 5")
+        }).pipe(Effect.scoped))
+
       it.effect("reads a date without calling the page's replacement toISOString", () =>
         Effect.gen(function*() {
           const page = yield* newPage
@@ -694,6 +704,53 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
 
       // WebKit refuses `page.back()`.
       if (name !== "WebKit") {
+        it.effect("a restored page that replaced Symbol gets a kept answer once", () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const page = yield* newPage
+            const started = yield* Deferred.make<void>()
+            const go = yield* Deferred.make<void>()
+            const answered = yield* Deferred.make<void>()
+            let calls = 0
+            yield* page.exposeBinding("slow", numbers, ([a, b]) =>
+              Effect.suspend(() => {
+                calls++
+                return Deferred.succeed(started, undefined)
+              }).pipe(
+                Effect.andThen(Deferred.await(go)),
+                Effect.andThen(Deferred.succeed(answered, undefined)),
+                Effect.as(a + b)
+              ))
+            yield* page.goto(fixtureUrl(origin, "<p>one</p>"), { waitUntil: "load" })
+            yield* page.evaluateInMainWorld(() => {
+              const original = Symbol
+              ;(window as any).waiting = (window as any).slow(2, 3).then(String, String)
+              addEventListener("pageshow", () => {
+                ;(window as any).Symbol = class {
+                  own = true
+                }
+              }, { once: true })
+              ;(window as any).reset = () => {
+                window.Symbol = original
+              }
+            })
+            yield* Deferred.await(started)
+            yield* leaveFromPage(page, fixtureUrl(origin, "other"))
+            yield* Deferred.succeed(go, undefined)
+            yield* Deferred.await(answered)
+            assert.strictEqual(Option.getOrThrow(yield* page.back())._tag, "Restored")
+            yield* page.evaluateInMainWorld(() => (window as any).reset())
+            yield* leaveFromPage(page, fixtureUrl(origin, "other"))
+            assert.strictEqual(Option.getOrThrow(yield* page.back())._tag, "Restored")
+            const got = yield* page.evaluateInMainWorld(() =>
+              Promise.race([
+                (window as any).waiting as Promise<string>,
+                new Promise<string>((resolve) => setTimeout(resolve, 2000, "still waiting"))
+              ])
+            )
+            assert.deepStrictEqual([got, calls], ["5", 1])
+          }).pipe(Effect.scoped))
+
         it.effect("delivers a restored page's pageshow call after setContent", () =>
           Effect.gen(function*() {
             const { origin } = yield* site
