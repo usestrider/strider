@@ -50,6 +50,12 @@ import type * as Matrix from "./matrix.ts"
 
 // ── Ids ───────────────────────────────────────────────────────────────────────────────────────────────────
 
+/**
+ * How long the calls of one sequence take turns for, before what is left of them goes together: long enough for a
+ * browser that answers to answer each, and short for one that doesn't.
+ */
+export const turnsMillis = 40
+
 /** Id of an obligation: a paused request, a prompt or a file chooser that awaits one decision. */
 export type ObligationId = string & { readonly ObligationId: unique symbol }
 

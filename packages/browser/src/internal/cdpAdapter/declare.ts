@@ -888,6 +888,7 @@ const removeScript = (target: TargetEntry, identifier: string, key?: string) =>
     const unconfirmed = target.unconfirmedScripts ??= new Set()
     const settled = Effect.sync(() => {
       unconfirmed.delete(identifier)
+      target.scriptOwners?.delete(identifier)
       if (key !== undefined) target.scripts.delete(key)
     })
     return Page.removeScriptToEvaluateOnNewDocument({ identifier: identifier as Page.ScriptIdentifier }).pipe(
@@ -907,12 +908,16 @@ const removeScript = (target: TargetEntry, identifier: string, key?: string) =>
     )
   })
 
+// Chromium has no command that replaces a script, and a document created between a removal and an add would get
+// neither. So the new bundle is added before the old one is removed, and a document that runs both runs each script
+// once, as shared bundles do.
 const writeScripts = Effect.fnUntraced(function*(state: State, target: TargetEntry, page: PageEntry, setup?: Setup) {
-  const bundles = state.registry.bundles(placement(page))
+  const bundles = state.registry.bundles(placement(page), true)
   for (const identifier of Array.from(target.unconfirmedScripts ?? [])) yield* removeScript(target, identifier)
   for (const [key, identifier] of Array.from(target.scripts)) {
     if (!bundles.has(key)) yield* removeScript(target, identifier, key)
   }
+  const owners = target.scriptOwners ??= new Map<string, ReadonlyArray<Adapter.RegistrationId>>()
   for (const [key, bundle] of bundles) {
     if (bundle.hostBridges !== undefined) {
       if (setup === undefined && crashedIframe(target)) return yield* Effect.fail(crashedError)
@@ -922,18 +927,37 @@ const writeScripts = Effect.fnUntraced(function*(state: State, target: TargetEnt
       if (setup !== undefined) { for (const binding of bindings) yield* setup.send(binding) }
     }
     const previous = target.scripts.get(key)
-    if (previous !== undefined) yield* removeScript(target, previous, key)
     const command = Page.addScriptToEvaluateOnNewDocument({
       source: bundle.source,
       ...(bundle.world._tag === "Isolated" ? { worldName: WorldNames.wire(state.worlds, bundle.world.name) } : {})
     })
-    if (setup === undefined) {
-      if (crashedIframe(target)) return yield* Effect.fail(crashedError)
-      const { identifier } = yield* command.pipe(Protocol.on(target.session))
+    const record = (identifier: string) => {
       target.scripts.set(key, identifier)
-    } else {
-      yield* setup.send(command, ({ identifier }) => target.scripts.set(key, identifier))
+      owners.set(identifier, bundle.declarations)
     }
+    if (setup !== undefined) {
+      yield* setup.send(command, ({ identifier }) => record(identifier))
+      continue
+    }
+    if (crashedIframe(target)) return yield* Effect.fail(crashedError)
+    const added = yield* command.pipe(Protocol.on(target.session), Effect.exit)
+    if (Exit.isFailure(added)) {
+      // The old bundle stays in force, unless it holds a script whose registration has been released
+      if (previous !== undefined) {
+        const registered = new Set(state.registry.all().map((entry) => entry.id))
+        if (owners.get(previous)?.some((id) => !registered.has(id))) {
+          // The add's failure is the one to report: a removal that goes unanswered is sent again by the next write
+          yield* removeScript(target, previous, key).pipe(Effect.ignore)
+        }
+      }
+      return yield* Effect.failCause(added.cause)
+    }
+    record(added.value.identifier)
+    if (previous === undefined) continue
+    // Kept as unconfirmed until Chromium answers, so a removal that fails is sent again by the next write
+    const unconfirmed = target.unconfirmedScripts ??= new Set()
+    unconfirmed.add(previous)
+    yield* removeScript(target, previous)
   }
 })
 
