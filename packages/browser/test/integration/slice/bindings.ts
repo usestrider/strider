@@ -151,6 +151,16 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
             { tag: "Error" },
             { a: 1 }
           ])
+          // Explicit resource management is available in Chromium and Firefox.
+          if (name !== "WebKit") {
+            const resources = yield* page.evaluateInMainWorld((firefox) => {
+              const global = window as any
+              const items = [new global.DisposableStack(), new global.AsyncDisposableStack()]
+              if (firefox) items.push(new global.SuppressedError(1, 2))
+              return Promise.all(items.map((item) => global.readValue(item).catch((error: Error) => error.message)))
+            }, name === "Firefox")
+            assert.deepStrictEqual(resources, name === "Firefox" ? [{}, {}, {}] : [{}, {}])
+          }
           // One tagged as a RegExp has no pattern, and the call made beside it still arrives
           const heard = yield* listening(page)
           yield* page.evaluateInMainWorld(() => {

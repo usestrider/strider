@@ -600,6 +600,17 @@ describe("Evaluation argument reconstruction", () => {
     assert.strictEqual(value.count, 0)
   })
 
+  it("keeps a RegExp's flags when a subclass overrides global", () => {
+    const helper = runInNewContext(Utility.source)
+    class Pattern extends RegExp {
+      override get global() {
+        return false
+      }
+    }
+    const result = JSON.parse(helper.run(() => new Pattern("x", "g"), [], [], "value", false))
+    assert.deepStrictEqual(result.value, { type: "regexp", value: { pattern: "x", flags: "g" } })
+  })
+
   it("runs a check that throws only on a value its built-in or tag says may be of that kind", () => {
     const counts = runInNewContext(`(() => {
       let checks = 0
