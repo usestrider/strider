@@ -629,6 +629,30 @@ const followStale = (navigable: NavigableEntry, params: BrowsingContext.Navigati
 }
 
 /**
+ * A reload reloads the document the frame has when Firefox gets to it, which an earlier load can have replaced since
+ * the reload was sent: its start is then for that document's URL, under an identity its reply may not name.
+ */
+const followReload = (state: State, navigable: NavigableEntry, params: BrowsingContext.NavigationInfo) => {
+  const url = Kit.normalize(intended(params.url ?? ""))
+  const current = navigable.document?.url
+  if (
+    current === undefined || Kit.normalize(current) !== url || navigable.commandNavigations.has(params.navigation!) ||
+    navigable.expected.list.some((expected) => Kit.normalize(expected.url) === url)
+  ) return
+  const index = navigable.expected.list.findIndex((expected) => expected.initiatedAs === "reload")
+  if (index >= 0) {
+    navigable.expected.list[index] = { ...navigable.expected.list[index]!, url: current }
+    return
+  }
+  for (const [bidi, expected] of navigable.commandNavigations) {
+    if (expected.initiatedAs !== "reload" || state.navigations.has(bidi)) continue
+    navigable.commandNavigations.delete(bidi)
+    navigable.commandNavigations.set(params.navigation!, { ...expected, url: current })
+    return
+  }
+}
+
+/**
  * Ends the command whose load Firefox dropped for an earlier load's document, once both are known: that no start is
  * coming, and, from the command's reply, that the document committed under its identity.
  */
@@ -665,6 +689,7 @@ const started = (state: State, navigable: NavigableEntry, params: BrowsingContex
   const held = state.navigations.get(params.navigation)
   if (held !== undefined && held.commitOnly !== true) return
   followStale(navigable, params)
+  followReload(state, navigable, params)
   const pending = [...new Set(navigable.navigations.values())].filter((entry) => !entry.ended && !entry.sameDocument)
   // Delivery can lag behind a newer start or a commit; old starts cannot replace newer work.
   if (
