@@ -1,0 +1,223 @@
+/**
+ * What a document that was out of reach, as one in the back/forward cache is, gets of its clock when it is restored,
+ * without a browser: each document is a JavaScript realm of its own, which the clock's shim runs in.
+ */
+import { assert, describe, it } from "@effect/vitest"
+import * as Effect from "effect/Effect"
+import * as Option from "effect/Option"
+import * as vm from "node:vm"
+import * as Clock from "../src/internal/clock.ts"
+import type * as Model from "../src/internal/model.ts"
+import type * as Runtime from "../src/internal/runtime.ts"
+
+/** A document: a realm with the timers, `performance` and channels the shim takes. */
+const makeDocument = () => {
+  class Performance {
+    now() {
+      return globalThis.performance.now()
+    }
+    get timeOrigin() {
+      return globalThis.performance.timeOrigin
+    }
+  }
+  const errors: Array<unknown> = []
+  const context = vm.createContext({
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    MessageChannel,
+    performance: new Performance(),
+    reportError: (error: unknown) => errors.push(error)
+  })
+  return { errors, run: <A = unknown>(source: string): A => vm.runInContext(source, context) as A }
+}
+
+/** A page with one document, and its clock. The page lists the document unless it is cached. */
+const setup = () => {
+  const document = makeDocument()
+  let isCached = false
+  const adapter = {
+    info: { product: "Fake", protocol: "fake" },
+    declare: () => Effect.void,
+    realm: () => Effect.succeed("realm"),
+    evaluate: (_realm: string, options: { readonly functionDeclaration: string; readonly awaitPromise: boolean }) =>
+      Effect.promise(async () => {
+        const result = document.run(`(${options.functionDeclaration})()`)
+        const value = options.awaitPromise ? await result : "sent"
+        return { _tag: "Value", value: { type: "string", value } }
+      })
+  }
+  const runtime = {
+    model: { adapter, inPage: (_page: unknown, effect: unknown) => effect },
+    timelines: Clock.makeTimelines()
+  } as unknown as Runtime.Runtime
+  const page = {
+    contextEntry: {},
+    state: {
+      get: Effect.sync(() => ({
+        status: isCached ? { _tag: "Opening" } : { _tag: "Open", document: { id: "document" }, url: "page" },
+        frames: [],
+        workers: []
+      }))
+    }
+  } as unknown as Model.PageEntry
+  const clock = Clock.make({
+    runtime,
+    scope: { _tag: "Browser" },
+    pages: () => [page],
+    name: "clock",
+    conflicting: Option.none
+  }, page)
+  return {
+    clock,
+    document,
+    cache: Effect.sync(() => {
+      isCached = true
+    }),
+    /** Lists the document again, without the restore step. */
+    list: Effect.sync(() => {
+      isCached = false
+    }),
+    restore: Effect.suspend(() => {
+      isCached = false
+      return Clock.restoreStep(runtime.timelines)(page)
+    }),
+    /** A timeout and an interval, counted, and where the clock stands. */
+    setTimers: () =>
+      document.run(`
+        var fired = [0, 0]
+        var from = [Date.now(), performance.now()]
+        setTimeout(() => fired[0]++, 60000)
+        setInterval(() => fired[1]++, 30000)
+      `),
+    /** The wall time and `performance.now()` passed since, and how often each timer fired. */
+    passed: () =>
+      document.run<Array<number>>(`[Date.now() - from[0], Math.round(performance.now() - from[1]), ...fired]`)
+  }
+}
+
+const now = "[Date.now(), performance.now()]"
+
+describe("PageClock restore", () => {
+  it.effect("installs a clock in a document that was cached when it was installed", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const { cache, clock, document, restore } = setup()
+      yield* cache
+      yield* clock.install({ mode: "controlled", at: 1000 })
+      yield* restore
+      assert.strictEqual(document.run("Date.now()"), 1000)
+    })))
+
+  for (const mode of ["controlled", "offset", "fixed"] as const) {
+    it.effect(`moves a cached document's ${mode} clock by what it missed, firing each due timer once`, () =>
+      Effect.scoped(Effect.gen(function*() {
+        const { cache, clock, passed, restore, setTimers } = setup()
+        yield* clock.install(mode === "offset" ? { mode, by: 0 } : { mode, at: 1000 })
+        setTimers()
+        yield* cache
+        yield* clock.adjust("2 minutes")
+        yield* restore
+        const [wall, performed, ...fired] = passed()
+        if (mode === "fixed") assert.strictEqual(wall, 0)
+        else assert(wall! >= 120_000 && wall! < 150_000, String(wall))
+        assert(performed! >= 120_000 && performed! < 150_000, String(performed))
+        assert.deepStrictEqual(fired, [1, 1])
+      })))
+  }
+
+  it.effect("fires the timers a move passed, though the time was set back after", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const { cache, clock, passed, restore, setTimers } = setup()
+      yield* clock.install({ mode: "controlled", at: 1000 })
+      setTimers()
+      yield* cache
+      yield* clock.adjust("2 minutes")
+      yield* clock.setTime(1000)
+      yield* restore
+      assert.deepStrictEqual(passed(), [0, 120_000, 1, 1])
+    })))
+
+  it.effect("pauses a cached document's running clock, performance.now() carrying on", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const { cache, clock, document, restore } = setup()
+      yield* clock.install({ mode: "offset", by: 0 })
+      const [, before] = document.run<Array<number>>(now)
+      yield* cache
+      yield* clock.pauseAt(Date.now() + 60_000)
+      yield* restore
+      const [wall, performed] = document.run<Array<number>>(now)
+      assert(performed! >= before! + 59_000, String(performed))
+      assert.deepStrictEqual(document.run(now), [wall, performed])
+    })))
+
+  for (const first of ["operation", "restore"] as const) {
+    it.effect(`gives a restored document the same when the ${first} reaches it first`, () =>
+      Effect.scoped(Effect.gen(function*() {
+        const { cache, clock, list, passed, restore, setTimers } = setup()
+        yield* clock.install({ mode: "controlled", at: 1000 })
+        setTimers()
+        yield* cache
+        yield* clock.adjust("2 minutes")
+        yield* first === "operation"
+          ? Effect.andThen(list, clock.adjust("2 minutes")).pipe(Effect.andThen(restore))
+          : Effect.andThen(restore, clock.adjust("2 minutes"))
+        // Once each for what was missed, then the interval every 30 s of the move made while it was listed
+        assert.deepStrictEqual(passed(), [240_000, 240_000, 1, 5])
+      })))
+  }
+
+  it.effect("takes a clock installed again while cached as it is, then what passed since", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const { cache, clock, document, passed, restore, setTimers } = setup()
+      const first = yield* clock.install({ mode: "controlled", at: 1000 })
+      setTimers()
+      yield* cache
+      yield* first.remove
+      yield* clock.install({ mode: "controlled", at: 10_000_000 })
+      yield* clock.adjust("10 seconds")
+      yield* restore
+      assert.strictEqual(document.run("Date.now()"), 10_010_000)
+      assert.deepStrictEqual(passed().slice(1), [10_000, 0, 0])
+      yield* clock.adjust("50 seconds")
+      assert.deepStrictEqual(passed().slice(1), [60_000, 1, 2])
+    })))
+
+  it.effect("leaves a cached document as it was when its clock was removed", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const { cache, clock, passed, restore, setTimers } = setup()
+      const installed = yield* clock.install({ mode: "controlled", at: 1000 })
+      setTimers()
+      yield* cache
+      yield* clock.adjust("2 minutes")
+      yield* installed.remove
+      yield* restore
+      assert.deepStrictEqual(passed(), [0, 0, 0, 0])
+    })))
+
+  for (const mode of ["controlled", "offset"] as const) {
+    it.effect(`leaves a document that missed nothing of its ${mode} clock as it is`, () =>
+      Effect.scoped(Effect.gen(function*() {
+        const { cache, clock, passed, restore, setTimers } = setup()
+        yield* clock.install(mode === "offset" ? { mode, by: 0 } : { mode, at: 1000 })
+        setTimers()
+        yield* cache
+        yield* restore
+        const [wall, performed, ...fired] = passed()
+        assert(wall! < 1000 && performed! < 1000, String([wall, performed]))
+        assert.deepStrictEqual(fired, [0, 0])
+      })))
+  }
+
+  it.effect("reports a timer that throws while catching up to the page", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const { cache, clock, document, restore } = setup()
+      yield* clock.install({ mode: "controlled", at: 1000 })
+      document.run(`setTimeout(() => { throw new Error("late") }, 1000)`)
+      yield* cache
+      yield* clock.adjust("1 minute")
+      yield* restore
+      assert.strictEqual(document.errors.length, 1)
+      assert.strictEqual(document.run("Date.now()"), 61_000)
+    })))
+})

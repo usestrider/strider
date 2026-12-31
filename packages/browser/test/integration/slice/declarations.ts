@@ -21,6 +21,7 @@ import {
   NetworkResponse,
   Page,
   PageClock,
+  PageNavigation,
   Pixels,
   Popup,
   Route,
@@ -5861,6 +5862,118 @@ export const declarations = (
             assert.strictEqual(timeOrigin, 1000)
           }))
         }), timeout)
+
+      // WebKit refuses `page.back()`.
+      if (name !== "WebKit") {
+        /**
+         * A page of `origin` holding a same-site iframe and a cross-site one. `inEach` runs a function in the main world
+         * of each of the three; `leaveWhile` runs `change` while the page is in the back/forward cache and restores it,
+         * leaving by a link, since a controlled clock stops a timer that would navigate.
+         */
+        const cached = Effect.fnUntraced(function*(page: Page.Page, origin: string, crossSite: string) {
+          const same = fixtureUrl(origin, "<p>same</p>")
+          const cross = fixtureUrl(crossSite, "<p>cross</p>")
+          yield* page.goto(
+            fixtureUrl(
+              origin,
+              `<a href="${fixtureUrl(origin, "other")}">leave</a>` +
+                `<iframe id="same" src="${same}"></iframe><iframe id="cross" src="${cross}"></iframe>`
+            ),
+            { waitUntil: "load" }
+          )
+          const inEach = Effect.fnUntraced(function*<A extends Schema.Json>(read: () => A) {
+            const inPage = yield* page.evaluateInMainWorld(read)
+            const inSame = yield* (yield* page.frame(page.locator("#same")).resolve).evaluateInMainWorld(read)
+            const inCross = yield* (yield* page.frame(page.locator("#cross")).resolve).evaluateInMainWorld(read)
+            return [inPage, inSame, inCross]
+          })
+          const leaveWhile = Effect.fnUntraced(function*<E, R>(change: Effect.Effect<unknown, E, R>) {
+            const loaded = yield* PageNavigation.next(page, { url: "**", waitUntil: "load" })
+            yield* page.getByRole("link", { name: "leave" }).click()
+            yield* loaded
+            yield* change
+            assert.strictEqual(Option.getOrThrow(yield* page.back())._tag, "Restored")
+          })
+          return { inEach, leaveWhile }
+        })
+        /** Sets a timeout and an interval, counted, and notes where the clock stands. */
+        const setTimers = () => {
+          const global = window as any
+          global.fired = [0, 0]
+          global.from = [Date.now(), performance.now()]
+          setTimeout(() => global.fired[0]++, 60_000)
+          setInterval(() => global.fired[1]++, 30_000)
+          return true
+        }
+        /** The wall time and `performance.now()` passed since `setTimers`, and how often each timer fired. */
+        const passed = () => {
+          const global = window as any
+          return [Date.now() - global.from[0], Math.round(performance.now() - global.from[1]), ...global.fired]
+        }
+
+        it.effect("gives a restored page and its iframes a clock installed while the page was cached", () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { crossSite, origin } = yield* site
+            const page = yield* SharedContext.newPage
+            const { inEach, leaveWhile } = yield* cached(page, origin, crossSite)
+            yield* page.evaluateInMainWorld(() => {
+              addEventListener("pageshow", () => Reflect.set(window, "shown", new Date().getUTCFullYear()))
+            })
+            const real = new Date().getUTCFullYear()
+            yield* leaveWhile(page.clock.install({ mode: "controlled", at: "2000-01-01T00:00:00Z" }))
+            assert.deepStrictEqual(yield* inEach(() => new Date().getUTCFullYear()), [2000, 2000, 2000])
+            // The page's own `pageshow` runs before the clock arrives
+            assert.strictEqual(yield* page.evaluateInMainWorld(() => Reflect.get(window, "shown") as number), real)
+          })), timeout)
+
+        it.effect("moves a restored page and its iframes by what the clock moved while the page was cached", () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { crossSite, origin } = yield* site
+            const page = yield* SharedContext.newPage
+            yield* page.clock.install({ mode: "controlled", at: "2000-01-01T00:00:00Z" })
+            const { inEach, leaveWhile } = yield* cached(page, origin, crossSite)
+            yield* inEach(setTimers)
+            yield* leaveWhile(page.clock.adjust("2 minutes"))
+            // Each timer that came due fired once, the interval included
+            const moved = [120_000, 120_000, 1, 1]
+            assert.deepStrictEqual(yield* inEach(passed), [moved, moved, moved])
+          })), timeout)
+
+        it.effect("brings a restored page to its context's clock", () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { crossSite, origin } = yield* site
+            const context = yield* Browser.newContext()
+            const page = yield* context.newPage
+            yield* context.clock.install({ mode: "fixed", at: "2000-01-01T00:00:00Z" })
+            const { inEach, leaveWhile } = yield* cached(page, origin, crossSite)
+            yield* inEach(setTimers)
+            yield* leaveWhile(context.clock.adjust("2 minutes"))
+            // A fixed clock's wall time stays put while its timers move
+            const [inPage] = yield* inEach(passed)
+            assert.deepStrictEqual([inPage![0], inPage![1]! >= 120_000, inPage![2], inPage![3]], [0, true, 1, 1])
+          })), timeout)
+
+        it.effect("resumes a restored page's clock that resumed and moved while the page was cached", () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { crossSite, origin } = yield* site
+            const page = yield* SharedContext.newPage
+            yield* page.clock.install({ mode: "controlled", at: "2000-01-01T00:00:00Z" })
+            const { inEach, leaveWhile } = yield* cached(page, origin, crossSite)
+            yield* inEach(setTimers)
+            yield* leaveWhile(Effect.andThen(page.clock.resume, page.clock.adjust("2 minutes")))
+            for (const [wall, performed, ...fired] of yield* inEach(passed)) {
+              assert(wall! >= 120_000 && wall! < 180_000, String(wall))
+              assert(performed! >= 120_000 && performed! < 180_000, String(performed))
+              assert.deepStrictEqual(fired, [1, 1])
+            }
+            const read = page.evaluateInMainWorld(async () => {
+              const before = Date.now()
+              await new Promise((resolve) => setTimeout(resolve, 20))
+              return Date.now() > before
+            })
+            assert.strictEqual(yield* read, true)
+          })), timeout)
+      }
 
       it.effect("fires a fixed clock's timers on adjust while its wall time stays put", () =>
         Effect.scoped(Effect.gen(function*() {
