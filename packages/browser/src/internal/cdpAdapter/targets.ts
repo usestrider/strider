@@ -74,6 +74,7 @@ import {
   type DocumentEntry,
   dropPendingWhere,
   dropUnroutedAuthPauses,
+  endConnections,
   endObligations,
   type Event,
   forgetWorker,
@@ -989,6 +990,9 @@ const rendererEnded = (state: State, target: TargetEntry) => {
       removeRealm(state, realm, pageEnd ?? state.browserEnd ?? new L1Target.RealmDestroyed({}))
     }
   }
+  endConnections(state, (connection) => connection.target === target || requestScope(connection.target) === target, {
+    withPage: true
+  })
   for (const held of surviving) state.buffer.later(carryIntercepts(state, held).pipe(Effect.ignore))
   const session = target.session
   state.buffer.later(
@@ -1074,6 +1078,10 @@ const endTarget = (state: State, target: TargetEntry, reason: Protocol.SessionEn
   const { surviving } = dropTargetState(state, target, `cdp: the ${target.kind}'s session ended (${reason.why})`)
   // After a frame's document request is handed back to its parent
   retireLeft(state, (request) => request.target === target || request.worker === target)
+  endConnections(state, (connection) => connection.target === target || requestScope(connection.target) === target, {
+    withPage: true,
+    ended: reason.why
+  })
   for (const held of surviving) state.buffer.later(carryIntercepts(state, held).pipe(Effect.ignore))
   state.targets.delete(session)
   state.buffer.later(restoreSettings(state, target))

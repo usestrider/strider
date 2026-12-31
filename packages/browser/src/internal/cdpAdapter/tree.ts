@@ -25,6 +25,7 @@ import {
   type DocumentEntry,
   dropOwnedCollectors,
   dropPendingWhere,
+  endConnections,
   endObligations,
   type FrameEntry,
   keepEndedFramesIfDeclared,
@@ -288,6 +289,7 @@ export const removeFrame = (
     // A page's document ends with its target; a subframe's can outlive its target's events
     if (frame.parent !== undefined) endRemovedDocument(state, frame, received)
     retireLeft(state, (request) => request.frame === frame || request.sentUnder?.frameId === frame.frameId)
+    endConnections(state, (connection) => connection.frameId === frame.frameId)
     if (frame.document !== undefined) {
       for (const realm of frame.document.realms) removeRealm(state, realm, reason)
       state.documents.delete(frame.document.id)
@@ -319,6 +321,8 @@ export const endPage = (state: State, page: PageEntry, reason: L1Target.CloseRea
     }
   }
   releaseHeld(state, (_, held) => held?.page === page)
+  // Forgotten without a report: the page's own end is theirs
+  endConnections(state, ({ target }) => (target.page ?? target.frame?.page) === page)
   const main = state.frames.get(page.targetId)
   if (main !== undefined) removeFrame(state, main, reason, evidence)
   dropPendingWhere(state, (pending) => pending.target.page === page || pending.target === page.target, true)
@@ -419,6 +423,15 @@ export const commit = (
       ({ sentUnder }) => sentUnder?.frameId === frame.frameId && sentUnder.loaderId === old.loaderId
     )
   }
+  // A connection opened before its frame's document was known is this one's
+  endConnections(state, (connection) => {
+    if (connection.frameId !== frame.frameId) return false
+    if (connection.loaderId !== undefined) {
+      return old !== undefined && old.loaderId !== snapshot.loaderId && connection.loaderId === old.loaderId
+    }
+    connection.loaderId = snapshot.loaderId
+    return false
+  })
   // A redirect waiting to learn whether a worker sent it won't, where the document that sent it has been replaced
   for (const [key, undecided] of state.undecidedPauses) {
     const request = state.requests.get(key)

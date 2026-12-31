@@ -36,10 +36,12 @@ import {
   dropPending,
   dropProxyAuthOn,
   dropUnroutedAuthPauses,
+  endConnections,
   type Event,
   type ExtraInfo,
   type FrameEntry,
   frameOf,
+  letGoOf,
   type NavigationEntry,
   type PageEntry,
   placement,
@@ -157,6 +159,23 @@ const rawHeaders = (state: State, key: string, extra: ExtraInfo) => {
   if (state.earlyHeaders.size > 500) state.earlyHeaders.delete(state.earlyHeaders.keys().next().value!)
 }
 
+/** What a connection's request on `target` is opened under: its frame, and that frame's document. */
+const openedUnder = (state: State, target: TargetEntry) => {
+  // A request on a page's session names no frame here, so it is the page's main frame's
+  const frame = target.frame ?? (target.kind === "page" ? state.frames.get(target.page?.targetId ?? "") : undefined)
+  return {
+    frameId: frame?.frameId ?? (target.kind === "page" ? target.page?.targetId : undefined),
+    loaderId: frame?.document?.loaderId
+  }
+}
+
+/** Ends the EventSource connection whose request ended, on `error` where it did. */
+const eventSourceEnded = (state: State, target: TargetEntry, requestId: string, error?: string) => {
+  const connection = state.connections.get(requestKey(target, requestId))
+  if (connection?.kind !== "eventSource") return
+  endConnections(state, (each) => each === connection, { error, withPage: true })
+}
+
 const webSocketFrame = (
   { state, target }: Event,
   requestId: string,
@@ -164,7 +183,7 @@ const webSocketFrame = (
   frame: Network.WebSocketFrame
 ) => {
   if (target === undefined) return
-  const id = state.connections.get(requestKey(target, requestId))
+  const id = state.connections.get(requestKey(target, requestId))?.id
   // Control frames (close, ping, pong) aren't messages
   if (id === undefined || frame.opcode >= 8) return
   const bytes = frame.opcode === 1 ? undefined : Kit.tryDecodeBase64(frame.payloadData)
@@ -968,6 +987,7 @@ export const register = (handlers: Kit.Handlers<Event>) => {
       const { state, target } = event
       if (target === undefined) return
       Moving.answered(state, params.requestId)
+      eventSourceEnded(state, target, params.requestId)
       if (awaited(Network.loadingFinished.method, params.requestId, params, event)) return
       const key = requestKey(target, params.requestId)
       resumeUndecided(state, target, params.requestId)
@@ -1019,19 +1039,25 @@ export const register = (handlers: Kit.Handlers<Event>) => {
     .on(Network.loadingFailed, (params, event) => {
       const { received, state, target } = event
       if (target === undefined) return
+      // A request the browser blocks itself, as by a content security policy or as mixed content, has an empty
+      // `errorText` and its cause in `blockedReason` (`csp`, `mixed-content`, …)
+      const errorText = params.errorText === "" ? params.blockedReason ?? "" : params.errorText
+      eventSourceEnded(state, target, params.requestId, params.canceled === true ? undefined : errorText)
       // A request with a carried change that the page aborted can go on, so a moving iframe's parent waits for its
       // redirects until the change ends
       if (!(params.canceled === true && state.carried.has(params.requestId))) Moving.failed(state, params.requestId)
       if (awaited(Network.loadingFailed.method, params.requestId, params, event)) return
-      // A request the browser blocks itself, as by a content security policy or as mixed content, has an empty
-      // `errorText` and its cause in `blockedReason` (`csp`, `mixed-content`, …)
-      const errorText = params.errorText === "" ? params.blockedReason ?? "" : params.errorText
       fail(state, target, params.requestId, errorText, params.canceled ?? false, received)
     })
     .on(Network.webSocketCreated, (params, { state, target }) => {
       if (target === undefined) return
       const id = state.ids.connection()
-      state.connections.set(requestKey(target, params.requestId), id)
+      state.connections.set(requestKey(target, params.requestId), {
+        id,
+        kind: "webSocket",
+        target,
+        ...openedUnder(state, target)
+      })
       // Its handshake's request event names no URL
       // and its connection names the hop its handshake will be, so each is matched to its own
       const request = state.ids.request()
@@ -1151,7 +1177,7 @@ export const register = (handlers: Kit.Handlers<Event>) => {
       if (target === undefined) return
       handshakeFailed(state, target, params.requestId, params.errorMessage, received)
       state.webSocketUrls.delete(requestKey(target, params.requestId))
-      const id = state.connections.get(requestKey(target, params.requestId))
+      const id = state.connections.get(requestKey(target, params.requestId))?.id
       if (id !== undefined) state.buffer.emit({ _tag: "ConnectionFailed", connection: id, error: params.errorMessage })
     })
     .on(Network.webSocketClosed, (params, { received, state, target }) => {
@@ -1159,7 +1185,7 @@ export const register = (handlers: Kit.Handlers<Event>) => {
       const key = requestKey(target, params.requestId)
       handshakeFailed(state, target, params.requestId, "WebSocket closed before its handshake's response", received)
       state.webSocketUrls.delete(key)
-      const id = state.connections.get(key)
+      const id = state.connections.get(key)?.id
       if (id === undefined) return
       state.connections.delete(key)
       state.buffer.emit({ _tag: "ConnectionClosed", connection: id })
@@ -1167,10 +1193,18 @@ export const register = (handlers: Kit.Handlers<Event>) => {
     .on(Network.eventSourceMessageReceived, (params, { state, target }) => {
       if (target === undefined) return
       const key = requestKey(target, params.requestId)
-      let id = state.connections.get(key)
+      let id = state.connections.get(key)?.id
       if (id === undefined) {
+        const request = state.requests.get(key)
+        // A message that arrives after its request ended, or its page left it, opens nothing
+        if (request !== undefined && letGoOf(state, request) !== undefined) return
         id = state.ids.connection()
-        state.connections.set(key, id)
+        state.connections.set(key, {
+          id,
+          kind: "eventSource",
+          target,
+          ...request?.sentUnder ?? openedUnder(state, target)
+        })
         state.buffer.emit({
           _tag: "ConnectionOpened",
           connection: id,
