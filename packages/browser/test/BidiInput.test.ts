@@ -1594,24 +1594,26 @@ describe("BiDi input that closes its page", () => {
   const dropping = Effect.fnUntraced(function*(
     events: ReadonlyArray<object>,
     under: (actions: ReadonlyArray<string>) => boolean,
-    removed: "before" | "after"
+    removed: "before" | "after",
+    why: "connectionLost" | "modelUnavailable" = "connectionLost",
+    // What a launched browser's process is known to have ended as, when its connection drops
+    processEnd?: L1Target.CloseReason
   ) {
     let adapter: BidiState.State
     const { page, state } = yield* crossSiteFrame((command, event) =>
       Effect.gen(function*() {
         if (command.method !== "input.performActions") return yield* unfocused(command, event)
         if (!under(command.params.actions[0].actions.map((each: { type: string }) => each.type))) return {}
+        adapter.processEnd = processEnd
         if (removed === "before") {
           for (const navigable of Array.from(adapter.navigables.values())) {
             if (navigable.parent === undefined) {
-              Tree.removeNavigable(adapter, navigable, new L1Target.ConnectionLost({}), "test")
+              Tree.removeNavigable(adapter, navigable, processEnd ?? new L1Target.ConnectionLost({}), "test")
             }
           }
           yield* adapter.buffer.flush
         }
-        return yield* Effect.fail(
-          new Protocol.ProtocolError({ reason: new Protocol.SessionEnded({ why: "connectionLost" }) })
-        )
+        return yield* Effect.fail(new Protocol.ProtocolError({ reason: new Protocol.SessionEnded({ why }) }))
       })
     )
     adapter = state
@@ -1620,6 +1622,7 @@ describe("BiDi input that closes its page", () => {
   })
 
   const lifting = (actions: ReadonlyArray<string>) => actions.join() === "pointerUp"
+  const clicking = (actions: ReadonlyArray<string>) => actions.includes("pointerUp")
   const releasingKey = (actions: ReadonlyArray<string>) => actions.includes("keyUp")
 
   for (const removed of ["before", "after"] as const) {
@@ -1628,7 +1631,7 @@ describe("BiDi input that closes its page", () => {
         ["a tap's touch up", tap, lifting],
         ["a tap's touch up, with Shift", shiftTap, lifting],
         ["Shift's release, after its click was answered", shiftClick, releasingKey],
-        ["a click", click, (actions: ReadonlyArray<string>) => actions.includes("pointerUp")]
+        ["a click", click, clicking]
       ] as const
     ) {
       it.effect(`fails ${title} when the connection drops under it, pages removed ${removed} it fails`, () =>
@@ -1640,6 +1643,23 @@ describe("BiDi input that closes its page", () => {
         }))
     }
   }
+
+  for (const removed of ["before", "after"] as const) {
+    it.effect(`fails an unanswered click as the browser gone when it exits, pages removed ${removed} it fails`, () =>
+      Effect.gen(function*() {
+        const exited = new L1Target.BrowserClosed({})
+        const exit = yield* dropping(click, clicking, removed, "connectionLost", exited)
+        const error = Option.getOrThrow(Exit.findErrorOption(exit))
+        assert.strictEqual(error.reason._tag === "Gone" && error.reason.reason._tag, "BrowserClosed", error.message)
+      }))
+  }
+
+  it.effect("fails a click as the model lost when it is lost under it", () =>
+    Effect.gen(function*() {
+      const exit = yield* dropping(click, clicking, "after", "modelUnavailable")
+      const error = Option.getOrThrow(Exit.findErrorOption(exit))
+      assert.strictEqual(error.reason._tag === "Gone" && error.reason.reason._tag, "ModelUnavailable", error.message)
+    }))
 
   it.effect("completes a Shift-click whose page closes before Shift's release", () =>
     Effect.gen(function*() {
