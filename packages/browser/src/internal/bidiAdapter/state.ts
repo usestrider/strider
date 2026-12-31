@@ -282,6 +282,8 @@ export interface DocumentEntry {
   /** Reported parsed, since it was committed or last opened again. */
   interactive: boolean
   complete: boolean
+  /** Completed once another document replaces it, or its navigable is removed. */
+  readonly left: Deferred.Deferred<void>
 }
 
 export interface RealmEntry extends Kit.RealmNode {

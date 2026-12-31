@@ -28,6 +28,7 @@ import * as PageImpl from "./page.ts"
 import type { Readable } from "./readable.ts"
 import * as Redaction from "./redaction.ts"
 import * as Runtime from "./runtime.ts"
+import * as SetupWait from "./setupWait.ts"
 import * as Urls from "./urls.ts"
 import * as Watchable from "./watchable.ts"
 
@@ -45,7 +46,13 @@ export interface Owner {
  */
 interface View {
   readonly page: Model.PageState
-  readonly frame: Option.Option<{ readonly url: Url.Url; readonly document: Option.Option<Target.DocumentId> }>
+  readonly frame: Option.Option<
+    {
+      readonly url: Url.Url
+      readonly document: Option.Option<Target.DocumentId>
+      readonly running?: boolean | undefined
+    }
+  >
   readonly document: Option.Option<Model.DocumentState>
 }
 
@@ -61,8 +68,13 @@ const frameIn = (owner: Owner, state: Model.PageState): View["frame"] => {
     }
   }
   const entry = state.frames.find((frame) => frame.id === owner.id)
-  return entry === undefined ? Option.none() : Option.some({ url: entry.url, document: entry.document })
+  return entry === undefined
+    ? Option.none()
+    : Option.some({ url: entry.url, document: entry.document, running: entry.running })
 }
+
+/** Whether the frame was attached while already running and hasn't answered since. */
+const unanswered = (view: View) => Option.exists(view.frame, (each) => each.running === true)
 
 /** The page's state and the frame's current document's, together: a read of state the model already keeps. */
 const view = (owner: Owner): Readable<View> => {
@@ -127,6 +139,19 @@ export const make = (owner: Owner): Frame.Frame => {
   const state = view(owner)
   const target: Target.Description = { _tag: "Frame", id: frame }
 
+  /** Waits while the frame's setup is pending; a `Timeout` of a deadline that ends the wait says so. */
+  const answered = Effect.suspend(() =>
+    unanswered(state.getUnsafe())
+      ? SetupWait.awaitingAttached(
+        state.changes.pipe(
+          Stream.filter((each) => !unanswered(each) || Option.isSome(pageEnded(each))),
+          Stream.runHead,
+          Effect.asVoid
+        )
+      )
+      : Effect.void
+  )
+
   /** The frame leaving its page, or the page closing: either fails what runs against it. */
   const ended = Effect.flatMap(
     state.changes.pipe(
@@ -172,7 +197,7 @@ export const make = (owner: Owner): Frame.Frame => {
         )
         if ((yield* BrowserClock.left(at)) <= 0) return yield* Effect.fail<Evaluation.Failure>({ _tag: "Deadline" })
         type DocumentWait = { readonly _tag: "View"; readonly view: View } | { readonly _tag: "Navigating" }
-        const waited = yield* Effect.raceFirst(
+        const documented = Effect.raceFirst(
           state.changes.pipe(
             Stream.filter((each) =>
               Option.isNone(each.frame) || Option.isSome(pageEnded(each)) ||
@@ -182,7 +207,9 @@ export const make = (owner: Owner): Frame.Frame => {
             Effect.map(Option.map((view): DocumentWait => ({ _tag: "View", view })))
           ),
           Effect.as(Runtime.navigationPending(entry, frame), Option.some<DocumentWait>({ _tag: "Navigating" }))
-        ).pipe(
+        )
+        const waited = yield* answered.pipe(
+          Effect.andThen(documented),
           BrowserClock.until(at),
           Effect.map(Option.flatten)
         )
@@ -244,7 +271,9 @@ export const make = (owner: Owner): Frame.Frame => {
     realm,
     noun: "frame",
     check: Access.check(owner.grant),
-    gone
+    gone,
+    // A navigation waits for the frame, as a page's waits for its page
+    answered
   }
 
   const goto = (url: string, options?: Page.GotoOptions | undefined) => {
