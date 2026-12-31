@@ -1480,9 +1480,8 @@ export interface AdapterConnection {
   readonly realm: (document: Target.DocumentId, world: World) => Effect.Effect<Target.RealmId, AdapterError>
   /**
    * Whether an open dialog is known to keep the browser from making a document's world until it closes: the world
-   * doesn't exist, and the dialog's frame is in the document's process. A frame with a process of its own doesn't
-   * count, though its page may share the document's process after all. Never where the browser makes worlds under a
-   * dialog, or makes none.
+   * doesn't exist, and the dialog's frame is in the document's process. A frame whose process the adapter can't
+   * tell doesn't count. Never where the browser makes worlds under a dialog, or makes none.
    */
   readonly worldHeld: (document: Target.DocumentId, world: World) => boolean
   /**
