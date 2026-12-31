@@ -92,7 +92,9 @@ export const install = (
     }
     const keys = ownKeys(value)
     for (let i = 0; i < keys.length; i++) {
-      text += (i === 0 ? "" : ",") + stringify(keys[i]) + ":" + json(value[keys[i]])
+      // Left out, as JSON.stringify does: the serializer's `ref` and `value` where it has none
+      if (value[keys[i]] === undefined) continue
+      text += (text === "" ? "" : ",") + stringify(keys[i]) + ":" + json(value[keys[i]])
     }
     return "{" + text + "}"
   }

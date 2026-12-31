@@ -5,7 +5,9 @@
  * commit another document, when it is the same document's window under a new id (`regainWindow`). Sandboxes are
  * placed origin-aware against a live non-opaque main realm so late cross-process sandboxes do not pollute the
  * current document and matching-origin sandboxes held behind transient conflicts are reclaimed once they clear
- * (`reclaimPendingSandboxes`). Values cross in BiDi's own serialization, which L1's `RemoteValue` follows.
+ * (`reclaimPendingSandboxes`). Values cross in BiDi's own serialization, which L1's `RemoteValue` follows. BiDi marks
+ * an object in several places of a reply with `internalId` and sends its contents at one of them; the mark is
+ * `RemoteValue`'s `ref`.
  */
 import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
@@ -91,16 +93,16 @@ export const toRemote = (
     case "bigint":
       return { type: "bigint", value: value.value }
     case "date":
-      return { type: "date", value: value.value }
+      return { type: "date", ref: value.internalId, value: value.value }
     case "number":
       return { type: "number", value: numberValue(value.value) }
     case "regexp":
-      return { type: "regexp", value: value.value }
+      return { type: "regexp", ref: value.internalId, value: value.value }
     case "array":
     case "set":
     case "nodelist":
     case "htmlcollection":
-      return { type: value.type, handle: hold(value.handle), value: value.value?.map(item) }
+      return { type: value.type, handle: hold(value.handle), ref: value.internalId, value: value.value?.map(item) }
     case "object":
     case "map":
       if (
@@ -110,6 +112,7 @@ export const toRemote = (
       return {
         type: value.type,
         handle: hold(value.handle),
+        ref: value.internalId,
         value: value.value?.map(([key, member]) => [typeof key === "string" ? key : item(key), item(member)] as const)
       }
     case "node": {
@@ -160,14 +163,15 @@ export const localValue = (
     case "bigint":
       return { type: "bigint", value: value.value }
     case "date":
-      return {
+      // Only a reply's repeated date has no time, and an argument is never one
+      return value.value === undefined ? { type: "undefined" } : {
         type: "date",
         value: typeof value.value === "number" ? new Date(value.value).toISOString() : value.value
       }
     case "number":
       return { type: "number", value: value.value }
     case "regexp":
-      return { type: "regexp", value: value.value }
+      return value.value === undefined ? { type: "undefined" } : { type: "regexp", value: value.value }
     case "array":
     case "set":
     case "nodelist":
