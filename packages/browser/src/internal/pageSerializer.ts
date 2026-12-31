@@ -10,28 +10,53 @@
  * the intrinsics it uses as it is called, so a page that replaces them later doesn't change what it returns.
  */
 export const source = String.raw`(constructorOf) => {
-  const toStringTag = Object.prototype.toString
-  const isArray = Array.isArray
-  const ownKeys = Object.keys
-  const is = Object.is
-  const apply = Reflect.apply
-  const Map = constructorOf("Map")
-  const Set = constructorOf("Set")
-  const TypeError = constructorOf("TypeError") ?? Error
-  const RegExp = constructorOf("RegExp") ?? /./.constructor
-  const Date = constructorOf("Date")
-  const ArrayBuffer = constructorOf("ArrayBuffer")
+  // A page can replace any global, and a binding can take its name, so an intrinsic comes from a literal where one
+  // leads to it
+  const ObjectType = ({}).constructor
+  const toStringTag = ObjectType.prototype.toString
+  const isArray = [].constructor.isArray
+  const ownKeys = ObjectType.keys
+  const is = ObjectType.is
+  const prototypeOf = ObjectType.getPrototypeOf
+  const ownProperty = ObjectType.getOwnPropertyDescriptor
+  const functionPrototype = (function() {}).constructor.prototype
+  const apply = functionPrototype.call.bind(functionPrototype.apply)
+  const functionSource = functionPrototype.toString
+  const regExpPrototype = prototypeOf(/./)
+  const exec = regExpPrototype.exec
+  const nativeCode = /\{\s*\[native code\]\s*\}$/
+  // The others are taken by name. A binding's function has no prototype, so it is no constructor
+  const usable = (name) => {
+    const constructor = constructorOf(name)
+    return constructor && constructor.prototype ? constructor : undefined
+  }
+  const Map = usable("Map")
+  const Set = usable("Set")
+  // Where a binding took Error's name, the one a thrown error inherits from
+  const ErrorType = usable("Error") ?? (() => {
+    try {
+      null.message
+    } catch (error) {
+      return prototypeOf(prototypeOf(error)).constructor
+    }
+  })()
+  const TypeError = usable("TypeError") ?? ErrorType
+  const Date = usable("Date")
+  const ArrayBuffer = usable("ArrayBuffer")
   const mapEntries = Map?.prototype.entries
   const setValues = Set?.prototype.values
-  const mapIteratorNext = Map && Object.getPrototypeOf(new Map()[Symbol.iterator]()).next
-  const setIteratorNext = Set && Object.getPrototypeOf(new Set()[Symbol.iterator]()).next
-  const isView = ArrayBuffer?.isView ?? (() => false)
+  const mapIteratorNext = Map && prototypeOf(new Map()[Symbol.iterator]()).next
+  const setIteratorNext = Set && prototypeOf(new Set()[Symbol.iterator]()).next
+  // Without ArrayBuffer.isView, a typed array is told by the getter of its tag, which answers for anything
+  const viewName = ArrayBuffer ? undefined : usable("Uint8Array") &&
+    ownProperty(prototypeOf(usable("Uint8Array").prototype), Symbol.toStringTag)?.get
+  const isView = ArrayBuffer?.isView ?? ((value) => viewName !== undefined && apply(viewName, value, []) !== undefined)
   const getTime = Date?.prototype.getTime
   const toISOString = Date?.prototype.toISOString
   // A node is told by brand, through Node's own nodeType getter, which any node answers whatever window made it, as
   // one adopted from an iframe's document does; instanceof would read the node's prototypes, which are that window's
-  const NodeType = constructorOf("Node")
-  const nodeTypeOf = typeof NodeType === "function" ? Object.getOwnPropertyDescriptor(NodeType.prototype, "nodeType")?.get : undefined
+  const NodeType = usable("Node")
+  const nodeTypeOf = NodeType && ownProperty(NodeType.prototype, "nodeType")?.get
   const isNode = (value) => {
     if (nodeTypeOf === undefined) return false
     try {
@@ -41,12 +66,6 @@ export const source = String.raw`(constructorOf) => {
       return false
     }
   }
-  const ErrorType = Error
-  const functionSource = Function.prototype.toString
-  const prototypeOf = Object.getPrototypeOf
-  const ownProperty = Object.getOwnPropertyDescriptor
-  const test = RegExp.prototype.test
-  const nativeCode = /\{\s*\[native code\]\s*\}$/
 
   // Reading a tag runs the page's getter, and one that throws, as one that reads a private field does on a copy of
   // its class, is no tag
@@ -63,11 +82,16 @@ export const source = String.raw`(constructorOf) => {
   const getterOf = (constructor, name) => constructor && ownProperty(constructor.prototype, name)?.get
   const mapSize = getterOf(Map, "size")
   const setSize = getterOf(Set, "size")
-  const regExpSource = getterOf(RegExp, "source")
-  const regExpFlags = getterOf(RegExp, "flags")
+  const regExpSource = ownProperty(regExpPrototype, "source")?.get
+  // Each flag's own getter, in the order flags lists them: the flags getter reads them off the value, where a
+  // subclass can override them
+  const flagGetters = [
+    ["d", "hasIndices"], ["g", "global"], ["i", "ignoreCase"], ["m", "multiline"], ["s", "dotAll"], ["u", "unicode"],
+    ["v", "unicodeSets"], ["y", "sticky"]
+  ].map((flag) => [flag[0], ownProperty(regExpPrototype, flag[1])?.get])
   const bufferLength = getterOf(ArrayBuffer, "byteLength")
-  const weakMapHas = constructorOf("WeakMap")?.prototype.has
-  const weakSetHas = constructorOf("WeakSet")?.prototype.has
+  const weakMapHas = usable("WeakMap")?.prototype.has
+  const weakSetHas = usable("WeakSet")?.prototype.has
   const isError = ErrorType.isError ?? ((value) => value instanceof ErrorType)
   const generatorPrototype = prototypeOf((function*() {}).prototype)
   const is_ = (method, value) => {
@@ -79,13 +103,16 @@ export const source = String.raw`(constructorOf) => {
       return false
     }
   }
+  // Where the page has no constructor to check with, the tag says it, and serializing the value then fails, so it is
+  // never sent without what it holds
+  const holds = (method, value, kind) => method === undefined ? tag(value) === kind : is_(method, value)
 
   // The language's own built-ins, and WebAssembly's, which cross by their own properties where they aren't told apart above
   const language = " Object Array Function String Number Boolean Symbol BigInt Date RegExp Map Set WeakMap WeakSet WeakRef " +
     "FinalizationRegistry Error EvalError RangeError ReferenceError SyntaxError TypeError URIError AggregateError " +
     "Iterator Collator DateTimeFormat DisplayNames DurationFormat ListFormat Locale NumberFormat PluralRules " +
     "RelativeTimeFormat Segmenter DataView Instant ZonedDateTime PlainDate PlainTime PlainDateTime PlainYearMonth " +
-    "PlainMonthDay Duration Memory Module Instance Table Global Tag Exception "
+    "PlainMonthDay Duration Memory Module Instance Table Global Tag Exception DisposableStack AsyncDisposableStack ArrayBuffer SharedArrayBuffer Suspending "
 
   // The nearest constructor of the browser's on the prototype chain, other than the root prototype's Object. A
   // user's class is written in script, unless it extends one of these, such as EventTarget.
@@ -93,8 +120,9 @@ export const source = String.raw`(constructorOf) => {
     for (let prototype = prototypeOf(value); prototype !== null; prototype = prototypeOf(prototype)) {
       if (prototypeOf(prototype) === null) return undefined
       const constructor = ownProperty(prototype, "constructor")?.value
-      if (typeof constructor === "function" && apply(test, nativeCode, [apply(functionSource, constructor, [])])) {
-        return String(ownProperty(constructor, "name")?.value)
+      if (typeof constructor === "function" && apply(exec, nativeCode, [apply(functionSource, constructor, [])]) !== null) {
+        const name = ownProperty(constructor, "name")?.value
+        return typeof name === "string" ? name : ""
       }
     }
     return undefined
@@ -103,41 +131,36 @@ export const source = String.raw`(constructorOf) => {
   // A window of another origin has no prototype to tell it by
   const isForeignWindow = (value) => {
     try {
-      return prototypeOf(value) === null && value.window === value
+      return value.window === value
     } catch {
       return false
     }
   }
 
   // Most of the checks above throw for what isn't their kind, which costs far more than the value's serialization.
-  // So each runs only where the nearest built-in or the tag says the value may be one: a polyfill can replace a
-  // prototype's constructor, and a subclass can set its own tag.
+  // So each runs only where the value inherits a member of that kind's. Looking for one runs no getter, and holds for
+  // values from any window, whatever a page made of their constructor or their tag
   const kindOf = (value) => {
     if (isArray(value)) return "array"
-    const builtin = builtinOf(value)
-    const ownByProperties = builtin === undefined || language.includes(" " + builtin + " ")
-    // A node always has a constructor of the browser's on its chain that isn't the language's
-    if (!ownByProperties && isNode(value)) return "node"
-    const label = tag(value)
-    const may = (name) => builtin === name || label === name
-    if (may("Map") && is_(mapSize, value)) return "map"
-    if (may("Set") && is_(setSize, value)) return "set"
-    if (may("Date")) {
-      // Where there is no Date to read one with, a date is still known by its tag, and serializing it says why not
-      if (getTime === undefined ? label === "Date" : is_(getTime, value)) return "date"
-    }
-    // The prototype itself answers for a source, as a RegExp does
-    if (may("RegExp") && value !== RegExp.prototype && is_(regExpSource, value)) return "regexp"
     // Answers for anything, without throwing
     if (isError(value)) return "error"
-    if (may("WeakMap") && is_(weakMapHas, value)) return "weakmap"
-    if (may("WeakSet") && is_(weakSetHas, value)) return "weakset"
+    const prototype = prototypeOf(value)
+    if (prototype === null) return isForeignWindow(value) ? "window" : "object"
+    if ("nodeType" in prototype && isNode(value)) return "node"
+    if ("size" in prototype && "set" in prototype && holds(mapSize, value, "Map")) return "map"
+    if ("size" in prototype && "add" in prototype && holds(setSize, value, "Set")) return "set"
+    if ("getTime" in prototype && holds(getTime, value, "Date")) return "date"
+    // The prototype itself answers for a source, as a RegExp does
+    if ("exec" in prototype && value !== regExpPrototype && holds(regExpSource, value, "RegExp")) return "regexp"
+    if ("has" in prototype && "set" in prototype && holds(weakMapHas, value, "WeakMap")) return "weakmap"
+    if ("has" in prototype && "add" in prototype && holds(weakSetHas, value, "WeakSet")) return "weakset"
+    const builtin = builtinOf(value)
+    const ownByProperties = builtin === undefined || language.includes(" " + builtin + " ")
     // A DataView is a view too, but crosses as an object
     if (isView(value) && builtin !== "DataView") return "typedarray"
-    if (may("ArrayBuffer") && is_(bufferLength, value)) return "arraybuffer"
+    if ("byteLength" in prototype && holds(bufferLength, value, "ArrayBuffer")) return "arraybuffer"
     const inherited = prototypeOf(value) && prototypeOf(prototypeOf(value))
     if (inherited === generatorPrototype) return "generator"
-    if (isForeignWindow(value)) return "window"
     // The browser's own objects, such as a URL, keep their fields in getters, so have no data of their own
     if (ownByProperties) return "object"
     switch (builtin) {
@@ -179,7 +202,7 @@ export const source = String.raw`(constructorOf) => {
       case "string": return { type: "string", value }
       case "boolean": return { type: "boolean", value }
       case "number": return { type: "number", value: number(value) }
-      case "bigint": return { type: "bigint", value: String(value) }
+      case "bigint": return { type: "bigint", value: "" + value }
       case "symbol": return { type: "symbol" }
       case "function": return { type: "function" }
     }
@@ -191,8 +214,15 @@ export const source = String.raw`(constructorOf) => {
         const time = apply(getTime, value, [])
         return { type, value: time !== time ? "Invalid Date" : apply(toISOString, value, []) }
       }
-      case "regexp":
-        return { type, value: { pattern: apply(regExpSource, value, []), flags: apply(regExpFlags, value, []) } }
+      case "regexp": {
+        const pattern = apply(regExpSource, value, [])
+        let flags = ""
+        for (let i = 0; i < flagGetters.length; i++) {
+          const get = flagGetters[i][1]
+          if (get !== undefined && apply(get, value, [])) flags += flagGetters[i][0]
+        }
+        return { type, value: { pattern, flags } }
+      }
       case "node":
         nodes[nodes.length] = value
         return { type, nodeIndex: nodes.length - 1, value: describe(value) }

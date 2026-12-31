@@ -611,7 +611,27 @@ describe("Evaluation argument reconstruction", () => {
     assert.deepStrictEqual(result.value, { type: "regexp", value: { pattern: "x", flags: "g" } })
   })
 
-  it("runs a check that throws only on a value its built-in or tag says may be of that kind", () => {
+  it("counts every constructor of the language's, Intl's and WebAssembly's as one crossing by its own properties", () => {
+    const refused = runInNewContext(`(() => {
+      const helper = ${Utility.source}
+      const found = []
+      for (const space of [globalThis, Intl, WebAssembly]) {
+        for (const name of Object.getOwnPropertyNames(space)) {
+          const constructor = Object.getOwnPropertyDescriptor(space, name).value
+          if (typeof constructor !== "function" || !constructor.prototype) continue
+          // A promise crosses as one, and errors and typed arrays are told before their constructor's name is
+          if (constructor === Promise || /(Error|Array)$/.test(name) && name !== "Array") continue
+          const value = Object.create(constructor.prototype)
+          const kind = JSON.parse(helper.run(() => value, [], [], "value", false)).value.type
+          if (kind !== "object") found.push(name + ": " + kind)
+        }
+      }
+      return found
+    })()`)
+    assert.deepStrictEqual(Array.from(refused), [])
+  })
+
+  it("runs a check that throws only on a value that inherits a member of its kind", () => {
     const counts = runInNewContext(`(() => {
       let checks = 0
       const counted = (object, name, key) => {
@@ -643,10 +663,10 @@ describe("Evaluation argument reconstruction", () => {
       class Named extends Map {
         get [Symbol.toStringTag]() { return "Named" }
       }
-      const values = [{ a: 1 }, new Plain(), Object.create(null), new Map(), new Named()]
+      const values = [{ a: 1 }, { size: 1 }, new Plain(), Object.create(null), new Map(), new Named(), new Set()]
       return values.map(run)
     })()`)
-    assert.deepStrictEqual(Array.from(counts), [0, 0, 0, 1, 1])
+    assert.deepStrictEqual(Array.from(counts), [0, 0, 0, 0, 1, 1, 1])
   })
 
   it("puts the handles passed after the arguments in place in a value, at any depth", () => {

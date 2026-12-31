@@ -99,6 +99,11 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
         Effect.gen(function*() {
           const page = yield* newPage
           const calls: Array<unknown> = []
+          // A binding takes its name from the built-in the next one's page side would read
+          yield* page.exposeBinding("Date", {
+            arguments: Schema.Tuple([Schema.Unknown]),
+            result: Schema.Undefined
+          }, () => Effect.succeed(undefined))
           yield* page.exposeBinding("String", {
             arguments: Schema.Tuple([Schema.Unknown]),
             result: Schema.Undefined
@@ -159,7 +164,8 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
               if (firefox) items.push(new global.SuppressedError(1, 2))
               return Promise.all(items.map((item) => global.readValue(item).catch((error: Error) => error.message)))
             }, name === "Firefox")
-            assert.deepStrictEqual(resources, name === "Firefox" ? [{}, {}, {}] : [{}, {}])
+            assert.deepStrictEqual(resources.slice(0, 2), [{}, {}])
+            if (name === "Firefox") assert.include(resources[2] as string, "args[0]")
           }
           // One tagged as a RegExp has no pattern, and the call made beside it still arrives
           const heard = yield* listening(page)

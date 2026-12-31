@@ -51,9 +51,17 @@ export const install = (
   const key = global.Symbol.for("strider.binding." + token)
   if (global[key] !== undefined) return
   const P = global.Promise
-  const E = global.Error
-  const isArray = global.Array.isArray
-  const ownKeys = global.Object.keys
+  // Where a binding took Error's name, the one a thrown error inherits from. A binding's function has no prototype
+  const E = global.Error?.prototype ? global.Error : (() => {
+    try {
+      return (null as any).message
+    } catch (error) {
+      return ({} as any).constructor.getPrototypeOf(({} as any).constructor.getPrototypeOf(error)).constructor
+    }
+  })()
+  // From literals, as a binding can take Array's name
+  const isArray = ([] as any).constructor.isArray
+  const ownKeys = ({} as any).constructor.keys
   const stringify = global.JSON.stringify.bind(global.JSON)
   const debug = global.console.debug.bind(global.console)
   // The constructors kept as the document started come first (engine.ts, keepConstructors)
@@ -133,7 +141,7 @@ export const install = (
     } catch (error) {
       let message = "The arguments couldn't be read"
       try {
-        message = String(error)
+        message = "" + error
       } catch {}
       return head + "null," + stringify(message) + "]"
     }
