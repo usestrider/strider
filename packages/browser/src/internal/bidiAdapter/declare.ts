@@ -62,31 +62,68 @@ const noSuchScript = (cause: Cause.Cause<Protocol.ProtocolError>) =>
   )
 
 /**
- * Removes the preload scripts, and sends again the removals Firefox never answered; returns the scripts it refused to
- * remove. A removal that gets no answer may or may not have taken effect, so its script is kept as unconfirmed rather
- * than registered, and for that script alone Firefox's "no such script" settles it as removed.
+ * Removes those of the installed preload scripts that `remove` picks, and sends again the removals Firefox never
+ * answered; returns the scripts still installed and recorded, in their order. A removal that gets no answer may or may
+ * not have taken effect, so its script is kept as unconfirmed rather than registered, and for that script alone
+ * Firefox's "no such script" settles it as removed.
+ *
+ * Firefox runs preload scripts in the order they were added, so they're removed last to first: what's left of the old
+ * ones is then the start of that order, and the new ones supply the rest. Once a removal fails, the scripts whose
+ * registrations are all `live` are left for the next write, so that none of them comes to run after one it came
+ * before. Each runs once in a document, so they do no harm.
  */
-const removePreloads = Effect.fnUntraced(function*(state: State, scripts: State["preloads"]) {
-  const retained: Array<State["preloads"][number]> = []
-  const unconfirmed: Array<Script.PreloadScript> = []
+const removePreloads = Effect.fnUntraced(function*(
+  state: State,
+  installed: State["preloads"],
+  remove: (script: State["preloads"][number]) => boolean,
+  live: ReadonlySet<Adapter.RegistrationId>
+) {
   const pending = state.unconfirmedPreloads
+  const removals = [
+    ...pending.map((script) => ({ script, entry: undefined })),
+    ...installed.filter(remove).reverse().map((entry) => ({ script: entry.script, entry }))
+  ]
+  const wanted = (entry: State["preloads"][number] | undefined) =>
+    entry !== undefined && (entry.owners ?? [entry.declaration]).every((owner) => live.has(owner))
+  const settled = (entry: State["preloads"][number] | undefined, cause: Cause.Cause<Protocol.ProtocolError>) =>
+    entry === undefined && noSuchScript(cause)
+  let stopped = false
   // One budget for the whole loop: a stalled browser cannot hold an operation five seconds per preload.
   const exits = yield* Cleanup.boundedEach(
-    [...pending, ...scripts.map(({ script }) => script)],
-    (script) => state.send(Script.removePreloadScript({ script }))
+    removals,
+    ({ entry, script }) =>
+      Effect.suspend(() =>
+        stopped && wanted(entry) ? Effect.void : state.send(Script.removePreloadScript({ script })).pipe(
+          Effect.onExit((exit) =>
+            Effect.sync(() => {
+              if (Exit.isFailure(exit) && !settled(entry, exit.cause)) stopped = true
+            })
+          )
+        )
+      )
   )
+  const gone = new Set<State["preloads"][number]>()
+  const unconfirmed: Array<Script.PreloadScript> = []
+  let failed = false
   for (const [index, exit] of exits.entries()) {
-    if (Exit.isSuccess(exit)) continue
-    const entry = index < pending.length ? undefined : scripts[index - pending.length]!
-    if (entry === undefined && noSuchScript(exit.cause)) continue
-    if (entry === undefined || unanswered(exit.cause)) unconfirmed.push(entry?.script ?? pending[index]!)
-    else retained.push(entry)
+    const { entry, script } = removals[index]!
+    // Not sent, whatever became of the budget
+    if (failed && wanted(entry)) continue
+    if (Exit.isSuccess(exit) || settled(entry, exit.cause)) {
+      if (entry !== undefined) gone.add(entry)
+      continue
+    }
+    failed = true
+    if (entry === undefined || unanswered(exit.cause)) {
+      unconfirmed.push(script)
+      if (entry !== undefined) gone.add(entry)
+    }
     yield* Cleanup.report(Effect.failCause(exit.cause), "BiDi preload cleanup could not confirm removal").pipe(
       Effect.catchCause((cause) => Effect.logWarning("BiDi preload cleanup failed", cause))
     )
   }
   state.unconfirmedPreloads = unconfirmed
-  return retained
+  return installed.filter((entry) => !gone.has(entry))
 })
 
 /** The key a session's preload scripts keep a document's record under, made once per session. */
@@ -187,7 +224,7 @@ const preload = (key: string, id: Adapter.RegistrationId, source: string, after:
 /**
  * Registers the preload scripts for the scopes in order, environment phase first and broader scopes first. Any
  * change registers them all again, which only affects documents created after it. The new ones are added before the
- * old are removed, so no document misses a script, and a script runs once in a document that runs both.
+ * old are removed, last to first, so no document misses a script, and a script runs once in a document that runs both.
  */
 const reconcileScripts = Effect.fnUntraced(function*(state: State, declaring?: Adapter.RegistrationId) {
   const entries = state.registry.all()
@@ -238,19 +275,22 @@ const reconcileScripts = Effect.fnUntraced(function*(state: State, declaring?: A
       if (Option.isSome(added)) next.push({ script: added.value.script, declaration: entry.id })
     }
   }).pipe(Effect.exit)
+  const live = new Set(state.registry.all().map((entry) => entry.id))
   if (Exit.isFailure(installed)) {
-    // A failed addition must preserve old survivors, but never preserve a removed declaration.
-    const desired = new Set(state.registry.all().map((entry) => entry.id))
-    const retained = previous.filter((script) =>
-      (script.owners ?? [script.declaration]).every((owner) => desired.has(owner))
+    // A failed addition must preserve old survivors, but never preserve a removed declaration, nor the one it was
+    // declaring.
+    if (declaring !== undefined) live.delete(declaring)
+    const added = new Set(next)
+    state.preloads = yield* removePreloads(
+      state,
+      [...previous, ...next],
+      (script) => added.has(script) || (script.owners ?? [script.declaration]).some((owner) => !live.has(owner)),
+      live
     )
-    const obsolete = previous.filter((script) =>
-      (script.owners ?? [script.declaration]).some((owner) => !desired.has(owner))
-    )
-    state.preloads = [...retained, ...yield* removePreloads(state, [...next, ...obsolete])]
     return yield* Effect.failCause(installed.cause)
   }
-  state.preloads = [...next, ...yield* removePreloads(state, previous)]
+  const replaced = new Set(previous)
+  state.preloads = yield* removePreloads(state, [...previous, ...next], (script) => replaced.has(script), live)
 }, Effect.uninterruptible)
 
 const applyScripts = Effect.fnUntraced(function*(state: State, declaring?: Adapter.RegistrationId) {

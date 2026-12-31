@@ -11973,6 +11973,106 @@ it.effect("keeps the order of scripts in a document opened between Firefox prelo
     assert.deepStrictEqual(orders, orders.map(() => "ab"))
   }))
 
+// A browser that keeps preload scripts in the order they were added, and runs them in a fresh document after each
+// command while `watch` is set. A removal `unanswered` picks is left undone, and gets no reply.
+const preloadBrowser = (unanswered: (source: string) => boolean = () => false) => {
+  const native = new Map<string, string>()
+  const orders: Array<string> = []
+  const browser = { orders, watch: false, open: () => "" }
+  let serial = 0
+  browser.open = () => {
+    const routing = { dispatch: () => {}, retain: () => {} }
+    const document = vm.createContext({
+      order: "",
+      // What a routing preload asks for a shim already in the document
+      WebSocket: function() {
+        return routing
+      }
+    })
+    for (const source of native.values()) vm.runInContext(`(${source})()`, document)
+    return String(document.order)
+  }
+  const root = {
+    // What a route's host bridge listens with
+    subscribe: () => Effect.succeed(Stream.empty),
+    send: (command: Protocol.Command<string, unknown, unknown>) =>
+      Effect.suspend(() => {
+        const params = command.params as { functionDeclaration: string; script: string }
+        let script = ""
+        if (command.method === "script.addPreloadScript") {
+          script = `P${++serial}`
+          native.set(script, params.functionDeclaration)
+        } else if (command.method === "script.removePreloadScript") {
+          if (unanswered(native.get(params.script)!)) {
+            return Effect.fail(
+              new Protocol.ProtocolError({
+                reason: new Protocol.NoReply({ method: command.method, timeout: Duration.seconds(5) })
+              })
+            )
+          }
+          native.delete(params.script)
+        }
+        if (browser.watch) orders.push(browser.open())
+        return Effect.succeed({ script })
+      })
+  } as unknown as ProtocolClient.Session
+  return { browser, root }
+}
+
+const appends = (letter: string) => preload(`globalThis.order += '${letter}'`)
+
+it.effect("keeps the order of scripts where a Firefox preload removal goes unanswered", () =>
+  Effect.gen(function*() {
+    let silent = false
+    const { browser, root } = preloadBrowser((source) => silent && source.includes("+= 'b'"))
+    const { state, page } = yield* withPage({}, {}, root)
+    const scope = { _tag: "Page", page: page.id } as const
+    yield* Declare.declare(state, { _tag: "UserContext", context: page.context.id }, appends("a"))
+    yield* Declare.declare(state, scope, appends("b"))
+    yield* Declare.declare(state, scope, appends("c"))
+    silent = true
+    browser.watch = true
+    yield* Declare.declare(state, scope, preload("globalThis.other = 1"))
+    assert.strictEqual(browser.open(), "abc")
+    assert.lengthOf(state.unconfirmedPreloads, 1)
+    silent = false
+    yield* Declare.declare(state, scope, preload("globalThis.other = 2"))
+    assert.strictEqual(browser.open(), "abc")
+    assert.lengthOf(state.unconfirmedPreloads, 0)
+    assert.lengthOf(state.preloads, 5)
+    assert.deepStrictEqual(browser.orders, browser.orders.map(() => "abc"))
+  }))
+
+it.effect("runs a kept context route before a page's script while another route is released", () =>
+  Effect.gen(function*() {
+    const { browser, root } = preloadBrowser()
+    const { state, page } = yield* withPage({}, {}, root)
+    const context = { _tag: "UserContext", context: page.context.id } as const
+    const bridges = yield* Scope.make()
+    const route = (letter: string): Adapter.Declaration => ({
+      ...appends(letter),
+      source: `__strider_webSocketRouting__ ??= null; globalThis.order += '${letter}';`,
+      hostBridge: {
+        name: `bridge-${letter}`,
+        token: letter,
+        scope: bridges,
+        captured: () => Effect.void,
+        receive: () => false,
+        ended: () => {},
+        failed: () => {}
+      } as unknown as Adapter.HostBridge
+    } as Adapter.Declaration)
+    const released = yield* Scope.make()
+    yield* Declare.declare(state, context, route("k"))
+    yield* Declare.declare(state, context, route("r")).pipe(Scope.provide(released))
+    yield* Declare.declare(state, { _tag: "Page", page: page.id }, appends("p"))
+    browser.watch = true
+    yield* Scope.close(released, Exit.void)
+    assert.isNotEmpty(browser.orders)
+    for (const order of browser.orders) assert.isBelow(order.indexOf("k"), order.indexOf("p"), order)
+    assert.strictEqual(browser.open(), "kp")
+  }))
+
 it.effect("serializes overlapping preload addition and removal against the latest registry", () =>
   Effect.gen(function*() {
     const entered = yield* Deferred.make<void>()
