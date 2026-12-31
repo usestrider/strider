@@ -26805,12 +26805,16 @@ describe("CDP records of requests with no reported end", () => {
   it.effect("stops counting requests forgotten between stream writes as body collection starts", () =>
     withProtocolScheduler((drain) =>
       Effect.gen(function*() {
+        const writing = yield* Deferred.make<void>()
         const release = yield* Deferred.make<void>()
         const wire = {
           ...session,
           drainObserved: Effect.void,
           start: () =>
-            Deferred.await(release).pipe(Effect.as(Effect.succeed({ result: { bufferedData: "" }, received: 1 })))
+            Deferred.succeed(writing, undefined).pipe(
+              Effect.andThen(Deferred.await(release)),
+              Effect.as(Effect.succeed({ result: { bufferedData: "" }, received: 1 }))
+            )
         } as unknown as ProtocolClient.Session
         const { commit, event, handlers, page, state, target } = yield* left(wire)
         for (const requestId of ["first", "second"]) {
@@ -26823,7 +26827,7 @@ describe("CDP records of requests with no reported end", () => {
         assert.strictEqual(state.requests.size, 2)
         state.registry.add({ _tag: "Page", page: page.id }, heldBodies(1024), state.ids.registration())
         const collecting = yield* Declare.reconcileTarget(state, target, page).pipe(Effect.forkChild)
-        yield* drain
+        yield* Deferred.await(writing)
         for (const requestId of ["a", "b"]) {
           handlers.apply("Network.requestWillBeSent", { ...sent(origin), loaderId: "L2", requestId }, event)
           handlers.apply("Network.loadingFinished", { requestId, timestamp: 2, encodedDataLength: 0 }, event)
