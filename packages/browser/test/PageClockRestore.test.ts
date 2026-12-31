@@ -237,6 +237,23 @@ describe("PageClock restore", () => {
       assert.strictEqual(document.run("order.join()"), "first,second")
     })))
 
+  it.effect("fires an overdue interval once when a clock installed again while cached hasn't moved", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const { cache, clock, document, restore } = setup()
+      // As in a cached document, no timer of the page's runs until the restore
+      document.run("const later = setTimeout; globalThis.setTimeout = (f, ms) => ms === 0 ? later(f, 0) : 0")
+      const first = yield* clock.install(fixed)
+      document.run("var count = 0; setInterval(() => count++, 50)")
+      yield* cache
+      yield* real
+      yield* first.remove
+      yield* clock.install(controlled)
+      yield* restore
+      assert.strictEqual(document.run("count"), 1)
+      yield* clock.adjust(50)
+      assert.strictEqual(document.run("count"), 2)
+    })))
+
   it.effect("pauses a cached document's running clock, performance.now() carrying on", () =>
     Effect.scoped(Effect.gen(function*() {
       const { cache, clock, document, restore } = setup()
