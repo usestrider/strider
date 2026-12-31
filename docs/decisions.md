@@ -363,6 +363,13 @@ has to end it. But a page the browser doesn't identify as a popup may wait as lo
 context, as any new page on stock WebKit may. Rejected: giving setup the operation's deadline in place of
 `CommandTimeout`, which would give a first tab less time after a short launch than it has otherwise.
 
+A tab or iframe already running when Strider attaches waits for its setup until it answers or ends, whatever
+`CommandTimeout` is. A dialog or a busy script blocks its renderer for as long as it lasts, and nothing attaches to a
+target again once its setup is given up, so a limit loses a healthy tab for good. Calls on it time out meanwhile,
+saying it hasn't answered. The events held for it are capped, and the connect's handshake and the service and shared
+workers it waits for keep the limit, so the connect still ends. Rejected: a longer limit, which only moves the point
+at which the tab is lost.
+
 **Late resources are released.** When a caller stops waiting for a resource-producing protocol command, the
 library uses the protocol client's default late handler to release any resource the reply returns. BiDi script
 success and exception handles are disowned in the realm named by the reply. Consumed successful handles keep their normal

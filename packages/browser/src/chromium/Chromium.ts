@@ -287,7 +287,10 @@ export const layerConfig = (
  *
  * **Gotchas**
  *
- * Only the lookup goes through the proxy: the WebSocket it names is connected to directly.
+ * - Only the lookup goes through the proxy: the WebSocket it names is connected to directly.
+ * - A tab or cross-site iframe that has a dialog open, or a script busy, as Strider connects answers nothing until
+ *   that ends. It stays listed however long that takes, calls on it fail with `Timeout` until then, and it works
+ *   afterwards. A dialog that was already open isn't reported, so no `Dialog.handle` handler answers it.
  *
  * **Example** (Inspecting a tab of a browser started with `--remote-debugging-port=9222`)
  *
