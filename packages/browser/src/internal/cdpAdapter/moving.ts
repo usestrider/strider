@@ -119,8 +119,9 @@ export const answered = (state: State, requestId: string): void => {
 }
 
 /**
- * A request reported failed, which no redirect follows. The report can be of a renderer's abort that comes before the
- * browser's session pauses the request, so its pause on its own session stays remembered.
+ * A request that is over, which no redirect follows: one reported failed, unless the page aborted it with a carried
+ * header change, which waits until Chromium no longer has it (`carried.ts`). The report can be of a renderer's abort
+ * that comes before the browser's session pauses the request, so its pause on its own session stays remembered.
  */
 export const failed = (state: State, requestId: string): void => {
   if (state.moves.size === 0) return
