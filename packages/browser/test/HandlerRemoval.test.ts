@@ -587,3 +587,42 @@ it.effect("frees the name after interrupting binding registration and closing it
     answers,
     { capture: false }
   ))
+
+it.effect("finishes removal from a connection scope finalizer as the browser closes during a removal", () =>
+  Effect.gen(function*() {
+    const done = yield* Deferred.make<void>()
+    const asked = yield* Deferred.make<void>()
+    const ready = yield* Deferred.make<void>()
+    const run = yield* harness(
+      (getBridge) =>
+        Effect.gen(function*() {
+          const context = yield* Browser.newContext()
+          const route: { readonly remove: Effect.Effect<void> } = yield* context.routeWebSocket("**", (socket) =>
+            socket.open({}).pipe(Effect.tap(() =>
+              Effect.gen(function*() {
+                yield* Scope.addFinalizer(
+                  yield* Effect.scope,
+                  Effect.suspend(() =>
+                    route.remove
+                  ).pipe(Effect.andThen(Deferred.succeed(done, undefined)))
+                )
+                yield* Deferred.succeed(ready, undefined)
+              })
+            )), { implementation: "script" })
+          connect(getBridge())
+          yield* Deferred.await(ready)
+          yield* Effect.forkChild(route.remove, { startImmediately: true })
+          // The removal is taking the script out of the realm, which doesn't answer
+          yield* Deferred.await(asked)
+        }),
+      () =>
+        Deferred.isDoneUnsafe(ready)
+          ? Effect.void.pipe(Effect.andThen(Deferred.succeed(asked, undefined)), Effect.andThen(Effect.never))
+          : Effect.succeed({ _tag: "Value" as const, value: { type: "undefined" as const } })
+    ).pipe(Effect.scoped, Effect.forkDetach)
+    yield* Deferred.await(asked)
+    yield* settle
+    assert.isDefined(run.pollUnsafe(), "the connection scope finalizer and removal are waiting for each other")
+    yield* Fiber.join(run)
+    yield* Deferred.await(done)
+  }))
