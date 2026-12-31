@@ -2755,8 +2755,9 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
                 const response = yield* Effect.promise(() => held)
                 const end = yield* NetworkRequest.end(page, yield* sent)
                 yield* page.goto(`${origin}/other`, { waitUntil: "load" })
-                assert.strictEqual(Option.getOrThrow(yield* page.back())._tag, "Restored")
+                // Answered while the page is cached, where the iframe has a session only for the request in flight
                 response.end("answered")
+                assert.strictEqual(Option.getOrThrow(yield* page.back())._tag, "Restored")
                 yield* Expect.toHaveText(page.frame(page.locator("iframe")).locator("body"), "answered")
                 assert.strictEqual((yield* end.pipe(Deadline.within("5 seconds")))._tag, "Finished")
               }))
