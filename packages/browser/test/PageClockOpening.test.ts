@@ -1,0 +1,197 @@
+/**
+ * What a document that opens, or is first listed, while a clock operation runs gets of the clock, without a browser:
+ * each document is a JavaScript realm of its own, which the clock's scripts run in.
+ */
+import { assert, describe, it } from "@effect/vitest"
+import * as Effect from "effect/Effect"
+import * as Option from "effect/Option"
+import * as vm from "node:vm"
+import { AdapterError } from "../src/internal/adapter.ts"
+import * as Clock from "../src/internal/clock.ts"
+import type * as Model from "../src/internal/model.ts"
+import type * as Runtime from "../src/internal/runtime.ts"
+import * as PageClock from "../src/PageClock.ts"
+import * as Reason from "../src/Reason.ts"
+
+/** A page whose documents start with the init scripts declared when they open. */
+const setup = () => {
+  /** The declared init scripts, oldest first. */
+  const scripts = new Map<object, string>()
+  const documents = new Map<string, (source: string) => any>()
+  const listed: Array<string> = []
+  const hooks: {
+    declaring?: ((register: () => void) => Effect.Effect<void, AdapterError>) | undefined
+    evaluating?: (() => void) | undefined
+  } = {}
+  /** Opens a document, and gives what `Date.now()` read in its first script. */
+  const open = (id: string, options?: { readonly listed?: boolean }): number => {
+    class Performance {
+      now() {
+        return globalThis.performance.now()
+      }
+      get timeOrigin() {
+        return globalThis.performance.timeOrigin
+      }
+    }
+    const context = vm.createContext({
+      setTimeout,
+      clearTimeout,
+      setInterval,
+      clearInterval,
+      MessageChannel,
+      performance: new Performance(),
+      reportError: () => {},
+      open,
+      list: (document: string) => listed.push(document)
+    })
+    const run = (source: string) => vm.runInContext(source, context)
+    documents.set(id, run)
+    for (const script of scripts.values()) run(script)
+    if (options?.listed !== false) listed.push(id)
+    return run("Date.now()")
+  }
+  const adapter = {
+    info: { product: "Fake", protocol: "fake" },
+    declare: (_scope: unknown, declaration: { readonly source: string }) => {
+      const key = {}
+      const register = () => scripts.set(key, declaration.source)
+      return Effect.addFinalizer(() => Effect.sync(() => scripts.delete(key))).pipe(
+        Effect.andThen(Effect.suspend(() => hooks.declaring?.(register) ?? Effect.sync(register)))
+      )
+    },
+    realm: (id: string) => Effect.succeed(id),
+    evaluate: (id: string, options: { readonly functionDeclaration: string; readonly awaitPromise: boolean }) =>
+      Effect.promise(async () => {
+        hooks.evaluating?.()
+        const result = documents.get(id)!(`(${options.functionDeclaration})()`)
+        const value = options.awaitPromise ? await result : "sent"
+        return { _tag: "Value", value: { type: "string", value } }
+      })
+  }
+  const runtime = {
+    model: { adapter, inPage: (_page: unknown, effect: unknown) => effect },
+    timelines: Clock.makeTimelines()
+  } as unknown as Runtime.Runtime
+  const page = {
+    contextEntry: {},
+    state: {
+      get: Effect.sync(() => ({
+        status: { _tag: "Open", document: { id: listed[0] }, url: listed[0] },
+        frames: listed.slice(1).map((id) => ({ document: Option.some(id), url: id })),
+        workers: []
+      }))
+    }
+  } as unknown as Model.PageEntry
+  const clock = Clock.make({
+    runtime,
+    scope: { _tag: "Browser" },
+    pages: () => [page],
+    name: "clock",
+    conflicting: Option.none
+  }, page)
+  open("main")
+  return {
+    clock,
+    hooks,
+    open,
+    list: (id: string) => {
+      if (!listed.includes(id)) listed.push(id)
+    },
+    run: <A = unknown>(id: string, source: string): A => documents.get(id)!(source) as A
+  }
+}
+
+const real = (millis: number) => Effect.promise(() => new Promise((resolve) => setTimeout(resolve, millis)))
+
+const operations = [
+  { name: "adjust", mode: { mode: "controlled", at: 1000 }, run: (c: PageClock.PageClock) => c.adjust(1000) },
+  { name: "setTime", mode: { mode: "controlled", at: 1000 }, run: (c: PageClock.PageClock) => c.setTime(2000) },
+  { name: "pauseAt", mode: { mode: "controlled", at: 1000 }, run: (c: PageClock.PageClock) => c.pauseAt(2000) }
+] as const
+
+describe("PageClock and documents that open during an operation", () => {
+  for (const operation of operations) {
+    it.effect(`starts a document a timer opens during ${operation.name} at the operation's time`, () =>
+      Effect.scoped(Effect.gen(function*() {
+        const { clock, run } = setup()
+        yield* clock.install(operation.mode)
+        run("main", "var first; setTimeout(() => { first = open('frame') }, 500)")
+        yield* operation.run(clock)
+        assert.deepStrictEqual([run("main", "first"), run("frame", "Date.now()")], [2000, 2000])
+      })))
+  }
+
+  it.effect("moves a document that has both the new script and the operation once", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const { clock, hooks, open, run } = setup()
+      yield* clock.install({ mode: "controlled", at: 1000 })
+      hooks.declaring = (register) =>
+        Effect.sync(() => {
+          register()
+          open("frame")
+        })
+      yield* clock.adjust(1000)
+      assert.strictEqual(run("frame", "Date.now()"), 2000)
+    })))
+
+  it.effect("moves a document that opened while the declaration was pending", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const { clock, hooks, open, run } = setup()
+      yield* clock.install({ mode: "controlled", at: 1000 })
+      hooks.declaring = (register) =>
+        Effect.sync(() => {
+          open("frame")
+          register()
+        })
+      yield* clock.adjust(1000)
+      assert.strictEqual(run("frame", "Date.now()"), 2000)
+    })))
+
+  it.effect("brings a document listed only after the operation was sent to it, and reports its timer's error", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const { clock, open, run } = setup()
+      yield* clock.install({ mode: "controlled", at: 1000 })
+      open("frame", { listed: false })
+      run("frame", "setTimeout(() => { throw new Error('late') }, 500)")
+      run("main", "setTimeout(() => list('frame'), 500)")
+      const error = yield* Effect.flip(clock.adjust(1000))
+      assert(PageClock.isPageClockError(error) && error.reason._tag === "EvaluationThrown", String(error))
+      assert.strictEqual(run("frame", "Date.now()"), 2000)
+    })))
+
+  it.effect("installs in a document listed only after the install was sent to the others", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const { clock, hooks, list, open, run } = setup()
+      open("frame", { listed: false })
+      // The frame is listed once the others have been sent the install
+      hooks.evaluating = () => list("frame")
+      yield* clock.install({ mode: "controlled", at: 1000 })
+      assert.strictEqual(run("frame", "Date.now()"), 1000)
+    })))
+
+  it.effect("moves the open documents though the declaration fails", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const { clock, hooks, run } = setup()
+      yield* clock.install({ mode: "controlled", at: 1000 })
+      hooks.declaring = () =>
+        Effect.fail(
+          new AdapterError({
+            reason: new Reason.BackendFailure({ kind: "Rejected", method: "declare", hint: "no" })
+          })
+        )
+      const error = yield* Effect.flip(clock.adjust(1000))
+      assert(PageClock.isPageClockError(error) && error.reason._tag === "BackendFailure", String(error))
+      assert.strictEqual(run("main", "Date.now()"), 2000)
+    })))
+
+  it.effect("resumes an open document where a new one starts, after a slow declaration", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const { clock, hooks, open, run } = setup()
+      yield* clock.install({ mode: "controlled", at: 1000 })
+      hooks.declaring = (register) => real(300).pipe(Effect.andThen(Effect.sync(register)))
+      yield* clock.resume
+      open("frame")
+      const behind = run<number>("frame", "Date.now()") - run<number>("main", "Date.now()")
+      assert(Math.abs(behind) < 150, String(behind))
+    })))
+})
