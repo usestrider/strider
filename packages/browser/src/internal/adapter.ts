@@ -563,6 +563,13 @@ export type Sink = (fact: Fact) => Effect.Effect<void>
 
 // ── Remote values (WebDriver BiDi, script.RemoteValue) ────────────────────────────────────────────────────
 
+/**
+ * Names an object that a reply holds in several places, as BiDi's `internalId`, CDP's `weakLocalObjectReference`, and
+ * the page's serializer do. Its contents, `value`, are at one of those places, and at none where the object was cut off
+ * by the depth limit. It is unique within one reply.
+ */
+export type Reference = string | number
+
 /** A value in a realm, serialized as WebDriver BiDi serializes it. */
 export type RemoteValue =
   | { readonly type: "undefined" }
@@ -574,23 +581,27 @@ export type RemoteValue =
   | {
     readonly type: "array" | "set" | "nodelist" | "htmlcollection"
     readonly handle?: HandleId | undefined
+    readonly ref?: Reference | undefined
     readonly value?: ReadonlyArray<RemoteValue> | undefined
   }
   | {
     readonly type: "object" | "map"
     readonly handle?: HandleId | undefined
+    readonly ref?: Reference | undefined
     readonly value?: ReadonlyArray<readonly [RemoteValue | string, RemoteValue]> | undefined
   }
   | {
     readonly type: "regexp"
     readonly handle?: HandleId | undefined
-    readonly value: { readonly pattern: string; readonly flags?: string | undefined }
+    readonly ref?: Reference | undefined
+    readonly value?: { readonly pattern: string; readonly flags?: string | undefined } | undefined
   }
   | {
     readonly type: "date"
     readonly handle?: HandleId | undefined
+    readonly ref?: Reference | undefined
     /** The date's text, or its time in milliseconds, as the page's serializer sends it. */
-    readonly value: string | number
+    readonly value?: string | number | undefined
   }
   | {
     readonly type: "node"

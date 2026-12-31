@@ -2353,11 +2353,17 @@ export const contents = (
               /a/g,
               /a/g
             ])
-            for (const at of [0, 2, 4, 6]) assert.strictEqual(held[at], held[at + 1])
+            for (const at of [0, 2, 4, 6]) {
+              assert.strictEqual(held[at], held[at + 1])
+            }
             // The only contents are in the key of a map entry that is left out
             const dropped = yield* evaluate(() => {
               const object = { a: 1 }
-              return { m: new Map([[object, () => 1]]), y: object } as unknown
+              return {
+                m: new Map([[object, () =>
+                  1]]),
+                y: object
+              } as unknown
             })
             assert.deepStrictEqual(dropped, { m: new Map(), y: { a: 1 } })
             for (
@@ -3360,10 +3366,18 @@ register(function (self, n) {
               "hello!"
             )
             assert.strictEqual(
-              yield* page.locator("#x").evaluate((element) => Number((element as HTMLElement).dataset["n"]) * 2),
+              yield* page.locator("#x").evaluate((element) =>
+                Number((element as HTMLElement).dataset["n"]) * 2
+              ),
               6
             )
-            const missing = reasonOf(yield* Effect.exit(page.locator("#nothing").evaluate((element) => element.id)))
+            const missing = reasonOf(
+              yield* Effect.exit(
+                page.locator("#nothing").evaluate((element) =>
+                  element.id
+                )
+              )
+            )
             assert.strictEqual((missing as unknown as Locator.LocatorError).reason._tag, "NoMatch")
             const several = reasonOf(yield* Effect.exit(page.locator("p").evaluate((element) => element.id)))
             assert.strictEqual((several as unknown as Locator.LocatorError).reason._tag, "StrictViolation")
@@ -3443,9 +3457,7 @@ register(function (self, n) {
                     (window as { flag?: boolean }).flag = true, 300)
                   return false
                 })
-                : page.evaluateInMainWorld(() =>
-                  (window as { flag?: boolean }).flag === true
-                )
+                : page.evaluateInMainWorld(() => (window as { flag?: boolean }).flag === true)
             )
             yield* Expect.that(flag, Condition.make("set", (set: boolean) => set)).pipe(
               Expect.withChecks(Expect.Checks.animationFrame(page)),
@@ -3518,7 +3530,8 @@ register(function (self, n) {
             // The watches it armed can't be released behind the dialog, and the expectation doesn't wait for them
             yield* Expect.that(
               ready,
-              Condition.make("ready", (value: boolean) => value)
+              Condition.make("ready", (value: boolean) =>
+                value)
             ).pipe(
               Expect.withChecks(Expect.Checks.mutation(page)),
               Deadline.within("1 second"),
