@@ -355,6 +355,10 @@ export const layerConfig = (
  * - After a failed load, when the browser shows an error page, at `about:blank`, it is the failed navigation's document.
  * - `screenshot` writes PNG, and JPEG or WebP re-encoded from it in the page by WebKit's own encoder.
  * - An `alert` the page opens stops its scripts, unreported, until a person dismisses it.
+ * - A page that has an `alert` open, or a script busy, as Strider attaches answers nothing until that ends. It stays
+ *   listed however long that takes and works afterwards. Until then, calls that wait for it, such as evaluations,
+ *   navigations, and `page.url.waitFor`, fail with `Timeout`; `control`, listing frames, and some locator reads don't
+ *   wait; and reading `page.url` or `page.status` directly waits with no deadline.
  * - Safari's inspector, and proxies to it such as ios-webkit-debug-proxy, list their pages in a format Strider
  *   doesn't read.
  *

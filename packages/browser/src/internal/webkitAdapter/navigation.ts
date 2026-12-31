@@ -16,6 +16,7 @@ import * as Page from "../../webkit-stock-protocol/Page.ts"
 import * as Runtime from "../../webkit-stock-protocol/Runtime.ts"
 import type * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
+import * as SetupWait from "../setupWait.ts"
 import { realmFor } from "./evaluation.ts"
 import { beforeNavigation } from "./network.ts"
 import {
@@ -152,7 +153,10 @@ export const navigateByScript = Effect.fnUntraced(function*(
   }
   const frame = yield* frameById(state, navigable)
   // The page's document is known once its first snapshot is in
-  yield* Deferred.await(frame.page.ready)
+  const opened = Deferred.await(frame.page.ready)
+  yield* frame.page.setupUntil === SetupWait.untilEnded && !Deferred.isDoneUnsafe(frame.page.ready)
+    ? SetupWait.awaitingAttached(opened)
+    : opened
   const retention = beforeNavigation(state, frame.page)
   if (retention !== undefined) yield* retention
   if (frame.document === undefined) {

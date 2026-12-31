@@ -1279,6 +1279,7 @@ export const make = Effect.fnUntraced(function*(options: {
             closed: yield* Deferred.make<Target.CloseReason>(),
             input: yield* Semaphore.make(1),
             inputGuard: { holds: 0, broken: false, pending: new Set() },
+            running: fact.running === true,
             inputState: Input.make(),
             frameRefs: { numbers: new Map(), last: 0 },
             navigated: Events.navigated(),
@@ -1332,6 +1333,11 @@ export const make = Effect.fnUntraced(function*(options: {
           // Never published: a page that failed to initialize is not reported usable, and what it did meanwhile
           // goes with it. A wait on its opener's popups dies with the failure rather than wait for a popup that
           // will never come
+          // A listed page stays listed, and what waits for it to open fails with this instead
+          const listed = pages.get(fact.page)
+          if (listed !== undefined) {
+            yield* update(listed.state, (state) => ({ ...state, failed: fact.description }))
+          }
           const held = heldPages.get(fact.page)
           if (held === undefined || held.failed) return
           held.failed = true
@@ -1344,6 +1350,15 @@ export const make = Effect.fnUntraced(function*(options: {
               failure: fact.description
             })
           }
+          return
+        }
+        case "FramePending": {
+          const page = frames.get(fact.frame)
+          if (page === undefined) return
+          yield* update(page.state, (state) => ({
+            ...state,
+            frames: state.frames.map((each) => each.id === fact.frame ? { ...each, running: fact.pending } : each)
+          }))
           return
         }
         case "FrameAdded": {

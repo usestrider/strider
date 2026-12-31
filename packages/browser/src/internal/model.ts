@@ -435,6 +435,8 @@ export interface FrameEntry {
   readonly id: Target.NavigableId
   readonly parent: Target.NavigableId
   readonly document: Option.Option<Target.DocumentId>
+  /** Set while a frame attached while already running hasn't answered its setup, and that setup hasn't ended. */
+  readonly running?: boolean | undefined
   readonly url: Url.Url
   /** Its name, as the backend reported it with its current document. */
   readonly name: Option.Option<string>
@@ -480,6 +482,8 @@ export interface PageState {
   /** Active dialog details, independent of the bounded event history. */
   readonly dialog: Option.Option<PromptEvent>
   readonly status: PageStatus
+  /** Why a page still opening never will. */
+  readonly failed?: string | undefined
   /** Its frames, in the order they were added, as `page.frames` shows them under the page. */
   readonly frames: ReadonlyArray<FrameEntry>
   /** Its dedicated workers. */
@@ -517,6 +521,8 @@ export interface PageEntry {
   readonly closed: Deferred.Deferred<Target.CloseReason>
   /** Input to one page is serialized (CONCEPTS.md §5). */
   readonly input: Semaphore.Semaphore
+  /** Attached while already running, so it may be blocked and stay opening until it answers. */
+  readonly running: boolean
   /** Fill-guard cleanup holds and failure state guarding `input` across pending navigations. */
   readonly inputGuard: InputGuardState
   /**

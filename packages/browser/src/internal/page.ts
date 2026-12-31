@@ -87,6 +87,10 @@ const opened = ({ status }: Model.PageState): Option.Option<Page.Status> =>
         : { _tag: "Closed", reason: status.reason }
     )
 
+/** Whether the page was attached while already running and hasn't answered its setup, which hasn't failed. */
+const unansweredPage = (entry: Model.PageEntry) => ({ failed, status }: Model.PageState) =>
+  entry.running && status._tag === "Opening" && failed === undefined
+
 const pageEnded = ({ status }: Model.PageState): Option.Option<Target.CloseReason> =>
   status._tag === "Closed" ? Option.some(status.reason) : Option.none()
 
@@ -129,6 +133,7 @@ const observeMembers = (owner: ObservedOwner) => {
     status: Watchable.make({
       ref: entry.state,
       project: opened,
+      unanswered: unansweredPage(entry),
       ended: pageEnded,
       target: { _tag: "Page", id: entry.id },
       operation: "Page.status.waitFor"
@@ -137,6 +142,7 @@ const observeMembers = (owner: ObservedOwner) => {
       Watchable.make({
         ref: entry.state,
         project: ({ status }: Model.PageState) => status._tag === "Opening" ? Option.none() : Option.some(status.url),
+        unanswered: unansweredPage(entry),
         ended: pageEnded,
         target: { _tag: "Page", id: entry.id },
         operation: "Page.url.waitFor"
@@ -218,6 +224,11 @@ export interface Driven<E> {
   readonly noun: string
   /** Run first: whether the handle's access still holds. */
   readonly check: Effect.Effect<void, Target.TargetGone | E>
+  /**
+   * Waits, before a navigation is sent, for a navigable that hasn't answered since Strider attached. Absent for a
+   * page, which the adapter waits for.
+   */
+  readonly answered?: Effect.Effect<void> | undefined
   /**
    * What a realm's end means for this navigable, when an evaluation fails because its realm went away: a frame's
    * removal, rather than its document's. `document` is the one this call's realm was found in. Absent for a page,
@@ -387,6 +398,7 @@ export const navigateIn = <E>(
     const record = yield* Operation.record
     const id = record.id
     const budget = record.budget
+    if (target.answered !== undefined) yield* record.bound(target.answered)
     const preset = yield* Diagnostics.CurrentPreset
     // The furthest stage the browser reported of a navigation, read at the deadline
     const stageOf = (navigation: PageNavigation.Id): Operation.TimeoutHint => {

@@ -208,6 +208,11 @@ const attached = (
           state.targetsById.get(info.openerId)?.page?.id ?? state.crashedTargets.get(info.openerId)?.id ??
             reserveId(state, info.openerId, id)
         )
+      const asked = !state.attachedAtConnect && info.openerId === undefined
+        ? state.setupWait.asked(context.id)
+        : Option.none()
+      // One a `newPage` may have asked for waits as long as that call, and no longer
+      const running = !params.waitingForDebugger && Option.isNone(asked)
       const page: PageEntry = {
         id,
         targetId: info.targetId,
@@ -219,7 +224,8 @@ const attached = (
         rendererChecked: Deferred.makeUnsafe(),
         closing: undefined,
         closeRequested: undefined,
-        ended: false
+        ended: false,
+        running
       }
       Object.assign(target, { page })
       state.targets.set(session, target)
@@ -239,13 +245,13 @@ const attached = (
           : info.openerId === undefined
           ? { _tag: "Created" }
           : { _tag: "Opened", opener: openerId },
-        url: Urls.reported(info.url)
+        url: Urls.reported(info.url),
+        ...(running ? { running } : {})
       })
-      const until = state.attachedAtConnect
-        ? state.setupWait.atLaunch()
-        : info.openerId === undefined
-        ? state.setupWait.asked(context.id)
-        : Option.none()
+      // Held for Strider, a page answers its setup; one already running may be blocked
+      const until = params.waitingForDebugger
+        ? (state.attachedAtConnect ? state.setupWait.atLaunch() : asked)
+        : Option.orElse(asked, () => state.setupWait.running())
       state.control.sync(
         session,
         SetupWait.syncUntil(until)(
@@ -297,8 +303,16 @@ const attached = (
       if (frame !== undefined) {
         frame.owner = target
         handOver(state, frame)
+        if (!params.waitingForDebugger) {
+          frame.pendingSetup = target
+          state.buffer.emit({ _tag: "FramePending", frame: frame.id, pending: true })
+        }
       }
-      const until = state.attachedAtConnect ? state.setupWait.atLaunch() : Option.none()
+      const until = !params.waitingForDebugger
+        ? state.setupWait.running()
+        : state.attachedAtConnect
+        ? state.setupWait.atLaunch()
+        : Option.none()
       state.control.sync(
         session,
         SetupWait.syncUntil(until)(gate(state, target, target.page, params.waitingForDebugger, false)),
@@ -940,7 +954,16 @@ const crashed = (state: State, target: TargetEntry, evidence: string, received: 
   }
 }
 
+/** Reports that the setup a frame was pending on has ended, however it did, unless a later attach's is pending. */
+const settled = (state: State, target: TargetEntry) => {
+  const frame = target.frame
+  if (frame === undefined || frame.pendingSetup !== target) return
+  frame.pendingSetup = undefined
+  state.buffer.emit({ _tag: "FramePending", frame: frame.id, pending: false })
+}
+
 const rendererEnded = (state: State, target: TargetEntry) => {
+  settled(state, target)
   Deferred.doneUnsafe(target.rendererChecked ??= Deferred.makeUnsafe(), Effect.void)
   const { droppedOwnHold, surviving } = dropTargetState(state, target, "cdp: the iframe's renderer crashed")
   const pageEnd = target.page === undefined ? undefined : state.endedPages.get(target.page.id)
@@ -1025,6 +1048,7 @@ const endTarget = (state: State, target: TargetEntry, reason: Protocol.SessionEn
   // The protocol client fails pending commands at session end. A successful reply on that session arrived earlier.
   if (frame !== undefined) beforeUnloadRendererEnding(state, frame, target, Infinity)
   target.ended = true
+  settled(state, target)
   if (reason.why === "connectionLost" || reason.why === "modelUnavailable") target.lost = true
   if (target.workerReady !== undefined) Deferred.doneUnsafe(target.workerReady, Effect.void)
   Deferred.doneUnsafe(target.rendererChecked ??= Deferred.makeUnsafe(), Effect.void)
@@ -1706,6 +1730,7 @@ const snapshot = Effect.fnUntraced(function*(
           Deferred.doneUnsafe(page.ready, Effect.void)
         }
       }
+      settled(state, target)
       return state.buffer.flush
     })
   } satisfies ProtocolClient.Synced
