@@ -470,6 +470,8 @@ export interface TargetEntry {
   autoAttachLock?: Semaphore.Semaphore | undefined
   viewportLock?: Semaphore.Semaphore | undefined
   scriptLock?: Semaphore.Semaphore | undefined
+  /** Set on a page that isn't held while its gate has yet to write its scripts, which keeps it from being ready. */
+  scriptsDue?: boolean | undefined
 }
 
 /** A width and height `window.open` asked for. */
