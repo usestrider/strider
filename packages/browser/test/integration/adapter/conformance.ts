@@ -520,6 +520,26 @@ export const conformance = (backend: Backend) =>
             }
           }), timeout)
 
+        it.effect("commits a document the page itself goes back and forward to", () =>
+          Effect.gen(function*() {
+            const world = yield* shared(backend)
+            // Stock WebKit, which refuses traversal, also reports one the page starts under the URL it leaves
+            if (!(yield* supports(world, "navigation.traverse"))) {
+              return
+            }
+            const { page } = yield* world.newPage
+            yield* gotoLoaded(world, page, `${world.site.origin}/hello`)
+            yield* gotoLoaded(world, page, `${world.site.origin}/child`)
+            for (const [delta, path] of [[-1, "/hello"], [1, "/child"]] as const) {
+              const ended = world.facts.all("NavigationEnded").length
+              yield* evaluate(world, page, `() => { setTimeout(() => history.go(${delta})); return true }`)
+              const { outcome } = yield* world.facts.when("NavigationEnded", () =>
+                world.facts.all("NavigationEnded").length > ended)
+              assert(outcome._tag === "Committed" || outcome._tag === "Restored", `outcome ${outcome._tag}`)
+              assert.strictEqual(yield* evaluate(world, page, "() => location.pathname"), path)
+            }
+          }), timeout)
+
         it.effect("says what served each response: the network, the cache, a service worker, a route", () =>
           Effect.gen(function*() {
             const world = yield* own(backend)

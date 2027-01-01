@@ -104,6 +104,11 @@ export interface NavigableEntry extends Kit.NavigableNode<NavigableEntry> {
     navigation: PageNavigation.Id
     /** Gives way to commands, and leaves nothing ambiguous as it ends: no traversal of Strider's is to be heard from. */
     readonly byPage?: boolean | undefined
+    /**
+     * While a new realm is being asked whether its document was restored, keeps `then` to run after the answer, and
+     * returns true.
+     */
+    readonly afterAnswer?: ((then: () => void) => boolean) | undefined
     readonly arrived: (realm: RealmEntry) => void
     /** A successful traversal claims a held history update only if it was received before this reply. */
     readonly sameDocumentThrough?: number | undefined

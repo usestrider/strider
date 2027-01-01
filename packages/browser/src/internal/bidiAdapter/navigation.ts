@@ -979,6 +979,13 @@ const commandSettled = (state: State, navigable: NavigableEntry, id: PageNavigat
   const navigation = [...navigable.navigations.values()].find((entry) => entry.id === id)
   if (navigation === undefined || navigation.ended) return
   navigation.commandError ??= error
+  // A traversal the page made while the command was in flight drops the command's request, and Firefox replies as
+  // the restored realm comes. Only the realm's answer says whether the command's navigation failed or was overtaken
+  const restoring = navigable.restoring
+  if (
+    restoring?.navigation === id &&
+    restoring.afterAnswer?.(() => commandSettled(state, navigable, id, error)) === true
+  ) return
   const failure = navigation.fetchFailed ??
     (navigation.documentDropped !== undefined && navigation.committedOthersErrorPage ? error : undefined)
   if (failure === undefined) return settleDropped(state, navigation)
@@ -1360,6 +1367,14 @@ const watchForRestore = (state: State, navigable: NavigableEntry, id: PageNaviga
       commitRestored(state, navigable, restoration, entry, realm, url, evidence, addFrames, held)
     })
   })
+  let asking = 0
+  const waiting: Array<() => void> = []
+  const answered = Effect.suspend(() => {
+    if (--asking > 0 || waiting.length === 0) return Effect.void
+    return state.buffer.run(() => {
+      for (const then of waiting.splice(0)) then()
+    })
+  })
   const restoration: Restoration = {
     navigation: id,
     byPage: true,
@@ -1373,7 +1388,15 @@ const watchForRestore = (state: State, navigable: NavigableEntry, id: PageNaviga
       Deferred.doneUnsafe(released, Effect.void)
     },
     // A page with an open dialog never answers, so the question goes with the record
-    arrived: (realm) => state.buffer.later(Effect.raceFirst(ask(realm), Deferred.await(released)))
+    arrived: (realm) => {
+      asking++
+      state.buffer.later(Effect.raceFirst(ask(realm), Deferred.await(released)).pipe(Effect.ensuring(answered)))
+    },
+    afterAnswer: (then) => {
+      if (asking === 0) return false
+      waiting.push(then)
+      return true
+    }
   }
   navigable.restoring = restoration
 }

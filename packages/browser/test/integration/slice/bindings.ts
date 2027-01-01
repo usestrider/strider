@@ -1091,8 +1091,8 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
             yield* leaveFromPage(page, fixtureUrl(origin, "other"))
             yield* first.remove
             yield* context.exposeBinding("combine", numbers, ([a, b]) => Effect.succeed(a * b))
-            // A restore the page starts itself. Firefox 158 reports none that Strider can follow.
-            if (name === "Chromium") {
+            // A restore the page starts itself. Stock WebKit reports none that Strider can follow.
+            if (name !== "WebKit") {
               const restored = yield* PageNavigation.next(page, { url: "**" })
               yield* page.evaluateInMainWorld(() => history.back())
               assert.strictEqual((yield* restored)._tag, "Restored")

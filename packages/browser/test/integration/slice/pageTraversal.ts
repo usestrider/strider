@@ -1,0 +1,85 @@
+/** `history.back()` and `history.forward()` a page calls itself, restoring documents from the back/forward cache. */
+import { assert } from "@effect/vitest"
+import type { Page } from "@usestrider/browser"
+import { PageNavigation } from "@usestrider/browser"
+import * as Effect from "effect/Effect"
+import { site } from "../adapter/harness.ts"
+import { leaveFromPage } from "./leaveFromPage.ts"
+import type * as SharedContext from "./sharedContext.ts"
+import { newPage } from "./sharedContext.ts"
+
+const timeout = 60_000
+
+const fixtureUrl = (origin: string, html: string) => `${origin}/fixture?html=${encodeURIComponent(html)}`
+
+export const pageTraversal = <R>(
+  backend: string,
+  it: ReturnType<typeof SharedContext.guard<R>>
+) => {
+  // Stock WebKit reports a traversal the page starts under the URL of the document it leaves
+  if (backend === "WebKit") return
+
+  const traverse = Effect.fnUntraced(function*(page: Page.Page, delta: -1 | 1) {
+    const ended = yield* PageNavigation.next(page, { url: "**" })
+    yield* page.evaluateInMainWorld((by) => {
+      setTimeout(() => history.go(by))
+    }, delta)
+    return yield* ended
+  })
+
+  it.effect(
+    "restores the document the page goes back and forward to itself, with its iframe and running worker",
+    () =>
+      Effect.scoped(Effect.gen(function*() {
+        const { origin } = yield* site
+        const page = yield* newPage
+        const first = new URL(fixtureUrl(
+          origin,
+          "<iframe></iframe><script>window.kept = 1; new Worker(URL.createObjectURL(new Blob(['setInterval(Date, 1000)'])))</script>"
+        )).href
+        const second = new URL(fixtureUrl(origin, "<p>second</p>")).href
+        yield* page.goto(first, { waitUntil: "load" })
+        yield* leaveFromPage(page, second)
+
+        assert.strictEqual((yield* traverse(page, -1))._tag, "Restored")
+        assert.strictEqual(yield* page.url, first)
+        assert.strictEqual(yield* page.evaluateInMainWorld(() => (window as any).kept), 1)
+        assert.lengthOf((yield* page.frames).children, 1)
+        assert.lengthOf(yield* page.workers, 1)
+
+        assert.strictEqual((yield* traverse(page, 1))._tag, "Restored")
+        assert.strictEqual(yield* page.url, second)
+        assert.strictEqual(yield* page.evaluateInMainWorld(() => document.body.textContent), "second")
+        assert.lengthOf((yield* page.frames).children, 0)
+      })),
+    timeout
+  )
+
+  // Chromium leaves the goto in flight: the page's history.back() does nothing meanwhile
+  if (backend !== "Firefox") return
+
+  it.effect(
+    "supersedes a goto the page's own history.back() overtakes",
+    () =>
+      Effect.scoped(Effect.gen(function*() {
+        const { origin } = yield* site
+        const page = yield* newPage
+        const first = new URL(fixtureUrl(origin, "<p>first</p>")).href
+        const second = new URL(fixtureUrl(origin, "<p>second</p>")).href
+        yield* page.goto(first, { waitUntil: "load" })
+        yield* leaveFromPage(page, second)
+        // The server never answers, so the page goes back with the goto still in flight
+        const restored = yield* PageNavigation.next(page, { url: first })
+        yield* page.evaluateInMainWorld(() => {
+          setTimeout(() => history.back(), 500)
+        })
+        const failed = yield* Effect.flip(page.goto(`${origin}/stalled?overtaken`))
+        assert(failed._tag === "PageError", String(failed))
+        assert.strictEqual(failed.reason._tag, "NavigationSuperseded", String(failed))
+        assert.strictEqual((yield* restored)._tag, "Restored")
+        assert.strictEqual(yield* page.url, first)
+        assert.strictEqual(yield* page.evaluateInMainWorld(() => document.body.textContent), "first")
+      })),
+    timeout
+  )
+}
