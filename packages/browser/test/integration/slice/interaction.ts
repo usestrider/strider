@@ -501,6 +501,16 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               yield* page.locator("#out").readText,
               JSON.stringify([2, detail, true, true, true, false])
             )
+            const deeper = yield* Effect.flip(
+              page.locator("#target").dispatchEvent("sample", {
+                eventClass: "CustomEvent",
+                init: { detail: [detail] }
+              })
+            )
+            assert.deepInclude((deeper as Locator.LocatorError).reason, {
+              _tag: "NotSerializable",
+              path: `args[0].init.detail${"[0]".repeat(295)}`
+            })
           })),
         timeout
       )
