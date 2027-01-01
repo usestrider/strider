@@ -76,8 +76,8 @@ export const pageTraversal = <R>(
     )
   }
 
-  // Chromium leaves a goto in flight, the page's history.back() doing nothing meanwhile, and loses the realm of an
-  // about:blank it goes back to
+  // Chromium leaves a goto in flight, the page's history.back() doing nothing meanwhile. An evaluation that calls
+  // history.back() itself there fails going back to an about:blank, which loads before the calling page can answer
   if (backend !== "Firefox") return
 
   for (const clock of [false, true]) {

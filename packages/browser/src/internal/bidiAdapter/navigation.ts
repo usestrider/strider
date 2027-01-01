@@ -1407,8 +1407,8 @@ const watchForRestore = (state: State, navigable: NavigableEntry, id: PageNaviga
     destroyed: new Set(),
     release: () => {
       RestoredEvents.release(state, restoration.held)
-      const workers = RestoredWorkers.heldFor(state, navigable)
-      if (workers.length > 0) state.buffer.later(RestoredWorkers.settle(state, navigable, workers))
+      const workers = OwnerlessWorkers.heldFor(state, navigable)
+      if (workers.length > 0) state.buffer.later(OwnerlessWorkers.settle(state, navigable, workers))
       Deferred.doneUnsafe(released, Effect.void)
     },
     // A page with an open dialog never answers, so the question goes with the record
