@@ -9,7 +9,7 @@
  * - What those frames' documents announce and say: their realms, what is logged and thrown in them, the end of one of
  *   those realms, and the workers that name them as owner, with the frames' commits. Firefox sends these once, some
  *   before it has ended the departing document's realm, so they are held from the time the traversal is sent. A worker
- *   still running as the page was left is announced with no owner, and held by `restoredWorkers.ts` instead.
+ *   still running as the page was left is announced with no owner, and held by `ownerlessWorkers.ts` instead.
  *
  * All but the first share one queue on the state, in the order received, since any page under traversal may turn out
  * to own them. It holds a bounded number of logged and thrown messages, as a page can send them without end and a

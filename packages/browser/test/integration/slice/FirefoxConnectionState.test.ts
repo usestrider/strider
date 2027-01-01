@@ -1,7 +1,7 @@
 /** The browser's connection state on Firefox (`connectionState.ts`): launched, and attached to a started browser. */
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import * as NodeSocket from "@effect/platform-node/NodeSocket"
-import { describe, it } from "@effect/vitest"
+import { assert, describe, it } from "@effect/vitest"
 import { Browser, Deadline } from "@usestrider/browser"
 import { Firefox } from "@usestrider/browser/firefox"
 import * as Context from "effect/Context"
@@ -59,3 +59,94 @@ describe("Firefox inspect under a dialog", () => {
     60_000
   )
 })
+
+const worker = (source: string) => `new Worker(URL.createObjectURL(new Blob([${JSON.stringify(source)}])))`
+
+const idle = "onmessage = () => {}"
+
+/** A worker that starts a worker, and says so once that one runs. */
+const nested = `const inner = ${worker(`postMessage("up"); ${idle}`)}; inner.onmessage = () => postMessage("up")`
+
+/**
+ * Opens each tab's document over a BiDi session of its own, and waits for the ready message of each worker it expects.
+ * The first tab is the one the browser started with. The session ends before this returns, leaving what `after` ran.
+ */
+const openTabs = (endpoint: string, tabs: ReadonlyArray<{ readonly url: string; readonly after?: string }>) =>
+  Effect.promise(async () => {
+    const ws = new WebSocket(`${endpoint}/session`)
+    await new Promise((resolve) => (ws.onopen = resolve))
+    let next = 0
+    const call = (method: string, params: object) =>
+      new Promise<any>((resolve, reject) => {
+        const id = ++next
+        const listener = (message: MessageEvent) => {
+          const data = JSON.parse(String(message.data))
+          if (data.id !== id) return
+          ws.removeEventListener("message", listener)
+          if (data.type === "success") resolve(data.result)
+          else reject(new Error(`${method}: ${data.message}`))
+        }
+        ws.addEventListener("message", listener)
+        ws.send(JSON.stringify({ id, method, params }))
+      })
+    await call("session.new", { capabilities: { alwaysMatch: { unhandledPromptBehavior: { default: "ignore" } } } })
+    const { contexts } = await call("browsingContext.getTree", {})
+    for (const [index, tab] of tabs.entries()) {
+      const context = index === 0
+        ? contexts[0].context
+        : (await call("browsingContext.create", { type: "tab" })).context
+      await call("browsingContext.navigate", { context, url: tab.url, wait: "complete" })
+      // Waits for the document's workers to be running
+      await call("script.evaluate", {
+        expression: "window.ready",
+        target: { context },
+        awaitPromise: true
+      })
+      if (tab.after !== undefined) {
+        await call("script.evaluate", { expression: tab.after, target: { context }, awaitPromise: false })
+      }
+    }
+    await call("session.end", {})
+    ws.close()
+  })
+
+/** A document that starts a worker, and resolves `window.ready` once it has posted a message. */
+const withWorker = `<script>const w = ${worker(`postMessage("up"); ${idle}`)}; ` +
+  `window.ready = new Promise((up) => w.onmessage = up)</script>`
+
+it.live(
+  "lists the workers pages already had once connected",
+  () =>
+    Effect.gen(function*() {
+      const { crossSite, origin } = yield* site
+      const { endpoint } = yield* startable.start
+      const page = (at: string, html: string) => `${at}/fixture?html=${encodeURIComponent(html)}`
+      // The frame loads before the page's load event, and reports its worker to the page
+      const frame = page(
+        crossSite,
+        `<script>const w = ${worker(`postMessage("up"); ${idle}`)}; w.onmessage = () => parent.postMessage("up", "*")` +
+          `</script>`
+      )
+      const first = page(
+        origin,
+        `<script>const frameUp = new Promise((up) => addEventListener("message", up))</script>` +
+          `<iframe src="${frame}"></iframe>` +
+          `<script>const w = ${worker(nested)}; ` +
+          `window.ready = Promise.all([frameUp, new Promise((up) => w.onmessage = up)])</script>`
+      )
+      const second = page(origin, withWorker)
+      yield* openTabs(endpoint, [{ url: first }, { url: second, after: `setTimeout(() => alert("x"), 0)` }])
+      const context = yield* Layer.build(
+        startable.attach(endpoint).pipe(Layer.provide(NodeSocket.layerWebSocketConstructor))
+      )
+      const defaultContext = yield* Context.get(context, Browser.Browser).defaultContext.control
+      const listed = yield* Effect.forEach(yield* defaultContext.pages, (each) => each.workers)
+      // A blob URL names the origin of the document that made it, which tells each page's workers from the other's
+      const origins = listed.map((workers) => workers.map((each) => new URL(each.url).origin).sort())
+      assert.deepStrictEqual(
+        origins.sort((a, b) => a.length - b.length),
+        [[origin], [origin, origin, crossSite].sort()]
+      )
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  60_000
+)

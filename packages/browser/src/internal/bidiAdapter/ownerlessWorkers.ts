@@ -1,12 +1,16 @@
 /**
- * The dedicated workers of a page restored from the back/forward cache. Firefox 158 announces one still running just
- * before its page's window, naming no owner. It is held, unreported, until `script.getRealms` names the owner: with
- * the restored page's tree, its iframes' with the frames' realms, and, for a restore that ends any other way, once it
- * has ended.
+ * The dedicated workers Firefox 158 announces naming no owner, just before their own page's window: one still running
+ * as a session subscribes, and one still running in a page restored from the back/forward cache. Such a worker is held,
+ * unreported, until `script.getRealms` names the owner.
  *
- * Each held worker records the pages that may own it: those being restored as it was announced. A page is one until
- * its restore has ended and its realms, and its iframes', have been read, or it is gone. A worker none of them names
- * is forgotten, unreported, as no page or context would list it; realms read later that name its owner report it.
+ * One announced while connecting is named from every page's and iframe's realms, once the tree is known and before the
+ * connect ends (`adopt`). One announced during a restore is named with the restored page's tree, its iframes' with the
+ * frames' realms, and, for a restore that ends any other way, once it has ended. Each records the pages that may own
+ * it: those being restored as it was announced. A page is one until its restore has ended and its realms, and its
+ * iframes', have been read, or it is gone.
+ *
+ * A worker none of them names is forgotten, unreported, as no page or context would list it; realms read later that
+ * name its owner report it.
  */
 import * as Effect from "effect/Effect"
 import type * as BrowsingContext from "../../bidi-protocol/BrowsingContext.ts"
@@ -22,13 +26,16 @@ export const mayOwn = (state: State, page: NavigableEntry): boolean =>
 export const heldFor = (state: State, page: NavigableEntry): ReadonlyArray<OwnerlessWorker> =>
   Array.from(state.ownerlessWorkers.values()).filter((worker) => worker.candidates.has(page))
 
-/** Whether a worker announced with no owner is to be held, as a page being restored may turn out to own it. */
+/**
+ * Whether a worker announced with no owner is to be held, as a page the connection is finding, or one being restored,
+ * may turn out to own it.
+ */
 export const hold = (state: State, info: Script.RealmInfo): boolean => {
   if (info.type !== "dedicated-worker" || info.owners.length > 0) return false
   // One announced again keeps its pages
   if (state.ownerlessWorkers.has(info.realm)) return true
   const candidates = new Set(Array.from(state.navigables.values()).filter((each) => each.restoring !== undefined))
-  if (candidates.size === 0) return false
+  if (candidates.size === 0 && !state.adopting) return false
   state.ownerlessWorkers.set(info.realm, { realm: info.realm, candidates })
   return true
 }
@@ -89,4 +96,14 @@ export const settle = Effect.fnUntraced(function*(
       if (candidates.size === 0) state.ownerlessWorkers.delete(realm)
     }
   })
+})
+
+/**
+ * Names the owners of the workers held while connecting, from the realms of every page and iframe, then forgets those
+ * none of them names. A read that fails names none of its context's, unless the session ended, which fails this too.
+ */
+export const adopt = Effect.fnUntraced(function*(state: State) {
+  if (state.ownerlessWorkers.size === 0) return
+  yield* Preloads.readRealms(state, Array.from(state.navigables.keys()))
+  yield* state.buffer.run(() => state.ownerlessWorkers.clear())
 })

@@ -24,9 +24,9 @@ import * as Carry from "./carry.ts"
 import * as Cleanup from "./cleanup.ts"
 import { applyCache } from "./declare.ts"
 import * as HostBridge from "./hostBridge.ts"
+import * as OwnerlessWorkers from "./ownerlessWorkers.ts"
 import * as Preloads from "./preloads.ts"
 import * as RestoredEvents from "./restoredEvents.ts"
-import * as RestoredWorkers from "./restoredWorkers.ts"
 import {
   type CacheHold,
   type ContextEntry,
@@ -1144,7 +1144,7 @@ export const addTree = (
  * restored document and calls `addFrames` to add them and apply what was held for it (`restoredEvents.ts`). Firefox
  * 158 brings a restored page's frames back without a `browsingContext.contextCreated`, so only its tree lists them. A
  * tree that can't be read adds only the frames announced meanwhile. A worker waiting for its owner is reported with
- * them (`restoredWorkers.ts`).
+ * them (`ownerlessWorkers.ts`).
  */
 export const restoreWithFrames = (
   state: State,
@@ -1158,7 +1158,7 @@ export const restoreWithFrames = (
       : session.sendSequenced(
         BrowsingContext.getTree({ root: navigable.bidi as BrowsingContext.BrowsingContext })
       ).pipe(Effect.orElseSucceed(() => undefined))
-    return Effect.all([read, RestoredWorkers.read(state, navigable)], { concurrency: "unbounded" }).pipe(
+    return Effect.all([read, OwnerlessWorkers.read(state, navigable)], { concurrency: "unbounded" }).pipe(
       Effect.flatMap(([tree, realms]) =>
         state.buffer.run(() => {
           // A restored page brings back the browsing contexts it was cached with, its frames' too, holding the keys
@@ -1166,7 +1166,7 @@ export const restoreWithFrames = (
           for (const held of state.keysIn.get(navigable.id)?.values() ?? []) doubt(held, true)
           commit((held, ended) => {
             addFrames(state, navigable, tree, held, ended)
-            RestoredWorkers.name(state, realms)
+            OwnerlessWorkers.name(state, realms)
           })
         })
       )
