@@ -8414,6 +8414,63 @@ document.getElementById("form").addEventListener("submit", (event) => {
             }))
           }), timeout)
 
+        for (
+          const [where, move] of [
+            ["a nested same-site iframe logs and throws before it reloads", "reload"],
+            ["a same-site iframe logs and throws before it moves to another site", "cross-site"]
+          ] as const
+        ) {
+          it.effect(`reports what ${where} as its page is restored`, () =>
+            Effect.gen(function*() {
+              const { crossSite, origin } = yield* site
+              const moved = fixtureUrl(crossSite, "<p>moved</p>")
+              const child = fixtureUrl(
+                origin,
+                `<body><script>onpageshow = (event) => {
+                  if (!event.persisted) return
+                  console.log("shown")
+                  reportError(new Error("thrown"))
+                  ${move === "reload" ? "location.reload()" : `location.replace(${JSON.stringify(moved)})`}
+                }</script>`
+              )
+              const framed = move === "reload" ? fixtureUrl(origin, `<iframe src="${child}"></iframe>`) : child
+              yield* Effect.scoped(Effect.gen(function*() {
+                const page = yield* SharedContext.newPage
+                yield* page.goto(fixtureUrl(origin, `<iframe src="${framed}"></iframe>`), { waitUntil: "load" })
+                yield* leaveFromPage(page, fixtureUrl(origin, "away"))
+                yield* page.back({ waitUntil: "load" })
+                const tree = yield* page.frames.waitFor((tree) =>
+                  move === "reload"
+                    ? tree.children[0]?.children.length === 1
+                    : tree.children[0]?.url === moved
+                )
+                const id = move === "reload" ? tree.children[0]!.children[0]!.id : tree.children[0]!.id
+                // Its next document answers once all that the restored one said has been heard
+                const frame = yield* page.frameById(id)
+                yield* frame.evaluate(
+                  () => [
+                    location.href,
+                    (performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming).type
+                  ]
+                )
+                  .pipe(
+                    Effect.repeat({
+                      until: ([href, type]) => move === "reload" ? type === "reload" : href === moved,
+                      schedule: Schedule.spaced("10 millis")
+                    })
+                  )
+                assert.deepStrictEqual(
+                  (yield* ConsoleMessage.history(page)).entries.map((each) => [
+                    each.text,
+                    Option.getOrUndefined(each.frame)
+                  ]),
+                  [["shown", id]]
+                )
+                assert.deepStrictEqual((yield* reported(page)).exceptions, ["thrown"])
+              }))
+            }), timeout)
+        }
+
         it.effect("lists a restored page's frames, nested ones too, as back() and forward() return", () =>
           Effect.gen(function*() {
             const { crossSite, origin } = yield* site
