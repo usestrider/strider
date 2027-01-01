@@ -658,6 +658,7 @@ const reportHeld = (realm: RealmEntry, page: NavigableEntry): void => {
 
 /** Reports a window's realm as its document's, then what it logged while it was pending. */
 export const addWindowRealm = (state: State, realm: RealmEntry, document: DocumentEntry) => {
+  if (document.restored) realm.takenOver ??= "restored"
   reportHeld(realm, document.navigable.page)
   document.realms.add(realm)
   const { navigable } = document
@@ -1172,7 +1173,14 @@ const addFrames = (
   held: ReadonlyArray<HeldEvent>,
   ended: ReadonlySet<string>
 ) => {
+  // Those not held yet came back with the page: one the page has added since is held already
+  const known = new Set(state.navigables.keys())
   for (const child of tree?.result.contexts[0]?.children ?? []) addTree(state, child, true, navigable.bidi, ended)
+  for (const [context, frame] of state.navigables) {
+    if (!known.has(context) && frame.document) {
+      frame.document.restored = true
+    }
+  }
   RestoredEvents.applyRestored(state, navigable, held, tree)
   const frames: Array<string> = []
   const visit = (parent: NavigableEntry) => {

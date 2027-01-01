@@ -8038,11 +8038,11 @@ document.getElementById("form").addEventListener("submit", (event) => {
           }
           // What the browser sends again of a restored page comes before what the page does next
           const after = yield* UncaughtException.next(page)
-          yield* page.evaluateInMainWorld(() =>
-            void setTimeout(() => {
+          yield* page.evaluateInMainWorld(() => {
+            setTimeout(() => {
               throw new Error("after")
             })
-          )
+          })
           yield* after
         })
         const visit = Effect.fnUntraced(function*(page: Page.Page, url: string) {
@@ -8059,7 +8059,7 @@ document.getElementById("form").addEventListener("submit", (event) => {
           }
         })
 
-        it.effect("reports a restored page's messages and exceptions once, and what it logs as it is shown", () =>
+        it.effect("reports a restored page's logs once, and what it logs as it is shown", () =>
           Effect.gen(function*() {
             const { origin } = yield* site
             // The object has changed by the time a restore could send it again
@@ -8084,7 +8084,7 @@ document.getElementById("form").addEventListener("submit", (event) => {
             }))
           }), timeout)
 
-        it.effect("reports nothing again as back() restores the older of two history entries at one URL", () =>
+        it.effect("reports nothing again restoring the older of two entries at one URL", () =>
           Effect.gen(function*() {
             const { origin } = yield* site
             const shown = fixtureUrl(
@@ -8147,9 +8147,7 @@ document.getElementById("form").addEventListener("submit", (event) => {
                   child.url === sameSite
                 )
                 assert.strictEqual(
-                  tree.children.find((child) =>
-                    child.url === direct
-                  )?.children[0]?.url,
+                  tree.children.find((child) => child.url === direct)?.children[0]?.url,
                   deep
                 )
                 const nested = same?.children[0]
@@ -8161,21 +8159,15 @@ document.getElementById("form").addEventListener("submit", (event) => {
                 const outer = page.frame(page.locator("#outer"))
                 yield* outer.frame(outer.locator("#inner")).locator("p").pipe(Expect.toHaveText("inner"))
                 assert.strictEqual(
-                  yield* frame.evaluate(() =>
-                    document.querySelector("p")!.textContent
-                  ),
+                  yield* frame.evaluate(() => document.querySelector("p")!.textContent),
                   "inner"
                 )
               })
               const readsLate = Effect.gen(function*() {
                 yield* page.frames.waitFor((tree) =>
-                  tree.children.length === 4 && tree.children.some((child) =>
-                    child.url === late
-                  )
+                  tree.children.length === 4 && tree.children.some((child) => child.url === late)
                 )
-                const blank = (yield* page.frames).children.find((child) =>
-                  child.url === "about:blank"
-                )
+                const blank = (yield* page.frames).children.find((child) => child.url === "about:blank")
                 const written = yield* page.frameById(blank!.id)
                 assert.strictEqual(
                   yield* written.evaluateInMainWorld(() => document.querySelector("p")!.textContent),

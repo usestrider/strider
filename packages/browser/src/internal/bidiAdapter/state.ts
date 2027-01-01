@@ -286,6 +286,11 @@ export interface DocumentEntry {
   readonly realms: Set<RealmEntry>
   /** Realms retired by `NoSuchFrame` while a same-origin replacement main realm was pending. */
   readonly displaced: Set<DisplacedRealm>
+  /**
+   * Whether it is a frame's document that a page restored from the back/forward cache brought back, so that Firefox
+   * sends its window messages it has reported.
+   */
+  restored?: boolean | undefined
   /** Whether a main realm of this document was displaced (replacement evidence on commit). */
   displacedMain: boolean
   hadMainRealm: boolean

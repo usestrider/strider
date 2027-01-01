@@ -3456,6 +3456,49 @@ describe("BidiAdapter state", () => {
       assert.deepStrictEqual(reportedLogs(facts), ["in load", "thrown in load", "in show"])
     }))
 
+  it.effect("reports what a restored iframe's next document, and a frame added since, log", () =>
+    Effect.gen(function*() {
+      const loggedInFrame = [["console", "in load", 1], ["javascript", "in load", 2]] as const
+      const restore = yield* restoring({ loggedInFrame })
+      const { event, facts, info, page, state } = restore
+      const realmIn = (context: string, realm: string) => ({
+        realm,
+        context,
+        type: "window",
+        origin: "http://past.example"
+      })
+      yield* restore.asked
+      // The restored page adds another while the tree is read, which lists it
+      yield* event("browsingContext.contextCreated", info("F2", page.bidi), 5)
+      yield* restore.answer([info("F1", page.bidi), info("F2", page.bidi)])
+      yield* restore.restored
+      yield* event("script.realmCreated", realmIn("F1", "F1-restored"), 101)
+      yield* event("script.realmCreated", realmIn("F2", "F2-first"), 101)
+      assert.strictEqual(state.realms.get("F2-first")!.takenOver, undefined)
+
+      const next = { context: "F1", navigation: "next", url: "http://past.example/next", timestamp: 3 }
+      yield* event("browsingContext.navigationStarted", next, 102)
+      yield* event("script.realmCreated", realmIn("F1", "F1-next"), 103)
+      for (const each of loggedInFrame) yield* event("log.entryAdded", logEntry("F1-next", "F1", each), 104)
+      yield* event("browsingContext.navigationCommitted", next, 105)
+
+      assert.deepStrictEqual(reportedLogs(facts), ["in load", "thrown in load", "in load", "thrown in load"])
+    }))
+
+  it.effect("remembers a message reported again as recent", () =>
+    Effect.gen(function*() {
+      const { page } = yield* withPage()
+      const report = (key: string) => State.reportMessage(page, "console", key, undefined)
+      const sentAgain = (key: string) => !State.reportMessage(page, "console", key, "again" as Script.Realm)
+
+      report("first")
+      report("second")
+      report("first")
+      for (let i = 0; i < State.rememberedMessages - 1; i++) report(`later-${i}`)
+
+      assert.deepStrictEqual({ first: sentAgain("first"), second: sentAgain("second") }, { first: true, second: false })
+    }))
+
   it.effect("drops what a restore goes on sending again after it commits", () =>
     Effect.gen(function*() {
       const logged = [["console", "load", 1], ["console", "timer", 2], ["javascript", "load", 3]] as const
