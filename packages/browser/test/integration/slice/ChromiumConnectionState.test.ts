@@ -32,6 +32,8 @@ const dedicatedWorkerFixture = (url: string, port: number): string | undefined =
   switch (url) {
     case "/dialog-worker":
       return "<script>new Worker('/inner.js').onmessage = () => setTimeout(() => alert('x'), 100)</script>"
+    case "/dialog-frame-worker-page":
+      return `<iframe src="http://localhost:${port}/dialog-worker"></iframe>`
     // Leaves itself once its worker runs, so it's cached with no client attached
     case "/cached-worker":
       return "<script>onload = () => new Worker('/inner.js').onmessage = () => setTimeout(() => { location.href = '/plain' }, 100)</script>"
@@ -623,7 +625,7 @@ describe("connecting to a Chromium that has a service worker", () => {
   }
 })
 
-/** Another client of a browser already running, whose page has no worker but the ones it opens itself. */
+/** Another client of a browser already running, connected until its scope closes. */
 const client = (endpoint: string) =>
   Layer.build(
     Chromium.layerConnect(endpoint).pipe(Layer.provide(NodeSocket.layerWebSocketConstructor))
@@ -643,8 +645,7 @@ const connectedTo = Effect.fnUntraced(function*(path: string) {
       await new Promise((resolve) => setTimeout(resolve, 20))
     }
   }).pipe(Effect.timeout("10 seconds"))
-  const attached = Chromium.layerConnect(endpoint).pipe(Layer.provide(NodeSocket.layerWebSocketConstructor))
-  const browser = Context.get(yield* Layer.build(attached).pipe(Effect.timeout("3 seconds")), Browser.Browser)
+  const browser = yield* client(endpoint)
   return { context: yield* browser.defaultContext.control, targets }
 })
 
@@ -725,6 +726,32 @@ describe("connecting to a Chromium that has a dedicated worker", () => {
         yield* Deferred.succeed(release, undefined)
         const listed = yield* Effect.forEach(pages, (page) => page.workers.pipe(Deadline.within("5 seconds")))
         assert.deepStrictEqual(listed.flat().map((worker) => new URL(String(worker.url)).pathname), ["/inner.js"])
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+    60_000
+  )
+
+  it.live(
+    "a clock with workers times out where a cross-site iframe with a worker has a dialog open",
+    () =>
+      Effect.gen(function*() {
+        const origin = yield* serve
+        const { endpoint } = yield* startable.start
+        const first = yield* client(endpoint)
+        const loaded = yield* (yield* first.defaultContext.control).newPage
+        const opened = yield* Deferred.make<void>()
+        yield* Dialog.handle(loaded, () => Deferred.succeed(opened, undefined).pipe(Effect.andThen(Effect.never)))
+        yield* loaded.goto(`${origin}/dialog-frame-worker-page`, { waitUntil: "commit" })
+        yield* Deferred.await(opened).pipe(Effect.timeout("5 seconds"))
+        // The blank startup tab is the healthy page beside it
+        const context = yield* (yield* client(endpoint)).defaultContext.control
+        const error = yield* context.clock.install({ mode: "fixed", at: "2020-01-01T00:00:00Z" }, { workers: true })
+          .pipe(Deadline.within("2 seconds"), Effect.flip)
+        assert.strictEqual(error._tag, "Timeout")
+        assert.match(error.message, /dialog/)
+        const pages = yield* Effect.forEach(yield* context.pages, (page) => page.control)
+        const urls = yield* Effect.forEach(pages, (page) => page.url)
+        const healthy = pages[urls.findIndex((url) => String(url) === "about:blank")]!
+        assert.notStrictEqual(yield* healthy.evaluate(() => new Date().getUTCFullYear()), 2020)
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
     60_000
   )
