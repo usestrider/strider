@@ -26679,6 +26679,57 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       })
     ))
 
+  it.live("applies only the move's start where the tree arrives between the iframe's attach and commit", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* cached(h)
+        h.trees.held = true
+        yield* goBack(h)
+        const since = h.facts.length
+        const moved = `${url}moved`
+        const said = (method: string, params: object) => h.emit(method, params, "kept-child")
+        const start = (loaderId: string, to: string) =>
+          said("Page.frameStartedNavigating", {
+            frameId: "child",
+            loaderId,
+            url: to,
+            navigationType: "differentDocument"
+          })
+        yield* start("earlier", `${child}earlier`)
+        yield* said("Page.frameNavigated", {
+          frame: { ...frameInfo("child", "earlier", `${child}earlier`), parentId: "T1" },
+          type: "Navigation"
+        })
+        yield* said("Page.navigatedWithinDocument", {
+          frameId: "child",
+          url: `${child}pushed`,
+          navigationType: "historyApi"
+        })
+        yield* said("Page.documentOpened", {
+          frame: { ...frameInfo("child", "earlier", `${child}opened`), parentId: "T1" }
+        })
+        yield* said("Page.frameStartedNavigating", {
+          frameId: "child",
+          loaderId: "earlier",
+          url: `${child}within`,
+          navigationType: "sameDocument"
+        })
+        yield* start("moved", moved)
+        yield* h.emit("Target.detachedFromTarget", { sessionId: "kept-child", targetId: "child" })
+        yield* h.emit("Page.frameAttached", { frameId: "child", parentFrameId: "T1" })
+        h.trees.current = tree()
+        yield* h.answerTree
+        const facts = h.facts.slice(since)
+        // What the facts say of the iframe, the traversal of the page apart
+        const shown = facts.flatMap((fact) => {
+          if (fact._tag === "DocumentOpened") return ["opened"]
+          if (fact._tag !== "NavigationStarted" && fact._tag !== "DocumentUrlChanged") return []
+          return fact.url === moved || fact.url.startsWith(child) ? [`${fact._tag} ${fact.url}`] : []
+        })
+        assert.deepStrictEqual(shown, [`NavigationStarted ${moved}`])
+      })
+    ))
+
   it.live("keeps the move pending when the tree arrives between the iframe's attach and commit", () =>
     run((h) =>
       Effect.gen(function*() {
