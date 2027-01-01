@@ -299,7 +299,7 @@ export interface ScreenshotChecks {
  * include visible scrollbars. For clips that extend beyond the viewport, the scrollable document sets the bounds
  * for expansion. A clip whose sides both yield pixels can be captured entirely outside the page.
  * Firefox expands a side of that intersection shorter than one image pixel and moves it inward, and starts a capture
- * at a whole CSS pixel.
+ * at a whole CSS pixel, so at a ratio above 1 such a side at the document's edge can miss the last device pixels.
  *
  * A clip or an element that reaches past the document gives an image of the size asked for. Chromium paints the
  * page's background there, and Firefox and WebKit leave it transparent, which is black in a JPEG. Firefox also
@@ -357,7 +357,7 @@ export type ScreenshotOptions = ScreenshotFormat & {
    * around it, stable, as `checks` says. A clip without a positive width and height fails the capture with
    * `InvalidInput`, and so does an element's box with `checks` that don't wait for it to be visible. Firefox can't
    * capture an image wider or taller than 65535 pixels: a larger area fails the capture with `InvalidInput` naming
-   * `area`, with Firefox's message. Firefox completes an image past the document's edge on a canvas, so there it also
+   * `area`, with Firefox's message, or Strider's own where it would have completed the image. Firefox completes an image past the document's edge on a canvas, so there it also
    * fails with `InvalidInput` naming `area` while the `privacy.resistFingerprinting` preference, or canvas
    * randomization under `privacy.fingerprintingProtection`, alters what a canvas reads, or when the canvas can't make
    * the image. Chromium fails a clip that needs expansion with `InvalidInput` naming `area` if
@@ -1328,7 +1328,8 @@ export interface ReadonlyPage extends ObservedPage, Locator.Queries<Locator.Read
    * `CaptureInvalidated`, naming both documents, including a same-URL reload, whether the browser then answered
    * with an image or an error. Preparation belongs to the original document too. Same-document changes and
    * canceled navigations do not invalidate capture. The first received native reply keeps its result across a
-   * later replacement, even while decoding. On Chromium, once the capture was sent, the error returns only after
+   * later replacement, even while decoding. On Firefox, an image completed past the document's edge is instead bound
+   * to its document until it is completed. On Chromium, once the capture was sent, the error returns only after
    * an `omitBackground` capture's background is reset and the next screenshot of the page may start, as a
    * screenshot that succeeds does. This does not cancel the browser's pending command or retry. A caller may
    * explicitly capture again. In a controlled overlap on Chromium 155.0.8059.79, an immediate second capture

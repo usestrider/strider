@@ -18,6 +18,9 @@ const recorded = "Firefox 158.0, recorded 2026-10-20; checked by test/integratio
  */
 export const screenshotSizeRefusal = "exceeds the maximum allowed screenshot"
 
+/** What Firefox says in refusing a capture whose clip meets nothing of what it captures. */
+export const screenshotDimensionsRefusal = "dimensions of requested screenshot are incorrect"
+
 /**
  * BiDi's error table. The spec names every error code, so rows match the code alone; a code the table doesn't
  * know is `Unrecognized`, as are those no `RejectReason` fits (`no such history entry`, `no such network data`,

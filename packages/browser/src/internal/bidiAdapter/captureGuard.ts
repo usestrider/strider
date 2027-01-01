@@ -21,6 +21,16 @@ const CurrentReply = Context.Reference<((received: number) => void) | undefined>
 export const native = <A, E, R>(command: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
   Effect.flatMap(CurrentReply, (reply) => Effect.provideService(command, ProtocolClient.ReplyReceived, reply))
 
+const CurrentReopen = Context.Reference<() => void>("strider/internal/bidiAdapter/captureReopen", {
+  defaultValue: () => () => undefined
+})
+
+/**
+ * Binds the capture to its document again after a native reply that turned out not to be its last: a replacement
+ * received since that reply invalidates it, as one received before the next reply will.
+ */
+export const reopen: Effect.Effect<void> = Effect.flatMap(CurrentReopen, (run) => Effect.sync(run))
+
 /** Checks each guarded capture against its page's document, after the fold handled an event received at `received`. */
 export const observe = (state: State, received: number) => {
   for (const guard of state.captures) {
@@ -40,15 +50,20 @@ export const guard = <A, E, R>(
     const invalidated = yield* Deferred.make<never, Adapter.AdapterError>()
     let reply: number | undefined
     let failure: Adapter.AdapterError | undefined
+    // A replacement received after the reply, which counts only if the capture reopens
+    let later: Adapter.AdapterError | undefined
+    const invalidate = (error: Adapter.AdapterError) => {
+      failure = error
+      Deferred.doneUnsafe(invalidated, Effect.fail(error))
+    }
     let registration!: CaptureGuard
     const acquire = state.control.run(Effect.sync(() => {
       registration = {
         page: page.id,
         document: page.document?.id,
         replaced: (replacement, received) => {
-          if (failure !== undefined || (reply !== undefined && reply < received)) return
-          if (registration.document === undefined) return
-          failure = new Adapter.AdapterError({
+          if (failure !== undefined || registration.document === undefined) return
+          const error = new Adapter.AdapterError({
             reason: new L1Page.CaptureInvalidated({
               document: registration.document,
               replacement,
@@ -56,7 +71,8 @@ export const guard = <A, E, R>(
                 "Navigation replaced the screenshot's document; no retry or repair is attempted, and a dispatched Firefox capture is not canceled"
             })
           })
-          Deferred.doneUnsafe(invalidated, Effect.fail(failure))
+          if (reply !== undefined && reply < received) later ??= error
+          else invalidate(error)
         }
       }
       state.captures.add(registration)
@@ -66,6 +82,10 @@ export const guard = <A, E, R>(
     const settled = effect.pipe(
       Effect.provideService(CurrentReply, (received: number) => {
         reply = received
+      }),
+      Effect.provideService(CurrentReopen, () => {
+        reply = undefined
+        if (later !== undefined && failure === undefined) invalidate(later)
       }),
       Effect.tap(() => failure === undefined ? Effect.void : Effect.fail(failure)),
       Effect.catch((error) => failure !== undefined && replaceable(error) ? Effect.fail(failure) : Effect.fail(error))
