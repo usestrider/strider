@@ -8085,6 +8085,84 @@ document.getElementById("form").addEventListener("submit", (event) => {
             }))
           }), timeout)
 
+        it.effect("reports once what a restored page's iframes log and throw as they are shown", () =>
+          Effect.gen(function*() {
+            const { crossSite, origin } = yield* site
+            const child = (from: string, name: string) =>
+              fixtureUrl(
+                from,
+                `<body><script>console.log("${name} load")
+                  onpageshow = (event) => {
+                    if (!event.persisted) return
+                    console.log("${name} shown")
+                    throw new Error("${name} thrown")
+                  }</script>`
+              )
+            const framed = fixtureUrl(
+              origin,
+              `<iframe src="${child(origin, "same")}"></iframe><iframe src="${child(crossSite, "cross")}"></iframe>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(framed, { waitUntil: "load" })
+              const names = ["same", "cross"]
+              for (const restores of [1, 2]) {
+                yield* page.goto(fixtureUrl(origin, "away"), { waitUntil: "load" })
+                yield* page.back({ waitUntil: "load" })
+                const shown = Array.from({ length: restores }, () =>
+                  names).flat()
+                const found = yield* reported(page).pipe(
+                  Effect.repeat({
+                    until: (all) => all.console.length >= 2 + shown.length && all.exceptions.length >= shown.length,
+                    schedule: Schedule.spaced("10 millis")
+                  })
+                )
+                assert.deepStrictEqual(
+                  [...found.console].sort(),
+                  [...names.map((name) => `${name} load`), ...shown.map((name) => `${name} shown`)].sort()
+                )
+                assert.deepStrictEqual([...found.exceptions].sort(), shown.map((name) => `${name} thrown`).sort())
+              }
+            }))
+          }), timeout)
+
+        it.effect("reaches an iframe that reloads itself as its restored page is shown", () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const child = fixtureUrl(
+              origin,
+              `<body><script>onpageshow = (event) => {
+                if (!event.persisted) return
+                console.log("shown")
+                location.reload()
+              }</script>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(fixtureUrl(origin, `<iframe src="${child}"></iframe>`), { waitUntil: "load" })
+              yield* page.goto(fixtureUrl(origin, "away"), { waitUntil: "load" })
+              yield* page.back({ waitUntil: "load" })
+              yield* reported(page).pipe(
+                Effect.repeat({
+                  until: (all) =>
+                    all.console.includes("shown"),
+                  schedule: Schedule.spaced("10 millis")
+                })
+              )
+              const tree = yield* page.frames.waitFor((tree) =>
+                tree.children.length === 1
+              )
+              const frame = yield* page.frameById(tree.children[0]!.id)
+              yield* frame.evaluate(() =>
+                (performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming).type
+              )
+                .pipe(
+                  Effect.repeat({ until: (type) => type === "reload", schedule: Schedule.spaced("10 millis") })
+                )
+              assert.deepStrictEqual((yield* reported(page)).console, ["shown"])
+            }))
+          }), timeout)
+
         it.effect("reports nothing again restoring the older of two entries at one URL", () =>
           Effect.gen(function*() {
             const { origin } = yield* site
