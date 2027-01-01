@@ -1554,8 +1554,17 @@ const runEvaluate = Effect.fnUntraced(function*(
           }
           if (reply.exceptionDetails !== undefined) {
             const details = reply.exceptionDetails
+            // From the reply alone: another read could wait behind a dialog or a busy page
+            const parts = details.exception?.subtype === "error"
+              ? exceptionParts(
+                details.exception,
+                details.text.replace(/^Uncaught (\(in promise\) )?/, ""),
+                details.stackTrace?.callFrames
+              )
+              : undefined
             return {
               _tag: "Exception",
+              ...(parts === undefined ? {} : { error: { name: parts.name, message: parts.message } }),
               text: details.exception?.description ?? details.text,
               exception: details.exception === undefined ? { type: "undefined" } : value(details.exception),
               stack: Option.fromUndefinedOr(details.exception?.description)

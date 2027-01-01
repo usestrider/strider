@@ -12143,7 +12143,11 @@ describe("BidiAdapter state", () => {
       yield* browser.receive({
         type: "success",
         id: read.id,
-        result: { type: "success", realm: realm.bidi, result: { type: "string", value: stack } }
+        result: {
+          type: "success",
+          realm: realm.bidi,
+          result: { type: "array", value: ["Error", "boom", stack].map((value) => ({ type: "string", value })) }
+        }
       })
       yield* browser.delivered
       const result = yield* Fiber.join(evaluation)
@@ -17547,15 +17551,15 @@ describe("BiDi null realm lookup retry", () => {
       }
     }))
 
-  it.effect("retries evaluate disown, stackOf, releaseHandles, geometry.read, hostBridge.prepare, and navigation.traverse", () =>
+  it.effect("retries evaluate disown, thrownOf, releaseHandles, geometry.read, hostBridge.prepare, and navigation.traverse", () =>
     Effect.gen(function*() {
-      // 1. evaluation.ts stackOf + disown (detached cleanup on thrown error with handle)
+      // 1. evaluation.ts thrownOf + disown (detached cleanup on thrown error with handle)
       let stackAttempts = 0
       let disownAttempts = 0
       const disownDone = yield* Deferred.make<void>()
       const evalWorld = yield* withPage({
         "script.callFunction": Effect.suspend<unknown, Protocol.ProtocolError, never>(() => {
-          // First call is evaluate returning an Error exception with a handle; subsequent calls are stackOf
+          // First call is evaluate returning an Error exception with a handle; subsequent calls are thrownOf
           if (stackAttempts === 0) {
             stackAttempts = 1
             return Effect.succeed({
@@ -17575,7 +17579,13 @@ describe("BiDi null realm lookup retry", () => {
           return Effect.succeed({
             type: "success",
             realm: "R1",
-            result: { type: "string", value: "boom@https://example.test/app.js:3:5" }
+            result: {
+              type: "array",
+              value: ["Error", "boom", "boom@https://example.test/app.js:3:5"].map((value) => ({
+                type: "string",
+                value
+              }))
+            }
           })
         }),
         "script.disown": Effect.suspend(() => {

@@ -2713,11 +2713,13 @@ export const contents = (
               aggregate: ["AggregateError", aggregateMessage],
               domException: ["AbortError", ""],
               multilineMessage: ["Error", "a\n    at b"],
-              throwingName: ["Error", "boom"],
+              // Stock WebKit answers with the getter's error as a string, and the thrown Error is gone
+              throwingName: ["Error", name === "WebKit" ? "Error: no name" : "boom"],
               string: ["Error", "TypeError"],
               ...(name === "Chromium" ? {} : { nameWithColon: ["A: B", "boom"] })
             })
             assert.isTrue(Option.isSome(stacks["prototypeName"]!))
+            assert.isTrue(Option.isSome(stacks["aggregate"]!))
           }))
         }), timeout)
 

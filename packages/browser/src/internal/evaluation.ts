@@ -108,12 +108,16 @@ const primitiveText = (value: Adapter.RemoteValue): string | undefined => {
 }
 
 /**
- * An exception's name and message, from the text the browser gives (`Uncaught TypeError: boom`). A thrown value
- * that isn't an object, such as a string, reads as an `Error` whose message is the value.
+ * An exception's name and message: an Error's as its adapter gives them, with an empty name as `Error`. Otherwise
+ * they are from the text the browser gives (`Uncaught TypeError: boom`), and a thrown value that isn't an object,
+ * such as a string, reads as an `Error` whose message is the value.
  */
 export const exception = (result: Extract<Adapter.RemoteResult, { readonly _tag: "Exception" }>) => {
   const primitive = primitiveText(result.exception)
   if (primitive !== undefined) return { name: "Error", message: primitive, stack: Option.none<string>() }
+  if (result.error !== undefined) {
+    return { name: result.error.name || "Error", message: result.error.message, stack: result.stack }
+  }
   // Chromium's text ends with the stack, which `stack` has
   const text = result.text.replace(/^Uncaught (\(in promise\) )?/, "").replace(/\n\s+at [\s\S]*$/, "")
   const colon = text.indexOf(": ")

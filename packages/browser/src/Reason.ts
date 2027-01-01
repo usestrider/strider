@@ -194,8 +194,14 @@ export class BackendFailure extends Schema.Error<BackendFailure>("@usestrider/br
  *
  * **Details**
  *
- * `exception` is the thrown error's name, message and stack. A thrown value that isn't an object, such as
- * `throw "missing"` or `Promise.reject(7)`, reads as an `Error` whose message is the value, with no stack.
+ * `exception` is the thrown error's name, message and stack. The name is the Error's own even when it isn't an
+ * identifier, such as `My Error`, and `Error` when it is empty; `new TypeError()` reads as `TypeError` with an empty
+ * message. A thrown value that isn't an object, such as `throw "missing"` or `Promise.reject(7)`, reads as an `Error`
+ * whose message is the value, with no stack.
+ *
+ * On Chromium the name and message come from the browser's description of the error, so a name holding `: ` is cut
+ * there, and a subclass that sets no name reads as its class, such as `MyError`, where Firefox and stock WebKit read
+ * `Error`.
  *
  * An Error's `stack` is written as Chromium writes `error.stack` on every browser: `Error: boom`, then one line a
  * frame, innermost first, such as `    at inner (<anonymous>:4:28)`, where `<anonymous>` is evaluated code that names
@@ -248,7 +254,8 @@ export class EvaluationThrown extends Schema.Error<EvaluationThrown>("@usestride
   hint: Schema.String
 }) {
   override get message(): string {
-    return `${this.exception.name}: ${this.exception.message} (${this.hint})`
+    const { message, name } = this.exception
+    return `${message === "" ? name : `${name}: ${message}`} (${this.hint})`
   }
 }
 
