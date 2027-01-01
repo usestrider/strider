@@ -21362,3 +21362,162 @@ describe("BiDi requests of a removed navigable", () => {
       assert.isFalse(state.hops.has(hop))
     }).pipe(Effect.scoped))
 })
+
+/**
+ * A page whose navigations the page starts itself. Firefox restores one from its back/forward cache with a new main
+ * realm and no commit; `answer` is what that realm says of its document once `release` lets it.
+ */
+const navigatedByPage = Effect.fnUntraced(function*(answer: readonly [href: string, state: string, origin: number]) {
+  const answered = yield* Deferred.make<void>()
+  const asked: Array<string> = []
+  const root = {
+    key: undefined,
+    send: (command: { method: string }) => {
+      if (command.method !== "script.evaluate") return Effect.never
+      asked.push(command.method)
+      return Effect.as(Deferred.await(answered), {
+        type: "success",
+        realm: "R2",
+        result: {
+          type: "array",
+          value: [
+            { type: "string", value: answer[0] },
+            { type: "string", value: answer[1] },
+            { type: "number", value: answer[2] }
+          ]
+        }
+      })
+    },
+    sendSequenced: (command: { method: string }) =>
+      Effect.succeed({
+        result: command.method === "browsingContext.getTree" ? { contexts: [] } : { realms: [] },
+        received: 100
+      }),
+    drainObserved: Effect.void
+  } as unknown as ProtocolClient.Session
+  const world = yield* withPage({}, {}, root)
+  const { facts, page, state } = world
+  const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+  const settle = Effect.gen(function*() {
+    for (let turn = 0; turn < 50; turn++) {
+      yield* state.buffer.flush
+      yield* Effect.yieldNow
+    }
+  })
+  const event = (method: string, params: unknown) =>
+    Effect.suspend(() => {
+      handlers.apply(method, params, { state })
+      return settle
+    })
+  const navigation = (id: string, url: string) => ({ context: page.bidi, navigation: id, url, timestamp: 1000 })
+  return {
+    ...world,
+    asked,
+    event,
+    settle,
+    start: (id: string, url: string) => event("browsingContext.navigationStarted", navigation(id, url)),
+    commit: (id: string, url: string) => event("browsingContext.navigationCommitted", navigation(id, url)),
+    realmCreated: (realm: string) =>
+      event("script.realmCreated", { realm, context: page.bidi, type: "window", origin: "null" }),
+    realmDestroyed: (realm: string) => event("script.realmDestroyed", { realm }),
+    release: Effect.andThen(Deferred.succeed(answered, undefined), settle),
+    outcomes: () => facts.flatMap((fact) => fact._tag === "NavigationEnded" ? [fact.outcome._tag] : [])
+  }
+})
+
+describe("BidiAdapter state: a restore the page starts itself", () => {
+  it.effect("commits the restored document once its realm answers with no commit", () =>
+    Effect.gen(function*() {
+      const world = yield* navigatedByPage(["http://past.example/", "complete", 10])
+      yield* world.start("N1", "http://past.example/")
+      yield* world.realmDestroyed("R1")
+      yield* world.realmCreated("R2")
+      yield* world.release
+      assert.deepStrictEqual(world.outcomes(), ["Restored"])
+      assert.strictEqual(world.page.document!.url, "http://past.example/")
+      assert.isFalse(world.page.restorationAmbiguous)
+    }))
+
+  it.effect("restores an about:blank older than the navigation", () =>
+    Effect.gen(function*() {
+      const world = yield* navigatedByPage(["about:blank", "complete", 600])
+      yield* world.start("N1", "about:blank")
+      yield* world.realmDestroyed("R1")
+      yield* world.realmCreated("R2")
+      yield* world.release
+      assert.deepStrictEqual(world.outcomes(), ["Restored"])
+    }))
+
+  it.effect("waits for the commit past the temporary about:blank shown before a new page", () =>
+    Effect.gen(function*() {
+      const world = yield* navigatedByPage(["about:blank", "complete", 1001])
+      yield* world.start("N1", "http://next.example/")
+      yield* world.realmDestroyed("R1")
+      yield* world.realmCreated("R2")
+      yield* world.release
+      assert.deepStrictEqual(world.outcomes(), [])
+      yield* world.realmDestroyed("R2")
+      yield* world.realmCreated("R3")
+      yield* world.commit("N1", "http://next.example/")
+      assert.deepStrictEqual(world.outcomes(), ["Committed"])
+    }))
+
+  it.effect("takes a document committed before its realm answers for a new one", () =>
+    Effect.gen(function*() {
+      const world = yield* navigatedByPage(["http://next.example/", "complete", 1001])
+      yield* world.start("N1", "http://next.example/")
+      yield* world.realmDestroyed("R1")
+      yield* world.realmCreated("R2")
+      yield* world.commit("N1", "http://next.example/")
+      yield* world.release
+      assert.deepStrictEqual(world.outcomes(), ["Committed"])
+    }))
+
+  it.effect("ends the navigation a restore overtook as superseded", () =>
+    Effect.gen(function*() {
+      const world = yield* navigatedByPage(["http://past.example/", "complete", 10])
+      const url = "http://next.example/"
+      const navigate = yield* Navigation.navigate(world.state, world.page.id, url, {
+        referrer: Option.none(),
+        referrerPolicy: Option.none()
+      }).pipe(Effect.forkChild)
+      yield* world.settle
+      yield* world.start("N1", url)
+      yield* world.realmDestroyed("R1")
+      yield* world.realmCreated("R2")
+      yield* world.release
+      assert.deepStrictEqual(world.outcomes(), ["Superseded", "Restored"])
+      assert.strictEqual(world.page.document!.url, "http://past.example/")
+      yield* Fiber.interrupt(navigate)
+    }))
+
+  it.effect("does not take a window's new realm after a download for a restore", () =>
+    Effect.gen(function*() {
+      const world = yield* navigatedByPage(["about:blank", "complete", 10])
+      yield* world.start("N1", "http://past.example/file")
+      yield* world.realmCreated("R2")
+      yield* world.release
+      assert.deepStrictEqual(world.outcomes(), [])
+      yield* world.event("browsingContext.downloadWillBegin", {
+        context: world.page.bidi,
+        navigation: "N1",
+        url: "http://past.example/file",
+        timestamp: 1001,
+        download: "D1",
+        suggestedFilename: "file.txt"
+      })
+      assert.deepStrictEqual(world.outcomes(), ["Download"])
+      assert.isFalse(world.page.restorationAmbiguous)
+      assert.isUndefined(world.page.restoring)
+    }))
+
+  it.effect("gives way to a traversal command sent while a page's own navigation is in flight", () =>
+    Effect.gen(function*() {
+      const world = yield* navigatedByPage(["http://past.example/", "complete", 10])
+      yield* world.start("N1", "http://next.example/")
+      yield* Navigation.traverse(world.state, world.page.id, -1).pipe(Effect.forkChild)
+      yield* world.settle
+      assert.isFalse(world.page.restorationAmbiguous)
+      assert.strictEqual(world.page.traversalCommands.size, 1)
+    }))
+})
