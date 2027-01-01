@@ -558,11 +558,18 @@ const cachedWorkerGate = (target: TargetEntry, waiting: boolean) => {
   )
 }
 
-/** Runs once `target` has had its `setAutoAttach` reply, after the events received by now have folded. */
+/**
+ * Runs once `target` has had its `setAutoAttach` reply, or that command was given up, after the events received by now
+ * have folded. A worker's setup is over by then.
+ */
 const autoAttachAnswered = (state: State, target: TargetEntry) =>
   state.control.run(
     Effect.suspend(() => {
-      if (!target.ended) PendingWorkers.answered(state, target)
+      if (!target.ended) {
+        PendingWorkers.answered(state, target)
+        // After any realm it reported. One that answered none of its setup is listed once it does
+        if (target.kind === "worker") PendingWorkers.stopWaiting(state, target)
+      }
       return state.buffer.flush
     })
   )

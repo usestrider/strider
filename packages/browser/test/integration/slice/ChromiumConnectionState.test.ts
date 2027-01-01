@@ -28,6 +28,9 @@ connectionState(
   startable
 )
 
+/** The requests to `/pending`, for the test that made them to answer. */
+const unanswered: Array<http.ServerResponse> = []
+
 const dedicatedWorkerFixture = (url: string, port: number): string | undefined => {
   switch (url) {
     case "/sync-worker":
@@ -88,8 +91,11 @@ const serve = Effect.acquireRelease(
         response.end("onconnect = event => event.ports[0].postMessage('ready')")
         return
       }
-      // Keep the worker in its synchronous request until the page closes
-      if (request.url === "/pending") return
+      // Keeps a worker in its synchronous request until the test answers it
+      if (request.url === "/pending") {
+        unanswered.push(response)
+        return
+      }
       // Pages with dedicated workers; each is titled "ready" once every worker it has has answered
       const dedicated = dedicatedWorkerFixture(request.url!, request.socket.localPort!)
       if (dedicated !== undefined) {
@@ -685,14 +691,18 @@ describe("connecting to a Chromium that has a dedicated worker", () => {
   }
 
   it.live(
-    "a responsive page lists its worker while the worker waits for a synchronous request",
+    "a page reads its workers without one in a synchronous request, and lists it once that is answered",
     () =>
       Effect.gen(function*() {
         const { context } = yield* connectedTo("/sync-worker").pipe(Protocol.withCommandTimeout("1 second"))
         const pages = yield* Effect.forEach(yield* context.pages, (page) => page.control)
         const titles = yield* Effect.forEach(pages, (page) => page.evaluateInMainWorld(() => document.title))
         const page = pages[titles.indexOf("ready")]!
-        const workers = yield* page.workers.pipe(Effect.timeout("2 seconds"))
+        assert.deepStrictEqual(yield* page.workers.pipe(Effect.timeout("2 seconds")), [])
+        for (const response of unanswered.splice(0)) response.end()
+        const workers = yield* page.workers.waitFor((workers) => workers.length === 1).pipe(
+          Deadline.within("5 seconds")
+        )
         assert.deepStrictEqual(workers.map((worker) => new URL(String(worker.url)).pathname), ["/sync.js"])
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
     60_000

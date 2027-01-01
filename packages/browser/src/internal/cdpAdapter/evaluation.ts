@@ -259,7 +259,7 @@ export const contextCreated = (params: Runtime.ExecutionContextCreatedParams, ev
         context: Option.fromUndefinedOr((target.page?.context ?? state.workerContexts.get(target))?.id)
       }
     })
-    if (target.kind === "worker") PendingWorkers.listed(state, target)
+    if (target.kind === "worker") PendingWorkers.stopWaiting(state, target)
     state.buffer.onDelivered(() => {
       if (realm.ended) return
       realm.delivered = true

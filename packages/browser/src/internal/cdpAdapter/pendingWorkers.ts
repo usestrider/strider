@@ -2,7 +2,7 @@
  * The dedicated workers a page already running had when it attached, which it has yet to list. Discovery names them
  * all before the connection attaches to a page; each attaches later, under the page's, a frame's or a worker's
  * auto-attach, which a blocked page doesn't answer. `page.workers` waits while any is left, and a read has no
- * deadline, so every way one can fail to be listed takes it off.
+ * deadline, so every way one can fail to be listed takes it off, and so does the end of the worker's own setup.
  */
 import type { PageEntry, State, TargetEntry } from "./state.ts"
 
@@ -53,8 +53,11 @@ export const clear = (state: State, page: PageEntry) => {
   state.buffer.emit({ _tag: "WorkersPending", page: page.id, pending: false })
 }
 
-/** A worker the page has just listed. Called after the fact that lists it, so the read that waited finds it. */
-export const listed = (state: State, target: TargetEntry) => {
+/**
+ * The page waits for this worker no longer: it has just listed it, or the worker's setup is over without it, as where
+ * each command of it went unanswered. Called after the fact that lists a worker, so the read that waited finds it.
+ */
+export const stopWaiting = (state: State, target: TargetEntry) => {
   if (target.page !== undefined) remove(state, target.page, (id) => id === target.targetId)
 }
 

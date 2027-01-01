@@ -13988,6 +13988,8 @@ describe("CDP workers a running page already had", () => {
       readonly discovered: ReadonlyArray<object>
       readonly held?: ReadonlyArray<string>
       readonly rejected?: string | undefined
+      /** A session that answers nothing, whose commands are given up after 200 ms. */
+      readonly silent?: string | undefined
     },
     body: (harness: Harness) => Effect.Effect<void>
   ) =>
@@ -14003,6 +14005,7 @@ describe("CDP workers a running page already had", () => {
           while (true) {
             const command = yield* browser.next
             const key = `${command.sessionId}:${command.method}`
+            if (command.sessionId !== undefined && command.sessionId === options.silent) continue
             if (held.has(key)) {
               pending.set(key, [...pending.get(key) ?? [], command])
               continue
@@ -14052,7 +14055,7 @@ describe("CDP workers a running page already had", () => {
         const connection = yield* CdpAdapter.connect(browser.transport, {
           ownership: "attached",
           sink: (fact) => Effect.suspend(() => (facts.push(fact), model.sink(fact)))
-        })
+        }).pipe(options.silent === undefined ? (self) => self : Protocol.withCommandTimeout("200 millis"))
         const api = yield* BrowserImpl.make(yield* model.attach(connection))
         yield* body({
           api,
@@ -14117,18 +14120,22 @@ describe("CDP workers a running page already had", () => {
   ] as ReadonlyArray<[string, object]>)(
     "clears once it has listed %s",
     ([, discovered]) =>
-      run({ discovered: [discovered], held: ["S1:Page.getFrameTree"] }, (browser) =>
-        Effect.gen(function*() {
-          yield* browser.attach("S1", page)
-          yield* browser.drain
-          yield* browser.attach("W", worker, "S1")
-          yield* browser.answer("S1:Page.getFrameTree")
-          yield* browser.drain
-          assert.deepStrictEqual(browser.log(), ["pending"], "attached, and not listed yet")
-          yield* context(browser.send)
-          yield* browser.drain
-          assert.deepStrictEqual(browser.log(), ["pending", "worker", "cleared"])
-        }))
+      run(
+        { discovered: [discovered], held: ["S1:Page.getFrameTree", "W:Runtime.enable"] },
+        (browser) =>
+          Effect.gen(function*() {
+            yield* browser.attach("S1", page)
+            yield* browser.drain
+            yield* browser.attach("W", worker, "S1")
+            yield* browser.answer("S1:Page.getFrameTree")
+            yield* browser.drain
+            assert.deepStrictEqual(browser.log(), ["pending"], "attached, and not listed yet")
+            yield* context(browser.send)
+            yield* browser.answer("W:Runtime.enable")
+            yield* browser.drain
+            assert.deepStrictEqual(browser.log(), ["pending", "worker", "cleared"])
+          })
+      )
   )
 
   it.effect("clears when a worker is destroyed before it attaches", () =>
@@ -14178,7 +14185,7 @@ describe("CDP workers a running page already had", () => {
   it.effect("clears when a worker's auto-attach is answered without the worker it started", () =>
     run({
       discovered: [worker, { targetId: "W2", type: "worker", parentId: "W1" }],
-      held: ["S1:Page.getFrameTree"]
+      held: ["S1:Page.getFrameTree", "W:Runtime.enable"]
     }, (browser) =>
       Effect.gen(function*() {
         yield* browser.attach("S1", page)
@@ -14187,6 +14194,7 @@ describe("CDP workers a running page already had", () => {
         yield* browser.answer("S1:Page.getFrameTree")
         yield* browser.drain
         yield* context(browser.send)
+        yield* browser.answer("W:Runtime.enable")
         yield* browser.drain
         assert.deepStrictEqual(browser.log(), ["pending", "worker", "cleared"])
       })))
@@ -14292,6 +14300,35 @@ describe("CDP workers a running page already had", () => {
           })
       )
   )
+
+  it.effect("clears when the setup of a worker that answers nothing is given up, with another listed beside it", () =>
+    run(
+      {
+        discovered: [worker, { ...worker, targetId: "W2" }],
+        held: ["S1:Page.getFrameTree"],
+        silent: "W"
+      },
+      (browser) =>
+        Effect.gen(function*() {
+          yield* browser.attach("S1", page)
+          yield* browser.drain
+          yield* browser.attach("W", worker, "S1")
+          yield* browser.attach("W2", { ...worker, targetId: "W2" }, "S1")
+          yield* browser.answer("S1:Page.getFrameTree")
+          yield* browser.drain
+          yield* browser.send(
+            "Runtime.executionContextCreated",
+            { context: { id: 1, origin: "http://127.0.0.1", name: "", uniqueId: "w2" } },
+            "W2"
+          )
+          yield* browser.drain
+          assert.deepStrictEqual(browser.log(), ["pending", "worker"])
+          // The protocol client times its replies on the live clock
+          yield* BrowserClock.onLive(Effect.sleep("600 millis"))
+          yield* browser.drain
+          assert.deepStrictEqual(browser.log(), ["pending", "worker", "cleared"])
+        })
+    ))
 
   it.effect("names the dialog in a wait on workers that a blocked iframe of an open page holds", () =>
     run(
