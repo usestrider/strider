@@ -8169,12 +8169,23 @@ document.getElementById("form").addEventListener("submit", (event) => {
         it.effect("keeps only the new document of a restored iframe that moves to its parent's renderer", () =>
           Effect.gen(function*() {
             const { crossSite, origin } = yield* site
+            const third = crossSite.replace(/\/\/[^:/]+/, "//third.localhost")
             const next = fixtureUrl(origin, "<p>next</p><script>onpageshow = () => console.log(\"moved\")</script>")
-            // What it does before it moves is about a document that is gone by the time the restore is read
+            const loaded = fixtureUrl(
+              third,
+              `<p>loaded</p><script>onload = () => parent.postMessage("loaded", "*")</script>`
+            )
+            const inner = fixtureUrl(
+              third,
+              `<p>inner</p><script>onpageshow = event => {
+                if (event.persisted) location.replace(${JSON.stringify(loaded)})
+              }</script>`
+            )
+            // What it and the iframe inside it do before it moves is about documents that are gone by the time the
+            // restore is read
             const outer = fixtureUrl(
               crossSite,
-              `<p>outer</p><script>onpageshow = event => {
-                if (!event.persisted) return
+              `<p>outer</p><iframe src="${inner.replaceAll("&", "&amp;")}"></iframe><script>onmessage = () => {
                 history.pushState(null, "", "#pushed")
                 document.body.append(document.createElement("iframe"))
                 location.replace(${JSON.stringify(next)})
@@ -8185,7 +8196,7 @@ document.getElementById("form").addEventListener("submit", (event) => {
               origin,
               `<iframe src="${outer}"></iframe><script>onpageshow = event => {
                 if (!event.persisted) return
-                const end = performance.now() + 700
+                const end = performance.now() + 1200
                 while (performance.now() < end);
               }</script>`
             )
@@ -8210,6 +8221,64 @@ document.getElementById("form").addEventListener("submit", (event) => {
               )
             }))
           }), timeout)
+
+        it.effect(
+          "evaluates in a restored iframe that loads another document and joins its parent iframe's renderer",
+          () =>
+            Effect.gen(function*() {
+              const { crossSite, origin } = yield* site
+              const third = crossSite.replace(/\/\/[^:/]+/, "//third.localhost")
+              const next = fixtureUrl(
+                crossSite,
+                "<p>next</p><script>onpageshow = () => console.log(\"moved\")</script>"
+              )
+              const loaded = fixtureUrl(
+                third,
+                `<p>loaded</p><script>onload = () => parent.postMessage("loaded", "*")</script>`
+              )
+              const inner = fixtureUrl(
+                third,
+                `<p>inner</p><script>onpageshow = event => {
+                if (event.persisted) location.replace(${JSON.stringify(loaded)})
+              }</script>`
+              )
+              const outer = fixtureUrl(
+                crossSite,
+                `<p>outer</p><iframe src="${inner.replaceAll("&", "&amp;")}"></iframe><script>onmessage = event => {
+                event.source.location.replace(${JSON.stringify(next)})
+              }</script>`
+              )
+              // Keeps the page busy, so the iframe moves before Chromium reports the page's restore
+              const framed = fixtureUrl(
+                origin,
+                `<iframe src="${outer}"></iframe><script>onpageshow = event => {
+                if (!event.persisted) return
+                const end = performance.now() + 1200
+                while (performance.now() < end);
+              }</script>`
+              )
+              yield* Effect.scoped(Effect.gen(function*() {
+                const page = yield* SharedContext.newPage
+                yield* page.route("https://unused.test/**", () =>
+                  Route.fulfill(HttpServerResponse.text("unused")))
+                yield* page.goto(framed, { waitUntil: "load" })
+                yield* page.goto(fixtureUrl(origin, "away"), { waitUntil: "load" })
+                const shown = yield* ConsoleMessage.next(page, { text: "moved" }).pipe(Deadline.within("3 seconds"))
+                assert.strictEqual(Option.getOrThrow(yield* page.back({ waitUntil: "load" }))._tag, "Restored")
+                yield* shown
+                const moved = (yield* page.frames).children[0]?.children[0]
+                assert.strictEqual(moved?.url, next)
+                const frame = yield* page.frameById(moved!.id)
+                assert.strictEqual(
+                  yield* frame.evaluate(() =>
+                    document.body.innerText
+                  ).pipe(Deadline.within("2 seconds")),
+                  "next"
+                )
+              }))
+            }),
+          timeout
+        )
 
         it.effect("reports what a frame a restored cross-site frame removed had logged in pageshow", () =>
           Effect.gen(function*() {
@@ -8769,9 +8838,7 @@ document.getElementById("form").addEventListener("submit", (event) => {
                 null
               )
               assert.strictEqual(
-                yield* frame.evaluate(() =>
-                  document.querySelector("p")!.textContent
-                ),
+                yield* frame.evaluate(() => document.querySelector("p")!.textContent),
                 "inner"
               )
             }
@@ -8781,9 +8848,7 @@ document.getElementById("form").addEventListener("submit", (event) => {
               assert.deepStrictEqual(yield* handle.read, { where: crossSite })
             } else {
               const refused = reasonOf(
-                yield* Effect.exit(frame.evaluateHandle(() =>
-                  location.origin
-                ))
+                yield* Effect.exit(frame.evaluateHandle(() => location.origin))
               )
               assert.deepInclude(refused?.reason as object, { _tag: "Unsupported", capability: "isolatedWorlds" })
             }
