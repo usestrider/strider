@@ -2123,6 +2123,54 @@ export const contents = (
           }))
         }), timeout)
 
+      it.effect("passes the keys that Object.prototype has, at any depth of an argument", () =>
+        Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          const evaluate = yield* evaluator(page)
+          // The page's own names, and `toSource`, which Firefox refuses though not every browser has it
+          const names = yield* page.evaluateInMainWorld(() =>
+            Object.getOwnPropertyNames(Object.prototype)
+          )
+          const keys = [...new Set([...names, "toSource"])]
+          const object = Object.fromEntries(keys.map((key, index) => [key, index]))
+          const entries = (value: object) =>
+            Object.keys(value).map((key) =>
+              `${key}=${(value as any)[key]}`
+            )
+          const expected = keys.map((key, index) =>
+            `${key}=${index}`
+          )
+          assert.deepStrictEqual(yield* evaluate(entries, object), expected)
+          assert.deepStrictEqual(yield* page.evaluateInMainWorld(entries, object), expected)
+          const handle = yield* page.evaluateHandleInMainWorld(() => ({ held: true }))
+          assert.deepStrictEqual(
+            yield* page.evaluateInMainWorld(
+              (value: any, target: any) => [
+                Object.keys(value.list[0]).join(),
+                Object.keys(value.map.get("constructor")).join(),
+                Object.keys([...value.set][0]).join(),
+                value.holder.valueOf === target,
+                Object.is(value.zero, -0),
+                Number.isNaN(value.nan),
+                value.date instanceof Date && value.date.getTime() === 0,
+                "absent" in value && value.absent === undefined
+              ],
+              {
+                list: [JSON.parse(`{"__proto__":1}`)],
+                map: new Map([["constructor", { toString: 2 }]]),
+                set: new Set([{ hasOwnProperty: 3 }]),
+                holder: { valueOf: handle },
+                zero: -0,
+                nan: NaN,
+                date: new Date(0),
+                absent: undefined
+              },
+              handle
+            ),
+            ["__proto__", "toString", "hasOwnProperty", true, true, true, true, true]
+          )
+        }).pipe(Effect.scoped), timeout)
+
       it.effect("preserves tagged arguments recursively in the evaluated callback", () =>
         Effect.gen(function*() {
           yield* Effect.scoped(Effect.gen(function*() {
@@ -2663,6 +2711,25 @@ export const contents = (
               const arrow = new Function("return () => { throw new Error(\"top\") }")() as () => never
               const callsPage = new Function("return () => pageThrows()")() as () => never
               const evaluate = yield* evaluator(page)
+              // Firefox refuses such a key as it builds an argument, so one is sent another way, which no stack shows
+              const argument = { constructor: 1 }
+              const later = new Function(
+                "return async () => { await null; throw new Error(\"later\") }"
+              )() as () => never
+              assert.deepStrictEqual(
+                {
+                  arrow: stackOf(yield* Effect.exit(evaluate(arrow as (_: unknown) => never, argument))),
+                  page: stackOf(
+                    yield* Effect.exit(page.evaluateInMainWorld(callsPage as (_: unknown) => never, argument))
+                  ),
+                  later: stackOf(yield* Effect.exit(evaluate(later as (_: unknown) => never, argument)))
+                },
+                {
+                  arrow: stackOf(yield* Effect.exit(evaluate(arrow))),
+                  page: stackOf(yield* Effect.exit(page.evaluateInMainWorld(callsPage))),
+                  later: stackOf(yield* Effect.exit(evaluate(later)))
+                }
+              )
               assert.deepStrictEqual(
                 {
                   arrow: stackOf(yield* Effect.exit(evaluate(arrow))),
@@ -2679,6 +2746,62 @@ export const contents = (
                     arrow: Option.some("Error: top\n    at <anonymous>"),
                     page: Option.some(`Error: page\n    at pageThrows (${origin}/fixture:3:18)\n    at <anonymous>`)
                   }
+              )
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "gives a thrown Error and a console call the same stack whatever argument the function is passed",
+        () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              const url = fixtureUrl(
+                origin,
+                `<script>\nfunction pageThrows() {\n  throw new Error("page")\n}\n</script>`
+              )
+              yield* page.goto(url, { waitUntil: "load" })
+              // Built from fixed text, so its lines and columns are the same whatever compiles this file
+              const built = (source: string) =>
+                new Function(`return ${source}`)() as (argument?: unknown) => unknown
+              const functions = {
+                thrown: built("(_) => { throw new Error(\"top\") }"),
+                awaited: built("async (_) => { await 0; throw new Error(\"later\") }"),
+                page: built("(_) => pageThrows()")
+              }
+              const log = built("(_) => console.log(\"logged\")")
+              const stacks = Effect.fnUntraced(function*(passed: ReadonlyArray<unknown>) {
+                const evaluate = (fn: (argument?: unknown) => unknown) =>
+                  page.evaluateInMainWorld(fn, ...(passed as [unknown?]))
+                const stackOf = Effect.fnUntraced(function*(fn: (argument?: unknown) => unknown) {
+                  const reason = (reasonOf(yield* Effect.exit(evaluate(fn))) as unknown as Page.PageError).reason
+                  return reason._tag === "EvaluationThrown" ? reason.exception.stack : Option.none()
+                })
+                const logged = yield* ConsoleMessage.next(page, { text: "logged" })
+                yield* evaluate(log)
+                return {
+                  thrown: yield* stackOf(functions.thrown),
+                  awaited: yield* stackOf(functions.awaited),
+                  page: yield* stackOf(functions.page),
+                  // A script's id is its own in each call
+                  logged: (yield* logged).stackTrace.map(({ scriptId: _, ...frame }) =>
+                    frame
+                  )
+                }
+              })
+              const handle = yield* page.evaluateHandleInMainWorld(() => ({}))
+              const without = yield* stacks([])
+              assert.isTrue(Option.isSome(without.thrown) && without.logged.length > 0)
+              assert.deepStrictEqual(
+                {
+                  map: yield* stacks([new Map()]),
+                  undefinedField: yield* stacks([{ a: undefined }]),
+                  nestedHandle: yield* stacks([{ nested: handle }])
+                },
+                { map: without, undefinedField: without, nestedHandle: without }
               )
             }))
           }),
@@ -3302,22 +3425,16 @@ register(function (self, n) {
               "!"
             )
             assert.strictEqual(
-              yield* handle.evaluate((value) =>
-                value.id
-              ),
+              yield* handle.evaluate((value) => value.id),
               "x!"
             )
             assert.strictEqual(
-              yield* handle.evaluate((value) =>
-                value.element.textContent
-              ),
+              yield* handle.evaluate((value) => value.element.textContent),
               "hello"
             )
             const several = reasonOf(
               yield* Effect.exit(
-                page.locator("p").evaluateHandle((element) =>
-                  element
-                )
+                page.locator("p").evaluateHandle((element) => element)
               )
             ) as unknown as Locator.LocatorError
             assert.strictEqual(several.reason._tag, "StrictViolation")
@@ -3369,14 +3486,11 @@ register(function (self, n) {
               return
             }
             assert.strictEqual(
-              yield* page.locator("#x").evaluate((element, suffix: string) =>
-                element.textContent + suffix, "!"),
+              yield* page.locator("#x").evaluate((element, suffix: string) => element.textContent + suffix, "!"),
               "hello!"
             )
             assert.strictEqual(
-              yield* page.locator("#x").evaluate((element) =>
-                Number((element as HTMLElement).dataset["n"]) * 2
-              ),
+              yield* page.locator("#x").evaluate((element) => Number((element as HTMLElement).dataset["n"]) * 2),
               6
             )
             const missing = reasonOf(
@@ -3463,9 +3577,7 @@ register(function (self, n) {
                     (window as { flag?: boolean }).flag = true, 300)
                   return false
                 })
-                : page.evaluateInMainWorld(() =>
-                  (window as { flag?: boolean }).flag === true
-                )
+                : page.evaluateInMainWorld(() => (window as { flag?: boolean }).flag === true)
             )
             yield* Expect.that(flag, Condition.make("set", (set: boolean) => set)).pipe(
               Expect.withChecks(Expect.Checks.animationFrame(page)),
@@ -3538,7 +3650,8 @@ register(function (self, n) {
             // The watches it armed can't be released behind the dialog, and the expectation doesn't wait for them
             yield* Expect.that(
               ready,
-              Condition.make("ready", (value: boolean) => value)
+              Condition.make("ready", (value: boolean) =>
+                value)
             ).pipe(
               Expect.withChecks(Expect.Checks.mutation(page)),
               Deadline.within("1 second"),
