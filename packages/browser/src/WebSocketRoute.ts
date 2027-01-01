@@ -449,7 +449,15 @@ export interface Connection {
    */
   readonly id: Id
   /**
-   * The URL the page constructed, with `http` and `https` turned into `ws` and `wss`.
+   * The socket's URL: what the page gave `new WebSocket`, with `http` and `https` turned into `ws` and `wss`. A
+   * relative URL is resolved against the document's base URL, which `<base href>` sets, and in a worker against the
+   * worker's URL.
+   *
+   * **Gotchas**
+   *
+   * Firefox's own `WebSocket` ignores `<base href>` and `history.replaceState`, and resolves a relative URL against
+   * the URL the document loaded from. With a script route in place, such a URL follows the base URL instead, so it
+   * can differ from the one the same page connects to without the route.
    *
    * **Example** (Reading it)
    *

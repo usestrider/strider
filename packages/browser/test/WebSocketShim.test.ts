@@ -382,6 +382,7 @@ describe("WebSocket shim admission and conversion", () => {
       ArrayBuffer,
       queueMicrotask,
       Node,
+      // oxlint-disable-next-line typescript/no-extraneous-class -- the stand-in refuses every URL
       WebSocket: class Native {
         constructor(url: string) {
           native.push(url)

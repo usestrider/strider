@@ -1564,8 +1564,8 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
             ;((document as any).ran ??= []).push("second")
             // An absolute URL, in a document that may have no URL of its own yet
             try {
-              new WebSocket("ws://strider.invalid/socket")
-              Object.assign(document, { made: "made" })
+              const socket = new WebSocket("ws://strider.invalid/socket")
+              Object.assign(document, { made: socket.url })
             } catch (error) {
               Object.assign(document, { made: String(error) })
             }
@@ -1591,7 +1591,7 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
               socket: "open",
               date: "2027-01-01T08:00:00.000Z",
               ran: ["first", "second"],
-              made: "made"
+              made: "ws://strider.invalid/socket"
             })
             assert.deepStrictEqual(
               [

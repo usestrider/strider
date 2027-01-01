@@ -23,6 +23,8 @@ export const install = (secret?: string) => {
   const bufferLength = getter(global.ArrayBuffer.prototype, "byteLength")
   const blobSize = getter(global.Blob.prototype, "size")
   const isView = global.ArrayBuffer.isView
+  // A worker has no `Node`. A page's `<form name="baseURI">` takes the place of `document.baseURI`.
+  const baseURI = global.Node === undefined ? undefined : getter(global.Node.prototype, "baseURI")
   // Brand checks, which hold for a buffer or Blob from another window, where `instanceof` doesn't.
   const isBuffer = (value: any) => {
     if (typeof value !== "object" || value === null) return false
@@ -296,6 +298,17 @@ export const install = (secret?: string) => {
       throw new global.DOMException("Close reason exceeds 123 bytes", "SyntaxError")
     }
   }
+  const parse = (input: string, base: string): URL | undefined => {
+    let url: URL
+    try {
+      url = new global.URL(input, base)
+    } catch {
+      return undefined
+    }
+    if (url.protocol === "http:") url.protocol = "ws:"
+    if (url.protocol === "https:") url.protocol = "wss:"
+    return ["ws:", "wss:"].includes(url.protocol) && !url.hash ? url : undefined
+  }
   const pool = () => ({
     credit: 0,
     grant: 0,
@@ -354,22 +367,25 @@ export const install = (secret?: string) => {
       if (secret !== undefined && input === secret) return holder as any
       this.id = `${++next}`
       setState(this, { route: undefined, native: undefined, queues: { page: pool(), server: pool() } })
-      const url = new global.URL(String(input), global.location.href)
-      if (url.protocol === "http:") url.protocol = "ws:"
-      if (url.protocol === "https:") url.protocol = "wss:"
-      if (!["ws:", "wss:"].includes(url.protocol) || url.hash) {
-        throw new global.DOMException("Invalid WebSocket URL", "SyntaxError")
-      }
+      // The URL the standard gives the socket, against the base of the document the window has now: a popup's window
+      // can outlive its blank document, and a blank document's `location.href` can be empty.
+      const url = parse(
+        String(input),
+        baseURI === undefined || global.document === undefined ? global.location.href : baseURI.call(global.document)
+      )
       // The newest matching route of the highest rank: a page's routes come before its context's.
       let route: typeof routes[number] | undefined
-      for (const each of routes) {
-        if (each.match(url.href) && (route === undefined || each.rank >= route.rank)) route = each
+      if (url !== undefined) {
+        for (const each of routes) {
+          if (each.match(url.href) && (route === undefined || each.rank >= route.rank)) route = each
+        }
       }
-      if (route === undefined) {
+      // A URL no socket can have is the browser's to refuse, with its own error.
+      if (url === undefined || route === undefined) {
         const native = new Native(input, protocols)
         if (observers.length === 0) return native
         const offered = protocols === undefined ? [] : typeof protocols === "string" ? [protocols] : [...protocols]
-        return watch(native, url.href, offered.map(String))
+        return watch(native, native.url, offered.map(String))
       }
       if (url.href.length > 8192) throw new global.DOMException("Routing URL exceeds 8192 characters", "SyntaxError")
       const offered: Array<string> = []
