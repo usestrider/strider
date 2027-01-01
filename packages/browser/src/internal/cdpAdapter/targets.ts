@@ -3,8 +3,10 @@
  *
  * - **Attaching.** The browser session auto-attaches pages, service workers and shared workers; each page's
  *   session auto-attaches its out-of-process frames and its workers. A launched browser pauses every new page
- *   before its scripts run; an attached one pauses only frames and workers of pages it attached to, so a user's
- *   tab is never paused (probe 22).
+ *   before its scripts run; an attached one asks to pause only frames and workers of pages it attached to, so a
+ *   user's tab is never paused (probe 22). Chromium still holds every popup that can access its opener, in any
+ *   tab, while a client auto-attaches, and reports it not waiting, so Strider resumes each one attached after
+ *   connecting.
  * - **The gate** runs while a target is paused. For a paused page it writes domain enablement, the frame tree
  *   snapshot, the lifecycle and Runtime replays (which follow the snapshot so they fold on top of it),
  *   auto-attachment and the declarations before resuming the target, then collects their replies; waiting for

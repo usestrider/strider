@@ -491,7 +491,7 @@ export interface UserContext extends ObservedUserContext {
    * Requires explicit script consent. The script also reaches loaded documents, from now on. While it is in place,
    * a `NetworkConnection` subscription on this context or one of its pages is accepted on Firefox, which otherwise
    * refuses it. On Chromium and WebKit, the script's reports come in addition to the browser's own. WebKit and
-   * attached Chromium require explicit bestEffort timing, since they can't reach a new popup before its first
+   * attached Chromium require explicit bestEffort timing, since they can't reach every new popup before its first
    * script. Only dedicated workers started later are covered.
    *
    * **Gotchas**

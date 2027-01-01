@@ -132,7 +132,7 @@ export interface Options {
   /**
    * Whether the script must run before the page's own scripts. A backend that can't guarantee it fails with
    * `DeclarationError` with `TimingUnsupported`, unless you choose `"bestEffort"`. Attached Chromium refuses
-   * required timing for context-wide scripts because new popups are not paused at creation. Page-scoped scripts
+   * required timing for context-wide scripts because a `noopener` popup or a new tab isn't paused at creation. Page-scoped scripts
    * still run before author scripts in later documents. Launched Chromium and Firefox support required timing
    * for context-wide scripts. `"bestEffort"` permits a new target's first author scripts to run before this script.
    *
