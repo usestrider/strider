@@ -542,6 +542,9 @@ export const on: {
  * alone, but a page the browser doesn't identify as a popup may wait as long as a `newPage` in flight in its
  * context. A page or iframe already running when Strider attached to a browser it didn't launch, a popup
  * included, is set up with no limit, whatever this is: it waits until it answers or ends.
+ * Some commands wait longer than this for their reply: those sent to take something out of a page that hasn't
+ * answered, and on Chromium an init script added in place of a removed one, which waits until it is answered. The
+ * caller of the removal stops waiting all the same.
  * It runs on the live clock, as the browser does, so `TestClock` never moves it. `Duration.infinity` waits until
  * the reply arrives or the session ends.
  *

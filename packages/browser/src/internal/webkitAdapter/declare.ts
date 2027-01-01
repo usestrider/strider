@@ -378,7 +378,7 @@ const dialogHolds = (state: State, page: PageEntry) =>
 /**
  * Sends a release's commands for a page and waits for their replies. On a page that is closing, only until a dialog
  * is open that may hold them, or the page stops answering: its close comes after the releases. The commands run on in
- * the connection's scope.
+ * the connection's scope. A page that stays open is waited for one command timeout.
  */
 const releaseOn = <E extends Protocol.ProtocolError | Adapter.AdapterError>(
   state: State,
