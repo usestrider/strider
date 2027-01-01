@@ -8810,9 +8810,7 @@ document.getElementById("form").addEventListener("submit", (event) => {
               status._tag === "Detached"
             )
             const after = reasonOf(
-              yield* Effect.exit(frame.evaluateInMainWorld(() =>
-                1
-              ))
+              yield* Effect.exit(frame.evaluateInMainWorld(() => 1))
             )
             assert.strictEqual(after?._tag, "TargetGone")
             assert.strictEqual(after?.reason?._tag, "FrameDetached")
