@@ -751,7 +751,7 @@ describe("connecting to a Chromium that has a dedicated worker", () => {
         const pages = yield* Effect.forEach(yield* context.pages, (page) => page.control)
         const urls = yield* Effect.forEach(pages, (page) => page.url)
         const healthy = pages[urls.findIndex((url) => String(url) === "about:blank")]!
-        assert.notStrictEqual(yield* healthy.evaluate(() => new Date().getUTCFullYear()), 2020)
+        assert.notStrictEqual(yield* healthy.evaluateInMainWorld(() => new Date().getUTCFullYear()), 2020)
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
     60_000
   )
