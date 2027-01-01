@@ -254,8 +254,12 @@ const attached = (
       const asked = !state.attachedAtConnect && info.openerId === undefined
         ? state.setupWait.asked(context.id)
         : Option.none()
+      // Chromium holds a popup that can access its opener while the browser session auto-attaches, and says it isn't
+      // waiting when that auto-attach didn't ask it to. One attached before the reply to it already existed
+      const waiting = params.waitingForDebugger ||
+        (info.canAccessOpener === true && state.autoAttachReplied !== undefined && received > state.autoAttachReplied)
       // One a `newPage` may have asked for waits as long as that call, and no longer
-      const running = !params.waitingForDebugger && Option.isNone(asked)
+      const running = !waiting && Option.isNone(asked)
       const page: PageEntry = {
         id,
         targetId: info.targetId,
@@ -292,15 +296,15 @@ const attached = (
         ...(running ? { running } : {})
       })
       // Held for Strider, a page answers its setup; one already running may be blocked
-      const until = params.waitingForDebugger
+      const until = waiting
         ? (state.attachedAtConnect ? state.setupWait.atLaunch() : asked)
         : Option.orElse(asked, () => state.setupWait.running())
       state.control.sync(
         session,
         SetupWait.syncUntil(until)(
-          context.gate(state, target, page, params.waitingForDebugger, state.attachedAtConnect)
+          context.gate(state, target, page, waiting, state.attachedAtConnect)
         ),
-        params.waitingForDebugger ? initialProgressOrCrash : dialogsOrCrash
+        waiting ? initialProgressOrCrash : dialogsOrCrash
       )
       return
     }
