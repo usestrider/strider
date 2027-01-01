@@ -13985,7 +13985,7 @@ describe("CDP workers a running page already had", () => {
     options: {
       readonly discovered: ReadonlyArray<object>
       readonly held?: ReadonlyArray<string>
-      readonly rejected?: string
+      readonly rejected?: string | undefined
     },
     body: (harness: Harness) => Effect.Effect<void>
   ) =>
@@ -14063,27 +14063,26 @@ describe("CDP workers a running page already had", () => {
               },
               parent
             ),
-          answer: (key) =>
-            Effect.gen(function*() {
-              held.delete(key)
-              for (const command of pending.get(key) ?? []) {
-                const result = command.sessionId !== undefined && key.endsWith("Page.getFrameTree")
-                  ? {
-                    frameTree: {
-                      frame: {
-                        id: "T1",
-                        loaderId: "page",
-                        url: "http://127.0.0.1/",
-                        securityOrigin: "http://127.0.0.1",
-                        mimeType: "text/html"
-                      }
+          answer: Effect.fnUntraced(function*(key) {
+            held.delete(key)
+            for (const command of pending.get(key) ?? []) {
+              const result = command.sessionId !== undefined && key.endsWith("Page.getFrameTree")
+                ? {
+                  frameTree: {
+                    frame: {
+                      id: "T1",
+                      loaderId: "page",
+                      url: "http://127.0.0.1/",
+                      securityOrigin: "http://127.0.0.1",
+                      mimeType: "text/html"
                     }
                   }
-                  : {}
-                yield* browser.receive({ id: command.id, sessionId: command.sessionId, result })
-              }
-              pending.delete(key)
-            }),
+                }
+                : {}
+              yield* browser.receive({ id: command.id, sessionId: command.sessionId, result })
+            }
+            pending.delete(key)
+          }),
           log: () =>
             facts.flatMap((fact) =>
               fact._tag === "WorkersPending"
@@ -14110,7 +14109,7 @@ describe("CDP workers a running page already had", () => {
   it.effect.each([
     ["a worker the page's target started", worker],
     ["a worker a same-process iframe started", { ...worker, parentFrameId: "CHILD" }]
-  ])(
+  ] as ReadonlyArray<[string, object]>)(
     "clears once it has listed %s",
     ([, discovered]) =>
       run({ discovered: [discovered], held: ["S1:Page.getFrameTree"] }, (browser) =>
@@ -14190,13 +14189,16 @@ describe("CDP workers a running page already had", () => {
   it.effect.each([
     ["the page's setup fails", "S1:Runtime.enable"],
     ["the page's frame tree is refused", "S1:Page.getFrameTree"]
-  ])("clears when %s", ([, rejected]) =>
-    run({ discovered: [worker], rejected }, (browser) =>
-      Effect.gen(function*() {
-        yield* browser.attach("S1", page)
-        yield* browser.drain
-        assert.deepStrictEqual(browser.log(), ["pending", "cleared"])
-      })))
+  ] as ReadonlyArray<[string, string]>)(
+    "clears when %s",
+    ([, rejected]) =>
+      run({ discovered: [worker], rejected }, (browser) =>
+        Effect.gen(function*() {
+          yield* browser.attach("S1", page)
+          yield* browser.drain
+          assert.deepStrictEqual(browser.log(), ["pending", "cleared"])
+        }))
+  )
 
   it.effect("clears when the page's session ends", () =>
     run({ discovered: [worker], held: ["S1:Page.getFrameTree"] }, (browser) =>
@@ -14211,7 +14213,7 @@ describe("CDP workers a running page already had", () => {
   it.effect.each([
     ["is destroyed", "Target.targetDestroyed", { targetId: "F1" }],
     ["detaches", "Target.detachedFromTarget", { sessionId: "S2", targetId: "F1" }]
-  ])(
+  ] as ReadonlyArray<[string, string, object]>)(
     "clears when the iframe the worker is in %s",
     ([, method, params]) =>
       run({ discovered: [iframe, inFrame], held: ["S2:Page.getFrameTree"] }, (browser) =>
@@ -14266,7 +14268,7 @@ describe("CDP workers a running page already had", () => {
       }
     ],
     ["crashes", "Inspector.targetCrashed", {}]
-  ])(
+  ] as ReadonlyArray<[string, string, object]>)(
     "clears when the page %s",
     ([, method, params]) =>
       run(

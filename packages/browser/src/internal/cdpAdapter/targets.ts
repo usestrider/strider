@@ -477,7 +477,8 @@ const attached = (
       state.targets.set(session, target)
       state.targetsById.set(info.targetId, target)
       if (kind === "worker") takeOverRequests(state, target)
-      // Connect does not await dedicated-worker gates. A page can start intercepting before an already-running
+      // Connect does not await dedicated-worker gates: a page that has such a worker still to list is marked instead
+      // (`pendingWorkers.ts`), so `page.workers` waits. A page can start intercepting before an already-running
       // worker enables Network, and enabling it cannot replay request starts that have already happened.
       // A cached one isn't ready until the restore has set it up (`adoptWorkers`)
       if (kind === "worker" && (cached || !params.waitingForDebugger)) target.workerReady = Deferred.makeUnsafe()
