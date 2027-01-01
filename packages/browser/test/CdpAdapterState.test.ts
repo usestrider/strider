@@ -11717,7 +11717,7 @@ describe("CDP history traversals to one URL", () => {
     } as ProtocolClient.Session
     const { facts, page, state, target } = yield* withPage(protocolSession)
     const frame = state.navigables.get(page.id)!
-    const handlers = Navigation.register(Evaluation.register(Kit.handlers<State.Event>()))
+    const handlers = Network.register(Navigation.register(Evaluation.register(Kit.handlers<State.Event>())))
     const apply = (method: string, params: object) => handlers.apply(method, params, { state, target, received: 0 })
     const commit = (loaderId: string, at: string, type = "Navigation") =>
       apply("Page.frameNavigated", {
@@ -11754,8 +11754,145 @@ describe("CDP history traversals to one URL", () => {
     commit("middle", middle, "BackForwardCacheRestore")
     const back = Option.getOrThrow(yield* Navigation.traverse(state, page.id, -1))
     assert.strictEqual(start("back"), back)
-    return { back, commit, context, frame, outcomes, page, sentEntries, start, state, url }
+    const stop = () => apply("Page.frameStoppedLoading", { frameId: frame.frameId })
+    const started = () => facts.filter((fact) => fact._tag === "NavigationStarted" && fact.url === url).length
+    return {
+      apply,
+      back,
+      commit,
+      context,
+      frame,
+      middle,
+      outcomes,
+      page,
+      sentEntries,
+      start,
+      started,
+      state,
+      stop,
+      url
+    }
   })
+
+  // Chromium gives up on a restore by stopping the frame's loading and going to the same entry again, as a load
+  it.effect("keeps a traversal whose restore Chromium gave up on as one navigation", () =>
+    Effect.gen(function*() {
+      const { back, commit, frame, outcomes, start, started, state, stop, url } = yield* sameUrlTraversal()
+      yield* state.buffer.flush
+      const before = started()
+      stop()
+      start("restart")
+      commit("restart", url)
+      yield* state.buffer.flush
+      assert.deepStrictEqual(outcomes(back), [
+        { _tag: "Committed", document: frame.document!.id, response: Option.none() }
+      ])
+      assert.strictEqual(started(), before)
+      assert.isEmpty(frame.navigations)
+      assert.isEmpty(state.navigations)
+    }).pipe(Effect.scoped))
+
+  it.effect("supersedes a restarted traversal that a goto replaces", () =>
+    Effect.gen(function*() {
+      const { apply, back, commit, frame, middle, outcomes, start, state, stop } = yield* sameUrlTraversal()
+      stop()
+      start("restart")
+      apply("Page.frameStartedNavigating", {
+        frameId: frame.frameId,
+        loaderId: "goto",
+        url: middle,
+        navigationType: "differentDocument"
+      })
+      const goto = frame.navigations.get("goto")!.id
+      commit("goto", middle)
+      yield* state.buffer.flush
+      assert.deepStrictEqual(outcomes(back), [{ _tag: "Superseded", by: goto }])
+      assert.isEmpty(frame.navigations)
+    }).pipe(Effect.scoped))
+
+  it.effect("keeps two iframe traversals to the same URL separate across a stop", () =>
+    Effect.gen(function*() {
+      const { apply, frame, page, state, url } = yield* sameUrlTraversal()
+      const child = Tree.addFrame(state, "child", frame, page.target)
+      const startChild = (loaderId: string) => {
+        apply("Page.frameStartedNavigating", {
+          frameId: child.frameId,
+          loaderId,
+          url,
+          navigationType: "historyDifferentDocument"
+        })
+        return child.navigations.get(loaderId)!.id
+      }
+      const first = startChild("child-first")
+      apply("Page.frameStoppedLoading", { frameId: child.frameId })
+      assert.notStrictEqual(startChild("child-second"), first)
+    }).pipe(Effect.scoped))
+
+  it.effect("supersedes a stopped traversal that already sent its document request", () =>
+    Effect.gen(function*() {
+      const { apply, back, outcomes, start, state, stop, url } = yield* sameUrlTraversal()
+      apply("Network.requestWillBeSent", { ...sent(url), type: "Document", loaderId: "back", requestId: "back" })
+      stop()
+      const again = start("again")
+      yield* state.buffer.flush
+      assert.deepStrictEqual(outcomes(back), [{ _tag: "Superseded", by: again }])
+    }).pipe(Effect.scoped))
+
+  it.effect("keeps the first competitor when another traversal returns to the stopped one's URL", () =>
+    Effect.gen(function*() {
+      const { back, commit, middle, outcomes, start, state, stop, url } = yield* sameUrlTraversal()
+      stop()
+      const competitor = start("competitor", middle)
+      start("again")
+      commit("again", url)
+      yield* state.buffer.flush
+      assert.deepStrictEqual(outcomes(back), [{ _tag: "Superseded", by: competitor }])
+    }).pipe(Effect.scoped))
+
+  it.effect("supersedes a stopped traversal with another command's to the same URL", () =>
+    Effect.gen(function*() {
+      const { back, commit, frame, outcomes, page, start, state, stop, url } = yield* sameUrlTraversal()
+      const forward = Option.getOrThrow(yield* Navigation.traverse(state, page.id, 1))
+      stop()
+      assert.strictEqual(start("forward"), forward)
+      commit("forward", url)
+      yield* state.buffer.flush
+      assert.deepStrictEqual(outcomes(back), [{ _tag: "Superseded", by: forward }])
+      assert.isEmpty(frame.navigations)
+    }).pipe(Effect.scoped))
+
+  it.effect("supersedes a stopped traversal with one to another URL", () =>
+    Effect.gen(function*() {
+      const { back, commit, frame, middle, outcomes, start, state, stop } = yield* sameUrlTraversal()
+      stop()
+      const other = start("other", middle)
+      commit("other", middle)
+      yield* state.buffer.flush
+      assert.deepStrictEqual(outcomes(back), [{ _tag: "Superseded", by: other }])
+      assert.isEmpty(frame.navigations)
+    }).pipe(Effect.scoped))
+
+  it.effect("supersedes a stopped traversal whose restored context was announced", () =>
+    Effect.gen(function*() {
+      const { back, commit, context, frame, outcomes, start, state, stop, url } = yield* sameUrlTraversal()
+      context("first-realm", 2)
+      stop()
+      const again = start("again")
+      commit("again", url)
+      yield* state.buffer.flush
+      assert.deepStrictEqual(outcomes(back), [{ _tag: "Superseded", by: again }])
+      assert.isEmpty(frame.navigations)
+    }).pipe(Effect.scoped))
+
+  it.effect("supersedes a traversal that didn't stop with another to the same URL", () =>
+    Effect.gen(function*() {
+      const { back, commit, frame, outcomes, start, state, url } = yield* sameUrlTraversal()
+      const again = start("again")
+      commit("again", url)
+      yield* state.buffer.flush
+      assert.deepStrictEqual(outcomes(back), [{ _tag: "Superseded", by: again }])
+      assert.isEmpty(frame.navigations)
+    }).pipe(Effect.scoped))
 
   it.effect("restores the newer traversal when it replaced an older one to the same URL before its commit", () =>
     Effect.gen(function*() {

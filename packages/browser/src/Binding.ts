@@ -5,8 +5,8 @@
  * the documents that have it. Its arguments and result cross by value, decoded and encoded by the schemas it is
  * registered with, and its handler is told which page and frame called it. The arguments the page passes cross as
  * an evaluation's result does, so functions and symbols inside them are left out, as `JSHandle.Serialized` says.
- * The result crosses as an evaluation's argument does, so a function or symbol inside it rejects the page's
- * promise with an `Error` whose message names its path, such as `Not serializable at result.cb`.
+ * The result crosses as an evaluation's argument does, so a function, symbol, or invalid `Date` inside it rejects
+ * the page's promise with an `Error` whose message names its path, such as `Not serializable at result.cb`.
  *
  * @stability unstable
  * @since 0.1.0

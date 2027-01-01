@@ -466,6 +466,20 @@ export const commit = (
   return document
 }
 
+/**
+ * The traversal that a start of a history move to `url` begins again. Chromium gives up on restoring a cached page,
+ * as when a renderer doesn't confirm in time that the page was frozen, by stopping the frame's loading and going to
+ * the same entry again as a load, under another loader. No navigation has replaced the first one, which goes on.
+ * A restored context already announced says the restore is happening, so the start is another traversal's.
+ */
+const restartedTraversal = (frame: FrameEntry, url: string): NavigationEntry | undefined =>
+  frame.parent !== undefined ?
+    undefined :
+    Array.from(frame.navigations.values()).find((pending) =>
+      canRestore(pending) && pending.stoppedLoading && pending.replacement === undefined &&
+      pending.incomingMainContext === undefined && Kit.normalize(pending.url) === Kit.normalize(url)
+    )
+
 export const startNavigation = (
   state: State,
   frame: FrameEntry,
@@ -489,6 +503,18 @@ export const startNavigation = (
     ? (sameDocument && gotoCompatible ? Kit.take(frame.expectedSameDocument, url) : undefined) ??
       Kit.take(frame.expected, url, gotoCompatible ? "crossDocument" : kind)
     : undefined
+  // A start that a command expects is that command's, not the browser's own
+  if (started && kind === "traversal" && !sameDocument && confirmed === undefined && expected === undefined) {
+    const restarted = restartedTraversal(frame, url)
+    if (restarted !== undefined) {
+      forgetNavigation(state, restarted)
+      restarted.loaderId = loaderId
+      restarted.stoppedLoading = false
+      frame.navigations.set(loaderId, restarted)
+      state.navigations.set(loaderId, restarted)
+      return restarted
+    }
+  }
   const navigation: NavigationEntry = {
     id: confirmed ?? expected?.id ?? state.ids.navigation(),
     frame,
@@ -498,6 +524,7 @@ export const startNavigation = (
     started,
     traversal: kind === "traversal",
     replacement: undefined,
+    stoppedLoading: false,
     incomingMainContext: undefined,
     documentHop: undefined,
     status: undefined,
@@ -511,7 +538,8 @@ export const startNavigation = (
     for (const pending of frame.navigations.values()) {
       if (pending.sameDocument) continue
       // A cached document's pageshow can start another navigation before CDP reports the restore commit.
-      // Keep a requestless traversal eligible for that commit until the competing navigation settles.
+      // Keep a requestless traversal eligible for that commit until the competing navigation settles. A start
+      // that restarts a traversal has already returned above, so every start here competes with those pending.
       if (canRestore(pending) && pending.loaderId !== loaderId) {
         pending.replacement = { first: pending.replacement?.first ?? navigation.id, latest: navigation.id }
       } else {
