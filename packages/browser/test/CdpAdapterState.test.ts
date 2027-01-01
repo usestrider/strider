@@ -28642,6 +28642,37 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       })
     ))
 
+  it.live("releases the page's messages when its own context waiting for the commit is destroyed", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* h.leaveAndReturn
+        yield* h.emit("Runtime.executionContextCreated", context(2, "T1"))
+        yield* say(h, 2, "before")
+        yield* blocked(h)
+        yield* h.settle
+        assert.deepStrictEqual(said(h), [])
+        yield* h.emit("Runtime.executionContextDestroyed", destroyed(2))
+        yield* h.settle
+        assert.deepStrictEqual(said(h), [["before", false], ["entry", false]])
+      })
+    ))
+
+  it.live("keeps the messages of a restored frame whose context ends while they wait", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        h.trees.current = tree(node("same"))
+        yield* h.leaveAndReturn
+        yield* h.emit("Runtime.executionContextCreated", context(7, "same"))
+        yield* h.emit("Runtime.executionContextCreated", context(2, "T1"))
+        yield* say(h, 7, "inside")
+        yield* h.emit(...threw("Uncaught error", 3))
+        yield* h.emit("Runtime.executionContextDestroyed", destroyed(7))
+        yield* h.restore
+        yield* h.settle
+        assert.deepStrictEqual(said(h), [["inside", true], ["error", true]])
+      })
+    ))
+
   it.live("keeps the messages of a frame listed by a resync whose context then ends", () =>
     run((h) =>
       Effect.gen(function*() {
