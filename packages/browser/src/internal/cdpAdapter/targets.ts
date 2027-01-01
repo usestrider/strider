@@ -434,10 +434,14 @@ const attached = (
       }
       target.event.target = target
       if (kind === "worker") {
-        const reported = state.workerReports.get(info.targetId) ?? {}
-        state.workerReports.set(info.targetId, reported)
-        // Held by the session, which may still be replaying when the target's end is handled
-        target.reported = reported
+        // An attach held back can be handled after the target's end, which would never drop a new entry. A session that
+        // had ended by then reported nothing, as its `Runtime.enable` and `Log.enable` are sent only after this, so its
+        // tally isn't kept. The session holds its own, as it may still be replaying when the target's end is handled
+        const known = state.workerReports.get(info.targetId)
+        target.reported = known ?? {}
+        if (known === undefined && state.control.received(key) === session) {
+          state.workerReports.set(info.targetId, target.reported)
+        }
       }
       // Made before the worker's main script can pause, which Chromium reports after the attach, and for a service
       // worker before a page's session attaches it too, whose detach waits on it
