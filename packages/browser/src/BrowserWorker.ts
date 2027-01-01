@@ -9,7 +9,8 @@
  * fails with `Unsupported` (`workers.shared`, `workers.service`).
  *
  * On Chromium and Firefox, leaving a document closes its dedicated worker handles. A back/forward cache restore reports any
- * surviving workers with fresh handles for their existing JavaScript state.
+ * surviving workers with fresh handles for their existing JavaScript state. A connection made after a page left a
+ * document doesn't list that document's workers either.
  *
  * A service worker lives until the browser ends it. Once it is unregistered, or a newer version replaces it, Strider
  * lets go of it, so Chromium can end it and its `closed` gives the reason; one that still controls a page keeps

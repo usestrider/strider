@@ -1035,7 +1035,8 @@ export interface ObservedPage extends Pipeable.Pipeable, Equal.Equal, Inspectabl
    * after the traversal returns.
    *
    * On Chromium, a page that was already open and running when Strider attached to it, as on connecting, lists the
-   * workers it had once they have answered their setup, and this waits until then. A page, or a cross-site iframe,
+   * workers it had once they have run a task and answered their setup, and this waits until then. Workers of documents
+   * in the back/forward cache aren't listed. A page, or a cross-site iframe,
    * that has a dialog open or a script busy answers nothing until that ends, so where such a page has a worker,
    * reading it waits with no deadline. A worker that answers nothing itself, as in a synchronous request, holds it
    * until its setup is given up after `Protocol.CommandTimeout`, and is listed once it answers. A page with no worker
@@ -1576,7 +1577,8 @@ export interface Page extends ReadonlyPage {
    * after the traversal returns.
    *
    * On Chromium, a page that was already open and running when Strider attached to it, as on connecting, lists the
-   * workers it had once they have answered their setup, and this waits until then. A page, or a cross-site iframe,
+   * workers it had once they have run a task and answered their setup, and this waits until then. Workers of documents
+   * in the back/forward cache aren't listed. A page, or a cross-site iframe,
    * that has a dialog open or a script busy answers nothing until that ends, so where such a page has a worker,
    * reading it waits with no deadline. A worker that answers nothing itself, as in a synchronous request, holds it
    * until its setup is given up after `Protocol.CommandTimeout`, and is listed once it answers. A page with no worker

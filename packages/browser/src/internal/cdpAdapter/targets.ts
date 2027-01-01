@@ -22,6 +22,7 @@
  */
 import * as Cause from "effect/Cause"
 import * as Deferred from "effect/Deferred"
+import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
@@ -40,6 +41,7 @@ import * as Target from "../../cdp/Target.ts"
 import * as Protocol from "../../protocol/Protocol.ts"
 import * as L1Target from "../../Target.ts"
 import * as Kit from "../adapterKit.ts"
+import * as BrowserClock from "../browserClock.ts"
 import * as Declarations from "../declarations.ts"
 import type * as ProtocolClient from "../protocolClient.ts"
 import * as SetupWait from "../setupWait.ts"
@@ -417,6 +419,10 @@ const attached = (
       // A worker attached under a target whose document is cached is cached with it: its owner is that document,
       // whatever the page shows now
       const cached = kind === "worker" && parent?.cached === true
+      // A dedicated worker already running under a page, with no document known for it, may be one of a document in
+      // the back/forward cache, which Chromium reports as it does the current one's (`placeWorker`)
+      const unplaced = kind === "worker" && !params.waitingForDebugger && !cached && parent?.kind === "page" &&
+        parentPage !== undefined && state.workerOwners.get(info.targetId)?.loaderId === undefined
       if (kind === "worker" && parent !== undefined && parentPage !== undefined) {
         const loaderId = cached ? parent.under : state.navigables.get(parentPage.id)?.document?.loaderId
         const owner = state.workerOwners.get(info.targetId)
@@ -424,16 +430,21 @@ const attached = (
         // document that started the worker, even if another traversal superseded the attachment command.
         if (
           state.targetsById.has(info.targetId) ||
-          (owner !== undefined && (owner.page !== parentPage.id || owner.loaderId !== loaderId))
+          (owner !== undefined &&
+            (owner.page !== parentPage.id || (owner.loaderId !== undefined && owner.loaderId !== loaderId)))
         ) {
           state.buffer.later(Target.detachFromTarget({ sessionId: params.sessionId }).pipe(Protocol.on(parent.session)))
           return
         }
         if (
-          owner === undefined && loaderId !== undefined && (parent.kind === "page" || parent.kind === "iframe") &&
-          state.control.received(key) === session
+          owner === undefined && (unplaced || loaderId !== undefined) &&
+          (parent.kind === "page" || parent.kind === "iframe") && state.control.received(key) === session
         ) {
-          state.workerOwners.set(info.targetId, { page: parentPage.id, loaderId, parentId: parent.targetId })
+          state.workerOwners.set(info.targetId, {
+            page: parentPage.id,
+            loaderId: unplaced ? undefined : loaderId,
+            parentId: parent.targetId
+          })
         }
       }
       const target: TargetEntry = {
@@ -441,7 +452,8 @@ const attached = (
         ownerFrameId: kind === "worker" ? info.parentFrameId : undefined,
         attachedBy: kind === "worker" ? parent : undefined,
         under: cached ? parent.under : undefined,
-        cached
+        cached: cached || unplaced,
+        placing: unplaced
       }
       target.event.target = target
       if (kind === "worker") {
@@ -469,14 +481,15 @@ const attached = (
       // Chromium reports a dedicated worker's context as soon as its script's headers arrive, before the script has
       // loaded. An evaluation sent in between can fail a check on the worker's thread and crash the renderer, or go
       // unanswered, so evaluations in the worker wait until `Inspector.workerScriptLoaded` (recorded on
-      // Chromium 155). Allocated here before the session unholds so an early detach (`endTarget`) releases it and
+      // Chromium 155, which sends it as a session attaches where the script has already run, and later where it
+      // hasn't). Allocated here before the session unholds so an early detach (`endTarget`) releases it and
       // `workerGate` starting later in `Synced.after` can never re-arm it. For a worker that gets init scripts, that
       // event can't be relied on (it may come only after resume, or not at all), so the hold also ends when the init
       // scripts have run and the worker resumed, whichever comes first. The worker's end ends the hold too, and the
       // evaluation then fails with the realm's end. There is no version check: Strider is tested on one Chromium,
       // which sends the event, and a version that doesn't would hold evaluations until their deadline rather than
-      // crash. A worker attached already running has loaded its script and gets none.
-      if (kind === "worker" && params.waitingForDebugger) target.scriptLoaded = Deferred.makeUnsafe<void>()
+      // crash.
+      if (kind === "worker") target.scriptLoaded = Deferred.makeUnsafe<void>()
       state.targets.set(session, target)
       state.targetsById.set(info.targetId, target)
       if (kind === "worker") takeOverRequests(state, target)
@@ -485,7 +498,7 @@ const attached = (
       // worker enables Network, and enabling it cannot replay request starts that have already happened.
       // A cached one isn't ready until the restore has set it up (`adoptWorkers`)
       if (kind === "worker" && (cached || !params.waitingForDebugger)) target.workerReady = Deferred.makeUnsafe()
-      if (cached) target.listening = Deferred.makeUnsafe()
+      if (cached || unplaced) target.listening = Deferred.makeUnsafe()
       if (kind === "worker" && !params.waitingForDebugger) markRequestEventGap(state, target)
       const context = target.page?.context ?? (info.browserContextId === undefined
         ? undefined
@@ -494,7 +507,18 @@ const attached = (
       const gateEffect = cached
         ? cachedWorkerGate(target, params.waitingForDebugger)
         : gateWorker(state, target, params.waitingForDebugger)
-      if (state.attachedAtConnect && kind !== "worker") {
+      if (unplaced) {
+        state.control.sync(
+          session,
+          Effect.succeed(
+            {
+              through: 0,
+              apply: Effect.void,
+              after: placeWorker(state, target, parent)
+            } satisfies ProtocolClient.Synced
+          )
+        )
+      } else if (state.attachedAtConnect && kind !== "worker") {
         // A connect-time service or shared worker is listed once its sync is done, so `connect` waits for it
         state.connectWorkers.push(session)
         state.control.sync(session, SetupWait.syncUntil(state.setupWait.atLaunch())(gateEffect))
@@ -562,13 +586,97 @@ const cachedWorkerGate = (target: TargetEntry, waiting: boolean) => {
 }
 
 /**
+ * Finds whether a worker already running belongs to the document its page shows, and lists it only then. Nothing
+ * Chromium sends tells a worker of a document in the back/forward cache from one of the current document, but a task
+ * posted in it never runs: the inspector's queue and the worker's task queues are each first in, first out, and caching
+ * stops only the latter, so a second evaluation, sent after the first one's reply, is answered before the task only
+ * where the worker is stopped. A posted message or a timer wouldn't do, as Chromium may throttle those in a hidden tab.
+ *
+ * Until then the worker is set up as a cached one. One found cached keeps its session, and is listed if its task runs
+ * after all, as for a page that was itself frozen. One that answers nothing, as in a synchronous request, is waited
+ * for no longer than a command, and is listed once its task runs.
+ */
+const placeWorker = (state: State, target: TargetEntry, parent: TargetEntry) => {
+  const on = Protocol.on(target.session)
+  const ready = target.workerReady!
+  const loaded = target.scriptLoaded
+  const page = target.page!
+  const evaluate = (expression: string, awaitPromise = false) =>
+    Runtime.evaluate({ expression, awaitPromise }).pipe(
+      on,
+      Effect.provideService(Protocol.CommandTimeout, Duration.infinity)
+    )
+  const foundCached = Effect.suspend(() => {
+    if (!target.ended) {
+      target.placing = false
+      PendingWorkers.ended(state, target.targetId)
+      Deferred.doneUnsafe(ready, Effect.void)
+    }
+    return state.buffer.flush
+  })
+  const adopt = Effect.sync(() => {
+    if (target.ended) return
+    target.placing = false
+    target.cached = false
+    const loaderId = state.navigables.get(page.id)?.document?.loaderId
+    if (loaderId !== undefined) {
+      state.workerOwners.set(target.targetId as Target.TargetID, {
+        page: page.id,
+        loaderId,
+        parentId: parent.targetId
+      })
+    }
+    // Before this worker's own setup, whose auto-attach reply takes a cached worker under it for one that won't come
+    adoptWorkers(state, target)
+    state.buffer.later(
+      Effect.forkIn(runWorkerGate(state, target, gateWorker(state, target, false), true), state.cleanupScope)
+    )
+  })
+  const place = Effect.gen(function*() {
+    if (loaded !== undefined) yield* Deferred.await(loaded)
+    if (target.ended) return
+    // A page that replaced `scheduler` makes this throw, which is answered at once and counts as run
+    const task = yield* Effect.forkChild(
+      evaluate(`scheduler.postTask(() => "ran", { priority: "user-blocking" })`, true),
+      { startImmediately: true }
+    )
+    const stopped = yield* Effect.raceFirst(
+      Fiber.join(task).pipe(Effect.as(false)),
+      evaluate("0").pipe(Effect.andThen(evaluate("0")), Effect.as(true))
+    )
+    if (stopped) yield* state.control.run(foundCached)
+    yield* Fiber.join(task)
+    yield* state.control.settled(parent.session)
+    yield* state.control.run(adopt.pipe(Effect.andThen(Effect.suspend(() => state.buffer.flush))))
+  }).pipe(
+    // The session ended, or an evaluation failed
+    Effect.catchCause(() => state.control.run(foundCached))
+  )
+  const giveUp = Effect.gen(function*() {
+    yield* BrowserClock.onLive(Effect.sleep(yield* Protocol.CommandTimeout))
+    yield* state.control.run(Effect.suspend(() => target.placing ? foundCached : Effect.void))
+  })
+  const listening = Deferred.succeed(target.listening!, undefined)
+  return Effect.all([
+    cachedWorkerGate(target, false).pipe(Effect.flatMap((synced) => synced.after), Effect.ensuring(listening)),
+    Effect.forkIn(place, state.cleanupScope, { startImmediately: true }).pipe(
+      Effect.andThen(Effect.raceFirst(Deferred.await(ready), giveUp))
+    )
+  ], { concurrency: "unbounded", discard: true })
+}
+
+/** Whether a worker, or one it was started by, has yet to be placed (`placeWorker`). */
+const placing = (target: TargetEntry): boolean =>
+  target.placing === true || (target.attachedBy?.kind === "worker" && placing(target.attachedBy))
+
+/**
  * Runs once `target` has had its `setAutoAttach` reply, or that command was given up, after the events received by now
  * have folded. A worker's setup is over by then.
  */
 const autoAttachAnswered = (state: State, target: TargetEntry) =>
   state.control.run(
     Effect.suspend(() => {
-      if (!target.ended) {
+      if (!target.ended && !placing(target)) {
         PendingWorkers.answered(state, target)
         // After any realm it reported. One that answered none of its setup is listed once it does
         if (target.kind === "worker") PendingWorkers.stopWaiting(state, target)
@@ -1738,8 +1846,9 @@ export const restoreWorkers = (
   const frame = document.frame
   if (frame.parent !== undefined) return undefined
   const byParent = new Map<string, Array<Target.TargetID>>()
+  // One with no document known may be this one's: it's placed once attached (`placeWorker`)
   for (const [id, owner] of state.workerOwners) {
-    if (owner.page !== frame.page.id || owner.loaderId !== document.loaderId) continue
+    if (owner.page !== frame.page.id || (owner.loaderId !== undefined && owner.loaderId !== document.loaderId)) continue
     const children = byParent.get(owner.parentId)
     if (children === undefined) byParent.set(owner.parentId, [id])
     else children.push(id)
@@ -1770,7 +1879,7 @@ export const restoreWorkers = (
         return
       }
       const children = Array.from(state.targets.values()).filter((child) =>
-        child.attachedBy === target && child.cached !== true
+        child.attachedBy === target && (child.cached !== true || child.placing === true)
       )
       yield* Effect.forEach(children, visit, { concurrency: "unbounded", discard: true })
     })
