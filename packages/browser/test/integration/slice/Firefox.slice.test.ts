@@ -46,6 +46,7 @@ import { storageReplacement } from "./storageReplacement.ts"
 import { styleTags } from "./styleTags.ts"
 import { tooling } from "./tooling.ts"
 import { toolkit } from "./toolkit.ts"
+import { webSocketHandshake } from "./webSocketHandshake.ts"
 import { webauthn } from "./webauthn.ts"
 import { webSocketRestore } from "./webSocketRestore.ts"
 
@@ -103,6 +104,7 @@ sharedContextChecks("Firefox", backend)
 stalledReadProbes("Firefox", backend)
 styleTags("Firefox", backend)
 
+webSocketHandshake("Firefox", backend)
 webSocketRestore("Firefox", backend)
 bindings("Firefox", backend)
 clientCertificates("Firefox", backend)
