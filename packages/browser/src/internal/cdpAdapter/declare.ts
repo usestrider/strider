@@ -855,8 +855,13 @@ const applyCache = (state: State, target: TargetEntry) => {
 // lists a target's scripts. In a gate, a reply the gate's scope abandons goes to the same late-reply handler.
 const scriptLock = (target: TargetEntry) => target.scriptLock ??= Semaphore.makeUnsafe(1)
 
-const applyScripts = Effect.fnUntraced(function*(state: State, target: TargetEntry, page: PageEntry) {
-  const write = scriptLock(target).withPermits(1)(writeScripts(state, target, page)).pipe(
+const applyScripts = Effect.fnUntraced(function*(
+  state: State,
+  target: TargetEntry,
+  page: PageEntry,
+  runImmediately?: boolean
+) {
+  const write = scriptLock(target).withPermits(1)(writeScripts(state, target, page, undefined, runImmediately)).pipe(
     Operation.detached
   )
   // A connection already tearing down cannot own a new fiber; its commands end with its transport.
@@ -911,7 +916,18 @@ const removeScript = (target: TargetEntry, identifier: string, key?: string) =>
 // Chromium has no command that replaces a script, and a document created between a removal and an add would get
 // neither. So the new bundle is added before the old one is removed, and a document that runs both runs each script
 // once, as shared bundles do.
-const writeScripts = Effect.fnUntraced(function*(state: State, target: TargetEntry, page: PageEntry, setup?: Setup) {
+//
+// `Page.addScriptToEvaluateOnNewDocument` reaches only documents made after it, and a new tab has its blank document,
+// main world included, before its setup reaches it, even paused. So a page target's first configuration also runs each
+// script in that document (`runImmediately`). A later write doesn't, since an init script added to a page is for its
+// later documents, and neither does a frame's: one paused has no document, and would answer only once it resumes.
+const writeScripts = Effect.fnUntraced(function*(
+  state: State,
+  target: TargetEntry,
+  page: PageEntry,
+  setup?: Setup,
+  runImmediately = false
+) {
   const bundles = state.registry.bundles(placement(page), true)
   for (const identifier of Array.from(target.unconfirmedScripts ?? [])) yield* removeScript(target, identifier)
   for (const [key, identifier] of Array.from(target.scripts)) {
@@ -929,6 +945,7 @@ const writeScripts = Effect.fnUntraced(function*(state: State, target: TargetEnt
     const previous = target.scripts.get(key)
     const command = Page.addScriptToEvaluateOnNewDocument({
       source: bundle.source,
+      ...(runImmediately ? { runImmediately } : {}),
       ...(bundle.world._tag === "Isolated" ? { worldName: WorldNames.wire(state.worlds, bundle.world.name) } : {})
     })
     const record = (identifier: string) => {
@@ -1898,10 +1915,12 @@ export const configureTarget = Effect.fnUntraced(
         })
       ], { concurrency: "unbounded", discard: true })
     }
-    if (setup === undefined) yield* applyScripts(state, target, page)
+    // A page target is configured once, here, so this is its first write of scripts
+    const runImmediately = target.kind === "page"
+    if (setup === undefined) yield* applyScripts(state, target, page, runImmediately)
     else {
       yield* scriptLock(target).takeScoped(1)
-      yield* writeScripts(state, target, page, setup)
+      yield* writeScripts(state, target, page, setup, runImmediately)
     }
     yield* eitherSession(applyIntercepts(state, target, page, setup?.send))
     if (setup === undefined) yield* keepBodies(state, target, placement(page))
