@@ -13,6 +13,7 @@
  *   the first same-origin document, children of a replaced document end without a CDP event, and navigation
  *   outcomes are reported only on affirmative evidence.
  */
+import type * as Clock from "effect/Clock"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
@@ -381,6 +382,8 @@ const fold = (state: State.State): ProtocolClient.Fold => ({
 type LaunchOptions = Adapter.ConnectOptions & {
   readonly exited?: Effect.Effect<unknown, unknown> | undefined
   readonly launched?: Launch.Launched | undefined
+  /** Internal timer seam, passed to the protocol client (`ProtocolClient.Options`). */
+  readonly replyClock?: Clock.Clock | undefined
 }
 
 /**
@@ -396,10 +399,7 @@ type LaunchOptions = Adapter.ConnectOptions & {
 export const connect = Effect.fnUntraced(
   function*(
     transport: Transport.Transport,
-    options: Adapter.ConnectOptions & {
-      readonly exited?: Effect.Effect<unknown, unknown> | undefined
-      readonly launched?: Launch.Launched | undefined
-    }
+    options: LaunchOptions
   ) {
     const cleanupScope = yield* Effect.scope
     const buffer = yield* Kit.makeFactBuffer(options.sink)
@@ -408,6 +408,7 @@ export const connect = Effect.fnUntraced(
     let connected = false
     const launched = options.ownership === "launched" ? options.launched : undefined
     const client = yield* ProtocolClient.make(transport, CdpWire.wire, {
+      replyClock: options.replyClock,
       beforeRemoteLoss: launched === undefined ?
         undefined :
         () => connected ? Launch.observeDisconnect(state, Launch.disconnectReason(launched.handle)) : Effect.void,
