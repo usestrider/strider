@@ -183,7 +183,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       commit(
         state,
         frame,
-        { loaderId: `initial:${frame.frameId}`, url: "about:blank", origin: "null" },
+        { loaderId: `initial:${frame.frameId}`, url: "about:blank", origin: "null", reportedBy: target },
         () => ({ _tag: "InitialBlank" }),
         undefined,
         "cdp:Page.frameAttached"
@@ -278,7 +278,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           state.buffer.later(frameMoved(state, target))
         }
       }
-      const snapshot = frameDocument(f)
+      const snapshot = { ...frameDocument(f), reportedBy: target }
       let frame = state.frames.get(f.id)
       if (frame === undefined) {
         const parent = frameOf(state, f.parentId)

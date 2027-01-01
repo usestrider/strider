@@ -334,9 +334,9 @@ export const contextCreated = (params: Runtime.ExecutionContextCreatedParams, ev
 /** {@link contextCreated} of a context that was kept for a frame the model didn't have. */
 function heldContextCreated(params: Runtime.ExecutionContextCreatedParams, event: Event): void {
   const auxData = params.context.auxData as { readonly frameId?: string } | undefined
-  const frame = frameOf(event.state, auxData?.frameId)
-  // Another session has taken the frame over, so the context's document is never listed: it isn't the frame's now
-  if (frame !== undefined && frame.owner !== event.target) return
+  const document = frameOf(event.state, auxData?.frameId)?.document
+  // The frame shows another session's document, so the context's own, which it replaced, is never listed
+  if (document !== undefined && document.reportedBy !== event.target) return
   contextCreated(params, event)
 }
 
