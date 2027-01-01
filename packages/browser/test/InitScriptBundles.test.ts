@@ -42,6 +42,7 @@ const documentGlobal = () => {
   }
   const context = vm.createContext({
     document: new EventTarget(),
+    performance: new EventTarget(),
     CustomEvent,
     EventTarget,
     Event,
@@ -116,7 +117,7 @@ describe("shared init script bundles", () => {
     const route = (path: string) => {
       const token = `token-${path}`
       const pattern = UrlPattern.matcherOf("", `ws://example.com/${path}`)
-      return declare(Shim.source(`bridge-${path}`, token, pattern, "console", 1), {
+      return declare(Shim.source(`bridge-${path}`, token, pattern, "console", 1, "strider-routing:secret"), {
         hostBridge: { name: `bridge-${path}`, token } as Adapter.HostBridge
       })
     }
