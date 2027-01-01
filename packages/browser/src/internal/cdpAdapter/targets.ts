@@ -838,8 +838,8 @@ const attachedKept = (
  * attached, or whose parent isn't listed, is marked as restored, to be listed as a session of its attaches
  * (`attachedKept`).
  *
- * The frames listed are those recorded as the iframe was cached again (`cacheAgain`), or those of the tree read on a
- * first restore.
+ * The frames listed are those recorded as the iframe was cached again (`cacheAgain`). Where none were, as on a first
+ * restore or where the model no longer had the iframe's frame, they are those of the whole tree read while cached.
  */
 const adopt = (state: State, kept: KeptFrame, heard?: Array<Deferrable>): boolean => {
   const target = kept.target
@@ -861,8 +861,8 @@ const adopt = (state: State, kept: KeptFrame, heard?: Array<Deferrable>): boolea
   frame.handedBack = undefined
   Object.assign(target, { cached: false, frame })
   handOver(state, frame)
-  // The frames known from before the iframe was cached again, which what is held then brings up to date. On a first
-  // restore, those of the tree read: one still being read is installed by the session's sync, as any frame's is
+  // The frames known from before the iframe was cached again, which what is held then brings up to date. Without them,
+  // those of the tree read: on a first restore, one still being read is installed by the session's sync, as any frame's is
   const listed = kept.frames === undefined ? kept.tree?.frameTree : renamed(kept.frames, kept.tree?.frameTree)
   if (listed !== undefined) {
     installTree(state, target, listed, true, kept.tree?.received ?? 0)
@@ -969,10 +969,12 @@ const cacheAgain = (state: State, kept: KeptFrame) => {
   if (target === undefined || target.ended || target.cached === true) return
   // Before the iframes inside this one hand their frames to this session
   kept.frames = target.frame === undefined || target.frame.removed ? undefined : listedFrames(target, target.frame)
-  // An iframe inside this one was left with it. Its idle session is a child of this one's kept session, which Chromium
-  // doesn't detach as the page is left, so it has no signal of its own
+  // The iframes inside this one, at any depth, were left with it: those whose parent frame is this session's, which may
+  // be a same-site frame below this one. Each one's idle session is a child of this one's kept session, which Chromium
+  // doesn't detach as the page is left, so it has no signal of its own. The frame entries say whose the parent is even
+  // where the page's commit has removed the frames
   for (const inside of state.keptFrames.values()) {
-    if (inside.page === kept.page && inside.parentFrameId === kept.targetId) cacheAgain(state, inside)
+    if (inside.target?.frame?.parent?.owner === target) cacheAgain(state, inside)
   }
   const recaching: Array<Deferred.Deferred<void>> = []
   const answered = <A, E>(effect: Effect.Effect<A, E>) => {
