@@ -955,6 +955,8 @@ export interface Orphan extends Deferrable {
   readonly uniqueId: string | undefined
   /** For a message: whether what it is reported with is still to come. */
   readonly waits?: (() => boolean) | undefined
+  /** For a message of a frame that wasn't listed as it was received: takes its realm, if that exists by now. */
+  readonly takeRealm?: (() => void) | undefined
 }
 
 /**
@@ -978,15 +980,18 @@ export const reportKept = (target: TargetEntry, regardless = false): void => {
 
 /**
  * Folds events kept aside, in the order given. A message that still waits is kept again, and so is every message after
- * it.
+ * it. Each takes its realm here, which may be gone by the time a message kept again is reported.
  */
 export const foldKept = (target: TargetEntry, events: ReadonlyArray<Deferrable | Orphan>): void => {
   for (const event of events) {
-    if (
-      "waits" in event && event.waits !== undefined &&
-      (target.orphans?.some((orphan) => orphan.waits !== undefined) === true || event.waits())
-    ) (target.orphans ??= []).push(event)
-    else event.fold()
+    if ("waits" in event && event.waits !== undefined) {
+      event.takeRealm?.()
+      if (target.orphans?.some((orphan) => orphan.waits !== undefined) === true || event.waits()) {
+        ;(target.orphans ??= []).push(event)
+        continue
+      }
+    }
+    event.fold()
   }
 }
 

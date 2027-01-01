@@ -49,7 +49,8 @@ import {
 
 // ── Ending things ─────────────────────────────────────────────────────────────────────────────────────────
 
-export const removeRealm = (state: State, realm: RealmEntry, reason: L1Target.CloseReason) =>
+export const removeRealm = (state: State, realm: RealmEntry, reason: L1Target.CloseReason) => {
+  const awaited = !realm.ended && realm.pending
   Kit.removeRealm(state.buffer, realm, reason, (realm) => {
     state.realms.delete(realm.id)
     state.realmsByContext.delete(contextKey(realm.target, realm.contextId))
@@ -58,6 +59,9 @@ export const removeRealm = (state: State, realm: RealmEntry, reason: L1Target.Cl
     HostBridge.discard(state, realm)
     forgetHandles(state, realm)
   })
+  // No message waits for a realm that is gone, and one at the head of the queue would hold all behind it
+  if (awaited) reportKept(realm.target)
+}
 
 /** The handles a realm made go with it: a later use of one fails as `Gone`, its realm's end. */
 const forgetHandles = (state: State, realm: RealmEntry) => {

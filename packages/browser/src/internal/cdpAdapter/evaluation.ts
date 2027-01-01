@@ -332,11 +332,12 @@ const say = (
   received: number,
   contextId: number | undefined,
   waits: () => boolean,
-  report: () => void
+  report: () => void,
+  takeRealm?: () => void
 ) => {
   const keeps = (contextId !== undefined && unlisted(target, contextId)) ||
     (target.kind === "page" && (waits() || target.orphans?.some((orphan) => orphan.waits !== undefined) === true))
-  if (keeps) (target.orphans ??= []).push({ received, contextId, uniqueId: undefined, waits, fold: report })
+  if (keeps) (target.orphans ??= []).push({ received, contextId, uniqueId: undefined, waits, takeRealm, fold: report })
   else report()
 }
 
@@ -520,9 +521,14 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         return
       }
       const at = Adapter.now()
+      // Held from when it exists: a frame added meanwhile may be gone again by the time its call is reported
+      let held = listed
+      const takeRealm = () => {
+        held ??= state.realmsByContext.get(key)
+      }
       const report = () => {
-        // Looked up as received: a frame added meanwhile may be gone again by the time its call is reported
-        const realm = listed ?? state.realmsByContext.get(key)
+        takeRealm()
+        const realm = held
         if (realm === undefined) return
         if (callReportedBefore(target, params.timestamp, contextId, event.received)) return
         const stackTrace = Kit.stackFrames(params.stackTrace?.callFrames, 0)
@@ -538,7 +544,12 @@ export const register = (handlers: Kit.Handlers<Event>) =>
               const handle = state.ids.handle()
               // One whose realm has ended since has nothing to name: a later use of it fails as `Gone`
               if (!realm.ended) {
-                state.handles.set(handle, { target: realm.target, realm, objectId: object.objectId, group: undefined })
+                state.handles.set(handle, {
+                  target: realm.target,
+                  realm,
+                  objectId: object.objectId,
+                  group: undefined
+                })
               }
               return withHandle(value, handle)
             }),
@@ -564,8 +575,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           })
         })
       }
-      const waits = () => listed !== undefined ? listed.pending && !listed.ended : unlisted(target, contextId)
-      say(target, event.received, contextId, waits, report)
+      const waits = () => held !== undefined ? held.pending && !held.ended : unlisted(target, contextId)
+      say(target, event.received, contextId, waits, report, takeRealm)
     })
     // What the browser itself writes to the console, such as a CSP violation, a blocked or failed load, or a
     // deprecation. An entry names no execution context, so it belongs to its worker or else to its page
@@ -643,9 +654,14 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       const at = Adapter.now()
       // Kept for a frame the model doesn't have
       const ofUnlisted = listed === undefined && contextId !== undefined && unlisted(target, contextId)
+      let held = listed
+      // Only one of a frame that wasn't listed as received: an id unknown otherwise names no realm later
+      const takeRealm = () => {
+        if (ofUnlisted) held ??= state.realmsByContext.get(key!)
+      }
       const report = () => {
-        // Looked up as received, unless its frame wasn't listed then
-        const realm = listed ?? (key === undefined ? undefined : state.realmsByContext.get(key))
+        takeRealm()
+        const realm = held
         // Of a frame never listed
         if (realm === undefined && ofUnlisted) return
         const exception = details.exception
@@ -690,10 +706,10 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         deliver(state, target, realm, fact)
       }
       const waits = () =>
-        listed !== undefined
-          ? listed.pending && !listed.ended
+        held !== undefined
+          ? held.pending && !held.ended
           : contextId !== undefined && unlisted(target, contextId)
-      say(target, event.received, contextId, waits, report)
+      say(target, event.received, contextId, waits, report, takeRealm)
     })
 
 /**
