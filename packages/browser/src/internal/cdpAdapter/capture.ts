@@ -118,7 +118,8 @@ export const guard = <A, E, R>(
   })
 
 // `Page.getLayoutMetrics` with two deprecated fields of its reply, which generation leaves out. They are in device
-// pixels, where `cssLayoutViewport` is the same viewport rounded to whole CSS pixels.
+// pixels, where `cssLayoutViewport` is the same viewport rounded to whole CSS pixels. Optional, since only a capture
+// that sends a clip needs them.
 const getLayoutMetrics = Protocol.command(
   Page.getLayoutMetrics.method,
   undefined,
@@ -126,8 +127,8 @@ const getLayoutMetrics = Protocol.command(
     cssLayoutViewport: Page.LayoutViewport,
     cssVisualViewport: Page.VisualViewport,
     cssContentSize: DOM.Rect,
-    layoutViewport: Schema.Struct({ pageX: Schema.Finite, pageY: Schema.Finite }),
-    visualViewport: Schema.Struct({ clientWidth: Schema.Finite })
+    layoutViewport: Schema.optional(Schema.Struct({ pageX: Schema.Finite, pageY: Schema.Finite })),
+    visualViewport: Schema.optional(Schema.Struct({ clientWidth: Schema.Finite }))
   }),
   Page.getLayoutMetrics.traits
 )
@@ -142,15 +143,17 @@ const layoutMetrics = (session: ProtocolClient.Session) => Kit.protocol(getLayou
  * How far the page's origin, where `scrollX` and `scrollY` are 0, is from the left and top edges of the area the page
  * can scroll over, in CSS pixels. A capture's clip and `cssContentSize` are measured from those edges, every other
  * rectangle here from the origin. The two differ where a page scrolls to negative coordinates, as a right-to-left page
- * wider than its viewport does.
+ * wider than its viewport does. `undefined` where the reply lacks a field this is read from.
  */
 const originFromEdge = (
   { cssVisualViewport: css, layoutViewport, visualViewport }: Effect.Success<ReturnType<typeof layoutMetrics>>
-): { readonly x: number; readonly y: number } => {
+): { readonly x: number; readonly y: number } | undefined => {
+  if (layoutViewport === undefined || visualViewport === undefined) return undefined
   // CSS pixels per pixel of the deprecated fields
   const scale = css.clientWidth / visualViewport.clientWidth
-  // The deprecated layout viewport is measured from the edges, and the visual viewport less its offset from the origin
-  const axis = (fromEdge: number, fromOrigin: number) => Math.round(fromEdge - fromOrigin / scale) * scale
+  // The deprecated layout viewport is measured from the edges, and the visual viewport less its offset from the origin.
+  // Chromium floors the former to whole device pixels, so the latter is floored too, allowing for float error.
+  const axis = (fromEdge: number, fromOrigin: number) => (fromEdge - Math.floor(fromOrigin / scale + 0.01)) * scale
   return {
     x: axis(layoutViewport.pageX, css.pageX - css.offsetX),
     y: axis(layoutViewport.pageY, css.pageY - css.offsetY)
@@ -292,7 +295,16 @@ export const screenshot = Effect.fnUntraced(
             const viewport = metrics.cssVisualViewport
             const css = options.scale === "css"
             // Rectangles here are measured from the page's origin, as the caller's clip is, until the clip is sent
-            const origin = css || clip !== undefined || options.fullPage ? originFromEdge(metrics) : { x: 0, y: 0 }
+            let origin = { x: 0, y: 0 }
+            if (css || clip !== undefined || options.fullPage) {
+              const measured = originFromEdge(metrics)
+              if (measured === undefined) {
+                return yield* Effect.fail(
+                  Kit.undecodable("Page.getLayoutMetrics", "the deprecated layoutViewport and visualViewport")
+                )
+              }
+              origin = measured
+            }
             const content = { ...metrics.cssContentSize, x: -origin.x, y: -origin.y }
             let viewportBounds: DOM.Rect | undefined
             if (css || clip !== undefined) {
