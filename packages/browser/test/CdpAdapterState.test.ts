@@ -27291,6 +27291,46 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       })
     ))
 
+  // Chromium starts context ids over where the iframe changes process on its session
+  const numbered = (frameId: string, uniqueId: string) => ({ context: { ...context(7, frameId).context, uniqueId } })
+  const elsewhere = {
+    context: {
+      ...context(7, "child").context,
+      uniqueId: "elsewhere",
+      name: "__strider_utility___elsewhere",
+      auxData: { frameId: "child", isDefault: false, type: "isolated" }
+    }
+  }
+  for (
+    const [name, first, second, loggedIn, own] of [
+      ["in the second of two documents", numbered("inside", "a"), numbered("child", "b"), "second", true],
+      ["in the first of two documents", numbered("child", "a"), numbered("inside", "b"), "first", true],
+      ["after another connection's world had its id", elsewhere, numbered("child", "b"), "second", true]
+    ] as const
+  ) {
+    it.live(`takes the context a kept iframe's message was sent with ${name}`, () =>
+      run((h) =>
+        Effect.gen(function*() {
+          yield* cached(h)
+          h.trees.held = true
+          yield* goBack(h)
+          const said = (method: string, params: object) => h.emit(method, params, "kept-child")
+          const log = said("Runtime.consoleAPICalled", consoleCall("leaving", 7, 1))
+          yield* said("Runtime.executionContextCreated", first)
+          if (loggedIn === "first") yield* log
+          yield* said("Runtime.executionContextsCleared", {})
+          yield* said("Runtime.executionContextCreated", second)
+          if (loggedIn === "second") yield* log
+          yield* moveAway(h)
+          h.trees.current = movedTree()
+          yield* h.answerTree
+          const frame = saidSoFar(h).at(-1)![1]
+          assert.isDefined(frame)
+          assert.deepStrictEqual(saidSoFar(h), [["leaving", own ? frame : undefined, false], ["moved", frame, true]])
+        })
+      ))
+  }
+
   it.live("reports once what an ended kept iframe was sent again, and what is replayed after", () =>
     run((h) =>
       Effect.gen(function*() {
