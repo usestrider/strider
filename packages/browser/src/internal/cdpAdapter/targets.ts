@@ -78,12 +78,12 @@ import {
   endConnections,
   endObligations,
   type Event,
+  foldKept,
   forgetWorker,
   type FrameEntry,
   type KeptFrame,
   loseButton,
   markRequestEventGap,
-  type Orphan,
   type PageEntry,
   pageless,
   placement,
@@ -1689,16 +1689,10 @@ export const restoreFrames = (
     const heard: Array<Deferrable> = []
     adoptKept(state, page, document.loaderId, heard)
     // Across frames and sessions, in the order the changes happened. One about a frame that is never listed does nothing
-    for (const event of [...events, ...heard].sort((a, b) => a.received - b.received)) {
-      if (dropped.has(event)) continue
-      // A message whose realm is still to be reported waits on, and so does every message behind it
-      const message = "waits" in event ? event as Orphan : undefined
-      if (
-        message?.waits !== undefined &&
-        (target.orphans?.some((orphan) => orphan.waits !== undefined) === true || message.waits())
-      ) (target.orphans ??= []).push(message)
-      else event.fold()
-    }
+    foldKept(
+      target,
+      [...events, ...heard].filter((event) => !dropped.has(event)).sort((a, b) => a.received - b.received)
+    )
   }
   const read = whileSwapping(target.session.sendSequenced(Page.getFrameTree())).pipe(
     Effect.flatMap(({ received, result }) =>
@@ -1989,7 +1983,7 @@ const snapshot = Effect.fnUntraced(function*(
       if (resynced !== undefined) {
         // After the tree, whose commit of a new document keeps the frames that document added
         for (const child of state.navigables.get(resynced.id)?.children ?? []) child.incoming = false
-        for (const orphan of orphans ?? []) orphan.fold()
+        foldKept(target, orphans ?? [])
         // The frames they are under are listed now, though the traversal may still be pending
         for (const attach of resynced.heldAttaches?.splice(0) ?? []) attach()
       }

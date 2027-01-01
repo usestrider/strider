@@ -977,6 +977,20 @@ export const reportKept = (target: TargetEntry, regardless = false): void => {
 }
 
 /**
+ * Folds events kept aside, in the order given. A message that still waits is kept again, and so is every message after
+ * it.
+ */
+export const foldKept = (target: TargetEntry, events: ReadonlyArray<Deferrable | Orphan>): void => {
+  for (const event of events) {
+    if (
+      "waits" in event && event.waits !== undefined &&
+      (target.orphans?.some((orphan) => orphan.waits !== undefined) === true || event.waits())
+    ) (target.orphans ??= []).push(event)
+    else event.fold()
+  }
+}
+
+/**
  * Drops what is kept of contexts whose frames were never listed, their messages with them, and reports the rest as
  * {@link reportKept} does.
  */
