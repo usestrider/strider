@@ -91,6 +91,11 @@ const opened = ({ status }: Model.PageState): Option.Option<Page.Status> =>
 const unansweredPage = (entry: Model.PageEntry) => ({ failed, status }: Model.PageState) =>
   entry.running && status._tag === "Opening" && failed === undefined
 
+/** Whether workers the page had as it was attached to wait on it, or on a frame of it, that hasn't answered. */
+const unansweredWorkers = (entry: Model.PageEntry) => (state: Model.PageState) =>
+  state.workersPending === true &&
+  (unansweredPage(entry)(state) || state.frames.some((frame) => frame.running === true))
+
 const pageEnded = ({ status }: Model.PageState): Option.Option<Target.CloseReason> =>
   status._tag === "Closed" ? Option.some(status.reason) : Option.none()
 
@@ -158,7 +163,9 @@ const observeMembers = (owner: ObservedOwner) => {
     }),
     workers: Watchable.make({
       ref: entry.state,
-      project: (state: Model.PageState) => Option.some(state.workers.map(runtime.worker)),
+      project: (state: Model.PageState) =>
+        state.workersPending ? Option.none() : Option.some(state.workers.map(runtime.worker)),
+      unanswered: unansweredWorkers(entry),
       ended: () => Option.none(),
       target: { _tag: "Page", id: entry.id },
       operation: "Page.workers.waitFor"
