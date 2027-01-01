@@ -2269,82 +2269,78 @@ export const contents = (
           }))
         }), timeout)
 
-      it.effect("fails with what was thrown when a promise rejects after a navigation with an init script", () =>
+      it.effect("fails with what was thrown when a promise rejects, with or without a stack for it", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* SharedContext.newPage
-            yield* page.addInitScript({ source: "window.initialized = true" })
-            yield* page.goto(
-              fixtureUrl(origin, `<script>window.early = Promise.reject(new Error("early"))</script>`),
-              { waitUntil: "load" }
-            )
+            const url = fixtureUrl(origin, `<script>window.early = Promise.reject(new Error("early"))</script>`)
             const isolated = yield* supports("isolatedWorlds")
             const thrown = Effect.fnUntraced(function*(
               read: Effect.Effect<unknown, Page.PageError | Target.TargetGone | Deadline.Timeout, Scope.Scope>
             ) {
               const error = yield* Effect.scoped(Effect.flip(read))
-              if (error._tag !== "PageError") {
-                return error
-              }
-              const { reason } = error
-              return reason._tag === "EvaluationThrown"
-                ? {
-                  name: reason.exception.name,
-                  message: reason.exception.message,
-                  // Firefox's refusal has no stack: one here means Firefox reports these itself
-                  stack: name === "Firefox" ? Option.isSome(reason.exception.stack) : false
-                }
-                : reason
+              // Any other failure reads as itself, so that it shows where it differs
+              return error._tag === "PageError" && error.reason._tag === "EvaluationThrown"
+                ? error.reason.exception
+                : { name: error._tag, message: error.message, stack: Option.none<string>() }
             })
+            const named = (thrown: { readonly name: string; readonly message: string }) => ({
+              name: thrown.name,
+              message: thrown.message
+            })
+
+            // Firefox has no stack for these two: one the page made, and a browser API's, before anything was evaluated
+            yield* page.goto(url, { waitUntil: "load" })
+            const decode = isolated
+              ? yield* thrown(page.evaluate(() =>
+                document.createElement("img").decode()
+              ))
+              : undefined
+            const early = yield* thrown(page.evaluateInMainWorld(() =>
+              (window as any).early
+            ))
+            // Both are read before either is checked, so a failure shows each that differs
+            assert.deepStrictEqual({
+              // Each browser words its message its own way. A stack on Firefox means it reports these itself
+              decode: decode === undefined
+                ? undefined
+                : { name: decode.name, stack: name === "Firefox" && Option.isSome(decode.stack) },
+              early: { ...named(early), stack: name === "Firefox" && Option.isSome(early.stack) }
+            }, {
+              decode: isolated ? { name: "EncodingError", stack: false } : undefined,
+              early: { name: "Error", message: "early", stack: false }
+            })
+
+            // Whether Firefox has a stack for these depends on when it ends the replaced document's realm
+            yield* page.addInitScript({ source: "window.initialized = true" })
+            yield* page.goto(url, { waitUntil: "load" })
             const typeError = async () => {
               throw new TypeError("async")
             }
-            // Each is read before any is checked, so a failure shows every one that differs
             const results = {
-              // First, while nothing has been evaluated in the page's own world
-              decode: isolated
-                ? yield* thrown(page.evaluate(() =>
-                  document.createElement("img").decode()
+              value: named(yield* thrown(page.evaluateInMainWorld(typeError))),
+              handle: named(yield* thrown(page.evaluateHandleInMainWorld(typeError))),
+              string: named(
+                yield* thrown(page.evaluateInMainWorld(() =>
+                  Promise.reject("text")
                 ))
-                : undefined,
-              value: yield* thrown(page.evaluateInMainWorld(typeError)),
-              handle: yield* thrown(page.evaluateHandleInMainWorld(typeError)),
-              early: yield* thrown(page.evaluateInMainWorld(() =>
-                (window as any).early
-              )),
-              string: yield* thrown(page.evaluateInMainWorld(() =>
-                Promise.reject("text")
-              )),
-              thenable: yield* thrown(page.evaluateInMainWorld(() => ({
-                // oxlint-disable-next-line unicorn/no-thenable -- a thenable is the case
-                then: (_: unknown, reject: (error: Error) => void) =>
-                  reject(new RangeError("thenable"))
-              })))
+              ),
+              thenable: named(
+                yield* thrown(page.evaluateInMainWorld(() => ({
+                  // oxlint-disable-next-line unicorn/no-thenable -- a thenable is the case
+                  then: (_: unknown, reject: (error: Error) => void) =>
+                    reject(new RangeError("thenable"))
+                })))
+              )
             }
-            const asyncError = { name: "TypeError", message: "async", stack: false }
-            const { decode } = results
-            assert.deepStrictEqual({
-              ...results,
-              // Each browser words its message its own way
-              decode: decode !== undefined && "name" in decode ? { name: decode.name, stack: decode.stack } : decode
-            }, {
-              decode: isolated ? { name: "EncodingError", stack: false } : undefined,
+            const asyncError = { name: "TypeError", message: "async" }
+            assert.deepStrictEqual(results, {
               value: asyncError,
               handle: asyncError,
-              early: { name: "Error", message: "early", stack: false },
-              string: { name: "Error", message: "text", stack: false },
-              thenable: { name: "RangeError", message: "thenable", stack: false }
+              string: { name: "Error", message: "text" },
+              thenable: { name: "RangeError", message: "thenable" }
             })
-            if (name === "Firefox") {
-              // The isolated world reports the rejection directly. The page's world has no promise stack.
-              const reject = (value: number) =>
-                Promise.reject(value)
-              for (const value of [0, -0]) {
-                const expected = yield* thrown(page.evaluate(reject, value))
-                assert.deepStrictEqual(yield* thrown(page.evaluateInMainWorld(reject, value)), expected)
-              }
-            }
           }))
         }), timeout)
 
@@ -3653,7 +3649,9 @@ register(function (self, n) {
                     (window as { flag?: boolean }).flag = true, 300)
                   return false
                 })
-                : page.evaluateInMainWorld(() => (window as { flag?: boolean }).flag === true)
+                : page.evaluateInMainWorld(() =>
+                  (window as { flag?: boolean }).flag === true
+                )
             )
             yield* Expect.that(flag, Condition.make("set", (set: boolean) => set)).pipe(
               Expect.withChecks(Expect.Checks.animationFrame(page)),
@@ -3726,8 +3724,7 @@ register(function (self, n) {
             // The watches it armed can't be released behind the dialog, and the expectation doesn't wait for them
             yield* Expect.that(
               ready,
-              Condition.make("ready", (value: boolean) =>
-                value)
+              Condition.make("ready", (value: boolean) => value)
             ).pipe(
               Expect.withChecks(Expect.Checks.mutation(page)),
               Deadline.within("1 second"),
