@@ -366,7 +366,11 @@ export type Source = typeof Source.Type
  * of the frame whose document wrote the message, which compares with `Frame.id` and is the page's own id for its
  * main frame, and `none` for a worker's message. It is always `none` on stock WebKit, which names no frame for a
  * console message, and `none` on Firefox for a frame's messages while it has a dedicated worker running, and for a
- * replaced document's late messages if it had one, since Firefox sends the worker's messages as the frame's.
+ * replaced document's late messages if it had one, since Firefox sends the worker's messages as the frame's. It is
+ * `none` on Chromium for a message Strider first hears of after the document that wrote it is gone, as when its frame
+ * was removed, or loaded another document, before Strider connected. Chromium keeps such a message as one string,
+ * so its `text` is Chromium's own, which can differ from how the same call reads otherwise: an object reads
+ * `[object Object]` and format specifiers such as `%s` can be left in place. It has no arguments.
  *
  * `timestamp` is when the browser logged the message, by the browser's wall clock, to the millisecond: the time a
  * message logged again was logged again, on every browser. It is the clock of the machine the browser runs on, so it
