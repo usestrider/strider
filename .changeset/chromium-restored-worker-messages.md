@@ -2,5 +2,4 @@
 "@usestrider/browser": patch
 ---
 
-On Chromium, what a dedicated worker logged, and the exceptions it threw, are no longer reported again each time
-`page.back()` restores its page.
+On Chromium, `page.back()` restoring a page no longer reports again what its dedicated workers logged and threw, or the browser's own messages about them, such as a CSP violation.

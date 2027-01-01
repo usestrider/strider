@@ -151,10 +151,11 @@ const reportedOf = (target: TargetEntry): Tally | undefined => {
 
 /**
  * Whether the page or dedicated worker has reported an exception or a `Log` entry that Chromium sends again, which is
- * then not reported. Otherwise it's recorded as reported. `id` is what Chromium stores with a message and sends the same each time: an
- * exception's number, a session's own, so told apart by target too, and a `Log` entry's content, without the target,
- * since sessions share those. Messages can share a timestamp and `id`, so the nth copy a session hears since its last
- * replay began is new only where the page or worker has reported fewer than n. `received` is the message's receive sequence.
+ * then not reported. Otherwise it's recorded as reported. `id` is what Chromium stores with a message and sends the
+ * same each time: an exception's number, a session's own, so told apart by target too, and a `Log` entry's content,
+ * without the target, since sessions share those. Messages can share a timestamp and `id`, so the nth copy a session
+ * hears since its last replay began is new only where the page or worker has reported fewer than n. `received` is the
+ * message's receive sequence.
  */
 export const reportedBefore = (
   target: TargetEntry,
@@ -300,7 +301,10 @@ export interface TargetEntry {
   leftOut?: Map<number, string | undefined> | undefined
   /** For a dedicated worker's session: the worker's entry in {@link State.workerReports}. */
   reported?: Tally | undefined
-  /** For a page's, iframe's, or dedicated worker's session: messages heard since Chromium last began sending what it keeps. */
+  /**
+   * For a page's, iframe's, or dedicated worker's session: messages heard since Chromium last began sending what it
+   * keeps.
+   */
   hearing?: Tally | undefined
   /** The receive sequence after which {@link hearing} starts over, at the first message counted past it. */
   hearAfreshAfter?: number | undefined
