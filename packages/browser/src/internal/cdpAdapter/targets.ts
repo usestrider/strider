@@ -63,6 +63,7 @@ import * as Input from "./input.ts"
 import { frameDocument, targetKind } from "./mapping.ts"
 import * as Moving from "./moving.ts"
 import { handOver } from "./network.ts"
+import * as PendingWorkers from "./pendingWorkers.ts"
 import { documentOpened, furtherThan, mayMissExtraInfo, releaseHeld, reportReadiness } from "./responses.ts"
 import {
   type AttachedReadiness,
@@ -305,6 +306,7 @@ const attached = (
         url: Urls.reported(info.url),
         ...(running ? { running } : {})
       })
+      if (running) PendingWorkers.mark(state, page)
       // Held for Strider, a page answers its setup; one already running may be blocked
       const until = waiting
         ? (state.attachedAtConnect ? state.setupWait.atLaunch() : asked)
@@ -478,7 +480,8 @@ const attached = (
       state.targets.set(session, target)
       state.targetsById.set(info.targetId, target)
       if (kind === "worker") takeOverRequests(state, target)
-      // Connect does not await dedicated-worker gates. A page can start intercepting before an already-running
+      // Connect does not await dedicated-worker gates: a page that has such a worker still to list is marked instead
+      // (`pendingWorkers.ts`), so `page.workers` waits. A page can start intercepting before an already-running
       // worker enables Network, and enabling it cannot replay request starts that have already happened.
       // A cached one isn't ready until the restore has set it up (`adoptWorkers`)
       if (kind === "worker" && (cached || !params.waitingForDebugger)) target.workerReady = Deferred.makeUnsafe()
@@ -559,6 +562,22 @@ const cachedWorkerGate = (target: TargetEntry, waiting: boolean) => {
 }
 
 /**
+ * Runs once `target` has had its `setAutoAttach` reply, or that command was given up, after the events received by now
+ * have folded. A worker's setup is over by then.
+ */
+const autoAttachAnswered = (state: State, target: TargetEntry) =>
+  state.control.run(
+    Effect.suspend(() => {
+      if (!target.ended) {
+        PendingWorkers.answered(state, target)
+        // After any realm it reported. One that answered none of its setup is listed once it does
+        if (target.kind === "worker") PendingWorkers.stopWaiting(state, target)
+      }
+      return state.buffer.flush
+    })
+  )
+
+/**
  * Runs a worker's gate on its unheld session. The worker is ready once its full gate has run; a cached worker's gate
  * (`cachedWorkerGate`) leaves it waiting for the one at the restore, or for its session's end.
  */
@@ -570,6 +589,7 @@ const runWorkerGate = <E>(
 ) =>
   gate.pipe(
     Effect.flatMap((synced) => synced.after ?? Effect.void),
+    Effect.andThen(autoAttachAnswered(state, target)),
     Effect.catchCause((cause) =>
       Cause.hasInterruptsOnly(cause)
         ? Effect.void
@@ -1304,6 +1324,7 @@ const settled = (state: State, target: TargetEntry) => {
 
 const rendererEnded = (state: State, target: TargetEntry) => {
   settled(state, target)
+  PendingWorkers.ended(state, target.targetId)
   Deferred.doneUnsafe(target.rendererChecked ??= Deferred.makeUnsafe(), Effect.void)
   const { droppedOwnHold, surviving } = dropTargetState(state, target, "cdp: the iframe's renderer crashed")
   const pageEnd = target.page === undefined ? undefined : state.endedPages.get(target.page.id)
@@ -1427,6 +1448,8 @@ const endTarget = (state: State, target: TargetEntry, reason: Protocol.SessionEn
   if (target.kind === "page") dropUnlisted(target, true)
   target.ended = true
   settled(state, target)
+  if (target.kind === "worker" || target.kind === "iframe") PendingWorkers.ended(state, target.targetId)
+  if (target.kind === "page" && target.page !== undefined) PendingWorkers.clear(state, target.page)
   if (reason.why === "connectionLost" || reason.why === "modelUnavailable") target.lost = true
   if (target.workerReady !== undefined) Deferred.doneUnsafe(target.workerReady, Effect.void)
   if (target.listening !== undefined) Deferred.doneUnsafe(target.listening, Effect.void)
@@ -2259,8 +2282,10 @@ const gate = Effect.fnUntraced(
       Effect.onError(() => resumed ? Effect.void : release),
       Effect.scoped
     )
-    if (due !== undefined) return { ...synced, after: writeDueScripts(state, target, due) }
-    return !staged && waiting ? { ...synced, after: release } : synced
+    const answered = autoAttachAnswered(state, target)
+    if (due !== undefined) return { ...synced, after: Effect.andThen(answered, writeDueScripts(state, target, due)) }
+    if (!waiting) return { ...synced, after: answered }
+    return staged ? synced : { ...synced, after: release }
   }
 )
 
@@ -2595,8 +2620,19 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     })
     // The session's own end, delivered by `ended`, carries everything
     .on(Target.detachedFromTarget, () => {})
+    // Discovery names what the browser already has before the reply to `Target.setDiscoverTargets`. A worker's
+    // `parentFrameId` is the frame that started it, which may be no target, so its `parentId` comes first
+    .on(Target.targetCreated, ({ targetInfo }, { state }) => {
+      if (targetInfo.type !== "worker" && targetInfo.type !== "iframe") return
+      state.discovered.set(targetInfo.targetId, {
+        type: targetInfo.type,
+        parent: targetInfo.parentId ?? targetInfo.parentFrameId
+      })
+    })
     // Discovery also ends native targets whose sessions ended earlier.
     .on(Target.targetDestroyed, (params, { state }) => {
+      PendingWorkers.ended(state, params.targetId)
+      state.discovered.delete(params.targetId)
       state.workerOwners.delete(params.targetId)
       state.workerReports.delete(params.targetId)
       // A cached iframe evicted with no session of Strider's on it is told of here alone

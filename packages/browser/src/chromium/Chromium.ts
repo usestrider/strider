@@ -271,8 +271,10 @@ export const layerConfig = (
  * `browser.pages` lists them, and `inspect` and `control` give access to one for a scope. A tab whose page had
  * crashed before the connection isn't listed. The service and shared
  * workers already running are listed in their context's `workers` once the layer is built: connecting waits until
- * each has answered its setup, or has ended. `options.headers` go with the handshake and the lookup. Pages and
- * contexts that were already open stay open after the layer's scope closes.
+ * each has answered its setup, or has ended. It doesn't wait for the dedicated workers of the pages already open:
+ * a page's `workers` waits for its own, and the context's `workers` can list them shortly after. `options.headers`
+ * go with the handshake and the lookup. Pages and contexts that were already open stay open after the layer's scope
+ * closes.
  * The connection needs a `WebSocketConstructor`, such as `NodeSocket.layerWebSocketConstructor` from
  * `@effect/platform-node`.
  *
@@ -291,7 +293,10 @@ export const layerConfig = (
  * - A tab or cross-site iframe that has a dialog open, or a script busy, as Strider connects answers nothing until
  *   that ends. It stays listed however long that takes and works afterwards. Until then, calls that wait for it, such
  *   as evaluations, navigations, and `page.url.waitFor`, fail with `Timeout`; `control`, listing frames, and some
- *   locator reads don't wait; and reading `page.url` or `page.status` directly waits with no deadline. A dialog that was already open isn't reported, so no `Dialog.handle` handler answers it.
+ *   locator reads don't wait; and reading `page.url` or `page.status` directly waits with no deadline, as reading
+ *   `page.workers` does where the page has a dedicated worker. A worker that answers nothing holds `page.workers`
+ *   only until its setup is given up after `Protocol.CommandTimeout`. A dialog that was already open isn't reported, so no
+ *   `Dialog.handle` handler answers it.
  *
  * **Example** (Inspecting a tab of a browser started with `--remote-debugging-port=9222`)
  *

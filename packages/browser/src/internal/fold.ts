@@ -1056,7 +1056,8 @@ export const make = Effect.fnUntraced(function*(options: {
       ...state,
       status: state.status._tag === "Closed" ? state.status : { _tag: "Closed", reason, url: state.status.url },
       frames: [],
-      navigating: []
+      navigating: [],
+      workersPending: false
     }))
     // Out of its context's pages before its end is told, so whoever waits for the end, as `Page.close` does, finds
     // it gone from the context too
@@ -1362,6 +1363,12 @@ export const make = Effect.fnUntraced(function*(options: {
             ...state,
             frames: state.frames.map((each) => each.id === fact.frame ? { ...each, running: fact.pending } : each)
           }))
+          return
+        }
+        case "WorkersPending": {
+          const page = pages.get(fact.page)
+          if (page === undefined) return
+          yield* update(page.state, (state) => ({ ...state, workersPending: fact.pending }))
           return
         }
         case "FrameAdded": {

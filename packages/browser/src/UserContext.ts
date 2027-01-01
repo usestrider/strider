@@ -103,7 +103,12 @@ export interface ObservedUserContext extends Pipeable.Pipeable, Equal.Equal, Ins
    */
   readonly pages: Watchable.Watchable<ReadonlyArray<Page.ObservedPage>>
   /**
-   * The context's shared and service workers.
+   * The context's workers: its pages' dedicated workers, and its shared and service workers.
+   *
+   * **Gotchas**
+   *
+   * On Chromium, the dedicated workers a page already had as Strider connected can join the list shortly after the
+   * connection is made. Reading this doesn't wait for them; a page's `workers` does.
    *
    * **Example** (Waiting for the service worker)
    *
