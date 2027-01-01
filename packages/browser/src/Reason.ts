@@ -217,7 +217,8 @@ export class BackendFailure extends Schema.Error<BackendFailure>("@usestrider/br
  * a promise that rejects in `evaluateInMainWorld` once a page with an init script or a binding has navigated, for one
  * the page made before the first evaluation, and for one a browser API such as `fetch` returns to `evaluate` before
  * anything was evaluated in the page's own world. A rejected string such as `"TypeError: x"` then reads as a
- * `TypeError` with the message `x`.
+ * `TypeError` with the message `x`, and an Error with no message, such as `new TypeError()`, as an `Error` whose
+ * message is its name.
  *
  * **Gotchas**
  *
