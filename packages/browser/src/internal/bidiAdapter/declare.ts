@@ -120,13 +120,12 @@ const recordKey = (state: State) => {
 }
 
 /**
- * Registers WebSocket routing's preload scripts, one for each scope, with the routes of that scope. A document
- * shares one routing holder among them, so the host reaches every route through it, whatever order they run in and
- * whichever registration they come from: a reconciliation adds the new scripts before it removes the old, so a
- * document created in between runs both. Each declaration takes the holder of a shim already in the document, and
- * installs a shim only if there is none (`Shim.join`). Each script then removes from the holder the routes the host
- * no longer had when it was registered, so an older
- * script's run leaves none behind once the newer scripts have run.
+ * Registers WebSocket routing's preload scripts, one for each scope, with the routes of that scope. A document shares
+ * one routing holder among them, so the host reaches every route through it, whatever order they run in and whichever
+ * registration they come from: a reconciliation adds the new scripts before it removes the old, so a document created
+ * in between runs both. Each declaration takes the holder of a shim already in the document, and installs a shim only
+ * if there is none (`Shim.join`). Each script then removes from the holder the routes the host no longer had when it
+ * was registered, so an older script's run leaves none behind once the newer scripts have run.
  */
 const addRoutingScripts = Effect.fnUntraced(function*(
   state: State,

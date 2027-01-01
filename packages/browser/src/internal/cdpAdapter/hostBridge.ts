@@ -66,7 +66,8 @@ let pending:
 
 /**
  * Ends a retired realm in each bridge that heard from it, and drops the parked captures and binding calls of one that
- * ended before delivery, releasing any parked capture remote objects. No-op on targets without an active host bridge (`pending` WeakMap lookup only).
+ * ended before delivery, releasing any parked capture remote objects. No-op on targets without an active host bridge
+ * (`pending` WeakMap lookup only).
  */
 export const discard = (state: State, realm: RealmEntry, reason: L1Target.CloseReason): void => {
   const holders = pending?.get(realm.target)

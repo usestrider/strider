@@ -541,8 +541,11 @@ Adapter responsibilities:
   hold, and installs a shim only if none answers; so a document keeps one holder, whatever order the preloads run in,
   and nothing is put on the page global. The shim listens for it on the visual viewport, whose listeners last through
   `document.open`, a restore from the back/forward cache, and Firefox's reuse of a frame's first window, or on
-  `performance` in a worker, which has none. The restore step finds a restored document's shim the same way. A reconciliation adds the new preloads before it
-  removes the old, so a document created in between runs both; each preload then removes the routes its
+  `performance` in a worker, which has none. The restore step finds a restored document's shim the same way,
+  and a worker's, and passes the ids of the sockets the host has in the realm: a socket it doesn't have was left with
+  the page, so one still waiting for its handler is offered again and one already decided ends. A reconciliation adds
+  the new preloads before it removes the old, so a document created in between runs both; each preload then removes
+  the routes its
   registration no longer had, and the newer ones, which run last, leave only the routes the host has. CDP installs Runtime bindings and realm-event subscriptions
   only on covered targets. Contexts share ordinary gate methods by prototype; a context or page registration
   replaces that context's gate methods while it lives, and each target's gate prepares only the bridges covering it.
