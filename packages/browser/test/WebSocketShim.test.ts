@@ -362,4 +362,66 @@ describe("WebSocket shim admission and conversion", () => {
     assert.lengthOf(messages.filter((message) => message.type === "create"), 16)
     assert.strictEqual(vm.runInContext("instances.filter(ws=>ws.readyState===3).length", context), 17)
   })
+
+  // A window or worker with no route's socket, reporting each routed URL and each one given to the browser's socket.
+  const resolving = () => {
+    const routed: Array<string> = []
+    const native: Array<string> = []
+    class Node {
+      constructor(readonly base: string) {}
+      get baseURI() {
+        return this.base
+      }
+    }
+    const context = vm.createContext({
+      URL,
+      EventTarget,
+      Event,
+      DOMException,
+      Blob,
+      ArrayBuffer,
+      queueMicrotask,
+      Node,
+      WebSocket: class Native {
+        constructor(url: string) {
+          native.push(url)
+          throw new DOMException("refused by the browser", "SyntaxError")
+        }
+      },
+      location: { href: "http://example.com/location/page" },
+      console: {
+        debug: (object: { payload: string }) => {
+          const message = JSON.parse(object.payload)
+          if (message.type === "create") routed.push(message.url)
+        }
+      }
+    })
+    const holder = vm.runInContext(`(${install.toString()})()`, context)
+    holder.add("bridge", "token", UrlPattern.matcherOf("", "**"), "console", 0)
+    const connect = (url: string): void => vm.runInContext(`new WebSocket(${JSON.stringify(url)})`, context)
+    return { context, Node, routed, native, connect }
+  }
+
+  it("resolves a URL against the base URL of the document it has then, and without one its location", () => {
+    const { Node, connect, context, routed } = resolving()
+    connect("socket")
+    context.document = new Node("http://example.com/first/")
+    connect("socket")
+    context.document = new Node("http://example.com/second/")
+    connect("socket")
+    assert.deepStrictEqual(routed, [
+      "ws://example.com/location/socket",
+      "ws://example.com/first/socket",
+      "ws://example.com/second/socket"
+    ])
+  })
+
+  it("gives a URL no socket can have to the browser's constructor, which refuses it", () => {
+    const { connect, native, routed } = resolving()
+    for (const url of ["http://[", "ftp://example.com/", "ws://example.com/#fragment"]) {
+      assert.throws(() => connect(url), "refused by the browser")
+    }
+    assert.deepStrictEqual(native, ["http://[", "ftp://example.com/", "ws://example.com/#fragment"])
+    assert.deepStrictEqual(routed, [])
+  })
 })

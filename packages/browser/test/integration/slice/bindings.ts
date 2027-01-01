@@ -1562,6 +1562,13 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
           })
           yield* context.addInitScript(() => {
             ;((document as any).ran ??= []).push("second")
+            // An absolute URL, in a document that may have no URL of its own yet
+            try {
+              new WebSocket("ws://strider.invalid/socket")
+              Object.assign(document, { made: "made" })
+            } catch (error) {
+              Object.assign(document, { made: String(error) })
+            }
           })
           const html = `<script>window.report = (async () => ({
             sum: typeof window.add === "function" ? await window.add(2, 3) : "no binding",
@@ -1572,7 +1579,8 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
             }),
             date: new Date().toISOString(),
             ran: document.ran ?? [],
-            seen: document.seen ?? null
+            seen: document.seen ?? null,
+            made: document.made ?? null
           }))()</script>`
           const page = yield* context.newPage
           const report = page.evaluateInMainWorld(() => (window as any).report as Promise<Record<string, any>>)
@@ -1582,7 +1590,8 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
               sum: 5,
               socket: "open",
               date: "2027-01-01T08:00:00.000Z",
-              ran: ["first", "second"]
+              ran: ["first", "second"],
+              made: "made"
             })
             assert.deepStrictEqual(
               [
