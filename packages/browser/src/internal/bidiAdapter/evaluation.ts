@@ -27,6 +27,7 @@ import * as Urls from "../urls.ts"
 import * as WorldNames from "../worldNames.ts"
 import { confirmFrameRemoval, endUnlisted } from "./contexts.ts"
 import * as HostBridge from "./hostBridge.ts"
+import * as RestoredWorkers from "./restoredWorkers.ts"
 import {
   closingOf,
   closingReason,
@@ -310,10 +311,11 @@ const uncaughtValue = "uncaught exception: "
  * The frame whose document wrote a console message from `realm`, its source. Firefox names a dedicated worker's
  * messages by its owner's window realm, so a window realm that owns a live dedicated worker can't say which wrote
  * one, and names none. Nor can a replaced window that ever had one: the commit ended its workers, and one's message
- * can still arrive.
+ * can still arrive. Nor can any window while a restored worker's owner is unknown.
  */
-const frameOf = (realm: RealmEntry): Option.Option<L1Target.NavigableId> =>
+const frameOf = (state: State, realm: RealmEntry): Option.Option<L1Target.NavigableId> =>
   realm.navigable === undefined ||
+    state.ownerlessWorkers.size > 0 ||
     realm.workers.size > 0 ||
     (realm.replaced && realm.hadWorker)
     ? Option.none()
@@ -374,8 +376,9 @@ const holdMessage = (realm: RealmEntry, kind: MessageKind, fact: Adapter.Fact, k
 
 export const register = (handlers: Kit.Handlers<Event>) =>
   handlers
-    .on(Script.realmCreated, (params, { state }) => {
-      if (state.realms.has(params.realm)) return
+    .on(Script.realmCreated, (params, { state, received }) => {
+      if (state.realms.has(params.realm) || RestoredWorkers.hold(state, params, received)) return
+      state.ownerlessWorkers.delete(params.realm)
       if (params.type === "window") {
         const navigable = navigableOf(state, params.context)
         if (navigable === undefined) return
@@ -510,6 +513,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       }
     })
     .on(Script.realmDestroyed, (params, { state }) => {
+      // One that ends before its owner is known is never reported
+      state.ownerlessWorkers.delete(params.realm)
       const realm = state.realms.get(params.realm)
       // One created and destroyed before its document committed never reached the model. Firefox destroys a closing
       // page's realms before its context, and they end with the page. It can leave out a dedicated worker's, which
@@ -581,7 +586,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
             location,
             stackTrace,
             origin,
-            frame: frameOf(realm),
+            frame: frameOf(state, realm),
             // The browser's own messages come as `javascript` entries, which read as uncaught exceptions
             source: { _tag: "Page", method: Kit.consoleMethod("method" in params ? params.method : undefined) },
             timestamp: EpochTime.fromMillis(params.timestamp),
@@ -595,7 +600,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       if (params.type === "javascript") {
         const text = params.text ?? ""
         const key = messageKey(params)
-        // Firefox may send a restored page's exceptions again for a realm it never announced
+        // Firefox sends a restored page's exceptions again, some under realms the adapter doesn't hold, as a cached
+        // iframe's before its realm is read
         if (
           realm === undefined
             ? navigable !== undefined && !reportMessage(navigable.page, "javascript", key, params.source.realm)

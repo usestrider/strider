@@ -678,6 +678,11 @@ export interface State extends Kit.Ending {
   readonly releasedEvents: Array<HeldEvent>
   /** Events about contexts not held, received while a page is restored: any page restored may own them. */
   readonly unknownEvents: Array<HeldEvent>
+  /** The dedicated workers announced with no owner during a restore, until it is known (`restoredWorkers.ts`). */
+  readonly ownerlessWorkers: Map<
+    Script.Realm,
+    { readonly info: Script.RealmInfo; readonly received: number | undefined }
+  >
   /** Set while held events are applied, which are not held again. */
   replaying: boolean
   /** The connection's one session, once the client is made: the fold never needs it. */
@@ -892,6 +897,7 @@ export const make = (options: {
     regainedIds: new Map(),
     releasedEvents: [],
     unknownEvents: [],
+    ownerlessWorkers: new Map(),
     replaying: false,
     displacedRealms: new Map(),
     workerPages: new Map(),

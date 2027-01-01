@@ -8,7 +8,7 @@
  * dedicated worker of the page starts, and a shared or service worker to its context. Shared and service workers are reported on Chromium only; asking for them on Firefox or WebKit
  * fails with `Unsupported` (`workers.shared`, `workers.service`).
  *
- * On Chromium, leaving a document closes its dedicated worker handles. A back/forward cache restore reports any
+ * On Chromium and Firefox, leaving a document closes its dedicated worker handles. A back/forward cache restore reports any
  * surviving workers with fresh handles for their existing JavaScript state.
  *
  * A service worker lives until the browser ends it. Once it is unregistered, or a newer version replaces it, Strider
@@ -91,8 +91,9 @@ export interface ObservedBrowserWorker extends Pipeable.Pipeable, Inspectable.In
    * On Chromium, the dedicated worker of a page that closes itself (`window.close()`) can end with `RealmDestroyed`
    * rather than the page's `PageClosed`, because Chromium ends the worker before it reports the page's close.
    *
-   * On Chromium, a dedicated worker's handle closes when the page leaves its document. If the browser restores
-   * that document from the back/forward cache, `page.workers` gives a fresh handle for each surviving worker.
+   * On Chromium and Firefox, a dedicated worker's handle closes when the page leaves its document. If the browser
+   * restores that document from the back/forward cache, `page.workers` gives a fresh handle for each surviving
+   * worker.
    *
    * On WebKit, a dedicated worker ends when its page's main document is replaced, whichever frame started it: WebKit
    * can omit the worker's end then, and doesn't say which frame started it. It has ended by the time the new document

@@ -534,7 +534,7 @@ describe("BidiAdapter state", () => {
   const reportedWorkers = (facts: ReadonlyArray<Adapter.Fact>) =>
     facts.flatMap((fact) =>
       fact._tag === "RealmAdded" && fact.kind._tag === "Worker" && fact.kind.worker._tag === "Dedicated"
-        ? [{ url: fact.kind.url, owner: fact.kind.worker.owner, page: fact.kind.page }]
+        ? [{ url: String(fact.kind.url), owner: fact.kind.worker.owner, page: fact.kind.page }]
         : []
     )
 
