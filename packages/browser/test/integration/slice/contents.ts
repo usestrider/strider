@@ -6123,7 +6123,7 @@ register(function (self, n) {
 
       it.effect("gives a clip past the document's edges at the size asked for, with no page past them", () =>
         Effect.gen(function*() {
-          if (!(yield* fullySupports("emulation.viewport"))) {
+          if (!(yield* supports("emulation.viewport"))) {
             return
           }
           const { origin } = yield* site
@@ -6180,7 +6180,14 @@ register(function (self, n) {
               const left = yield* clip(-50, 10, 100, 10)
               const hanging = yield* page.screenshot({ area: { element: page.locator("#hanging") }, scale })
               check(left, 100, 10, name === "Chromium" ? [] : [[49, 5, none], [50, 5, green]])
-              check(hanging, 60, 20, name === "Chromium" ? [] : [[29, 10, none], [30, 10, blue], [59, 10, blue]])
+              // WebKit draws what the page puts left of its origin, which Firefox can't capture
+              const offPage = name === "WebKit" ? blue : none
+              check(
+                hanging,
+                60,
+                20,
+                name === "Chromium" ? [] : [[29, 10, offPage], [30, 10, blue], [59, 10, blue]]
+              )
             }))
           }
         }), timeout)

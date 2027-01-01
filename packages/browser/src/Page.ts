@@ -302,7 +302,9 @@ export interface ScreenshotChecks {
  * at a whole CSS pixel.
  *
  * A clip or an element that reaches past the document gives an image of the size asked for. Chromium paints the
- * page's background there, and Firefox and WebKit leave it transparent, which is black in a JPEG.
+ * page's background there, and Firefox and WebKit leave it transparent, which is black in a JPEG. Firefox also
+ * leaves what lies left of or above the document's origin transparent, such as an element pushed off the left edge,
+ * where WebKit draws it.
  *
  * **Gotchas**
  *
