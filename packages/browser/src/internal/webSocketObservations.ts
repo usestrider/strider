@@ -20,6 +20,7 @@ import type * as Target from "../Target.ts"
 import * as Url from "../Url.ts"
 import * as WebSocketObservation from "../WebSocketObservation.ts"
 import * as Adapter from "./adapter.ts"
+import * as BoundedAdapter from "./boundedAdapter.ts"
 import * as BrowserClock from "./browserClock.ts"
 import * as DeclarationCleanup from "./declarationCleanup.ts"
 import * as Events from "./events.ts"
@@ -166,8 +167,9 @@ export const observe = (
     let live = true
     // Whether a realm's reference to its script is kept: past `live`, so that removal gets those still arriving
     let accepting = true
-    /** Each realm's reference to its script, and whether it is held yet. */
-    const handles = new Map<Target.RealmId, Adapter.HandleId>()
+    /** The realms whose shim this observation uses. */
+    const realms = new Set<Target.RealmId>()
+    const shims = Routes.realmShims(runtime, entry)
     const captured = new Map<Target.RealmId, Deferred.Deferred<void>>()
     const reference = (realm: Target.RealmId) => {
       let ready = captured.get(realm)
@@ -185,13 +187,12 @@ export const observe = (
     const owned = new Set<Effect.Effect<void>>()
     const release = (realm: Target.RealmId) => {
       captured.delete(realm)
-      const handle = handles.get(realm)
-      handles.delete(realm)
-      return handle === undefined ? Effect.void : adapter.releaseHandles([handle]).pipe(Effect.ignore)
+      realms.delete(realm)
+      return shims.leave(realm, token, Option.getOrUndefined(runtime.model.realmPage(realm))).pipe(Effect.ignore)
     }
     const command = (realm: Target.RealmId, value: Record<string, unknown>) =>
       Effect.suspend(() => {
-        const handle = handles.get(realm)
+        const handle = realms.has(realm) ? shims.get(realm)?.handle : undefined
         return handle === undefined ? Effect.void : adapter.evaluate(realm, {
           functionDeclaration: Shim.command(token, value),
           arguments: [{ _tag: "Handle", handle }],
@@ -312,10 +313,11 @@ export const observe = (
       scope: bridgeScope,
       captured: (realm, handle, isAlive) =>
         Effect.suspend(() => {
-          if (!accepting || isAlive?.() === false || handles.has(realm)) return adapter.releaseHandles([handle])
-          handles.set(realm, handle)
+          if (!accepting || isAlive?.() === false) return adapter.releaseHandles([handle])
+          const joined = shims.join(realm, token, handle)
+          realms.add(realm)
           Deferred.doneUnsafe(reference(realm), Effect.void)
-          return Effect.void
+          return joined
         }),
       receive: (realm, payload, _origin, ownership) => {
         if (!live || !ownership.isAlive()) return false
@@ -355,7 +357,7 @@ export const observe = (
           accepting = false
           return Scope.close(bridgeScope, Exit.void)
         })),
-        Effect.ensuring(Effect.suspend(() => Effect.forEach([...handles.keys()], release, { discard: true }))),
+        Effect.ensuring(Effect.suspend(() => Effect.forEach([...realms], release, { discard: true }))),
         Effect.ensuring(Scope.close(scope, Exit.void)),
         Effect.ensuring(Effect.suspend(() => Effect.forEach([...owned], (release) => release, { discard: true }))),
         Effect.ensuring(Deferred.succeed(done, undefined)),
@@ -363,10 +365,16 @@ export const observe = (
         Effect.uninterruptible
       )
     })
+    const installing = Routes.installation(runtime, {
+      inForce: () => live,
+      token,
+      failure: "WebSocket observation installation failed",
+      budget: Duration.toMillis(budget)
+    })
     const cleanup = Effect.suspend(() => {
       live = false
       const removal = Routes.realmRemoval(runtime, {
-        realms: () => handles.keys(),
+        realms: () => realms,
         pageOf: (realm) => Option.getOrUndefined(runtime.model.realmPage(realm)),
         remove: (realm) => command(realm, { type: "remove" }),
         failure: "WebSocket observation removal failed",
@@ -395,6 +403,8 @@ export const observe = (
         // Then so that no document opened from here on runs the script, and out of those that did meanwhile. The pages
         // are listed after unregistering, so that a popup opened until then is among them.
         Effect.andThen(unregister),
+        Effect.andThen(installing.settled),
+        Effect.tap((stuck) => Effect.sync(() => stuck === undefined ? undefined : removal.gaveUp(stuck))),
         Effect.andThen(pagesNow),
         Effect.flatMap(removal.since)
       )
@@ -405,16 +415,18 @@ export const observe = (
     const declarationScope: Adapter.DeclarationScope = page === undefined
       ? { _tag: "UserContext", context: entry.id }
       : { _tag: "Page", page: page.id }
-    yield* adapter.declare(declarationScope, {
-      _tag: "InitScript",
-      source,
-      world: { _tag: "Main" },
-      phase: "environment",
-      workers: options.workers ?? false,
-      timing: options.timing ?? "beforeAuthorScript",
-      after: [],
-      hostBridge: bridge
-    }).pipe(Scope.provide(registration), Effect.onError(() => remove))
+    yield* installing.step(
+      adapter.declare(declarationScope, {
+        _tag: "InitScript",
+        source,
+        world: { _tag: "Main" },
+        phase: "environment",
+        workers: options.workers ?? false,
+        timing: options.timing ?? "beforeAuthorScript",
+        after: [],
+        hostBridge: bridge
+      }).pipe(Scope.provide(registration))
+    ).pipe(Effect.onError(() => remove))
     // Documents already loaded are watched too, from now on: their sockets already open are not.
     const current = yield* entry.state.get
     for (const each of current.pages) {
@@ -425,26 +437,34 @@ export const observe = (
         ...state.frames.flatMap((frame) => Option.toArray(frame.document))
       ]
       for (const document of documents) {
+        if (!live) return { remove }
         yield* adapter.realm(document, { _tag: "Main" }).pipe(
           Effect.flatMap((realm) => {
-            // A route's script already in the document is joined, so routed sockets stay unobserved
-            const routed = Routes.installed(entry, realm)
-            return adapter.evaluate(realm, {
-              functionDeclaration: `(old) => {
+            const evaluation = Effect.suspend(() => {
+              // The shim already in the document is joined: a route's, so that routed sockets stay unobserved
+              const old = shims.get(realm)
+              return adapter.evaluate(realm, {
+                functionDeclaration: `(old) => {
                 const holder = old ?? (${Shim.install.toString()})();
                 holder.observe(${JSON.stringify(name)}, ${JSON.stringify(token)}, ${JSON.stringify(transport)});
                 return holder;
               }`,
-              arguments: routed === undefined ? [] : [{ _tag: "Handle", handle: routed }],
-              awaitPromise: false,
-              result: "handle",
-              userActivation: false
+                arguments: old === undefined ? [] : [{ _tag: "Handle", handle: old.handle }],
+                awaitPromise: false,
+                result: "handle",
+                userActivation: false
+              })
             }).pipe(
               Effect.flatMap((result) =>
                 result._tag === "Value" && "handle" in result.value && result.value.handle !== undefined
-                  ? bridge.captured(realm, result.value.handle)
+                  ? installing.keep(realm, result.value.handle, bridge.captured(realm, result.value.handle))
                   : Effect.die("Watching a loaded document's WebSockets returned no handle")
               )
+            )
+            return BoundedAdapter.following(
+              installing.step(evaluation, each).pipe(Routes.inTurnIn(entry, realm)),
+              "the call into the page",
+              runtime.model.scope
             )
           }),
           Effect.catchIf(

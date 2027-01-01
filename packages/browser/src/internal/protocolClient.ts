@@ -146,6 +146,16 @@ export const CommandDeadline: Context.Reference<Option.Option<MonotonicInstant.M
 )
 
 /**
+ * Whether an evaluation ends with its realm even where the browser never answers it, which CDP needs to be told: for a
+ * call that has no limit of its own to end it. Set only by `BoundedAdapter.following`, and cleared for work run apart
+ * from the operation (`Operation.detached`).
+ */
+export const EndsWithRealm: Context.Reference<boolean> = Context.Reference(
+  "@usestrider/browser/internal/ProtocolClient/EndsWithRealm",
+  { defaultValue: () => false }
+)
+
+/**
  * An instant a command sent outside any operation waits at least until: it waits `Protocol.CommandTimeout`, or until
  * then if that is later. A `CommandDeadline` replaces both. Set for the setup of a new page or worker (`setupWait.ts`).
  */
