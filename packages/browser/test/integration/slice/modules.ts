@@ -1228,6 +1228,22 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
                 "x"
               ],
               ["reassigned stack", `const e = new Error("x"); e.stack = "Custom: trace"; throw e`, "Error", "x"],
+              // Chromium's preview has neither inherited property. V8 appends the frame-like line a second time.
+              ...(name === "Chromium" ?
+                [
+                  [
+                    "inherited message and stack",
+                    `class E extends Error {}
+                     E.prototype.message = "first\\n    at foo"
+                     E.prototype.stack = E.prototype.message
+                     const e = new E()
+                     delete e.stack
+                     throw e`,
+                    "E",
+                    "first\n    at foo"
+                  ] as const
+                ] :
+                []),
               [
                 "cached stack and own rename",
                 `const e = new Error("x"); void e.stack; e.name = "Renamed"; throw e`,

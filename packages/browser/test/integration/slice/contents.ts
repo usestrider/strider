@@ -2274,7 +2274,10 @@ export const contents = (
           const { origin } = yield* site
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* SharedContext.newPage
-            const url = fixtureUrl(origin, `<script>window.early = Promise.reject(new Error("early"))</script>`)
+            const url = fixtureUrl(
+              origin,
+              `<script>window.early = Promise.reject(new Error("early")); window.bare = Promise.reject(new TypeError())</script>`
+            )
             const isolated = yield* supports("isolatedWorlds")
             const thrown = Effect.fnUntraced(function*(
               read: Effect.Effect<unknown, Page.PageError | Target.TargetGone | Deadline.Timeout, Scope.Scope>
@@ -2290,7 +2293,7 @@ export const contents = (
               message: thrown.message
             })
 
-            // Firefox has no stack for these two: one the page made, and a browser API's, before anything was evaluated
+            // Firefox has no stack for these: two the page made, and a browser API's, before anything was evaluated
             yield* page.goto(url, { waitUntil: "load" })
             const decode = isolated
               ? yield* thrown(page.evaluate(() =>
@@ -2300,16 +2303,24 @@ export const contents = (
             const early = yield* thrown(page.evaluateInMainWorld(() =>
               (window as any).early
             ))
-            // Both are read before either is checked, so a failure shows each that differs
+            const bare = yield* thrown(page.evaluateInMainWorld(() =>
+              (window as any).bare
+            ))
+            // All are read before any is checked, so a failure shows each that differs
             assert.deepStrictEqual({
               // Each browser words its message its own way. A stack on Firefox means it reports these itself
               decode: decode === undefined
                 ? undefined
                 : { name: decode.name, stack: name === "Firefox" && Option.isSome(decode.stack) },
-              early: { ...named(early), stack: name === "Firefox" && Option.isSome(early.stack) }
+              early: { ...named(early), stack: name === "Firefox" && Option.isSome(early.stack) },
+              bare: { ...named(bare), stack: name === "Firefox" && Option.isSome(bare.stack) }
             }, {
               decode: isolated ? { name: "EncodingError", stack: false } : undefined,
-              early: { name: "Error", message: "early", stack: false }
+              early: { name: "Error", message: "early", stack: false },
+              // With no stack there is only Firefox's text, which is the name alone
+              bare: name === "Firefox"
+                ? { name: "Error", message: "TypeError", stack: false }
+                : { name: "TypeError", message: "", stack: false }
             })
 
             // Whether Firefox has a stack for these depends on when it ends the replaced document's realm
@@ -2711,6 +2722,136 @@ export const contents = (
               "Error: 7",
               "Error: Foo: bar"
             ])
+          }))
+        }), timeout)
+
+      it.effect("fails with a thrown Error's own name and message, an empty one too", () =>
+        Effect.gen(function*() {
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const evaluate = yield* evaluator(page)
+            const thrown = {
+              noMessage: () => {
+                throw new TypeError()
+              },
+              rejectedNoMessage: () =>
+                Promise.reject(new RangeError()),
+              nameNotIdentifier: () => {
+                throw Object.assign(new Error("boom"), { name: "My Error" })
+              },
+              nameNotIdentifierNoMessage: () => {
+                throw Object.assign(new Error(), { name: "My Error" })
+              },
+              emptyName: () => {
+                throw Object.assign(new TypeError("boom"), { name: "" })
+              },
+              repeatedStack: () => {
+                throw Object.assign(new TypeError("boom"), { stack: "TypeError: boom\n    at foo\n    at foo" })
+              },
+              prototypeName: () => {
+                class Failed extends Error {}
+                Failed.prototype.name = "FailedError"
+                throw new Failed("boom")
+              },
+              aggregate: () =>
+                Promise.any([]),
+              domException: () => {
+                throw new DOMException("", "AbortError")
+              },
+              multilineMessage: () => {
+                throw new Error("a\n    at b")
+              },
+              throwingName: () => {
+                throw Object.defineProperty(new Error("boom"), "name", {
+                  get: () => {
+                    throw new Error("no name")
+                  }
+                })
+              },
+              string: () => {
+                throw "TypeError"
+              },
+              heldStack: () => {
+                function fail() {
+                  throw new Error("inner")
+                }
+                try {
+                  fail()
+                } catch (inner) {
+                  const message = `failed: ${(inner as Error).stack}`
+                  Object.assign(globalThis, { heldStack: message })
+                  throw new Error(message, { cause: inner })
+                }
+              },
+              heldStackAsync: async () => {
+                async function fail() {
+                  await Promise.resolve()
+                  throw new Error("inner")
+                }
+                try {
+                  await fail()
+                } catch (inner) {
+                  const message = `failed: ${(inner as Error).stack}`
+                  Object.assign(globalThis, { heldStackAsync: message })
+                  throw new Error(message, { cause: inner })
+                }
+              },
+              // Chromium's description omits non-string values and splits names at the first `: `
+              ...(name === "Chromium" ? {} : {
+                numericMessage: () => {
+                  throw Object.assign(new Error(), { message: 404 })
+                },
+                numericName: () => {
+                  throw Object.assign(new Error("boom"), { name: 404 })
+                },
+                nameWithColon: () => {
+                  throw Object.assign(new Error("boom"), { name: "A: B" })
+                }
+              })
+            }
+            const read: Record<string, readonly [string, string]> = {}
+            const stacks: Record<string, Option.Option<string>> = {}
+            for (const [key, fn] of Object.entries(thrown)) {
+              const failure = reasonOf(yield* Effect.exit(evaluate(fn as () => unknown))) as unknown as Page.PageError
+              assert(failure.reason._tag === "EvaluationThrown", key)
+              read[key] = [failure.reason.exception.name, failure.reason.exception.message]
+              stacks[key] = failure.reason.exception.stack
+            }
+            // The messages that hold another error's stack, as the page made them
+            const held = yield* evaluate(() => {
+              const { heldStack, heldStackAsync } = globalThis as unknown as Record<string, string>
+              return { direct: String(heldStack), async: String(heldStackAsync) }
+            })
+            // Each browser words it in its own way
+            const aggregateMessage = yield* evaluate(() =>
+              Promise.any([]).catch((error: Error) =>
+                error.message
+              )
+            )
+            assert.deepStrictEqual(read, {
+              noMessage: ["TypeError", ""],
+              rejectedNoMessage: ["RangeError", ""],
+              nameNotIdentifier: ["My Error", "boom"],
+              nameNotIdentifierNoMessage: ["My Error", ""],
+              emptyName: [name === "Chromium" ? "TypeError" : "Error", "boom"],
+              repeatedStack: ["TypeError", "boom"],
+              prototypeName: ["FailedError", "boom"],
+              aggregate: ["AggregateError", aggregateMessage],
+              domException: ["AbortError", ""],
+              multilineMessage: ["Error", "a\n    at b"],
+              // Stock WebKit answers with the getter's error as a string, and the thrown Error is gone
+              throwingName: ["Error", name === "WebKit" ? "Error: no name" : "boom"],
+              string: ["Error", "TypeError"],
+              heldStack: ["Error", held.direct],
+              heldStackAsync: ["Error", held.async],
+              ...(name === "Chromium" ? {} : {
+                numericMessage: ["Error", "404"],
+                numericName: ["404", "boom"],
+                nameWithColon: ["A: B", "boom"]
+              })
+            })
+            assert.isTrue(Option.isSome(stacks["prototypeName"]!))
+            assert.isTrue(Option.isSome(stacks["aggregate"]!))
           }))
         }), timeout)
 
@@ -3418,14 +3559,10 @@ register(function (self, n) {
               "function"
             )
             assert.deepStrictEqual(
-              yield* page.evaluateInMainWorld(() =>
-                (Reflect.get(window, "__counts") as () => [number, number])()
-              ),
+              yield* page.evaluateInMainWorld(() => (Reflect.get(window, "__counts") as () => [number, number])()),
               [1, 0]
             )
-            const primitive = yield* page.evaluateHandleInMainWorld(() =>
-              7
-            )
+            const primitive = yield* page.evaluateHandleInMainWorld(() => 7)
             assert.strictEqual((yield* primitive.properties).size, 0)
             yield* data.release
             const released = yield* Effect.exit(Effect.scoped(data.properties))
@@ -3472,13 +3609,9 @@ register(function (self, n) {
             // Without isolated worlds the call itself is refused before its arguments are
             assert.strictEqual(crossed?.reason?._tag, worlds ? "NotSerializable" : "Unsupported")
             // The preview comes from the call that made the handle
-            const number = yield* page.evaluateHandleInMainWorld(() =>
-              42
-            )
+            const number = yield* page.evaluateHandleInMainWorld(() => 42)
             assert.strictEqual(String(number), `JSHandle(${number.realm} 42)`)
-            const text = yield* page.evaluateHandleInMainWorld(() =>
-              "hi"
-            )
+            const text = yield* page.evaluateHandleInMainWorld(() => "hi")
             assert.strictEqual(String(text), `JSHandle(${text.realm} "hi")`)
             const array = yield* page.evaluateHandleInMainWorld(() => [1, 2, 3])
             assert.strictEqual(String(array), `JSHandle(${array.realm} array)`)

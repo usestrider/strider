@@ -705,6 +705,8 @@ export type RemoteResult =
     readonly text: string
     readonly exception: RemoteValue
     readonly stack: Option.Option<string>
+    /** The thrown value's name and message, where the adapter knows it is an Error; either may be empty. */
+    readonly error?: { readonly name: string; readonly message: string } | undefined
   }
 
 // ── Declarations ──────────────────────────────────────────────────────────────────────────────────────────

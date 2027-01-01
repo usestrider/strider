@@ -194,8 +194,16 @@ export class BackendFailure extends Schema.Error<BackendFailure>("@usestrider/br
  *
  * **Details**
  *
- * `exception` is the thrown error's name, message and stack. A thrown value that isn't an object, such as
- * `throw "missing"` or `Promise.reject(7)`, reads as an `Error` whose message is the value, with no stack.
+ * `exception` is the thrown error's name, message and stack. The name is the Error's own even when it isn't an
+ * identifier, such as `My Error`, and `new TypeError()` reads as `TypeError` with an empty message. Firefox and stock
+ * WebKit convert a name or message that isn't a string to one, and read an empty name as `Error`. A thrown value that
+ * isn't an object, such as `throw "missing"` or `Promise.reject(7)`, reads as an `Error` whose message is the value,
+ * with no stack.
+ *
+ * Chromium's name and message come from the browser's description of the error. A name holding `: ` is cut there; a
+ * name that is empty, isn't a string, or is the `Error` a subclass inherits reads as the class's name, such as
+ * `MyError`; and a message that isn't a string reads as empty. Lines of a message that look like stack frames can be
+ * read as the stack there when no frames of the error's own follow them.
  *
  * An Error's `stack` is written as Chromium writes `error.stack` on every browser: `Error: boom`, then one line a
  * frame, innermost first, such as `    at inner (<anonymous>:4:28)`, where `<anonymous>` is evaluated code that names
@@ -209,7 +217,8 @@ export class BackendFailure extends Schema.Error<BackendFailure>("@usestrider/br
  * a promise that rejects in `evaluateInMainWorld` once a page with an init script or a binding has navigated, for one
  * the page made before the first evaluation, and for one a browser API such as `fetch` returns to `evaluate` before
  * anything was evaluated in the page's own world. A rejected string such as `"TypeError: x"` then reads as a
- * `TypeError` with the message `x`.
+ * `TypeError` with the message `x`, and an Error with no message, such as `new TypeError()`, as an `Error` whose
+ * message is its name.
  *
  * **Gotchas**
  *
@@ -254,7 +263,8 @@ export class EvaluationThrown extends Schema.Error<EvaluationThrown>("@usestride
   hint: Schema.String
 }) {
   override get message(): string {
-    return `${this.exception.name}: ${this.exception.message} (${this.hint})`
+    const { message, name } = this.exception
+    return `${message === "" ? name : `${name}: ${message}`} (${this.hint})`
   }
 }
 
