@@ -27290,6 +27290,8 @@ describe("CDP frames of a page the back/forward cache restores", () => {
         yield* leave(h, "again-child")
         yield* hear(h, "inner", consoledIn(9, "inner 1", 10))
         yield* goBack(h, "third-child")
+        // Listed with the restore, not by its setup ending
+        assert.strictEqual(h.frames().length, 2)
         yield* h.browser.receive({ id: enable, sessionId: "inner", result: {} })
         yield* h.settle
         assert.deepStrictEqual(h.frames(), [child, innerUrl])
