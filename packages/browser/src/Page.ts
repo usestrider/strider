@@ -1699,7 +1699,9 @@ export interface Page extends ReadonlyPage {
    *
    * When the earlier entry is another document, the browser decides whether it is restored as it was left (`Restored`)
    * or loaded again (`Committed`), so handle both. Firefox before 161 sometimes loads again a page left by `goto`,
-   * even one that had finished loading.
+   * even one that had finished loading. Firefox also keeps at most eight pages to restore in the whole browser,
+   * counting those of recently closed tabs, and loads the others again; its preference
+   * `browser.sessionhistory.max_total_viewers` changes the limit.
    *
    * Where the history entry moves only an iframe, the navigation returned is the iframe's: its `frame` is the
    * iframe's id, and `page.url` stays the same. Where the entry moves several iframes on Chromium, it is the first to
@@ -1740,7 +1742,9 @@ export interface Page extends ReadonlyPage {
    *
    * When the next entry is another document, the browser decides whether it is restored as it was left (`Restored`)
    * or loaded again (`Committed`), so handle both. Firefox before 161 sometimes loads again a page left by `goto`,
-   * even one that had finished loading.
+   * even one that had finished loading. Firefox also keeps at most eight pages to restore in the whole browser,
+   * counting those of recently closed tabs, and loads the others again; its preference
+   * `browser.sessionhistory.max_total_viewers` changes the limit.
    *
    * Where the history entry moves only an iframe, the navigation returned is the iframe's: its `frame` is the
    * iframe's id, and `page.url` stays the same. Where the entry moves several iframes on Chromium, it is the first to
